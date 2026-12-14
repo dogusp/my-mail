@@ -37,11 +37,14 @@ answering invitations from the message itself.
 
 S/MIME and OpenPGP (signing, encryption), rules, `.pst` import, `.eml`/`.mbox` import and export.
 
-## Open decisions (the owner's)
+## Decisions still to make
 
-- **The look.** Three directions for the main screen were drawn (three panes; a dense
-  keyboard-first "commander"; conversations with the day's agenda beside them). None picked yet.
-  Nothing visual is built before the pick.
+Taken in the project by industry standards and ease of use, recorded in `docs/DESIGN.md`, without
+waiting for the owner (CLAUDE.md, "How to work"), except where money or the owner's accounts are
+involved.
+
+- **The look** (before M2's first screen). Three directions for the main screen were drawn (three
+  panes; a dense keyboard-first "commander"; conversations with the day's agenda beside them).
 - **The typeface** to bundle.
 - **macOS signing.** Apple's developer account costs money every year; without it the app runs
   after the user allows it once. The project itself stays free either way.
