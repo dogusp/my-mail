@@ -134,7 +134,7 @@ hand-computed ones, the test is right and this table gets corrected.
 | light `positive` `#20905c` as text ("You are free then") | 3.4 on `pane`, 3.2 on `window` | light `positive` is `#146c43` (5.4 / 5.1). Dark is unchanged |
 | light `accent` `#005fbf` on a hovered folder row (unread count) | 4.4 | the accent rule's guard (§2.3) takes blue one step darker, to `#005db9` (4.55). The selection follows: `#bfd3e7` becomes `#bfd2e6`. Neither change is visible to the eye |
 | light `accent` on my-kde `selection_inactive` `#d6dce4` (avatar initials of unread mail) | 4.5 for blue, below 4.5 for some accents | light `avatar` is its own token, `#d9dfe7`, so that any accent the rule produces reads at 4.5:1 or more |
-| **state** of selected rows, folders, chips and the Mail/Calendar switch: `selection` against its ground (WCAG 1.4.11) | 1.5 dark, 1.3 light | the fill stays, and a second cue is added: a 3 px `accent` bar at the leading edge of a selected row or folder, and a 1 px `accent` outline on a selected chip or switch segment. **This changes the approved drawing: (to be drawn)** |
+| **state** of selected rows, folders, chips and the Mail/Calendar switch: `selection` against its ground (WCAG 1.4.11) | 1.5 dark, 1.3 light | the fill stays, and a second cue is added: a 3 px `accent` bar at the leading edge of a selected row or folder, and a 1 px `accent` outline on a selected chip or switch segment. Drawn and approved by the owner on 2026-12-15. |
 
 `faint` stays below 4.5:1 on purpose and is only allowed for disabled things, which WCAG exempts.
 `border` (1.4:1 dark) is decorative. Every bordered control is identified by its label, icon or
@@ -256,7 +256,7 @@ A 2 px base. The tokens are named by their size (`space2` … `space48`) so they
 | `unreadDot` / `statusDot` | 7 / 6 | |
 | `rowLineGap` | 1 | between the text lines of a message row (comfortable) |
 | `focusRingWidth` | 2 | drawn 1 px outside the control (inside for list rows) |
-| `selectionBar` | 3 | leading accent bar on a selected row or folder (to be drawn) |
+| `selectionBar` | 3 | leading accent bar on a selected row or folder |
 
 **Panes**
 
@@ -364,12 +364,11 @@ Surfaces: header, folder pane, reading pane and status bar are `window`. The mes
 `pane`, with 1 px `border` on both sides. 1 px `border` lines sit under the header, above the status
 bar and under the reading toolbar.
 
-**Changes to the approved drawing** (each one **to be drawn**, then approved before it is built;
-everything else on this screen can be built as drawn):
-- the selection cue: a 3 px accent bar on selected rows and folders, and a 1 px accent outline on
-  the selected chip and switch segment (§2.2);
-- the sender's address shown next to the name in the reading header (below);
-- Focused/Other tabs, snooze, compact density, undo toasts and the palette (§3.4–§3.8).
+**Changes to the first drawing.** Drawn and approved by the owner on 2026-12-15, so they are built
+with this screen: the selection cue (a 3 px accent bar on selected rows and folders, a 1 px accent
+outline on the selected chip and switch segment, §2.2) and the sender's address next to the name
+in the reading header (below). Still **to be drawn** before they are built: Focused/Other tabs,
+snooze, compact density, undo toasts and the palette (§3.4–§3.8).
 
 #### Header (44)
 
@@ -509,7 +508,7 @@ read"). Every icon button has a tooltip with its name and shortcut ("Archive  Ba
 source.
 
 **Header** (content padding 20 28, gap 14): subject 22/600, line height 1.25, wrapping. Sender row:
-38 avatar, name 14/600, then **the sender's address in 13 `muted` on the same line** (to be drawn:
+38 avatar, name 14/600, then **the sender's address in 13 `muted` on the same line** (approved 2026-12-15:
 a mail client must not hide the address behind a display name), and "to you, Platform team ·
 Today 09:58" (13 `muted`) below. Clicking the sender row expands full details: From, To, Cc, date
 in full, each address with Copy. If the display name itself contains an address different from the
@@ -928,7 +927,7 @@ All on 2026-12-15, with design D approved by the owner the same day.
 | Light `positive` `#146c43` instead of `#20905c` | The drawn green was 3.4:1 as text. |
 | Light `avatar` `#d9dfe7` as its own token | Accent initials must read at 4.5:1 for every accent. |
 | On a selected row, `muted` → `textSoft` and `accent` → `text` | Both fail 4.5:1 on the selection colour. |
-| Selected rows/folders get a 3 px accent bar, and selected chips/segments a 1 px accent outline (to be drawn) | The selection fill alone is 1.3–1.5:1, which fails WCAG 1.4.11 for states. Outlook draws the same bar. |
+| Selected rows/folders get a 3 px accent bar, and selected chips/segments a 1 px accent outline (drawn and approved 2026-12-15) | The selection fill alone is 1.3–1.5:1, which fails WCAG 1.4.11 for states. Outlook draws the same bar. |
 | `warning` is for icons and shapes only, and `faint` for disabled things only | Neither reaches 4.5:1 as text in both themes. |
 | Solid 2 px accent focus ring, keyboard-only | ≥ 3:1 on every surface, including the selection, and no rings on mouse clicks. |
 | No shadows at all, `raised` surfaces outlined with `borderStrong` | Calm and flat, as the principle says, and popups still separate. |
@@ -956,7 +955,7 @@ All on 2026-12-15, with design D approved by the owner the same day.
 | One confirmation before sending: a missing attachment the text mentions; no question for an empty subject | It catches the common mistake without nagging, and undo send covers the rest. |
 | Writing in its own window for new mail, replies and forwards (no inline replies in this scope) | As drawn: one editor and one behaviour. |
 | Closing the writing window keeps the draft without asking, and `Esc` never closes it | Nothing is lost, and no accidental closes. |
-| Show the sender's address next to the name in the reading header (to be drawn) | Display names are trivially spoofed, and mail is untrusted. |
+| Show the sender's address next to the name in the reading header (drawn and approved 2026-12-15) | Display names are trivially spoofed, and mail is untrusted. |
 | HTML messages with their own colours are shown on white paper; others take the theme | Avoids broken inverted newsletters in dark mode, while plain messages still match the theme. |
 | Attachments open only on click, and program files are never opened, only saved | The untrusted-content rule made visible. |
 | Static placeholders instead of shimmer, and no sync spinner | Calm, and nothing loops. |
