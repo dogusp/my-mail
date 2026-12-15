@@ -9,8 +9,8 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 
 ## Hard rules
 
-- **Everything is written in English**: code, comments, file names, docs, commit messages, and the
-  product itself. **The interface is English only, for good** (the owner's rule, 2026-12-15): no
+- **Everything is written in English**: code, identifiers, comments and doc comments (docstrings),
+  log and error messages, test names, file names, docs, commit messages, and the product itself. **The interface is English only, for good** (the owner's rule, 2026-12-15): no
   translations, no `.ts` files, no translation tooling.
 - **Free and open source, forever** (the owner's rule, 2026-12-14): GPL-3.0-or-later. No paid tier,
   no paid features, no ads, no telemetry, no server of ours. Never add anything that phones home.
