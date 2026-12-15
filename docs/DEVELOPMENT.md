@@ -239,7 +239,7 @@ podman run --rm -v "$PWD":/src:ro,z registry.fedoraproject.org/fedora:45 bash -e
     . ~/.cargo/env
     rustup toolchain install
     cargo clippy --workspace --all-targets --locked -- -D warnings
-    xvfb-run -a cargo test --workspace --locked"'
+    xvfb-run -a -s \"-screen 0 1280x1024x24 -noreset\" cargo test --workspace --locked"'
 ```
 
 ## Flatpak

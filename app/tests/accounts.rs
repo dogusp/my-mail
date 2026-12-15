@@ -296,6 +296,9 @@ impl Display {
                 "1280x800x24",
                 "-nolisten",
                 "tcp",
+                // Without it Xvfb resets whenever its last client leaves, and a connection being
+                // made at that moment fails.
+                "-noreset",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

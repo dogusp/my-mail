@@ -62,6 +62,8 @@ struct Shared {
     stop: bool,
     /// How to wake the thread from its wait, once it is connected.
     wake: Option<Wake>,
+    /// Why the thread ended, when an X11 error ended it (its `Debug` form, for the tests).
+    ended: Option<String>,
 }
 
 /// A client message to the thread's own window wakes it from waiting for X events.
@@ -105,19 +107,38 @@ impl CompositingWatch {
         let thread = thread::Builder::new()
             .name("my-mail-x11".to_owned())
             .spawn(move || {
+                let mut on_change = on_change;
+                // `on_change` (and the receiver it holds) is dropped only after the error is kept,
+                // so whoever sees the reports end can read why.
                 if let Err(error) = follow(
                     display.as_deref(),
                     selection.as_deref(),
                     &thread_shared,
-                    on_change,
+                    &mut on_change,
                 ) {
                     tracing::debug!(%error, "stopped following X11 compositing");
+                    thread_shared
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .ended = Some(format!("{error:?}"));
                 }
             })?;
         Ok(Self {
             shared,
             thread: Some(thread),
         })
+    }
+}
+
+impl CompositingWatch {
+    /// Why the thread ended, if an X11 error ended it.
+    #[cfg(test)]
+    fn ended(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended
+            .clone()
     }
 }
 
@@ -264,6 +285,17 @@ mod tests {
         false
     }
 
+    /// The next report, or a failure naming the X11 error that ended the thread.
+    fn next_report(rx: &mpsc::Receiver<bool>, watch: &CompositingWatch) -> bool {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(owned) => owned,
+            Err(error) => panic!(
+                "no report ({error:?}); the thread ended with {:?}",
+                watch.ended()
+            ),
+        }
+    }
+
     #[test]
     fn without_an_x_server_the_thread_ends_quietly_and_reports_nothing() {
         let (tx, rx) = mpsc::channel();
@@ -277,6 +309,11 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected),
             "the thread ended without a report"
         );
+        assert!(
+            watch.ended().is_some_and(|why| why.starts_with("Connect(")),
+            "{:?}",
+            watch.ended()
+        );
         drop(watch);
     }
 
@@ -289,7 +326,7 @@ mod tests {
         let name = format!("_MY_MAIL_TEST_DROP_{}", std::process::id());
         let watch =
             CompositingWatch::start(None, Some(name), move |now| tx.send(now).is_ok()).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+        assert!(!next_report(&rx, &watch));
         let began = Instant::now();
         drop(watch);
         assert!(
@@ -344,11 +381,7 @@ mod tests {
             tx.send(owned).is_ok()
         })
         .unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)),
-            Ok(false),
-            "nobody owns a fresh selection"
-        );
+        assert!(!next_report(&rx, &watch), "nobody owns a fresh selection");
 
         let (connection, screen) = x11rb::connect(None).unwrap();
         let root = connection.setup().roots[screen].root;
@@ -379,23 +412,23 @@ mod tests {
             .set_selection_owner(window, atom, CURRENT_TIME)
             .unwrap();
         connection.sync().unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert!(next_report(&rx, &watch));
 
         connection
             .set_selection_owner(x11rb::NONE, atom, CURRENT_TIME)
             .unwrap();
         connection.sync().unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+        assert!(!next_report(&rx, &watch));
 
         // The owner's window going away also ends the ownership.
         connection
             .set_selection_owner(window, atom, CURRENT_TIME)
             .unwrap();
         connection.sync().unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert!(next_report(&rx, &watch));
         connection.destroy_window(window).unwrap();
         connection.sync().unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+        assert!(!next_report(&rx, &watch));
         drop(watch);
     }
 }

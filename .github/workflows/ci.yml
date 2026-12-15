@@ -137,8 +137,10 @@ jobs:
       # Everything: the core, the bridge, the QML tests (qmltestrunner and qmllint, offscreen), the
       # built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With
       # `CI` set (GitHub sets it) that test fails instead of skipping when there is no display.
+      # `-noreset`: by default Xvfb resets whenever its last client leaves, and a test connecting
+      # at that moment fails (the tests open and close connections all the time).
       - name: cargo test
-        run: xvfb-run -a cargo test --workspace --locked
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked
 
       # The guard the Flatpak runs on the release binary must still recognise a test build: the
       # binary `cargo test` built (with `test-endpoints`) has to fail it with status 1, "contains a
