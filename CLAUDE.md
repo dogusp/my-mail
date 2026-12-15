@@ -64,6 +64,11 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   for CI and packages. Fix what the reviewers find before committing.
 - **Skills** in `.claude/skills/`: `cxx-qt-bridge`, `qml-controls`, `testing`, `release`,
   `graph-mail`, `untrusted-content`. Read the relevant one before working in its area.
+- **`main` only** (the owner's rule, 2026-12-15): the whole project is developed on `main`. No
+  feature branches, no worktrees, no agent isolation; `.claude/settings.json` denies them and a
+  hook refuses an agent started in a worktree. Agents work in the main checkout, one area each.
+- **Agents always report.** A `SubagentStop` hook (`.claude/hooks/subagent-report.py`) sends an
+  agent that stops without a final report back to write one; nobody waits on a silent agent.
 - **Commit and push to `main` without asking**: the owner's standing approval for this repository
   (2026-12-14). Small commits, each passing the checks above; no AI attribution trailers in commit
   messages. CI must stay green; a red CI is fixed first.
