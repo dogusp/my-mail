@@ -112,3 +112,6 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   (browser, cancelled, already added, offline, blocked by policy, other errors with details, locked
   or missing keyring), Settings → Accounts (reorder, sign in again, remove) and the undo toast
   (removing an account asks nothing and offers Undo).
+- **More sign-in states approved by the owner** (2026-12-15): signed in with a different account,
+  the account removed meanwhile, the keyring refused the sign-in, my-mail couldn't write its data,
+  and offline without an automatic retry.
