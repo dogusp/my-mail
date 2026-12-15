@@ -108,3 +108,7 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   `docs/DESIGN.md`: Outlook's three panes and shortcuts in my-kde's graphite and Ubuntu accents,
   WCAG AA in every state, undo instead of confirmation, English only; undrawn parts (palette,
   snooze, Focused/Other, compact, undo send) are drawn and approved before they are built.
+- **M1 screens approved by the owner** (2026-12-15): the sign-in card's waiting and error states
+  (browser, cancelled, already added, offline, blocked by policy, other errors with details, locked
+  or missing keyring), Settings → Accounts (reorder, sign in again, remove) and the undo toast
+  (removing an account asks nothing and offers Undo).
