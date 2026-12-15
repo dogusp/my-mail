@@ -1,0 +1,36 @@
+{
+  "@odata.context": "{{base}}/$metadata#Collection(mailFolder)",
+  "@odata.deltaLink": "{{base}}/me/mailFolders/delta?$deltatoken=FAKEdeltaTOKEN-folders-1",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEprojects0000AAA=",
+      "displayName": "Projects",
+      "parentFolderId": "AAMkAGFAKEinbox0000000AAA=",
+      "childFolderCount": 1,
+      "unreadItemCount": 0,
+      "totalItemCount": 12,
+      "isHidden": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEproj2026000AAA=",
+      "displayName": "2026",
+      "parentFolderId": "AAMkAGFAKEprojects0000AAA=",
+      "childFolderCount": 0,
+      "unreadItemCount": 2,
+      "totalItemCount": 5,
+      "isHidden": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEhidden000000AAA=",
+      "displayName": "Kept out of sight",
+      "parentFolderId": "AAMkAGFAKEroot00000000AAA=",
+      "childFolderCount": 0,
+      "unreadItemCount": 0,
+      "totalItemCount": 1,
+      "isHidden": true
+    }
+  ]
+}

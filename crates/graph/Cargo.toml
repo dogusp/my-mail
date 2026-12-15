@@ -1,0 +1,54 @@
+[package]
+name = "my-mail-graph"
+description = "Microsoft Graph client for my-mail: mail folders and message lists through delta queries, with Microsoft's throttling obeyed."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `join_all`: the well-known folders are asked at once, within the mailbox's limit.
+futures-util = { workspace = true, features = ["alloc"] }
+# The jitter of the back-off comes from the operating system's random numbers.
+getrandom = { workspace = true, features = ["std"] }
+# `Retry-After` may be an HTTP date.
+httpdate.workspace = true
+# Access tokens and the session that keeps them fresh (the 401 contract).
+my-mail-auth.workspace = true
+# Timestamps, and the test for invisible characters in text that reaches the interface.
+my-mail-model.workspace = true
+# rustls with its default provider and the platform's certificate verifier; no OpenSSL. System
+# proxies are honoured. gzip: Graph compresses its answers when asked, which makes the first
+# sync of a large mailbox several times smaller (Microsoft's own SDKs ask by default).
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "gzip"] }
+# Only to recognise a TLS failure in reqwest's error chain (`rustls::Error`); the same rustls
+# reqwest already uses, with no features of its own.
+rustls = { version = "0.23.49", default-features = false }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
+tracing.workspace = true
+url.workspace = true
+
+[features]
+# Lets `GraphEndpoint::at` take a plain `http://` address on the loopback interface, for the
+# tests' fake Microsoft Graph (wiremock). Off in every build of the app: there Graph is only ever
+# reached over HTTPS. Only this crate's dev-dependency on itself turns it on, and Cargo's feature
+# resolver (version 2) keeps dev-dependency features out of normal builds. It deliberately has no
+# `compile_error!` without `debug_assertions`: `cargo test --release` builds the tests with it and
+# without debug assertions, and must keep working.
+test-endpoints = []
+# Exposes the parsers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = []
+
+[dev-dependencies]
+# The crate itself with the fake Graph allowed, for the integration tests.
+my-mail-graph = { path = ".", features = ["test-endpoints"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

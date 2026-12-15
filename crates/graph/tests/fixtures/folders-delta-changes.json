@@ -1,0 +1,23 @@
+{
+  "@odata.context": "{{base}}/$metadata#Collection(mailFolder)",
+  "@odata.deltaLink": "{{base}}/me/mailFolders/delta?$deltatoken=FAKEdeltaTOKEN-folders-2",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEinbox0000000AAA=",
+      "displayName": "Inbox",
+      "parentFolderId": "AAMkAGFAKEroot00000000AAA=",
+      "childFolderCount": 1,
+      "unreadItemCount": 8,
+      "totalItemCount": 215,
+      "isHidden": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEproj2026000AAA=",
+      "@removed": {
+        "reason": "deleted"
+      }
+    }
+  ]
+}

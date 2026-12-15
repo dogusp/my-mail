@@ -1,4 +1,6 @@
-//! The `accounts` table: reading and writing accounts, on the store's thread.
+//! The `accounts` table: reading and writing accounts, on the store's thread; and the
+//! `account_addresses` an account receives mail at (its own address, and the aliases the sync
+//! learns), which the "To me" filter looks for.
 //!
 //! The positions of `n` accounts are always `0..n`: adding appends, removing closes the gap,
 //! reordering assigns them anew. Every change is one write transaction, taken at its start
@@ -9,8 +11,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use my_mail_model::{
-    Account, AccountId, AccountKind, AppRegistration, DisplayName, IdentityKey, NewAccount,
-    Timestamp,
+    Account, AccountId, AccountKind, AppRegistration, ClaimedAddress, DisplayName, EmailAddress,
+    IdentityKey, NewAccount, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -296,8 +298,74 @@ fn insert(
             i64::from(account.removal_pending),
         ])
         .map_err(sqlite)?;
+    insert_address(&transaction, path, account.id, &account.address)?;
     transaction.commit().map_err(sqlite)?;
     Ok(account)
+}
+
+/// Files `address` as one the account `id` receives mail at, in the form recipients are
+/// compared in ([`ClaimedAddress::key`]).
+fn insert_address(
+    connection: &Connection,
+    path: &Path,
+    id: AccountId,
+    address: &EmailAddress,
+) -> Result<(), StoreError> {
+    connection
+        .prepare_cached(
+            "INSERT OR IGNORE INTO account_addresses (account_id, address_key) VALUES (?1, ?2)",
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![id.to_string(), ClaimedAddress::from(address).key()])
+        })
+        .map_err(|error| StoreError::from_sqlite(path, error))?;
+    Ok(())
+}
+
+/// Makes the addresses the account `id` receives mail at its own address and `aliases`, and
+/// returns how many there are now.
+pub(crate) fn set_addresses(
+    connection: &mut Connection,
+    path: &Path,
+    id: AccountId,
+    aliases: &[EmailAddress],
+) -> Result<usize, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let transaction = write_transaction(connection, path)?;
+    let account = require(&transaction, path, id)?;
+    transaction
+        .prepare_cached("DELETE FROM account_addresses WHERE account_id = ?1")
+        .map_err(sqlite)?
+        .execute([id.to_string()])
+        .map_err(sqlite)?;
+    for address in std::iter::once(&account.address).chain(aliases) {
+        insert_address(&transaction, path, id, address)?;
+    }
+    let count: i64 = transaction
+        .query_row(
+            "SELECT count(*) FROM account_addresses WHERE account_id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(sqlite)?;
+    transaction.commit().map_err(sqlite)?;
+    // At most 1 + aliases.len() rows exist; a negative count is impossible.
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// The addresses the account `id` receives mail at, in comparison form, sorted.
+#[cfg(test)]
+pub(crate) fn address_keys(connection: &Connection, id: AccountId) -> Vec<String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT address_key FROM account_addresses WHERE account_id = ?1 ORDER BY address_key",
+        )
+        .unwrap();
+    statement
+        .query_map([id.to_string()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 /// Gives the account `id` a new display name.
@@ -395,6 +463,44 @@ fn delete(connection: &mut Connection, path: &Path, id: AccountId) -> Result<Acc
     set_positions(&transaction, path, &remaining)?;
     transaction.commit().map_err(sqlite)?;
     Ok(removed)
+}
+
+/// Deletes at most `chunk` messages of the account `id` when its removal is pending, in one
+/// short transaction, and returns how many it deleted. Removing an account deletes its mail with
+/// it (`ON DELETE CASCADE`), but a large mailbox would hold the store for seconds in one
+/// transaction; deleting the mail of a hidden account in chunks first lets every other request
+/// be served in between. An account whose removal is not pending is left alone (0): its mail
+/// goes with its row, all at once, so it is never seen half deleted.
+pub(crate) fn purge_mail(
+    connection: &mut Connection,
+    path: &Path,
+    id: AccountId,
+    chunk: usize,
+) -> Result<usize, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let transaction = write_transaction(connection, path)?;
+    let pending: Option<i64> = transaction
+        .prepare_cached("SELECT removal_pending FROM accounts WHERE id = ?1")
+        .map_err(sqlite)?
+        .query_row([id.to_string()], |row| row.get(0))
+        .optional()
+        .map_err(sqlite)?;
+    if pending != Some(1) {
+        return Ok(0);
+    }
+    let deleted = transaction
+        .prepare_cached(
+            "DELETE FROM messages WHERE id IN \
+             (SELECT id FROM messages WHERE account_id = ?1 LIMIT ?2)",
+        )
+        .map_err(sqlite)?
+        .execute(params![
+            id.to_string(),
+            i64::try_from(chunk).unwrap_or(i64::MAX)
+        ])
+        .map_err(sqlite)?;
+    transaction.commit().map_err(sqlite)?;
+    Ok(deleted)
 }
 
 /// Numbers the accounts of `order` 0, 1, 2… in that order.
@@ -716,6 +822,120 @@ mod tests {
         assert_eq!(
             list(&connection, path()).unwrap()[0].display_name.as_str(),
             "Two lines"
+        );
+    }
+
+    #[test]
+    fn an_added_account_receives_at_its_address_and_the_aliases_it_is_given() {
+        let mut connection = database();
+        let mut new = new_account(1);
+        new.address = "First.Last@Example.COM".parse().unwrap();
+        let account = add(&mut connection, path(), new, Timestamp::now(), false).unwrap();
+        assert_eq!(
+            address_keys(&connection, account.id),
+            ["first.last@example.com"]
+        );
+        let aliases: Vec<EmailAddress> = [
+            "Alias@Example.com",
+            "first.last@example.com",
+            "Other@Example.org",
+        ]
+        .iter()
+        .map(|alias| alias.parse().unwrap())
+        .collect();
+        assert_eq!(
+            set_addresses(&mut connection, path(), account.id, &aliases).unwrap(),
+            3
+        );
+        assert_eq!(
+            address_keys(&connection, account.id),
+            [
+                "alias@example.com",
+                "first.last@example.com",
+                "other@example.org"
+            ]
+        );
+        // Setting fewer aliases forgets the others; the account's own address always stays.
+        assert_eq!(
+            set_addresses(&mut connection, path(), account.id, &[]).unwrap(),
+            1
+        );
+        assert_eq!(
+            address_keys(&connection, account.id),
+            ["first.last@example.com"]
+        );
+        let unknown = AccountId::random();
+        assert!(matches!(
+            set_addresses(&mut connection, path(), unknown, &[]).unwrap_err(),
+            StoreError::NotFound { id } if id == unknown
+        ));
+        // Removing the account removes its addresses.
+        remove(&mut connection, path(), account.id).unwrap();
+        assert_eq!(address_keys(&connection, account.id), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_a_hidden_accounts_mail_is_purged_and_in_chunks() {
+        use crate::testing::{add_folders, add_messages, remote_folder, remote_message};
+        let mut connection = database();
+        let account = add(
+            &mut connection,
+            path(),
+            new_account(1),
+            Timestamp::now(),
+            false,
+        )
+        .unwrap();
+        let folder = add_folders(
+            &mut connection,
+            account.id,
+            vec![remote_folder("inbox", my_mail_model::FolderRole::Inbox)],
+        )[0];
+        add_messages(
+            &mut connection,
+            folder,
+            (0..25)
+                .map(|n| remote_message(&format!("m{n}"), n))
+                .collect(),
+        );
+        let messages = |connection: &Connection| -> i64 {
+            connection
+                .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+                .unwrap()
+        };
+        // Visible: nothing is purged.
+        assert_eq!(
+            purge_mail(&mut connection, path(), account.id, 10).unwrap(),
+            0
+        );
+        assert_eq!(messages(&connection), 25);
+        set_removal_pending(&mut connection, path(), account.id, true).unwrap();
+        assert_eq!(
+            purge_mail(&mut connection, path(), account.id, 10).unwrap(),
+            10
+        );
+        assert_eq!(messages(&connection), 15);
+        assert_eq!(
+            purge_mail(&mut connection, path(), account.id, 10).unwrap(),
+            10
+        );
+        assert_eq!(
+            purge_mail(&mut connection, path(), account.id, 10).unwrap(),
+            5
+        );
+        assert_eq!(
+            purge_mail(&mut connection, path(), account.id, 10).unwrap(),
+            0
+        );
+        assert_eq!(messages(&connection), 0);
+        // The folders stay until the account goes.
+        let folders: i64 = connection
+            .query_row("SELECT count(*) FROM folders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(folders, 1);
+        assert_eq!(
+            purge_mail(&mut connection, path(), AccountId::random(), 10).unwrap(),
+            0
         );
     }
 

@@ -46,10 +46,129 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         CHECK ((registration_client_id IS NULL) = (registration_tenant_id IS NULL)),
         CHECK ((kind = 'personal') = (tenant_id = '9188040d-6c67-4c5b-b112-36a304b66dad'))
     ) STRICT;",
+    // 2 (M2): folders, the message list, and where each sync stands. Every row hangs off its
+    // account (`ON DELETE CASCADE`), so finishing an account's removal deletes its folders, its
+    // messages, their recipients and its sync state in the same transaction.
+    //
+    // Our ids are `INTEGER PRIMARY KEY AUTOINCREMENT`: compact keys for the indexes, and never
+    // reused, so an id the interface still holds can never name another message. Enumerations are
+    // small integers (their meaning is in `folders.rs` and `messages.rs`), so the indexes that
+    // carry them stay small. `sync_mark` is the full sync pass that last saw the row (see
+    // `sync.rs`): a pass that ends deletes what it did not see.
+    //
+    // `account_addresses` holds the account's own addresses in ASCII lower case (the address
+    // and any alias the sync learns), which the "To me" filter looks for among `recipients`.
+    // `messages.size` is -1 when the server did not say.
+    //
+    // The indexes serve the list's queries (`list.rs`), each walked in order so a window never
+    // reads more than it shows: by date (carrying the filter columns, so filtering a window reads
+    // the index alone), by conversation (a conversation's newest message, its counts), unread
+    // messages, by sender, by subject, by size, and flagged messages across folders.
+    "CREATE TABLE account_addresses (
+        account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        address_key TEXT NOT NULL CHECK (address_key <> ''),
+        PRIMARY KEY (account_id, address_key)
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO account_addresses (account_id, address_key) SELECT id, lower(address) FROM accounts;
+
+    CREATE TABLE folders (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id       TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        server_id        TEXT    NOT NULL CHECK (length(server_id) BETWEEN 1 AND 1024),
+        parent_server_id TEXT    CHECK (length(parent_server_id) BETWEEN 1 AND 1024),
+        name             TEXT    NOT NULL,
+        role             TEXT    NOT NULL CHECK (role IN ('inbox', 'drafts', 'sent_items',
+                                     'deleted_items', 'junk_email', 'archive', 'regular')),
+        unread_count     INTEGER NOT NULL CHECK (unread_count >= 0),
+        total_count      INTEGER NOT NULL CHECK (total_count >= 0),
+        is_hidden        INTEGER NOT NULL CHECK (is_hidden IN (0, 1)),
+        sync_mark        INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (account_id, server_id)
+    ) STRICT;
+    CREATE UNIQUE INDEX folders_by_role ON folders (account_id, role) WHERE role <> 'regular';
+
+    CREATE TABLE messages (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id        TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        folder_id         INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        server_id         TEXT    NOT NULL CHECK (length(server_id) BETWEEN 1 AND 1024),
+        conversation_id   TEXT    CHECK (length(conversation_id) BETWEEN 1 AND 1024),
+        from_name         TEXT,
+        from_address      TEXT,
+        sender_name       TEXT,
+        sender_address    TEXT,
+        subject           TEXT    NOT NULL,
+        preview           TEXT    NOT NULL,
+        correspondent_key TEXT    NOT NULL,
+        subject_key       TEXT    NOT NULL,
+        received_at       INTEGER NOT NULL,
+        sent_at           INTEGER,
+        is_read           INTEGER NOT NULL CHECK (is_read IN (0, 1)),
+        is_draft          INTEGER NOT NULL CHECK (is_draft IN (0, 1)),
+        flag              INTEGER NOT NULL CHECK (flag IN (0, 1, 2)),
+        importance        INTEGER NOT NULL CHECK (importance IN (0, 1, 2)),
+        has_attachments   INTEGER NOT NULL CHECK (has_attachments IN (0, 1)),
+        meeting           INTEGER CHECK (meeting IN (0, 1, 2)),
+        classification    INTEGER NOT NULL CHECK (classification IN (0, 1)),
+        size              INTEGER NOT NULL CHECK (size >= -1),
+        sync_mark         INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (account_id, server_id),
+        CHECK ((from_name IS NULL) = (from_address IS NULL)),
+        CHECK ((sender_name IS NULL) = (sender_address IS NULL))
+    ) STRICT;
+    CREATE INDEX messages_by_date ON messages (folder_id, received_at, id, conversation_id,
+        is_read, flag, has_attachments, classification);
+    CREATE INDEX messages_by_conversation ON messages (folder_id, conversation_id, received_at, id,
+        is_read, flag, has_attachments, classification);
+    CREATE INDEX messages_unread ON messages (folder_id, received_at, id, conversation_id,
+        classification) WHERE is_read = 0;
+    CREATE INDEX messages_by_correspondent ON messages (folder_id, correspondent_key,
+        received_at DESC, id DESC);
+    CREATE INDEX messages_by_subject ON messages (folder_id, subject_key, received_at DESC,
+        id DESC);
+    CREATE INDEX messages_by_size ON messages (folder_id, size, received_at, id);
+    CREATE INDEX messages_flagged ON messages (received_at, id, folder_id, conversation_id,
+        is_read, has_attachments, classification) WHERE flag = 1;
+
+    CREATE TABLE recipients (
+        message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        kind        INTEGER NOT NULL CHECK (kind IN (0, 1)),
+        position    INTEGER NOT NULL CHECK (position >= 0),
+        name        TEXT    NOT NULL,
+        address     TEXT    NOT NULL,
+        address_key TEXT    NOT NULL,
+        PRIMARY KEY (message_id, kind, position)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE sync_passes (
+        id   INTEGER PRIMARY KEY CHECK (id = 1),
+        last INTEGER NOT NULL CHECK (last >= 0)
+    ) STRICT;
+    INSERT INTO sync_passes (id, last) VALUES (1, 0);
+
+    CREATE TABLE folder_list_sync (
+        account_id  TEXT    NOT NULL PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        cursor_kind TEXT    CHECK (cursor_kind IN ('next', 'done')),
+        cursor      TEXT    CHECK (length(cursor) BETWEEN 1 AND 16384),
+        pass        INTEGER NOT NULL CHECK (pass >= 0),
+        pass_open   INTEGER NOT NULL CHECK (pass_open IN (0, 1)),
+        synced_at   INTEGER,
+        CHECK ((cursor_kind IS NULL) = (cursor IS NULL))
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE message_sync (
+        folder_id   INTEGER NOT NULL PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+        cursor_kind TEXT    CHECK (cursor_kind IN ('next', 'done')),
+        cursor      TEXT    CHECK (length(cursor) BETWEEN 1 AND 16384),
+        pass        INTEGER NOT NULL CHECK (pass >= 0),
+        pass_open   INTEGER NOT NULL CHECK (pass_open IN (0, 1)),
+        synced_at   INTEGER,
+        CHECK ((cursor_kind IS NULL) = (cursor IS NULL))
+    ) STRICT;",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -298,13 +417,81 @@ mod tests {
     }
 
     #[test]
-    fn the_real_migrations_build_the_accounts_table() {
+    fn the_real_migrations_build_every_table() {
         let mut connection = memory();
         assert_eq!(
             migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap(),
             SCHEMA_VERSION
         );
-        assert_eq!(tables(&connection), ["accounts"]);
+        assert_eq!(
+            tables(&connection),
+            [
+                "account_addresses",
+                "accounts",
+                "folder_list_sync",
+                "folders",
+                "message_sync",
+                "messages",
+                "recipients",
+                "sqlite_sequence",
+                "sync_passes"
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_2_keeps_the_accounts_and_files_their_addresses() {
+        let mut connection = memory();
+        migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..1]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
+                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
+                 '11111111-2222-4333-8444-555555555556', 'First.Last@example.com', 'Name', NULL, \
+                 NULL, 7, 0, 1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap(),
+            2
+        );
+        let account: (String, i64, i64) = connection
+            .query_row(
+                "SELECT address, added_at, removal_pending FROM accounts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(account, ("First.Last@example.com".to_owned(), 7, 1));
+        let key: String = connection
+            .query_row("SELECT address_key FROM account_addresses", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(key, "first.last@example.com");
+        let pass: i64 = connection
+            .query_row("SELECT last FROM sync_passes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pass, 0);
+    }
+
+    #[test]
+    fn every_new_table_is_strict() {
+        let mut connection = memory();
+        migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap();
+        let mut statement = connection
+            .prepare("SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite_%'")
+            .unwrap();
+        let tables: Vec<(String, i64)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(tables.len(), 8);
+        for (table, strict) in tables {
+            assert_eq!(strict, 1, "{table} is not STRICT");
+        }
     }
 
     #[test]

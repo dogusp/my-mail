@@ -1,0 +1,41 @@
+{
+  "@odata.context": "{{base}}/$metadata#Collection(message)",
+  "@odata.deltaLink": "{{base}}/me/mailFolders('AAMkAGFAKEinbox0000000AAA%3D')/messages/delta?$deltatoken=FAKEdeltaTOKEN-messages-1",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.message",
+      "@odata.etag": "W/\"CQAAABYAAAAFAKEetag0000003\"",
+      "id": "AAkALgAAFAKEmessage0003AAA=",
+      "lastModifiedDateTime": "2026-12-14T17:40:00Z",
+      "receivedDateTime": "2026-12-14T17:40:00Z",
+      "sentDateTime": "2026-12-14T17:39:41Z",
+      "hasAttachments": false,
+      "subject": "Your weekly summary",
+      "bodyPreview": "",
+      "importance": "low",
+      "parentFolderId": "AAMkAGFAKEinbox0000000AAA=",
+      "conversationId": "AAQkAGFAKEconversation03AAA=",
+      "isRead": true,
+      "isDraft": false,
+      "inferenceClassification": "other",
+      "categories": [],
+      "flag": {
+        "flagStatus": "complete"
+      },
+      "from": {
+        "emailAddress": {
+          "name": "Newsletter",
+          "address": "news@example.com"
+        }
+      },
+      "sender": {
+        "emailAddress": {
+          "name": "Newsletter",
+          "address": "news@example.com"
+        }
+      },
+      "toRecipients": [],
+      "ccRecipients": []
+    }
+  ]
+}

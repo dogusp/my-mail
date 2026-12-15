@@ -1,0 +1,5 @@
+{
+  "@odata.context": "{{base}}/$metadata#Collection(mailFolder)",
+  "@odata.nextLink": "{{base}}/me/mailFolders/delta?$skiptoken=FAKEskipTOKEN-folders-3",
+  "value": []
+}

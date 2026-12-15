@@ -1,0 +1,11 @@
+{
+  "error": {
+    "code": "serviceNotAvailable",
+    "message": "The service is temporarily unavailable.",
+    "innerError": {
+      "date": "2026-12-15T09:58:00",
+      "request-id": "00000000-0000-4000-8000-000000000001",
+      "client-request-id": "00000000-0000-4000-8000-000000000002"
+    }
+  }
+}

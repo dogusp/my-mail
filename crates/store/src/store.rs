@@ -12,15 +12,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use my_mail_model::{Account, AccountId, DisplayName, NewAccount, Timestamp};
+use my_mail_model::{
+    Account, AccountId, DisplayName, EmailAddress, Folder, FolderId, ListView, MessageId,
+    MessageSummary, NewAccount, ServerId, Timestamp,
+};
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
-use crate::{StoreError, accounts, database, paths, schema};
+use crate::folders::{FolderPage, FoldersApplied};
+use crate::list::{AccountCounts, FavouriteCounts, Window, WindowStart};
+use crate::messages::{MessagePage, MessagesApplied};
+use crate::sync::SyncState;
+use crate::{StoreError, accounts, database, folders, list, messages, paths, schema};
 
 /// How many requests may wait for the store's thread before callers wait to send theirs.
 const QUEUE_LENGTH: usize = 64;
+
+/// How many messages of a removed account one transaction deletes (see
+/// [`Store::remove_account`]): about 50 ms of work.
+pub const PURGE_CHUNK: usize = 5000;
 
 /// The name of the store's thread, as debuggers and `top -H` show it.
 const THREAD_NAME: &str = "my-mail-store";
@@ -224,17 +235,232 @@ impl Store {
             .await
     }
 
-    /// Removes the account `id` and returns it as it was, so the caller can remove what is kept
-    /// outside the database for it (its refresh token, filed in the keyring under its
+    /// Removes the account `id` with everything the database keeps for it (folders, messages,
+    /// sync state), and returns it as it was, so the caller can remove what is kept outside the
+    /// database for it (its refresh token, filed in the keyring under its
     /// [`IdentityKey`](my_mail_model::IdentityKey)). The accounts after it move up one place.
+    ///
+    /// The mail of an account whose removal is pending (hidden, as the core removes accounts) is
+    /// deleted first in short transactions of [`PURGE_CHUNK`] messages, so a large mailbox does
+    /// not hold the store, and the other accounts' lists, for seconds. If my-mail stops in
+    /// between, the account is still pending and its removal is finished at the next start.
     ///
     /// # Errors
     ///
     /// [`StoreError::NotFound`] when there is no such account, and the write errors of
     /// [`Store::add_account`].
     pub async fn remove_account(&self, id: AccountId) -> Result<Account, StoreError> {
+        while self
+            .call(move |connection, path| accounts::purge_mail(connection, path, id, PURGE_CHUNK))
+            .await?
+            == PURGE_CHUNK
+        {}
         self.call(move |connection, path| accounts::remove(connection, path, id))
             .await
+    }
+
+    /// Makes the addresses the account `id` receives mail at its own address and `aliases`
+    /// (the addresses the provider lists for the user), and returns how many there are now. The
+    /// "To me" filter looks for these among a message's To and Cc recipients, ignoring ASCII
+    /// case. An account always has its own address, from the moment it is added.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account, and the write errors of
+    /// [`Store::add_account`].
+    pub async fn set_account_addresses(
+        &self,
+        id: AccountId,
+        aliases: Vec<EmailAddress>,
+    ) -> Result<usize, StoreError> {
+        self.call(move |connection, path| accounts::set_addresses(connection, path, id, &aliases))
+            .await
+    }
+
+    /// Every folder of the account `account`, in the order they were first synced; the folder
+    /// pane's order is [`folder_tree`](my_mail_model::folder_tree)'s. An unknown account has
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidRow`] when a stored folder cannot be read, and the errors of
+    /// [`Store::accounts`].
+    pub async fn folders(&self, account: AccountId) -> Result<Vec<Folder>, StoreError> {
+        self.call(move |connection, path| folders::list(connection, path, account))
+            .await
+    }
+
+    /// The folder `id`, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::folders`].
+    pub async fn folder(&self, id: FolderId) -> Result<Option<Folder>, StoreError> {
+        self.call(move |connection, path| folders::get(connection, path, id))
+            .await
+    }
+
+    /// Where the folder sync of `account` stands: the cursor to go on from, and whether a full
+    /// pass is under way. A sync that never ran has the default state (no cursor).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidRow`] when the stored state cannot be read, and the errors of
+    /// [`Store::accounts`].
+    pub async fn folder_sync_state(&self, account: AccountId) -> Result<SyncState, StoreError> {
+        self.call(move |connection, path| folders::sync_state(connection, path, account))
+            .await
+    }
+
+    /// Applies a page of the folder delta of `account` in one transaction, with the cursor it
+    /// ends at: folders are added, changed or removed (with their messages), and when the page
+    /// ends a full pass, the folders the pass did not see are removed too.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account; nothing is changed. The write
+    /// errors of [`Store::add_account`].
+    pub async fn apply_folder_page(
+        &self,
+        account: AccountId,
+        page: FolderPage,
+    ) -> Result<FoldersApplied, StoreError> {
+        self.call(move |connection, path| {
+            folders::apply(connection, path, account, page, Timestamp::now())
+        })
+        .await
+    }
+
+    /// Starts the folder sync of `account` over, as the server asks when its delta link
+    /// expired: the next page starts a full pass, which keeps every folder it sees (with its id
+    /// and its messages) and removes the others when it ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::apply_folder_page`].
+    pub async fn restart_folder_sync(&self, account: AccountId) -> Result<(), StoreError> {
+        self.call(move |connection, path| folders::restart_sync(connection, path, account))
+            .await
+    }
+
+    /// Where the message sync of `folder` stands (see [`Store::folder_sync_state`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::folder_sync_state`].
+    pub async fn message_sync_state(&self, folder: FolderId) -> Result<SyncState, StoreError> {
+        self.call(move |connection, path| messages::sync_state(connection, path, folder))
+            .await
+    }
+
+    /// Which of `server_ids` the account `account` holds, in any folder: the sync engine asks
+    /// before it stores a page, so an update of a message it does not hold is fetched whole
+    /// instead ([`MessageChange::Update`](crate::MessageChange::Update) never stores half a
+    /// message).
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn known_messages(
+        &self,
+        account: AccountId,
+        server_ids: Vec<ServerId>,
+    ) -> Result<Vec<ServerId>, StoreError> {
+        self.call(move |connection, path| messages::known(connection, path, account, &server_ids))
+            .await
+    }
+
+    /// Applies a page of the message delta of `folder` in one transaction, with the cursor it
+    /// ends at: messages are added, changed (and moved here from another folder of the account)
+    /// or removed from the folder, and when the page ends a full pass, the folder's messages the
+    /// pass did not see are removed too.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::FolderNotFound`] when there is no such folder; nothing is changed. The
+    /// write errors of [`Store::add_account`].
+    pub async fn apply_message_page(
+        &self,
+        folder: FolderId,
+        page: MessagePage,
+    ) -> Result<MessagesApplied, StoreError> {
+        self.call(move |connection, path| {
+            messages::apply(connection, path, folder, page, Timestamp::now())
+        })
+        .await
+    }
+
+    /// Starts the message sync of `folder` over (see [`Store::restart_folder_sync`]): messages
+    /// keep their ids, and those the server no longer lists are removed when the pass ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::apply_message_page`].
+    pub async fn restart_message_sync(&self, folder: FolderId) -> Result<(), StoreError> {
+        self.call(move |connection, path| messages::restart_sync(connection, path, folder))
+            .await
+    }
+
+    /// The message `id` as the list shows it, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidRow`] when the stored message cannot be read, and the errors of
+    /// [`Store::accounts`].
+    pub async fn message(&self, id: MessageId) -> Result<Option<MessageSummary>, StoreError> {
+        self.call(move |connection, path| messages::summary(connection, path, id))
+            .await
+    }
+
+    /// How many rows the list `view` has: conversations or messages, as it shows them.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::FolderNotFound`] when the list is a folder that is gone, and the errors of
+    /// [`Store::accounts`].
+    pub async fn list_count(&self, view: ListView) -> Result<u32, StoreError> {
+        self.call(move |connection, path| list::count(connection, path, &view))
+            .await
+    }
+
+    /// A window of the list `view`: at most `limit` rows from `start`, in the list's order, and
+    /// whether rows come before and after them. Reading on from a row
+    /// ([`WindowStart::After`], [`WindowStart::Before`]) costs the same anywhere in the list; an
+    /// offset costs more the deeper it goes, so jumps past the middle are best read with
+    /// [`WindowStart::OffsetFromEnd`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::WindowTooLarge`] when `limit` is over [`MAX_WINDOW`](crate::MAX_WINDOW),
+    /// [`StoreError::RowKeyMismatch`] when `start` is a row of a list sorted another way, and
+    /// the errors of [`Store::list_count`] and [`Store::message`].
+    pub async fn list_window(
+        &self,
+        view: ListView,
+        start: WindowStart,
+        limit: usize,
+    ) -> Result<Window, StoreError> {
+        self.call(move |connection, path| list::window(connection, path, &view, &start, limit))
+            .await
+    }
+
+    /// The counts of every folder of `account` and of the account's collapsed row.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::folders`].
+    pub async fn account_counts(&self, account: AccountId) -> Result<AccountCounts, StoreError> {
+        self.call(move |connection, path| list::account_counts(connection, path, account))
+            .await
+    }
+
+    /// The counts of the favourites: All inboxes, Flagged and Drafts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::folders`].
+    pub async fn favourite_counts(&self) -> Result<FavouriteCounts, StoreError> {
+        self.call(list::favourite_counts).await
     }
 
     /// Closes the database after the requests already sent, for every handle. Requests sent after

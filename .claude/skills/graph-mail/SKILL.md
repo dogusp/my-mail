@@ -15,11 +15,28 @@ MailboxSettings.ReadWrite`. Handle `AADSTS65001` (consent needed) and the admin-
 clear words for the user.
 
 ## Reading
-- Folders: `GET /me/mailFolders/delta`; well-known names (`inbox`, `drafts`, `sentitems`,
-  `deleteditems`, `junkemail`, `archive`) to find system folders, never display names.
-- Messages: `GET /me/mailFolders/{id}/messages/delta` with `$select` of the list fields; follow
-  `@odata.nextLink` to the end, keep `@odata.deltaLink`. An expired or invalid delta link means a
-  full resync of that folder, done without losing local state.
+`crates/graph` (`my-mail-graph`) does all of this; ARCHITECTURE §5 "How the Graph client is built"
+has the reasons and the documentation pages behind them.
+- Folders: `GET /me/mailFolders/delta`, which covers the whole mailbox flattened (build the tree
+  from `parentFolderId`; the top level's parent is `msgfolderroot`). Listing `/me/mailFolders`
+  returns only the root's children. Well-known names (`msgfolderroot`, `inbox`, `drafts`,
+  `sentitems`, `deleteditems`, `junkemail`, `archive`, … 17 in all) find system folders, never
+  display names; a `404` means the mailbox has no such folder.
+- Messages: `GET /me/mailFolders/{id}/messages/delta` with `$select` of the list fields and
+  `$orderby=receivedDateTime desc` (the only order delta supports); follow `@odata.nextLink` to the
+  end, even after an empty page, keep `@odata.deltaLink`. The first round is the whole folder; the
+  only filter is `receivedDateTime ge|gt`, and with it delta returns **at most 5,000 messages**.
+  `meetingMessageType` is not selectable on a message collection; `@odata.type`
+  (`eventMessageRequest`) tells an invitation in the list.
+- Send `Prefer: IdType="ImmutableId"` on message requests: ids then survive moves between folders.
+  Folder ids never change anyway.
+- An updated item comes "with at least the updated properties": never overwrite a stored field the
+  answer left out. `@removed` (`reason` `deleted` or `changed`) is a removal from that folder.
+- An expired or invalid delta link (`410 Gone`, `syncStateNotFound`, `resyncRequired`,
+  `ErrorInvalidSyncStateData`) means a full resync of that folder, done without losing local
+  state.
+- Follow a `nextLink`/`deltaLink` only when it is under the Graph base address: the bearer token
+  must never leave Microsoft Graph.
 - Bodies on demand (`GET /me/messages/{id}?$select=body,...`), raw MIME at `/messages/{id}/$value`.
 - `Prefer: outlook.body-content-type="html"` (or `"text"`) picks the body type.
 
@@ -31,7 +48,12 @@ clear words for the user.
 - Attachments under 3 MB inline; larger through `.../attachments/createUploadSession`.
 
 ## Limits and errors
-- `429`/`503`: wait `Retry-After`, retry with backoff and jitter; keep at most 4 requests in
-  flight per mailbox.
-- `401`: refresh the token once, then ask the user to sign in again.
-- Map Graph error codes to typed errors in the client crate; never show raw JSON to the user.
+- `429`/`503`: wait `Retry-After` (never less), retry with backoff and jitter; keep at most 4
+  requests in flight per mailbox (Outlook's documented limit), and pause the whole mailbox while
+  one answer says to wait. A wait longer than a minute is reported (`ErrorKind::Throttled` with the
+  wait), not sat through.
+- `401`: reject the token, refresh once, send once more; a second `401` asks the user to sign in
+  again.
+- Map Graph error codes to typed errors in the client crate, codes before statuses; never show raw
+  JSON or Microsoft's `message` (it can quote an address), only the codes, the request id and the
+  date.

@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::text::is_default_ignorable;
+use crate::text::clean_line;
 use crate::{AccountId, ClientId, EmailAddress, ObjectId, TenantId, Timestamp};
 
 /// Which kind of Microsoft account this is. Microsoft treats the two differently in sign-in
@@ -106,29 +106,7 @@ impl DisplayName {
     /// Makes `name` safe to show on one line, as described on the type.
     #[must_use]
     pub fn new(name: &str) -> Self {
-        let mut cleaned = String::with_capacity(name.len().min(MAX_DISPLAY_NAME_CHARS * 4));
-        let mut count = 0;
-        let mut pending_space = false;
-        for character in name.chars() {
-            if is_default_ignorable(character) {
-                continue;
-            }
-            if character.is_whitespace() || character.is_control() {
-                pending_space = !cleaned.is_empty();
-                continue;
-            }
-            let needed = 1 + usize::from(pending_space);
-            if count + needed > MAX_DISPLAY_NAME_CHARS {
-                break;
-            }
-            if pending_space {
-                cleaned.push(' ');
-                pending_space = false;
-            }
-            cleaned.push(character);
-            count += needed;
-        }
-        Self(cleaned)
+        Self(clean_line(name, MAX_DISPLAY_NAME_CHARS))
     }
 
     /// The name as text.
@@ -260,6 +238,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::is_default_ignorable;
 
     fn account(display_name: &str) -> Account {
         Account {

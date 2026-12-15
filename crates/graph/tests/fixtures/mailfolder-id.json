@@ -1,0 +1,4 @@
+{
+  "@odata.context": "{{base}}/$metadata#users('FAKE-user-id')/mailFolders(id)/$entity",
+  "id": "{{id}}"
+}

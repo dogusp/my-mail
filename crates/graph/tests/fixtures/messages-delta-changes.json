@@ -1,0 +1,19 @@
+{
+  "@odata.context": "{{base}}/$metadata#Collection(message)",
+  "@odata.deltaLink": "{{base}}/me/mailFolders('AAMkAGFAKEinbox0000000AAA%3D')/messages/delta?$deltatoken=FAKEdeltaTOKEN-messages-2",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.message",
+      "id": "AAkALgAAFAKEmessage0003AAA=",
+      "@removed": {
+        "reason": "deleted"
+      }
+    },
+    {
+      "@odata.type": "#microsoft.graph.message",
+      "@odata.etag": "W/\"CQAAABYAAAAFAKEetag0000004\"",
+      "id": "AAkALgAAFAKEmessage0001AAA=",
+      "isRead": true
+    }
+  ]
+}

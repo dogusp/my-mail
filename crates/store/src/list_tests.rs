@@ -1,0 +1,496 @@
+//! The list's queries against a model: random mailboxes (ties in dates and sort keys,
+//! conversations across folders, flags, Focused and Other, recipients with aliases and odd case, a
+//! account whose removal is pending) and random views; every count, every window from every kind
+//! of start, and every conversation's summary must be what a plain reading of the rules gives.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
+use my_mail_model::{
+    AccountId, ClaimedAddress, Classification, ConversationSummary, DisplayName, EmailAddress,
+    FlagStatus, FolderId, FolderRole, Grouping, Importance, ListFilter, ListScope, ListView,
+    Mailbox, MessageId, RemoteMessage, SortBy, Subject,
+};
+use proptest::prelude::*;
+use rusqlite::Connection;
+
+use super::*;
+use crate::accounts;
+use crate::testing::{self, add_account, add_folders, database, path, remote_folder};
+
+/// The folders of the made-up mailboxes: (account index, server id, role).
+const FOLDERS: &[(usize, &str, FolderRole)] = &[
+    (0, "inbox", FolderRole::Inbox),
+    (0, "archive", FolderRole::Regular),
+    (0, "drafts", FolderRole::Drafts),
+    (0, "deleted", FolderRole::DeletedItems),
+    (1, "inbox", FolderRole::Inbox),
+    (1, "junk", FolderRole::JunkEmail),
+    (1, "sent", FolderRole::SentItems),
+    (1, "drafts", FolderRole::Drafts),
+    // The third account's removal is pending: no favourite shows it.
+    (2, "inbox", FolderRole::Inbox),
+];
+
+/// People who write and receive: some share a sort key ("ann" and "Ann"), one has no name.
+const PEOPLE: &[(&str, &str)] = &[
+    ("Ann", "ann@example.com"),
+    ("ann", "ann.other@example.com"),
+    ("Bob", "bob@example.com"),
+    ("", "nameless@example.com"),
+    ("User One", "user1@example.com"),
+    ("Alias", "ALIAS1@example.COM"),
+    ("User Two", "user2@example.com"),
+];
+
+const SUBJECTS: &[&str] = &["Plans", "Re: Plans", "budget", "FW: Budget", "", "Zebra"];
+
+#[derive(Debug, Clone)]
+struct Spec {
+    folder: usize,
+    received_at: i64,
+    conversation: Option<u8>,
+    from: Option<usize>,
+    to: Vec<usize>,
+    cc: Vec<usize>,
+    subject: usize,
+    read: bool,
+    flag: u8,
+    importance: u8,
+    has_attachments: bool,
+    other: bool,
+    size: Option<u64>,
+}
+
+fn spec() -> impl Strategy<Value = Spec> {
+    let who = (
+        0..FOLDERS.len(),
+        0_i64..12,
+        proptest::option::weighted(0.8, 0_u8..5),
+        proptest::option::weighted(0.9, 0..PEOPLE.len()),
+        proptest::collection::vec(0..PEOPLE.len(), 0..3),
+        proptest::collection::vec(0..PEOPLE.len(), 0..2),
+    );
+    let what = (
+        0..SUBJECTS.len(),
+        any::<bool>(),
+        0_u8..3,
+        0_u8..3,
+        any::<bool>(),
+        any::<bool>(),
+        proptest::option::weighted(0.8, 0_u64..4),
+    );
+    (who, what).prop_map(
+        |(
+            (folder, received_at, conversation, from, to, cc),
+            (subject, read, flag, importance, has_attachments, other, size),
+        )| Spec {
+            folder,
+            received_at,
+            conversation,
+            from,
+            to,
+            cc,
+            subject,
+            read,
+            flag,
+            importance,
+            has_attachments,
+            other,
+            size,
+        },
+    )
+}
+
+fn mailbox(index: usize) -> Mailbox {
+    Mailbox {
+        name: DisplayName::new(PEOPLE[index].0),
+        address: ClaimedAddress::new(PEOPLE[index].1),
+    }
+}
+
+fn remote(number: usize, spec: &Spec) -> RemoteMessage {
+    let mut message = testing::remote_message(&format!("m{number}"), spec.received_at);
+    message.conversation = spec
+        .conversation
+        .map(|conversation| format!("c{conversation}").parse().unwrap());
+    message.from = spec.from.map(mailbox);
+    message.to = spec.to.iter().copied().map(mailbox).collect();
+    message.cc = spec.cc.iter().copied().map(mailbox).collect();
+    message.subject = Subject::new(SUBJECTS[spec.subject]);
+    message.read = spec.read;
+    message.flag = [
+        FlagStatus::NotFlagged,
+        FlagStatus::Flagged,
+        FlagStatus::Complete,
+    ][usize::from(spec.flag)];
+    message.importance =
+        [Importance::Low, Importance::Normal, Importance::High][usize::from(spec.importance)];
+    message.has_attachments = spec.has_attachments;
+    message.classification = if spec.other {
+        Classification::Other
+    } else {
+        Classification::Focused
+    };
+    message.size = spec.size;
+    message
+}
+
+/// A message as the model knows it.
+#[derive(Debug, Clone)]
+struct Held {
+    id: MessageId,
+    folder: usize,
+    message: RemoteMessage,
+}
+
+struct World {
+    connection: Connection,
+    folders: Vec<FolderId>,
+    accounts: Vec<AccountId>,
+    /// Each account's addresses in comparison form.
+    addresses: Vec<Vec<String>>,
+    held: Vec<Held>,
+}
+
+fn world(specs: &[Spec]) -> World {
+    let mut connection = database();
+    let accounts: Vec<_> = (1..=3)
+        .map(|number| add_account(&mut connection, number).id)
+        .collect();
+    accounts::set_removal_pending(&mut connection, path(), accounts[2], true).unwrap();
+    let alias: EmailAddress = "Alias1@Example.com".parse().unwrap();
+    accounts::set_addresses(&mut connection, path(), accounts[0], &[alias]).unwrap();
+    let addresses = vec![
+        vec![
+            "user1@example.com".to_owned(),
+            "alias1@example.com".to_owned(),
+        ],
+        vec!["user2@example.com".to_owned()],
+        vec!["user3@example.com".to_owned()],
+    ];
+    let mut folders = Vec::new();
+    for (account, server_id, role) in FOLDERS {
+        let ids = add_folders(
+            &mut connection,
+            accounts[*account],
+            vec![remote_folder(server_id, *role)],
+        );
+        folders.extend(ids);
+    }
+    let mut held = Vec::new();
+    for (number, spec) in specs.iter().enumerate() {
+        let message = remote(number, spec);
+        let applied =
+            testing::add_messages(&mut connection, folders[spec.folder], vec![message.clone()]);
+        held.push(Held {
+            id: applied.added[0],
+            folder: spec.folder,
+            message,
+        });
+    }
+    World {
+        connection,
+        folders,
+        accounts,
+        addresses,
+        held,
+    }
+}
+
+fn account_of(folder: usize) -> usize {
+    FOLDERS[folder].0
+}
+
+fn role_of(folder: usize) -> FolderRole {
+    FOLDERS[folder].2
+}
+
+fn in_scope(world: &World, held: &Held, scope: ListScope) -> bool {
+    let visible = account_of(held.folder) != 2;
+    match scope {
+        ListScope::Folder(folder) => world.folders[held.folder] == folder,
+        ListScope::AllInboxes => visible && role_of(held.folder) == FolderRole::Inbox,
+        ListScope::Drafts => visible && role_of(held.folder) == FolderRole::Drafts,
+        ListScope::Flagged => {
+            visible
+                && held.message.flag == FlagStatus::Flagged
+                && !matches!(
+                    role_of(held.folder),
+                    FolderRole::DeletedItems | FolderRole::JunkEmail
+                )
+        }
+    }
+}
+
+fn selected(world: &World, held: &Held, view: &ListView) -> bool {
+    let message = &held.message;
+    if view
+        .focus
+        .is_some_and(|focus| message.classification != focus)
+    {
+        return false;
+    }
+    match view.filter {
+        ListFilter::All => true,
+        ListFilter::Unread => !message.read,
+        ListFilter::Flagged => message.flag == FlagStatus::Flagged,
+        ListFilter::HasFiles => message.has_attachments,
+        ListFilter::ToMe => message.to.iter().chain(&message.cc).any(|mailbox| {
+            world.addresses[account_of(held.folder)].contains(&mailbox.address.key())
+        }),
+    }
+}
+
+fn correspondent(held: &Held) -> String {
+    let message = &held.message;
+    let shown = if matches!(
+        role_of(held.folder),
+        FolderRole::SentItems | FolderRole::Drafts
+    ) {
+        message.to.first()
+    } else {
+        message.from.as_ref().or(message.sender.as_ref())
+    };
+    shown.map(Mailbox::sort_key).unwrap_or_default()
+}
+
+fn natural(left: &Held, right: &Held, sort: SortBy) -> Ordering {
+    let newest = (right.message.received_at, right.id).cmp(&(left.message.received_at, left.id));
+    match sort {
+        SortBy::Date => newest,
+        SortBy::From => correspondent(left).cmp(&correspondent(right)).then(newest),
+        SortBy::Subject => left
+            .message
+            .subject
+            .sort_key()
+            .cmp(&right.message.subject.sort_key())
+            .then(newest),
+        SortBy::Size => {
+            let size = |held: &Held| {
+                held.message
+                    .size
+                    .map_or(-1, |size| i64::try_from(size).unwrap())
+            };
+            size(right).cmp(&size(left)).then(newest)
+        }
+    }
+}
+
+/// The rows of `view` by the rules, as message ids, in order.
+fn expected<'w>(world: &'w World, view: &ListView) -> Vec<&'w Held> {
+    let chosen: Vec<&'w Held> = world
+        .held
+        .iter()
+        .filter(|held| in_scope(world, held, view.scope) && selected(world, held, view))
+        .collect();
+    let mut rows: Vec<&'w Held> = if view.groups_conversations() {
+        chosen
+            .iter()
+            .copied()
+            .filter(|held| {
+                !chosen.iter().any(|other| {
+                    other.folder == held.folder
+                        && other.message.conversation.is_some()
+                        && other.message.conversation == held.message.conversation
+                        && (other.message.received_at, other.id)
+                            > (held.message.received_at, held.id)
+                })
+            })
+            .collect()
+    } else {
+        chosen
+    };
+    rows.sort_by(|left, right| natural(left, right, view.sort));
+    if view.reversed {
+        rows.reverse();
+    }
+    rows
+}
+
+/// What the row of `head` should say about its conversation.
+fn expected_conversation(world: &World, view: &ListView, head: &Held) -> ConversationSummary {
+    let members: Vec<&Held> = match &head.message.conversation {
+        None => vec![head],
+        Some(conversation) => {
+            let mut members: Vec<&Held> = world
+                .held
+                .iter()
+                .filter(|held| {
+                    held.folder == head.folder
+                        && held.message.conversation.as_ref() == Some(conversation)
+                        && selected(world, held, view)
+                })
+                .collect();
+            members.sort_by(|left, right| natural(left, right, SortBy::Date));
+            members
+        }
+    };
+    let mut seen = HashSet::new();
+    let participants = members
+        .iter()
+        .filter_map(|held| held.message.from.clone())
+        .filter(|from| {
+            seen.insert(if from.address.is_empty() {
+                from.name.as_str().to_lowercase()
+            } else {
+                from.address.key()
+            })
+        })
+        .take(CONVERSATION_PARTICIPANTS)
+        .collect();
+    ConversationSummary {
+        count: u32::try_from(members.len()).unwrap(),
+        unread: u32::try_from(members.iter().filter(|held| !held.message.read).count()).unwrap(),
+        participants,
+        flagged: members
+            .iter()
+            .any(|held| held.message.flag == FlagStatus::Flagged),
+        has_attachments: members.iter().any(|held| held.message.has_attachments),
+        high_importance: members
+            .iter()
+            .any(|held| held.message.importance == Importance::High),
+    }
+}
+
+fn view_strategy() -> impl Strategy<Value = (usize, u8, u8, Option<bool>, u8, bool, bool)> {
+    (
+        0..FOLDERS.len() + 3,
+        0_u8..5,
+        0_u8..4,
+        proptest::option::of(any::<bool>()),
+        0_u8..4,
+        any::<bool>(),
+        any::<bool>(),
+    )
+}
+
+fn make_view(world: &World, choice: (usize, u8, u8, Option<bool>, u8, bool, bool)) -> ListView {
+    let (scope, filter, _, focus, sort, reversed, grouped) = choice;
+    let scope = match scope.checked_sub(FOLDERS.len()) {
+        None => ListScope::Folder(world.folders[scope]),
+        Some(0) => ListScope::AllInboxes,
+        Some(1) => ListScope::Flagged,
+        Some(_) => ListScope::Drafts,
+    };
+    ListView {
+        scope,
+        filter: [
+            ListFilter::All,
+            ListFilter::Unread,
+            ListFilter::Flagged,
+            ListFilter::ToMe,
+            ListFilter::HasFiles,
+        ][usize::from(filter)],
+        focus: focus.map(|other| {
+            if other {
+                Classification::Other
+            } else {
+                Classification::Focused
+            }
+        }),
+        sort: [SortBy::Date, SortBy::From, SortBy::Subject, SortBy::Size][usize::from(sort)],
+        reversed,
+        grouping: if grouped {
+            Grouping::Conversations
+        } else {
+            Grouping::Messages
+        },
+    }
+}
+
+fn ids(window: &Window) -> Vec<MessageId> {
+    window.rows.iter().map(|row| row.message.id).collect()
+}
+
+fn read(world: &mut World, view: &ListView, start: &WindowStart, limit: usize) -> Window {
+    window(&mut world.connection, path(), view, start, limit).unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn every_list_matches_the_rules(
+        specs in proptest::collection::vec(spec(), 0..40),
+        choices in proptest::collection::vec(view_strategy(), 1..6),
+        limit in 1_usize..6,
+        offset in 0_u32..12,
+    ) {
+        let mut world = world(&specs);
+        for choice in choices {
+            let view = make_view(&world, choice);
+            let want: Vec<MessageId> = expected(&world, &view).iter().map(|held| held.id).collect();
+            prop_assert_eq!(
+                count(&world.connection, path(), &view).unwrap(),
+                u32::try_from(want.len()).unwrap(),
+                "count of {:?}", view
+            );
+
+            // Forwards from the top, row after row.
+            let mut seen = Vec::new();
+            let mut window = read(&mut world, &view, &WindowStart::Offset(0), limit);
+            prop_assert!(!window.more_before);
+            loop {
+                prop_assert!(window.rows.len() <= limit);
+                seen.extend(ids(&window));
+                if !window.more_after {
+                    break;
+                }
+                prop_assert_eq!(window.rows.len(), limit);
+                let last = window.rows.last().unwrap().key.clone();
+                window = read(&mut world, &view, &WindowStart::After(last), limit);
+                prop_assert!(window.more_before);
+            }
+            prop_assert_eq!(&seen, &want, "forwards through {:?}", view);
+
+            // Backwards from the bottom.
+            let mut seen = Vec::new();
+            let mut window = read(&mut world, &view, &WindowStart::OffsetFromEnd(0), limit);
+            prop_assert!(!window.more_after);
+            loop {
+                let mut part = ids(&window);
+                part.extend(seen);
+                seen = part;
+                if !window.more_before {
+                    break;
+                }
+                let first = window.rows.first().unwrap().key.clone();
+                window = read(&mut world, &view, &WindowStart::Before(first), limit);
+                prop_assert!(window.more_after);
+            }
+            prop_assert_eq!(&seen, &want, "backwards through {:?}", view);
+
+            // Jumps from either end.
+            let at = usize::try_from(offset).unwrap();
+            let window = read(&mut world, &view, &WindowStart::Offset(offset), limit);
+            let slice: Vec<MessageId> = want.iter().copied().skip(at).take(limit).collect();
+            prop_assert_eq!(ids(&window), slice);
+            prop_assert_eq!(window.more_before, offset > 0);
+            prop_assert_eq!(window.more_after, want.len() > at + limit);
+            let window = read(&mut world, &view, &WindowStart::OffsetFromEnd(offset), limit);
+            let end = want.len().saturating_sub(at);
+            let slice: Vec<MessageId> = want[end.saturating_sub(limit)..end].to_vec();
+            prop_assert_eq!(ids(&window), slice);
+            prop_assert_eq!(window.more_after, offset > 0);
+            prop_assert_eq!(window.more_before, end > limit);
+
+            // What each row says.
+            let all = read(&mut world, &view, &WindowStart::Offset(0), MAX_WINDOW);
+            let heads = expected(&world, &view);
+            for (row, head) in all.rows.iter().zip(heads) {
+                prop_assert_eq!(row.key.sort(), view.sort);
+                prop_assert_eq!(row.key.message(), Some(head.id));
+                prop_assert_eq!(&row.message.subject, &head.message.subject);
+                prop_assert_eq!(row.message.folder, world.folders[head.folder]);
+                prop_assert_eq!(row.message.account, world.accounts[account_of(head.folder)]);
+                if view.groups_conversations() {
+                    let conversation = row.conversation.clone().unwrap();
+                    prop_assert_eq!(conversation, expected_conversation(&world, &view, head));
+                } else {
+                    prop_assert!(row.conversation.is_none());
+                }
+            }
+        }
+    }
+}

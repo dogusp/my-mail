@@ -43,3 +43,24 @@ path = "fuzz_targets/display_name.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "server_id"
+path = "fuzz_targets/server_id.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message_text"
+path = "fuzz_targets/message_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "folder_tree"
+path = "fuzz_targets/folder_tree.rs"
+test = false
+doc = false
+bench = false

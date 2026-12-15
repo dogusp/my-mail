@@ -118,6 +118,12 @@ cargo test --workspace
 | `crates/core` unit tests in `src/accounts/network.rs` | the `NetworkMonitor` portal: a fake portal on a private `dbus-daemon` read, followed, old (availability only), absent, and gone with its bus |
 | `crates/core/tests/accounts.rs` | accounts through a whole core: `gnome-keyring-daemon` and fake `OpenURI` and `NetworkMonitor` portals on a private `dbus-daemon`, a fake identity platform, the store in the test's folder; a crash in the Undo window (a child process that aborts) finished at the next start; a sign-in offline started again when the network monitor says the network is back. Needs the `dbus-daemon` and `gnome-keyring` packages |
 | `crates/core/tests/start_failures.rs` | starting the core with no file descriptors or no threads left (child processes limited with `prlimit`): a `CoreError::Runtime`, never a panic |
+| `crates/mail-model` unit tests | the model's types: ids and delta links (limits, visible ASCII, `Debug` showing a link's length only), the text cleaners (one line, invisible characters, limits), subjects' `Re:`/`Fw:` markers in 17 languages, the folder tree (roles first, names, cycles and unknown parents, a 50 000-deep chain), list views; property tests of every parser and cleaner |
+| `crates/store` unit tests | migrations (every table `STRICT`, migration 2 keeping the accounts and filing their addresses), the sync state and its passes, folders and messages read back (values my-mail never writes are `InvalidRow`, stored text cleaned again), the account purge in chunks; the list's query plans (`EXPLAIN QUERY PLAN` of every view and start: no temporary B-tree, seeks for keys, one index for whole-list counts); a property test of random mailboxes (three accounts, one pending removal, aliases, ties) where every count, window, key walk in both directions and conversation summary must match a model written in Rust |
+| `crates/store/tests/sync.rs`, `list.rs` | the store's API: folder pages (added, renamed, moved under another parent, removed, roles taken over), message pages (changed, moved between folders keeping their id, removed only from their folder, 1000 recipients of each kind, every field), full passes deleting what they did not see after a restart, an account's removal taking every row with it (more than one purge chunk); counts from the server until a folder is synced, favourites without a pending account, Focused and Other, "To me" with aliases, reading on from a deleted row, the errors of windows and unknown folders |
+| `crates/store/tests/crash.rs` | a child process syncs mail, marks a removal pending, starts a full pass and aborts; the parent finds the account hidden, resumes the pass where it stopped and finishes the removal |
+| `crates/graph` unit tests | Microsoft Graph's answers read field by field: folders and messages (every field, `null`, left out, wrong forms, text cleaned and cut, `Debug` without names, subjects or addresses), delta frames and links, error bodies and the code table, `Retry-After`, back-off and jitter, the mailbox limiter (paused time), the endpoint and link checks, Graph's dates; property tests of the date parser and the one-line cleaner |
+| `crates/graph/tests/folders.rs`, `messages.rs`, `requests.rs` | the client against a fake Microsoft Graph (`wiremock`) answering with Graph's response shapes (synthetic fixtures in `tests/fixtures/`, `example.com` only): whole folder rounds over several pages (an empty one among them), the next round's changes and removals from a stored link, well-known folders, the list's `$select`, order, window and `Prefer` headers, expired delta links (`410`, `syncStateNotFound`, `ErrorInvalidSyncStateData`), links outside Graph never followed, answers too large or not a page; the `401` contract, throttling (`Retry-After` obeyed, too long a wait reported, the whole mailbox paused), back-off and its end, refusals not retried, never more than four requests at once, offline and timeouts |
 | `app` unit tests | the command line, the event dispatcher, the bridge's view of the core's status |
 | `app/tests/qml.rs` | `qmltestrunner` on `app/qml/tests/` with `QT_QPA_PLATFORM=offscreen`, and `qmllint` on the module. **Any QML warning fails it.** |
 | `app/tests/accounts.rs` | the built binary (with the `test-endpoints` feature) end to end, typed on with the keyboard only (XTEST) on an X server of its own (`Xvfb`, or a rootful `Xwayland` inside `kwin_wayland --virtual`): `gnome-keyring-daemon` and a fake `OpenURI` portal (it plays the browser) on a private `dbus-daemon`, a fake identity platform, `XDG_DATA_HOME` and `HOME` in the test's folder. A full sign-in from first start (the portal gets `x11:<window>`), adding the same account again, Cancel (the loopback listener closes), a locked keyring then Continue, Delete then Undo, Delete then the toast's time running out (the row and the keyring item are deleted), and a restart keeping the list and its order. It follows the app's debug log (`sign-in shown`, `accounts shown`, `focus moved`, …) and reads the keyring and the database directly |
@@ -127,6 +133,19 @@ Property tests (`proptest`) run inside these with 256 cases each; `PROPTEST_CASE
 --workspace` runs more. A failing case is saved under `proptest-regressions/` next to the crate and
 replayed first on every later run; those files are committed. The tests also use `kill` and
 `prlimit` (util-linux), which every Linux system has.
+
+Fuzz targets are not part of `cargo test`: they need the nightly toolchain and live in their own
+crates outside the workspace. `crates/graph/fuzz` has `delta_page`, `delta_item`,
+`service_error`, `retry_after` and `timestamp` (Graph's answers as any bytes never panic and keep
+every promise of the records); `crates/mail-model/fuzz` has `guid`, `email_address`, `display_name`,
+`server_id` (ids and delta links), `message_text` (subjects, previews, folder names, claimed
+addresses and their sort keys) and `folder_tree` (any parent graph, cycles included). Run one
+from its crate with `cargo +nightly fuzz run <target> -- -max_total_time=120`.
+
+The message list's benchmark is not part of `cargo test` either: `cargo bench -p my-mail-store
+--bench list` writes 170 050 synthetic messages (an Inbox of 100 000) and prints the median, 95th
+percentile and slowest time of counts, windows, scrolling the whole Inbox, jumps, the folder
+pane's counts and removing the account (ARCHITECTURE §6 has the numbers).
 
 The QML tests run against the real `MyMail` module with a stand-in for the Rust `Session`
 (`app/qml/tests/mock/Session.qml`); a test checks that the stand-in has exactly the real one's
@@ -180,6 +199,7 @@ asks for it, run `live-sign-in` again. To remove one, delete its item in your pa
 MY_MAIL_LIVE=1 cargo test --workspace -- --ignored
 MY_MAIL_LIVE=1 cargo test -p my-mail-auth --test live -- --ignored    # sign-in only
 MY_MAIL_LIVE=1 cargo test -p my-mail-core --lib live -- --ignored      # the core's accounts only
+MY_MAIL_LIVE=1 cargo test -p my-mail-graph --test live -- --ignored    # Microsoft Graph only
 ```
 
 | Test | Needs | Checks |
@@ -189,6 +209,8 @@ MY_MAIL_LIVE=1 cargo test -p my-mail-core --lib live -- --ignored      # the cor
 | `live_refresh_work`, `live_refresh_personal` | `live-sign-in work` / `personal` | the refresh, the access token on Graph (`/me`), the cached token reused, the rotated refresh token saved back, and the *old* refresh token still accepted after the rotation (what keeps an account signed in when a save fails) |
 | `live_core_refresh_work`, `live_core_refresh_personal` | `live-sign-in work` / `personal` | the core's account manager over a temporary database holding the slot's account: its token service refreshes once for four callers, the token works on Graph (`/me`), and the rotated refresh token is saved back to the slot |
 | `live_core_a_refused_refresh_token_needs_a_new_sign_in` | the internet | Microsoft's real refusal of an unknown refresh token marks the account "needs sign-in again" and the list says so |
+| `live_folders_work`, `live_folders_personal` | `live-sign-in work` / `personal` | every documented well-known folder asked for (the ones a mail client needs must exist; the others are reported); a whole folder round whose every folder's parent is the root or another folder of the round; a folder the test makes two levels under the Inbox (and a hidden one) reaching the next rounds with the right parents, its deletion reaching them too; a made-up delta token read as "delta expired". Leftovers of a crashed run (folders named `my-mail live test …` under the Inbox) are deleted first |
+| `live_messages_work`, `live_messages_personal` | `live-sign-in work` / `personal` | the Inbox's first page (every field present, newest first); a draft the test makes read through a whole round of Drafts (subject, draft, recipient, no sent time), a flag set elsewhere arriving in the next round, the draft's deletion arriving as a removal, then the draft deleted for good; a made-up delta token read as "delta expired". Leftover test drafts are deleted first |
 
 A test whose credential is missing fails with "no work live-test credential: run `cargo run -p
 my-mail-auth --example live-sign-in -- work` first". Nothing the live tests or `live-sign-in` print
@@ -220,6 +242,11 @@ comment together. The workflow token can only read the repository.
 licences must be on its list (each compatible with GPL-3.0-or-later; a new one is added only after
 reading it); crates come from crates.io only; duplicate versions are reported, not fatal. Run it
 locally after changing dependencies (`cargo install --locked cargo-deny`).
+
+MPL-2.0 was added on 2026-12-15 for `cssparser`, `cssparser-macros` and `dtoa-short` (Servo's CSS
+tokenizer, used by `ammonia` and by `crates/sanitize` directly). MPL-2.0 is a file-level copyleft
+licence that names the GNU GPL as a "Secondary License" (section 3.3), so MPL-2.0 files can be
+combined with a GPL-3.0-or-later program; they keep their own licence inside it.
 
 To run what the Clippy and tests job runs, in the same image and as a user other than root, on a
 copy of the working tree (from the repository root):

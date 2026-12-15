@@ -4,8 +4,10 @@
 //! them. Some still change what is drawn around them: the bidirectional formatting characters
 //! reorder text, so `moc.elpmaxe@` can be made to read as `example.com`, and the zero-width
 //! characters make two different texts look alike. Untrusted text that names someone (an address,
-//! an account) must not carry them. This module is the one place that knows which they are; the
-//! address parser refuses them and sign-in reuses the same test.
+//! an account, a sender) or says what a message is (a subject, a preview, a folder's name) must
+//! not carry them. This module is the one place that knows which they are; the address parser
+//! refuses them, sign-in reuses the same test, and [`clean_line`] removes them from every text a
+//! server sends that is shown on one line.
 
 /// Whether `character` is one of Unicode's bidirectional formatting characters: the marks
 /// (U+061C, U+200E, U+200F), embeddings and overrides (U+202A to U+202E) and isolates (U+2066 to
@@ -45,6 +47,38 @@ pub const fn is_default_ignorable(character: char) -> bool {
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0FFF}'
     )
+}
+
+/// Makes untrusted `text` safe to show on one line, at most `max_chars` characters long.
+///
+/// Invisible characters ([`is_default_ignorable`]) are removed; control characters and every kind
+/// of whitespace (line and paragraph separators, tabs, no-break spaces) become one space, runs of
+/// them collapse to one, and none is left at either end; the result is cut at a character boundary
+/// so it holds at most `max_chars` characters. Cleaning a cleaned text changes nothing.
+pub(crate) fn clean_line(text: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(text.len().min(max_chars.saturating_mul(4)));
+    let mut count = 0;
+    let mut pending_space = false;
+    for character in text.chars() {
+        if is_default_ignorable(character) {
+            continue;
+        }
+        if character.is_whitespace() || character.is_control() {
+            pending_space = !cleaned.is_empty();
+            continue;
+        }
+        let needed = 1 + usize::from(pending_space);
+        if count + needed > max_chars {
+            break;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(character);
+        count += needed;
+    }
+    cleaned
 }
 
 #[cfg(test)]
@@ -152,7 +186,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lines_are_cleaned_and_cut() {
+        assert_eq!(clean_line("  a \n\t b\u{2028}c  ", 10), "a b c");
+        assert_eq!(clean_line("a\u{202E}b\u{200B}c", 10), "abc");
+        assert_eq!(clean_line("\u{0}\u{7F}x\u{85}y", 10), "x y");
+        assert_eq!(clean_line("abcdef", 3), "abc");
+        // A space that would be the last character goes with what follows it.
+        assert_eq!(clean_line("ab cd", 3), "ab");
+        assert_eq!(clean_line("ééé", 2), "éé");
+        assert_eq!(clean_line("anything", 0), "");
+        assert_eq!(clean_line("", 5), "");
+    }
+
     proptest! {
+        #[test]
+        fn a_clean_line_is_one_trimmed_line(text in any::<String>(), max in 0_usize..64) {
+            let cleaned = clean_line(&text, max);
+            prop_assert!(cleaned.chars().count() <= max);
+            prop_assert!(!cleaned.chars().any(|c| c.is_control() || is_default_ignorable(c)));
+            prop_assert!(!cleaned.chars().any(|c| c.is_whitespace() && c != ' '));
+            prop_assert!(!cleaned.contains("  "));
+            prop_assert_eq!(cleaned.trim(), cleaned.as_str());
+            prop_assert_eq!(clean_line(&cleaned, max), cleaned.clone());
+        }
+
         #[test]
         fn every_bidi_control_is_default_ignorable(character in any::<char>()) {
             if is_bidi_control(character) {

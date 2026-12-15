@@ -1,0 +1,1108 @@
+//! The message list's queries: counting a [`ListView`] and reading it in windows, and the counts
+//! the folder pane shows; on the store's thread.
+//!
+//! **Windows, not folders.** The list model holds the rows the view shows plus a margin and asks
+//! for more as the user scrolls (ARCHITECTURE §4). A window starts at an offset from either end
+//! (a jump: the scroll bar dragged, Home, End) or right after or before a row already shown
+//! (scrolling on). The second is the common case and the cheap one: a [`RowKey`] is the row's
+//! place in the list's order, and the next window is a seek in an index to that place followed
+//! by reading `limit` rows (keyset pagination), whatever the distance from the top. An offset has
+//! to step over every row before it, so it costs more the deeper it goes; offsets from the end
+//! read the list backwards, so no jump steps over more than half the list.
+//!
+//! **One query per window, every index walked in order.** A list over several folders (All
+//! inboxes, Drafts) is one `SELECT` per folder joined with `UNION ALL` under one `ORDER BY`:
+//! SQLite merges the folders' ordered streams and stops at the limit, instead of sorting them.
+//! Filters and Focused/Other are columns of the date index, so filtering a window reads that
+//! index alone. The tests check each query's plan (`EXPLAIN QUERY PLAN`): no list query sorts in
+//! a temporary B-tree.
+//!
+//! **Conversations.** A conversation's row is its newest message among those the list holds
+//! (after the filter and Focused/Other): a message is a row when no newer message of its
+//! conversation is in the same folder and matches the same filter, which the conversation index
+//! answers with one seek. Counts, participants and marks are read for the rows of a window only.
+//! A message without a conversation id is a conversation of its own.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::Path;
+
+use my_mail_model::{
+    CONVERSATION_PARTICIPANTS, ClaimedAddress, ConversationSummary, DisplayName, Folder, FolderId,
+    FolderRole, ListFilter, ListScope, ListView, Mailbox, MessageId, MessageSummary, SortBy,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, params_from_iter};
+
+use crate::StoreError;
+use crate::messages::{self, classification_to_column};
+use crate::{folders, sync};
+
+/// The most rows one window holds.
+pub const MAX_WINDOW: usize = 1000;
+
+/// How many of a conversation's newest messages are read to name its participants.
+const PARTICIPANT_SCAN: i64 = 200;
+
+/// Where a window of the list starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowStart {
+    /// After skipping this many rows from the top.
+    Offset(u32),
+    /// Ending this many rows before the bottom: `OffsetFromEnd(0)` is the last rows. The rows
+    /// still come in the list's order.
+    OffsetFromEnd(u32),
+    /// Right after this row, which was read from the same list.
+    After(RowKey),
+    /// Right before this row, which was read from the same list.
+    Before(RowKey),
+}
+
+/// What a row is sorted by besides its date.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SortValue {
+    None,
+    Text(String),
+    Integer(i64),
+}
+
+/// A row's place in its list: what the list is sorted by, its date and its id. Rows are read on
+/// from it with [`WindowStart::After`] and [`WindowStart::Before`]; it stays valid when rows
+/// before or after it change, and even when its own message is gone (the window starts where it
+/// was).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct RowKey {
+    sort: SortBy,
+    value: SortValue,
+    received_at: i64,
+    id: i64,
+}
+
+impl RowKey {
+    /// What the list the row was read from is sorted by.
+    #[must_use]
+    pub fn sort(&self) -> SortBy {
+        self.sort
+    }
+
+    /// The row's message (a conversation's newest one).
+    #[must_use]
+    pub fn message(&self) -> Option<MessageId> {
+        MessageId::from_raw(self.id)
+    }
+}
+
+impl fmt::Debug for RowKey {
+    /// Without the sender or subject the key may hold.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RowKey")
+            .field("sort", &self.sort)
+            .field("received_at", &self.received_at)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One row of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRow {
+    /// Its place in the list.
+    pub key: RowKey,
+    /// Its message: in a list of conversations, the conversation's newest message the list holds.
+    pub message: MessageSummary,
+    /// In a list of conversations, what the conversation's other messages add; `None` in a list
+    /// of messages.
+    pub conversation: Option<ConversationSummary>,
+}
+
+/// A window of the list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Window {
+    /// The rows, in the list's order.
+    pub rows: Vec<ListRow>,
+    /// Whether rows come before the first one.
+    pub more_before: bool,
+    /// Whether rows come after the last one.
+    pub more_after: bool,
+}
+
+/// A folder's counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderCounts {
+    /// The folder.
+    pub folder: FolderId,
+    /// Its unread messages.
+    pub unread: u32,
+    /// All its messages.
+    pub total: u32,
+    /// Whether the counts are the server's, because the folder's messages have not been synced
+    /// in full yet; otherwise they are counted from the messages kept here, so they always agree
+    /// with the list.
+    pub from_server: bool,
+}
+
+/// The counts of an account's folders.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AccountCounts {
+    /// Each folder's, in the order of [`Store::folders`](crate::Store::folders).
+    pub folders: Vec<FolderCounts>,
+    /// What the account's row shows when it is collapsed: the unread messages of its Inbox.
+    pub collapsed_unread: u32,
+}
+
+/// The counts of the favourites, across every account that is not being removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FavouriteCounts {
+    /// All inboxes: unread messages of every Inbox.
+    pub all_inboxes_unread: u32,
+    /// Flagged: every flagged message (see [`ListScope::Flagged`]).
+    pub flagged: u32,
+    /// Drafts: every draft in a Drafts folder.
+    pub drafts: u32,
+}
+
+/// The order of a list: an optional sort column with its direction, then the date and the id,
+/// which share a direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Order {
+    /// The sort column and whether it is descending.
+    primary: Option<(&'static str, bool)>,
+    /// Whether the date (and the id) are descending.
+    date_descending: bool,
+}
+
+impl Order {
+    fn of(sort: SortBy, reversed: bool) -> Self {
+        let natural = match sort {
+            SortBy::Date => Self {
+                primary: None,
+                date_descending: true,
+            },
+            SortBy::From => Self {
+                primary: Some(("correspondent_key", false)),
+                date_descending: true,
+            },
+            SortBy::Subject => Self {
+                primary: Some(("subject_key", false)),
+                date_descending: true,
+            },
+            SortBy::Size => Self {
+                primary: Some(("size", true)),
+                date_descending: true,
+            },
+        };
+        if reversed {
+            natural.reversed()
+        } else {
+            natural
+        }
+    }
+
+    fn reversed(self) -> Self {
+        Self {
+            primary: self
+                .primary
+                .map(|(column, descending)| (column, !descending)),
+            date_descending: !self.date_descending,
+        }
+    }
+
+    /// The `ORDER BY` terms, on the window query's result columns.
+    fn order_by(self) -> String {
+        let direction = |descending| if descending { "DESC" } else { "ASC" };
+        let date = direction(self.date_descending);
+        match self.primary {
+            Some((_, descending)) => format!(
+                "sort_value {}, received_at {date}, id {date}",
+                direction(descending)
+            ),
+            None => format!("received_at {date}, id {date}"),
+        }
+    }
+
+    /// The condition on `m` for "comes after `key` in this order", with its values.
+    fn after(self, key: &RowKey, values: &mut Vec<Value>) -> String {
+        let later = if self.date_descending { "<" } else { ">" };
+        let value = match &key.value {
+            SortValue::None => None,
+            SortValue::Text(text) => Some(Value::Text(text.clone())),
+            SortValue::Integer(number) => Some(Value::Integer(*number)),
+        };
+        match (self.primary, value) {
+            (Some((column, descending)), Some(value)) if descending == self.date_descending => {
+                values.extend([value, key.received_at.into(), key.id.into()]);
+                format!("(m.{column}, m.received_at, m.id) {later} (?, ?, ?)")
+            }
+            (Some((column, descending)), Some(value)) => {
+                // The sort column and the date run in opposite directions, which one row value
+                // cannot say. The first term is the range the index seeks to; the second skips
+                // the rows of the key's own value that come before it.
+                let beyond = if descending { "<" } else { ">" };
+                values.extend([value.clone(), value, key.received_at.into(), key.id.into()]);
+                format!(
+                    "m.{column} {beyond}= ? AND (m.{column} {beyond} ? OR \
+                     (m.received_at, m.id) {later} (?, ?))"
+                )
+            }
+            _ => {
+                values.extend([key.received_at.into(), key.id.into()]);
+                format!("(m.received_at, m.id) {later} (?, ?)")
+            }
+        }
+    }
+}
+
+/// Where one `SELECT` of a list reads from.
+#[derive(Debug, Clone, Copy)]
+enum Arm {
+    /// One folder.
+    Folder(FolderId),
+    /// Every flagged message (the Flagged favourite).
+    Flagged,
+}
+
+/// The folders of `role` of every account that is not being removed, in the accounts' order.
+fn folders_with_role(
+    connection: &Connection,
+    path: &Path,
+    role: FolderRole,
+) -> Result<Vec<FolderId>, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT f.id FROM folders AS f JOIN accounts AS a ON a.id = f.account_id \
+             WHERE a.removal_pending = 0 AND f.role = ?1 ORDER BY a.position, f.id",
+        )
+        .map_err(sqlite)?;
+    let ids = statement
+        .query_map([folders::role_to_column(role)], |row| row.get::<_, i64>(0))
+        .map_err(sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite)?;
+    Ok(ids.into_iter().filter_map(FolderId::from_raw).collect())
+}
+
+fn arms(connection: &Connection, path: &Path, scope: ListScope) -> Result<Vec<Arm>, StoreError> {
+    Ok(match scope {
+        ListScope::Folder(folder) => {
+            folders::require(connection, path, folder)?;
+            vec![Arm::Folder(folder)]
+        }
+        ListScope::AllInboxes => folders_with_role(connection, path, FolderRole::Inbox)?
+            .into_iter()
+            .map(Arm::Folder)
+            .collect(),
+        ListScope::Drafts => folders_with_role(connection, path, FolderRole::Drafts)?
+            .into_iter()
+            .map(Arm::Folder)
+            .collect(),
+        ListScope::Flagged => vec![Arm::Flagged],
+    })
+}
+
+/// The conditions of the filter and of Focused/Other on the message `alias`. They are written as
+/// constants, never parameters, so SQLite can pick the partial indexes they match.
+fn selection(view: &ListView, alias: &str) -> String {
+    let mut terms = Vec::new();
+    if let Some(focus) = view.focus {
+        terms.push(format!(
+            "{alias}.classification = {}",
+            classification_to_column(focus)
+        ));
+    }
+    match view.filter {
+        ListFilter::All => {}
+        ListFilter::Unread => terms.push(format!("{alias}.is_read = 0")),
+        ListFilter::Flagged => terms.push(format!("{alias}.flag = 1")),
+        ListFilter::HasFiles => terms.push(format!("{alias}.has_attachments = 1")),
+        ListFilter::ToMe => terms.push(format!(
+            "EXISTS (SELECT 1 FROM recipients AS r WHERE r.message_id = {alias}.id AND \
+             r.address_key IN (SELECT x.address_key FROM account_addresses AS x \
+             WHERE x.account_id = {alias}.account_id))"
+        )),
+    }
+    terms.iter().fold(String::new(), |mut all, term| {
+        all.push_str(" AND ");
+        all.push_str(term);
+        all
+    })
+}
+
+/// The conditions of one arm on `m`, with its values: where it reads from, the selection, and
+/// for a list of conversations that `m` is its conversation's newest message there.
+fn arm_conditions(arm: Arm, view: &ListView, grouped: bool, values: &mut Vec<Value>) -> String {
+    let source = match arm {
+        Arm::Folder(folder) => {
+            values.push(folder.raw().into());
+            "m.folder_id = ?".to_owned()
+        }
+        // The unary `+` keeps SQLite from looking the folders up in an index, so it walks the
+        // flagged messages' own index in date order instead of sorting what the folders hold.
+        Arm::Flagged => "m.flag = 1 AND +m.folder_id IN (SELECT f.id FROM folders AS f \
+             JOIN accounts AS a ON a.id = f.account_id WHERE a.removal_pending = 0 \
+             AND f.role NOT IN ('deleted_items', 'junk_email'))"
+            .to_owned(),
+    };
+    let mut conditions = source + &selection(view, "m");
+    if grouped {
+        conditions.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM messages AS n WHERE n.folder_id = m.folder_id \
+             AND n.conversation_id = m.conversation_id \
+             AND (n.received_at, n.id) > (m.received_at, m.id)",
+        );
+        conditions.push_str(&selection(view, "n"));
+        conditions.push(')');
+    }
+    conditions
+}
+
+/// The window query: every arm's rows after `key` (if given) in `order`, at most `limit` of them
+/// after skipping `offset`.
+fn window_query(
+    arms: &[Arm],
+    view: &ListView,
+    order: Order,
+    key: Option<&RowKey>,
+    limit: usize,
+    offset: u32,
+) -> (String, Vec<Value>) {
+    let grouped = view.groups_conversations();
+    let sort_value = order
+        .primary
+        .map(|(column, _)| format!(", m.{column} AS sort_value"))
+        .unwrap_or_default();
+    let mut values = Vec::new();
+    let selects: Vec<String> = arms
+        .iter()
+        .map(|&arm| {
+            let mut conditions = arm_conditions(arm, view, grouped, &mut values);
+            if let Some(key) = key {
+                conditions.push_str(" AND ");
+                conditions.push_str(&order.after(key, &mut values));
+            }
+            format!(
+                "SELECT m.id AS id, m.received_at AS received_at{sort_value} \
+                 FROM messages AS m WHERE {conditions}"
+            )
+        })
+        .collect();
+    // A window is at most MAX_WINDOW + 1 rows, far inside i64.
+    values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+    values.push(i64::from(offset).into());
+    let sql = format!(
+        "{} ORDER BY {} LIMIT ? OFFSET ?",
+        selects.join(" UNION ALL "),
+        order.order_by()
+    );
+    (sql, values)
+}
+
+/// The count query: how many rows the list has.
+fn count_query(arms: &[Arm], view: &ListView) -> (String, Vec<Value>) {
+    let grouped = view.groups_conversations();
+    let mut values = Vec::new();
+    let mut parts = Vec::new();
+    for &arm in arms {
+        let conditions = arm_conditions(arm, view, false, &mut values);
+        if grouped {
+            // One row per conversation id, and one per message without one. `SELECT DISTINCT`
+            // walks the conversation index in order; `count(DISTINCT …)` would sort the ids in
+            // a temporary B-tree first.
+            parts.push(format!(
+                "(SELECT count(*) FROM (SELECT DISTINCT m.conversation_id FROM messages AS m \
+                 WHERE {conditions} AND m.conversation_id IS NOT NULL))"
+            ));
+            let conditions = arm_conditions(arm, view, false, &mut values);
+            parts.push(format!(
+                "(SELECT count(*) FROM messages AS m WHERE {conditions} \
+                 AND m.conversation_id IS NULL)"
+            ));
+        } else {
+            parts.push(format!(
+                "(SELECT count(*) FROM messages AS m WHERE {conditions})"
+            ));
+        }
+    }
+    (format!("SELECT {}", parts.join(" + ")), values)
+}
+
+/// How many rows `view` has.
+pub(crate) fn count(
+    connection: &Connection,
+    path: &Path,
+    view: &ListView,
+) -> Result<u32, StoreError> {
+    let arms = arms(connection, path, view.scope)?;
+    if arms.is_empty() {
+        return Ok(0);
+    }
+    let (sql, values) = count_query(&arms, view);
+    let count: i64 = connection
+        .prepare_cached(&sql)
+        .and_then(|mut statement| statement.query_row(params_from_iter(values), |row| row.get(0)))
+        .map_err(|error| StoreError::from_sqlite(path, error))?;
+    // A count is never negative; a mailbox of 2^32 messages does not fit SQLite's pages first.
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// A window of `view`, starting at `start`, of at most `limit` rows.
+pub(crate) fn window(
+    connection: &mut Connection,
+    path: &Path,
+    view: &ListView,
+    start: &WindowStart,
+    limit: usize,
+) -> Result<Window, StoreError> {
+    if limit > MAX_WINDOW {
+        return Err(StoreError::WindowTooLarge {
+            asked: limit,
+            max: MAX_WINDOW,
+        });
+    }
+    if let WindowStart::After(key) | WindowStart::Before(key) = start
+        && key.sort != view.sort
+    {
+        return Err(StoreError::RowKeyMismatch {
+            key: key.sort,
+            list: view.sort,
+        });
+    }
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    // One read transaction, so the window and the rows it loads see the same database.
+    let transaction = connection.transaction().map_err(sqlite)?;
+    let arms = arms(&transaction, path, view.scope)?;
+    if arms.is_empty() {
+        return Ok(Window::default());
+    }
+    let natural = Order::of(view.sort, view.reversed);
+    let (order, key, offset, backwards) = match start {
+        WindowStart::Offset(offset) => (natural, None, *offset, false),
+        WindowStart::OffsetFromEnd(offset) => (natural.reversed(), None, *offset, true),
+        WindowStart::After(key) => (natural, Some(key), 0, false),
+        WindowStart::Before(key) => (natural.reversed(), Some(key), 0, true),
+    };
+    let (sql, values) = window_query(&arms, view, order, key, limit + 1, offset);
+    let mut keys = {
+        let mut statement = transaction.prepare_cached(&sql).map_err(sqlite)?;
+        statement
+            .query_map(params_from_iter(values), |row| {
+                let value = match order.primary {
+                    None => SortValue::None,
+                    Some(("size", _)) => SortValue::Integer(row.get(2)?),
+                    Some(_) => SortValue::Text(row.get(2)?),
+                };
+                Ok(RowKey {
+                    sort: view.sort,
+                    value,
+                    received_at: row.get(1)?,
+                    id: row.get(0)?,
+                })
+            })
+            .map_err(sqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite)?
+    };
+    let more = keys.len() > limit;
+    keys.truncate(limit);
+    if backwards {
+        keys.reverse();
+    }
+    let (more_before, more_after) = match start {
+        WindowStart::Offset(offset) => (*offset > 0, more),
+        WindowStart::OffsetFromEnd(offset) => (more, *offset > 0),
+        WindowStart::After(_) => (true, more),
+        WindowStart::Before(_) => (more, true),
+    };
+    let grouped = view.groups_conversations();
+    let mut rows = Vec::with_capacity(keys.len());
+    for key in keys {
+        let id = MessageId::from_raw(key.id).ok_or_else(|| StoreError::InvalidRow {
+            path: path.to_path_buf(),
+            table: "messages",
+            column: "id",
+        })?;
+        // The row was just read in the same transaction, so it is there.
+        let Some(message) = messages::summary(&transaction, path, id)? else {
+            continue;
+        };
+        let conversation = if grouped {
+            Some(conversation(&transaction, path, view, &message)?)
+        } else {
+            None
+        };
+        rows.push(ListRow {
+            key,
+            message,
+            conversation,
+        });
+    }
+    transaction.commit().map_err(sqlite)?;
+    Ok(Window {
+        rows,
+        more_before,
+        more_after,
+    })
+}
+
+/// What the messages of `head`'s conversation in its folder that `view` selects add to its row.
+fn conversation(
+    connection: &Connection,
+    path: &Path,
+    view: &ListView,
+    head: &MessageSummary,
+) -> Result<ConversationSummary, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let Some(conversation) = &head.conversation else {
+        return Ok(ConversationSummary {
+            count: 1,
+            unread: u32::from(!head.read),
+            participants: head.from.iter().cloned().collect(),
+            flagged: head.flag == my_mail_model::FlagStatus::Flagged,
+            has_attachments: head.has_attachments,
+            high_importance: head.importance == my_mail_model::Importance::High,
+        });
+    };
+    let selection = selection(view, "n");
+    let (count, unread, flagged, attachments, high): (i64, i64, i64, i64, i64) = connection
+        .prepare_cached(&format!(
+            "SELECT count(*), coalesce(sum(n.is_read = 0), 0), coalesce(max(n.flag = 1), 0), \
+             coalesce(max(n.has_attachments), 0), coalesce(max(n.importance = 2), 0) \
+             FROM messages AS n WHERE n.folder_id = ?1 AND n.conversation_id = ?2{selection}"
+        ))
+        .map_err(sqlite)?
+        .query_row((head.folder.raw(), conversation.as_str()), |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .map_err(sqlite)?;
+    let mut statement = connection
+        .prepare_cached(&format!(
+            "SELECT n.from_name, n.from_address FROM messages AS n \
+             WHERE n.folder_id = ?1 AND n.conversation_id = ?2 AND n.from_address IS NOT NULL\
+             {selection} ORDER BY n.received_at DESC, n.id DESC LIMIT ?3"
+        ))
+        .map_err(sqlite)?;
+    let senders = statement
+        .query_map(
+            (head.folder.raw(), conversation.as_str(), PARTICIPANT_SCAN),
+            |row| {
+                Ok(Mailbox {
+                    name: DisplayName::new(&row.get::<_, String>(0)?),
+                    address: ClaimedAddress::new(&row.get::<_, String>(1)?),
+                })
+            },
+        )
+        .map_err(sqlite)?;
+    let mut seen = HashSet::new();
+    let mut participants = Vec::new();
+    for sender in senders {
+        let sender = sender.map_err(sqlite)?;
+        let identity = if sender.address.is_empty() {
+            sender.name.as_str().to_lowercase()
+        } else {
+            sender.address.key()
+        };
+        if seen.insert(identity) {
+            participants.push(sender);
+            if participants.len() == CONVERSATION_PARTICIPANTS {
+                break;
+            }
+        }
+    }
+    // Counts of one conversation's rows fit a u32 by far; saturating keeps it total.
+    let small = |value: i64| u32::try_from(value).unwrap_or(u32::MAX);
+    Ok(ConversationSummary {
+        count: small(count),
+        unread: small(unread),
+        participants,
+        flagged: flagged != 0,
+        has_attachments: attachments != 0,
+        high_importance: high != 0,
+    })
+}
+
+/// The counts of `folder`: counted from its messages when they are synced in full, otherwise the
+/// server's.
+fn folder_counts(
+    connection: &Connection,
+    path: &Path,
+    folder: &Folder,
+) -> Result<FolderCounts, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let complete = sync::read(connection, path, sync::Scope::Messages, &folder.id.raw())?
+        .is_some_and(|row| row.state.is_complete());
+    if !complete {
+        return Ok(FolderCounts {
+            folder: folder.id,
+            unread: folder.unread,
+            total: folder.total,
+            from_server: true,
+        });
+    }
+    let count = |sql: &str| -> Result<u32, StoreError> {
+        let count: i64 = connection
+            .prepare_cached(sql)
+            .map_err(sqlite)?
+            .query_row([folder.id.raw()], |row| row.get(0))
+            .map_err(sqlite)?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    };
+    Ok(FolderCounts {
+        folder: folder.id,
+        unread: count("SELECT count(*) FROM messages WHERE folder_id = ?1 AND is_read = 0")?,
+        total: count("SELECT count(*) FROM messages WHERE folder_id = ?1")?,
+        from_server: false,
+    })
+}
+
+/// The counts of every folder of `account`.
+pub(crate) fn account_counts(
+    connection: &mut Connection,
+    path: &Path,
+    account: my_mail_model::AccountId,
+) -> Result<AccountCounts, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let transaction = connection.transaction().map_err(sqlite)?;
+    let folders = folders::list(&transaction, path, account)?;
+    let mut counts = AccountCounts::default();
+    for folder in &folders {
+        let folder_counts = folder_counts(&transaction, path, folder)?;
+        if folder.role == FolderRole::Inbox {
+            counts.collapsed_unread = folder_counts.unread;
+        }
+        counts.folders.push(folder_counts);
+    }
+    transaction.commit().map_err(sqlite)?;
+    Ok(counts)
+}
+
+/// The counts of the favourites.
+pub(crate) fn favourite_counts(
+    connection: &mut Connection,
+    path: &Path,
+) -> Result<FavouriteCounts, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let transaction = connection.transaction().map_err(sqlite)?;
+    let mut counts = FavouriteCounts::default();
+    for inbox in folders_with_role(&transaction, path, FolderRole::Inbox)? {
+        let folder = folders::require(&transaction, path, inbox)?;
+        let unread = folder_counts(&transaction, path, &folder)?.unread;
+        counts.all_inboxes_unread = counts.all_inboxes_unread.saturating_add(unread);
+    }
+    for drafts in folders_with_role(&transaction, path, FolderRole::Drafts)? {
+        let folder = folders::require(&transaction, path, drafts)?;
+        let total = folder_counts(&transaction, path, &folder)?.total;
+        counts.drafts = counts.drafts.saturating_add(total);
+    }
+    let flagged = ListView {
+        grouping: my_mail_model::Grouping::Messages,
+        ..ListView::new(ListScope::Flagged)
+    };
+    counts.flagged = count(&transaction, path, &flagged)?;
+    transaction.commit().map_err(sqlite)?;
+    Ok(counts)
+}
+
+#[cfg(test)]
+#[path = "list_tests.rs"]
+mod model_tests;
+
+#[cfg(test)]
+pub(crate) mod plans {
+    //! The query plans of the list's queries, for the tests that check no query sorts.
+
+    use super::*;
+
+    /// The `EXPLAIN QUERY PLAN` lines of the window query of `view` from `start`.
+    pub(crate) fn window_plan(
+        connection: &Connection,
+        view: &ListView,
+        start: &WindowStart,
+    ) -> Vec<String> {
+        let path = Path::new("/plan");
+        let arms = arms(connection, path, view.scope).unwrap();
+        let natural = Order::of(view.sort, view.reversed);
+        let (order, key) = match start {
+            WindowStart::Offset(_) => (natural, None),
+            WindowStart::OffsetFromEnd(_) => (natural.reversed(), None),
+            WindowStart::After(key) => (natural, Some(key)),
+            WindowStart::Before(key) => (natural.reversed(), Some(key)),
+        };
+        let (sql, values) = window_query(&arms, view, order, key, 101, 0);
+        explain(connection, &sql, values)
+    }
+
+    /// The `EXPLAIN QUERY PLAN` lines of the count query of `view`.
+    pub(crate) fn count_plan(connection: &Connection, view: &ListView) -> Vec<String> {
+        let arms = arms(connection, Path::new("/plan"), view.scope).unwrap();
+        let (sql, values) = count_query(&arms, view);
+        explain(connection, &sql, values)
+    }
+
+    fn explain(connection: &Connection, sql: &str, values: Vec<Value>) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        statement
+            .query_map(params_from_iter(values), |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A key for a row with these values, as a window would have read it.
+    pub(crate) fn key(sort: SortBy, text: &str, number: i64, received_at: i64, id: i64) -> RowKey {
+        RowKey {
+            sort,
+            value: match sort {
+                SortBy::Date => SortValue::None,
+                SortBy::Size => SortValue::Integer(number),
+                SortBy::From | SortBy::Subject => SortValue::Text(text.to_owned()),
+            },
+            received_at,
+            id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use my_mail_model::{Classification, Grouping};
+
+    use super::*;
+
+    /// A database with two accounts' Inbox and Drafts, a few messages in each.
+    fn planned() -> (Connection, Vec<FolderId>) {
+        use crate::testing::{
+            add_account, add_folders, add_messages, database, in_conversation, remote_folder,
+            remote_message,
+        };
+        let mut connection = database();
+        let mut folders = Vec::new();
+        for number in 1..=2 {
+            let account = add_account(&mut connection, number);
+            let ids = add_folders(
+                &mut connection,
+                account.id,
+                vec![
+                    remote_folder("inbox", FolderRole::Inbox),
+                    remote_folder("drafts", FolderRole::Drafts),
+                    remote_folder("deleted", FolderRole::DeletedItems),
+                ],
+            );
+            for &folder in &ids {
+                add_messages(
+                    &mut connection,
+                    folder,
+                    (0..20)
+                        .map(|n| {
+                            in_conversation(
+                                remote_message(&format!("m{folder}-{n}"), n),
+                                &format!("c{}", n % 3),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            folders.extend(ids);
+        }
+        (connection, folders)
+    }
+
+    fn every_view(folder: FolderId) -> Vec<ListView> {
+        let mut views = Vec::new();
+        for scope in [
+            ListScope::Folder(folder),
+            ListScope::AllInboxes,
+            ListScope::Drafts,
+            ListScope::Flagged,
+        ] {
+            for filter in [
+                ListFilter::All,
+                ListFilter::Unread,
+                ListFilter::Flagged,
+                ListFilter::ToMe,
+                ListFilter::HasFiles,
+            ] {
+                for focus in [
+                    None,
+                    Some(Classification::Focused),
+                    Some(Classification::Other),
+                ] {
+                    for sort in [SortBy::Date, SortBy::From, SortBy::Subject, SortBy::Size] {
+                        for reversed in [false, true] {
+                            for grouping in [Grouping::Conversations, Grouping::Messages] {
+                                views.push(ListView {
+                                    scope,
+                                    filter,
+                                    focus,
+                                    sort,
+                                    reversed,
+                                    grouping,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        views
+    }
+
+    fn starts(sort: SortBy) -> [WindowStart; 4] {
+        [
+            WindowStart::Offset(10),
+            WindowStart::OffsetFromEnd(10),
+            WindowStart::After(plans::key(sort, "sender", 1000, 5, 5)),
+            WindowStart::Before(plans::key(sort, "sender", 1000, 5, 5)),
+        ]
+    }
+
+    #[test]
+    fn no_window_sorts_in_a_temporary_tree() {
+        let (connection, folders) = planned();
+        let mut checked = 0;
+        for view in every_view(folders[0]) {
+            // The Flagged favourite is sorted by date along its own index; sorted otherwise it is
+            // as small as the user's flagged messages, and sorting it costs nothing.
+            if view.scope == ListScope::Flagged && view.sort != SortBy::Date {
+                continue;
+            }
+            for start in starts(view.sort) {
+                let plan = plans::window_plan(&connection, &view, &start);
+                assert!(
+                    !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                    "{view:?} from {start:?}: {plan:#?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, (3 * 5 * 3 * 4 * 2 * 2 + 5 * 3 * 2 * 2) * 4);
+    }
+
+    #[test]
+    fn windows_seek_in_the_index_of_their_order() {
+        let (connection, folders) = planned();
+        let folder = ListView::new(ListScope::Folder(folders[0]));
+        let expect = |view: ListView, start: WindowStart, wanted: &[&str]| {
+            let plan = plans::window_plan(&connection, &view, &start).join("\n");
+            for part in wanted {
+                assert!(
+                    plan.contains(part),
+                    "{view:?} from {start:?} lacks {part}:\n{plan}"
+                );
+            }
+        };
+        let after = |sort| WindowStart::After(plans::key(sort, "sender", 1000, 5, 5));
+        expect(
+            ListView {
+                grouping: Grouping::Messages,
+                ..folder
+            },
+            after(SortBy::Date),
+            &["USING COVERING INDEX messages_by_date (folder_id=? AND received_at<?)"],
+        );
+        expect(
+            folder,
+            after(SortBy::Date),
+            &[
+                "USING COVERING INDEX messages_by_date (folder_id=? AND received_at<?)",
+                "SEARCH n USING COVERING INDEX messages_by_conversation \
+                 (folder_id=? AND conversation_id=? AND received_at>?)",
+            ],
+        );
+        expect(
+            ListView {
+                sort: SortBy::From,
+                ..folder
+            },
+            after(SortBy::From),
+            &[
+                "USING COVERING INDEX messages_by_correspondent (folder_id=? AND correspondent_key>?)",
+            ],
+        );
+        expect(
+            ListView {
+                sort: SortBy::From,
+                reversed: true,
+                ..folder
+            },
+            after(SortBy::From),
+            &[
+                "USING COVERING INDEX messages_by_correspondent (folder_id=? AND correspondent_key<?)",
+            ],
+        );
+        expect(
+            ListView {
+                sort: SortBy::Subject,
+                ..folder
+            },
+            after(SortBy::Subject),
+            &["USING COVERING INDEX messages_by_subject (folder_id=? AND subject_key>?)"],
+        );
+        expect(
+            ListView {
+                sort: SortBy::Size,
+                ..folder
+            },
+            after(SortBy::Size),
+            &["USING COVERING INDEX messages_by_size (folder_id=? AND (size,received_at)<(?,?))"],
+        );
+        expect(
+            ListView::new(ListScope::AllInboxes),
+            after(SortBy::Date),
+            &[
+                "MERGE (UNION ALL)",
+                "messages_by_date (folder_id=? AND received_at<?)",
+            ],
+        );
+        expect(
+            ListView::new(ListScope::Drafts),
+            WindowStart::Offset(0),
+            &["MERGE (UNION ALL)", "messages_by_date (folder_id=?)"],
+        );
+        expect(
+            ListView::new(ListScope::Flagged),
+            after(SortBy::Date),
+            &["COVERING INDEX messages_flagged"],
+        );
+        expect(
+            ListView {
+                filter: ListFilter::Unread,
+                ..folder
+            },
+            WindowStart::Offset(0),
+            &["COVERING INDEX messages_unread (folder_id=?)"],
+        );
+    }
+
+    #[test]
+    fn counts_of_whole_lists_read_one_index_in_order() {
+        let (connection, folders) = planned();
+        for view in every_view(folders[0]) {
+            let plan = plans::count_plan(&connection, &view);
+            if view.filter == ListFilter::All {
+                assert!(
+                    !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                    "{view:?}: {plan:#?}"
+                );
+            }
+            // Only the flagged messages' partial index, which holds nothing else, is scanned
+            // whole; every other count seeks its folders.
+            assert!(
+                plan.iter()
+                    .all(|line| !line.starts_with("SCAN m")
+                        || line.ends_with("INDEX messages_flagged")),
+                "{view:?} reads more than its folders: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_sort_has_a_natural_order_and_its_exact_reverse() {
+        assert_eq!(
+            Order::of(SortBy::Date, false).order_by(),
+            "received_at DESC, id DESC"
+        );
+        assert_eq!(
+            Order::of(SortBy::Date, true).order_by(),
+            "received_at ASC, id ASC"
+        );
+        assert_eq!(
+            Order::of(SortBy::From, false).order_by(),
+            "sort_value ASC, received_at DESC, id DESC"
+        );
+        assert_eq!(
+            Order::of(SortBy::Subject, true).order_by(),
+            "sort_value DESC, received_at ASC, id ASC"
+        );
+        assert_eq!(
+            Order::of(SortBy::Size, false).order_by(),
+            "sort_value DESC, received_at DESC, id DESC"
+        );
+        for sort in [SortBy::Date, SortBy::From, SortBy::Subject, SortBy::Size] {
+            assert_eq!(Order::of(sort, true), Order::of(sort, false).reversed());
+            assert_eq!(
+                Order::of(sort, false).reversed().reversed(),
+                Order::of(sort, false)
+            );
+        }
+    }
+
+    #[test]
+    fn keys_turn_into_seeks() {
+        let mut values = Vec::new();
+        let date = plans::key(SortBy::Date, "", 0, 5, 9);
+        assert_eq!(
+            Order::of(SortBy::Date, false).after(&date, &mut values),
+            "(m.received_at, m.id) < (?, ?)"
+        );
+        assert_eq!(values, [Value::Integer(5), Value::Integer(9)]);
+        values.clear();
+        assert_eq!(
+            Order::of(SortBy::Date, true).after(&date, &mut values),
+            "(m.received_at, m.id) > (?, ?)"
+        );
+        values.clear();
+        let size = plans::key(SortBy::Size, "", 300, 5, 9);
+        assert_eq!(
+            Order::of(SortBy::Size, false).after(&size, &mut values),
+            "(m.size, m.received_at, m.id) < (?, ?, ?)"
+        );
+        assert_eq!(
+            values,
+            [Value::Integer(300), Value::Integer(5), Value::Integer(9)]
+        );
+        values.clear();
+        let from = plans::key(SortBy::From, "mara", 0, 5, 9);
+        assert_eq!(
+            Order::of(SortBy::From, false).after(&from, &mut values),
+            "m.correspondent_key >= ? AND (m.correspondent_key > ? OR (m.received_at, m.id) < (?, ?))"
+        );
+        assert_eq!(values.len(), 4);
+        values.clear();
+        assert_eq!(
+            Order::of(SortBy::From, true).after(&from, &mut values),
+            "m.correspondent_key <= ? AND (m.correspondent_key < ? OR (m.received_at, m.id) > (?, ?))"
+        );
+    }
+
+    #[test]
+    fn row_keys_do_not_show_what_they_sort_by() {
+        let key = plans::key(SortBy::From, "private person", 0, 5, 9);
+        let shown = format!("{key:?}");
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(shown.contains("From"));
+        assert_eq!(key.sort(), SortBy::From);
+        assert_eq!(key.message(), MessageId::from_raw(9));
+    }
+
+    #[test]
+    fn selections_are_constants() {
+        let mut view = ListView::new(ListScope::AllInboxes);
+        assert_eq!(selection(&view, "m"), "");
+        view.focus = Some(Classification::Other);
+        view.filter = ListFilter::Unread;
+        assert_eq!(
+            selection(&view, "n"),
+            " AND n.classification = 1 AND n.is_read = 0"
+        );
+        view.focus = Some(Classification::Focused);
+        view.filter = ListFilter::HasFiles;
+        assert_eq!(
+            selection(&view, "m"),
+            " AND m.classification = 0 AND m.has_attachments = 1"
+        );
+        view.focus = None;
+        view.filter = ListFilter::Flagged;
+        assert_eq!(selection(&view, "m"), " AND m.flag = 1");
+        view.filter = ListFilter::ToMe;
+        assert!(selection(&view, "m").contains("m.account_id"));
+    }
+}

@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use my_mail_model::AccountId;
+use my_mail_model::{AccountId, FolderId, SortBy};
 use rusqlite::ErrorCode;
 
 /// The underlying error of a file-system or database failure.
@@ -159,6 +159,33 @@ pub enum StoreError {
     #[error("the new order does not match the accounts")]
     OrderMismatch,
 
+    /// No folder has this id (any more): it was removed on the server, or with its account.
+    #[error("there is no such folder")]
+    FolderNotFound {
+        /// The id that was asked for.
+        id: FolderId,
+    },
+
+    /// A window of the message list was asked for with more rows than
+    /// [`MAX_WINDOW`](crate::MAX_WINDOW).
+    #[error("a window of the message list holds at most {max} rows; {asked} were asked for")]
+    WindowTooLarge {
+        /// The rows asked for.
+        asked: usize,
+        /// The most a window holds.
+        max: usize,
+    },
+
+    /// A window of the message list was asked for from a row of a list sorted another way: a
+    /// [`RowKey`](crate::RowKey) only places a row in a list with the sort it was read in.
+    #[error("the row's position was read in a list sorted by {key:?}, not by {list:?}")]
+    RowKeyMismatch {
+        /// The sort the key was read in.
+        key: SortBy,
+        /// The sort of the list asked for.
+        list: SortBy,
+    },
+
     /// The store's thread could not be started.
     #[error("the store's thread could not be started")]
     Thread(#[source] io::Error),
@@ -194,6 +221,9 @@ impl StoreError {
             | Self::AlreadyAdded { .. }
             | Self::NotFound { .. }
             | Self::OrderMismatch
+            | Self::FolderNotFound { .. }
+            | Self::WindowTooLarge { .. }
+            | Self::RowKeyMismatch { .. }
             | Self::Thread(_)
             | Self::Closed
             | Self::Interrupted => None,
@@ -364,6 +394,17 @@ mod tests {
             StoreError::AlreadyAdded { existing: id },
             StoreError::NotFound { id },
             StoreError::OrderMismatch,
+            StoreError::FolderNotFound {
+                id: FolderId::from_raw(4).unwrap(),
+            },
+            StoreError::WindowTooLarge {
+                asked: 5000,
+                max: 1000,
+            },
+            StoreError::RowKeyMismatch {
+                key: SortBy::Date,
+                list: SortBy::Size,
+            },
             StoreError::NotOwned {
                 path: path().into(),
             },
@@ -387,6 +428,14 @@ mod tests {
             errors[10].to_string(),
             "the mail database holds an invalid value in accounts.id"
         );
+        assert_eq!(
+            errors[15].to_string(),
+            "a window of the message list holds at most 1000 rows; 5000 were asked for"
+        );
+        assert_eq!(
+            errors[16].to_string(),
+            "the row's position was read in a list sorted by Date, not by Size"
+        );
     }
 
     #[test]
@@ -397,6 +446,17 @@ mod tests {
             StoreError::AlreadyAdded { existing: id },
             StoreError::NotFound { id },
             StoreError::OrderMismatch,
+            StoreError::FolderNotFound {
+                id: FolderId::from_raw(4).unwrap(),
+            },
+            StoreError::WindowTooLarge {
+                asked: 5000,
+                max: 1000,
+            },
+            StoreError::RowKeyMismatch {
+                key: SortBy::Date,
+                list: SortBy::Size,
+            },
             StoreError::Thread(io::Error::other("x")),
             StoreError::Closed,
             StoreError::Interrupted,

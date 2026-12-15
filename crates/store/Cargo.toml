@@ -30,3 +30,9 @@ workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time"] }
+
+# The 100 000-message benchmark of the message list (`cargo bench -p my-mail-store --bench list`):
+# timed with the standard library, so it needs no benchmark framework.
+[[bench]]
+name = "list"
+harness = false

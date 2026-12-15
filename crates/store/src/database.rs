@@ -15,6 +15,9 @@ use crate::{StoreError, files};
 /// [`StoreError::Busy`]. Writes are short; five seconds only passes when something is wrong.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many prepared statements the connection keeps.
+const STATEMENT_CACHE: usize = 256;
+
 /// Opens (creating if needed) the database in `directory` and brings its schema to the version
 /// of `migrations`.
 ///
@@ -52,6 +55,9 @@ pub(crate) fn open(
         });
     }
     connection.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
+    // The message list prepares one statement per kind of view (scope, filter, sort, grouping);
+    // the cache keeps them all, so moving between lists never compiles a query again.
+    connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(sqlite)?;

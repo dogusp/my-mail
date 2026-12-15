@@ -40,8 +40,11 @@ crates/
   auth/                    OAuth 2.0 (authorisation code + PKCE, loopback redirect), token refresh,
                            the OS credential store
   graph/                   Microsoft Graph client: mail folders, messages, delta, send, attachments,
-                           upload sessions, $batch, throttling
+                           upload sessions, $batch, throttling (built: folders, well-known folders and
+                           message lists by delta, throttling, typed errors; the rest comes with M3–M5)
   store/                   SQLite cache (schema, migrations), message bodies on disk, FTS5 index
+                           (built: accounts, folders, message lists, sync state; the rest comes with
+                           M3 and M7)
   sync/                    the sync engine: per-folder delta, outbox, retries, offline queue
   sanitize/                HTML sanitising and the remote-content policy
   core/                    the facade the bridge talks to: commands in, events out
@@ -254,6 +257,106 @@ stays off: the authorisation code flow with PKCE does not need it (only device c
 - Messages, per folder: `GET /me/mailFolders/{id}/messages/delta` with a `$select` of the list
   fields; bodies fetched on demand (and prefetched for recent mail), the raw MIME from
   `/messages/{id}/$value` when needed (saving as `.eml`, signatures later).
+
+**How the Graph client is built** (`crates/graph`, `my-mail-graph`, 2026-12-15). Every endpoint and
+field below was checked against Microsoft's documentation pages that day (mailFolder and message
+resources, `mailFolder: delta`, `message: delta`, "Get incremental changes to messages in a
+folder", the delta query overview, throttling and Outlook's service limits, error responses,
+immutable ids). The live tests that settle what the documentation leaves open wait for the test
+mailboxes (ROADMAP, "Things the owner has to do by hand").
+- *One client per mailbox* (`GraphClient`), cloned where needed; the clones share the connection
+  pool, the token source and the mailbox's limit. Tokens come from an `AccessTokens` source: auth's
+  `Session` implements it, and so will the core's token service (its `TokenError` maps onto
+  `TokenProblem`: sign in again, offline, other). A `401` follows auth's contract: reject the token,
+  take a new one, send once more, report a second refusal (`ErrorKind::SignInAgain`). A
+  Conditional Access claims challenge (`401` with `insufficient_claims`) ends there too: answering
+  it needs an interactive sign-in, which is the user's "Sign in again".
+- *HTTP* as auth does it: `reqwest` with rustls and the platform's verifier, HTTPS only (plain
+  `http` to a loopback address exists only behind the `test-endpoints` feature, for the tests'
+  fake Graph), no redirects at all, gzip asked for (Microsoft's SDKs do; a first sync of a large
+  mailbox is several times smaller). Every link Graph hands back (`@odata.nextLink`,
+  `@odata.deltaLink`) and every stored link is followed only when it is under the configured Graph
+  address (same scheme, host, port and base path): the access token never goes anywhere else.
+- *Throttling*: `429`, `509` and the transient `500`/`502`/`503`/`504` are retried, at most 4
+  times. With `Retry-After` the client waits exactly that (plus up to a tenth, at most 1 s, of
+  jitter) and never less; without it, an exponential back-off from 1 s with equal jitter, at most
+  60 s. A `Retry-After` longer than 60 s is not waited out in place: the call ends with
+  `ErrorKind::Throttled` and the wait, so the sync engine schedules the folder for later instead of
+  holding a task for minutes (DESIGN §3.1's "Microsoft is slow to answer · trying again in 1
+  min"). At most **4 requests** are in flight per mailbox (Outlook's documented limit of four
+  concurrent requests per app and mailbox), and a throttled answer pauses every request of that
+  mailbox until its `Retry-After` has passed, because Microsoft keeps counting a throttled
+  client's requests. Network failures are not retried: "offline" is said at once.
+- *Errors* are typed and sorted by what the sync engine does (`ErrorKind`): sign in again,
+  offline, throttled, service unavailable, **delta expired** (start the round again), not found
+  (the folder is gone), access denied, quota exceeded, other. Graph's codes decide before the
+  status, the most detailed one included: `syncStateNotFound`, `resyncRequired` (Graph) and
+  `ErrorInvalidSyncStateData` (Exchange) and a `410 Gone` on a delta request (Microsoft's
+  "synchronization reset") are "delta expired"; `itemNotFound`, `ErrorItemNotFound`,
+  `ErrorSyncFolderNotFound` are "not found"; `ErrorQuotaExceeded` (which the folder delta returns
+  with `403`) and `507` are "quota". Microsoft's `message` is never kept: it "shouldn't be displayed
+  directly to the user" and can quote an address. What is kept is the status, the codes (checked
+  to be short identifiers), the request id and the date, which `Display` shows for "Details".
+- *Folders*: `GET /me/mailFolders/delta?$select=displayName,parentFolderId,childFolderCount,
+  unreadItemCount,totalItemCount,isHidden` with `Prefer: odata.maxpagesize=100`, read to its end by
+  `folder_round` (at most 10 000 pages; a page that repeats its link is an error). Microsoft
+  documents the delta as the folders "added, deleted, or removed from the user's mailbox", while
+  listing `/me/mailFolders` "doesn't return all mail folders in a mailbox, only the child folders of
+  the root folder": the round is taken as the whole tree, flattened, and the tree is built from
+  `parentFolderId` (the top level's parent is `msgfolderroot`). The documentation does not say in
+  so many words that nested folders are included; the live test creates a folder two levels under
+  the Inbox and checks that the delta reports it. Search folders come with `@odata.type`
+  `mailSearchFolder` (`FolderKind::Search`); hidden folders carry `isHidden` and the folder pane does
+  not show them (Outlook does not). Whether the delta includes hidden folders at all is not
+  documented (listing needs `includeHiddenFolders=true`, which the delta does not take); the live
+  test reports which, and nothing depends on it.
+- *Well-known folders* are found by name (`GET /me/mailFolders/{name}?$select=id`), never by
+  display name: all 17 names Microsoft documents are known (`WellKnownFolder`), and the folder pane
+  asks for its 7 (`msgfolderroot`, `inbox`, `drafts`, `sentitems`, `archive`, `deleteditems`,
+  `junkemail`) at once, within the limit of 4. A `404` means the mailbox does not have it (an
+  account that never used one-click Archive may have no `archive`). Folder ids do not change, so
+  this is asked once per account. Not `$batch`: seven small requests once per account do not need
+  it, and a batch's own throttling (each part has its own `429` and `Retry-After`) would need its
+  own retry logic.
+- *Messages*: the first round of a folder is `GET /me/mailFolders/{id}/messages/delta` with
+  `$select=subject,bodyPreview,from,sender,toRecipients,ccRecipients,receivedDateTime,sentDateTime,
+  lastModifiedDateTime,isRead,isDraft,hasAttachments,flag,importance,inferenceClassification,
+  conversationId,categories,parentFolderId` and `$orderby=receivedDateTime desc` (the one order
+  Microsoft supports), so the list fills newest first. It reads the **whole folder**: Microsoft
+  describes the first round as "an initial full synchronization of all the messages in a folder",
+  and documents no default time window. The optional window (`MessageWindow::ReceivedSince`, the
+  one filter delta supports, `receivedDateTime ge`) is for the "keep mail offline for N months"
+  setting; Microsoft: "Applying $filter in a delta query returns only up to 5,000 messages", and
+  later rounds can still report changes to older messages ("Delta queries for messages can return
+  change events that don't match the filter conditions"). Older mail outside a window would be read
+  by listing (`GET /me/mailFolders/{id}/messages?$filter=receivedDateTime lt …&$orderby=…`), which is
+  not built: the full first round needs it only once the window setting exists.
+  `meetingMessageType` belongs to the derived `eventMessage` and is not in the `$select` (selecting
+  a derived type's property on a message collection is documented nowhere); the item's
+  `@odata.type` says the same for the list (`eventMessageRequest` is an invitation).
+- *Immutable ids*: message requests send `Prefer: IdType="ImmutableId"`, so a message keeps its id
+  when it moves between folders (Microsoft: delta links work with either kind of id). A move then
+  shows as a removal in one folder's delta and an upsert with the same id in the other's.
+- *Pages and links*: the caller reads `message_delta` page after page (`PageNext::More`) and
+  stores each, so a folder of 100 000 messages never sits in memory whole; `PageNext::Done` hands
+  over the `DeltaLink` for the next round. Links are typed by what they read
+  (`DeltaLink<FolderChange>`, `DeltaLink<MessageChange>`), stored as text and read back with
+  `from_stored`; `Debug` does not print them. A stored link that cannot be used counts as expired.
+- *Records* are the crate's own (`FolderRecord`, `MessageRecord`), not my-mail-model's; the sync
+  engine maps them. Microsoft says an updated item comes "with at least the updated properties", so
+  every record says which fields the answer carried (`FolderFields`, `MessageFields`), a field left
+  out keeps the stored value, and a JSON `null` is a value (no sender, no subject). A value of the
+  wrong form is left out rather than guessed (Microsoft's own example writes `"isRead": "true"`,
+  which is read); an item without a usable id fails the page. Text is untrusted: subjects,
+  previews, names, categories and folder names are cut to length (1024, 1024, 256, 255 and 512
+  characters; at most 256 categories, addresses at most 512 bytes), lose
+  control characters (one line) and Unicode's bidirectional controls, and keep other invisible
+  characters (emoji and Persian need the joiners). Addresses are kept as sent, without control
+  characters, for my-mail-model's `EmailAddress` to check. Ids are visible ASCII of at most 1024
+  bytes. `Debug` prints ids, states and times, never a subject, a preview, a name, an address or a
+  category. Answers are read up to 32 MiB (64 KiB for errors).
+- *Fuzzing*: the delta page and item parsers, the error answer, `Retry-After` and the date parser
+  have cargo-fuzz targets in `crates/graph/fuzz`, outside the workspace.
 - Changes made here go out as Graph calls (`PATCH` for read/flag/categories, `POST …/move`,
   `DELETE` only for already-deleted items) and are grouped with `$batch` (at most 20 per batch).
 - **Throttling** is normal, not an error: `429` and `503` carry `Retry-After`, which the client obeys.
@@ -328,6 +431,91 @@ stays off: the authorisation code flow with PKCE does not need it (only device c
   without a lock around the connection, prepared statements stay cached, and the store works from
   any runtime. One writer is all a mail client needs; if reads ever wait noticeably behind sync
   writes, read-only connections can be added beside it (WAL lets them read during a write).
+  The connection caches up to 256 prepared statements: the list's queries differ by view, and each
+  is prepared once.
+- **Folders and messages** (migration 2, 2026-12-15). Every new table is `STRICT`; everything an
+  account has goes with it (`ON DELETE CASCADE`).
+  - `folders`: our id (`INTEGER PRIMARY KEY AUTOINCREMENT`, so an id is never reused and a list or
+    an interface row holding an old one never lands on another folder), the account, Graph's id
+    (unique per account), the parent's Graph id (the tree is built in my-mail-model's
+    `folder_tree`, which places cycles and unknown parents too), the name, the role (`inbox`,
+    `drafts`, `sent_items`, `deleted_items`, `junk_email`, `archive`, `regular`; at most one folder
+    per role and account: a folder that takes a role takes it from the one that had it) and the
+    server's unread and total counts.
+  - `messages`: what the list shows (my-mail-model's `MessageSummary`): conversation, from and
+    sender (name and address, both or neither), subject, preview, received and sent times, read,
+    draft, flag (not flagged, flagged, complete), importance, attachments, meeting message kind,
+    Focused or Other, size (`-1` when unknown: Graph's message has no size, so every message sorts
+    as smallest until one is known). Two keys are stored for the sorts: the correspondent
+    (ASCII-lowercased name, or address; for Sent Items and Drafts the first To recipient, as
+    Outlook does) and the subject without its `Re:`/`Fw:` markers in 17 languages. A message is
+    unique by account and Graph id: Graph's immutable ids (§5) keep a message's id when it moves,
+    so an upsert of a known id in another folder *moves* the row and it keeps our id.
+  - `recipients`: To and Cc, in order, at most 1000 of each a message (`MAX_RECIPIENTS`), with a
+    lowercased address key. The list shows the first three To and the count.
+  - `account_addresses`: the account's own addresses (its primary address when added; aliases
+    through `set_account_addresses`), for the "To me" filter. Matching is ASCII case-insensitive:
+    the local part may be case-sensitive by RFC 5321, but Exchange treats it as not, and so does
+    every client.
+  - Indexes: one per order, each **covering** the columns the filters and conversation grouping
+    read, so a filtered window seeks and filters inside one index without touching the table:
+    by date (`folder_id, received_at, id`, + conversation, read, flag, attachments, Focused),
+    by conversation, by correspondent, by subject, by size; a partial index of unread messages
+    (`WHERE is_read = 0`, which also counts "Other · 3" without a scan) and one of flagged messages
+    across folders (`WHERE flag = 1`, the Flagged favourite). The tests check every query's plan
+    (`EXPLAIN QUERY PLAN`): no window sorts in a temporary B-tree, keys turn into index seeks, and
+    the count of a whole list reads one index in order.
+- **Sync state.** `folder_list_sync` (per account) and `message_sync` (per folder) keep the delta
+  cursor (opaque text, `next` while a round is in progress, `done` when it ended), the time the last
+  round ended, and whether a **full pass** is open. A page is applied in one transaction with the
+  cursor it ends at, so a crash between pages resumes at the next page. A full pass (the first
+  sync, and every start-over after Graph says the delta link expired) stamps every row it sees
+  with the pass number (`sync_mark`, from a global counter in `sync_passes`); when its last page
+  arrives, the rows of that folder (or account) the pass did not see are deleted. So a start-over
+  keeps our ids (and with them the interface's rows and, from M4, the changes waiting to go out),
+  and nothing disappears in the middle of a pass. A stopped pass resumes after a restart: the pass
+  stays open in the table. The two places M4's pending changes have to hook into (an upsert must
+  not overwrite a local change not yet sent; the end of a pass must not delete a row a pending
+  change created) are marked `M4:` in `crates/store/src/messages.rs`.
+- **Counts.** A folder's counts are counted here (from `messages`) once its messages are synced
+  (a round has ended and no full pass is open); before, the server's counts from the folder list
+  are shown (`FolderCounts::from_server`). The collapsed account shows its Inbox's unread count
+  (Outlook does; DESIGN §3.1). The favourites count every account whose removal is not pending:
+  All inboxes (unread), Flagged (flagged messages outside Deleted Items and Junk Email) and Drafts
+  (the total).
+- **The message list** (`list_count`, `list_window`): a `ListView` (folder or favourite; filter
+  All, Unread, Flagged, To me, Has files; Focused, Other or both; sort by date, from, subject or
+  size, either direction; conversations or messages) is read a window at a time, at most 1000
+  rows (`MAX_WINDOW`). Conversations are grouped only when sorting by date in a folder or All
+  inboxes (Outlook does the same: a conversation has no single sender, subject or size); Flagged
+  and Drafts are always single messages. A conversation's row is its newest message that matches
+  the filter and the Focused/Other choice ("filter first, then group", so Unread shows a
+  conversation by its newest unread message), with a summary (count, unread, up to four
+  participants from its 200 newest messages, flagged, attachments, high importance). Equal sort
+  keys fall back to the time and then our id, so every order is total and stable.
+  - **Keyset, not offset, for scrolling.** Each row carries its `RowKey` (sort value, time, id);
+    the next window starts `After` the last key (or `Before` the first), which is an index seek:
+    the cost of a window does not grow with how far down it is, and a row deleted meanwhile does
+    not shift the list (a key stays a position even when its row is gone). Offsets exist for
+    jumps (the scroll bar dragged to the middle, `Home`, `End`): `Offset(n)` from the top and
+    `OffsetFromEnd(n)` from the bottom, so a jump costs at most half the list. The interface keeps
+    keys, and an offset only where the user jumped.
+  - All inboxes and Flagged are one `UNION ALL` per folder under one `ORDER BY`: each part reads
+    its folder's index in order and SQLite merges them (`MERGE (UNION ALL)`), with no sort.
+  - Measured on the owner's Fedora machine (release build, `cargo bench -p my-mail-store --bench
+    list`: an Inbox of 100 000 messages, 170 050 in all, 106 MB; medians of two runs): a window of
+    100 rows 0.7–1.0 ms (messages) and 1.7–2.1 ms (conversations), 4.3–4.6 ms with "To me";
+    scrolling the whole Inbox window by window 1.7–1.9 ms a window (p95 under 3 ms); a count
+    1.6–3.4 ms (messages) and 4.8–5.8 ms (conversations); a jump 10 000 rows deep 6 ms, to the
+    middle of the conversations 18 ms (an offset has to step over every row before it, which is
+    why scrolling never uses one); the folder pane's counts 3–5 ms. The first sync wrote 14 000
+    messages a second.
+- **Removing an account** deletes its mail first, while the account is hidden (its removal
+  pending), in transactions of 5000 messages (`PURGE_CHUNK`, about 65 ms each), so a large
+  mailbox does not hold the store, and the other accounts' lists, for the 2 s that 150 000
+  messages take; a crash in between leaves the
+  account pending and its removal is finished at the next start. The rest goes in one transaction
+  by cascade.
 - **Bodies and attachments** as files next to it, by content hash.
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
   and attachment names; for mail not cached locally the server's `$search` (KQL) fills in. One

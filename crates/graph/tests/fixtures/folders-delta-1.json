@@ -1,0 +1,46 @@
+{
+  "@odata.context": "{{base}}/$metadata#Collection(mailFolder)",
+  "@odata.nextLink": "{{base}}/me/mailFolders/delta?$skiptoken=FAKEskipTOKEN-folders-2",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEinbox0000000AAA=",
+      "displayName": "Inbox",
+      "parentFolderId": "AAMkAGFAKEroot00000000AAA=",
+      "childFolderCount": 1,
+      "unreadItemCount": 7,
+      "totalItemCount": 214,
+      "isHidden": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEdrafts000000AAA=",
+      "displayName": "Drafts",
+      "parentFolderId": "AAMkAGFAKEroot00000000AAA=",
+      "childFolderCount": 0,
+      "unreadItemCount": 0,
+      "totalItemCount": 2,
+      "isHidden": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.mailFolder",
+      "id": "AAMkAGFAKEsent00000000AAA=",
+      "displayName": "Sent Items",
+      "parentFolderId": "AAMkAGFAKEroot00000000AAA=",
+      "childFolderCount": 0,
+      "unreadItemCount": 0,
+      "totalItemCount": 31,
+      "isHidden": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.mailSearchFolder",
+      "id": "AAMkAGFAKEsearch000000AAA=",
+      "displayName": "Unread from the team",
+      "parentFolderId": "AAMkAGFAKEroot00000000AAA=",
+      "childFolderCount": 0,
+      "unreadItemCount": 3,
+      "totalItemCount": 3,
+      "isHidden": false
+    }
+  ]
+}

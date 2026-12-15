@@ -1,0 +1,107 @@
+{
+  "@odata.context": "{{base}}/$metadata#Collection(message)",
+  "@odata.nextLink": "{{base}}/me/mailFolders('AAMkAGFAKEinbox0000000AAA%3D')/messages/delta?$skiptoken=FAKEskipTOKEN-messages-2",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.eventMessageRequest",
+      "@odata.etag": "W/\"CQAAABYAAAAFAKEetag0000001\"",
+      "id": "AAkALgAAFAKEmessage0001AAA=",
+      "lastModifiedDateTime": "2026-12-15T09:58:02Z",
+      "receivedDateTime": "2026-12-15T09:58:00Z",
+      "sentDateTime": "2026-12-15T09:57:58Z",
+      "hasAttachments": true,
+      "subject": "Invitation: Q1 planning",
+      "bodyPreview": "Thursday 17 December, 14:00-15:00\r\nRoom 4 and online",
+      "importance": "normal",
+      "parentFolderId": "AAMkAGFAKEinbox0000000AAA=",
+      "conversationId": "AAQkAGFAKEconversation01AAA=",
+      "isRead": false,
+      "isDraft": false,
+      "inferenceClassification": "focused",
+      "categories": [],
+      "flag": {
+        "flagStatus": "notFlagged"
+      },
+      "from": {
+        "emailAddress": {
+          "name": "Priya Raman",
+          "address": "priya@example.com"
+        }
+      },
+      "sender": {
+        "emailAddress": {
+          "name": "Priya Raman",
+          "address": "priya@example.com"
+        }
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "name": "Platform team",
+            "address": "platform@example.com"
+          }
+        }
+      ],
+      "ccRecipients": [
+        {
+          "emailAddress": {
+            "name": "Sam Lee",
+            "address": "sam@example.com"
+          }
+        }
+      ]
+    },
+    {
+      "@odata.type": "#microsoft.graph.message",
+      "@odata.etag": "W/\"CQAAABYAAAAFAKEetag0000002\"",
+      "id": "AAkALgAAFAKEmessage0002AAA=",
+      "lastModifiedDateTime": "2026-12-15T08:30:00Z",
+      "receivedDateTime": "2026-12-15T08:12:00Z",
+      "sentDateTime": "2026-12-15T08:11:55Z",
+      "hasAttachments": false,
+      "subject": "Re: Budget",
+      "bodyPreview": "Looks good to me.",
+      "importance": "high",
+      "parentFolderId": "AAMkAGFAKEinbox0000000AAA=",
+      "conversationId": "AAQkAGFAKEconversation02AAA=",
+      "isRead": true,
+      "isDraft": false,
+      "inferenceClassification": "other",
+      "categories": [
+        "Red category"
+      ],
+      "flag": {
+        "flagStatus": "flagged",
+        "startDateTime": {
+          "dateTime": "2026-12-15T00:00:00.0000000",
+          "timeZone": "UTC"
+        },
+        "dueDateTime": {
+          "dateTime": "2026-12-16T00:00:00.0000000",
+          "timeZone": "UTC"
+        }
+      },
+      "from": {
+        "emailAddress": {
+          "name": "Jonas Berg",
+          "address": "jonas@example.com"
+        }
+      },
+      "sender": {
+        "emailAddress": {
+          "name": "Jonas Berg",
+          "address": "jonas@example.com"
+        }
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "name": "Alex Doe",
+            "address": "alex@example.com"
+          }
+        }
+      ],
+      "ccRecipients": []
+    }
+  ]
+}

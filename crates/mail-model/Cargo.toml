@@ -1,6 +1,6 @@
 [package]
 name = "my-mail-model"
-description = "The plain types of my-mail: accounts, identities, addresses. No I/O."
+description = "The plain types of my-mail: accounts, addresses, folders, messages, the message list. No I/O."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
