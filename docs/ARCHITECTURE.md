@@ -8,8 +8,12 @@ fix it in the same change.
 1. **Linux only, the same on every desktop.** Any distribution, any desktop, Wayland first and X11
    too. Windows and macOS are not targets (the owner's decision, 2026-12-15). The app draws its own
    controls; nothing depends on KDE, GNOME or any desktop's style.
-2. **Native and fast.** No Electron, no web view for the interface. A list of 100 000 messages
-   scrolls at the display's refresh rate.
+2. **Native and fast.** No Electron, no web view for the interface. Measured targets, checked in
+   tests and before every milestone is marked done:
+   - a cold start shows the cached Inbox in under **1 second**;
+   - a list of **100 000** messages scrolls at the display's refresh rate;
+   - idle memory stays under **150 MB** while no HTML message is open. Qt WebEngine (Chromium) is
+     loaded only when the first HTML message is shown, and only one instance exists.
 3. **Safe with untrusted input.** Every message is written by a stranger. Parsing happens in Rust,
    HTML is sanitised and shown with scripts off, remote content is blocked by default.
 4. **Free, open, private.** GPL-3.0-or-later, no server of ours, no telemetry.
@@ -37,7 +41,7 @@ crates/
                            the OS credential store
   graph/                   Microsoft Graph client: mail folders, messages, delta, send, attachments,
                            upload sessions, $batch, throttling
-  store/                   SQLite cache (schema, migrations), message bodies on disk, Tantivy index
+  store/                   SQLite cache (schema, migrations), message bodies on disk, FTS5 index
   sync/                    the sync engine: per-folder delta, outbox, retries, offline queue
   sanitize/                HTML sanitising and the remote-content policy
   core/                    the facade the bridge talks to: commands in, events out
@@ -73,12 +77,18 @@ without a display.
 - Authorisation code flow with **PKCE**, as a **public client**: no client secret exists or is
   ever needed. The system browser opens Microsoft's page; the answer comes back to a loopback
   redirect (`http://localhost:<random port>`), which Entra allows for native apps.
-- Scopes: `offline_access`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `MailboxSettings.ReadWrite`.
-  Calendar and contacts add `Calendars.ReadWrite` and `Contacts.ReadWrite` later.
+- Scopes: `offline_access`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `MailboxSettings.ReadWrite`,
+  `Calendars.ReadWrite` (answering invitations and the agenda, phase 1). Contacts add
+  `Contacts.ReadWrite` in phase 2.
 - The refresh token goes to the Secret Service (the freedesktop secrets API; inside Flatpak through
   the secret portal); access tokens live in memory.
-- Some organisations let only an administrator approve a new app. The app recognises that answer,
-  explains it in plain words and gives the user a short message to send to their administrator.
+- Some organisations let only an administrator approve a new app (and many allow user consent only
+  for apps from verified publishers). The app recognises that answer (`AADSTS65001`,
+  `AADSTS90094` and their kin), explains it in plain words and gives the user a ready message for
+  their IT team.
+- **The organisation's own registration.** An organisation that will not consent to ours can
+  register the app in its own tenant; the user enters that client id and tenant id in the sign-in
+  screen, and the account uses them instead of ours. The same code path, no other difference.
 
 **The app registration.** One multi-tenant Entra app registration ("accounts in any organisational
 directory and personal Microsoft accounts"), platform "Mobile and desktop", redirect `http://localhost`.
@@ -97,12 +107,31 @@ the "unverified" label on the consent page.
   concurrency limit (4).
 - No push: Graph change notifications need a public HTTPS endpoint, which a desktop app does not have.
   The client polls delta, often for the open folder and the Inbox, rarely for the rest.
+- **Focused and Other** come from each message's `inferenceClassification`; moving a message between
+  them updates it on the server, so Outlook learns from it too.
+- **Conversations** group by `conversationId`; the list shows one row per conversation by default.
+- **Snooze.** Graph has no snooze. my-mail moves a snoozed message to a folder of its own
+  ("Snoozed") on the server, so it leaves the Inbox on every device, and stores the due time in a
+  single-value extended property on the message. At the due time (or at the next start, if the app
+  was closed) it moves the message back and marks it unread. Another my-mail install reads the same
+  property, so either can wake it.
+
+**Calendar in phase 1**
+- An invitation (`eventMessage` with `meetingMessageType` `meetingRequest`) is answered through its
+  event: `POST /me/events/{id}/accept`, `tentativelyAccept`, `decline`, with a proposed new time where
+  the organiser allows it.
+- "You are free then" comes from `GET /me/calendarView` over the meeting's time.
+- The next-meeting card and today's agenda read `calendarView` for today, refreshed with the mail
+  poll. Read-only; the full calendar is phase 2.
 
 **Sending**
 - Drafts are real server drafts (`POST /me/messages`, then `PATCH`), so they appear in Outlook on the
   web and on the phone; `POST /me/messages/{id}/send` sends.
 - Attachments over 3 MB use an upload session (`…/attachments/createUploadSession`).
 - An **outbox**: sending works offline and goes out when the connection is back.
+- **Undo send.** A sent message waits in the outbox for 10 seconds (a setting) before the send call;
+  "Undo" in that window takes it back to the editor. Nothing has reached the server, so the undo is
+  certain.
 
 ## 6. Storage
 
@@ -112,8 +141,10 @@ the "unverified" label on the consent page.
 - **SQLite** (`rusqlite`, bundled SQLite): accounts (without secrets), folders, message headers,
   flags, the sync state (delta links), the outbox. Schema changes are numbered migrations.
 - **Bodies and attachments** as files next to it, by content hash.
-- **Search:** a local **Tantivy** index over subject, people, body text and attachment names; for
-  mail not cached locally the server's `$search` (KQL) fills in. One search box, both sources.
+- **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
+  and attachment names; for mail not cached locally the server's `$search` (KQL) fills in. One
+  search box, both sources. FTS5 keeps one store and one transaction per change; a separate engine
+  (Tantivy) is considered only if measurements show FTS5 too slow.
 - A per-account "keep mail offline for N months" setting bounds disk use.
 
 ## 7. Showing mail safely
@@ -142,6 +173,11 @@ the "unverified" label on the consent page.
   (`Qt.styleHints.colorScheme`) unless the user picks one.
 - Fonts are bundled, so text looks and measures the same everywhere.
 - Keyboard first: every action has a shortcut, the list works without a mouse.
+- **The command palette** (`Ctrl+K`) lists every action the core offers in the current context,
+  with its shortcut. The list of commands is the core's (Rust), so palette, menus and shortcuts can
+  never disagree; QML only filters and shows it.
+- **Density**: comfortable and compact rows, a setting; both come from `Theme` tokens.
+- The visual language and every screen's layout: `docs/DESIGN.md`.
 - Accessibility: every control has an accessible name and role; contrast checked in both themes.
 - Translations with Qt's `.ts` files.
 

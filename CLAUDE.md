@@ -73,9 +73,10 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   (2026-12-14). Small commits, each passing the checks above; no AI attribution trailers in commit
   messages. CI must stay green; a red CI is fixed first.
 - **Never release on your own.** No version tag, no GitHub release, no package published
-  (Flathub) until the owner has tested the build on real accounts and says to release
-  (the owner's rule, 2026-12-14). Until then, prepare everything a release needs (changelog,
-  packaging, CI) and stop there.
+  (Flathub) until the product is complete, the owner has tested it on real accounts and says to
+  release (the owner's rules, 2026-12-14 and 2026-12-15: no early releases). Until then, prepare
+  everything a release needs (changelog, packaging, CI) and stop there. Commits and pushes to
+  `main` need no permission.
 
 ## Working conventions
 

@@ -9,19 +9,20 @@ and this file says so. Linux is the only platform (2026-12-15).
 | # | Milestone | Done when |
 | --- | --- | --- |
 | M0 | **Skeleton** | Cargo workspace and `app/` build; a Qt Quick window opens from Rust through `cxx-qt` on Wayland and X11; CI runs fmt, clippy, the Rust tests and the QML tests on Linux |
-| M1 | **Sign-in** | add and remove Microsoft accounts (work, school, personal); refresh token in the OS credential store; the admin-approval case explained; several accounts at once |
-| M2 | **Folders and list** | folder tree with unread counts; message list from SQLite, kept current by delta sync; 100 000 rows scroll smoothly; works offline with what is cached |
-| M3 | **Reading** | reading pane: sanitised HTML in a locked-down WebEngine view, plain text, attachments listed, saved and opened on request; remote pictures on request, per message or per sender |
-| M4 | **Actions** | read/unread, flag, categories, move, archive, delete (to Deleted Items), junk; applied locally at once, synced, undoable; multi-select |
-| M5 | **Writing** | new mail, reply, reply all, forward; rich-text editor; attachments (upload sessions over 3 MB); server drafts; signatures; outbox that works offline |
+| M1 | **Sign-in** | add and remove Microsoft accounts (work, school, personal); refresh token in the Secret Service; the admin-approval case explained with a ready message for the IT team; sign-in with the organisation's own app registration (client and tenant id); several accounts at once |
+| M2 | **Folders and list** | folder tree with unread counts and Favourites (All inboxes); message list from SQLite, kept current by delta sync, grouped by conversation; Focused and Other; filters (All, Unread, Flagged, To me, Has files); comfortable and compact density; 100 000 rows scroll smoothly; works offline with what is cached |
+| M3 | **Reading** | reading pane: sanitised HTML in a locked-down WebEngine view, plain text, attachments listed, saved and opened on request; remote pictures on request, per message or per sender; meeting invitations answered from the message (accept, maybe, decline, propose a new time) with "you are free then" |
+| M4 | **Actions** | read/unread, flag, categories, move, archive, delete (to Deleted Items), junk, snooze; applied locally at once, synced, undoable; multi-select; the command palette (`Ctrl+K`) reaches every action |
+| M5 | **Writing** | new mail, reply, reply all, forward; rich-text editor; attachments (upload sessions over 3 MB); server drafts; signatures; outbox that works offline; undo send (10 s) |
+| D1 | **Daily driver** | the owner leaves Outlook for it: desktop notifications for new mail, local search over cached mail (SQLite FTS5), the next-meeting card and today's agenda (read-only), keyboard shortcuts for everything built so far |
 | M6 | **Search** | one search box over the local index and the server's search; filters (from, to, has attachment, date, unread, flagged) |
-| M7 | **Daily use** | desktop notifications for new mail, `mailto:` handling, automatic replies (out of office), settings, light and dark, keyboard shortcuts for everything |
-| R1 | **Release 0.1** | Flatpak on Flathub; user guide in the README |
+| M7 | **Daily use** | `mailto:` handling, automatic replies (out of office), settings, light and dark, keyboard shortcuts for everything |
+| R1 | **First release** | only when the product is complete and the owner says so: Flatpak on Flathub, user guide in the README |
 
 ## Phase 2: calendar and contacts (Microsoft)
 
-Calendar (day, week, month; meetings, invitations, recurrence, reminders, free/busy), contacts,
-answering invitations from the message itself.
+The full calendar (day, week, month; creating and editing meetings, recurrence, reminders,
+free/busy) and contacts. Answering invitations and the read-only agenda come earlier, in M3 and D1.
 
 ## Phase 3: every other account
 
@@ -44,11 +45,10 @@ Taken in the project by industry standards and ease of use, recorded in `docs/DE
 waiting for the owner (CLAUDE.md, "How to work"), except where money or the owner's accounts are
 involved.
 
-- **The look** (before M2's first screen). Drawn on the owner's design canvas: three directions
-  (2026-12-14) and a proposal (2026-12-15) waiting for the owner's approval. Unlike other decisions,
-  this one is the owner's: no interface code before the approval.
-- **The typeface** to bundle.
 - **Gmail verification** (Phase 3, see above).
+
+Decided: the look (proposal D, approved by the owner on 2026-12-15, `docs/DESIGN.md`) and the
+typeface (Ubuntu Sans and Ubuntu Sans Mono, bundled).
 
 ## Things the owner has to do by hand
 

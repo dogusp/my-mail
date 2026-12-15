@@ -30,7 +30,7 @@ people who want their Microsoft 365 mail without Outlook.
 ## Technology
 
 Rust (core: accounts, sync, storage, search) · Qt 6 Qt Quick (interface, drawn by our own controls) ·
-`cxx-qt` (the bridge) · SQLite (local cache) · Tantivy (full-text search) · Qt WebEngine (showing
+`cxx-qt` (the bridge) · SQLite (local cache and FTS5 full-text search) · Qt WebEngine (showing
 HTML mail, sandboxed). Package: a Flatpak, on Flathub.
 
 ## Licence
