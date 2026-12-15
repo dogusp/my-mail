@@ -9,7 +9,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 
 ## Hard rules
 
-- **Everything is written in English**: code, comments, file names, docs, commit messages.
+- **Everything is written in English**: code, comments, file names, docs, commit messages, and the
+  product itself. **The interface is English only, for good** (the owner's rule, 2026-12-15): no
+  translations, no `.ts` files, no translation tooling.
 - **Free and open source, forever** (the owner's rule, 2026-12-14): GPL-3.0-or-later. No paid tier,
   no paid features, no ads, no telemetry, no server of ours. Never add anything that phones home.
 - **Linux only** (the owner's rule, 2026-12-15). No Windows or macOS code paths, builds, CI jobs,
@@ -95,6 +97,7 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Name: `my-mail`** (2026-12-14), a technical name.
 - **Microsoft 365 first** (2026-12-14), through Microsoft Graph; the rest in later phases.
 - **Linux only** (2026-12-15): Windows and macOS dropped for good, by the owner.
+- **English only** (2026-12-15): the interface has one language, English; no translations.
 - **Packaging** (2026-12-15): Flatpak, published on Flathub; nothing else.
 - **Complete tests and live tests, no shortcuts** (2026-12-15), the owner's rule (see Hard rules).
 - **The look**: drawn on the owner's design canvas ("Mail client main screen", private to the owner)

@@ -49,7 +49,7 @@ app/
   src/                     main.rs, cxx-qt bridge objects and models
   qml/                     the interface: Main.qml, views, our own controls (qml/Controls/)
   shims/                   the few C++ files (see §2)
-  resources/               icons, bundled fonts, translations
+  resources/               icons, bundled fonts
 packaging/
   flatpak/                 io.github.dogusp.MyMail manifest, desktop file, AppStream metadata
 docs/
@@ -179,7 +179,8 @@ the "unverified" label on the consent page.
 - **Density**: comfortable and compact rows, a setting; both come from `Theme` tokens.
 - The visual language and every screen's layout: `docs/DESIGN.md`.
 - Accessibility: every control has an accessible name and role; contrast checked in both themes.
-- Translations with Qt's `.ts` files.
+- **English only** (the owner's decision, 2026-12-15): one interface language, no translations and
+  no translation tooling.
 
 ## 10. Packaging
 
