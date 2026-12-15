@@ -1,0 +1,1511 @@
+//! The QML side of the application, checked from `cargo test`:
+//!
+//! - the Qt Quick Test suites in `app/qml/tests/tst_*.qml`, run headless with Qt's
+//!   `qmltestrunner` against the module's real QML files (and a stand-in for the Rust `Session`);
+//! - `qmllint` over the module as the build exported it, with the real `Session` type;
+//! - the module's file list (`qml_module.rs`) against the files on disk, and the stand-in
+//!   `Session` against the real one;
+//! - every token in `Theme` against the token tables of `docs/DESIGN.md` §2, the shipped icon
+//!   list against `app/resources/icons`, and rules every QML file must keep.
+//!
+//! Any QML warning fails these tests. Qt is found through `qmake6` (or `QMAKE`).
+
+// A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+// The runners' output is printed so that `cargo test -- --nocapture` (and a failure) shows it.
+#![allow(clippy::print_stdout)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+
+include!("../qml_module.rs");
+
+/// The crate's directory, `app/`.
+fn app_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Qt's binaries directory, from `qmake -query QT_INSTALL_BINS`.
+fn qt_bins() -> PathBuf {
+    let candidates: Vec<String> = match std::env::var("QMAKE") {
+        Ok(qmake) => vec![qmake],
+        Err(_) => vec!["qmake6".to_owned(), "qmake".to_owned()],
+    };
+    for qmake in &candidates {
+        if let Ok(output) = Command::new(qmake)
+            .args(["-query", "QT_INSTALL_BINS"])
+            .output()
+            && output.status.success()
+        {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+    }
+    panic!("Qt not found: none of {candidates:?} answered `-query QT_INSTALL_BINS`; set QMAKE");
+}
+
+/// The directory `cxx-qt-build` exported the built QML module to (`<target>/cxxqt/qml_modules`).
+fn exported_modules() -> PathBuf {
+    if let Ok(dir) = std::env::var("CXX_QT_EXPORT_DIR") {
+        return PathBuf::from(dir).join("qml_modules");
+    }
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .expect("the target tmp dir has a parent")
+        .to_path_buf();
+    let dir = target.join("cxxqt").join("qml_modules");
+    assert!(
+        dir.join(QML_URI).join("qmldir").is_file(),
+        "the built QML module is not at {}; build the app first",
+        dir.display()
+    );
+    dir
+}
+
+/// Qt's environment for headless runs: no display, messages on stderr (not the journal), our
+/// controls' base style and no user configuration.
+fn headless(command: &mut Command) -> &mut Command {
+    command
+        .env("QT_QPA_PLATFORM", "offscreen")
+        .env("QT_FORCE_STDERR_LOGGING", "1")
+        .env("QT_QUICK_CONTROLS_STYLE", "Basic")
+        .env_remove("QT_LOGGING_RULES")
+        .env_remove("QML_IMPORT_PATH")
+        .env_remove("QML2_IMPORT_PATH")
+}
+
+/// The import tree of [`build_test_import_tree`], built once for all the tests of this binary
+/// (they run in parallel).
+fn test_import_tree() -> PathBuf {
+    static TREE: OnceLock<PathBuf> = OnceLock::new();
+    TREE.get_or_init(|| build_test_import_tree().expect("the test import tree can be built"))
+        .clone()
+}
+
+/// Builds the import tree the QML tests load `MyMail` from: the module's own files (linked,
+/// at the same relative paths as in the application's resources) and a qmldir generated from
+/// `qml_module.rs`, with the stand-in `Session` in place of the Rust one.
+fn build_test_import_tree() -> io::Result<PathBuf> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("qml-test-imports");
+    let module = root.join(QML_URI);
+    if module.exists() {
+        fs::remove_dir_all(&module)?;
+    }
+    fs::create_dir_all(&module)?;
+    std::os::unix::fs::symlink(app_dir().join("qml"), module.join("qml"))?;
+    std::os::unix::fs::symlink(app_dir().join("resources"), module.join("resources"))?;
+
+    let mut qmldir = format!("module {QML_URI}\n");
+    qmldir.push_str("singleton Session 1.0 qml/tests/mock/Session.qml\n");
+    for &(path, singleton) in QML_FILES {
+        let name = Path::new(path)
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .expect("QML file names are text");
+        let prefix = if singleton { "singleton " } else { "" };
+        writeln!(qmldir, "{prefix}{name} 1.0 {path}").expect("writing to a String cannot fail");
+    }
+    fs::write(module.join("qmldir"), qmldir)?;
+    Ok(root)
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Lines of Qt Test output that report a warning or an error, wherever they come from.
+fn warnings(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("QWARN")
+                || line.starts_with("QCRITICAL")
+                || line.starts_with("QFATAL")
+                || line.starts_with("QSYSTEM")
+                || line.starts_with("Warning:")
+                || line.contains(": QML ")
+                || line.contains("qrc:/")
+                || (line.starts_with("file://") && line.contains(".qml:"))
+        })
+        .collect()
+}
+
+/// Runs `qmltestrunner` on `input` (a test file or the tests directory) and returns its output.
+fn run_qml_tests(input: &Path) -> (Output, String) {
+    let imports = test_import_tree();
+    let runner = qt_bins().join("qmltestrunner");
+    let output = headless(&mut Command::new(&runner))
+        .arg("-import")
+        .arg(&imports)
+        .arg("-input")
+        .arg(input)
+        .output()
+        .unwrap_or_else(|error| panic!("{} could not run: {error}", runner.display()));
+    let log = text(&output);
+    (output, log)
+}
+
+#[test]
+fn qml_tests_pass_without_warnings() {
+    let (output, log) = run_qml_tests(&app_dir().join("qml").join("tests"));
+    println!("{log}");
+
+    let totals = log
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("Totals:"))
+        .unwrap_or_else(|| panic!("qmltestrunner printed no totals:\n{log}"));
+    assert!(
+        output.status.success(),
+        "QML tests failed ({totals}), exit status {}",
+        output.status
+    );
+    assert!(totals.contains(" 0 failed"), "QML tests failed: {totals}");
+    let found = warnings(&log);
+    assert!(
+        found.is_empty(),
+        "QML warnings are failures:\n{}",
+        found.join("\n")
+    );
+}
+
+/// `qmllint` reports one false positive with `cxx-qt`'s module layout: the module's qmldir
+/// sits one directory above its QML files, and qmllint looks for a singleton's qmldir entry
+/// in the file's own directory.
+fn is_layout_false_positive(line: &str) -> bool {
+    QML_FILES.iter().any(|&(path, singleton)| {
+        let name = Path::new(path).file_stem().and_then(OsStr::to_str);
+        singleton
+            && name.is_some_and(|name| {
+                line == format!(
+                    "Warning: {path}:: Type {name} not declared as singleton in qmldir but using pragma Singleton [import]"
+                )
+            })
+    })
+}
+
+#[test]
+fn qmllint_finds_nothing() {
+    let modules = exported_modules();
+    let module = modules.join(QML_URI);
+    let lint = qt_bins().join("qmllint");
+    let files: Vec<&str> = QML_FILES.iter().map(|&(path, _)| path).collect();
+    let output = Command::new(&lint)
+        .current_dir(&module)
+        .arg("-I")
+        .arg(&modules)
+        .args(&files)
+        .output()
+        .unwrap_or_else(|error| panic!("{} could not run: {error}", lint.display()));
+    let log = text(&output);
+    println!("{log}");
+    assert!(output.status.success(), "qmllint failed:\n{log}");
+
+    let problems: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("Warning:") || line.starts_with("Error:"))
+        .filter(|line| !is_layout_false_positive(line))
+        .collect();
+    assert!(problems.is_empty(), "qmllint:\n{}", problems.join("\n"));
+}
+
+fn files_under(dir: &Path, extension: &str, skip: Option<&Path>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current).expect("the directory is readable") {
+            let path = entry.expect("the entry is readable").path();
+            if skip.is_some_and(|skip| path == skip) {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension() == Some(OsStr::new(extension)) {
+                let relative = path.strip_prefix(app_dir()).expect("under app/");
+                found.insert(relative.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_module_lists_every_qml_file() {
+    let qml = app_dir().join("qml");
+    let on_disk = files_under(&qml, "qml", Some(&qml.join("tests")));
+    let listed: BTreeSet<String> = QML_FILES.iter().map(|&(p, _)| p.to_owned()).collect();
+    assert_eq!(on_disk, listed, "qml_module.rs and app/qml/ disagree");
+}
+
+#[test]
+fn the_module_lists_every_resource() {
+    let resources = app_dir().join("resources");
+    let mut on_disk = files_under(&resources, "svg", None);
+    on_disk.extend(files_under(&resources, "ttf", None));
+    let listed: BTreeSet<String> = RESOURCES.iter().map(|&p| p.to_owned()).collect();
+    assert_eq!(on_disk, listed, "qml_module.rs and app/resources/ disagree");
+}
+
+#[test]
+fn the_bridge_files_exist() {
+    for file in BRIDGE_FILES {
+        assert!(
+            app_dir().join(file).is_file(),
+            "{file} is listed but missing"
+        );
+    }
+}
+
+/// Members declared in a `Component { name: "<component>" ... }` block of a qmltypes file, for
+/// the given kind (`Property` or `Signal`), without Qt's generated change signals: each name
+/// with its C++ type (empty for signals).
+fn qmltypes_members(qmltypes: &str, component: &str, kind: &str) -> BTreeMap<String, String> {
+    let start = qmltypes
+        .find(&format!("name: \"{component}\""))
+        .unwrap_or_else(|| panic!("{component} is not in plugin.qmltypes"));
+    // The component's block ends where the next component starts.
+    let block = &qmltypes[start..];
+    let block = block.find("Component {").map_or(block, |end| &block[..end]);
+    let quoted = |text: &str, key: &str| -> Option<String> {
+        text.split(&format!("{key}: \""))
+            .nth(1)
+            .and_then(|tail| tail.split('"').next())
+            .map(str::to_owned)
+    };
+    let mut members = BTreeMap::new();
+    for (index, _) in block.match_indices(&format!("{kind} {{")) {
+        let rest = &block[index..];
+        let member = &rest[..rest.find('}').expect("a closed member")];
+        let name = quoted(member, "name").expect("every member has a name");
+        if kind == "Signal" && name.ends_with("Changed") {
+            continue;
+        }
+        assert!(
+            !member.contains("Parameter"),
+            "{name} has parameters; compare them here too"
+        );
+        members.insert(name, quoted(member, "type").unwrap_or_default());
+    }
+    members
+}
+
+/// The QML type a C++ property type is declared with in QML.
+fn qml_type(cpp: &str) -> &'static str {
+    match cpp {
+        "QString" => "string",
+        "bool" => "bool",
+        "int" => "int",
+        "double" => "real",
+        other => panic!("no QML type known for {other}; add it here"),
+    }
+}
+
+#[test]
+fn the_stand_in_session_matches_the_real_one() {
+    let qmltypes = fs::read_to_string(exported_modules().join(QML_URI).join("plugin.qmltypes"))
+        .expect("the built module has plugin.qmltypes");
+    let real_properties: BTreeMap<String, String> =
+        qmltypes_members(&qmltypes, "Session", "Property")
+            .into_iter()
+            .map(|(name, cpp)| (name, qml_type(&cpp).to_owned()))
+            .collect();
+    let real_signals: BTreeSet<String> = qmltypes_members(&qmltypes, "Session", "Signal")
+        .into_keys()
+        .collect();
+    assert!(
+        !real_properties.is_empty(),
+        "no properties found for Session"
+    );
+
+    let mock = fs::read_to_string(app_dir().join("qml/tests/mock/Session.qml"))
+        .expect("the stand-in Session exists");
+    let mock_properties: BTreeMap<String, String> = mock
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("property "))
+        .map(|rest| {
+            let mut words = rest.split_whitespace();
+            let kind = words.next().expect("a type").to_owned();
+            let name = words
+                .next()
+                .expect("a name")
+                .trim_end_matches(':')
+                .to_owned();
+            (name, kind)
+        })
+        .collect();
+    let mock_signals: BTreeSet<String> = mock
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("signal "))
+        .map(|rest| {
+            let (name, parameters) = rest.split_once('(').unwrap_or((rest, ")"));
+            assert_eq!(
+                parameters.trim(),
+                ")",
+                "the stand-in's {name} has parameters"
+            );
+            name.trim().to_owned()
+        })
+        .collect();
+
+    assert_eq!(
+        mock_properties, real_properties,
+        "properties or their types differ"
+    );
+    assert_eq!(mock_signals, real_signals, "signals differ");
+}
+
+#[test]
+fn the_warning_filter_catches_qt_warnings() {
+    let log = "\
+QWARN  : Main::test_x() qrc:/qt/qml/MyMail/qml/Main.qml:3: ReferenceError: x is not defined
+QINFO  : Theme::test_contrast(dark) contrast dark: text on window = 14.84
+file:///tmp/MyMail/qml/Main.qml:12:5: QML Rectangle: Binding loop detected
+PASS   : Theme::initTestCase()
+Totals: 3 passed, 0 failed, 0 skipped, 0 blacklisted, 5ms";
+    let found = warnings(log);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].starts_with("QWARN"));
+    assert!(found[1].contains("Binding loop"));
+}
+
+// --- Rules every QML file keeps -----------------------------------------------------------------
+
+/// Every `.qml` file under `app/qml`, tests included, with its text.
+fn qml_sources() -> Vec<(String, String)> {
+    files_under(&app_dir().join("qml"), "qml", None)
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(app_dir().join(&path)).expect("readable");
+            (path, source)
+        })
+        .collect()
+}
+
+/// Links leave the application only through Rust, which can check them first: QML never opens
+/// a URL itself.
+#[test]
+fn no_qml_opens_urls_itself() {
+    for (path, source) in qml_sources() {
+        assert!(
+            !source.contains("openUrlExternally"),
+            "{path} calls Qt.openUrlExternally; open links through a Session invokable"
+        );
+    }
+}
+
+/// The elements that show text and guess its format unless told: Qt's default `AutoText` treats
+/// anything that looks like HTML as rich text, which can load images and change the layout.
+const TEXT_ELEMENTS: &[&str] = &[
+    "Text",
+    "T.Label",
+    "Label",
+    "TextEdit",
+    "T.TextArea",
+    "TextArea",
+];
+
+/// The text of a QML block that starts at the `{` at `open`, without its nested blocks: the
+/// properties of that element only.
+fn own_properties(source: &str, open: usize) -> String {
+    let mut depth = 0_usize;
+    let mut own = String::new();
+    for c in source[open..].chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return own;
+                }
+            }
+            _ if depth == 1 => own.push(c),
+            _ => {}
+        }
+    }
+    panic!("an unclosed block")
+}
+
+/// Where each element named `name` is declared in `source` (`Text {`, `contentItem: Text {`),
+/// with the index of its `{`.
+fn declarations(source: &str, name: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (index, _) in source.match_indices(name) {
+        let before = source[..index].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+            continue;
+        }
+        let rest = &source[index + name.len()..];
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with('{') {
+            found.push(index + name.len() + (rest.len() - trimmed.len()));
+        }
+    }
+    found
+}
+
+/// The problems of one QML file under the plain-text rule.
+fn plain_text_problems(path: &str, source: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for format in ["Text.RichText", "Text.AutoText", "Text.MarkdownText"] {
+        if source.contains(format) {
+            problems.push(format!("{path} uses {format}"));
+        }
+    }
+    for (number, line) in source.lines().enumerate() {
+        if line.contains("Text.StyledText") {
+            let previous = source
+                .lines()
+                .nth(number.wrapping_sub(1))
+                .unwrap_or_default();
+            if !previous.contains("core-built") {
+                problems.push(format!(
+                    "{path}:{}: Text.StyledText without a `// core-built` comment above it \
+                     (styled text is allowed only for markup Rust built)",
+                    number + 1
+                ));
+            }
+        }
+    }
+    // Label.qml sets the plain format for every Label; other elements state it themselves.
+    let labels_inherit = !path.ends_with("Controls/Label.qml");
+    for element in TEXT_ELEMENTS {
+        if *element == "Label" && labels_inherit {
+            continue;
+        }
+        for open in declarations(source, element) {
+            let own = own_properties(source, open);
+            let plain = own.contains("textFormat: Text.PlainText");
+            let styled = own.contains("textFormat: Text.StyledText");
+            if !plain && !styled {
+                let line = source[..open].lines().count();
+                problems.push(format!(
+                    "{path}:{line}: {element} without `textFormat: Text.PlainText`"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Text is shown as it is, never interpreted: every element that shows text states the plain
+/// format (a Label gets it from Label.qml), and only markup Rust built may be styled.
+#[test]
+fn every_text_is_plain() {
+    let mut problems = Vec::new();
+    for (path, source) in qml_sources() {
+        problems.extend(plain_text_problems(&path, &source));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_plain_text_rule_finds_what_it_should() {
+    let clean = "Item {\n    Text {\n        textFormat: Text.PlainText\n    }\n}\n";
+    assert_eq!(plain_text_problems("x.qml", clean), Vec::<String>::new());
+    let guessing = "Item {\n    contentItem: Text {\n        text: \"a\"\n    }\n}\n";
+    assert_eq!(plain_text_problems("x.qml", guessing).len(), 1);
+    // A format set in a child does not count for its parent.
+    let nested = "Text {\n    Text {\n        textFormat: Text.PlainText\n    }\n}\n";
+    assert_eq!(plain_text_problems("x.qml", nested).len(), 1);
+    let rich = "Label {\n    textFormat: Text.RichText\n}\n";
+    assert_eq!(plain_text_problems("x.qml", rich).len(), 1);
+    let styled = "Text {\n    textFormat: Text.StyledText\n}\n";
+    assert_eq!(plain_text_problems("x.qml", styled).len(), 1);
+    let built =
+        "Text {\n    // core-built: Rust escapes the subject\n    textFormat: Text.StyledText\n}\n";
+    assert_eq!(plain_text_problems("x.qml", built), Vec::<String>::new());
+    assert_eq!(
+        plain_text_problems("Controls/Label.qml", "T.Label {\n    id: control\n}\n").len(),
+        1
+    );
+    // Names that only contain an element's name are not that element.
+    assert_eq!(
+        plain_text_problems("x.qml", "MyText {\n}\nT.TextAreaX {\n}\n"),
+        Vec::<String>::new()
+    );
+}
+
+/// The icons `Icon` agrees to draw are exactly the files in `app/resources/icons`, and the
+/// module ships all of them.
+#[test]
+fn the_icon_list_matches_the_shipped_icons() {
+    let icon = fs::read_to_string(app_dir().join("qml/Controls/Icon.qml")).expect("readable");
+    let list = icon
+        .split("readonly property var shipped: [")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("Icon.qml has its `shipped` list");
+    let listed: BTreeSet<String> = list
+        .split(',')
+        .map(|name| name.trim().trim_matches('"').to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    let on_disk: BTreeSet<String> = files_under(&app_dir().join("resources/icons"), "svg", None)
+        .iter()
+        .map(|path| {
+            Path::new(path)
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .expect("icon names are text")
+                .to_owned()
+        })
+        .collect();
+    let in_module: BTreeSet<String> = RESOURCES
+        .iter()
+        .filter_map(|path| path.strip_prefix("resources/icons/"))
+        .filter_map(|file| file.strip_suffix(".svg"))
+        .map(str::to_owned)
+        .collect();
+
+    assert_eq!(
+        listed, on_disk,
+        "Icon.qml's list and app/resources/icons disagree"
+    );
+    assert_eq!(
+        in_module, on_disk,
+        "qml_module.rs and app/resources/icons disagree"
+    );
+}
+
+// --- Theme against DESIGN.md ---------------------------------------------------------------------
+
+/// A token's value as DESIGN.md writes it.
+#[derive(Debug, Clone, PartialEq)]
+enum Designed {
+    Number(f64),
+    /// Red, green, blue and alpha, 0 to 1.
+    Colour([f64; 4]),
+    /// The value of another token (`= accent`, `Easing.OutCubic`).
+    Same(String),
+}
+
+/// Which of Theme's dumps a designed value applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Every,
+    Dark,
+    Light,
+    Comfortable,
+    Compact,
+}
+
+impl Mode {
+    fn covers(self, dump: &str) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Dark => dump.starts_with("dark-"),
+            Self::Light => dump.starts_with("light-"),
+            Self::Comfortable => dump.ends_with("-comfortable"),
+            Self::Compact => dump.ends_with("-compact"),
+        }
+    }
+}
+
+/// `#rrggbb` or `#aarrggbb` (Qt's order).
+fn hex_colour(text: &str) -> Option<[f64; 4]> {
+    let hex = text.strip_prefix('#')?;
+    let byte = |i: usize| -> Option<f64> {
+        Some(f64::from(u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?) / 255.0)
+    };
+    match hex.len() {
+        6 => Some([byte(0)?, byte(2)?, byte(4)?, 1.0]),
+        8 => Some([byte(2)?, byte(4)?, byte(6)?, byte(0)?]),
+        _ => None,
+    }
+}
+
+/// `rgba(230,233,239,0.07)`.
+fn rgba_colour(text: &str) -> Option<[f64; 4]> {
+    let inner = text.strip_prefix("rgba(")?.strip_suffix(')')?;
+    let parts: Vec<f64> = inner
+        .split(',')
+        .map(|part| part.trim().parse::<f64>().ok())
+        .collect::<Option<_>>()?;
+    match parts[..] {
+        [r, g, b, a] => Some([r / 255.0, g / 255.0, b / 255.0, a]),
+        _ => None,
+    }
+}
+
+/// One value cell (or one part of a `a / b` cell): a colour, a reference to another token, or a
+/// number with an optional unit (`ms`, or `s` converted to ms) and a comment after it.
+fn designed_value(cell: &str) -> Option<Designed> {
+    let cell = cell.trim();
+    if let Some(name) = cell.strip_prefix("= `") {
+        return Some(Designed::Same(name.trim_end_matches('`').to_owned()));
+    }
+    if let Some(code) = cell.strip_prefix('`') {
+        let code = code.split('`').next()?;
+        if let Some(colour) = hex_colour(code).or_else(|| rgba_colour(code)) {
+            return Some(Designed::Colour(colour));
+        }
+        return Some(Designed::Same(code.to_owned()));
+    }
+    let end = cell
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(cell.len());
+    let number: f64 = cell[..end].parse().ok()?;
+    let unit = cell[end..].trim_start();
+    if unit == "s" || unit.starts_with("s ") {
+        Some(Designed::Number(number * 1000.0))
+    } else {
+        Some(Designed::Number(number))
+    }
+}
+
+/// The names in backticks in a table's first cell.
+fn token_names(cell: &str) -> Vec<String> {
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A value a §2 table defines: the token, the dumps it applies to, the value, and the
+/// subsection (`2.1` ...) it is in.
+type DesignToken = (String, Mode, Designed, String);
+
+/// The columns of a token table that describe rather than define. Any other column must be a
+/// mode the parser knows; a new kind of column fails the test instead of being skipped.
+const DESCRIPTION_COLUMNS: &[&str] = &["Used for", "Typical use", "Weights", ""];
+
+/// Rows of token tables that describe a shape rather than define a token, by their first cell.
+const NOT_TOKENS: &[&str] = &["round"];
+
+/// The mode a value column of a token table applies to.
+fn column_mode(column: &str) -> Option<Mode> {
+    match column {
+        "Dark" => Some(Mode::Dark),
+        "Light" => Some(Mode::Light),
+        "Compact" => Some(Mode::Compact),
+        "px" | "Value" | "Size / line" => Some(Mode::Every),
+        c if c.starts_with("Comfortable") => Some(Mode::Comfortable),
+        c if DESCRIPTION_COLUMNS.contains(&c) => None,
+        c => panic!("DESIGN.md §2 has a token column this test does not know: {c:?}"),
+    }
+}
+
+/// Every token DESIGN.md's §2 tables define, with the modes it applies to.
+fn design_tokens(design: &str) -> Vec<DesignToken> {
+    let section_text = design
+        .split("\n## 2.")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## 3.").next())
+        .expect("DESIGN.md has a §2");
+    let mut tokens = Vec::new();
+    let mut section = String::new();
+    let mut header: Option<Vec<String>> = None;
+    for line in section_text.lines() {
+        let line = line.trim();
+        if let Some(heading) = line.strip_prefix("### ") {
+            heading
+                .split_whitespace()
+                .next()
+                .expect("a numbered heading")
+                .clone_into(&mut section);
+        }
+        if !line.starts_with('|') {
+            header = None;
+            continue;
+        }
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if cells.first().is_some_and(|cell| cell.starts_with("---")) {
+            continue;
+        }
+        let Some(columns) = &header else {
+            if cells.first() == Some(&"Token") {
+                header = Some(cells.iter().map(|cell| (*cell).to_owned()).collect());
+            } else {
+                // Not a token table (contrast, accents, disabled controls): no columns to read.
+                header = Some(Vec::new());
+            }
+            continue;
+        };
+        if columns.is_empty() {
+            continue;
+        }
+        assert_eq!(
+            cells.len(),
+            columns.len(),
+            "a row with the wrong cell count: {line}"
+        );
+        let names = token_names(cells[0]);
+        if NOT_TOKENS.contains(&cells[0]) {
+            assert!(names.is_empty(), "{line}");
+            continue;
+        }
+        assert!(
+            !names.is_empty(),
+            "a token row without a token name: {line}"
+        );
+        for (column, cell) in columns.iter().zip(&cells).skip(1) {
+            let Some(mode) = column_mode(column) else {
+                continue;
+            };
+            let parts: Vec<&str> = cell.split(" / ").collect();
+            let mut push = |name: String, value: Designed| {
+                tokens.push((name, mode, value, section.clone()));
+            };
+            if column == "Size / line" {
+                let [name] = &names[..] else {
+                    panic!("one token per type row: {line}")
+                };
+                let [size, height] = parts[..] else {
+                    panic!("`size / line` expected: {line}")
+                };
+                for (token, value) in [(name.clone(), size), (format!("{name}Line"), height)] {
+                    push(
+                        token,
+                        designed_value(value).unwrap_or_else(|| panic!("{line}")),
+                    );
+                }
+            } else if names.len() == 1
+                && parts.len() == 2
+                && parts[0].ends_with(" dark")
+                && parts[1].ends_with(" light")
+            {
+                // `0.07 dark / 0.06 light`
+                for (part, part_mode) in [(parts[0], Mode::Dark), (parts[1], Mode::Light)] {
+                    let value = designed_value(part.rsplit_once(' ').map_or(part, |(v, _)| v))
+                        .unwrap_or_else(|| panic!("{line}"));
+                    tokens.push((names[0].clone(), part_mode, value, section.clone()));
+                }
+            } else if parts.len() == names.len() {
+                for (name, part) in names.iter().zip(parts) {
+                    push(
+                        name.clone(),
+                        designed_value(part).unwrap_or_else(|| panic!("{line}")),
+                    );
+                }
+            } else {
+                assert_eq!(names.len(), 1, "one value for several tokens: {line}");
+                push(
+                    names[0].clone(),
+                    designed_value(cell).unwrap_or_else(|| panic!("{line}")),
+                );
+            }
+        }
+    }
+    tokens
+}
+
+/// What Theme printed for one mode: token name to a number or a colour string.
+#[derive(Debug, Clone, PartialEq)]
+enum Dumped {
+    Number(f64),
+    Text(String),
+}
+
+/// The flat JSON object `tst_ThemeTokens.qml` prints: string keys, number or string values.
+fn parse_dump(json: &str) -> BTreeMap<String, Dumped> {
+    let value: serde_json::Value = serde_json::from_str(json).expect("the dump is JSON");
+    let object = value.as_object().expect("the dump is a JSON object");
+    object
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::Number(number) => {
+                    Dumped::Number(number.as_f64().expect("a finite number"))
+                }
+                serde_json::Value::String(text) => Dumped::Text(text.clone()),
+                other => panic!("{key}: a number or a string expected, got {other}"),
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+/// Theme's tokens in each of the four modes (`dark-comfortable` ...), printed once by
+/// `tst_ThemeTokens.qml` and shared by the tests that need them.
+fn theme_dumps() -> &'static BTreeMap<String, BTreeMap<String, Dumped>> {
+    static DUMPS: OnceLock<BTreeMap<String, BTreeMap<String, Dumped>>> = OnceLock::new();
+    DUMPS.get_or_init(|| {
+        let (output, log) = run_qml_tests(&app_dir().join("qml/tests/tst_ThemeTokens.qml"));
+        assert!(output.status.success(), "tst_ThemeTokens failed:\n{log}");
+        let dumps: BTreeMap<String, BTreeMap<String, Dumped>> = log
+            .lines()
+            .filter_map(|line| line.split_once("THEME-TOKENS ").map(|(_, rest)| rest))
+            .map(|rest| {
+                let (mode, json) = rest.split_once(' ').expect("mode and tokens");
+                (mode.to_owned(), parse_dump(json))
+            })
+            .collect();
+        assert_eq!(dumps.len(), 4, "four modes dumped:\n{log}");
+        dumps
+    })
+}
+
+fn matches(designed: &Designed, actual: &Dumped, dump: &BTreeMap<String, Dumped>) -> bool {
+    match (designed, actual) {
+        (Designed::Number(expected), Dumped::Number(actual)) => (expected - actual).abs() < 1e-9,
+        (Designed::Colour(expected), Dumped::Text(actual)) => {
+            hex_colour(actual).is_some_and(|actual| {
+                // Qt prints 8 bits a channel; DESIGN's alphas have two decimals.
+                expected
+                    .iter()
+                    .zip(actual)
+                    .all(|(e, a)| (e - a).abs() <= 0.5 / 255.0 + 1e-9)
+            })
+        }
+        (Designed::Same(other), actual) => dump.get(other) == Some(actual),
+        _ => false,
+    }
+}
+
+/// Theme's values that DESIGN.md describes in words rather than in a token table, each with
+/// where. A new value in Theme must either appear in a table or be added here with its reason.
+const THEME_EXTRAS: &[(&str, &str)] = &[
+    (
+        "none",
+        "§2.1: no fill; the one name for transparent, so no colour is written inline",
+    ),
+    (
+        "accentHoverOverlay",
+        "§2.1 hover: accentOn at hoverOpacity on primary buttons",
+    ),
+    (
+        "accentPressOverlay",
+        "§2.1 press: accentOn at pressOpacity on primary buttons",
+    ),
+    ("borderWidth", "§2.1: borders and outlines are 1 px"),
+    (
+        "focusRingOffset",
+        "§2.7 focusRingWidth: drawn 1 px outside the control",
+    ),
+    ("weightRegular", "§2.4 Weights column: 400"),
+    ("weightMedium", "§2.4 Weights column: 500"),
+    ("weightSemiBold", "§2.4 Weights column: 600"),
+    (
+        "fadeNormal",
+        "§2.8: fades stay at durationFast with reduced motion",
+    ),
+    (
+        "moveNormal",
+        "§2.8: movement is instant with reduced motion",
+    ),
+    ("moveSlow", "§2.8: movement is instant with reduced motion"),
+];
+
+/// How many values each §2 subsection's tables define. The parser fails on anything it does not
+/// understand; this catches a table it never reached. A table that grows changes its count here.
+const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
+    ("2.1", 46),
+    ("2.4", 20),
+    ("2.5", 15),
+    ("2.6", 9),
+    ("2.7", 58),
+    ("2.8", 5),
+    ("2.12", 37),
+];
+
+#[test]
+fn theme_matches_design() {
+    let design = fs::read_to_string(app_dir().join("../docs/DESIGN.md")).expect("DESIGN.md");
+    let designed = design_tokens(&design);
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (.., section) in &designed {
+        *counts.entry(section.as_str()).or_default() += 1;
+    }
+    let expected: BTreeMap<&str, usize> = DESIGN_TOKEN_COUNTS.iter().copied().collect();
+    assert_eq!(counts, expected, "values read from each §2 subsection");
+    let dumps = theme_dumps();
+
+    let mut problems = Vec::new();
+    for (name, mode, value, _) in &designed {
+        for (dump_name, dump) in dumps.iter().filter(|(dump, _)| mode.covers(dump)) {
+            match dump.get(name) {
+                None => problems.push(format!("{name} is in DESIGN.md but not in Theme")),
+                Some(actual) if !matches(value, actual, dump) => problems.push(format!(
+                    "{name} ({dump_name}): Theme has {actual:?}, DESIGN.md says {value:?}"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+
+    let designed_names: BTreeSet<&str> = designed.iter().map(|(name, ..)| name.as_str()).collect();
+    let extras: BTreeSet<&str> = THEME_EXTRAS.iter().map(|&(name, _)| name).collect();
+    for name in dumps["light-comfortable"].keys() {
+        if name.starts_with("Easing.") {
+            continue;
+        }
+        if !designed_names.contains(name.as_str()) && !extras.contains(name.as_str()) {
+            problems.push(format!(
+                "{name} is in Theme but in no DESIGN.md table and not in THEME_EXTRAS"
+            ));
+        }
+    }
+    for name in extras {
+        if designed_names.contains(name) {
+            problems.push(format!(
+                "{name} is in a DESIGN.md table; drop it from THEME_EXTRAS"
+            ));
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    assert!(
+        problems.is_empty(),
+        "Theme and DESIGN.md disagree:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn design_values_are_read_as_written() {
+    assert_eq!(designed_value("100 ms"), Some(Designed::Number(100.0)));
+    assert_eq!(
+        designed_value("10 s (choices 0, 5, 10, 20, 30)"),
+        Some(Designed::Number(10_000.0))
+    );
+    assert_eq!(
+        designed_value("32 (`avatarSm`)"),
+        Some(Designed::Number(32.0))
+    );
+    assert_eq!(
+        designed_value("= `accent`"),
+        Some(Designed::Same("accent".to_owned()))
+    );
+    assert_eq!(
+        designed_value("`Easing.OutCubic`"),
+        Some(Designed::Same("Easing.OutCubic".to_owned()))
+    );
+    assert_eq!(
+        designed_value("`#ff0080`"),
+        Some(Designed::Colour([1.0, 0.0, 128.0 / 255.0, 1.0]))
+    );
+    assert_eq!(
+        designed_value("`rgba(0,0,0,0.40)`"),
+        Some(Designed::Colour([0.0, 0.0, 0.0, 0.4]))
+    );
+    assert_eq!(
+        hex_colour("#80ffffff"),
+        Some([1.0, 1.0, 1.0, 128.0 / 255.0])
+    );
+    assert_eq!(
+        token_names("`iconSm` / `icon` / `iconLg`"),
+        ["iconSm", "icon", "iconLg"]
+    );
+    assert_eq!(
+        token_names("`messageRowPadding` (vertical; horizontal is always 12)"),
+        ["messageRowPadding"]
+    );
+}
+
+// --- Contrast against DESIGN.md §2.2 ------------------------------------------------------------
+
+/// WCAG 2.x relative luminance of an opaque colour.
+fn luminance(colour: [f64; 4]) -> f64 {
+    let channel = |value: f64| {
+        if value <= 0.040_45 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(colour[0]) + 0.7152 * channel(colour[1]) + 0.0722 * channel(colour[2])
+}
+
+/// `top` drawn over the opaque `base`, as Qt Quick blends it.
+fn over(top: [f64; 4], base: [f64; 4]) -> [f64; 4] {
+    let a = top[3];
+    [
+        top[0] * a + base[0] * (1.0 - a),
+        top[1] * a + base[1] * (1.0 - a),
+        top[2] * a + base[2] * (1.0 - a),
+        1.0,
+    ]
+}
+
+/// WCAG 2.x contrast ratio.
+fn contrast(foreground: [f64; 4], background: [f64; 4]) -> f64 {
+    let (a, b) = (luminance(foreground), luminance(background));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// What a foreground is drawn on: a surface token, or an overlay token drawn over one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ground {
+    overlay: Option<String>,
+    base: String,
+}
+
+impl Ground {
+    fn plain(base: &str) -> Self {
+        Self {
+            overlay: None,
+            base: base.to_owned(),
+        }
+    }
+
+    fn colour(&self, dump: &BTreeMap<String, Dumped>) -> [f64; 4] {
+        let base = dumped_colour(dump, &self.base);
+        self.overlay
+            .as_ref()
+            .map_or(base, |overlay| over(dumped_colour(dump, overlay), base))
+    }
+}
+
+impl std::fmt::Display for Ground {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.overlay {
+            Some(overlay) => write!(f, "{overlay} over {}", self.base),
+            None => write!(f, "{}", self.base),
+        }
+    }
+}
+
+fn dumped_colour(dump: &BTreeMap<String, Dumped>, name: &str) -> [f64; 4] {
+    match dump.get(name) {
+        Some(Dumped::Text(text)) => {
+            hex_colour(text).unwrap_or_else(|| panic!("{name} is not a colour: {text}"))
+        }
+        other => panic!("{name} is not a colour token: {other:?}"),
+    }
+}
+
+/// One ratio DESIGN.md §2.2 states.
+#[derive(Debug, Clone, PartialEq)]
+struct StatedRatio {
+    theme: String,
+    foreground: String,
+    ground: Ground,
+    ratio: f64,
+    /// Decimals the ratio is written with.
+    decimals: usize,
+    /// The minimum the pair must meet; `None` for disabled things, which WCAG exempts.
+    minimum: Option<f64>,
+    /// Marked ✗: the pair fails 4.5:1 and `replacement` is drawn instead.
+    replacement: Option<String>,
+}
+
+/// The grounds of a contrast column: "on `pane` / `raised`", "on `hover` over `window` / `pane`".
+fn contrast_column(header: &str) -> Vec<Ground> {
+    let rest = header
+        .strip_prefix("on ")
+        .unwrap_or_else(|| panic!("a contrast column starts with \"on\": {header}"));
+    let (overlay, bases) = match rest.split_once(" over ") {
+        Some((overlay, bases)) => {
+            let [overlay] = &token_names(overlay)[..] else {
+                panic!("one overlay: {header}")
+            };
+            (Some(overlay.clone()), bases)
+        }
+        None => (None, rest),
+    };
+    let bases = token_names(bases);
+    assert!(!bases.is_empty(), "no ground: {header}");
+    assert_eq!(
+        rest.matches('`').count(),
+        2 * (bases.len() + usize::from(overlay.is_some())),
+        "unread words in {header}"
+    );
+    bases
+        .into_iter()
+        .map(|base| Ground {
+            overlay: overlay.clone(),
+            base,
+        })
+        .collect()
+}
+
+/// A ratio as written ("5.05") with its number of decimals.
+fn written_ratio(text: &str) -> (f64, usize) {
+    let text = text.trim();
+    let ratio = text
+        .parse()
+        .unwrap_or_else(|_| panic!("a ratio expected: {text:?}"));
+    (ratio, text.split_once('.').map_or(0, |(_, d)| d.len()))
+}
+
+/// Reads one contrast cell for the given grounds. Forms: `–` or empty (not stated), `7.2`,
+/// `4.7 / 5.0` (one per ground), a failing pair `**4.3 ✗** → ` followed by its replacement in
+/// backticks, and a parenthesis with `measured`, `6.1 over ` and a ground (the column's overlay
+/// on another ground), or `hover 6.8` and `press 6.3` (a primary button's states on `accent`).
+fn contrast_cell(cell: &str, grounds: &[Ground]) -> Vec<(Ground, f64, usize, Option<String>)> {
+    let cell = cell.trim();
+    if cell.is_empty() || cell == "–" {
+        return Vec::new();
+    }
+    // `4.54 (measured) / 4.9`: the marker on one of a pair's values says only where it came from.
+    let cell = cell.replace(" (measured) / ", " / ");
+    let cell = cell.as_str();
+    let (main, note) = match cell.split_once(" (") {
+        Some((main, note)) => (
+            main,
+            Some(
+                note.strip_suffix(')')
+                    .unwrap_or_else(|| panic!("unclosed parenthesis: {cell}")),
+            ),
+        ),
+        None => (cell, None),
+    };
+    let mut stated = Vec::new();
+    if let Some(failing) = main.strip_prefix("**") {
+        let (value, replacement) = failing
+            .split_once(" ✗** → ")
+            .unwrap_or_else(|| panic!("a failing pair names its replacement: {cell}"));
+        let [replacement] = &token_names(replacement)[..] else {
+            panic!("one replacement: {cell}")
+        };
+        let (ratio, decimals) = written_ratio(value);
+        for ground in grounds {
+            stated.push((ground.clone(), ratio, decimals, Some(replacement.clone())));
+        }
+    } else {
+        let values: Vec<&str> = main.split(" / ").collect();
+        if values.len() == grounds.len() {
+            for (ground, value) in grounds.iter().zip(values) {
+                let (ratio, decimals) = written_ratio(value);
+                stated.push((ground.clone(), ratio, decimals, None));
+            }
+        } else if let [value] = values[..] {
+            let (ratio, decimals) = written_ratio(value);
+            for ground in grounds {
+                stated.push((ground.clone(), ratio, decimals, None));
+            }
+        } else {
+            panic!(
+                "{} values for {} grounds: {cell}",
+                values.len(),
+                grounds.len()
+            );
+        }
+    }
+    for part in note.into_iter().flat_map(|note| note.split(", ")) {
+        let part = part.trim();
+        if part == "measured" {
+            continue;
+        }
+        if let Some((state, value)) = part.split_once(' ')
+            && let Some(overlay) = match state {
+                "hover" => Some("accentHoverOverlay"),
+                "press" => Some("accentPressOverlay"),
+                _ => None,
+            }
+        {
+            let [ground] = grounds else {
+                panic!("states on one ground: {cell}")
+            };
+            assert_eq!(
+                ground,
+                &Ground::plain("accent"),
+                "states are stated on accent: {cell}"
+            );
+            let (ratio, decimals) = written_ratio(value);
+            let ground = Ground {
+                overlay: Some(overlay.to_owned()),
+                base: "accent".to_owned(),
+            };
+            stated.push((ground, ratio, decimals, None));
+            continue;
+        }
+        if let Some((value, base)) = part.split_once(" over ") {
+            let [ground] = grounds else {
+                panic!("another ground for one column ground: {cell}")
+            };
+            let [base] = &token_names(base)[..] else {
+                panic!("one ground: {cell}")
+            };
+            assert!(
+                ground.overlay.is_some(),
+                "\"over\" needs an overlay column: {cell}"
+            );
+            let (ratio, decimals) = written_ratio(value);
+            let ground = Ground {
+                overlay: ground.overlay.clone(),
+                base: base.clone(),
+            };
+            stated.push((ground, ratio, decimals, None));
+            continue;
+        }
+        panic!("a contrast note this test does not know: {part:?} in {cell}");
+    }
+    stated
+}
+
+/// The minimum a foreground row needs, from how §2.2 labels it: icons and the focus ring are UI
+/// parts (3:1), disabled things are exempt, the rest is body text (4.5:1).
+fn contrast_minimum(first_cell: &str, foreground: &str) -> Option<f64> {
+    let label = first_cell.split('`').next_back().unwrap_or_default().trim();
+    match (foreground, label) {
+        (_, "(disabled)") => None,
+        ("focusRing", "") | (_, "(icons)") => Some(3.0),
+        (_, "" | "on") => Some(4.5),
+        _ => panic!("a contrast row label this test does not know: {first_cell}"),
+    }
+}
+
+/// Every ratio of DESIGN.md §2.2's Dark and Light tables.
+fn stated_ratios(design: &str) -> Vec<StatedRatio> {
+    let section = design
+        .split("\n### 2.2 ")
+        .nth(1)
+        .and_then(|rest| rest.split("\n### 2.3 ").next())
+        .expect("DESIGN.md has a §2.2");
+    let mut stated = Vec::new();
+    let mut theme: Option<&str> = None;
+    let mut columns: Option<Vec<Vec<Ground>>> = None;
+    for line in section.lines() {
+        let line = line.trim();
+        match line {
+            "**Dark**" => theme = Some("dark"),
+            "**Light**" => theme = Some("light"),
+            _ if line.starts_with("**") => theme = None,
+            _ => {}
+        }
+        if !line.starts_with('|') {
+            columns = None;
+            continue;
+        }
+        let Some(theme) = theme else { continue };
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if cells[0].starts_with("---") {
+            continue;
+        }
+        let Some(grounds) = &columns else {
+            assert_eq!(cells[0], "Foreground", "a contrast table's header: {line}");
+            columns = Some(
+                cells[1..]
+                    .iter()
+                    .map(|cell| contrast_column(cell))
+                    .collect(),
+            );
+            continue;
+        };
+        assert_eq!(cells.len(), grounds.len() + 1, "cell count: {line}");
+        let names = token_names(cells[0]);
+        let (foreground, row_ground) = match &names[..] {
+            [foreground] => (foreground.clone(), None),
+            // "`accentOn` on `accent`": one value, on that ground.
+            [foreground, ground] => (foreground.clone(), Some(Ground::plain(ground))),
+            _ => panic!("a contrast row names its foreground: {line}"),
+        };
+        let minimum = contrast_minimum(cells[0], &foreground);
+        let mut found = 0;
+        for (index, (cell, column)) in cells[1..].iter().zip(grounds).enumerate() {
+            let column = match &row_ground {
+                Some(ground) => {
+                    if index > 0 {
+                        assert!(cell.is_empty(), "one value on its own ground: {line}");
+                        continue;
+                    }
+                    vec![ground.clone()]
+                }
+                None => column.clone(),
+            };
+            for (ground, ratio, decimals, replacement) in contrast_cell(cell, &column) {
+                found += 1;
+                stated.push(StatedRatio {
+                    theme: theme.to_owned(),
+                    foreground: foreground.clone(),
+                    ground,
+                    ratio,
+                    decimals,
+                    minimum,
+                    replacement,
+                });
+            }
+        }
+        assert!(found > 0, "a contrast row without a ratio: {line}");
+    }
+    stated
+}
+
+/// How many ratios DESIGN.md §2.2 states for each theme: the parser must have reached every
+/// table. A row or column that is added changes its count here.
+const STATED_RATIO_COUNTS: &[(&str, usize)] = &[("dark", 48), ("light", 47)];
+
+/// Every text and background pair DESIGN.md §2.2 lists, in both themes, measured on Theme's own
+/// colours (blue, the default accent): each pair meets its minimum, a pair marked ✗ still fails
+/// 4.5:1 and its replacement passes, and every stated ratio is the measured one rounded to the
+/// decimals it is written with. A difference means DESIGN.md is wrong and is corrected there.
+#[test]
+fn theme_contrast() {
+    let design = fs::read_to_string(app_dir().join("../docs/DESIGN.md")).expect("DESIGN.md");
+    let stated = stated_ratios(&design);
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for ratio in &stated {
+        *counts.entry(ratio.theme.as_str()).or_default() += 1;
+    }
+    let expected: BTreeMap<&str, usize> = STATED_RATIO_COUNTS.iter().copied().collect();
+    assert_eq!(counts, expected, "ratios read from §2.2");
+
+    let dumps = theme_dumps();
+    let mut problems = Vec::new();
+    let mut report = String::new();
+    for row in &stated {
+        let dump = &dumps[&format!("{}-comfortable", row.theme)];
+        let ground = row.ground.colour(dump);
+        let measured = contrast(dumped_colour(dump, &row.foreground), ground);
+        let pair = format!("{}: {} on {}", row.theme, row.foreground, row.ground);
+        let decimals = row.decimals;
+        let _ = writeln!(
+            report,
+            "{pair} = {measured:.2} (DESIGN.md {:.decimals$})",
+            row.ratio
+        );
+        // Half a unit of the last written decimal is rounding.
+        let tolerance = 0.5 / 10_f64.powi(i32::try_from(decimals).expect("few decimals")) + 1e-9;
+        if (measured - row.ratio).abs() > tolerance {
+            problems.push(format!(
+                "{pair} measures {measured:.3}:1, DESIGN.md says {:.decimals$}:1",
+                row.ratio
+            ));
+        }
+        if let Some(replacement) = &row.replacement {
+            if measured >= 4.5 {
+                problems.push(format!(
+                    "{pair} is {measured:.2}:1: DESIGN.md records it as failing, which is no \
+                     longer true"
+                ));
+            }
+            let replaced = contrast(dumped_colour(dump, replacement), ground);
+            let minimum = row.minimum.expect("a replaced pair has a minimum");
+            let _ = writeln!(report, "{pair} → {replacement} = {replaced:.2}");
+            if replaced < minimum {
+                problems.push(format!(
+                    "{pair}: the replacement {replacement} is {replaced:.2}:1, below {minimum}:1"
+                ));
+            }
+        } else if let Some(minimum) = row.minimum
+            && measured < minimum
+        {
+            problems.push(format!("{pair} is {measured:.2}:1, below {minimum}:1"));
+        }
+    }
+    println!("{report}");
+    assert!(
+        problems.is_empty(),
+        "DESIGN.md §2.2 and Theme disagree:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn contrast_is_wcag() {
+    let black = [0.0, 0.0, 0.0, 1.0];
+    let white = [1.0, 1.0, 1.0, 1.0];
+    assert!((contrast(black, white) - 21.0).abs() < 1e-9);
+    assert!((contrast(white, white) - 1.0).abs() < 1e-9);
+    // #767676 on white is the classic 4.54:1.
+    let grey = hex_colour("#767676").unwrap();
+    assert!((contrast(grey, white) - 4.54).abs() < 0.005);
+    let half = over([1.0, 1.0, 1.0, 0.5], black);
+    assert!((half[0] - 0.5).abs() < 1e-9);
+    assert!((half[3] - 1.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn contrast_cells_are_read_as_written() {
+    let window = Ground::plain("window");
+    let pane = Ground::plain("pane");
+    let hover = |base: &str| Ground {
+        overlay: Some("hover".to_owned()),
+        base: base.to_owned(),
+    };
+    assert_eq!(
+        contrast_column("on `window`"),
+        std::slice::from_ref(&window)
+    );
+    assert_eq!(
+        contrast_column("on `pane` / `raised`"),
+        [pane.clone(), Ground::plain("raised")]
+    );
+    assert_eq!(
+        contrast_column("on `hover` over `window` / `pane`"),
+        [hover("window"), hover("pane")]
+    );
+    assert_eq!(
+        contrast_cell("–", std::slice::from_ref(&window)),
+        Vec::new()
+    );
+    assert_eq!(contrast_cell("", std::slice::from_ref(&window)), Vec::new());
+    assert_eq!(
+        contrast_cell("5.05 (measured)", std::slice::from_ref(&window)),
+        [(window.clone(), 5.05, 2, None)]
+    );
+    assert_eq!(
+        contrast_cell("4.7 / 5.0", &[hover("window"), hover("pane")]),
+        [
+            (hover("window"), 4.7, 1, None),
+            (hover("pane"), 5.0, 1, None)
+        ]
+    );
+    assert_eq!(
+        contrast_cell("4.54 (measured) / 4.9", &[hover("window"), hover("pane")]),
+        [
+            (hover("window"), 4.54, 2, None),
+            (hover("pane"), 4.9, 1, None)
+        ]
+    );
+    assert_eq!(
+        contrast_cell("11.3", &[window.clone(), pane.clone()]),
+        [
+            (window.clone(), 11.3, 1, None),
+            (pane.clone(), 11.3, 1, None)
+        ]
+    );
+    assert_eq!(
+        contrast_cell("**4.3 ✗** → `textSoft`", std::slice::from_ref(&window)),
+        [(window.clone(), 4.3, 1, Some("textSoft".to_owned()))]
+    );
+    assert_eq!(
+        contrast_cell("5.6 (6.1 over `window`)", &[hover("pane")]),
+        [
+            (hover("pane"), 5.6, 1, None),
+            (hover("window"), 6.1, 1, None)
+        ]
+    );
+    let accent = Ground::plain("accent");
+    let state = |overlay: &str| Ground {
+        overlay: Some(overlay.to_owned()),
+        base: "accent".to_owned(),
+    };
+    assert_eq!(
+        contrast_cell(
+            "6.4 (hover 5.70, press 5.25, measured)",
+            std::slice::from_ref(&accent)
+        ),
+        [
+            (accent, 6.4, 1, None),
+            (state("accentHoverOverlay"), 5.70, 2, None),
+            (state("accentPressOverlay"), 5.25, 2, None),
+        ]
+    );
+    assert_eq!(contrast_minimum("`text`", "text"), Some(4.5));
+    assert_eq!(contrast_minimum("`warning` (icons)", "warning"), Some(3.0));
+    assert_eq!(contrast_minimum("`focusRing`", "focusRing"), Some(3.0));
+    assert_eq!(contrast_minimum("`faint` (disabled)", "faint"), None);
+    assert_eq!(
+        contrast_minimum("`accentOn` on `accent`", "accentOn"),
+        Some(4.5)
+    );
+}
+
+#[test]
+#[should_panic(expected = "a contrast note this test does not know")]
+fn an_unknown_contrast_note_fails() {
+    let _ = contrast_cell("5.0 (roughly)", &[Ground::plain("window")]);
+}
+
+#[test]
+#[should_panic(expected = "a token column this test does not know")]
+fn an_unknown_token_column_fails() {
+    let _ = column_mode("Sepia");
+}

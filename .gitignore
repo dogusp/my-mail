@@ -7,3 +7,6 @@
 .claude/settings.local.json
 .idea/
 .vscode/
+
+# Written by cxx-qt-build on every build; holds a local absolute path.
+.qmlls.ini

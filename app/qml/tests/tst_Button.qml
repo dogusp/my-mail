@@ -1,0 +1,393 @@
+import QtQuick
+import QtTest
+import MyMail
+
+TestCase {
+    id: testCase
+
+    name: "Button"
+    width: 400
+    height: 200
+    visible: true
+    when: windowShown
+
+    Component {
+        id: buttonComponent
+
+        Button {
+            x: 20
+            y: 20
+            text: "Copy message"
+        }
+    }
+
+    Component {
+        id: pairComponent
+
+        Row {
+            x: 20
+            y: 20
+            spacing: 8
+
+            property alias first: first
+            property alias second: second
+
+            Button {
+                id: first
+
+                text: "Try again"
+            }
+
+            Button {
+                id: second
+
+                text: "Copy message"
+                variant: Button.Primary
+            }
+        }
+    }
+
+    Component {
+        id: spyComponent
+
+        SignalSpy {
+            signalName: "clicked"
+        }
+    }
+
+    function makeButton(properties) {
+        const button = createTemporaryObject(buttonComponent, testCase, properties || {})
+        verify(button, "the button is created")
+        return button
+    }
+
+    function clickSpy(button) {
+        const spy = createTemporaryObject(spyComponent, testCase, { target: button })
+        verify(spy.valid)
+        return spy
+    }
+
+    function overlay(button) {
+        return findChild(button, "stateOverlay")
+    }
+
+    function ring(button) {
+        return findChild(button, "focusRing")
+    }
+
+    function init() {
+        // Every test starts with the pointer away from the buttons.
+        mouseMove(testCase, testCase.width - 1, testCase.height - 1)
+    }
+
+    function cleanup() {
+        Session.reset()
+    }
+
+    function test_defaults() {
+        const button = makeButton()
+        compare(button.variant, Button.Secondary)
+        compare(button.height, Theme.control)
+        compare(button.leftPadding, Theme.space12)
+        compare(button.rightPadding, Theme.space12)
+        compare(button.font.pixelSize, Theme.textMd)
+        compare(button.font.weight, Theme.weightMedium)
+        compare(button.font.family, "Ubuntu Sans")
+        compare(button.focusPolicy, Qt.TabFocus, "a click does not take the focus")
+        verify(button.width >= button.contentItem.implicitWidth + 2 * Theme.space12)
+    }
+
+    function test_variants_data() {
+        return [
+            { tag: "dark primary", theme: "dark", variant: Button.Primary, fill: "accent",
+              text: "accentOn", border: 0 },
+            { tag: "dark secondary", theme: "dark", variant: Button.Secondary, fill: "pane",
+              text: "text", border: 1 },
+            { tag: "light primary", theme: "light", variant: Button.Primary, fill: "accent",
+              text: "accentOn", border: 0 },
+            { tag: "light secondary", theme: "light", variant: Button.Secondary, fill: "pane",
+              text: "text", border: 1 }
+        ]
+    }
+
+    function test_variants(data) {
+        Session.dark = data.theme === "dark"
+        const button = makeButton({ variant: data.variant })
+        verify(Qt.colorEqual(button.background.color, Theme[data.fill]))
+        verify(Qt.colorEqual(button.contentItem.color, Theme[data.text]))
+        compare(button.background.border.width, data.border)
+        if (data.border > 0)
+            verify(Qt.colorEqual(button.background.border.color, Theme.border))
+        compare(button.background.radius, Theme.radiusControl)
+        compare(overlay(button).color.a, 0, "no overlay at rest")
+    }
+
+    function test_hover_and_press_overlays_data() {
+        return [
+            { tag: "primary", variant: Button.Primary, hover: "accentHoverOverlay",
+              press: "accentPressOverlay" },
+            { tag: "secondary", variant: Button.Secondary, hover: "hover", press: "press" }
+        ]
+    }
+
+    function test_hover_and_press_overlays(data) {
+        const button = makeButton({ variant: data.variant })
+        mouseMove(button, button.width / 2, button.height / 2)
+        tryVerify(() => button.hovered)
+        verify(Qt.colorEqual(button.stateOverlay, Theme[data.hover]))
+        tryVerify(() => Qt.colorEqual(overlay(button).color, Theme[data.hover]))
+
+        mousePress(button)
+        verify(button.down)
+        verify(Qt.colorEqual(button.stateOverlay, Theme[data.press]))
+        mouseRelease(button)
+        verify(!button.down)
+
+        mouseMove(testCase, testCase.width - 1, testCase.height - 1)
+        tryVerify(() => !button.hovered)
+        compare(button.stateOverlay.a, 0)
+    }
+
+    function test_a_click_emits_clicked_once() {
+        const button = makeButton()
+        const spy = clickSpy(button)
+        mouseClick(button)
+        compare(spy.count, 1)
+    }
+
+    function test_keys_press_it_data() {
+        return [
+            { tag: "Space", key: Qt.Key_Space },
+            { tag: "Return", key: Qt.Key_Return },
+            { tag: "Enter", key: Qt.Key_Enter }
+        ]
+    }
+
+    function test_keys_press_it(data) {
+        const button = makeButton()
+        const spy = clickSpy(button)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(data.key)
+        tryCompare(spy, "count", 1)
+    }
+
+    function test_focus_ring_only_for_keyboard_focus() {
+        const button = makeButton()
+        verify(!ring(button).visible)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        verify(button.visualFocus)
+        verify(ring(button).visible)
+        button.focus = false
+        verify(!ring(button).visible)
+
+        // DESIGN §4.3: a click acts but leaves the keyboard focus where it was.
+        const spy = clickSpy(button)
+        mouseClick(button)
+        compare(spy.count, 1)
+        verify(!button.activeFocus, "a click does not take the focus")
+        verify(!ring(button).visible, "and shows no ring")
+        compare(button.focusPolicy, Qt.TabFocus)
+    }
+
+    function test_tab_moves_between_buttons_and_shows_the_ring() {
+        const pair = createTemporaryObject(pairComponent, testCase)
+        pair.first.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Tab)
+        verify(pair.second.activeFocus)
+        verify(ring(pair.second).visible)
+        verify(!ring(pair.first).visible)
+        keyClick(Qt.Key_Backtab)
+        verify(pair.first.activeFocus)
+    }
+
+    function test_disabled_does_nothing() {
+        const button = makeButton({ enabled: false })
+        const spy = clickSpy(button)
+        compare(button.opacity, 1, "disabled is drawn with tokens, not by fading")
+        mouseClick(button)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        keyClick(Qt.Key_Return)
+        wait(150)
+        compare(spy.count, 0)
+        verify(!button.activeFocus, "a disabled button takes no focus")
+    }
+
+    // DESIGN §2.1, disabled controls.
+    function test_disabled_looks_data() {
+        return [
+            { tag: "primary, light", variant: Button.Primary, dark: false },
+            { tag: "primary, dark", variant: Button.Primary, dark: true },
+            { tag: "secondary, light", variant: Button.Secondary, dark: false },
+            { tag: "secondary, dark", variant: Button.Secondary, dark: true }
+        ]
+    }
+
+    function test_disabled_looks(data) {
+        Session.dark = data.dark
+        const button = makeButton({ variant: data.variant, enabled: false })
+        const primary = data.variant === Button.Primary
+        verify(Qt.colorEqual(button.contentItem.color, Theme.faint), "faint text")
+        if (primary) {
+            verify(Qt.colorEqual(button.background.color, Theme.selectionInactive),
+                   "the accent is dropped for selectionInactive")
+            compare(button.background.border.width, 0, "no border")
+        } else {
+            compare(button.background.color.a, 0, "no fill")
+            compare(button.background.border.width, Theme.borderWidth, "the border stays")
+            verify(Qt.colorEqual(button.background.border.color, Theme.border))
+        }
+        button.enabled = true
+        verify(Qt.colorEqual(button.contentItem.color, primary ? Theme.accentOn : Theme.text))
+        verify(Qt.colorEqual(button.background.color, primary ? Theme.accent : Theme.pane))
+    }
+
+    Component {
+        id: tripleComponent
+
+        Row {
+            x: 20
+            y: 20
+            spacing: 8
+
+            property alias first: first
+            property alias middle: middle
+            property alias last: last
+
+            Button {
+                id: first
+
+                text: "Back"
+            }
+
+            Button {
+                id: middle
+
+                text: "Next"
+                enabled: false
+            }
+
+            Button {
+                id: last
+
+                text: "Cancel"
+            }
+        }
+    }
+
+    // Tab skips a disabled button both ways; accessibility sees it disabled (Qt reports
+    // `enabled: false` as the disabled state).
+    function test_tab_skips_a_disabled_button() {
+        const row = createTemporaryObject(tripleComponent, testCase)
+        row.first.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Tab)
+        verify(row.last.activeFocus, "the disabled button is skipped")
+        keyClick(Qt.Key_Backtab)
+        verify(row.first.activeFocus, "and skipped going back")
+        verify(!row.middle.enabled)
+        verify(!row.middle.activeFocusOnTab || !row.middle.enabled)
+        row.middle.enabled = true
+        keyClick(Qt.Key_Tab)
+        verify(row.middle.activeFocus, "enabled again, it is reached")
+    }
+
+    function test_accessible() {
+        const button = makeButton({ text: "Sign in with these" })
+        compare(button.Accessible.role, Accessible.Button)
+        compare(button.Accessible.name, "Sign in with these")
+        verify(button.Accessible.focusable)
+    }
+
+    function test_long_text_does_not_overflow_a_narrow_button() {
+        const button = makeButton({ text: "A very long label that does not fit", width: 80 })
+        compare(button.contentItem.elide, Text.ElideRight)
+        verify(button.contentItem.width <= button.width - button.leftPadding - button.rightPadding)
+    }
+
+    Component {
+        id: keyCatcherComponent
+
+        FocusScope {
+            property int returns: 0
+            property alias button: caught
+
+            width: 300
+            height: 100
+            Keys.onReturnPressed: returns++
+            Keys.onEnterPressed: returns++
+
+            Button {
+                id: caught
+
+                text: "Try again"
+            }
+        }
+    }
+
+    function test_return_and_enter_stop_at_the_button() {
+        const scope = createTemporaryObject(keyCatcherComponent, testCase)
+        const spy = clickSpy(scope.button)
+        scope.forceActiveFocus()
+        scope.button.forceActiveFocus(Qt.TabFocusReason)
+        // Each key animates a click; the next key waits until the first click arrived.
+        keyClick(Qt.Key_Return)
+        tryCompare(spy, "count", 1)
+        keyClick(Qt.Key_Enter)
+        tryCompare(spy, "count", 2)
+        compare(scope.returns, 0, "the keys do not reach the parent")
+    }
+
+    function test_the_accessible_name_follows_the_text() {
+        const button = makeButton()
+        button.text = "Copied"
+        compare(button.Accessible.name, "Copied")
+        compare(button.contentItem.text, "Copied")
+    }
+
+    function test_a_primary_button_shows_its_ring_with_a_gap() {
+        const button = makeButton({ variant: Button.Primary })
+        button.forceActiveFocus(Qt.TabFocusReason)
+        verify(ring(button).visible)
+        compare(ring(button).targetRadius, Theme.radiusControl)
+        verify(Qt.colorEqual(ring(button).border.color, Theme.focusRing))
+    }
+
+    function test_a_disabled_button_shows_no_hover_state_data() {
+        return [
+            { tag: "primary", variant: Button.Primary },
+            { tag: "secondary", variant: Button.Secondary }
+        ]
+    }
+
+    function test_a_disabled_button_shows_no_hover_state(data) {
+        const button = makeButton({ variant: data.variant, enabled: false })
+        mouseMove(button, button.width / 2, button.height / 2)
+        wait(Theme.durationFast + 50)
+        verify(!button.hovered)
+        compare(button.stateOverlay.a, 0, "no hover overlay while disabled")
+        compare(overlay(button).color.a, 0)
+
+        // Enabled again under the pointer, it reacts to it again.
+        button.enabled = true
+        mouseMove(button, button.width / 2 + 1, button.height / 2)
+        tryVerify(() => button.hovered)
+        verify(button.stateOverlay.a > 0)
+    }
+
+    function test_disabling_a_hovered_button_drops_its_hover_state() {
+        const button = makeButton()
+        mouseMove(button, button.width / 2, button.height / 2)
+        tryVerify(() => button.hovered)
+        button.enabled = false
+        // Qt clears the hover state on its next pass, not inside the assignment.
+        tryVerify(() => !button.hovered)
+        compare(button.stateOverlay.a, 0)
+    }
+
+    function test_the_width_grows_with_the_text() {
+        const short = makeButton({ text: "OK go" })
+        const long = makeButton({ text: "Open the project page in the browser" })
+        verify(long.width > short.width)
+        compare(long.width, long.contentItem.implicitWidth + 2 * Theme.space12)
+    }
+}

@@ -1,0 +1,177 @@
+import QtQuick
+import QtTest
+import MyMail
+
+TestCase {
+    id: testCase
+
+    name: "Icon"
+
+    function cleanup() {
+        Session.reset()
+    }
+    width: 200
+    height: 200
+    visible: true
+    when: windowShown
+
+    Component {
+        id: iconComponent
+
+        Icon {}
+    }
+
+    function makeIcon(properties) {
+        const icon = createTemporaryObject(iconComponent, testCase, properties || {})
+        verify(icon, "the icon is created")
+        return icon
+    }
+
+    function test_every_icon_file_loads_data() {
+        return [
+            { tag: "mail", glyph: "mail" },
+            { tag: "window-close", glyph: "window-close" },
+            { tag: "window-maximize", glyph: "window-maximize" },
+            { tag: "window-minimize", glyph: "window-minimize" },
+            { tag: "window-restore", glyph: "window-restore" }
+        ]
+    }
+
+    function test_every_icon_file_loads(data) {
+        const icon = makeIcon({ glyph: data.glyph })
+        verify(String(icon.source).endsWith("/resources/icons/" + data.glyph + ".svg"), icon.source)
+        tryCompare(icon, "status", Image.Ready)
+    }
+
+    function test_default_size_and_colour() {
+        const icon = makeIcon({ glyph: "mail" })
+        compare(icon.width, Theme.icon)
+        compare(icon.height, Theme.icon)
+        compare(icon.sourceSize.width, Theme.icon)
+        verify(Qt.colorEqual(icon.color, Theme.muted))
+    }
+
+    function test_size_and_colour_can_be_set() {
+        const icon = makeIcon({ glyph: "window-close", size: Theme.iconSm, color: Theme.text })
+        compare(icon.width, 12)
+        compare(icon.sourceSize.height, 12)
+        verify(Qt.colorEqual(icon.color, Theme.text))
+    }
+
+    function test_no_glyph_loads_nothing() {
+        const icon = makeIcon()
+        compare(String(icon.source), "")
+        compare(icon.status, Image.Null)
+    }
+
+    // Only the shipped icons load: any other name draws nothing, loads nothing and warns about
+    // nothing (a name is never turned into a path to some other file).
+    function test_an_unknown_glyph_draws_and_loads_nothing_data() {
+        return [
+            { tag: "unknown", glyph: "no-such-icon" },
+            { tag: "a path", glyph: "../fonts/UbuntuSans-Variable" },
+            { tag: "a url", glyph: "https://example.invalid/x" },
+            { tag: "almost", glyph: "mail " }
+        ]
+    }
+
+    function test_an_unknown_glyph_draws_and_loads_nothing(data) {
+        const icon = makeIcon({ glyph: data.glyph })
+        verify(!icon.known)
+        verify(!icon.visible)
+        compare(String(icon.source), "")
+        compare(icon.status, Image.Null)
+    }
+
+    function test_an_unknown_glyph_after_a_known_one_leaves_no_picture() {
+        const icon = makeIcon({ glyph: "window-close", size: 16, color: "#ff0000", x: 10, y: 10 })
+        tryCompare(icon, "status", Image.Ready)
+        waitForRendering(icon)
+        verify(redPixels(grabImage(testCase), 10, 10) > 0)
+        icon.glyph = "no-such-icon"
+        verify(!icon.visible)
+        waitForRendering(testCase)
+        compare(redPixels(grabImage(testCase), 10, 10), 0)
+    }
+
+    function test_every_shipped_icon_is_known() {
+        const icon = makeIcon()
+        compare(icon.shipped.length, 5)
+        for (const name of icon.shipped) {
+            icon.glyph = name
+            verify(icon.known, name)
+        }
+    }
+
+    function test_icons_are_hidden_from_screen_readers() {
+        const icon = makeIcon({ glyph: "mail" })
+        verify(icon.Accessible.ignored)
+    }
+
+    function test_changing_the_glyph_loads_the_new_file() {
+        const icon = makeIcon({ glyph: "window-maximize" })
+        tryCompare(icon, "status", Image.Ready)
+        icon.glyph = "window-restore"
+        verify(String(icon.source).endsWith("/resources/icons/window-restore.svg"))
+        tryCompare(icon, "status", Image.Ready)
+        icon.glyph = ""
+        verify(!icon.visible, "no glyph, nothing drawn")
+        icon.glyph = "mail"
+        verify(icon.visible)
+        verify(String(icon.source).endsWith("/resources/icons/mail.svg"))
+        tryCompare(icon, "status", Image.Ready)
+    }
+
+    function test_a_cleared_glyph_leaves_no_picture_behind() {
+        const icon = makeIcon({ glyph: "window-close", size: 16, color: "#ff0000", x: 10, y: 10 })
+        tryCompare(icon, "status", Image.Ready)
+        waitForRendering(icon)
+        verify(redPixels(grabImage(testCase), 10, 10) > 0, "drawn while it has a glyph")
+        icon.glyph = ""
+        waitForRendering(testCase)
+        compare(redPixels(grabImage(testCase), 10, 10), 0, "nothing left after clearing it")
+    }
+
+    // How many pixels of the 16 px square at (left, top) are drawn in pure red.
+    function redPixels(image, left, top) {
+        let count = 0
+        for (let x = left; x < left + 16; ++x)
+            for (let y = top; y < top + 16; ++y) {
+                const p = image.pixel(x, y)
+                if (p.r > 0.9 && p.g < 0.1 && p.b < 0.1)
+                    ++count
+            }
+        return count
+    }
+
+    function test_changing_the_size_redraws_at_that_size() {
+        const icon = makeIcon({ glyph: "mail" })
+        icon.size = Theme.iconLg
+        compare(icon.width, Theme.iconLg)
+        compare(icon.height, Theme.iconLg)
+        compare(icon.sourceSize.width, Theme.iconLg)
+        compare(icon.sourceSize.height, Theme.iconLg)
+    }
+
+    function test_the_default_colour_follows_the_theme() {
+        const icon = makeIcon({ glyph: "mail" })
+        Session.dark = true
+        verify(Qt.colorEqual(icon.color, "#9aa3b2"))
+        Session.dark = false
+        verify(Qt.colorEqual(icon.color, "#565d6a"))
+    }
+
+    function test_the_tint_is_drawn_and_the_black_source_is_not() {
+        const icon = makeIcon({ glyph: "window-close", size: 16, color: "#ff0000", x: 10, y: 10 })
+        tryCompare(icon, "status", Image.Ready)
+        waitForRendering(icon)
+        const image = grabImage(testCase)
+        verify(redPixels(image, 10, 10) > 0, "some pixels are drawn in the tint colour")
+        for (let x = 10; x < 26; ++x)
+            for (let y = 10; y < 26; ++y) {
+                const p = image.pixel(x, y)
+                verify(!(p.r < 0.1 && p.g < 0.1 && p.b < 0.1 && p.a > 0.9),
+                       "a black source pixel at " + x + "," + y)
+            }
+    }
+}

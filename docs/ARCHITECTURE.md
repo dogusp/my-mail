@@ -156,6 +156,30 @@ the "unverified" label on the consent page.
   every network request unless the user allowed remote content for this message or sender.
 - Links show their real target before opening and open in the system browser.
 - Attachments are never opened automatically.
+- **Everything else the interface shows is plain text.** Every QML element that shows text sets
+  `textFormat: Text.PlainText`, so a subject or a sender's name that looks like HTML is shown as
+  written and loads nothing. `Text.StyledText` is allowed only for markup Rust built from escaped
+  text, marked `core-built` in the source; rich, auto and markdown text are never used.
+  `app/tests/qml.rs` (`every_text_is_plain`) enforces it.
+- **The QML engine loads nothing on its own** (`app/shims/engine_policy.cpp`). A URL interceptor
+  sees every URL before it is loaded (QML, JavaScript, qmldir, and every `source` an image, font,
+  loader or text image is given) and lets through only `qrc:` (our resources), `image:` (image
+  providers backed by Rust) and the QML, JavaScript and qmldir files of Qt's own modules under
+  Qt's QML directory. Any other file, `data:`, `http:` or `https:` URL fails without being read.
+  Network requests that remain (`XMLHttpRequest`) are refused before a connection is opened, and
+  the import path is only our resources and Qt's QML directory. `app/tests/network_policy.rs`
+  runs it in a real engine: no connection, no file opened (they are FIFOs, which show a reader).
+- **Mail images reach QML only through a Rust image provider** (`image://`, M3). Inline images,
+  remote images the user allowed, avatars and attachment previews are fetched, checked and decoded
+  in Rust: a limit on the encoded size, on the decoded width and height (so a small file cannot
+  expand to gigabytes of pixels) and on the formats decoded. QML gets only the provider's address,
+  never a file path or a remote URL.
+- **Processes the application starts get the user's environment back.** `main` sets
+  `QT_QPA_PLATFORMTHEME=generic` for Qt (§9) and records the user's own value first
+  (`LaunchEnvironment`). Links and files are opened through the freedesktop OpenURI portal over
+  D-Bus, so no process inherits anything; a command the application ever has to spawn calls
+  `LaunchEnvironment::restore_for` on it, so a browser or viewer it opens does not run with
+  Qt's generic theme. Nothing is spawned today.
 
 ## 8. Writing mail
 
@@ -169,8 +193,9 @@ the "unverified" label on the consent page.
 - Qt Quick Controls with the **Basic** style only as a foundation; every visible control is ours
   (`qml/Controls/`), so nothing changes with the platform.
 - One `Theme` singleton holds the design tokens (colours, spacing, radii, type sizes, motion), in a
-  light and a dark set; it follows the system's light/dark preference
-  (`Qt.styleHints.colorScheme`) unless the user picks one.
+  light and a dark set; it follows the system's light/dark preference unless the user picks one.
+- Qt runs with its own `generic` platform theme, never a desktop's; light/dark, contrast and
+  reduced motion come from the freedesktop Settings portal, read by the core (DEVELOPMENT.md).
 - Fonts are bundled, so text looks and measures the same everywhere.
 - Keyboard first: every action has a shortcut, the list works without a mouse.
 - **The command palette** (`Ctrl+K`) lists every action the core offers in the current context,

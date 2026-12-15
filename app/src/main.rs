@@ -1,0 +1,20 @@
+//! my-mail: a mail client for Linux with a Rust core and a Qt Quick interface.
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    // Recorded before it is replaced, so that a process the application ever starts gets the
+    // user's own value back (ARCHITECTURE.md §7).
+    let launch = my_mail::LaunchEnvironment::capture();
+    use_generic_platform_theme();
+    my_mail::run(&launch)
+}
+
+/// Makes Qt use its own platform theme, whatever the environment says
+/// ([`my_mail::PLATFORM_THEME`]). Qt reads the variable when the application object is created.
+#[allow(unsafe_code)]
+fn use_generic_platform_theme() {
+    // SAFETY: this runs first thing in `main`, while the process has a single thread, so nothing
+    // reads or writes the environment at the same time.
+    unsafe { std::env::set_var(my_mail::PLATFORM_THEME_VAR, my_mail::PLATFORM_THEME) };
+}

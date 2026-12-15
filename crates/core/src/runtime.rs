@@ -1,0 +1,413 @@
+//! Starting and stopping the core.
+
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::appearance::{self, Appearance, AppearanceReader, AppearanceSource, Publisher};
+use crate::command::CommandSender;
+use crate::driver::{self, Handler, MailCore};
+use crate::event::{EventSink, Events};
+use crate::signals::SignalGuard;
+use crate::{CoreError, ThemePreference};
+
+/// The most worker threads a core may have. Mail needs a few; more than this is a mistake in the
+/// configuration, not a reason to exhaust the system's threads.
+pub const MAX_WORKER_THREADS: usize = 64;
+
+/// How the core runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreConfig {
+    /// Threads of the core's Tokio runtime: 1 to [`MAX_WORKER_THREADS`].
+    pub worker_threads: usize,
+    /// How long [`Core::shutdown`] waits for pending work before abandoning it. Longer than zero.
+    pub shutdown_timeout: Duration,
+    /// Turn `SIGTERM` and `SIGINT` into [`Event::QuitRequested`](crate::Event::QuitRequested)
+    /// instead of letting them kill the process, so the application can close cleanly; a second
+    /// signal, or `quit_grace` without a shutdown, ends the process with 128 + the signal's
+    /// number. Only the application should enable this, and only one core per process can.
+    pub handle_signals: bool,
+    /// How long after the first termination signal the application may take to start shutting
+    /// the core down before the process is ended. Longer than zero.
+    pub quit_grace: Duration,
+    /// The user's theme choice; it overrides the desktop's light/dark preference.
+    pub theme: ThemePreference,
+    /// Where the desktop's appearance preferences are read.
+    pub appearance: AppearanceSource,
+    /// How long [`Core::start`] waits for the desktop's appearance before going on with the
+    /// defaults; the reading continues, and a later answer arrives as an
+    /// [`Event::Appearance`](crate::Event::Appearance). Zero does not wait.
+    pub appearance_wait: Duration,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            worker_threads: 2,
+            shutdown_timeout: Duration::from_secs(5),
+            handle_signals: false,
+            // Closing the window takes milliseconds and the core's own shutdown at most
+            // `shutdown_timeout`; ten seconds is far more than a working application needs and
+            // far less than the 90 seconds a session waits before it kills.
+            quit_grace: Duration::from_secs(10),
+            theme: ThemePreference::System,
+            appearance: AppearanceSource::None,
+            // A running portal answers in a few milliseconds; this only bounds a hung one, and
+            // keeps the window's first frame from waiting for it noticeably.
+            appearance_wait: Duration::from_millis(300),
+        }
+    }
+}
+
+impl CoreConfig {
+    fn validate(&self) -> Result<(), CoreError> {
+        if self.worker_threads == 0 {
+            return Err(CoreError::InvalidConfig(
+                "worker_threads must be at least 1",
+            ));
+        }
+        if self.worker_threads > MAX_WORKER_THREADS {
+            return Err(CoreError::InvalidConfig(
+                "worker_threads must be at most 64",
+            ));
+        }
+        if self.shutdown_timeout.is_zero() {
+            return Err(CoreError::InvalidConfig(
+                "shutdown_timeout must be longer than zero",
+            ));
+        }
+        if self.quit_grace.is_zero() {
+            return Err(CoreError::InvalidConfig(
+                "quit_grace must be longer than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A running core: its runtime, its command loop and the sending end of its command channel.
+///
+/// Start it with [`Core::start`], talk to it through [`Core::commands`] and the [`Events`] that
+/// `start` returned, and stop it with [`Core::shutdown`]. Dropping a `Core` shuts it down too,
+/// but without reporting errors.
+#[derive(Debug)]
+pub struct Core {
+    runtime: Option<Runtime>,
+    driver: Option<JoinHandle<()>>,
+    commands: CommandSender,
+    appearance: AppearanceReader,
+    signals: Option<SignalGuard>,
+    shutdown_timeout: Duration,
+}
+
+impl Core {
+    /// Starts the core and returns it with the stream of its events.
+    ///
+    /// The first event is always an [`Event::Status`](crate::Event::Status) with phase
+    /// [`Phase::Ready`](crate::Phase::Ready), sent before anything else can send one (a signal
+    /// handler, the appearance reader). With an appearance source, `start` waits up to
+    /// `appearance_wait` for the desktop's preferences, so that [`Core::appearance`] is right
+    /// from the first frame.
+    ///
+    /// # Errors
+    ///
+    /// - [`CoreError::InvalidConfig`] when `config` cannot work;
+    /// - [`CoreError::Runtime`] when the runtime cannot be built (no threads or no file descriptors
+    ///   left);
+    /// - [`CoreError::Signals`] when `handle_signals` is set and the handlers cannot be installed
+    ///   (or another core of the process has them).
+    pub fn start(config: CoreConfig) -> Result<(Self, Events), CoreError> {
+        Self::start_with(config, MailCore::default())
+    }
+
+    pub(crate) fn start_with<H: Handler>(
+        config: CoreConfig,
+        handler: H,
+    ) -> Result<(Self, Events), CoreError> {
+        config.validate()?;
+        let runtime = build_runtime(config.worker_threads)?;
+
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let events = EventSink::new(event_tx);
+        // The handler starts first, before the signal handlers and the appearance reader exist,
+        // so its first event comes before anything they send.
+        let mut handler = handler;
+        handler.started(&events);
+
+        let signals = if config.handle_signals {
+            Some(
+                SignalGuard::install(&runtime, events.clone(), config.quit_grace)
+                    .map_err(CoreError::Signals)?,
+            )
+        } else {
+            None
+        };
+
+        let reader = start_appearance(
+            &runtime,
+            config.theme,
+            config.appearance,
+            config.appearance_wait,
+            &events,
+        );
+
+        let driver = runtime.spawn(driver::run_started(handler, command_rx, events));
+        tracing::debug!(
+            worker_threads = config.worker_threads,
+            handle_signals = config.handle_signals,
+            "core started"
+        );
+
+        Ok((
+            Self {
+                runtime: Some(runtime),
+                driver: Some(driver),
+                commands: CommandSender::new(command_tx),
+                appearance: reader,
+                signals,
+                shutdown_timeout: config.shutdown_timeout,
+            },
+            Events::new(event_rx),
+        ))
+    }
+
+    /// A sender for commands to this core. Cheap; take as many as needed.
+    #[must_use]
+    pub fn commands(&self) -> CommandSender {
+        self.commands.clone()
+    }
+
+    /// How the interface should look now. Changes arrive as
+    /// [`Event::Appearance`](crate::Event::Appearance).
+    #[must_use]
+    pub fn appearance(&self) -> AppearanceReader {
+        self.appearance.clone()
+    }
+
+    /// Stops the core: every command accepted so far is handled and its work finished, a last
+    /// [`Event::Status`](crate::Event::Status) with phase [`Phase::Stopping`](crate::Phase::Stopping)
+    /// is sent, the event stream ends and the runtime's threads are joined.
+    ///
+    /// Waits at most the configured `shutdown_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// - [`CoreError::InAsyncContext`] when called from inside an async runtime, where it cannot
+    ///   block; the core is then stopped in the background without waiting;
+    /// - [`CoreError::ShutdownTimedOut`] when pending work took longer than the timeout and was
+    ///   abandoned;
+    /// - [`CoreError::DriverFailed`] when the command loop had failed.
+    pub fn shutdown(mut self) -> Result<(), CoreError> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        let Some(runtime) = self.runtime.take() else {
+            return Ok(());
+        };
+        if let Some(signals) = &self.signals {
+            signals.shutting_down();
+        }
+        self.commands.request_shutdown();
+
+        if Handle::try_current().is_ok() {
+            runtime.shutdown_background();
+            self.signals_stopped();
+            return Err(CoreError::InAsyncContext);
+        }
+
+        let started = Instant::now();
+        let timeout = self.shutdown_timeout;
+        let outcome = self.driver.take().map_or(Ok(Ok(())), |driver| {
+            runtime.block_on(async { tokio::time::timeout(timeout, driver).await })
+        });
+        runtime.shutdown_timeout(timeout.saturating_sub(started.elapsed()));
+        self.signals_stopped();
+
+        match outcome {
+            Ok(Ok(())) => {
+                tracing::debug!(elapsed = ?started.elapsed(), "core stopped");
+                Ok(())
+            }
+            Ok(Err(_)) => Err(CoreError::DriverFailed),
+            Err(_) => Err(CoreError::ShutdownTimedOut(timeout)),
+        }
+    }
+
+    fn signals_stopped(&self) {
+        if let Some(signals) = &self.signals {
+            signals.stopped();
+        }
+    }
+}
+
+/// Starts reading the desktop's appearance and waits briefly for the first reading.
+fn start_appearance(
+    runtime: &Runtime,
+    theme: ThemePreference,
+    source: AppearanceSource,
+    wait: Duration,
+    events: &EventSink,
+) -> AppearanceReader {
+    let initial = Appearance::resolve(theme, appearance::SystemAppearance::default());
+    let (current, reader) = watch::channel(initial);
+    let (first_tx, first_rx) = oneshot::channel();
+    let waits = source != AppearanceSource::None;
+    let publisher = Publisher::new(theme, Arc::new(current), events.clone(), first_tx);
+    runtime.spawn(appearance::watch(source, publisher));
+    // Blocking is impossible inside another runtime; the first reading then arrives as an event.
+    if waits && !wait.is_zero() && Handle::try_current().is_err() {
+        let waited = runtime.block_on(async { tokio::time::timeout(wait, first_rx).await });
+        if waited.is_err() {
+            tracing::debug!("the desktop's appearance is late; starting with the defaults");
+        }
+    }
+    AppearanceReader::new(reader)
+}
+
+/// Builds the core's multi-threaded runtime.
+///
+/// Tokio reports a failing I/O driver as an error but panics when the operating system refuses a
+/// worker thread (`OS can't spawn worker thread`). Starting the core must not panic, so that
+/// panic is turned into [`CoreError::Runtime`] as well.
+fn build_runtime(worker_threads: usize) -> Result<Runtime, CoreError> {
+    let mut builder = Builder::new_multi_thread();
+    builder
+        .worker_threads(worker_threads)
+        .thread_name("my-mail-core")
+        .enable_all();
+    match panic::catch_unwind(AssertUnwindSafe(|| builder.build())) {
+        Ok(built) => built.map_err(CoreError::Runtime),
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("the runtime panicked while starting");
+            Err(CoreError::Runtime(io::Error::other(reason.to_owned())))
+        }
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            tracing::warn!(%error, "core dropped without a clean shutdown");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::driver::Work;
+    use crate::{Command, Event};
+
+    /// Takes far longer than any shutdown timeout used in the tests.
+    struct SlowHandler {
+        started_work: Arc<AtomicUsize>,
+    }
+
+    impl Handler for SlowHandler {
+        fn started(&mut self, _events: &EventSink) {}
+
+        fn handle(&mut self, _command: Command, _events: &EventSink) -> Option<Work> {
+            let started_work = Arc::clone(&self.started_work);
+            Some(Box::pin(async move {
+                started_work.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }))
+        }
+
+        fn stopping(&mut self, _events: &EventSink) {}
+    }
+
+    /// The command loop itself fails on the first command.
+    struct PanickingHandler;
+
+    impl Handler for PanickingHandler {
+        fn started(&mut self, _events: &EventSink) {}
+
+        #[allow(clippy::panic)]
+        fn handle(&mut self, _command: Command, _events: &EventSink) -> Option<Work> {
+            panic!("handler failure on purpose");
+        }
+
+        fn stopping(&mut self, _events: &EventSink) {}
+    }
+
+    fn short_timeout() -> CoreConfig {
+        CoreConfig {
+            shutdown_timeout: Duration::from_millis(200),
+            ..CoreConfig::default()
+        }
+    }
+
+    #[test]
+    fn shutdown_gives_up_on_work_that_outlasts_the_timeout() {
+        let started_work = Arc::new(AtomicUsize::new(0));
+        let handler = SlowHandler {
+            started_work: Arc::clone(&started_work),
+        };
+        let (core, mut events) = Core::start_with(short_timeout(), handler).unwrap();
+        core.commands().send(Command::QueryStatus).unwrap();
+        while started_work.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+
+        let began = Instant::now();
+        let result = core.shutdown();
+        let took = began.elapsed();
+
+        assert!(
+            matches!(result, Err(CoreError::ShutdownTimedOut(t)) if t == Duration::from_millis(200)),
+            "{result:?}"
+        );
+        assert!(took < Duration::from_secs(5), "shutdown took {took:?}");
+        // The abandoned loop no longer holds the event stream open.
+        assert_eq!(events.blocking_recv(), None);
+        assert!(events.is_finished());
+    }
+
+    #[test]
+    fn shutdown_reports_a_failed_command_loop() {
+        let (core, mut events) = Core::start_with(short_timeout(), PanickingHandler).unwrap();
+        core.commands().send(Command::QueryStatus).unwrap();
+        // The loop's end is visible as the end of the event stream.
+        assert_eq!(events.blocking_recv(), None);
+        assert!(!core.commands().is_open());
+        assert!(matches!(core.shutdown(), Err(CoreError::DriverFailed)));
+    }
+
+    #[test]
+    fn commands_after_a_failed_loop_are_refused() {
+        let (core, mut events) = Core::start_with(short_timeout(), PanickingHandler).unwrap();
+        let commands = core.commands();
+        commands.send(Command::QueryStatus).unwrap();
+        assert_eq!(events.blocking_recv(), None);
+        assert!(matches!(
+            commands.send(Command::QueryStatus),
+            Err(CoreError::Stopped)
+        ));
+        drop(core);
+    }
+
+    #[test]
+    fn the_real_handler_reports_ready_first() {
+        let (core, mut events) = Core::start(CoreConfig::default()).unwrap();
+        assert!(matches!(
+            events.blocking_recv(),
+            Some(Event::Status(status)) if status.phase == crate::Phase::Ready
+        ));
+        core.shutdown().unwrap();
+    }
+}

@@ -85,13 +85,45 @@ overlay.
 `textSoft`. `accent` text (unread counts) becomes `text`. Icons keep their colours (they pass 3:1).
 This rule exists because `muted` and `accent` fail 4.5:1 on `selection` (§2.2).
 
+**Disabled controls.** Disabled controls are drawn with tokens, never by fading the whole control
+with opacity. A fade mixes the control with whatever is behind it, so its colours change with the
+ground and cannot be checked against this file. It also turns the primary button into a pale accent
+that still looks clickable. Rules for every disabled control:
+- no hover or press overlay, and the pointer stays an arrow;
+- it is skipped by `Tab` (Qt's default for disabled items);
+- `Accessible` reports it as disabled.
+
+Before disabling a control, prefer leaving it enabled and explaining on activation (Send with no
+recipient, §3.2).
+
+| Control | Fill | Border | Text and icon |
+| --- | --- | --- | --- |
+| Primary button (New mail, Send, Accept, sign-in) | `selectionInactive` (the accent is dropped) | none | `faint` |
+| Secondary button (outlined) | none | 1 px `border` (unchanged) | `faint` |
+| Text button, toolbar button, icon button | none | none | `faint` |
+| Chip, not selected | none | 1 px `border` (unchanged) | `faint` |
+| Chip or switch segment, selected | `selectionInactive` | none (the accent outline is dropped) | `faint` |
+| Text field | none (`pane` is dropped, so the field sits flush on its ground) | 1 px `border` (unchanged) | value and placeholder `faint` |
+| Check box, switch | off: none, on: `faint` | 1 px `border` | mark or knob in `window` |
+| Menu item, palette row | none | none | name and shortcut `faint` |
+
+A **read-only** field is not disabled. It keeps the normal look and its text stays selectable.
+Disabled controls are exempt from WCAG's contrast minimums. As a check, `faint` on
+`selectionInactive` is about 2.9:1 in dark and 2.7:1 in light (hand-computed), so a disabled primary
+button is still legible.
+
 ### 2.2 Contrast
 
-WCAG 2.x relative luminance, computed by hand from the hex values above. Body text needs 4.5:1.
-Large text (≥ 18.66 px bold, ≥ 24 px regular), icons, focus rings and other UI parts need 3:1.
-`theme_contrast` test (to be written with `Theme`) recomputes every row for all ten accents and
-fails the build if a pair drops below its minimum. If the test's exact numbers differ from these
-hand-computed ones, the test is right and this table gets corrected.
+WCAG 2.x relative luminance, computed from the hex values above. Body text needs 4.5:1. Large text
+(≥ 18.66 px bold, ≥ 24 px regular), icons, focus rings and other UI parts need 3:1. The
+`theme_contrast` test (`app/tests/qml.rs`) reads both tables below and measures every pair on
+Theme's own colours with the default accent, blue: each pair meets its minimum (by its row: text
+4.5:1, icons and the focus ring 3:1, disabled exempt), a pair marked ✗ still fails and its
+replacement passes, and every value here is the measured one rounded to the decimals it is written
+with. An overlay is measured the way Qt Quick draws it, 8 bits a channel (an alpha of 0.06 is
+15/255). Values marked "measured" come from that test (2026-12-15). The others were computed by
+hand and agree with it. Wherever the test and this table disagree, the test is right and the table
+gets corrected. The other nine accents are checked when the accent setting is built (§2.3).
 
 **Dark**
 
@@ -116,14 +148,14 @@ hand-computed ones, the test is right and this table gets corrected.
 | `text` | 11.6 | 12.5 | 9.6 | 10.7 | – | – |
 | `textSoft` | 8.1 | 8.7 | 6.7 | 7.5 | – | – |
 | `muted` | 5.2 | 5.6 | **4.3 ✗** → `textSoft` | 4.8 | 4.9 | 4.7 / 5.0 |
-| `accent` | 5.1 | 5.4 | **4.2 ✗** → `text` | – | 4.8 | 4.55 / 4.9 |
+| `accent` | 5.05 (measured) | 5.4 | **4.2 ✗** → `text` | – | 4.8 | 4.54 (measured) / 4.9 |
 | `accentHover` | 7.0 | – | – | – | – | – |
 | `positive` | 5.1 | 5.4 | – | – | – | – |
 | `negative` | 6.2 | 6.7 | – | – | – | – |
 | `warning` (icons) | 4.5 | 4.8 | 3.7 | 4.1 | – | – |
 | `faint` (disabled) | 2.9 | 3.1 | – | – | – | – |
-| `accentOn` on `accent` | 6.4 (hover ≥ 5.4, press ≥ 5.0) | | | | | |
-| `focusRing` | 5.1 | 5.4 | 4.2 | – | – | – |
+| `accentOn` on `accent` | 6.4 (hover 5.71, press 5.23, measured) | | | | | |
+| `focusRing` | 5.05 (measured) | 5.4 | 4.2 | – | – | – |
 
 **Failures found in the drawings and how they are fixed**
 
@@ -132,7 +164,7 @@ hand-computed ones, the test is right and this table gets corrected.
 | `muted` on `selection` (preview, time, count on the selected row), both themes | 4.3 / 4.3 | secondary text on a selected row uses `textSoft` (6.9 / 6.7) |
 | `accent` on `selection` (the selected folder's unread count), both themes | 4.4 / 4.0 | accent text on a selected row uses `text` (8.9 / 9.6) |
 | light `positive` `#20905c` as text ("You are free then") | 3.4 on `pane`, 3.2 on `window` | light `positive` is `#146c43` (5.4 / 5.1). Dark is unchanged |
-| light `accent` `#005fbf` on a hovered folder row (unread count) | 4.4 | the accent rule's guard (§2.3) takes blue one step darker, to `#005db9` (4.55). The selection follows: `#bfd3e7` becomes `#bfd2e6`. Neither change is visible to the eye |
+| light `accent` `#005fbf` on a hovered folder row (unread count) | 4.4 | the accent rule's guard (§2.3) takes blue one step darker, to `#005db9` (4.54). The selection follows: `#bfd3e7` becomes `#bfd2e6`. Neither change is visible to the eye |
 | light `accent` on my-kde `selection_inactive` `#d6dce4` (avatar initials of unread mail) | 4.5 for blue, below 4.5 for some accents | light `avatar` is its own token, `#d9dfe7`, so that any accent the rule produces reads at 4.5:1 or more |
 | **state** of selected rows, folders, chips and the Mail/Calendar switch: `selection` against its ground (WCAG 1.4.11) | 1.5 dark, 1.3 light | the fill stays, and a second cue is added: a 3 px `accent` bar at the leading edge of a selected row or folder, and a 1 px `accent` outline on a selected chip or switch segment. Drawn and approved by the owner on 2026-12-15. |
 
@@ -176,8 +208,8 @@ For blue this gives: dark strong `#2e8cea` (t = 0.18), accent `#62a9ef`, selecti
 are exactly the drawn values. Light strong = accent `#005db9` (t = 0.19; the 4.8 target alone stops
 at 0.17 with `#005fbe`, the guard needs 0.19), selection `#bfd2e6`. The drawing has `#005fbf` /
 `#bfd3e7`. The difference is at most 6/255 in one channel and cannot be seen.
-The other nine accents are not listed here because they were not computed by hand. The
-`theme_contrast` test prints them, and they are added to this table when it first runs.
+The other nine accents are not listed here because they were not computed by hand. When the
+accent setting is built, the `theme_contrast` test measures every accent and they are added here.
 `selectionInactive`, `avatar` and every other neutral are fixed per theme and do not follow the
 accent.
 
@@ -233,9 +265,15 @@ A 2 px base. The tokens are named by their size (`space2` … `space48`) so they
 | `radiusControl` | 6 | buttons, icon buttons, fields, folder and message rows, bars, attachment cards, date tile |
 | `radiusCard` | 8 | the window, cards (next meeting, invitation, consent message), menus, popups, toasts, palette |
 | `radiusLarge` | 12 | sign-in cards, dialogs |
-| `radiusPill` | height / 2 | chips (26 → 13), recipient chips, conversation count, progress bars, switches |
+| `radiusPill` | 13 | chips and recipient chips (both `controlSm`, 26 tall: half the height) |
+| `radiusBadge` | 8 | conversation count badge (as drawn) |
+| `radiusRemove` | 10 | recipient-chip remove button (`controlXs` / 2) |
+| `radiusProgress` | 2 | upload and download progress bars (3 px tall, as drawn) |
 | `radiusTile` | 14 | the 56 px app mark on first start (25 % of its size) |
-| round | 50 % | avatars, the unread dot, the status dot |
+| round | 50 % | avatars, the unread dot, the status dot, switches (a property of the shape, not a token) |
+
+The rule behind `radiusPill`, `radiusRemove` and the switch is "half the height". A control with a
+new pill height gets its own token here, rather than computing it in QML.
 
 ### 2.7 Sizes
 
@@ -258,31 +296,50 @@ A 2 px base. The tokens are named by their size (`space2` … `space48`) so they
 | `focusRingWidth` | 2 | drawn 1 px outside the control (inside for list rows) |
 | `selectionBar` | 3 | leading accent bar on a selected row or folder |
 
-**Panes**
+**Panes and windows**
 
-| Pane | Default | Min | Max |
-| --- | --- | --- | --- |
-| Folders | 240 | 200 | 360 |
-| Message list | 384 | 320 | 560 |
-| Reading | the rest | 420 | – |
-| Window | 1280 × 800 at first start | 800 × 560 | – |
-| Writing window | 1000 × 760 | 640 × 480 | – |
+| Token | px | |
+| --- | --- | --- |
+| `folderPaneWidth` / `folderPaneMin` / `folderPaneMax` | 240 / 200 / 360 | folder pane |
+| `listPaneWidth` / `listPaneMin` / `listPaneMax` | 384 / 320 / 560 | message list |
+| `readingPaneMin` | 420 | the reading pane takes the rest |
+| `folderPaneAutoHide` | 1044 | below this window width (`folderPaneWidth` + `listPaneWidth` + `readingPaneMin`) the folder pane hides itself |
+| `windowWidth` / `windowHeight` | 1280 / 800 | main window at first start |
+| `windowMinWidth` / `windowMinHeight` | 800 / 560 | |
+| `composeWidth` / `composeHeight` | 1000 / 760 | writing window, when opened |
+| `composeMinWidth` / `composeMinHeight` | 640 / 480 | |
+| `splitterLine` | 1 | visible splitter (a `border` line) |
+| `splitterZone` | 6 | invisible drag zone, centred on the line |
+| `resizeBand` | 6 | window resize band inside the frame (§3.1) |
+| `resizeCorner` | 16 | diagonal resize zone, along each edge from a corner |
 
-The splitters between panes are 1 px borders with a 6 px invisible drag zone. Their widths are
-remembered. When the window is narrower than folders + list + reading minimum (240 + 384 + 420), the
-folder pane hides itself. The folder toggle then shows it over the list, and it closes after a
-choice or `Esc`.
+Pane widths are remembered. Below `folderPaneAutoHide` the folder toggle shows the folder pane over
+the list, and it closes after a choice or `Esc`.
 
 **Density** (a setting, both from `Theme`; compact is **to be drawn**)
 
-| | Comfortable (default, as drawn) | Compact |
+| Token | Comfortable (default, as drawn) | Compact |
 | --- | --- | --- |
-| Message row | 78 px: 10 padding, avatar 32, three lines (sender 20, subject 18, preview 18) 1 px apart (`rowLineGap`) | 50 px: 6 padding, no avatar, two lines (sender 20, subject 18) with no gap, no preview |
-| Folder row | 30 | 26 |
-| Date-group header | 28 | 24 |
-| Toolbars, header, writing window | unchanged | unchanged |
+| `messageRowHeight` | 78 | 50 |
+| `messageRowPadding` (vertical; horizontal is always 12) | 10 | 6 |
+| `messageRowLines` | 3 (sender 20, subject 18, preview 18, `rowLineGap` 1 apart) | 2 (sender 20, subject 18, no gap) |
+| `messageRowAvatar` | 32 (`avatarSm`) | 0 (hidden) |
+| `unreadDotColumn` | 0 (the dot sits on line 1) | 12 (the leading column where the avatar was) |
+| `folderRowHeight` | 30 | 26 |
+| `groupHeaderHeight` | 28 | 24 |
 
-In compact mode the unread dot sits in a 12 px leading column where the avatar was.
+Toolbars, the header and the writing window do not change with density.
+
+**Text size** (§2.10)
+
+| Token | Value | |
+| --- | --- | --- |
+| `textScale` | 1.0 | default |
+| `textScaleMin` / `textScaleMax` | 0.9 / 1.5 | |
+| `textScaleStep` | 0.1 | the setting moves in these steps |
+
+`textScale` multiplies every type token's size and line height and every row and control height,
+rounded to whole pixels. Spacing, radii, borders and icons stay as they are.
 
 ### 2.8 Motion
 
@@ -315,8 +372,8 @@ window itself (§3.1). Modal dialogs, which are rare, sit on `scrim`.
   the same rule.
 - **Higher contrast:** when the portal's `contrast` preference asks for it, `border` uses
   `borderStrong` and `muted` uses `textSoft`.
-- **Text size:** 90 % to 150 %, default 100 %. It scales the type tokens and row heights together.
-  The desktop's own display scaling applies on top, as usual.
+- **Text size:** 90 % to 150 %, default 100 % (`textScale`, §2.7). It scales the type tokens and
+  row and control heights together. The desktop's own display scaling applies on top, as usual.
 - All of these change live, with no restart.
 
 ### 2.11 Icons
@@ -334,9 +391,51 @@ file, archive file, save, pictures blocked, check, warning, lock, send, bold, it
 bulleted list, numbered list, quote, link, text colour, clear formatting, remove, snooze (clock),
 undo, error, offline, high importance, conversation.
 
+### 2.12 Other fixed values
+
+These values appear in §3 but belong in `Theme` too, so the 1:1 test covers them.
+
+| Token | Value | |
+| --- | --- | --- |
+| `hoverOpacity` | 0.07 dark / 0.06 light | the `hover` overlay's alpha (of `text`, or of `accentOn` on primary buttons) |
+| `pressOpacity` | 0.11 dark / 0.10 light | the `press` overlay's alpha |
+| `headerTitleWidth` | 190 | the "my-mail" zone in the header |
+| `searchWidth` / `searchMinWidth` | 460 / 240 | header search field |
+| `windowButtonsZone` | 236 | right header zone, keeps search centred |
+| `paletteWidth` / `paletteTop` / `paletteRows` / `paletteRowHeight` | 560 / 72 / 8 / 36 | command palette |
+| `toastHeight` / `toastMinWidth` / `toastMaxWidth` / `toastBottom` | 44 / 320 / 560 / 12 | toast; `toastBottom` is the gap above the status bar |
+| `attachmentCardWidth` | 280 | reading pane |
+| `composeAttachmentMinWidth` / `composeAttachmentMaxWidth` | 240 / 300 | writing window tray |
+| `dateTileWidth` | 46 | invitation date tile |
+| `appMarkSize` | 56 | first-start app mark |
+| `signInCardWidth` | 540 | sign-in card |
+| `bodyMaxWidth` | 600 | plain-text body line length |
+| `toolbarLabelsMinWidth` | 560 | below this reading pane width, Reply/Reply all/Forward lose their labels |
+| `quoteBarWidth` | 2 | quoted-text bar in plain-text bodies |
+| `progressHeight` | 3 | progress bars |
+| `tooltipDelay` | 600 ms | |
+| `toastDuration` / `sentToastDuration` | 6000 ms / 3000 ms | errors stay until closed |
+| `copiedFeedback` | 2000 ms | "Copied" on Copy message |
+| `searchDebounce` | 150 ms | |
+| `bodyPlaceholderDelay` | 300 ms | |
+| `draftSaveDelay` | 2000 ms | after typing stops |
+| `undoSendDelay` | 10 s (choices 0, 5, 10, 20, 30) | setting, default |
+| `undoDepth` | 20 | `Ctrl+Z` history |
+| `bodyZoomMin` / `bodyZoomMax` | 0.5 / 2.0 | `Ctrl` `+`/`−` |
+
 ---
 
 ## 3. Screens
+
+**Disabled controls on these screens** look as in §2.1 ("Disabled controls"). They are disabled only
+where pressing them could not possibly work:
+- reading-toolbar actions (Reply, Archive…) while no message is selected;
+- Calendar while no account has finished its first sync;
+- menu items that don't apply to the selection.
+
+Send, Sign in with these, Try again and Copy message are never disabled. They explain the problem
+when pressed. State toggles are never disabled either: Mark as read on a read message becomes Mark
+as unread (§3.1).
 
 ### 3.1 The main window
 
@@ -382,11 +481,22 @@ snooze, compact density, undo toasts and the palette (§3.4–§3.8).
 **Window decorations.** my-mail draws its own title bar (client-side decorations) **by default on
 every desktop, on Wayland and on X11**. That keeps it the same product everywhere.
 - Empty header space drags the window (`QWindow::startSystemMove`). Double-click maximises or
-  restores. Edges resize (`startSystemResize`) through an invisible 6 px margin outside the
-  visible frame (16 px at corners). Snapping, tiling and Super-drag stay the compositor's.
-- Floating windows have 8 px corners and a 1 px `border` frame. Maximised and full-screen windows,
-  and X11 sessions without a compositor, have square corners, no margin (the resize band moves 6 px
-  inside the frame) and no frame line where they touch the screen edge.
+  restores. Snapping, tiling and Super-drag stay the compositor's.
+- **Resizing** (`startSystemResize`) uses an invisible band **inside** the visible frame:
+  `resizeBand` (6 px) along each edge, and `resizeCorner` (16 px) along each edge from every corner
+  for diagonal resizing. The window surface is exactly the visible window. A transparent margin
+  outside it would make the compositor count that margin as part of the window, because Qt cannot
+  declare the xdg window geometry, so snapping, tiling and placement would be off by the margin.
+  The band wins over whatever is under it. Interactive parts stay out of it: the header's 6 px
+  right padding already keeps the Close button clear, and scroll bars end `resizeBand` from the
+  frame. Maximised and full-screen windows have no band.
+- Floating windows have `radiusCard` (8 px) corners and a 1 px `border` frame. Maximised and
+  full-screen windows have square corners and no frame line where they touch the screen edge.
+- **No compositor (X11).** Rounded corners need a transparent window, and without a compositing
+  manager the transparent corners render black. When the window system reports no compositing, the
+  window is opaque (no alpha channel) and its corners are square at every size. The 1 px frame and
+  the inside resize band stay. Rust exposes the compositing state as a flag. The look follows it
+  live if a compositor starts or stops. Wayland always composites.
 - No window shadow (§2.9). A right-click window menu is not offered, because Qt has no public API
   for it.
 - **Setting "Use the desktop's title bar"** (off by default). It is offered on X11 and on Wayland
@@ -848,6 +958,11 @@ invitation buttons, pictures bar, attachments and links. `Esc` returns to the li
   The palette's input has focus. Dialogs focus the safe button.
 - **Focus is shown** with a 2 px `focusRing` whenever focus came from the keyboard, and never for
   mouse clicks (`:focus-visible` behaviour).
+- **A click on a button does not move the focus** (2026-12-15): text buttons, icon buttons, toolbar
+  and window buttons act on click and leave the keyboard focus where it was, as toolbar buttons do
+  in the file and mail apps users know and as browsers do for buttons on Linux. `Tab` still
+  reaches every enabled button; disabled controls are skipped by `Tab` and reported disabled.
+  Fields, lists and the tree take focus on click, because typing and arrows go there next.
 
 ---
 
@@ -867,7 +982,8 @@ invitation buttons, pictures bar, attachments and links. `Esc` returns to the li
   once: "Sending in 10 seconds. Press Control Z to undo."
 - **Not by colour alone.** Unread: weight and dot. Selected: fill and accent bar/outline (to be
   drawn). Flagged, importance and errors: icon plus text. Focus: ring. Links in bodies: underlined.
-- **Contrast** as in §2.2, checked by `theme_contrast` for both themes and all accents. Higher
+- **Contrast** as in §2.2, checked by `theme_contrast` for both themes (default accent; every accent
+  once the accent setting exists). Higher
   contrast follows the portal.
 - **Targets**: every pointer target is at least 24 × 24 (WCAG 2.2 AA 2.5.8). Ours are 32 or more,
   except the recipient-chip remove button, which is drawn at 20 and has a 24 px hit area.
@@ -942,6 +1058,11 @@ All on 2026-12-15, with design D approved by the owner the same day.
 | Motion 100/150/200 ms, OutCubic in / InCubic out, nothing loops, reduced motion honoured | Short and calm, and the portal preference is respected. |
 | Client-side decorations by default on Wayland and X11, plus an optional "Use the desktop's title bar" where the desktop can draw one | The same product everywhere, while desktop purists can opt out (Chrome, VS Code and Firefox do the same). |
 | No red close button, window corners 8 px floating and square when maximised | Calm, and the usual CSD behaviour. |
+| The resize band is 6 px inside the frame (16 px corners), with no transparent margin outside it | Qt can't declare the xdg window geometry, so an outside margin would break snapping and tiling (M0 review). |
+| X11 without a compositor: an opaque window with square corners, following a compositing flag from Rust | Transparent corners render black there. |
+| Disabled controls are drawn with tokens: `faint` text, the accent dropped (`selectionInactive` fill on primary buttons and selected chips), outlines kept, no fill on fields, no opacity fade | A fade depends on the ground and can't be tested against tokens. The token look still reads as "not available" and stays legible. WCAG exempts disabled controls. |
+| Every size, timing and layout constant is a named `Theme` token with one exact value | A test can compare `Theme` and this file 1:1. |
+| Contrast values measured by the `theme_contrast` test replace the hand-computed ones | The test is the source of truth for numbers. |
 | Filter chips are single-choice | Matches Outlook's filter, and combinations belong to search (M6). |
 | Snoozed, Focused/Other, density, palette and undo send placed as described, all to be drawn | Owner-approved features, placed where Outlook users look for them. |
 | `Backspace` = Archive, `Delete` = Deleted Items, `Shift+Delete` = permanent with confirmation | Outlook's keys. The only confirmation is for the one action that cannot be undone. |

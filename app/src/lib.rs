@@ -1,0 +1,377 @@
+//! The my-mail application: the `cxx-qt` bridge, the command line and the start-up sequence.
+//!
+//! [`run`] starts the core, hands the bridge what it needs, runs Qt's event loop with the
+//! `MyMail` QML module and, when the window has closed, shuts the core down cleanly. The binary
+//! (`src/main.rs`) only calls it. This is a library so that the integration tests link the same
+//! bridge objects the application does.
+
+mod bridge;
+mod cli;
+mod compositing;
+mod context;
+mod dispatch;
+
+use std::ffi::OsString;
+use std::io::{IsTerminal as _, Write as _};
+use std::process::Command;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
+use my_mail_core::{AppearanceSource, Core, CoreConfig, CoreError};
+
+use crate::bridge::engine_policy::ffi as engine_policy;
+use crate::cli::{Invocation, Options};
+use crate::context::AppContext;
+use crate::dispatch::Dispatcher;
+
+/// The window the application opens.
+const MAIN_QML: &str = "qrc:/qt/qml/MyMail/qml/Main.qml";
+
+/// The application id: the desktop file's name and the Wayland `app_id`.
+const APP_ID: &str = "io.github.dogusp.MyMail";
+
+/// Exit code for a command line that could not be understood (as `sysexits.h`' `EX_USAGE`).
+const EXIT_USAGE: u8 = 64;
+
+/// Qt's platform theme. `generic` is Qt's own and loads no desktop's plugin (KDE's
+/// `KDEPlasmaPlatformTheme`, GTK's, qt6ct): no desktop framework enters the process, and fonts,
+/// palette and dialogs cannot change with the desktop. The light/dark, contrast and motion
+/// preferences that platform themes would read come from the freedesktop Settings portal
+/// instead, read by the core. `main` sets it before anything else runs.
+pub const PLATFORM_THEME: &str = "generic";
+
+/// The environment variable Qt reads its platform theme from.
+pub const PLATFORM_THEME_VAR: &str = "QT_QPA_PLATFORMTHEME";
+
+/// What the application changed in its own environment at launch, with the user's values, so
+/// that a process it starts can be given the user's environment back (ARCHITECTURE.md §7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchEnvironment {
+    /// The user's `QT_QPA_PLATFORMTHEME`, or `None` when it was not set.
+    pub platform_theme: Option<OsString>,
+}
+
+impl LaunchEnvironment {
+    /// Reads the user's values. Call it before `main` changes the environment.
+    #[must_use]
+    pub fn capture() -> Self {
+        Self {
+            platform_theme: std::env::var_os(PLATFORM_THEME_VAR),
+        }
+    }
+
+    /// Gives `command` the user's values back in place of the application's own.
+    pub fn restore_for(&self, command: &mut Command) {
+        match &self.platform_theme {
+            Some(value) => command.env(PLATFORM_THEME_VAR, value),
+            None => command.env_remove(PLATFORM_THEME_VAR),
+        };
+    }
+}
+
+/// What stopped the application.
+#[derive(Debug, thiserror::Error)]
+enum RunError {
+    #[error("could not start the core")]
+    CoreStart(#[source] CoreError),
+    #[error("could not start the event thread")]
+    EventThread(#[source] std::io::Error),
+    #[error("the application context was installed twice")]
+    ContextInstalled,
+    #[error("Qt could not create the application")]
+    QtApplication,
+    #[error("the window could not be created")]
+    WindowNotCreated,
+    #[error("Qt's event loop ended with exit code {0}")]
+    QtExit(i32),
+    #[error("the core did not shut down cleanly")]
+    CoreShutdown(#[source] CoreError),
+    #[error("the event thread panicked")]
+    EventThreadPanicked,
+}
+
+/// Runs the application with the process's arguments and environment, and returns its exit code.
+/// `launch` is what `main` changed in the environment before (see [`LaunchEnvironment`]).
+///
+/// Call it from `main`, before any other thread is started.
+pub fn run(launch: &LaunchEnvironment) -> ExitCode {
+    init_logging();
+    tracing::debug!(
+        user = ?launch.platform_theme,
+        used = PLATFORM_THEME,
+        "platform theme"
+    );
+    let invocation = cli::parse(
+        std::env::args_os().skip(1),
+        std::env::var_os(cli::THEME_ENV),
+    );
+    match invocation {
+        Ok(Invocation::Run(options)) => match run_app(&options) {
+            Ok(()) => {
+                tracing::info!("closed cleanly");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                log_error(&error);
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Invocation::Help) => print(&cli::usage()),
+        Ok(Invocation::Version) => print(&format!(
+            "{} {}\n",
+            my_mail_core::APP_NAME,
+            my_mail_core::VERSION
+        )),
+        Err(error) => {
+            eprintln!("my-mail: {error}\nTry 'my-mail --help' for more information.");
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Logs `error` with its causes.
+fn log_error(error: &dyn std::error::Error) {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    tracing::error!("{text}");
+}
+
+/// Logs go to standard error; `MY_MAIL_DEBUG=1` shows debug messages. A subscriber that is
+/// already installed (a test that runs `run` twice) is kept.
+///
+/// A log line that cannot be written is dropped silently: with `log_internal_errors` on,
+/// `tracing-subscriber` reports the failure with `eprintln!`, which panics when standard error is
+/// a pipe nobody reads any more, and the panic would take down whatever task was logging (the
+/// core's signal listener, so the app ignored SIGTERM).
+fn init_logging() {
+    let level = if std::env::var_os("MY_MAIL_DEBUG").is_some_and(|value| value == "1") {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::INFO
+    };
+    let installed = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_target(false)
+        .log_internal_errors(false)
+        .try_init();
+    if installed.is_err() {
+        tracing::debug!("logging was already set up");
+    }
+}
+
+fn print(text: &str) -> ExitCode {
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn run_app(options: &Options) -> Result<(), RunError> {
+    let config = CoreConfig {
+        handle_signals: true,
+        theme: options.theme,
+        appearance: AppearanceSource::SessionBus,
+        ..CoreConfig::default()
+    };
+    let (core, events) = Core::start(config).map_err(RunError::CoreStart)?;
+
+    let dispatcher = Arc::new(Dispatcher::default());
+    let pump =
+        dispatch::spawn_pump(events, Arc::clone(&dispatcher)).map_err(RunError::EventThread)?;
+    context::install(AppContext {
+        commands: core.commands(),
+        dispatcher,
+        appearance: core.appearance(),
+    })
+    .map_err(|_| RunError::ContextInstalled)?;
+
+    let qt_result = run_qt();
+
+    let shutdown = core.shutdown();
+    let pumped = pump.join();
+    // The window's failure is the cause; the shutdown's is logged on its own.
+    if let (Err(_), Err(error)) = (&qt_result, &shutdown) {
+        log_error(error);
+    }
+    qt_result?;
+    shutdown.map_err(RunError::CoreShutdown)?;
+    pumped.map_err(|_| RunError::EventThreadPanicked)
+}
+
+/// Creates the Qt application, loads the window and runs the event loop until the window closes.
+/// Everything Qt is dropped before this returns, so the bridge objects are gone before the core
+/// shuts down.
+fn run_qt() -> Result<(), RunError> {
+    // Our controls draw everything; Basic is only the base under the few Qt Quick Controls
+    // internals we use (popups' overlay), never a desktop's style.
+    QQuickStyle::set_style(&QString::from("Basic"));
+
+    let mut app = QGuiApplication::new();
+    let mut engine = QQmlApplicationEngine::new();
+    let (Some(mut app_ref), Some(mut engine_ref)) = (app.as_mut(), engine.as_mut()) else {
+        return Err(RunError::QtApplication);
+    };
+
+    app_ref
+        .as_mut()
+        .set_application_name(&QString::from(my_mail_core::APP_NAME));
+    app_ref
+        .as_mut()
+        .set_application_version(&QString::from(my_mail_core::VERSION));
+    QGuiApplication::set_desktop_file_name(&QString::from(APP_ID));
+    tracing::debug!(
+        platform = %engine_policy::platform_name(),
+        "window system"
+    );
+
+    engine_policy::secure_engine(engine_ref.as_mut());
+
+    let failed = Arc::new(AtomicBool::new(false));
+    let failed_flag = Arc::clone(&failed);
+    let _guard = engine_ref.as_mut().on_object_creation_failed(move |_, _| {
+        failed_flag.store(true, Ordering::SeqCst);
+    });
+
+    engine_ref.as_mut().load(&QUrl::from(MAIN_QML));
+    if failed.load(Ordering::SeqCst) {
+        return Err(RunError::WindowNotCreated);
+    }
+    tracing::info!(version = my_mail_core::VERSION, "window created");
+
+    let code = app_ref.exec();
+    drop(engine);
+    drop(app);
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(RunError::QtExit(code))
+    }
+}
+
+/// Entry points for the integration tests that need a real Qt application. Not part of the
+/// application's interface.
+#[doc(hidden)]
+pub mod test_support {
+    use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QString, QUrl};
+
+    use crate::bridge::engine_policy::ffi as engine_policy;
+
+    /// What a QML file run by [`run_secured_qml`] left behind.
+    #[derive(Debug)]
+    pub struct SecuredRun {
+        /// The event loop's exit code: what the QML passed to `Qt.exit`.
+        pub exit_code: i32,
+        /// The engine's import paths while it ran.
+        pub import_paths: Vec<String>,
+        /// The import paths the policy allows.
+        pub allowed_import_paths: Vec<String>,
+    }
+
+    /// Runs `qml` (the text of a QML file, given the address `url`) in an engine secured exactly
+    /// as the application's, until the QML calls `Qt.exit`. Call it on the main thread, once per
+    /// process.
+    #[must_use]
+    pub fn run_secured_qml(qml: &str, url: &str) -> Option<SecuredRun> {
+        let mut app = QGuiApplication::new();
+        let mut engine = QQmlApplicationEngine::new();
+        let mut app_ref = app.as_mut()?;
+        let mut engine_ref = engine.as_mut()?;
+        app_ref
+            .as_mut()
+            .set_application_name(&QString::from("my-mail-tests"));
+        engine_policy::secure_engine(engine_ref.as_mut());
+        let import_paths = engine_ref
+            .import_path_list()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let allowed_import_paths = engine_policy::allowed_import_paths()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        engine_ref
+            .as_mut()
+            .load_data(&QByteArray::from(qml), &QUrl::from(url));
+        let exit_code = app_ref.exec();
+        drop(engine);
+        drop(app);
+        Some(SecuredRun {
+            exit_code,
+            import_paths,
+            allowed_import_paths,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{OsStr, OsString};
+    use std::process::Command;
+
+    use super::{LaunchEnvironment, PLATFORM_THEME_VAR};
+
+    /// What a command does with the platform theme variable.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Variable<'a> {
+        Inherited,
+        Removed,
+        Set(&'a OsStr),
+    }
+
+    fn platform_theme(command: &Command) -> Variable<'_> {
+        match command
+            .get_envs()
+            .find(|(name, _)| *name == OsStr::new(PLATFORM_THEME_VAR))
+        {
+            None => Variable::Inherited,
+            Some((_, None)) => Variable::Removed,
+            Some((_, Some(value))) => Variable::Set(value),
+        }
+    }
+
+    #[test]
+    fn a_command_left_alone_inherits() {
+        assert_eq!(platform_theme(&Command::new("true")), Variable::Inherited);
+    }
+
+    #[test]
+    fn a_child_gets_the_users_platform_theme_back() {
+        let launch = LaunchEnvironment {
+            platform_theme: Some(OsString::from("kde")),
+        };
+        let mut command = Command::new("true");
+        launch.restore_for(&mut command);
+        assert_eq!(platform_theme(&command), Variable::Set(OsStr::new("kde")));
+    }
+
+    #[test]
+    fn a_child_of_a_user_without_one_gets_none() {
+        let launch = LaunchEnvironment::default();
+        let mut command = Command::new("true");
+        launch.restore_for(&mut command);
+        assert_eq!(platform_theme(&command), Variable::Removed, "not inherited");
+    }
+
+    #[test]
+    fn the_restored_value_reaches_the_child() {
+        let launch = LaunchEnvironment {
+            platform_theme: Some(OsString::from("gtk3")),
+        };
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf %s \"$QT_QPA_PLATFORMTHEME\""])
+            .env(PLATFORM_THEME_VAR, "generic");
+        launch.restore_for(&mut command);
+        let output = command.output().expect("sh runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "gtk3");
+    }
+}

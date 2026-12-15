@@ -10,8 +10,11 @@ controls. The visual language (palette, type, icons, shapes) is in `docs/DESIGN.
 
 ## Structure
 - `app/qml/Theme.qml`: a singleton with every token (colours for light and dark, type scale,
-  spacing scale, radii, elevation, motion durations and easing). It follows
-  `Qt.styleHints.colorScheme` unless the user chose a theme in settings.
+  spacing scale, radii, elevation, motion durations and easing). Its modes (`dark`,
+  `highContrast`, `reduceMotion`) are read-only bindings to `Session`: the Rust core reads them from
+  the freedesktop Settings portal (or the user's choice) and decides. Never read
+  `Qt.styleHints` or any desktop setting in QML; Qt's platform theme is forced to `generic`.
+  Every token matches `docs/DESIGN.md` §2, and the `theme_matches_design` test keeps them equal.
 - `app/qml/Controls/`: our controls (Button, IconButton, TextField, CheckBox, Switch, ComboBox,
   Menu, ListItem, ScrollBar, ToolTip, Dialog, Toast, SplitView handles…). They derive from Qt Quick
   Controls templates (`QtQuick.Templates`) or the Basic style and replace every visual part.

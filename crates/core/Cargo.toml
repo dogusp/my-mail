@@ -1,0 +1,28 @@
+[package]
+name = "my-mail-core"
+description = "The core of my-mail: the facade the interface talks to, commands in and events out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+signal-hook.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+tracing.workspace = true
+# The freedesktop Settings portal (light/dark, contrast, reduced motion). Pure Rust, runs on the
+# core's Tokio runtime, no C library.
+zbus = { workspace = true, features = ["tokio", "proxy"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+# The tests serve a fake portal on a private bus.
+zbus = { workspace = true, features = ["tokio", "proxy", "service"] }

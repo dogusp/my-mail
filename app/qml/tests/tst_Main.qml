@@ -1,0 +1,521 @@
+import QtQuick
+import QtTest
+import MyMail
+
+TestCase {
+    id: testCase
+
+    name: "Main"
+    when: windowShown
+
+    property var window: null
+
+    Component {
+        id: mainComponent
+
+        Main {}
+    }
+
+    function find(name) {
+        const item = findChild(window, name)
+        verify(item, name + " exists")
+        return item
+    }
+
+    function init() {
+        Session.reset()
+        window = createTemporaryObject(mainComponent, null)
+        verify(window, "Main.qml loads")
+        tryVerify(() => window.visible)
+        window.requestActivate()
+        tryVerify(() => window.active)
+    }
+
+    function cleanup() {
+        window = null
+        Session.reset()
+    }
+
+    // Every visible item under `item` that shows text.
+    function visibleTexts(item) {
+        const found = []
+        const walk = node => {
+            if (!node.visible)
+                return
+            if ("lineCount" in node && "textFormat" in node && node.text.length > 0)
+                found.push(node)
+            for (const child of node.children)
+                walk(child)
+        }
+        walk(item)
+        return found
+    }
+
+    // --- The window ------------------------------------------------------------------------------
+
+    function test_a_frameless_window_with_its_own_title_bar() {
+        compare(window.title, "my-mail")
+        verify(window.flags & Qt.FramelessWindowHint)
+        compare(window.color.a, 0, "see-through outside the rounded frame")
+        compare(window.width, Theme.windowWidth)
+        compare(window.height, Theme.windowHeight)
+        compare(window.minimumWidth, Theme.windowMinWidth)
+        compare(window.minimumHeight, Theme.windowMinHeight)
+    }
+
+    function test_floating_frame_has_round_corners_and_a_border() {
+        const frame = find("frame")
+        verify(window.floating)
+        verify(window.rounded)
+        compare(frame.radius, Theme.radiusCard)
+        compare(frame.border.width, Theme.borderWidth)
+        verify(Qt.colorEqual(frame.color, Theme.window))
+        verify(Qt.colorEqual(frame.border.color, Theme.border))
+    }
+
+    // DESIGN §3.1: without a compositor (X11) the frame is square and covers every pixel, so
+    // nothing see-through can show black. The window keeps its alpha channel either way: a
+    // window cannot gain one after it was created, and a compositor may start at any time.
+    function test_without_a_compositor_the_frame_is_square_and_covers_the_window() {
+        const frame = find("frame")
+        Session.compositing = false
+        verify(!window.rounded)
+        compare(window.color.a, 0, "the alpha channel stays")
+        compare(frame.radius, 0)
+        compare(frame.width, window.width)
+        compare(frame.height, window.height)
+        compare(frame.color.a, 1, "the frame is opaque")
+        compare(frame.border.width, Theme.borderWidth, "the frame line stays")
+    }
+
+    function test_a_compositor_that_starts_later_rounds_the_corners() {
+        const frame = find("frame")
+        Session.compositing = false
+        compare(frame.radius, 0)
+        Session.compositing = true
+        verify(window.rounded)
+        compare(window.color.a, 0)
+        compare(frame.radius, Theme.radiusCard)
+        // And it can stop again.
+        Session.compositing = false
+        compare(frame.radius, 0)
+        compare(window.color.a, 0)
+    }
+
+    // M0's window is the first-start header on an empty surface (DESIGN §3.1 and §3.3): no
+    // other text, no button but the window buttons, no status bar.
+    function test_the_window_holds_only_the_header() {
+        const frame = find("frame")
+        compare(frame.children.length, 1, "the header is the frame's only child")
+        compare(frame.children[0], find("header"))
+        const texts = visibleTexts(window.contentItem)
+        compare(texts.length, 1, "one text: " + texts.map(t => t.text).join(", "))
+        compare(texts[0], find("headerTitle"))
+        compare(findChild(window, "statusBar"), null, "no status bar on first start")
+        compare(findChild(window, "firstRun"), null, "no first-run screen")
+    }
+
+    function test_header_height_and_no_border_line() {
+        const header = find("header")
+        compare(header.height, Theme.headerHeight)
+        compare(header.mapToItem(null, 0, 0).y, Theme.borderWidth)
+        compare(header.width, window.width - 2 * Theme.borderWidth)
+        // Nothing is drawn under the header on first start: the surface goes on.
+        for (const child of header.children)
+            verify(!(child instanceof Rectangle), "no line or fill in the header")
+    }
+
+    function test_header_shows_the_name_centred_and_muted() {
+        const title = find("headerTitle")
+        compare(title.text, "my-mail")
+        compare(title.font.pixelSize, Theme.textMd)
+        compare(title.width, Theme.headerTitleWidth)
+        compare(title.horizontalAlignment, Text.AlignHCenter)
+        verify(Qt.colorEqual(title.color, Theme.muted))
+        const centre = title.mapToItem(null, title.width / 2, 0).x
+        fuzzyCompare(centre, window.width / 2, 1)
+    }
+
+    function test_window_buttons_are_named_and_in_order() {
+        const minimise = find("minimiseButton")
+        const maximise = find("maximiseButton")
+        const close = find("closeButton")
+        compare(minimise.Accessible.name, "Minimise")
+        compare(maximise.Accessible.name, "Maximise")
+        compare(close.Accessible.name, "Close")
+        for (const button of [minimise, maximise, close]) {
+            compare(button.width, Theme.control)
+            compare(button.iconSize, Theme.iconSm)
+        }
+        compare(maximise.mapToItem(null, 0, 0).x - minimise.mapToItem(null, minimise.width, 0).x,
+                Theme.space2)
+        compare(close.mapToItem(null, 0, 0).x - maximise.mapToItem(null, maximise.width, 0).x,
+                Theme.space2)
+        compare(close.mapToItem(null, 0, 0).x + close.width,
+                window.width - Theme.borderWidth - Theme.space6)
+        compare(find("windowButtonsZone").width, Theme.windowButtonsZone)
+    }
+
+    function test_the_window_uses_the_bundled_font() {
+        compare(window.font.family, Theme.fontFamily)
+        compare(window.font.pixelSize, Theme.textMd)
+    }
+
+    // --- Theme -----------------------------------------------------------------------------------
+
+    function test_the_core_picks_the_theme() {
+        Session.dark = true
+        verify(Theme.dark)
+        verify(Qt.colorEqual(find("frame").color, "#14171c"))
+        verify(Qt.colorEqual(find("headerTitle").color, "#9aa3b2"))
+        Session.dark = false
+        verify(!Theme.dark)
+        verify(Qt.colorEqual(find("frame").color, "#e1e4ea"))
+        verify(Qt.colorEqual(find("headerTitle").color, "#565d6a"))
+    }
+
+    function test_higher_contrast_reaches_the_window() {
+        Session.highContrast = true
+        verify(Qt.colorEqual(find("frame").border.color, Theme.borderStrong))
+        verify(Qt.colorEqual(find("headerTitle").color, Theme.textSoft))
+    }
+
+    // --- Keyboard --------------------------------------------------------------------------------
+
+    function test_tab_walks_the_window_buttons_and_wraps() {
+        const order = [find("minimiseButton"), find("maximiseButton"), find("closeButton")]
+        for (const expected of order) {
+            keyClick(Qt.Key_Tab)
+            verify(expected.activeFocus, expected.objectName + " has focus")
+            verify(expected.visualFocus, expected.objectName + " shows its ring")
+        }
+        keyClick(Qt.Key_Tab)
+        verify(order[0].activeFocus, "Tab wraps to the first button")
+        keyClick(Qt.Key_Backtab)
+        verify(order[2].activeFocus, "and Shift+Tab goes back")
+    }
+
+    function test_clicking_a_window_button_does_not_take_the_focus() {
+        const maximise = find("maximiseButton")
+        mouseClick(maximise)
+        tryCompare(window, "visibility", Window.Maximized)
+        verify(!maximise.activeFocus)
+        mouseClick(maximise)
+        tryCompare(window, "visibility", Window.Windowed)
+        verify(!maximise.activeFocus)
+    }
+
+    function test_maximise_and_restore_from_the_keyboard() {
+        const maximise = find("maximiseButton")
+        maximise.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(window, "visibility", Window.Maximized)
+        verify(!window.floating)
+        compare(maximise.Accessible.name, "Restore")
+        compare(maximise.iconName, "window-restore")
+        compare(find("frame").radius, 0)
+        compare(find("frame").border.width, 0)
+
+        keyClick(Qt.Key_Space)
+        tryCompare(window, "visibility", Window.Windowed)
+        compare(maximise.Accessible.name, "Maximise")
+        compare(maximise.iconName, "window-maximize")
+        compare(find("frame").radius, Theme.radiusCard)
+    }
+
+    function test_minimise_button() {
+        mouseClick(find("minimiseButton"))
+        tryCompare(window, "visibility", Window.Minimized)
+        window.showNormal()
+        tryCompare(window, "visibility", Window.Windowed)
+    }
+
+    function test_close_button_closes_the_window() {
+        mouseClick(find("closeButton"))
+        tryCompare(window, "visible", false)
+    }
+
+    function test_close_from_the_keyboard() {
+        const close = find("closeButton")
+        close.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(window, "visible", false)
+    }
+
+    function test_the_core_can_ask_the_window_to_close() {
+        Session.quitRequested()
+        tryCompare(window, "visible", false)
+    }
+
+    function test_escape_never_closes_the_window() {
+        keyClick(Qt.Key_Escape)
+        find("closeButton").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Escape)
+        wait(50)
+        verify(window.visible)
+    }
+
+    // --- Resizing --------------------------------------------------------------------------------
+
+    function grips() {
+        const found = []
+        for (const child of window.contentItem.children)
+            if (child.objectName === "resizeGrip")
+                found.push(child)
+        return found
+    }
+
+    function test_resize_band_along_every_edge_and_corner_while_floating() {
+        const list = grips()
+        compare(list.length, 12, "four edges and four two-piece corners")
+        const edges = new Set()
+        for (const grip of list) {
+            verify(grip.visible)
+            verify(Math.min(grip.width, grip.height) === Theme.resizeBand)
+            edges.add(grip.edges)
+        }
+        for (const edge of [Qt.TopEdge, Qt.BottomEdge, Qt.LeftEdge, Qt.RightEdge,
+                            Qt.TopEdge | Qt.LeftEdge, Qt.TopEdge | Qt.RightEdge,
+                            Qt.BottomEdge | Qt.LeftEdge, Qt.BottomEdge | Qt.RightEdge])
+            verify(edges.has(edge), "edge " + edge + " can be dragged")
+    }
+
+    function test_no_resize_band_when_maximised() {
+        window.showMaximized()
+        tryCompare(window, "visibility", Window.Maximized)
+        for (const grip of grips())
+            verify(!grip.visible)
+        window.showNormal()
+        tryCompare(window, "visibility", Window.Windowed)
+    }
+
+    function test_corner_grips_do_not_cover_the_close_button() {
+        const close = find("closeButton")
+        const box = close.mapToItem(null, 0, 0, close.width, close.height)
+        for (const grip of grips()) {
+            const overlaps = grip.x < box.x + box.width && grip.x + grip.width > box.x
+                && grip.y < box.y + box.height && grip.y + grip.height > box.y
+            verify(!overlaps, "a grip at " + grip.x + "," + grip.y + " covers the close button")
+        }
+    }
+
+    function test_corner_grips_cover_none_of_the_window_buttons() {
+        for (const name of ["minimiseButton", "maximiseButton", "closeButton"]) {
+            const button = find(name)
+            const box = button.mapToItem(null, 0, 0, button.width, button.height)
+            for (const grip of grips()) {
+                const overlaps = grip.x < box.x + box.width && grip.x + grip.width > box.x
+                    && grip.y < box.y + box.height && grip.y + grip.height > box.y
+                verify(!overlaps, "a grip at " + grip.x + "," + grip.y + " covers " + name)
+            }
+        }
+    }
+
+    // The grips whose box contains the window point (x, y).
+    function gripsAt(x, y) {
+        return grips().filter(grip => x >= grip.x && x < grip.x + grip.width
+                                      && y >= grip.y && y < grip.y + grip.height)
+    }
+
+    // Every point of the 6 px band along the window's edges belongs to exactly one grip, with
+    // the edges of the side (or corner) it is on; no point inside the band belongs to any.
+    function checkResizeBand() {
+        const w = window.width
+        const h = window.height
+        const band = Theme.resizeBand
+        const corner = Theme.resizeCorner
+        for (const grip of grips()) {
+            verify(grip.x >= 0 && grip.y >= 0 && grip.x + grip.width <= w
+                   && grip.y + grip.height <= h, "every grip is inside the window")
+        }
+
+        const expectEdges = (x, y, edges) => {
+            const found = gripsAt(x, y)
+            compare(found.length, 1, "one grip at " + x + "," + y)
+            compare(found[0].edges, edges, "edges at " + x + "," + y)
+        }
+        for (let x = 0; x < w; ++x) {
+            const side = x < corner ? Qt.LeftEdge : x >= w - corner ? Qt.RightEdge : 0
+            for (const y of [0, band - 1])
+                expectEdges(x, y, Qt.TopEdge | side)
+            for (const y of [h - band, h - 1])
+                expectEdges(x, y, Qt.BottomEdge | side)
+        }
+        for (let y = band; y < h - band; ++y) {
+            const end = y < corner ? Qt.TopEdge : y >= h - corner ? Qt.BottomEdge : 0
+            for (const x of [0, band - 1])
+                expectEdges(x, y, Qt.LeftEdge | end)
+            for (const x of [w - band, w - 1])
+                expectEdges(x, y, Qt.RightEdge | end)
+        }
+        // Just inside the band, nothing.
+        for (let x = band; x < w - band; x += 7) {
+            compare(gripsAt(x, band).length, 0)
+            compare(gripsAt(x, h - band - 1).length, 0)
+        }
+        for (let y = band; y < h - band; y += 7) {
+            compare(gripsAt(band, y).length, 0)
+            compare(gripsAt(w - band - 1, y).length, 0)
+        }
+    }
+
+    function test_the_resize_band_covers_every_edge_exactly_once() {
+        checkResizeBand()
+    }
+
+    // Sets the window's size and waits until the platform delivered it to the content: the
+    // window's own width and height change at once, its layout with the geometry event.
+    function resizeWindow(width, height) {
+        window.width = width
+        window.height = height
+        tryCompare(window.contentItem, "width", width)
+        tryCompare(window.contentItem, "height", height)
+    }
+
+    function test_the_resize_band_follows_the_window_size() {
+        resizeWindow(Theme.windowMinWidth + 37, Theme.windowMinHeight + 11)
+        checkResizeBand()
+    }
+
+    function test_each_grip_shows_the_cursor_for_its_direction() {
+        const expected = {}
+        expected[Qt.TopEdge] = Qt.SizeVerCursor
+        expected[Qt.BottomEdge] = Qt.SizeVerCursor
+        expected[Qt.LeftEdge] = Qt.SizeHorCursor
+        expected[Qt.RightEdge] = Qt.SizeHorCursor
+        expected[Qt.TopEdge | Qt.LeftEdge] = Qt.SizeFDiagCursor
+        expected[Qt.BottomEdge | Qt.RightEdge] = Qt.SizeFDiagCursor
+        expected[Qt.TopEdge | Qt.RightEdge] = Qt.SizeBDiagCursor
+        expected[Qt.BottomEdge | Qt.LeftEdge] = Qt.SizeBDiagCursor
+        for (const grip of grips()) {
+            compare(grip.cursor, expected[grip.edges], "cursor for edges " + grip.edges)
+            const hover = grip.data.filter(handler => "hovered" in handler && !("xAxis" in handler))
+            compare(hover.length, 1, "one hover handler")
+            compare(hover[0].cursorShape, grip.cursor)
+            const drag = grip.data.filter(handler => "xAxis" in handler)
+            compare(drag.length, 1, "one drag handler")
+            compare(drag[0].target, null, "the grip itself never moves")
+        }
+    }
+
+    function test_dragging_a_grip_leaves_the_layout_alone() {
+        // The compositor does the resizing (startSystemResize); the test platform has none, so
+        // the window keeps its size and nothing else happens.
+        const grip = gripsAt(window.width - 1, window.height / 2)[0]
+        mouseDrag(grip, grip.width / 2, grip.height / 2, 40, 0)
+        compare(window.width, Theme.windowWidth)
+        compare(window.visibility, Window.Windowed)
+    }
+
+    function test_full_screen_is_square_and_without_a_resize_band() {
+        window.showFullScreen()
+        tryCompare(window, "visibility", Window.FullScreen)
+        verify(!window.floating)
+        compare(window.frameWidth, 0)
+        compare(find("frame").radius, 0)
+        compare(find("frame").border.width, 0)
+        for (const grip of grips())
+            verify(!grip.visible)
+        // Not maximised, so the middle button still offers to maximise.
+        compare(find("maximiseButton").Accessible.name, "Maximise")
+        window.showNormal()
+        tryCompare(window, "visibility", Window.Windowed)
+        verify(window.floating)
+        compare(find("frame").border.width, Theme.borderWidth)
+    }
+
+    // --- Header input ----------------------------------------------------------------------------
+
+    function handlers(item, has) {
+        return item.data.filter(handler => has in handler)
+    }
+
+    Component {
+        id: tapRecorderComponent
+
+        QtObject {
+            property var handler
+            property var lastPoint: null
+            property int taps: 0
+
+            property Connections watcher: Connections {
+                target: handler
+
+                function onTapped(eventPoint, button) {
+                    lastPoint = eventPoint
+                    ++taps
+                }
+            }
+        }
+    }
+
+    // The header moves the window with a DragHandler (startSystemMove once the drag threshold is
+    // passed) and maximises on a TapHandler's double tap. Qt Test moves its clock on by the
+    // double-click interval after every release, so its clicks never make a double tap; the
+    // double tap is emitted here with the event point of a real tap, and the real gesture was
+    // checked by hand on Wayland and X11.
+    function test_the_header_moves_and_maximises_through_pointer_handlers() {
+        const drag = find("dragArea")
+        const moves = handlers(drag, "xAxis")
+        compare(moves.length, 1, "one drag handler")
+        compare(moves[0].target, null, "the header itself never moves")
+        const taps = handlers(drag, "tapCount")
+        compare(taps.length, 1, "one tap handler")
+        compare(taps[0].acceptedButtons, Qt.LeftButton)
+        compare(taps[0].gesturePolicy, TapHandler.DragThreshold)
+
+        const recorder = createTemporaryObject(tapRecorderComponent, testCase, { handler: taps[0] })
+        mouseClick(drag, 100, drag.height / 2)
+        tryCompare(recorder, "taps", 1)
+        compare(window.visibility, Window.Windowed, "one tap does nothing")
+
+        taps[0].doubleTapped(recorder.lastPoint, Qt.LeftButton)
+        tryCompare(window, "visibility", Window.Maximized)
+        taps[0].doubleTapped(recorder.lastPoint, Qt.LeftButton)
+        tryCompare(window, "visibility", Window.Windowed)
+    }
+
+    function test_a_single_click_on_the_header_changes_nothing() {
+        const drag = find("dragArea")
+        mouseClick(drag, 100, drag.height / 2)
+        wait(Application.styleHints.mouseDoubleClickInterval + 50)
+        compare(window.visibility, Window.Windowed)
+    }
+
+    function test_a_right_double_click_does_not_maximise() {
+        const drag = find("dragArea")
+        mouseDoubleClickSequence(drag, 100, drag.height / 2, Qt.RightButton)
+        wait(50)
+        compare(window.visibility, Window.Windowed)
+    }
+
+    function test_dragging_the_header_does_not_maximise() {
+        // The move itself is the compositor's (startSystemMove); here it only must not be taken
+        // for a double click or anything else.
+        const drag = find("dragArea")
+        const distance = Application.styleHints.startDragDistance
+        mousePress(drag, 100, drag.height / 2)
+        mouseMove(drag, 100 + distance / 2, drag.height / 2)
+        mouseMove(drag, 100 + distance + 5, drag.height / 2)
+        mouseRelease(drag, 100 + distance + 5, drag.height / 2)
+        wait(50)
+        compare(window.visibility, Window.Windowed)
+        compare(window.width, Theme.windowWidth)
+    }
+
+    function test_the_title_is_a_title_bar_and_clear_of_the_buttons() {
+        const title = find("headerTitle")
+        compare(title.Accessible.role, Accessible.TitleBar)
+        compare(title.Accessible.name, "my-mail")
+        verify(title.mapToItem(null, title.width, 0).x < find("minimiseButton").mapToItem(null, 0, 0).x)
+    }
+
+    function test_the_header_at_the_smallest_window() {
+        resizeWindow(Theme.windowMinWidth, Theme.windowMinHeight)
+        const title = find("headerTitle")
+        fuzzyCompare(title.mapToItem(null, title.width / 2, 0).x, window.width / 2, 1)
+        verify(title.mapToItem(null, title.width, 0).x
+               < find("windowButtonsZone").mapToItem(null, 0, 0).x,
+               "the title stays clear of the window buttons' zone")
+    }
+}

@@ -1,0 +1,64 @@
+[package]
+name = "my-mail"
+description = "A native mail client for Linux: Rust core, Qt Quick interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "my_mail"
+path = "src/lib.rs"
+
+# The binary only calls `my_mail::run`; its tests and docs are the library's.
+[[bin]]
+name = "my-mail"
+path = "src/main.rs"
+test = false
+doc = false
+
+[dependencies]
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml", "qt_quickcontrols"] }
+my-mail-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
+# Whether X11 composites (pure Rust, no libxcb): our own connection, separate from Qt's.
+x11rb = { workspace = true, features = ["xfixes"] }
+
+# Qt needs the main thread: this test brings its own `main`.
+[[test]]
+name = "network_policy"
+harness = false
+
+[dev-dependencies]
+# FIFOs that tell the network policy test whether a file was opened.
+libc.workspace = true
+proptest.workspace = true
+# Theme's token dump in the DESIGN.md test.
+serde_json.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true
+
+# The workspace's lints, except `unsafe_code`: the code `cxx-qt` generates for the bridge needs
+# `unsafe`, so it is `deny` here and allowed only on `src/bridge` (`forbid` could not be lifted
+# there). Cargo cannot override one workspace lint, hence the full table.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"

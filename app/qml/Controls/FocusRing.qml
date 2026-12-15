@@ -1,0 +1,28 @@
+import QtQuick
+import MyMail
+
+// The keyboard focus indicator: a 2 px accent outline drawn 1 px outside its parent's edge
+// (DESIGN §2.5). The 1 px gap shows the surface behind the control, so the ring stays visible
+// around an accent-filled button. Shown only for keyboard focus (a control's `visualFocus`),
+// never after a click.
+Rectangle {
+    id: ring
+
+    objectName: "focusRing"
+    // Whether the ring is visible; bind it to the control's `visualFocus`.
+    property bool shown: false
+    // The corner radius of the shape the ring surrounds.
+    property real targetRadius: Theme.radiusControl
+
+    anchors.fill: parent
+    // The border is drawn inside the rectangle, so the rectangle reaches past the gap by the
+    // ring's own width.
+    readonly property real outset: Theme.focusRingOffset + Theme.focusRingWidth
+
+    anchors.margins: -outset
+    radius: targetRadius + outset
+    color: Theme.none
+    border.width: Theme.focusRingWidth
+    border.color: Theme.focusRing
+    visible: shown
+}
