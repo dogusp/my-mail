@@ -101,7 +101,10 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Packaging** (2026-12-15): Flatpak, published on Flathub; nothing else.
 - **Complete tests and live tests, no shortcuts** (2026-12-15), the owner's rule (see Hard rules).
 - **The look**: drawn on the owner's design canvas ("Mail client main screen", private to the owner)
-  in the my-kde visual language (Ubuntu Sans, the my-kde
-  graphite palette, Ubuntu's accent colours, thin stroke icons). Three directions drawn on 2026-12-14
-  (A three panes, B commander, C conversations); a proposal (D) drawn on 2026-12-15 waits for the
-  owner's approval. Once approved, its decisions go into `docs/DESIGN.md`.
+  in the my-kde visual language (Ubuntu Sans, the my-kde graphite palette, Ubuntu's accent colours,
+  thin stroke icons). Three directions drawn on 2026-12-14 (A three panes, B commander,
+  C conversations); a proposal (D) drawn on 2026-12-15.
+- **Design D approved by the owner** (2026-12-15); tokens, screens, keys and wording in
+  `docs/DESIGN.md`: Outlook's three panes and shortcuts in my-kde's graphite and Ubuntu accents,
+  WCAG AA in every state, undo instead of confirmation, English only; undrawn parts (palette,
+  snooze, Focused/Other, compact, undo send) are drawn and approved before they are built.
