@@ -52,7 +52,9 @@ typeface (Ubuntu Sans and Ubuntu Sans Mono, bundled).
 
 ## Things the owner has to do by hand
 
-- Register the Entra app (ARCHITECTURE §5) and put its client id in the source; later apply for
-  publisher verification (free, needs a Microsoft partner id).
+- ~~Register the Entra app~~: done on 2026-12-15, client id `31fc2592-a617-428d-94d9-d556bbd1859e`
+  (multi-tenant and personal accounts, "Mobile and desktop", redirect `http://localhost`; checked
+  against Microsoft's sign-in for both account kinds). Later: apply for publisher verification
+  (free, needs a Microsoft partner id).
 - Create the test mailboxes the live tests need: a Microsoft 365 work mailbox and an Outlook.com
   personal one. Provider milestones (M1 on) cannot be marked done without them.
