@@ -65,6 +65,16 @@
   </branding>
 
   <!-- Mail lets anyone write to the user, and it shows and sends e-mail addresses. -->
+  <!-- Nothing is released yet: one development entry, which AppStream requires. A release adds
+       its own <release type="stable"> entry above it (DEVELOPMENT.md, Releases). -->
+  <releases>
+    <release version="0.1.0" type="development" date="2026-12-15">
+      <description>
+        <p>Not released yet: early development. Signing in to Microsoft 365 and Outlook.com and
+          managing accounts; mail comes in later versions.</p>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1">
     <content_attribute id="social-chat">intense</content_attribute>
     <content_attribute id="social-contacts">intense</content_attribute>

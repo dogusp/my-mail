@@ -351,7 +351,9 @@ When the owner says to release `X.Y.Z`:
 
 1. Move the `Unreleased` entries under `## [X.Y.Z] - YYYY-MM-DD`, update the links at the bottom,
    set `version = "X.Y.Z"` in `Cargo.toml` (and `Cargo.lock` follows with `cargo update -w`), add a
-   `<release version="X.Y.Z" date="YYYY-MM-DD">` to the AppStream metadata, regenerate
+   `<release version="X.Y.Z" date="YYYY-MM-DD">` to the AppStream metadata (replacing the
+   `type="development"` entry that stands there until the first release; AppStream requires a
+   `<releases>` list), regenerate
    `cargo-sources.json`.
 2. Commit "Release X.Y.Z: <headline>", tag `vX.Y.Z` on it, push both.
 3. `.github/workflows/release.yml` runs the whole CI on the tag, checks that the tag, `Cargo.toml` and
