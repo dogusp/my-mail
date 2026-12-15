@@ -14,6 +14,7 @@ QtObject {
     property bool ready: true
     property int accountCount: 0
     property bool hasAccounts: false
+    property string screen: "first-start"
     property bool dark: false
     property bool highContrast: false
     property bool reduceMotion: false
@@ -23,6 +24,12 @@ QtObject {
 
     signal quitRequested()
 
+    // The focus reports the window sends (the real object logs them).
+    property var focusReports: []
+    function focusMoved(item: string, kind: string) {
+        focusReports = focusReports.concat([item + " " + kind])
+    }
+
     // Back to the values above; every test's cleanup() calls it.
     function reset() {
         appName = "my-mail"
@@ -31,11 +38,13 @@ QtObject {
         ready = true
         accountCount = 0
         hasAccounts = false
+        screen = "first-start"
         dark = false
         highContrast = false
         reduceMotion = false
         compositing = true
         compactDensity = false
+        focusReports = []
         textScale = 1.0
     }
 }

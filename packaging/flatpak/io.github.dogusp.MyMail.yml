@@ -1,0 +1,90 @@
+# The Flatpak of my-mail (ARCHITECTURE §10). Build and run it locally:
+#
+#   flatpak-builder --user --install --install-deps-from=flathub --force-clean \
+#     build-dir packaging/flatpak/io.github.dogusp.MyMail.yml
+#   flatpak run io.github.dogusp.MyMail
+#
+# The details (the beta runtime, regenerating cargo-sources.json) are in docs/DEVELOPMENT.md,
+# "Flatpak".
+app-id: io.github.dogusp.MyMail
+
+# The KDE runtime is used only for Qt: nothing of KDE's look is loaded (ARCHITECTURE §9).
+# my-mail needs Qt 6.12 (docs/DEVELOPMENT.md, "Tools"). Flathub's stable remote has Qt 6.11 at most
+# (KDE runtime 6.11) on 2026-12-15, so this builds against the 6.12 runtime from flathub-beta,
+# whose branch is called `6.12-beta`. When Flathub publishes the stable 6.12 runtime, this becomes
+# `'6.12'`; the Flathub submission (R1) must use a stable runtime.
+runtime: org.kde.Platform
+runtime-version: '6.12-beta'
+sdk: org.kde.Sdk
+sdk-extensions:
+  # The Rust toolchain matching the runtime's freedesktop base (26.08).
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: my-mail
+
+finish-args:
+  # Wayland first, X11 only where there is no Wayland (ARCHITECTURE §1).
+  - --socket=wayland
+  - --socket=fallback-x11
+  # Shared memory with the X server (MIT-SHM); without it Qt's X11 drawing is slow.
+  - --share=ipc
+  # The GPU: Qt Quick draws through OpenGL or Vulkan.
+  - --device=dri
+  # The network: Microsoft Graph and Microsoft's sign-in (M1 on), including the loopback
+  # redirect (`http://localhost:<port>`) that the system browser calls back on, which needs the
+  # host's network namespace. A mail client cannot work without it.
+  - --share=network
+  # Nothing else. Everything else goes through portals, which need no permission:
+  # light/dark, accent, contrast and reduced motion (Settings portal), notifications,
+  # the file chooser for attachments, opening links in the browser, and the refresh token in the
+  # keyring (Secret portal, ARCHITECTURE §5). No file system access, no session-bus names.
+  #
+  # The KDE runtime grants every app KDE's settings file and three KDE session-bus names. my-mail
+  # takes nothing from KDE (no KDE platform theme, no global menu: it draws its own window), so
+  # they are taken away again.
+  - --nofilesystem=xdg-config/kdeglobals
+  - --no-talk-name=org.kde.kconfig.notify
+  - --no-talk-name=org.kde.KGlobalSettings
+  - --no-talk-name=com.canonical.AppMenu.Registrar
+
+modules:
+  - name: my-mail
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        # Crates come only from cargo-sources.json, vendored into this CARGO_HOME; the build
+        # never touches the network.
+        CARGO_HOME: /run/build/my-mail/cargo
+        CARGO_NET_OFFLINE: 'true'
+        # The SDK's Qt 6 has `qmake`, not `qmake6`; cxx-qt finds Qt through it.
+        QMAKE: /usr/bin/qmake
+        # Paths inside the build directory are the same on every build, so the binary is too.
+        RUSTFLAGS: --remap-path-prefix=/run/build/my-mail=.
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --locked --verbose
+      - cargo --offline build --release --locked -p my-mail
+      # A test build (`test-endpoints`) takes a sign-in address from the environment; refuse to
+      # package one. Fails on a missing binary too (docs/DEVELOPMENT.md, "Flatpak").
+      - packaging/check-release-binary.sh target/release/my-mail
+      - install -Dm755 target/release/my-mail ${FLATPAK_DEST}/bin/my-mail
+      - install -Dm644 packaging/flatpak/${FLATPAK_ID}.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
+      - install -Dm644 packaging/flatpak/${FLATPAK_ID}.metainfo.xml ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.metainfo.xml
+      - install -Dm644 packaging/flatpak/${FLATPAK_ID}.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+      # The licence of the fonts compiled into the binary. (flatpak-builder installs my-mail's own
+      # LICENSE by itself, to share/licenses/${FLATPAK_ID}/my-mail/.)
+      - install -Dm644 app/resources/fonts/LICENCE.txt ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/UBUNTU-FONT-LICENCE.txt
+    sources:
+      # The working tree this manifest lives in. The Flathub manifest (R1) replaces this with a
+      # `git` source pinned to the release tag and its commit.
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - .flatpak-builder
+          - target
+          - build-dir
+          - repo
+          - flatpak_app
+      # Every crate in Cargo.lock, with its checksum. Regenerate after any change to Cargo.lock:
+      # packaging/flatpak/update-cargo-sources.sh
+      - cargo-sources.json

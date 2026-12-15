@@ -3,7 +3,10 @@
 //! theme the core decided, and closes cleanly when the session asks it to (SIGTERM or SIGINT).
 //!
 //! Every run gets a D-Bus address that leads nowhere, so the desktop's real settings portal
-//! never decides a test's theme: without a portal the core falls back to light.
+//! never decides a test's theme (without a portal the core falls back to light) and the real
+//! keyring is never reached, and each test a folder of its own with `HOME`, `XDG_DATA_HOME`,
+//! `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` inside it, so the user's are never touched and no two
+//! tests share a database.
 
 // A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -30,7 +33,30 @@ fn app() -> Command {
         .env_remove("MY_MAIL_THEME")
         .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
         .env("MY_MAIL_DEBUG", "1");
+    in_test_folder(&mut command);
     command
+}
+
+/// Points `command`'s home and XDG folders into a folder of the running test's own, under
+/// Cargo's temporary folder (the test harness names each test's thread after the test).
+fn in_test_folder(command: &mut Command) {
+    let test = thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .replace("::", "-");
+    let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("app")
+        .join(test);
+    for (variable, sub) in [
+        ("HOME", "home"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+    ] {
+        let path = folder.join(sub);
+        std::fs::create_dir_all(&path).expect("the test's folder can be made");
+        command.env(variable, path);
+    }
 }
 
 /// A session bus address with nothing behind it.
@@ -391,6 +417,26 @@ fn a_core_that_cannot_start_is_reported_and_the_exit_status_says_so() {
     );
 }
 
+/// The tests' builds read a fake identity platform from the environment; one that is set but not
+/// usable stops the app before any window, rather than signing in against Microsoft.
+#[test]
+fn an_unusable_test_platform_stops_the_app() {
+    for bad in ["", "not an address", "http://example.com/"] {
+        let output = app()
+            .env(my_mail::TEST_PLATFORM_VAR, bad)
+            .output()
+            .expect("the application runs");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{bad:?}: {text}");
+        assert!(
+            text.contains("MY_MAIL_TEST_IDENTITY_PLATFORM is not a usable address"),
+            "{bad:?}: {text}"
+        );
+        assert!(!text.contains("window created"), "{bad:?}: {text}");
+        assert!(!text.contains("core started"), "nothing starts: {text}");
+    }
+}
+
 #[test]
 fn without_debug_only_information_is_logged() {
     for debug in [None, Some("0"), Some("yes")] {
@@ -442,17 +488,25 @@ fn a_signal_during_start_up_still_closes_the_window() {
 }
 
 /// A second signal means "now": the process exits at once with 128 + the number of the signal
-/// that came second, whatever the window was doing. Two standard signals pending together are
-/// delivered lowest number first, so which one is second depends on timing: 130 or 143.
+/// that came second, whatever the window was doing. Both signals must reach the app while it
+/// still runs: it closes in a few milliseconds after the first, so two `kill` calls in a row
+/// could land the second after the window closed (exit 0) or after the core stopped (the
+/// default action), whenever the sending shell is descheduled between them. The app is stopped,
+/// given both, and continued: they are pending together, and the second is still second.
+/// Which one the app handles first is up to the kernel: 130 or 143.
 #[test]
 fn a_second_signal_ends_the_process_at_once() {
     let mut app = Running::start(&[]);
     app.wait_for("window created", START_TIMEOUT);
     app.wait_for("status shown status=\"Ready\" accounts=0", START_TIMEOUT);
-    // Both from one shell, microseconds apart, so the second always arrives while closing.
     let pid = app.child.id().to_string();
     let sent = Command::new("sh")
-        .args(["-c", "kill -s TERM \"$1\"; kill -s INT \"$1\"", "sh", &pid])
+        .args([
+            "-c",
+            "kill -s STOP \"$1\" && kill -s TERM \"$1\" && kill -s INT \"$1\" && kill -s CONT \"$1\"",
+            "sh",
+            &pid,
+        ])
         .status()
         .expect("sh runs");
     assert!(sent.success());

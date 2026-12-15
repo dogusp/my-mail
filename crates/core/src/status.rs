@@ -1,5 +1,10 @@
 //! The core's status, as the interface shows it.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::Event;
+use crate::event::EventSink;
+
 /// Where the core is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -44,9 +49,102 @@ impl Status {
     }
 }
 
+/// The status, shared by the command loop (its phase) and the account manager (how many
+/// accounts there are). Every change is announced as [`Event::Status`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StatusCell(Arc<Mutex<Status>>);
+
+impl StatusCell {
+    /// The status now.
+    pub(crate) fn get(&self) -> Status {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the phase and announces the status. The event is sent while the cell is held, so
+    /// two changes from different threads are announced in the order they were made (sending is
+    /// a non-blocking push onto an unbounded channel).
+    pub(crate) fn set_phase(&self, phase: Phase, events: &EventSink) {
+        let mut status = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        status.phase = phase;
+        events.emit(Event::Status(*status));
+    }
+
+    /// Sets the number of accounts and announces the status if it changed (under the cell, as
+    /// [`Self::set_phase`]).
+    pub(crate) fn set_accounts(&self, accounts: usize, events: &EventSink) {
+        let mut status = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if status.accounts != accounts {
+            status.accounts = accounts;
+            events.emit(Event::Status(*status));
+        }
+    }
+
+    /// Sets the number of accounts without announcing it (before the first event).
+    pub(crate) fn init_accounts(&self, accounts: usize) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .accounts = accounts;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cell_announces_phases_always_and_counts_only_when_they_change() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = EventSink::new(tx);
+        let mut events = crate::Events::new(rx);
+        let cell = StatusCell::default();
+        cell.init_accounts(2);
+        assert_eq!(cell.get().accounts, 2);
+        assert_eq!(events.try_recv(), None, "init is silent");
+        cell.set_phase(Phase::Ready, &sink);
+        let ready = Status {
+            phase: Phase::Ready,
+            accounts: 2,
+        };
+        assert_eq!(events.try_recv(), Some(Event::Status(ready)));
+        cell.set_accounts(2, &sink);
+        assert_eq!(events.try_recv(), None, "no change, no event");
+        cell.set_accounts(3, &sink);
+        assert_eq!(
+            events.try_recv(),
+            Some(Event::Status(Status {
+                phase: Phase::Ready,
+                accounts: 3
+            }))
+        );
+        let clone = cell.clone();
+        clone.set_phase(Phase::Stopping, &sink);
+        assert_eq!(cell.get().phase, Phase::Stopping);
+    }
+
+    #[test]
+    fn changes_from_many_threads_are_announced_in_the_order_they_were_made() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = EventSink::new(tx);
+        let mut events = crate::Events::new(rx);
+        let cell = StatusCell::default();
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (cell, sink) = (cell.clone(), sink.clone());
+                scope.spawn(move || {
+                    for n in 0..200 {
+                        cell.set_accounts(thread * 1000 + n + 1, &sink);
+                    }
+                });
+            }
+        });
+        // Whatever the interleaving, the last event announced is the cell's final value.
+        let mut last = None;
+        while let Some(event) = events.try_recv() {
+            last = Some(event);
+        }
+        assert_eq!(last, Some(Event::Status(cell.get())));
+    }
 
     #[test]
     fn default_status_is_starting_without_accounts() {

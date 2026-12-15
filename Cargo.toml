@@ -5,13 +5,16 @@ members = ["app", "crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/dogusp/my-mail"
 publish = false
 
 [workspace.dependencies]
 my-mail-core = { path = "crates/core" }
+my-mail-auth = { path = "crates/auth" }
+my-mail-model = { path = "crates/mail-model" }
+my-mail-store = { path = "crates/store" }
 
 cxx = "1.0.206"
 cxx-qt = "0.10.0"
@@ -20,14 +23,33 @@ cxx-qt-build = "0.10.0"
 futures-util = { version = "0.3.34", default-features = false }
 libc = "0.2.191"
 serde_json = "1.0.157"
+rusqlite = { version = "0.44.0", default-features = false }
+rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }
+tempfile = "3.27.0"
 signal-hook = { version = "0.4.6", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", default-features = false }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false }
+uuid = { version = "1.29.3", default-features = false }
 x11rb = { version = "0.14.0", default-features = false }
 zbus = { version = "6.6.0", default-features = false }
+# Sign-in (crates/auth).
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+getrandom = { version = "0.4.4", default-features = false }
+http-body-util = "0.1.5"
+httpdate = "1.0.3"
+hyper = { version = "1.13.1", default-features = false }
+hyper-util = { version = "0.1.22", default-features = false }
+oo7 = { version = "0.7.3", default-features = false }
+reqwest = { version = "0.13.5", default-features = false }
+secrecy = "0.10.3"
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+sha2 = { version = "0.11.3", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
+url = "2.5.9"
+wiremock = "0.6.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

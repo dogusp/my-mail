@@ -3,6 +3,8 @@
 use tokio::sync::mpsc;
 
 use crate::CoreError;
+use crate::accounts::{ParentWindow, SignInTarget};
+use my_mail_model::AccountId;
 
 /// A request from the interface to the core.
 ///
@@ -14,6 +16,79 @@ pub enum Command {
     /// Report the current [`Status`](crate::Status); answered with
     /// [`Event::Status`](crate::Event::Status).
     QueryStatus,
+
+    /// Report the accounts; answered with [`Event::Accounts`](crate::Event::Accounts).
+    QueryAccounts,
+
+    /// Add an account: start a sign-in in the browser (`docs/DESIGN.md` §3.3). Replaces a
+    /// sign-in in progress. Answered with [`Event::SignIn`](crate::Event::SignIn) states, from
+    /// [`WaitingForBrowser`](crate::SignInState::WaitingForBrowser) on; an organisation's
+    /// registration that does not parse is answered at once with
+    /// [`SignInFailure::InvalidRegistration`](crate::SignInFailure::InvalidRegistration).
+    StartSignIn {
+        /// Whose app registration signs in.
+        target: SignInTarget,
+        /// The window the browser is opened for.
+        window: ParentWindow,
+    },
+
+    /// Sign an account in again ("Sign in again"): the same registration, with its address
+    /// filled in. The person who signs in must be the same; another one ends in
+    /// [`SignInFailure::WrongAccount`](crate::SignInFailure::WrongAccount) and changes nothing.
+    SignInAgain {
+        /// The account.
+        account: AccountId,
+        /// The window the browser is opened for.
+        window: ParentWindow,
+    },
+
+    /// Open the sign-in page in the browser again ("Open it again", "Try again" in state 2).
+    /// Ignored when no sign-in waits for the browser.
+    OpenSignInPage {
+        /// The window the browser is opened for.
+        window: ParentWindow,
+    },
+
+    /// Stop the sign-in in progress ("Cancel"; also closing the sign-in screen). Answered with
+    /// [`SignInState::Idle`](crate::SignInState::Idle). A sign-in whose answer is already being
+    /// saved still finishes: the account appears in the list.
+    CancelSignIn,
+
+    /// Save the sign-in held while the keyring was locked ("Continue" in state 9). Ignored
+    /// unless a sign-in is held.
+    ContinueSignIn,
+
+    /// Move an account to `position` among the visible accounts (0 is the top; a position past
+    /// the end is the end). Answered with [`Event::Accounts`](crate::Event::Accounts) and
+    /// [`Event::AccountMoved`](crate::Event::AccountMoved).
+    MoveAccount {
+        /// The account.
+        account: AccountId,
+        /// Where it goes.
+        position: usize,
+    },
+
+    /// Remove an account. It disappears from the list at once and
+    /// [`Event::AccountRemoved`](crate::Event::AccountRemoved) asks for the Undo toast; it is
+    /// deleted (its keyring entry and its data) when the interface sends
+    /// [`Command::FinishRemovingAccount`] or the core stops, never before.
+    RemoveAccount {
+        /// The account.
+        account: AccountId,
+    },
+
+    /// Bring back a removed account (Undo). Too late once its removal was finished.
+    UndoRemoveAccount {
+        /// The account.
+        account: AccountId,
+    },
+
+    /// The Undo toast of a removed account went away without Undo (its time ran out, it was
+    /// dismissed, or another toast replaced it): finish the removal now.
+    FinishRemovingAccount {
+        /// The account.
+        account: AccountId,
+    },
 }
 
 /// What travels on the command channel: the interface's commands, and the core's own request to
@@ -115,6 +190,20 @@ mod tests {
                 Err(CoreError::Stopped)
             ));
         }
+    }
+
+    #[test]
+    fn account_commands_name_no_one_in_debug() {
+        let command = Command::StartSignIn {
+            target: SignInTarget::Organisation {
+                client_id: "a client".into(),
+                tenant: "contoso.example".into(),
+            },
+            window: ParentWindow::none(),
+        };
+        let text = format!("{command:?}");
+        assert!(!text.contains("contoso"), "{text}");
+        assert_eq!(command.clone(), command);
     }
 
     #[test]

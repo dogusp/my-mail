@@ -1,0 +1,455 @@
+//! The store's errors, and how the errors of the file system and of SQLite map onto them.
+
+use std::error::Error as StdError;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use my_mail_model::AccountId;
+use rusqlite::ErrorCode;
+
+/// The underlying error of a file-system or database failure.
+pub type Cause = Box<dyn StdError + Send + Sync + 'static>;
+
+/// Everything that can go wrong in the store.
+///
+/// Errors about a file carry its path, for the interface to show ("move it aside"); the message
+/// of an error never includes the path, so logging an error does not log where the user's files
+/// are.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// Neither `XDG_DATA_HOME` nor `HOME` names an absolute directory, so there is nowhere to keep
+    /// the database.
+    #[error("no data directory: neither XDG_DATA_HOME nor HOME is set to an absolute path")]
+    NoDataDirectory,
+
+    /// The directory given for the database is not an absolute path.
+    #[error("the database directory must be an absolute path")]
+    RelativeDirectory {
+        /// The directory as given.
+        path: PathBuf,
+    },
+
+    /// The file or directory cannot be written: no permission, or a read-only file system.
+    #[error("the mail database cannot be written: no permission, or a read-only file system")]
+    ReadOnly {
+        /// The file or directory that could not be written.
+        path: PathBuf,
+        /// What the operating system or SQLite said.
+        #[source]
+        source: Cause,
+    },
+
+    /// The directory or the database file belongs to another user. my-mail keeps the user's mail
+    /// only in files the user owns, and does not change another user's files.
+    #[error("the mail database's folder or file belongs to another user")]
+    NotOwned {
+        /// The directory or file.
+        path: PathBuf,
+    },
+
+    /// The database file or one of SQLite's side files beside it is a symbolic link. my-mail does
+    /// not follow one there: a link could send the user's mail into a file somebody else chose.
+    #[error("the mail database or a file beside it is a symbolic link")]
+    SymbolicLink {
+        /// The link.
+        path: PathBuf,
+    },
+
+    /// The disk, or the user's quota on it, is full.
+    #[error("the disk is full")]
+    DiskFull {
+        /// The file that could not grow.
+        path: PathBuf,
+        /// What the operating system or SQLite said.
+        #[source]
+        source: Cause,
+    },
+
+    /// The file is not an SQLite database, or its content is damaged. Nothing was changed; moving
+    /// the file aside lets my-mail start over (see [`StoreError::suggests_moving_aside`]).
+    #[error("the mail database is damaged or is not a database")]
+    Corrupt {
+        /// The database file.
+        path: PathBuf,
+        /// What SQLite said.
+        #[source]
+        source: Cause,
+    },
+
+    /// The file is an SQLite database, but not my-mail's. Nothing was changed.
+    #[error("the file is a database, but not my-mail's")]
+    NotMyMail {
+        /// The database file.
+        path: PathBuf,
+    },
+
+    /// The database was written by a newer my-mail, whose schema this version does not know.
+    /// Nothing was changed; the newer version can still open it.
+    #[error(
+        "the mail database is from a newer my-mail (schema {found}; this version knows up to {supported})"
+    )]
+    TooNew {
+        /// The database file.
+        path: PathBuf,
+        /// The database's schema version.
+        found: u32,
+        /// The newest schema version this build knows.
+        supported: u32,
+    },
+
+    /// Another process held the database locked for longer than the store waits.
+    #[error("the mail database is busy in another process")]
+    Busy {
+        /// The database file.
+        path: PathBuf,
+        /// What SQLite said.
+        #[source]
+        source: Cause,
+    },
+
+    /// A row holds a value my-mail never writes (edited by hand, or a bug).
+    #[error("the mail database holds an invalid value in {table}.{column}")]
+    InvalidRow {
+        /// The database file.
+        path: PathBuf,
+        /// The table of the row.
+        table: &'static str,
+        /// The column holding the invalid value.
+        column: &'static str,
+    },
+
+    /// Any other failure of the file system.
+    #[error("the mail database's files cannot be used")]
+    Io {
+        /// The file or directory concerned.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: io::Error,
+    },
+
+    /// Any other failure of SQLite.
+    #[error("the mail database failed")]
+    Sqlite {
+        /// The database file.
+        path: PathBuf,
+        /// What SQLite said.
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    /// The account being added is already there (the same directory and user, see
+    /// [`IdentityKey`](my_mail_model::IdentityKey)).
+    #[error("this account is already in my-mail")]
+    AlreadyAdded {
+        /// The account that is already there.
+        existing: AccountId,
+    },
+
+    /// No account has this id (any more).
+    #[error("there is no such account")]
+    NotFound {
+        /// The id that was asked for.
+        id: AccountId,
+    },
+
+    /// A new order of the accounts does not name every account exactly once; the accounts
+    /// changed since the list was read. Nothing was changed.
+    #[error("the new order does not match the accounts")]
+    OrderMismatch,
+
+    /// The store's thread could not be started.
+    #[error("the store's thread could not be started")]
+    Thread(#[source] io::Error),
+
+    /// The store has been closed.
+    #[error("the store is closed")]
+    Closed,
+
+    /// The store's thread failed while handling the request (a bug); the request may or may not
+    /// have taken effect. The store goes on handling other requests.
+    #[error("the store failed while handling the request")]
+    Interrupted,
+}
+
+impl StoreError {
+    /// The file or directory the error is about, if it is about one.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::RelativeDirectory { path }
+            | Self::ReadOnly { path, .. }
+            | Self::DiskFull { path, .. }
+            | Self::Corrupt { path, .. }
+            | Self::NotMyMail { path }
+            | Self::TooNew { path, .. }
+            | Self::Busy { path, .. }
+            | Self::InvalidRow { path, .. }
+            | Self::Io { path, .. }
+            | Self::NotOwned { path }
+            | Self::SymbolicLink { path }
+            | Self::Sqlite { path, .. } => Some(path),
+            Self::NoDataDirectory
+            | Self::AlreadyAdded { .. }
+            | Self::NotFound { .. }
+            | Self::OrderMismatch
+            | Self::Thread(_)
+            | Self::Closed
+            | Self::Interrupted => None,
+        }
+    }
+
+    /// Whether the way out is to move the database file aside and start with a new one: the file
+    /// is damaged, not a database, or another program's. my-mail never does that by itself; the
+    /// interface offers it. A database from a newer my-mail is not one of these: the newer
+    /// version still reads it.
+    #[must_use]
+    pub fn suggests_moving_aside(&self) -> bool {
+        matches!(
+            self,
+            Self::Corrupt { .. } | Self::NotMyMail { .. } | Self::InvalidRow { .. }
+        )
+    }
+
+    /// Maps a file-system error about `path`.
+    pub(crate) fn from_io(path: &Path, error: io::Error) -> Self {
+        let path = path.to_path_buf();
+        match error.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Self::ReadOnly {
+                path,
+                source: Box::new(error),
+            },
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::DiskFull {
+                path,
+                source: Box::new(error),
+            },
+            _ => Self::Io {
+                path,
+                source: error,
+            },
+        }
+    }
+
+    /// Maps an SQLite error about the database at `path`.
+    pub(crate) fn from_sqlite(path: &Path, error: rusqlite::Error) -> Self {
+        let path = path.to_path_buf();
+        match error.sqlite_error_code() {
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => Self::Corrupt {
+                path,
+                source: Box::new(error),
+            },
+            Some(ErrorCode::DiskFull) => Self::DiskFull {
+                path,
+                source: Box::new(error),
+            },
+            Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied) => Self::ReadOnly {
+                path,
+                source: Box::new(error),
+            },
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy {
+                path,
+                source: Box::new(error),
+            },
+            _ => Self::Sqlite {
+                path,
+                source: error,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::ffi;
+
+    use super::*;
+
+    fn sqlite(code: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)
+    }
+
+    fn path() -> &'static Path {
+        Path::new("/data/my-mail/mail.db")
+    }
+
+    #[test]
+    fn file_system_errors_map_by_kind() {
+        let cases = [
+            (io::ErrorKind::PermissionDenied, "ReadOnly"),
+            (io::ErrorKind::ReadOnlyFilesystem, "ReadOnly"),
+            (io::ErrorKind::StorageFull, "DiskFull"),
+            (io::ErrorKind::QuotaExceeded, "DiskFull"),
+            (io::ErrorKind::NotFound, "Io"),
+            (io::ErrorKind::IsADirectory, "Io"),
+        ];
+        for (kind, variant) in cases {
+            let error = StoreError::from_io(path(), io::Error::from(kind));
+            assert!(
+                format!("{error:?}").starts_with(variant),
+                "{kind:?}: {error:?}"
+            );
+            assert_eq!(error.path(), Some(path()));
+            assert!(error.source().is_some());
+        }
+        // The raw errors the kernel gives map the same way.
+        for (errno, variant) in [
+            (13, "ReadOnly"),
+            (30, "ReadOnly"),
+            (28, "DiskFull"),
+            (122, "DiskFull"),
+        ] {
+            let error = StoreError::from_io(path(), io::Error::from_raw_os_error(errno));
+            assert!(
+                format!("{error:?}").starts_with(variant),
+                "errno {errno}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_errors_map_by_code() {
+        let cases = [
+            (ffi::SQLITE_NOTADB, "Corrupt"),
+            (ffi::SQLITE_CORRUPT, "Corrupt"),
+            (ffi::SQLITE_FULL, "DiskFull"),
+            (ffi::SQLITE_READONLY, "ReadOnly"),
+            (ffi::SQLITE_READONLY_DIRECTORY, "ReadOnly"),
+            (ffi::SQLITE_PERM, "ReadOnly"),
+            (ffi::SQLITE_BUSY, "Busy"),
+            (ffi::SQLITE_LOCKED, "Busy"),
+            (ffi::SQLITE_CANTOPEN, "Sqlite"),
+            (ffi::SQLITE_IOERR, "Sqlite"),
+        ];
+        for (code, variant) in cases {
+            let error = StoreError::from_sqlite(path(), sqlite(code));
+            assert!(
+                format!("{error:?}").starts_with(variant),
+                "{code}: {error:?}"
+            );
+            assert_eq!(error.path(), Some(path()));
+            assert!(error.source().is_some());
+        }
+        let other = StoreError::from_sqlite(path(), rusqlite::Error::QueryReturnedNoRows);
+        assert!(matches!(other, StoreError::Sqlite { .. }));
+    }
+
+    #[test]
+    fn messages_never_contain_the_path() {
+        let id = AccountId::random();
+        let errors = [
+            StoreError::NoDataDirectory,
+            StoreError::RelativeDirectory {
+                path: path().into(),
+            },
+            StoreError::from_io(path(), io::Error::from(io::ErrorKind::PermissionDenied)),
+            StoreError::from_io(path(), io::Error::from(io::ErrorKind::StorageFull)),
+            StoreError::from_io(path(), io::Error::from(io::ErrorKind::NotFound)),
+            StoreError::from_sqlite(path(), sqlite(ffi::SQLITE_NOTADB)),
+            StoreError::from_sqlite(path(), sqlite(ffi::SQLITE_BUSY)),
+            StoreError::from_sqlite(path(), sqlite(ffi::SQLITE_IOERR)),
+            StoreError::NotMyMail {
+                path: path().into(),
+            },
+            StoreError::TooNew {
+                path: path().into(),
+                found: 9,
+                supported: 1,
+            },
+            StoreError::InvalidRow {
+                path: path().into(),
+                table: "accounts",
+                column: "id",
+            },
+            StoreError::AlreadyAdded { existing: id },
+            StoreError::NotFound { id },
+            StoreError::OrderMismatch,
+            StoreError::NotOwned {
+                path: path().into(),
+            },
+            StoreError::SymbolicLink {
+                path: path().into(),
+            },
+            StoreError::Thread(io::Error::other("no threads")),
+            StoreError::Closed,
+            StoreError::Interrupted,
+        ];
+        for error in &errors {
+            let message = error.to_string();
+            assert!(!message.contains("my-mail/mail.db"), "{message}");
+            assert_ne!(message, "");
+        }
+        assert_eq!(
+            errors[9].to_string(),
+            "the mail database is from a newer my-mail (schema 9; this version knows up to 1)"
+        );
+        assert_eq!(
+            errors[10].to_string(),
+            "the mail database holds an invalid value in accounts.id"
+        );
+    }
+
+    #[test]
+    fn errors_without_a_file_have_no_path() {
+        let id = AccountId::random();
+        for error in [
+            StoreError::NoDataDirectory,
+            StoreError::AlreadyAdded { existing: id },
+            StoreError::NotFound { id },
+            StoreError::OrderMismatch,
+            StoreError::Thread(io::Error::other("x")),
+            StoreError::Closed,
+            StoreError::Interrupted,
+        ] {
+            assert_eq!(error.path(), None, "{error:?}");
+            assert!(!error.suggests_moving_aside());
+        }
+    }
+
+    #[test]
+    fn only_unusable_files_suggest_moving_aside() {
+        let aside = [
+            StoreError::from_sqlite(path(), sqlite(ffi::SQLITE_CORRUPT)),
+            StoreError::NotMyMail {
+                path: path().into(),
+            },
+            StoreError::InvalidRow {
+                path: path().into(),
+                table: "accounts",
+                column: "id",
+            },
+        ];
+        for error in aside {
+            assert!(error.suggests_moving_aside(), "{error:?}");
+        }
+        let keep = [
+            StoreError::TooNew {
+                path: path().into(),
+                found: 2,
+                supported: 1,
+            },
+            StoreError::from_sqlite(path(), sqlite(ffi::SQLITE_FULL)),
+            StoreError::from_sqlite(path(), sqlite(ffi::SQLITE_READONLY)),
+            StoreError::from_sqlite(path(), sqlite(ffi::SQLITE_BUSY)),
+            StoreError::RelativeDirectory {
+                path: path().into(),
+            },
+            StoreError::NotOwned {
+                path: path().into(),
+            },
+            StoreError::SymbolicLink {
+                path: path().into(),
+            },
+        ];
+        for error in keep {
+            assert_eq!(error.path(), Some(path()), "{error:?}");
+            assert!(!error.suggests_moving_aside(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn errors_cross_threads() {
+        fn assert_traits<T: Send + Sync + 'static + std::error::Error>() {}
+        assert_traits::<StoreError>();
+    }
+}

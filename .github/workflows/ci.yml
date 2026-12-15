@@ -1,0 +1,211 @@
+# Continuous integration: every push and pull request to main, Linux only (ARCHITECTURE §11).
+# What each job runs and how to run the same locally: docs/DEVELOPMENT.md, "CI".
+#
+# Every action is pinned to a full commit SHA and every container image to a digest; the comment
+# next to each says which release that is. Update them together, by hand, after reading the
+# release notes.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Weekly, so that a new RustSec advisory or a change in Fedora or the Flatpak runtime turns CI
+  # red even when nothing was pushed.
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+  # The release workflow runs all of this first: nothing is released from a red build.
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run it supersedes. (The `ci-` prefix
+# keeps this group apart from the caller's when release.yml runs this workflow.)
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint:
+    name: Format, licences and advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup reads rust-toolchain.toml: the same stable toolchain, with rustfmt.
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: Install cargo-deny
+        env:
+          DENY_VERSION: "0.22.3"
+          DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          archive="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/${archive}"
+          echo "${DENY_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" --strip-components=1
+          install -m755 "$RUNNER_TEMP/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+
+      # Advisories, licences, duplicate crates and sources, as configured in deny.toml.
+      - name: cargo deny
+        run: cargo deny check
+
+      # The Flatpak builds offline from cargo-sources.json, which must list exactly Cargo.lock.
+      - name: Flatpak cargo sources match Cargo.lock
+        run: packaging/flatpak/update-cargo-sources.sh --check
+
+  test:
+    name: Clippy and tests (Fedora 45, Qt 6.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Fedora 45 has the Qt the app needs (6.12) and matches the development machine; Ubuntu's
+    # Qt is older.
+    container:
+      image: registry.fedoraproject.org/fedora:45@sha256:dc4565da9a995282fb0de7fbb78f1d7b6d1c7c50289019a3e4a1a7dc6c8145a0 # 2026-12-15
+    # Steps run as the unprivileged user `ci`, with its own home: some tests limit the number of
+    # processes with `prlimit --nproc`, which the kernel does not enforce for root. Steps that need
+    # root say `shell: bash`. `ci` has uid 1001, the runner's own user, so it can write the files
+    # the runner hands to steps ($GITHUB_PATH and the step scripts).
+    defaults:
+      run:
+        shell: setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci bash --noprofile --norc -eo pipefail {0}
+    env:
+      CARGO_HOME: /home/ci/.cargo
+      RUSTUP_HOME: /home/ci/.rustup
+      # The container has no locale set; Qt warns about a non-UTF-8 one, and the tests fail on
+      # any Qt warning.
+      LANG: C.UTF-8
+    steps:
+      # docs/DEVELOPMENT.md, "Tools": Qt 6.12 (Quick, Controls, Quick Test, SVG, Network), a C++
+      # compiler, dbus-daemon (the portal tests start a private session bus) and gnome-keyring (the
+      # keyring tests start gnome-keyring-daemon on that private bus). The rest is for CI: Xvfb and
+      # xauth for the live X11 test, git for the checkout, tar and zstd for the cache, util-linux
+      # for `kill`, `prlimit` (the tests) and `setpriv`, shadow-utils for `useradd`, rustup.
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          dnf -y --setopt=install_weak_deps=False install \
+            qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg gcc-c++ \
+            dbus-daemon gnome-keyring xorg-x11-server-Xvfb xorg-x11-xauth \
+            git tar zstd util-linux shadow-utils rustup
+          useradd --create-home --uid 1001 ci
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Hand the checkout to the ci user
+        shell: bash
+        run: chown -R ci:ci "$GITHUB_WORKSPACE"
+
+      # rustup reads rust-toolchain.toml: the same stable toolchain, with clippy.
+      - name: Install Rust
+        run: |
+          rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          "$CARGO_HOME/bin/rustup" toolchain install
+          "$CARGO_HOME/bin/rustc" --version
+          qmake6 -query QT_VERSION
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The cache was restored by root.
+      - name: Hand the cache to the ci user
+        shell: bash
+        run: chown -R ci:ci "$GITHUB_WORKSPACE" /home/ci
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Everything: the core, the bridge, the QML tests (qmltestrunner and qmllint, offscreen), the
+      # built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With
+      # `CI` set (GitHub sets it) that test fails instead of skipping when there is no display.
+      - name: cargo test
+        run: xvfb-run -a cargo test --workspace --locked
+
+      # The guard the Flatpak runs on the release binary must still recognise a test build: the
+      # binary `cargo test` built (with `test-endpoints`) has to fail it with status 1, "contains a
+      # test hook". Status 0 means a hook was renamed and the guard's list is stale; 2 means the
+      # binary was not found.
+      - name: The release-binary guard catches a test build
+        run: |
+          status=0
+          packaging/check-release-binary.sh target/debug/my-mail || status=$?
+          if [[ "$status" -ne 1 ]]; then
+            echo "::error::check-release-binary.sh returned $status on a test build; expected 1."
+            exit 1
+          fi
+
+  flatpak:
+    name: Flatpak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60 # 2026-11-29
+      options: --privileged
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate the desktop file and the AppStream metadata
+        run: |
+          desktop-file-validate packaging/flatpak/io.github.dogusp.MyMail.desktop
+          appstreamcli validate --no-net --explain packaging/flatpak/io.github.dogusp.MyMail.metainfo.xml
+
+      # The manifest builds against the KDE 6.12 runtime, which Flathub has only on its beta
+      # remote so far (see the manifest). Installed here; the Rust extension comes from Flathub.
+      - name: Install the runtime
+        run: |
+          flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak remote-add --if-not-exists flathub-beta https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo
+          flatpak install -y --noninteractive flathub-beta org.kde.Sdk//6.12-beta org.kde.Platform//6.12-beta
+          flatpak install -y --noninteractive flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+        with:
+          manifest-path: packaging/flatpak/io.github.dogusp.MyMail.yml
+          bundle: my-mail.flatpak
+          # The bundle fetches its runtime from here when it is installed.
+          repository-name: flathub-beta
+          repository-url: https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo
+          # The action appends the architecture, and falls back to the newest cache whose key
+          # starts with `flatpak-builder-x86_64` when this exact one does not exist yet.
+          cache-key: flatpak-builder-x86_64-${{ hashFiles('Cargo.lock', 'packaging/flatpak/**') }}
+          artifact-name: my-mail-x86_64.flatpak
+          # A tag builds the release bundle: from scratch, never from a cache another run left
+          # behind (a poisoned cache must not reach a release).
+          cache: ${{ github.ref_type != 'tag' }}
+          # Named here because the next step reads the build from it.
+          build-dir: flatpak_app
+
+      # The manifest already refuses a test build (packaging/check-release-binary.sh); this checks
+      # again what is shipped: the build directory and the binary inside the bundle itself, which
+      # is the artifact the release workflow attaches. Fails if either binary is missing.
+      - name: The shipped binary has no test hooks
+        shell: bash
+        run: |
+          packaging/check-release-binary.sh flatpak_app/files/bin/my-mail
+          # A throwaway installation: the bundle is unpacked there and nowhere else. `--no-deps`,
+          # because only the app's files are read; the runtime is not needed for that.
+          export FLATPAK_USER_DIR="$RUNNER_TEMP/bundle-check"
+          flatpak --user install -y --noninteractive --no-deps --bundle my-mail.flatpak
+          location="$(flatpak --user info --show-location io.github.dogusp.MyMail)"
+          packaging/check-release-binary.sh "$location/files/bin/my-mail"

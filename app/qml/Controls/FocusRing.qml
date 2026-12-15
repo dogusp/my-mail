@@ -13,11 +13,13 @@ Rectangle {
     property bool shown: false
     // The corner radius of the shape the ring surrounds.
     property real targetRadius: Theme.radiusControl
+    // Drawn inside the shape instead (list rows and menu items, DESIGN §2.7).
+    property bool inside: false
 
     anchors.fill: parent
     // The border is drawn inside the rectangle, so the rectangle reaches past the gap by the
     // ring's own width.
-    readonly property real outset: Theme.focusRingOffset + Theme.focusRingWidth
+    readonly property real outset: inside ? 0 : Theme.focusRingOffset + Theme.focusRingWidth
 
     anchors.margins: -outset
     radius: targetRadius + outset

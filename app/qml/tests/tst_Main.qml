@@ -24,6 +24,9 @@ TestCase {
 
     function init() {
         Session.reset()
+        // The window as M0 had it: the core is still starting, so only the header shows. The
+        // screens are tested below.
+        Session.screen = ""
         window = createTemporaryObject(mainComponent, null)
         verify(window, "Main.qml loads")
         tryVerify(() => window.visible)
@@ -34,6 +37,11 @@ TestCase {
     function cleanup() {
         window = null
         Session.reset()
+        SignIn.state = "first-start"
+        SignIn.calls = []
+        Toasts.showing = false
+        Accounts.fill()
+        Settings.section = 0
     }
 
     // Every visible item under `item` that shows text.
@@ -102,8 +110,8 @@ TestCase {
         compare(window.color.a, 0)
     }
 
-    // M0's window is the first-start header on an empty surface (DESIGN §3.1 and §3.3): no
-    // other text, no button but the window buttons, no status bar.
+    // While the core starts, the window is the first-start header on an empty surface (DESIGN
+    // §3.1 and §3.3): no other text, no button but the window buttons, no status bar.
     function test_the_window_holds_only_the_header() {
         const frame = find("frame")
         compare(frame.children.length, 1, "the header is the frame's only child")
@@ -193,6 +201,17 @@ TestCase {
         verify(order[0].activeFocus, "Tab wraps to the first button")
         keyClick(Qt.Key_Backtab)
         verify(order[2].activeFocus, "and Shift+Tab goes back")
+    }
+
+    // The window reports each focus move to Session (names only) for the debug log.
+    function test_focus_moves_are_reported_by_name() {
+        Session.focusReports = []
+        const close = find("closeButton")
+        close.forceActiveFocus(Qt.TabFocusReason)
+        verify(Session.focusReports.length > 0)
+        const last = Session.focusReports[Session.focusReports.length - 1]
+        verify(last.startsWith("closeButton "), last)
+        verify(!last.includes("Close"), "the item's text is not reported")
     }
 
     function test_clicking_a_window_button_does_not_take_the_focus() {
@@ -517,5 +536,166 @@ TestCase {
         verify(title.mapToItem(null, title.width, 0).x
                < find("windowButtonsZone").mapToItem(null, 0, 0).x,
                "the title stays clear of the window buttons' zone")
+    }
+
+    // --- Screens (ARCHITECTURE §9.2: `Session.screen`) -------------------------------------------
+
+    function test_first_start_shows_the_sign_in_card() {
+        Session.screen = "first-start"
+        const page = find("firstStartPage")
+        verify(page.visible)
+        const card = window.signInCard
+        compare(card.framed, true)
+        compare(card.width, Theme.signInCardWidth)
+        compare(card.x, Math.round((page.width - card.width) / 2))
+        verify(page.y >= Theme.headerHeight, "under the header")
+        tryVerify(() => findChild(card, "addMicrosoftAccount").activeFocus, 1000,
+                  "Add a Microsoft account has the focus")
+        verify(!window.settingsDialog.visible)
+        keyClick(Qt.Key_Return)
+        tryCompare(SignIn, "calls", ["start"])
+        // Settings has no place on first start.
+        keyClick(Qt.Key_Comma, Qt.ControlModifier)
+        verify(!window.settingsDialog.visible)
+    }
+
+    function test_with_accounts_settings_shows_them() {
+        Session.screen = "accounts"
+        tryVerify(() => window.settingsDialog.opened)
+        verify(!find("firstStartPage").visible)
+        compare(window.settingsDialog.title, "Settings")
+        verify(window.settingsDialog.accountsPage, "Accounts is shown")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !window.settingsDialog.visible)
+        keyClick(Qt.Key_Comma, Qt.ControlModifier)
+        tryVerify(() => window.settingsDialog.opened, 1000, "Ctrl+, opens it again")
+        keyClick(Qt.Key_Comma, Qt.ControlModifier)
+        tryVerify(() => !window.settingsDialog.visible, 1000, "and closes it")
+        keyClick(Qt.Key_Comma, Qt.ControlModifier)
+        tryVerify(() => window.settingsDialog.opened)
+        // The last account gone and its toast too: first start, without Settings.
+        Session.screen = "first-start"
+        tryVerify(() => !window.settingsDialog.visible)
+        verify(find("firstStartPage").visible)
+    }
+
+    function test_a_finished_sign_in_shows_its_account() {
+        Session.screen = "accounts"
+        tryVerify(() => window.settingsDialog.opened)
+        const page = window.settingsDialog.accountsPage
+        compare(page.list.currentIndex, 0)
+        SignIn.finished("a3")
+        tryCompare(page.list, "currentIndex", 2)
+        verify(page.listControl.activeFocus)
+        // A sign-in that ended without an account changes nothing.
+        SignIn.finished("")
+        compare(page.list.currentIndex, 2)
+        // With Settings closed, the account still gets shown.
+        window.settingsDialog.close()
+        tryVerify(() => !window.settingsDialog.visible)
+        SignIn.finished("a2")
+        tryVerify(() => window.settingsDialog.opened)
+        tryCompare(window.settingsDialog.accountsPage.list, "currentIndex", 1)
+    }
+
+    // Add an account from Settings with the keyboard: when the core says it is over, the card
+    // closes and the new account is the current row, with the ring.
+    function test_a_sign_in_from_settings_ends_on_its_account() {
+        Session.screen = "accounts"
+        tryVerify(() => window.settingsDialog.opened)
+        const page = window.settingsDialog.accountsPage
+        page.addButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        const signInDialog = window.settingsDialog.signInDialog
+        tryVerify(() => signInDialog.opened)
+        compare(SignIn.calls, ["start"])
+        SignIn.finished("a3")
+        tryVerify(() => !signInDialog.visible)
+        tryCompare(page.list, "currentIndex", 2)
+        tryVerify(() => page.listControl.activeFocus)
+        verify(page.listControl.visualFocus, "opened from the keyboard: the ring shows")
+    }
+
+    function test_the_toast_floats_over_every_screen() {
+        for (const screen of ["first-start", "accounts"]) {
+            Session.screen = screen
+            Toasts.show("Removed sam.lee@example.org from my-mail. Its mail stays on the server.", "Undo",
+                        false, true, null)
+            const toast = findChild(window, "toastHost").toast
+            tryVerify(() => toast.opened)
+            compare(toast.message, Toasts.message)
+            keyClick(Qt.Key_Z, Qt.ControlModifier)
+            tryVerify(() => !toast.visible)
+            compare(Toasts.calls[Toasts.calls.length - 1], "act")
+        }
+    }
+
+    // Every object under `node`, popups' contents included.
+    function allObjects(node, found) {
+        if (!node || found.indexOf(node) >= 0)
+            return found
+        found.push(node)
+        for (const key of ["data", "contentData"]) {
+            if (node[key] !== undefined && node[key] !== null) {
+                for (let i = 0; i < node[key].length; ++i)
+                    allObjects(node[key][i], found)
+            }
+        }
+        for (const key of ["contentItem", "background"]) {
+            if (node[key] !== undefined && node[key] !== null && typeof node[key] === "object")
+                allObjects(node[key], found)
+        }
+        return found
+    }
+
+    // Shortcuts belong to one place each: two enabled shortcuts on one key would fire neither
+    // (Qt reports the clash and drops both). The core's command list takes this over in M2
+    // (ARCHITECTURE §9).
+    function test_no_two_enabled_shortcuts_share_a_key_data() {
+        return [ { tag: "starting", screen: "" }, { tag: "first start", screen: "first-start" },
+                 { tag: "accounts", screen: "accounts" },
+                 { tag: "accounts with a toast", screen: "accounts", toast: true },
+                 { tag: "toast focused", screen: "accounts", toast: true, focusToast: true },
+                 { tag: "sign-in dialog", screen: "accounts", signInDialog: true } ]
+    }
+
+    function test_no_two_enabled_shortcuts_share_a_key(data) {
+        Session.screen = data.screen
+        if (data.screen === "accounts")
+            tryVerify(() => window.settingsDialog.opened)
+        if (data.toast) {
+            Toasts.show("Removed a@example.com from my-mail. Its mail stays on the server.", "Undo", false, true, null)
+            tryVerify(() => findChild(window, "toastHost").toast.opened)
+        }
+        if (data.focusToast) {
+            keyClick(Qt.Key_F6)
+            tryVerify(() => findChild(window, "toastHost").toast.holdsFocus)
+        }
+        if (data.signInDialog) {
+            window.settingsDialog.signInDialog.open()
+            tryVerify(() => window.settingsDialog.signInDialog.opened)
+        }
+        const all = allObjects(window, []).filter(
+            o => o && "sequence" in o && "autoRepeat" in o && "context" in o)
+        verify(all.length >= 5, "the window's shortcuts were found: " + all.length)
+        const shortcuts = all.filter(o => o.enabled)
+        const keys = shortcuts.map(o => String(o.sequence))
+        const unique = keys.filter((key, i) => keys.indexOf(key) === i)
+        compare(keys.length, unique.length, "enabled shortcuts: " + keys.join(", "))
+    }
+
+    // The check above would see a clash.
+    function test_the_shortcut_check_sees_a_clash() {
+        const first = Qt.createQmlObject('import QtQuick; Shortcut { sequence: "Ctrl+Q" }', window.contentItem)
+        const second = Qt.createQmlObject('import QtQuick; Shortcut { sequence: "Ctrl+Q" }', window.contentItem)
+        // As if declared there: in the item's default property.
+        window.contentItem.data.push(first)
+        window.contentItem.data.push(second)
+        const keys = allObjects(window, []).filter(
+            o => o && "sequence" in o && "autoRepeat" in o && "context" in o && o.enabled)
+            .map(o => String(o.sequence))
+        compare(keys.filter(key => key === "Ctrl+Q").length, 2)
+        first.destroy()
+        second.destroy()
     }
 }

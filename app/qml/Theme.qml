@@ -49,13 +49,13 @@ QtObject {
     readonly property color selectionInactive: dark ? "#262e3a" : "#d6dce4"
     readonly property color avatar: dark ? "#262e3a" : "#d9dfe7"
 
-    // State overlays, drawn over whatever is underneath (§2.12 opacities). On an accent fill the
-    // overlay is `accentOn` at the same opacity.
+    // State overlays, drawn over whatever is underneath (§2.12 opacities). A primary button
+    // under the pointer is filled with `accentHover` instead; pressed, it gets `accentOn` at the
+    // press opacity over that fill (§2.1).
     readonly property real hoverOpacity: dark ? 0.07 : 0.06
     readonly property real pressOpacity: dark ? 0.11 : 0.10
     readonly property color hover: Qt.rgba(text.r, text.g, text.b, hoverOpacity)
     readonly property color press: Qt.rgba(text.r, text.g, text.b, pressOpacity)
-    readonly property color accentHoverOverlay: Qt.rgba(accentOn.r, accentOn.g, accentOn.b, hoverOpacity)
     readonly property color accentPressOverlay: Qt.rgba(accentOn.r, accentOn.g, accentOn.b, pressOpacity)
 
     readonly property color focusRing: accent
@@ -63,18 +63,36 @@ QtObject {
     // No fill at all: the only way to write "transparent".
     readonly property color none: "transparent"
 
-    // States. `warning` is for icons and shapes only.
+    // States. `warning` is text only in the account warning line (§2.1).
     readonly property color positive: dark ? "#36c888" : "#146c43"
-    readonly property color warning: dark ? "#feca6e" : "#8f5c0c"
+    readonly property color warning: dark ? "#feca6e" : "#84550b"
     readonly property color negative: dark ? "#f15e5f" : "#a11620"
+    // A destructive menu item under the pointer.
+    readonly property color negativeHover: dark ? "#f47b7c" : "#a11620"
 
-    // Behind the rare modal dialog.
+    // Behind a modal dialog, in two layers: the window's own ground first, then `scrim`.
+    readonly property real scrimTintOpacity: 0.45
+    readonly property color scrimTint: Qt.rgba(window.r, window.g, window.b, scrimTintOpacity)
     readonly property color scrim: dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(35 / 255, 40 / 255, 49 / 255, 0.20)
+
+    // --- Elevation (§2.9) ----------------------------------------------------------------------
+
+    // Only what floats casts a shadow. Qt Quick's MultiEffect takes the blur as blur / 64.
+    readonly property int shadowPopupOffsetX: 0
+    readonly property int shadowPopupOffsetY: 8
+    readonly property int shadowPopupBlur: 24
+    readonly property color shadowPopupColor: dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(0, 0, 0, 0.15)
+    readonly property int shadowDialogOffsetX: 0
+    readonly property int shadowDialogOffsetY: 16
+    readonly property int shadowDialogBlur: 48
+    readonly property color shadowDialogColor: dark ? Qt.rgba(0, 0, 0, 0.45) : Qt.rgba(0, 0, 0, 0.17)
+    readonly property int shadowBlurMax: 64
 
     // --- Text size (§2.7) ----------------------------------------------------------------------
 
-    // Multiplies type sizes, line heights, control heights and row heights, rounded to whole
-    // pixels. Spacing, radii, borders and icons stay as they are.
+    // Multiplies type sizes, line heights, control heights and row heights. Sizes and heights
+    // are rounded to whole pixels; line heights to half pixels, so that `note`'s designed 19.5
+    // holds at 100 %. Spacing, radii, borders and icons stay as they are.
     readonly property real textScale: Session.textScale
     readonly property real textScaleMin: 0.9
     readonly property real textScaleMax: 1.5
@@ -82,6 +100,10 @@ QtObject {
 
     function scaled(px: real): int {
         return Math.round(px * textScale)
+    }
+
+    function scaledLine(px: real): real {
+        return Math.round(px * textScale * 2) / 2
     }
 
     // --- Type (§2.4) ---------------------------------------------------------------------------
@@ -106,25 +128,33 @@ QtObject {
 
     // Pixel sizes and their fixed line heights.
     readonly property int textXs: scaled(11)
-    readonly property int textXsLine: scaled(14)
+    readonly property real textXsLine: scaledLine(14)
     readonly property int textSm: scaled(12)
-    readonly property int textSmLine: scaled(16)
+    readonly property real textSmLine: scaledLine(16)
     readonly property int textMd: scaled(13)
-    readonly property int textMdLine: scaled(18)
+    readonly property real textMdLine: scaledLine(18)
     readonly property int textBase: scaled(14)
-    readonly property int textBaseLine: scaled(20)
+    readonly property real textBaseLine: scaledLine(20)
+    readonly property int paragraph: scaled(14)
+    readonly property real paragraphLine: scaledLine(21)
+    readonly property int note: scaled(13)
+    readonly property real noteLine: scaledLine(19.5)
+    readonly property int textHeading: scaled(16)
+    readonly property real textHeadingLine: scaledLine(20)
     readonly property int textLg: scaled(15)
-    readonly property int textLgLine: scaled(24)
+    readonly property real textLgLine: scaledLine(24)
     readonly property int textXl: scaled(18)
-    readonly property int textXlLine: scaled(24)
+    readonly property real textXlLine: scaledLine(24)
     readonly property int title: scaled(20)
-    readonly property int titleLine: scaled(26)
+    readonly property real titleLine: scaledLine(26)
     readonly property int titleLg: scaled(22)
-    readonly property int titleLgLine: scaled(28)
+    readonly property real titleLgLine: scaledLine(28)
     readonly property int display: scaled(26)
-    readonly property int displayLine: scaled(32)
+    readonly property real displayLine: scaledLine(32)
     readonly property int mono: scaled(13)
-    readonly property int monoLine: scaled(18)
+    readonly property real monoLine: scaledLine(18)
+    // Wrapped technical lines (the sign-in Details box, §3.3): mono 13 at line height 1.5.
+    readonly property real monoWrapLine: scaledLine(19.5)
 
     readonly property int weightRegular: Font.Normal      // 400
     readonly property int weightMedium: Font.Medium       // 500
@@ -142,9 +172,11 @@ QtObject {
     readonly property int space16: 16
     readonly property int space18: 18
     readonly property int space20: 20
+    readonly property int space22: 22
     readonly property int space24: 24
     readonly property int space28: 28
     readonly property int space32: 32
+    readonly property int space36: 36
     readonly property int space40: 40
     readonly property int space48: 48
 
@@ -176,8 +208,46 @@ QtObject {
     readonly property int iconSm: 12
     readonly property int icon: 16
     readonly property int iconLg: 18
+    readonly property int iconInline: 13
+    readonly property int iconBack: 14
+    readonly property int iconDismiss: 10
     readonly property int avatarSm: 32
+    readonly property int avatarMd: 36
     readonly property int avatarLg: 38
+
+    // Buttons. Compact (inside a copy box) and small (in an account row) are 13/500.
+    readonly property int buttonCompactHeight: scaled(30)
+    readonly property int buttonCompactPadding: 12
+    readonly property int buttonCompactFont: scaled(13)
+    readonly property int buttonCompactWeight: Font.Medium
+    readonly property int buttonSmallHeight: scaled(32)
+    readonly property int buttonSmallPadding: 12
+    readonly property int buttonSmallFont: scaled(13)
+    readonly property int buttonSmallWeight: Font.Medium
+    readonly property int textButtonPadding: 8
+    readonly property int buttonPadding: 16
+    readonly property int controlToastClose: scaled(28)
+
+    readonly property int spinnerSize: 16
+    readonly property int spinnerStroke: 2
+    readonly property int gripWidth: 12
+    readonly property int gripHeight: 16
+
+    // Cards, dialogs and menus.
+    readonly property int signInCardWidth: 540
+    readonly property int signInCardMinHeight: 480
+    readonly property int settingsWidth: 880
+    readonly property int settingsHeight: 600
+    readonly property int dialogMargin: 24
+    readonly property int dialogHeaderHeight: 52
+    readonly property int settingsNavWidth: 200
+    readonly property int menuWidth: 230
+    readonly property int menuPadding: 6
+    readonly property int menuRowHeight: scaled(32)
+    readonly property int menuSeparatorMargin: 4
+    // Menu rows are 1 px apart (§3.10).
+    readonly property int menuGap: 1
+
     readonly property int unreadDot: 7
     readonly property int statusDot: 6
     readonly property int rowLineGap: 1
@@ -232,25 +302,53 @@ QtObject {
     readonly property int paletteTop: 72
     readonly property int paletteRows: 8
     readonly property int paletteRowHeight: scaled(36)
-    readonly property int toastHeight: 44
     readonly property int toastMinWidth: 320
-    readonly property int toastMaxWidth: 560
-    readonly property int toastBottom: 12
+    readonly property int toastMaxWidth: 720
+    readonly property int toastBottom: 24
+    readonly property int toastPaddingTop: 10
+    readonly property int toastPaddingRight: 10
+    readonly property int toastPaddingBottom: 10
+    readonly property int toastPaddingLeft: 16
+    readonly property int toastGap: 16
     readonly property int attachmentCardWidth: 280
     readonly property int composeAttachmentMinWidth: 240
     readonly property int composeAttachmentMaxWidth: 300
     readonly property int dateTileWidth: 46
     readonly property int appMarkSize: 56
-    readonly property int signInCardWidth: 540
+    readonly property int appMarkGlyph: 30
     readonly property int bodyMaxWidth: 600
     readonly property int toolbarLabelsMinWidth: 560
     readonly property int quoteBarWidth: 2
     readonly property int progressHeight: 3
 
+    // Insets: top, right, bottom, left.
+    readonly property int copyBoxPaddingTop: 10
+    readonly property int copyBoxPaddingRight: 10
+    readonly property int copyBoxPaddingBottom: 10
+    readonly property int copyBoxPaddingLeft: 14
+    // A copy-style box that holds an account or the consent message (§2.12, §3.3): 12 14.
+    readonly property int roomyBoxPaddingVertical: 12
+    readonly property int roomyBoxPaddingHorizontal: 14
+    readonly property int accountRowPaddingTop: 12
+    readonly property int accountRowPaddingRight: 10
+    readonly property int accountRowPaddingBottom: 12
+    readonly property int accountRowPaddingLeft: 8
+    readonly property int settingsContentPaddingTop: 22
+    readonly property int settingsContentPaddingRight: 28
+    readonly property int settingsContentPaddingBottom: 22
+    readonly property int settingsContentPaddingLeft: 28
+    readonly property int dialogHeaderPaddingTop: 0
+    readonly property int dialogHeaderPaddingRight: 10
+    readonly property int dialogHeaderPaddingBottom: 0
+    readonly property int dialogHeaderPaddingLeft: 20
+    // `kbd` hints: 11/500 `muted`, 1 px `border`, radius 4, padding 1 5 (as drawn in §3.10).
+    readonly property int kbdPaddingVertical: 1
+    readonly property int kbdPaddingHorizontal: 5
+
     // Times, in milliseconds.
     readonly property int tooltipDelay: 600
-    readonly property int toastDuration: 6000
-    readonly property int sentToastDuration: 3000
+    readonly property int toastDuration: 10000
+    readonly property int toastInfoDuration: 4000
     readonly property int copiedFeedback: 2000
     readonly property int searchDebounce: 150
     readonly property int bodyPlaceholderDelay: 300
@@ -274,4 +372,6 @@ QtObject {
     readonly property int fadeNormal: reduceMotion ? durationFast : durationNormal
     readonly property int moveNormal: reduceMotion ? 0 : durationNormal
     readonly property int moveSlow: reduceMotion ? 0 : durationSlow
+    // The sign-in spinner turns once a second, linearly (§2.8).
+    readonly property int spinnerTurn: 1000
 }

@@ -1,0 +1,188 @@
+//! Opening the database: the file, the connection's settings, and the schema.
+
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, ErrorCode, MAIN_DB, OpenFlags};
+use tracing::{debug, warn};
+
+use crate::schema;
+use crate::{StoreError, files};
+
+/// How long a statement waits for another process's lock before it fails with
+/// [`StoreError::Busy`]. Writes are short; five seconds only passes when something is wrong.
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Opens (creating if needed) the database in `directory` and brings its schema to the version
+/// of `migrations`.
+///
+/// Settings, every connection:
+/// - WAL journal: readers never wait for the writer, and a write is one append to the log;
+/// - `synchronous = NORMAL`: in WAL mode this never corrupts the database; a power cut may lose
+///   the last transactions, which the next sync fetches again. The account writes that go with a
+///   keyring write (adding, marking or unmarking a removal, deleting) run with `FULL` instead, so
+///   a power cut cannot separate the two;
+/// - foreign keys enforced (SQLite leaves them off by default);
+/// - a busy timeout ([`BUSY_TIMEOUT`]);
+/// - SQLite's defensive mode and an untrusted schema: the database cannot be damaged through SQL
+///   and functions in the schema cannot run with side effects.
+pub(crate) fn open(
+    directory: &Path,
+    migrations: &[&str],
+) -> Result<(Connection, PathBuf), StoreError> {
+    let path = files::prepare(directory)?;
+    // Never the path: it names the user's home folder.
+    debug!("opening the mail database");
+    let sqlite = |error| StoreError::from_sqlite(&path, error);
+
+    // No URI parsing (a path is a path), no SQLite mutexes (the connection has one thread), and
+    // no symbolic link for the database (`files::prepare` refused one; this keeps SQLite from
+    // following one put there since).
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut connection = Connection::open_with_flags(&path, flags).map_err(sqlite)?;
+    if connection.is_readonly(MAIN_DB).map_err(sqlite)? {
+        return Err(StoreError::ReadOnly {
+            source: "SQLite could open the database only for reading".into(),
+            path,
+        });
+    }
+    connection.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(sqlite)?;
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(sqlite)?;
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .map_err(sqlite)?;
+
+    // Whose file is it? Asked before anything is written, so a file that is not ours, or is
+    // newer than this build, is left exactly as it was. The header is read in one read
+    // transaction, so another process creating the database at the same moment is seen either
+    // before or after its first migration, never half-way (its mark without its version).
+    let latest = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
+    {
+        let snapshot = connection.transaction().map_err(sqlite)?;
+        schema::recognise(&snapshot, &path, latest)?;
+        snapshot.rollback().map_err(sqlite)?;
+    }
+
+    let mode = switch_to_wal(&connection).map_err(sqlite)?;
+    if !is_wal(&mode) {
+        // Some file systems (a few network ones) cannot share the WAL index. The rollback journal
+        // SQLite keeps instead is just as safe, only slower; refusing to start would help nobody.
+        warn!(mode = %mode, "the mail database cannot use a write-ahead log here");
+    }
+    connection
+        .pragma_update(None, "synchronous", "NORMAL")
+        .map_err(sqlite)?;
+
+    let version = schema::migrate(&mut connection, &path, migrations)?;
+    debug!(version, "the mail database is open");
+    Ok((connection, path))
+}
+
+/// How long to wait before asking again for the lock the switch to WAL needs.
+const WAL_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Puts the database in WAL mode (a lasting property of the file) and returns the mode SQLite
+/// reports.
+///
+/// Switching a new database to WAL needs an exclusive lock, and SQLite answers "busy" at once
+/// rather than calling the busy handler while another connection reads it, which happens when
+/// two processes create the database at the same moment. So the switch is retried here, for as
+/// long as the busy timeout allows. A database already in WAL mode needs no lock.
+fn switch_to_wal(connection: &Connection) -> rusqlite::Result<String> {
+    let started = Instant::now();
+    loop {
+        match connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0)) {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && started.elapsed() < BUSY_TIMEOUT =>
+            {
+                thread::sleep(WAL_RETRY_INTERVAL);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether SQLite answered a request for WAL mode with WAL mode.
+fn is_wal(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("wal")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_wal_is_wal() {
+        assert!(is_wal("wal"));
+        assert!(is_wal("WAL"));
+        assert!(!is_wal("delete"));
+        assert!(!is_wal("memory"));
+        assert!(!is_wal(""));
+    }
+
+    #[test]
+    fn a_new_database_has_every_setting() {
+        let directory = tempfile::tempdir().unwrap();
+        let (connection, path) = open(directory.path(), schema::MIGRATIONS).unwrap();
+        assert_eq!(path, directory.path().join("mail.db"));
+        let text = |pragma: &str| -> String {
+            connection
+                .pragma_query_value(None, pragma, |row| row.get::<_, rusqlite::types::Value>(0))
+                .map(|value| format!("{value:?}"))
+                .unwrap()
+        };
+        assert_eq!(text("journal_mode"), "Text(\"wal\")");
+        // NORMAL is 1.
+        assert_eq!(text("synchronous"), "Integer(1)");
+        assert_eq!(text("foreign_keys"), "Integer(1)");
+        assert_eq!(text("busy_timeout"), "Integer(5000)");
+        assert_eq!(text("trusted_schema"), "Integer(0)");
+        assert_eq!(
+            text("user_version"),
+            format!("Integer({})", schema::SCHEMA_VERSION)
+        );
+        assert!(
+            connection
+                .db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
+                .unwrap()
+        );
+        // Defensive mode refuses what could corrupt the file: the schema stays as it was.
+        let count = || -> i64 {
+            connection
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+                .unwrap()
+        };
+        let before = count();
+        assert!(before > 0);
+        let refused = connection
+            .execute_batch("PRAGMA writable_schema = ON; DELETE FROM sqlite_schema;")
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("may not be modified"),
+            "{refused}"
+        );
+        assert_eq!(count(), before);
+    }
+
+    #[test]
+    fn a_wal_database_from_before_stays_wal_and_settings_reapply() {
+        let directory = tempfile::tempdir().unwrap();
+        drop(open(directory.path(), schema::MIGRATIONS).unwrap());
+        let (connection, _) = open(directory.path(), schema::MIGRATIONS).unwrap();
+        let foreign_keys: i64 = connection
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+    }
+}

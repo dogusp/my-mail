@@ -146,6 +146,58 @@ fn a_second_signal_ends_the_process_with_128_plus_its_number() {
     assert!(took < OUTLIVE, "ended at once: {took:?}");
 }
 
+/// Two signals pending together (the process was stopped while both came) are handled at the
+/// same moment, possibly on two threads: whichever is second still ends the process. Repeated,
+/// because which thread handles which signal is up to the kernel.
+#[test]
+fn two_signals_at_the_same_moment_still_end_the_process() {
+    const TEST: &str = "two_signals_at_the_same_moment_still_end_the_process";
+    if is_child(TEST) {
+        let (_core, _events) = with_signals(Duration::from_secs(30));
+        report("ready");
+        std::thread::sleep(OUTLIVE);
+        report("still alive after two signals");
+        return;
+    }
+    for round in 0..20 {
+        let mut child = Process::new(std::env::current_exe().expect("the test binary has a path"))
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, TEST)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the test binary runs again");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped"));
+        let mut line = String::new();
+        while !line.contains("ready") {
+            line.clear();
+            let read =
+                std::io::BufRead::read_line(&mut stdout, &mut line).expect("the child's output");
+            assert_ne!(
+                read, 0,
+                "round {round}: the child ended before it was ready"
+            );
+        }
+        let pid = child.id().to_string();
+        let sent = Process::new("sh")
+            .args([
+                "-c",
+                "kill -s STOP \"$1\" && kill -s TERM \"$1\" && kill -s INT \"$1\" && kill -s CONT \"$1\"",
+                "sh",
+                &pid,
+            ])
+            .status()
+            .expect("sh runs");
+        assert!(sent.success(), "round {round}: the signals were not sent");
+        let status = child.wait().expect("the child ends");
+        assert!(
+            matches!(status.code(), Some(130 | 143)),
+            "round {round}: two signals must end the process with 128 + the second's number, \
+             not {status}"
+        );
+    }
+}
+
 #[test]
 fn a_quit_that_takes_longer_than_the_grace_period_ends_the_process() {
     const TEST: &str = "a_quit_that_takes_longer_than_the_grace_period_ends_the_process";

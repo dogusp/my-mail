@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
-use my_mail_core::{AppearanceSource, Core, CoreConfig, CoreError};
+use my_mail_core::{AccountsConfig, AppearanceSource, Core, CoreConfig, CoreError};
 
 use crate::bridge::engine_policy::ffi as engine_policy;
 use crate::cli::{Invocation, Options};
@@ -90,6 +90,11 @@ enum RunError {
     CoreShutdown(#[source] CoreError),
     #[error("the event thread panicked")]
     EventThreadPanicked,
+    /// Only in builds with `test-endpoints`: the fake identity platform's address is unusable.
+    /// The app stops rather than sign in against Microsoft in a test.
+    #[cfg(feature = "test-endpoints")]
+    #[error("{TEST_PLATFORM_VAR} is not a usable address")]
+    TestPlatform,
 }
 
 /// Runs the application with the process's arguments and environment, and returns its exit code.
@@ -143,28 +148,45 @@ fn log_error(error: &dyn std::error::Error) {
     tracing::error!("{text}");
 }
 
-/// Logs go to standard error; `MY_MAIL_DEBUG=1` shows debug messages. A subscriber that is
-/// already installed (a test that runs `run` twice) is kept.
+/// Logs go to standard error; `MY_MAIL_DEBUG=1` shows my-mail's own debug messages (the
+/// `my_mail*` targets) and only warnings from every other library, whose debug output could carry
+/// what my-mail never logs (request bodies, headers). A subscriber that is already installed (a
+/// test that runs `run` twice) is kept.
 ///
 /// A log line that cannot be written is dropped silently: with `log_internal_errors` on,
 /// `tracing-subscriber` reports the failure with `eprintln!`, which panics when standard error is
 /// a pipe nobody reads any more, and the panic would take down whatever task was logging (the
 /// core's signal listener, so the app ignored SIGTERM).
 fn init_logging() {
-    let level = if std::env::var_os("MY_MAIL_DEBUG").is_some_and(|value| value == "1") {
-        tracing::Level::DEBUG
-    } else {
-        tracing::Level::INFO
-    };
-    let installed = tracing_subscriber::fmt()
-        .with_max_level(level)
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let debug = std::env::var_os("MY_MAIL_DEBUG").is_some_and(|value| value == "1");
+    let layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .with_target(false)
-        .log_internal_errors(false)
+        .log_internal_errors(false);
+    let installed = tracing_subscriber::registry()
+        .with(layer)
+        .with(log_filter(debug))
         .try_init();
     if installed.is_err() {
         tracing::debug!("logging was already set up");
+    }
+}
+
+/// What is logged: everything from INFO up, or with `debug` my-mail's own DEBUG (every
+/// `my_mail*` crate: `my_mail`, `my_mail_core`, `my_mail_auth`, …) and WARN from anything else.
+fn log_filter(debug: bool) -> tracing_subscriber::filter::Targets {
+    use tracing::level_filters::LevelFilter;
+
+    if debug {
+        tracing_subscriber::filter::Targets::new()
+            .with_target("my_mail", LevelFilter::DEBUG)
+            .with_default(LevelFilter::WARN)
+    } else {
+        tracing_subscriber::filter::Targets::new().with_default(LevelFilter::INFO)
     }
 }
 
@@ -180,6 +202,7 @@ fn run_app(options: &Options) -> Result<(), RunError> {
         handle_signals: true,
         theme: options.theme,
         appearance: AppearanceSource::SessionBus,
+        accounts: Some(accounts_config()?),
         ..CoreConfig::default()
     };
     let (core, events) = Core::start(config).map_err(RunError::CoreStart)?;
@@ -205,6 +228,40 @@ fn run_app(options: &Options) -> Result<(), RunError> {
     qt_result?;
     shutdown.map_err(RunError::CoreShutdown)?;
     pumped.map_err(|_| RunError::EventThreadPanicked)
+}
+
+/// Where the accounts live: the user's data directory, keyring and browser, and Microsoft's
+/// identity platform. Builds with `test-endpoints` (the tests' only) take a fake platform from
+/// `MY_MAIL_TEST_IDENTITY_PLATFORM`, and stop when it is set but unusable.
+#[allow(clippy::unnecessary_wraps)] // fails only in builds with `test-endpoints`
+fn accounts_config() -> Result<AccountsConfig, RunError> {
+    let config = AccountsConfig::system();
+    #[cfg(feature = "test-endpoints")]
+    let config = test_platform(config, std::env::var_os(TEST_PLATFORM_VAR))?;
+    Ok(config)
+}
+
+/// The environment variable the tests name their fake identity platform in.
+#[cfg(feature = "test-endpoints")]
+pub const TEST_PLATFORM_VAR: &str = "MY_MAIL_TEST_IDENTITY_PLATFORM";
+
+/// `config` with the fake platform at `base`; unchanged without `base`. An address that is set
+/// but unusable is an error: a test never falls back to Microsoft.
+#[cfg(feature = "test-endpoints")]
+fn test_platform(
+    config: AccountsConfig,
+    base: Option<OsString>,
+) -> Result<AccountsConfig, RunError> {
+    let Some(base) = base else {
+        return Ok(config);
+    };
+    let platform = base
+        .to_str()
+        .and_then(|base| url::Url::parse(base).ok())
+        .and_then(|base| my_mail_core::IdentityPlatform::at(base).ok())
+        .ok_or(RunError::TestPlatform)?;
+    tracing::warn!("signing in against a test identity platform");
+    Ok(config.with_auth(my_mail_core::AuthConfig::default().with_platform(platform)))
 }
 
 /// Creates the Qt application, loads the window and runs the event loop until the window closes.
@@ -359,6 +416,72 @@ mod tests {
         let mut command = Command::new("true");
         launch.restore_for(&mut command);
         assert_eq!(platform_theme(&command), Variable::Removed, "not inherited");
+    }
+
+    #[test]
+    fn debug_shows_only_my_mails_own_debug_lines() {
+        use tracing::Level;
+        use tracing::level_filters::LevelFilter;
+
+        let debug = super::log_filter(true);
+        for ours in [
+            "my_mail",
+            "my_mail::bridge::sign_in",
+            "my_mail_core::accounts",
+            "my_mail_auth",
+        ] {
+            assert!(debug.would_enable(ours, &Level::DEBUG), "{ours}");
+        }
+        for theirs in ["reqwest::connect", "zbus::connection", "hyper_util", "oo7"] {
+            assert!(!debug.would_enable(theirs, &Level::INFO), "{theirs}");
+            assert!(debug.would_enable(theirs, &Level::WARN), "{theirs}");
+        }
+        assert_eq!(debug.default_level(), Some(LevelFilter::WARN));
+
+        let usual = super::log_filter(false);
+        assert!(!usual.would_enable("my_mail_core", &Level::DEBUG));
+        assert!(usual.would_enable("my_mail_core", &Level::INFO));
+        assert!(usual.would_enable("zbus", &Level::INFO));
+    }
+
+    #[test]
+    fn without_a_test_platform_the_config_is_kept() {
+        let config = super::test_platform(my_mail_core::AccountsConfig::system(), None);
+        assert!(config.is_ok());
+    }
+
+    #[test]
+    fn a_test_platform_on_loopback_is_taken() {
+        let config = super::test_platform(
+            my_mail_core::AccountsConfig::system(),
+            Some(OsString::from("http://127.0.0.1:9/")),
+        );
+        assert!(config.is_ok());
+    }
+
+    #[test]
+    fn an_unusable_test_platform_stops_the_app() {
+        for bad in [
+            "",
+            "not an address",
+            "http://example.com/",
+            "ftp://127.0.0.1/",
+        ] {
+            let config = super::test_platform(
+                my_mail_core::AccountsConfig::system(),
+                Some(OsString::from(bad)),
+            );
+            assert!(
+                matches!(config, Err(super::RunError::TestPlatform)),
+                "{bad:?} must not fall back to Microsoft"
+            );
+        }
+        // Not UTF-8.
+        let config = super::test_platform(
+            my_mail_core::AccountsConfig::system(),
+            Some(std::os::unix::ffi::OsStringExt::from_vec(vec![0xff, 0xfe])),
+        );
+        assert!(matches!(config, Err(super::RunError::TestPlatform)));
     }
 
     #[test]

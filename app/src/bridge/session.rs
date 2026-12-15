@@ -15,7 +15,8 @@ use cxx_qt_lib::QString;
 use my_mail_core::{Appearance, Command, Event};
 
 use super::engine_policy::ffi::platform_name;
-use super::session_view::SessionView;
+use super::hub;
+use super::session_view::{SessionView, screen};
 use crate::compositing;
 use crate::context;
 use crate::dispatch::Delivery;
@@ -39,6 +40,7 @@ pub mod qobject {
         #[qproperty(bool, ready, READ, NOTIFY)]
         #[qproperty(i32, account_count, READ, NOTIFY)]
         #[qproperty(bool, has_accounts, READ, NOTIFY)]
+        #[qproperty(QString, screen, READ, NOTIFY)]
         #[qproperty(bool, dark, READ, NOTIFY)]
         #[qproperty(bool, high_contrast, READ, NOTIFY)]
         #[qproperty(bool, reduce_motion, READ, NOTIFY)]
@@ -51,6 +53,13 @@ pub mod qobject {
         /// signal).
         #[qsignal]
         fn quit_requested(self: Pin<&mut Session>);
+
+        /// The window reports that the keyboard focus moved to the item named `item` (its
+        /// `objectName`, empty when it has none) of the type `kind`; logged at debug level, so
+        /// a keyboard path can be followed in the log (and the end-to-end tests wait on it).
+        /// Names only, never the item's text.
+        #[qinvokable]
+        fn focus_moved(self: &Session, item: &QString, kind: &QString);
     }
 
     impl cxx_qt::Threading for Session {}
@@ -67,6 +76,7 @@ pub struct SessionRust {
     ready: bool,
     account_count: i32,
     has_accounts: bool,
+    screen: QString,
     dark: bool,
     high_contrast: bool,
     reduce_motion: bool,
@@ -88,6 +98,7 @@ impl Default for SessionRust {
             ready: view.ready,
             account_count: view.account_count,
             has_accounts: view.has_accounts,
+            screen: QString::from(screen(&view, false)),
             dark: false,
             high_contrast: false,
             reduce_motion: false,
@@ -99,6 +110,12 @@ impl Default for SessionRust {
             view,
             x11: None,
         }
+    }
+}
+
+impl qobject::Session {
+    fn focus_moved(&self, item: &QString, kind: &QString) {
+        tracing::debug!(item = %item, kind = %kind, "focus moved");
     }
 }
 
@@ -125,6 +142,8 @@ impl cxx_qt::Initialize for qobject::Session {
             }
         }
 
+        hub::attach_session(thread.clone());
+
         let Some(context) = context::get() else {
             tracing::error!("Session created without an application context; it stays empty");
             return;
@@ -141,9 +160,12 @@ impl cxx_qt::Initialize for qobject::Session {
         }));
         self.as_mut().show_appearance(context.appearance.current());
 
-        // Ask for the current status rather than assuming it: the answer comes back as an event.
-        if let Err(error) = context.commands.send(Command::QueryStatus) {
-            tracing::warn!(%error, "could not ask the core for its status");
+        // Ask for the current status and list rather than assuming them: the answers come back
+        // as events, and the screen is decided once both have come.
+        for query in [Command::QueryStatus, Command::QueryAccounts] {
+            if let Err(error) = context.commands.send(query) {
+                tracing::warn!(%error, "could not ask the core for its status");
+            }
         }
     }
 }
@@ -152,7 +174,14 @@ impl qobject::Session {
     /// Applies one event from the core. Runs on Qt's thread.
     fn apply(self: Pin<&mut Self>, event: &Event) {
         match event {
-            Event::Status(status) => self.show(SessionView::from_status(status)),
+            Event::Status(status) => {
+                let next = self.view.with_status(status);
+                self.show(next);
+            }
+            Event::Accounts(list) => {
+                let next = self.view.with_accounts(list.len());
+                self.show(next);
+            }
             Event::QuitRequested(reason) => {
                 tracing::info!(
                     signal = reason.signal_name(),
@@ -196,10 +225,31 @@ impl qobject::Session {
         }
     }
 
+    /// Recomputes what the window shows: the core's status, and whether a removed account's
+    /// toast still shows (the accounts stay on screen until it has gone, DESIGN §3.10).
+    pub(crate) fn refresh_screen(mut self: Pin<&mut Self>) {
+        let next = screen(&self.view, hub::read(hub::Shared::holds_accounts));
+        hub::change(|shared| {
+            shared.shown(next == "accounts");
+            false
+        });
+        if self.screen.to_string() != next {
+            tracing::debug!(screen = next, "screen shown");
+            self.as_mut().rust_mut().screen = QString::from(next);
+            self.as_mut().screen_changed();
+        }
+    }
+
     /// Copies `next` into the properties and notifies only those that changed.
     fn show(mut self: Pin<&mut Self>, next: SessionView) {
         let changes = self.view.changes_to(&next);
         if !changes.any() {
+            // The list's first arrival changes no property when it is empty, but it decides the
+            // screen.
+            if next.accounts_known != self.view.accounts_known {
+                self.as_mut().rust_mut().view = next;
+                self.refresh_screen();
+            }
             return;
         }
         tracing::debug!(
@@ -227,5 +277,6 @@ impl qobject::Session {
         if changes.has_accounts {
             self.as_mut().has_accounts_changed();
         }
+        self.refresh_screen();
     }
 }

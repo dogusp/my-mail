@@ -4,22 +4,25 @@
 
 | Tool | Version | Where from |
 | --- | --- | --- |
-| Rust | latest stable, edition 2024 (pinned by `rust-toolchain.toml`); at least 1.90 (`rust-version`) | `rustup` (https://rustup.rs) |
+| Rust | latest stable, edition 2024 (pinned by `rust-toolchain.toml`); at least 1.95 (`rust-version`) | `rustup` (https://rustup.rs) |
 | Qt | 6.12 or newer: Qt Quick, Qt Quick Controls, Qt Quick Test, Qt SVG, Qt Network (Qt WebEngine from M3) | the distribution's packages (below) |
 | D-Bus daemon | any | the distribution's packages; the tests start a private bus with `dbus-daemon` |
+| GNOME Keyring | any | the distribution's packages; the keyring tests start `gnome-keyring-daemon` on that private bus (the app itself works with any Secret Service) |
+| An X server for tests | `Xvfb`, or `kwin_wayland` and `Xwayland` | the distribution's packages; the end-to-end accounts test (`app/tests/accounts.rs`) starts its own, never the desktop's display; without either it is skipped (and fails in CI) |
 | C++ compiler | GCC or Clang | the distribution's packages |
 | Flatpak tooling | `flatpak-builder` | for packaging |
 
 Linux is the only platform (2026-12-15); there is nothing to set up for Windows or macOS.
 
 Qt 6.12 is the version the project is built and tested with; older versions are not tested.
-Rust 1.90 is the minimum because from 1.90 on the toolchain links x86_64 Linux binaries with its
-bundled `rust-lld` (below), and `zbus` needs 1.89.
+Rust 1.95 is the minimum because `oo7` 0.7, the Secret Service client of `crates/auth`, needs it
+(every `oo7` release on zbus 6 does); from 1.90 on the toolchain also links x86_64 Linux binaries
+with its bundled `rust-lld` (below).
 
 Fedora packages:
 
 ```bash
-sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg gcc-c++ dbus-daemon
+sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg gcc-c++ dbus-daemon gnome-keyring
 ```
 
 `qt6-qtdeclarative-devel` also gives `qmltestrunner` and `qmllint`, which the tests run;
@@ -111,9 +114,13 @@ cargo test --workspace
 | Test | What it runs |
 | --- | --- |
 | `crates/core` unit and `tests/lifecycle.rs`, `tests/signals.rs` | the core's start, commands, events, shutdown (pending work, timeouts, a failing driver) and signals |
+| `crates/core` unit tests under `src/accounts/tests/` | the account manager: every sign-in state and failure, adding, signing in again, moving, removing with Undo, finishing removals at start and quit (and quitting within 3 s when the keyring never answers), the token services, overlapping work (a refresh racing a new sign-in, a removal during its own sign-in, an account added back while its removal fails), state 6's retry when the network comes back (`offline.rs`, the network monitor as a channel the test sets); a fake identity platform (`wiremock`, which a test can take offline and bring back), a keyring in memory and the real store in a temporary folder, each failing where a test says; property tests of any sequence of moves, removals and Undos, and of sign-ins mixed with them (new, back in the Undo window, replaced, already here, cancelled while saved), against a model |
+| `crates/core` unit tests in `src/accounts/network.rs` | the `NetworkMonitor` portal: a fake portal on a private `dbus-daemon` read, followed, old (availability only), absent, and gone with its bus |
+| `crates/core/tests/accounts.rs` | accounts through a whole core: `gnome-keyring-daemon` and fake `OpenURI` and `NetworkMonitor` portals on a private `dbus-daemon`, a fake identity platform, the store in the test's folder; a crash in the Undo window (a child process that aborts) finished at the next start; a sign-in offline started again when the network monitor says the network is back. Needs the `dbus-daemon` and `gnome-keyring` packages |
 | `crates/core/tests/start_failures.rs` | starting the core with no file descriptors or no threads left (child processes limited with `prlimit`): a `CoreError::Runtime`, never a panic |
 | `app` unit tests | the command line, the event dispatcher, the bridge's view of the core's status |
 | `app/tests/qml.rs` | `qmltestrunner` on `app/qml/tests/` with `QT_QPA_PLATFORM=offscreen`, and `qmllint` on the module. **Any QML warning fails it.** |
+| `app/tests/accounts.rs` | the built binary (with the `test-endpoints` feature) end to end, typed on with the keyboard only (XTEST) on an X server of its own (`Xvfb`, or a rootful `Xwayland` inside `kwin_wayland --virtual`): `gnome-keyring-daemon` and a fake `OpenURI` portal (it plays the browser) on a private `dbus-daemon`, a fake identity platform, `XDG_DATA_HOME` and `HOME` in the test's folder. A full sign-in from first start (the portal gets `x11:<window>`), adding the same account again, Cancel (the loopback listener closes), a locked keyring then Continue, Delete then Undo, Delete then the toast's time running out (the row and the keyring item are deleted), and a restart keeping the list and its order. It follows the app's debug log (`sign-in shown`, `accounts shown`, `focus moved`, …) and reads the keyring and the database directly |
 | `app/tests/app.rs` | the built binary, offscreen: it opens without a single Qt or QML warning, shows the core's status, and exits 0 on `SIGTERM` and `SIGINT` (also during start-up and twice); `--help`, `--version`, bad `--theme`, Qt's own options, output to a full device, a core that cannot start |
 
 Property tests (`proptest`) run inside these with 256 cases each; `PROPTEST_CASES=10000 cargo test
@@ -141,6 +148,52 @@ QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 \
   -import target/tmp/qml-test-imports -input app/qml/tests/tst_Button.qml
 ```
 
+## Live tests
+
+Live tests talk to the real Microsoft identity platform and Microsoft Graph. They are
+`#[ignore]`d, run only with `MY_MAIL_LIVE=1`, and never run in public CI (the `testing` skill).
+They use the **test accounts only**: a Microsoft 365 work mailbox and an Outlook.com personal one,
+created for testing. A provider feature is done only after its live test passed here.
+
+**1. Sign the test accounts in, once.** Each run signs one account in with my-mail's own
+registration and keeps its refresh token in your keyring as a *live-test credential*:
+
+```bash
+cargo run -p my-mail-auth --example live-sign-in -- work
+cargo run -p my-mail-auth --example live-sign-in -- personal
+```
+
+It opens Microsoft's sign-in page through the OpenURI portal (or prints the address to open
+yourself), waits until the browser comes back (Ctrl+C stops it), refuses a personal account for
+`work` and a work account for `personal`, and stores the token as "my-mail live test: work" (or
+`personal`). A slot holds one credential: signing it in again replaces what it held. Those items carry their own attributes (`xdg:schema` =
+`io.github.dogusp.MyMail.LiveTestCredential`, `purpose` = `live-test`, `slot` = `work` or
+`personal`), which never match a real account's, so the app never picks up a test account and the
+tests never pick up a real one. The credentials stay valid as long as the tests run now and then:
+each run saves the refresh token Microsoft rotates. After about 90 days unused, or when Microsoft
+asks for it, run `live-sign-in` again. To remove one, delete its item in your password manager
+(Seahorse, KeePassXC or KWallet).
+
+**2. Run them.**
+
+```bash
+MY_MAIL_LIVE=1 cargo test --workspace -- --ignored
+MY_MAIL_LIVE=1 cargo test -p my-mail-auth --test live -- --ignored    # sign-in only
+MY_MAIL_LIVE=1 cargo test -p my-mail-core --lib live -- --ignored      # the core's accounts only
+```
+
+| Test | Needs | Checks |
+| --- | --- | --- |
+| `live_our_registration_is_known_for_work_and_personal_accounts` | the internet | Microsoft knows `OUR_CLIENT_ID` for work and personal accounts (the device-code endpoint; a made-up id is the control) |
+| `live_a_refused_refresh_has_microsofts_error_shape` | the internet | a refused refresh comes back as `invalid_grant` with codes, trace and correlation ids, read as "sign in again" |
+| `live_refresh_work`, `live_refresh_personal` | `live-sign-in work` / `personal` | the refresh, the access token on Graph (`/me`), the cached token reused, the rotated refresh token saved back, and the *old* refresh token still accepted after the rotation (what keeps an account signed in when a save fails) |
+| `live_core_refresh_work`, `live_core_refresh_personal` | `live-sign-in work` / `personal` | the core's account manager over a temporary database holding the slot's account: its token service refreshes once for four callers, the token works on Graph (`/me`), and the rotated refresh token is saved back to the slot |
+| `live_core_a_refused_refresh_token_needs_a_new_sign_in` | the internet | Microsoft's real refusal of an unknown refresh token marks the account "needs sign-in again" and the list says so |
+
+A test whose credential is missing fails with "no work live-test credential: run `cargo run -p
+my-mail-auth --example live-sign-in -- work` first". Nothing the live tests or `live-sign-in` print
+names an account or holds a token; no account detail is ever written to a file in the repository.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on every push and pull request to `main`, every Monday (so that a new
@@ -150,8 +203,8 @@ A newer push cancels the run it supersedes. CI must be green; a red CI is fixed 
 | Job | Where | Runs |
 | --- | --- | --- |
 | Format, licences and advisories | Ubuntu 24.04 | `cargo fmt --all --check`; `cargo deny check` (cargo-deny 0.22.3, checksum-verified); `packaging/flatpak/update-cargo-sources.sh --check` |
-| Clippy and tests | a `fedora:45` container (Qt 6.12, as on the development machine) | the packages from "Tools" plus Xvfb, then `cargo clippy --workspace --all-targets --locked -- -D warnings` and `xvfb-run -a cargo test --workspace --locked` |
-| Flatpak | Flathub's `flatpak-github-actions` image (freedesktop 26.08) | validates the desktop file and the AppStream metadata, builds the Flatpak, uploads the bundle (`my-mail-x86_64.flatpak`, kept 90 days) |
+| Clippy and tests | a `fedora:45` container (Qt 6.12, as on the development machine) | the packages from "Tools" plus Xvfb, then `cargo clippy --workspace --all-targets --locked -- -D warnings` and `xvfb-run -a cargo test --workspace --locked`; then `packaging/check-release-binary.sh` on the test build `target/debug/my-mail`, which must fail it with status 1 (see "Flatpak", "The release binary has no test hooks") |
+| Flatpak | Flathub's `flatpak-github-actions` image (freedesktop 26.08) | validates the desktop file and the AppStream metadata, builds the Flatpak (reusing the builder cache of earlier runs, except for a tag: a release is built from scratch), uploads the bundle (`my-mail-x86_64.flatpak`, kept 90 days), then checks the built binary and the one inside the bundle for test hooks |
 
 The tests run as an unprivileged user in the container, not as root: `prlimit --nproc` does nothing
 for root, so the "no threads left" tests would fail there. They run under Xvfb because the live X11
@@ -174,8 +227,8 @@ copy of the working tree (from the repository root):
 ```bash
 podman run --rm -v "$PWD":/src:ro,z registry.fedoraproject.org/fedora:45 bash -euc '
   dnf -y -q --setopt=install_weak_deps=False install qt6-qtbase-devel qt6-qtdeclarative-devel \
-    qt6-qtsvg gcc-c++ dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth tar util-linux shadow-utils \
-    rustup
+    qt6-qtsvg gcc-c++ dbus-daemon gnome-keyring xorg-x11-server-Xvfb xorg-x11-xauth tar util-linux \
+    shadow-utils rustup
   useradd --create-home --uid 1001 ci
   mkdir /home/ci/src
   tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /home/ci/src -xf -
@@ -217,6 +270,11 @@ flatpak-builder --user --install --install-deps-from=flathub --force-clean \
 flatpak run io.github.dogusp.MyMail
 ```
 
+`flatpak run` does not pass signals on to the sandbox: `timeout 10 flatpak run …` ends the
+sandbox's launcher and leaves the window open. To see the clean shutdown, signal the app
+itself: `pkill -TERM -x my-mail`. On X11 inside a Wayland session the sandbox has no X11 socket
+(`fallback-x11`); to try X11 there, add `--socket=x11 --env=QT_QPA_PLATFORM=xcb` to `flatpak run`.
+
 The build is offline: Cargo gets every crate from `packaging/flatpak/cargo-sources.json`, generated
 from `Cargo.lock`. **Every change to `Cargo.lock` regenerates it in the same commit** (CI fails
 otherwise):
@@ -226,8 +284,41 @@ packaging/flatpak/update-cargo-sources.sh          # rewrite it
 packaging/flatpak/update-cargo-sources.sh --check  # what CI runs
 ```
 
-The script fetches `flatpak-cargo-generator.py` from flatpak-builder-tools at a pinned commit,
-checks its SHA-256 and runs it in a throwaway Python virtual environment.
+The script fetches `flatpak-cargo-generator.py` from flatpak-builder-tools at a pinned commit and
+checks its SHA-256. Its Python packages come only from
+`packaging/flatpak/cargo-generator-requirements.txt`, every one (dependencies included) pinned with
+its hashes and installed with `pip --require-hashes --no-deps` into a throwaway virtual environment.
+The generator then runs with the network cut off (a Python audit hook refuses every name lookup
+and connection): `Cargo.lock` already has every crate's checksum. To update those packages, edit
+`cargo-generator-requirements.in` and recompile the lock with the command written at its top
+(`uv pip compile --universal --generate-hashes …`).
+
+**The release binary has no test hooks.** Test builds of the app are built with the
+`test-endpoints` feature, which the app's own dev-dependencies turn on, so every `cargo test` and
+`cargo build --all-targets` binary has it. Such a binary reads test-only settings from the
+environment (`MY_MAIL_TEST_IDENTITY_PLATFORM`, a fake identity platform and sign-in address), and a
+release must never ship one. `cargo build --release -p my-mail`, which the manifest runs, does not
+enable the feature, and `packaging/check-release-binary.sh` proves it on the binary itself: it exits
+0 when the binary is clean, 1 when it contains a test hook, and 2 when the path is missing, empty,
+unreadable or not an ELF file, so a wrong path never passes. It runs three times:
+
+- in the manifest, on `target/release/my-mail` before it is installed: a test build fails the
+  Flatpak build;
+- in CI's Flatpak job, on the build directory's `files/bin/my-mail` and on the binary inside the
+  bundle (installed with `--no-deps` into a throwaway `FLATPAK_USER_DIR`), the very bundle the
+  release workflow attaches; the release is drafted only after that job passed;
+- in CI's tests job, on the test build `target/debug/my-mail`, where it must return 1: if a hook is
+  renamed without updating the script's `FORBIDDEN` list, this turns CI red instead of letting the
+  guard pass everything.
+
+A new test-only environment variable is added to `FORBIDDEN` in the same commit. To check by hand:
+
+```bash
+cargo build -p my-mail --release
+packaging/check-release-binary.sh target/release/my-mail   # "has no test hooks", status 0
+cargo test -p my-mail --no-run
+packaging/check-release-binary.sh target/debug/my-mail     # "contains the test hook", status 1
+```
 
 Validate the metadata after editing it:
 
@@ -241,10 +332,13 @@ appstreamcli validate --explain packaging/flatpak/io.github.dogusp.MyMail.metain
 (X11 shared memory), `--device=dri` (the GPU, for Qt Quick) and `--share=network` (Microsoft Graph
 and the sign-in's loopback redirect). Nothing else: the light/dark and accessibility settings,
 notifications, the file chooser, opening links and the keyring all go through portals, which need no
-permission. A new permission needs a reason in the manifest and in the commit message.
+permission. The KDE runtime hands every app KDE's settings file (`kdeglobals`) and three KDE
+session-bus names; my-mail uses none of them, and the manifest takes them away again. A new
+permission needs a reason in the manifest and in the commit message.
 
 The metadata's licence is `GPL-3.0-or-later AND Ubuntu-font-1.0`: the binary contains the Ubuntu
-Sans fonts. Both licence texts are installed to `/app/share/licenses/io.github.dogusp.MyMail/`.
+Sans fonts. Both licence texts are installed under `/app/share/licenses/io.github.dogusp.MyMail/`:
+`UBUNTU-FONT-LICENCE.txt`, and `my-mail/LICENSE`, which flatpak-builder installs by itself.
 
 ## Releases
 

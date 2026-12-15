@@ -9,11 +9,13 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::accounts::{self, AccountsConfig};
 use crate::appearance::{self, Appearance, AppearanceReader, AppearanceSource, Publisher};
 use crate::command::CommandSender;
-use crate::driver::{self, Handler, MailCore};
+use crate::driver::{self, AccountsLink, Handler, MailCore};
 use crate::event::{EventSink, Events};
 use crate::signals::SignalGuard;
+use crate::status::StatusCell;
 use crate::{CoreError, ThemePreference};
 
 /// The most worker threads a core may have. Mail needs a few; more than this is a mistake in the
@@ -21,7 +23,7 @@ use crate::{CoreError, ThemePreference};
 pub const MAX_WORKER_THREADS: usize = 64;
 
 /// How the core runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CoreConfig {
     /// Threads of the core's Tokio runtime: 1 to [`MAX_WORKER_THREADS`].
     pub worker_threads: usize,
@@ -43,6 +45,10 @@ pub struct CoreConfig {
     /// defaults; the reading continues, and a later answer arrives as an
     /// [`Event::Appearance`](crate::Event::Appearance). Zero does not wait.
     pub appearance_wait: Duration,
+    /// Where accounts are kept and how they sign in; `None` runs the core without accounts (the
+    /// list is empty and account commands are ignored), as the tests of other parts do. The
+    /// application uses [`AccountsConfig::system`].
+    pub accounts: Option<AccountsConfig>,
 }
 
 impl Default for CoreConfig {
@@ -60,6 +66,7 @@ impl Default for CoreConfig {
             // A running portal answers in a few milliseconds; this only bounds a hung one, and
             // keeps the window's first frame from waiting for it noticeably.
             appearance_wait: Duration::from_millis(300),
+            accounts: None,
         }
     }
 }
@@ -120,14 +127,47 @@ impl Core {
     /// - [`CoreError::Runtime`] when the runtime cannot be built (no threads or no file descriptors
     ///   left);
     /// - [`CoreError::Signals`] when `handle_signals` is set and the handlers cannot be installed
-    ///   (or another core of the process has them).
+    ///   (or another core of the process has them);
+    /// - [`CoreError::Accounts`] when `accounts` is set and the mail database cannot be opened.
+    ///
+    /// With `accounts`, the second event is the [`Event::Accounts`](crate::Event::Accounts) list,
+    /// and removals left pending by an earlier run (its Undo window, or a crash) are finished in
+    /// the background.
     pub fn start(config: CoreConfig) -> Result<(Self, Events), CoreError> {
-        Self::start_with(config, MailCore::default())
+        Self::start_inner(config, |runtime, accounts, events| match accounts {
+            None => Ok(MailCore::default()),
+            Some(accounts) => {
+                let status = StatusCell::default();
+                let opened = on_runtime(
+                    runtime,
+                    accounts::open(accounts, events.clone(), status.clone()),
+                )
+                .map_err(CoreError::Accounts)?;
+                Ok(MailCore::with_accounts(
+                    status,
+                    AccountsLink {
+                        inputs: opened.inputs,
+                        initial: opened.initial,
+                        run: Some(opened.run),
+                    },
+                ))
+            }
+        })
     }
 
+    /// Starts a core around a handler made in advance (the tests' handlers).
+    #[cfg(test)]
     pub(crate) fn start_with<H: Handler>(
         config: CoreConfig,
         handler: H,
+    ) -> Result<(Self, Events), CoreError> {
+        Self::start_inner(config, |_, _, _| Ok(handler))
+    }
+
+    /// Starts a core whose handler `make` builds on the core's runtime, with its event sink.
+    pub(crate) fn start_inner<H: Handler>(
+        mut config: CoreConfig,
+        make: impl FnOnce(&Runtime, Option<AccountsConfig>, &EventSink) -> Result<H, CoreError>,
     ) -> Result<(Self, Events), CoreError> {
         config.validate()?;
         let runtime = build_runtime(config.worker_threads)?;
@@ -135,16 +175,28 @@ impl Core {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let events = EventSink::new(event_tx);
+        let mut handler = match make(&runtime, config.accounts.take(), &events) {
+            Ok(handler) => handler,
+            Err(error) => {
+                discard(runtime);
+                return Err(error);
+            }
+        };
         // The handler starts first, before the signal handlers and the appearance reader exist,
-        // so its first event comes before anything they send.
-        let mut handler = handler;
+        // so its first events come before anything they send.
         handler.started(&events);
+        if let Some(background) = handler.background() {
+            runtime.spawn(background);
+        }
 
         let signals = if config.handle_signals {
-            Some(
-                SignalGuard::install(&runtime, events.clone(), config.quit_grace)
-                    .map_err(CoreError::Signals)?,
-            )
+            match SignalGuard::install(&runtime, events.clone(), config.quit_grace) {
+                Ok(signals) => Some(signals),
+                Err(error) => {
+                    discard(runtime);
+                    return Err(CoreError::Signals(error));
+                }
+            }
         } else {
             None
         };
@@ -244,6 +296,37 @@ impl Core {
         if let Some(signals) = &self.signals {
             signals.stopped();
         }
+    }
+}
+
+/// Runs `future` on the core's runtime and waits for it, also when the caller is itself inside
+/// an async runtime (where blocking its own thread on another runtime is not allowed): then a
+/// short-lived thread waits instead.
+fn on_runtime<F>(runtime: &Runtime, future: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    if Handle::try_current().is_err() {
+        return runtime.block_on(future);
+    }
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| runtime.block_on(future));
+        match waiter.join() {
+            Ok(output) => output,
+            // The future panicked: carry the panic on, as `block_on` would have.
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    })
+}
+
+/// Drops a runtime that will not be used, without blocking an async caller (dropping a runtime
+/// waits for its threads, which an async context does not allow).
+fn discard(runtime: Runtime) {
+    if Handle::try_current().is_ok() {
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
     }
 }
 

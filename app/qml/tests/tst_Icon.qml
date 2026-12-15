@@ -29,6 +29,17 @@ TestCase {
 
     function test_every_icon_file_loads_data() {
         return [
+            { tag: "check", glyph: "check" },
+            { tag: "chevron-down", glyph: "chevron-down" },
+            { tag: "chevron-left", glyph: "chevron-left" },
+            { tag: "chevron-right", glyph: "chevron-right" },
+            { tag: "error", glyph: "error" },
+            { tag: "grip", glyph: "grip" },
+            { tag: "info", glyph: "info" },
+            { tag: "lock", glyph: "lock" },
+            { tag: "more", glyph: "more" },
+            { tag: "offline", glyph: "offline" },
+            { tag: "warning", glyph: "warning" },
             { tag: "mail", glyph: "mail" },
             { tag: "window-close", glyph: "window-close" },
             { tag: "window-maximize", glyph: "window-maximize" },
@@ -56,6 +67,16 @@ TestCase {
         compare(icon.width, 12)
         compare(icon.sourceSize.height, 12)
         verify(Qt.colorEqual(icon.color, Theme.text))
+    }
+
+    // The drag grip is the one glyph that is not square (DESIGN §3.10: 12 × 16).
+    function test_a_glyph_that_is_not_square() {
+        const icon = makeIcon({ glyph: "grip", glyphWidth: Theme.gripWidth, glyphHeight: Theme.gripHeight })
+        tryCompare(icon, "status", Image.Ready)
+        compare(icon.width, Theme.gripWidth)
+        compare(icon.height, Theme.gripHeight)
+        compare(icon.sourceSize.width, Theme.gripWidth)
+        compare(icon.sourceSize.height, Theme.gripHeight)
     }
 
     function test_no_glyph_loads_nothing() {
@@ -96,7 +117,7 @@ TestCase {
 
     function test_every_shipped_icon_is_known() {
         const icon = makeIcon()
-        compare(icon.shipped.length, 5)
+        compare(icon.shipped.length, 16)
         for (const name of icon.shipped) {
             icon.glyph = name
             verify(icon.known, name)

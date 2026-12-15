@@ -1,0 +1,21 @@
+[package]
+name = "my-mail-model"
+description = "The plain types of my-mail: accounts, identities, addresses. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+# GUIDs: formatting, and random version 4 ids for our own account ids (from the kernel's
+# getrandom). Parsing is ours and stricter than uuid's (only the hyphenated form).
+uuid = { workspace = true, features = ["std", "v4"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

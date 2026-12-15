@@ -2,6 +2,7 @@
 
 use tokio::sync::mpsc;
 
+use crate::accounts::{AccountSummary, AccountsProblem, SignInState};
 use crate::{Appearance, Status};
 
 /// A notice from the core to the interface.
@@ -19,6 +20,30 @@ pub enum Event {
     /// preference changed (and the user's theme choice did not override it). The value at start
     /// is [`Core::appearance`](crate::Core::appearance); this event reports only changes.
     Appearance(Appearance),
+    /// The accounts, in order, as the sidebar and Settings list them. Sent once after the first
+    /// status (when the core manages accounts), for every
+    /// [`Command::QueryAccounts`](crate::Command::QueryAccounts), and after every change: added,
+    /// signed in again, moved, removed, brought back, or marked as needing a new sign-in. A
+    /// removed account is not in the list while its Undo is offered.
+    Accounts(Vec<AccountSummary>),
+    /// Where the sign-in in progress is (`docs/DESIGN.md` §3.3, the states of the sign-in
+    /// card).
+    SignIn(SignInState),
+    /// An account was removed: show the Undo toast ("Removed {name}"). Its removal is finished
+    /// by [`Command::FinishRemovingAccount`](crate::Command::FinishRemovingAccount) or at quit.
+    AccountRemoved(AccountSummary),
+    /// An account was moved: what a screen reader announces, "Moved Sam Lee to position 1 of 3"
+    /// (`docs/DESIGN.md` §3.10): the account's name, `position + 1` and `count`.
+    AccountMoved {
+        /// The account.
+        account: AccountSummary,
+        /// Its new position among the visible accounts, from 0.
+        position: usize,
+        /// How many visible accounts there are.
+        count: usize,
+    },
+    /// An action on an account failed; the list is as the database has it.
+    AccountsProblem(AccountsProblem),
 }
 
 impl Event {
@@ -30,6 +55,11 @@ impl Event {
             Self::Status(_) => "Status",
             Self::QuitRequested(_) => "QuitRequested",
             Self::Appearance(_) => "Appearance",
+            Self::Accounts(_) => "Accounts",
+            Self::SignIn(_) => "SignIn",
+            Self::AccountRemoved(_) => "AccountRemoved",
+            Self::AccountMoved { .. } => "AccountMoved",
+            Self::AccountsProblem(_) => "AccountsProblem",
         }
     }
 }
@@ -139,6 +169,8 @@ mod tests {
             Event::Appearance(Appearance::default()).kind(),
             "Appearance"
         );
+        assert_eq!(Event::Accounts(Vec::new()).kind(), "Accounts");
+        assert_eq!(Event::SignIn(crate::SignInState::Idle).kind(), "SignIn");
     }
 
     #[test]

@@ -24,11 +24,20 @@ cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml", "qt_quickcontrols"] }
 my-mail-core.workspace = true
+# Only with `test-endpoints`: the identity platform the tests fake on this computer.
+my-mail-auth = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
 # Whether X11 composites (pure Rust, no libxcb): our own connection, separate from Qt's.
 x11rb = { workspace = true, features = ["xfixes"] }
+
+[features]
+# The tests' own: the app reads `MY_MAIL_TEST_IDENTITY_PLATFORM` and accepts plain `http` on a
+# loopback address for it (`my-mail-auth`'s feature of the same name). Only the dev-dependency on
+# this package below turns it on, so no build of the app that is shipped has it.
+test-endpoints = ["dep:my-mail-auth", "dep:url", "my-mail-auth/test-endpoints"]
 
 # Qt needs the main thread: this test brings its own `main`.
 [[test]]
@@ -36,10 +45,25 @@ name = "network_policy"
 harness = false
 
 [dev-dependencies]
+# The integration tests run the binary against a fake identity platform.
+my-mail = { path = ".", features = ["test-endpoints"] }
+# The accounts test: its fake identity platform answers with Microsoft's ID tokens (base64),
+# reads the keyring (auth) and the database (store) the app wrote, plays the browser (reqwest)
+# and the portal (zbus, tokio), and types on the app's X11 window (x11rb's XTEST).
+base64.workspace = true
+my-mail-auth = { workspace = true, features = ["test-endpoints"] }
+my-mail-model.workspace = true
+my-mail-store.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+url.workspace = true
+wiremock.workspace = true
+x11rb = { workspace = true, features = ["xtest"] }
+zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 # FIFOs that tell the network policy test whether a file was opened.
 libc.workspace = true
 proptest.workspace = true
-# Theme's token dump in the DESIGN.md test.
+# Theme's token dump in the DESIGN.md test, and the fake platform's answers.
 serde_json.workspace = true
 
 [build-dependencies]

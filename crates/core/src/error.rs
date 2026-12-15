@@ -3,6 +3,8 @@
 use std::io;
 use std::time::Duration;
 
+use crate::accounts::AccountsError;
+
 /// Everything that can go wrong when starting, using or stopping the [`Core`](crate::Core).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -19,6 +21,13 @@ pub enum CoreError {
     /// The termination signal handlers could not be installed.
     #[error("could not listen for termination signals")]
     Signals(#[source] io::Error),
+
+    /// The accounts could not be opened: the mail database (see
+    /// [`StoreError::path`](my_mail_store::StoreError::path) and
+    /// [`StoreError::suggests_moving_aside`](my_mail_store::StoreError::suggests_moving_aside)),
+    /// or the HTTP client for signing in.
+    #[error("could not open the accounts")]
+    Accounts(#[source] AccountsError),
 
     /// The core has shut down and accepts no more commands.
     #[error("the core has stopped")]
@@ -101,6 +110,14 @@ mod tests {
             signals.source().map(ToString::to_string),
             Some("refused".to_owned())
         );
+
+        let accounts = CoreError::Accounts(AccountsError::Store(my_mail_store::StoreError::Closed));
+        assert_eq!(accounts.to_string(), "could not open the accounts");
+        let source = accounts
+            .source()
+            .expect("the accounts' error is the source");
+        assert_eq!(source.to_string(), "the mail database could not be opened");
+        assert!(source.source().is_some(), "the store's error follows");
     }
 
     #[test]

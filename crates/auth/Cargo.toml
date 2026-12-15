@@ -1,0 +1,59 @@
+[package]
+name = "my-mail-auth"
+description = "Sign-in for my-mail: OAuth 2.0 authorisation code with PKCE against the Microsoft identity platform, token refresh, and refresh tokens in the Secret Service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+# The PKCE verifier and `state` come from the operating system's CSPRNG.
+getrandom = { workspace = true, features = ["std"] }
+http-body-util.workspace = true
+httpdate.workspace = true
+# The loopback listener: a real HTTP/1.1 parser for whatever the browser (or anything else on this
+# computer) sends to it.
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+# The errno values that say "no IPv6 here" when the listener binds `[::1]`.
+libc.workspace = true
+# The identifiers every crate shares (client, tenant and object ids, the account's identity key)
+# and the test for characters that must not reach the interface.
+my-mail-model.workspace = true
+# The Secret Service on the host (D-Bus) and the secret portal inside Flatpak. Pure Rust, on zbus 6.
+oo7 = { workspace = true, features = ["tokio", "native_crypto"] }
+# rustls with its default provider; no OpenSSL. System proxies are honoured.
+reqwest = { workspace = true, features = ["rustls", "http2", "form", "system-proxy"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+zbus = { workspace = true, features = ["tokio"] }
+
+[features]
+# Lets `IdentityPlatform::at` take a plain `http://` address on the loopback interface, for the
+# tests' fake identity platform (wiremock). Off in every build of the app: there the identity
+# platform is only ever reached over HTTPS.
+test-endpoints = []
+# Exposes the parsers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = []
+
+[dev-dependencies]
+# The crate itself with the fake identity platform allowed, for the integration tests.
+my-mail-auth = { path = ".", features = ["test-endpoints"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "signal", "test-util"] }
+# The live tests check that Microsoft's trace and correlation ids are GUIDs.
+uuid.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

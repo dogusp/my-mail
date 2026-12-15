@@ -10,6 +10,15 @@ publish.workspace = true
 
 [dependencies]
 futures-util.workspace = true
+# Sign-in, token refresh and the keyring.
+my-mail-auth.workspace = true
+# The plain types: accounts, identities, addresses.
+my-mail-model.workspace = true
+# The local database: the accounts, and a removal waiting for its undo window.
+my-mail-store.workspace = true
+# Only to report a keyring bus that cannot be reached in auth's own error type (the same features
+# as auth, so nothing more is built).
+oo7 = { workspace = true, features = ["tokio", "native_crypto"] }
 signal-hook.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
@@ -22,7 +31,18 @@ zbus = { workspace = true, features = ["tokio", "proxy"] }
 workspace = true
 
 [dev-dependencies]
+# The tests' fake identity platform answers with Microsoft's ID tokens and form posts.
+base64.workspace = true
+# The tests' identity platform is a fake one on this computer, which auth accepts only with this.
+my-mail-auth = { workspace = true, features = ["test-endpoints"] }
 proptest.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+# The tests' browser: it follows Microsoft's redirect to the loopback listener.
+reqwest = { workspace = true, features = ["rustls"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
+url.workspace = true
+# The fake identity platform.
+wiremock.workspace = true
 # The tests serve a fake portal on a private bus.
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }

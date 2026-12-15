@@ -1,0 +1,58 @@
+# cargo-deny: what may enter the dependency tree. `cargo deny check` runs in CI on every push and
+# pull request (.github/workflows/ci.yml) and must pass locally before a dependency is added.
+# Reference: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# my-mail runs on Linux only (ARCHITECTURE §1), so only Linux dependencies are checked; crates
+# that exist only for Windows, macOS, UEFI or WASI never reach a build and are left out.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities are always an error. Unmaintained and unsound crates are errors too, anywhere in
+# the tree, and so are yanked versions. An advisory that does not apply is ignored here only with
+# its id and a reason, never silently.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Every licence must be compatible with distributing my-mail under GPL-3.0-or-later. Only licences
+# that actually occur in the tree are listed (`cargo deny list -l license`); a dependency with a new
+# licence fails the check until someone has looked at that licence and added it here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "GPL-3.0-or-later",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+exceptions = []
+
+[licenses.private]
+# Our own crates are checked too: they must say GPL-3.0-or-later.
+ignore = false
+
+[bans]
+# Two versions of one crate cost build time, not correctness: reported, not fatal.
+multiple-versions = "warn"
+# `*` versions make builds unreproducible. Workspace path dependencies (`my-mail-core`) carry no
+# version and are allowed.
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# crates.io only: no other registry, no git dependency.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

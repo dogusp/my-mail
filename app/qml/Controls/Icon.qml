@@ -15,7 +15,18 @@ Impl.IconImage {
     // Every file in app/resources/icons, without extension. A test keeps this list, the files
     // and the module's resources the same.
     readonly property var shipped: [
+        "check",
+        "chevron-down",
+        "chevron-left",
+        "chevron-right",
+        "error",
+        "grip",
+        "info",
+        "lock",
         "mail",
+        "more",
+        "offline",
+        "warning",
         "window-close",
         "window-maximize",
         "window-minimize",
@@ -24,11 +35,14 @@ Impl.IconImage {
     readonly property bool known: shipped.indexOf(glyph) >= 0
     // The edge length in pixels: Theme.iconSm, Theme.icon or Theme.iconLg.
     property int size: Theme.icon
+    // A glyph that is not square (the drag grip) sets both.
+    property int glyphWidth: size
+    property int glyphHeight: size
 
     source: known ? Qt.resolvedUrl("../../resources/icons/" + glyph + ".svg") : ""
-    sourceSize: Qt.size(size, size)
-    width: size
-    height: size
+    sourceSize: Qt.size(glyphWidth, glyphHeight)
+    width: glyphWidth
+    height: glyphHeight
     color: Theme.muted
     fillMode: Image.PreserveAspectFit
     // IconImage ignores an empty source and keeps the last picture, so an icon whose glyph is

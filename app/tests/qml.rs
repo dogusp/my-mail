@@ -90,6 +90,10 @@ fn test_import_tree() -> PathBuf {
         .clone()
 }
 
+/// The core's objects besides `Session` that Main.qml takes as `MyMail` singletons; the tests
+/// register their stand-ins (`qml/tests/mock/singletons/`) under the same names.
+const STAND_IN_SINGLETONS: [&str; 4] = ["SignIn", "Accounts", "Toasts", "Settings"];
+
 /// Builds the import tree the QML tests load `MyMail` from: the module's own files (linked,
 /// at the same relative paths as in the application's resources) and a qmldir generated from
 /// `qml_module.rs`, with the stand-in `Session` in place of the Rust one.
@@ -105,6 +109,13 @@ fn build_test_import_tree() -> io::Result<PathBuf> {
 
     let mut qmldir = format!("module {QML_URI}\n");
     qmldir.push_str("singleton Session 1.0 qml/tests/mock/Session.qml\n");
+    for name in STAND_IN_SINGLETONS {
+        writeln!(
+            qmldir,
+            "singleton {name} 1.0 qml/tests/mock/singletons/{name}.qml"
+        )
+        .expect("writing to a String cannot fail");
+    }
     for &(path, singleton) in QML_FILES {
         let name = Path::new(path)
             .file_stem()
@@ -268,102 +279,213 @@ fn the_bridge_files_exist() {
     }
 }
 
-/// Members declared in a `Component { name: "<component>" ... }` block of a qmltypes file, for
-/// the given kind (`Property` or `Signal`), without Qt's generated change signals: each name
-/// with its C++ type (empty for signals).
-fn qmltypes_members(qmltypes: &str, component: &str, kind: &str) -> BTreeMap<String, String> {
+/// A member of a QML type: its kind (`Property`, `Signal`, `Method`), its type (a property's,
+/// a method's return; empty when none) and its parameters' types, in QML's names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Member {
+    kind: &'static str,
+    name: String,
+    type_name: String,
+    parameters: Vec<String>,
+}
+
+/// The text from `open` (a `{`) to its matching `}`.
+fn braced(text: &str, open: usize) -> &str {
+    let mut depth = 0_usize;
+    for (offset, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("an unclosed block");
+}
+
+fn quoted(text: &str, key: &str) -> Option<String> {
+    text.split(&format!("{key}: \""))
+        .nth(1)
+        .and_then(|tail| tail.split('"').next())
+        .map(str::to_owned)
+}
+
+/// The members a `Component { name: "<component>" ... }` block of a qmltypes file declares,
+/// without Qt's generated change signals and, for list models, without the model interface
+/// (`data`, `roleNames`, `rowCount`).
+fn qmltypes_members(qmltypes: &str, component: &str) -> BTreeSet<Member> {
     let start = qmltypes
         .find(&format!("name: \"{component}\""))
         .unwrap_or_else(|| panic!("{component} is not in plugin.qmltypes"));
-    // The component's block ends where the next component starts.
     let block = &qmltypes[start..];
     let block = block.find("Component {").map_or(block, |end| &block[..end]);
-    let quoted = |text: &str, key: &str| -> Option<String> {
-        text.split(&format!("{key}: \""))
-            .nth(1)
-            .and_then(|tail| tail.split('"').next())
-            .map(str::to_owned)
-    };
-    let mut members = BTreeMap::new();
-    for (index, _) in block.match_indices(&format!("{kind} {{")) {
-        let rest = &block[index..];
-        let member = &rest[..rest.find('}').expect("a closed member")];
-        let name = quoted(member, "name").expect("every member has a name");
-        if kind == "Signal" && name.ends_with("Changed") {
-            continue;
+    let mut members = BTreeSet::new();
+    for kind in ["Property", "Signal", "Method"] {
+        for (index, _) in block.match_indices(&format!("{kind} {{")) {
+            let member = braced(block, index + kind.len() + 1);
+            let name = quoted(member, "name").expect("every member has a name");
+            if (kind == "Signal" && name.ends_with("Changed"))
+                || (kind == "Method" && ["data", "roleNames", "rowCount"].contains(&name.as_str()))
+            {
+                continue;
+            }
+            // The member's own type comes before its parameters.
+            let head = member.split("Parameter {").next().unwrap_or_default();
+            let type_name =
+                quoted(head, "type").map_or_else(String::new, |t| qml_type(&t).to_owned());
+            let parameters = member
+                .split("Parameter {")
+                .skip(1)
+                .map(|parameter| {
+                    qml_type(&quoted(parameter, "type").expect("a typed parameter")).to_owned()
+                })
+                .collect();
+            members.insert(Member {
+                kind,
+                name,
+                type_name,
+                parameters,
+            });
         }
-        assert!(
-            !member.contains("Parameter"),
-            "{name} has parameters; compare them here too"
-        );
-        members.insert(name, quoted(member, "type").unwrap_or_default());
     }
     members
 }
 
-/// The QML type a C++ property type is declared with in QML.
+/// The QML type a C++ type is declared with in QML.
 fn qml_type(cpp: &str) -> &'static str {
     match cpp {
-        "QString" => "string",
+        "QString" | "string" => "string",
         "bool" => "bool",
         "int" => "int",
-        "double" => "real",
+        "double" | "real" => "real",
+        "QStringList" | "list<string>" => "list<string>",
         other => panic!("no QML type known for {other}; add it here"),
     }
 }
 
+/// The members a stand-in QML file declares at its top level: properties, signals and
+/// functions, with their types. The stand-in's own helpers for tests (`helpers`) are left out.
+fn stand_in_members(source: &str, helpers: &[&str]) -> BTreeSet<Member> {
+    let mut members = BTreeSet::new();
+    let list = |text: &str, typed_first: bool| -> Vec<String> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|parameter| !parameter.is_empty())
+            .map(|parameter| {
+                let type_name = if typed_first {
+                    parameter.split_whitespace().next().unwrap_or_default()
+                } else {
+                    parameter.split(':').nth(1).map_or("var", str::trim)
+                };
+                qml_type(type_name).to_owned()
+            })
+            .collect()
+    };
+    for line in source.lines() {
+        // Top-level members only: four spaces in.
+        let Some(line) = line.strip_prefix("    ").filter(|l| !l.starts_with(' ')) else {
+            continue;
+        };
+        let line = line.strip_prefix("readonly ").unwrap_or(line);
+        if let Some(rest) = line.strip_prefix("property ") {
+            let mut words = rest.split_whitespace();
+            let type_name = words.next().expect("a type");
+            let name = words.next().expect("a name").trim_end_matches(':');
+            if helpers.contains(&name) {
+                continue;
+            }
+            members.insert(Member {
+                kind: "Property",
+                name: name.to_owned(),
+                type_name: qml_type(type_name).to_owned(),
+                parameters: Vec::new(),
+            });
+        } else if let Some(rest) = line.strip_prefix("signal ") {
+            let (name, parameters) = rest.split_once('(').unwrap_or((rest, ")"));
+            members.insert(Member {
+                kind: "Signal",
+                name: name.trim().to_owned(),
+                type_name: String::new(),
+                parameters: list(parameters.trim_end_matches(')'), true),
+            });
+        } else if let Some(rest) = line.strip_prefix("function ") {
+            let (name, rest) = rest.split_once('(').expect("a parameter list");
+            if helpers.contains(&name) {
+                continue;
+            }
+            let (parameters, rest) = rest.split_once(')').expect("a closed parameter list");
+            let type_name = rest
+                .trim()
+                .trim_end_matches('{')
+                .trim()
+                .strip_prefix(':')
+                .map_or_else(String::new, |t| qml_type(t.trim()).to_owned());
+            members.insert(Member {
+                kind: "Method",
+                name: name.trim().to_owned(),
+                type_name,
+                parameters: list(parameters, false),
+            });
+        }
+    }
+    members
+}
+
+/// Every stand-in in `qml/tests/mock/` has exactly the real object's properties (with their
+/// types), signals and invokables (with their parameters' types): the views' tests run against
+/// what the application runs.
 #[test]
-fn the_stand_in_session_matches_the_real_one() {
+fn the_stand_ins_match_the_real_objects() {
     let qmltypes = fs::read_to_string(exported_modules().join(QML_URI).join("plugin.qmltypes"))
         .expect("the built module has plugin.qmltypes");
-    let real_properties: BTreeMap<String, String> =
-        qmltypes_members(&qmltypes, "Session", "Property")
-            .into_iter()
-            .map(|(name, cpp)| (name, qml_type(&cpp).to_owned()))
-            .collect();
-    let real_signals: BTreeSet<String> = qmltypes_members(&qmltypes, "Session", "Signal")
-        .into_keys()
-        .collect();
-    assert!(
-        !real_properties.is_empty(),
-        "no properties found for Session"
-    );
-
-    let mock = fs::read_to_string(app_dir().join("qml/tests/mock/Session.qml"))
-        .expect("the stand-in Session exists");
-    let mock_properties: BTreeMap<String, String> = mock
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("property "))
-        .map(|rest| {
-            let mut words = rest.split_whitespace();
-            let kind = words.next().expect("a type").to_owned();
-            let name = words
-                .next()
-                .expect("a name")
-                .trim_end_matches(':')
-                .to_owned();
-            (name, kind)
-        })
-        .collect();
-    let mock_signals: BTreeSet<String> = mock
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("signal "))
-        .map(|rest| {
-            let (name, parameters) = rest.split_once('(').unwrap_or((rest, ")"));
-            assert_eq!(
-                parameters.trim(),
-                ")",
-                "the stand-in's {name} has parameters"
-            );
-            name.trim().to_owned()
-        })
-        .collect();
-
-    assert_eq!(
-        mock_properties, real_properties,
-        "properties or their types differ"
-    );
-    assert_eq!(mock_signals, real_signals, "signals differ");
+    // What each stand-in adds for the tests, and what its base type brings (a ListModel has
+    // `count`).
+    let cases: [(&str, &[&str], &[Member]); 5] = [
+        ("Session", &["reset", "focusReports"], &[]),
+        (
+            "SignIn",
+            &[
+                "copied",
+                "calls",
+                "shownAccountId",
+                "record",
+                "idProblem",
+                "guid",
+                "domain",
+            ],
+            &[],
+        ),
+        (
+            "Accounts",
+            &["toasts", "calls", "removed", "record", "undoRemove", "fill"],
+            &[Member {
+                kind: "Property",
+                name: "count".into(),
+                type_name: "int".into(),
+                parameters: Vec::new(),
+            }],
+        ),
+        ("Toasts", &["calls", "onAct", "record", "show"], &[]),
+        ("Settings", &["calls"], &[]),
+    ];
+    for (name, helpers, inherited) in cases {
+        let real = qmltypes_members(&qmltypes, name);
+        assert!(!real.is_empty(), "no members found for {name}");
+        let source = fs::read_to_string(app_dir().join(format!("qml/tests/mock/{name}.qml")))
+            .unwrap_or_else(|_| panic!("the stand-in {name} exists"));
+        let mut stand_in = stand_in_members(&source, helpers);
+        stand_in.extend(inherited.iter().cloned());
+        let missing: Vec<_> = real.difference(&stand_in).collect();
+        let extra: Vec<_> = stand_in.difference(&real).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{name}: the stand-in lacks {missing:#?}\nand has what the real one does not: {extra:#?}"
+        );
+    }
 }
 
 #[test]
@@ -458,24 +580,14 @@ fn declarations(source: &str, name: &str) -> Vec<usize> {
 /// The problems of one QML file under the plain-text rule.
 fn plain_text_problems(path: &str, source: &str) -> Vec<String> {
     let mut problems = Vec::new();
-    for format in ["Text.RichText", "Text.AutoText", "Text.MarkdownText"] {
+    for format in [
+        "Text.RichText",
+        "Text.AutoText",
+        "Text.MarkdownText",
+        "Text.StyledText",
+    ] {
         if source.contains(format) {
             problems.push(format!("{path} uses {format}"));
-        }
-    }
-    for (number, line) in source.lines().enumerate() {
-        if line.contains("Text.StyledText") {
-            let previous = source
-                .lines()
-                .nth(number.wrapping_sub(1))
-                .unwrap_or_default();
-            if !previous.contains("core-built") {
-                problems.push(format!(
-                    "{path}:{}: Text.StyledText without a `// core-built` comment above it \
-                     (styled text is allowed only for markup Rust built)",
-                    number + 1
-                ));
-            }
         }
     }
     // Label.qml sets the plain format for every Label; other elements state it themselves.
@@ -486,9 +598,7 @@ fn plain_text_problems(path: &str, source: &str) -> Vec<String> {
         }
         for open in declarations(source, element) {
             let own = own_properties(source, open);
-            let plain = own.contains("textFormat: Text.PlainText");
-            let styled = own.contains("textFormat: Text.StyledText");
-            if !plain && !styled {
+            if !own.contains("textFormat: Text.PlainText") {
                 let line = source[..open].lines().count();
                 problems.push(format!(
                     "{path}:{line}: {element} without `textFormat: Text.PlainText`"
@@ -500,7 +610,7 @@ fn plain_text_problems(path: &str, source: &str) -> Vec<String> {
 }
 
 /// Text is shown as it is, never interpreted: every element that shows text states the plain
-/// format (a Label gets it from Label.qml), and only markup Rust built may be styled.
+/// format (a Label gets it from Label.qml); no markup is ever interpreted.
 #[test]
 fn every_text_is_plain() {
     let mut problems = Vec::new();
@@ -522,10 +632,14 @@ fn the_plain_text_rule_finds_what_it_should() {
     let rich = "Label {\n    textFormat: Text.RichText\n}\n";
     assert_eq!(plain_text_problems("x.qml", rich).len(), 1);
     let styled = "Text {\n    textFormat: Text.StyledText\n}\n";
-    assert_eq!(plain_text_problems("x.qml", styled).len(), 1);
-    let built =
+    assert_eq!(
+        plain_text_problems("x.qml", styled).len(),
+        2,
+        "styled and not plain"
+    );
+    let commented =
         "Text {\n    // core-built: Rust escapes the subject\n    textFormat: Text.StyledText\n}\n";
-    assert_eq!(plain_text_problems("x.qml", built), Vec::<String>::new());
+    assert_eq!(plain_text_problems("x.qml", commented).len(), 2);
     assert_eq!(
         plain_text_problems("Controls/Label.qml", "T.Label {\n    id: control\n}\n").len(),
         1
@@ -590,6 +704,8 @@ enum Designed {
     Colour([f64; 4]),
     /// The value of another token (`= accent`, `Easing.OutCubic`).
     Same(String),
+    /// Another colour token at an alpha (`` `window` at 0.45 ``).
+    Faded(String, f64),
 }
 
 /// Which of Theme's dumps a designed value applies to.
@@ -674,6 +790,107 @@ fn token_names(cell: &str) -> Vec<String> {
         .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric()))
         .map(str::to_owned)
         .collect()
+}
+
+/// One value cell for one token, as the tokens Theme holds for it. Most cells are one value; a
+/// few describe several, which Theme holds as separate tokens named after the designed one:
+/// - a shadow, ``offset 0 8, blur 24, `rgba(…)` ``: `<name>OffsetX`, `OffsetY`, `Blur`, `Color`;
+/// - a button, `30 tall, padding 0 12, 13/500`: `<name>Height`, `Padding` (horizontal; the
+///   vertical padding must be 0), `Font`, `Weight`;
+/// - an inset in CSS order, `10 10 10 16` or `22 28` (only for `…Padding` tokens):
+///   `<name>Top`, `Right`, `Bottom`, `Left`;
+/// - another colour at an alpha, `` `window` at 0.45 ``: one token.
+fn token_values(name: &str, cell: &str, line: &str) -> Vec<(String, Designed)> {
+    let cell = cell.trim();
+    let number = |text: &str| -> f64 {
+        text.trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("a number expected, not {text:?}: {line}"))
+    };
+    if let Some(rest) = cell.strip_prefix("offset ") {
+        let parts: Vec<&str> = rest.split(", ").collect();
+        let [offset, blur, colour] = parts[..] else {
+            panic!("a shadow is `offset x y, blur b, colour`: {line}")
+        };
+        let [x, y] = offset.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("an offset is two numbers: {line}")
+        };
+        let blur = blur
+            .strip_prefix("blur ")
+            .unwrap_or_else(|| panic!("a blur expected: {line}"));
+        let Some(Designed::Colour(colour)) = designed_value(colour) else {
+            panic!("a shadow colour expected: {line}")
+        };
+        return vec![
+            (format!("{name}OffsetX"), Designed::Number(number(x))),
+            (format!("{name}OffsetY"), Designed::Number(number(y))),
+            (format!("{name}Blur"), Designed::Number(number(blur))),
+            (format!("{name}Color"), Designed::Colour(colour)),
+        ];
+    }
+    if let Some((height, rest)) = cell.split_once(" tall, padding ") {
+        let (padding, font) = rest
+            .split_once(", ")
+            .unwrap_or_else(|| panic!("a button is `h tall, padding v h, size/weight`: {line}"));
+        let [vertical, horizontal] = padding.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("a button's padding is two numbers: {line}")
+        };
+        assert!(
+            number(vertical) == 0.0,
+            "a button has no vertical padding: {line}"
+        );
+        let (size, weight) = font
+            .split_once('/')
+            .unwrap_or_else(|| panic!("a button's type is size/weight: {line}"));
+        return vec![
+            (format!("{name}Height"), Designed::Number(number(height))),
+            (
+                format!("{name}Padding"),
+                Designed::Number(number(horizontal)),
+            ),
+            (format!("{name}Font"), Designed::Number(number(size))),
+            (format!("{name}Weight"), Designed::Number(number(weight))),
+        ];
+    }
+    if let Some((token, alpha)) = cell.split_once(" at ") {
+        let [token] = &token_names(token)[..] else {
+            panic!("one token before \"at\": {line}")
+        };
+        return vec![(
+            name.to_owned(),
+            Designed::Faded(token.clone(), number(alpha)),
+        )];
+    }
+    let words: Vec<&str> = cell
+        .split(" (")
+        .next()
+        .unwrap_or(cell)
+        .split_whitespace()
+        .collect();
+    if words.len() > 1 && words.iter().all(|word| word.parse::<u32>().is_ok()) {
+        assert!(
+            name.ends_with("Padding"),
+            "several numbers for a token that is not a padding: {line}"
+        );
+        let values: Vec<f64> = words.iter().map(|word| number(word)).collect();
+        let (top, right, bottom, left) = match values[..] {
+            [vertical, horizontal] => (vertical, horizontal, vertical, horizontal),
+            [top, horizontal, bottom] => (top, horizontal, bottom, horizontal),
+            [top, right, bottom, left] => (top, right, bottom, left),
+            _ => panic!("an inset has two to four numbers: {line}"),
+        };
+        return [
+            ("Top", top),
+            ("Right", right),
+            ("Bottom", bottom),
+            ("Left", left),
+        ]
+        .into_iter()
+        .map(|(side, value)| (format!("{name}{side}"), Designed::Number(value)))
+        .collect();
+    }
+    let value = designed_value(cell).unwrap_or_else(|| panic!("{line}"));
+    vec![(name.to_owned(), value)]
 }
 
 /// A value a §2 table defines: the token, the dumps it applies to, the value, and the
@@ -787,17 +1004,15 @@ fn design_tokens(design: &str) -> Vec<DesignToken> {
                 }
             } else if parts.len() == names.len() {
                 for (name, part) in names.iter().zip(parts) {
-                    push(
-                        name.clone(),
-                        designed_value(part).unwrap_or_else(|| panic!("{line}")),
-                    );
+                    for (token, value) in token_values(name, part, line) {
+                        push(token, value);
+                    }
                 }
             } else {
                 assert_eq!(names.len(), 1, "one value for several tokens: {line}");
-                push(
-                    names[0].clone(),
-                    designed_value(cell).unwrap_or_else(|| panic!("{line}")),
-                );
+                for (token, value) in token_values(&names[0], cell, line) {
+                    push(token, value);
+                }
             }
         }
     }
@@ -863,6 +1078,21 @@ fn matches(designed: &Designed, actual: &Dumped, dump: &BTreeMap<String, Dumped>
             })
         }
         (Designed::Same(other), actual) => dump.get(other) == Some(actual),
+        (Designed::Faded(other, alpha), Dumped::Text(actual)) => {
+            let Some(Dumped::Text(base)) = dump.get(other) else {
+                return false;
+            };
+            match (hex_colour(base), hex_colour(actual)) {
+                (Some(base), Some(actual)) => {
+                    let expected = [base[0], base[1], base[2], *alpha];
+                    expected
+                        .iter()
+                        .zip(actual)
+                        .all(|(e, a)| (e - a).abs() <= 0.5 / 255.0 + 1e-9)
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -875,12 +1105,28 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
         "§2.1: no fill; the one name for transparent, so no colour is written inline",
     ),
     (
-        "accentHoverOverlay",
-        "§2.1 hover: accentOn at hoverOpacity on primary buttons",
+        "accentPressOverlay",
+        "§2.1: a pressed primary button gets accentOn at pressOpacity over accentHover",
     ),
     (
-        "accentPressOverlay",
-        "§2.1 press: accentOn at pressOpacity on primary buttons",
+        "shadowBlurMax",
+        "§2.9: MultiEffect's blurMax 64, shadowBlur = blur / 64",
+    ),
+    (
+        "roomyBoxPaddingVertical",
+        "§2.12 copyBoxPadding: 12 14 when holding an account; §3.3 consent message, padding 12 14",
+    ),
+    (
+        "roomyBoxPaddingHorizontal",
+        "§2.12 copyBoxPadding: 12 14 when holding an account; §3.3 consent message, padding 12 14",
+    ),
+    (
+        "kbdPaddingVertical",
+        "the §3.10 drawing: `kbd` padding 1 5 (no DESIGN table has it yet)",
+    ),
+    (
+        "kbdPaddingHorizontal",
+        "the §3.10 drawing: `kbd` padding 1 5 (no DESIGN table has it yet)",
     ),
     ("borderWidth", "§2.1: borders and outlines are 1 px"),
     (
@@ -899,18 +1145,32 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
         "§2.8: movement is instant with reduced motion",
     ),
     ("moveSlow", "§2.8: movement is instant with reduced motion"),
+    (
+        "spinnerTurn",
+        "§2.8: the spinner turns once a second, linear",
+    ),
+    ("menuGap", "§3.10 the row's menu: gap 1"),
+    (
+        "appMarkGlyph",
+        "§3.3 first start: the app mark's mail glyph 30",
+    ),
+    (
+        "monoWrapLine",
+        "§3.3 state 8: the Details lines in `mono` 13, line height 1.5",
+    ),
 ];
 
 /// How many values each §2 subsection's tables define. The parser fails on anything it does not
 /// understand; this catches a table it never reached. A table that grows changes its count here.
 const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
-    ("2.1", 46),
-    ("2.4", 20),
-    ("2.5", 15),
+    ("2.1", 50),
+    ("2.4", 26),
+    ("2.5", 17),
     ("2.6", 9),
-    ("2.7", 58),
+    ("2.7", 88),
     ("2.8", 5),
-    ("2.12", 37),
+    ("2.9", 16),
+    ("2.12", 57),
 ];
 
 #[test]
@@ -1136,7 +1396,7 @@ fn written_ratio(text: &str) -> (f64, usize) {
 /// Reads one contrast cell for the given grounds. Forms: `–` or empty (not stated), `7.2`,
 /// `4.7 / 5.0` (one per ground), a failing pair `**4.3 ✗** → ` followed by its replacement in
 /// backticks, and a parenthesis with `measured`, `6.1 over ` and a ground (the column's overlay
-/// on another ground), or `hover 6.8` and `press 6.3` (a primary button's states on `accent`).
+/// on another ground), or `hover on ` a fill and `press` (a primary button's states on `accent`).
 fn contrast_cell(cell: &str, grounds: &[Ground]) -> Vec<(Ground, f64, usize, Option<String>)> {
     let cell = cell.trim();
     if cell.is_empty() || cell == "–" {
@@ -1187,18 +1447,49 @@ fn contrast_cell(cell: &str, grounds: &[Ground]) -> Vec<(Ground, f64, usize, Opt
             );
         }
     }
-    for part in note.into_iter().flat_map(|note| note.split(", ")) {
+    if let Some(note) = note {
+        stated.extend(contrast_notes(note, grounds, cell));
+    }
+    stated
+}
+
+/// The parenthesis of a contrast cell: `measured`, a ground the column's overlay is also stated
+/// over (``6.1 over `pane` ``), and a primary button's states (`hover on <fill> 9.8, press 7.9`).
+fn contrast_notes(
+    note: &str,
+    grounds: &[Ground],
+    cell: &str,
+) -> Vec<(Ground, f64, usize, Option<String>)> {
+    let mut stated = Vec::new();
+    let mut hover_fill: Option<String> = None;
+    for part in note.split(", ") {
         let part = part.trim();
         if part == "measured" {
             continue;
         }
-        if let Some((state, value)) = part.split_once(' ')
-            && let Some(overlay) = match state {
-                "hover" => Some("accentHoverOverlay"),
-                "press" => Some("accentPressOverlay"),
-                _ => None,
-            }
-        {
+        // A primary button's states (§2.1): `hover on \`accentHover\` 9.8` is the fill under the
+        // pointer, and `press 7.9` is `accentOn` at the press opacity over that fill.
+        if let Some(rest) = part.strip_prefix("hover on ") {
+            let [ground] = grounds else {
+                panic!("states on one ground: {cell}")
+            };
+            assert_eq!(
+                ground,
+                &Ground::plain("accent"),
+                "states are stated on accent: {cell}"
+            );
+            let (fill, value) = rest
+                .rsplit_once(' ')
+                .unwrap_or_else(|| panic!("`hover on <fill> <ratio>`: {cell}"));
+            let [fill] = &token_names(fill)[..] else {
+                panic!("one hover fill: {cell}")
+            };
+            let (ratio, decimals) = written_ratio(value);
+            hover_fill = Some(fill.clone());
+            stated.push((Ground::plain(fill), ratio, decimals, None));
+            continue;
+        }
+        if let Some(value) = part.strip_prefix("press ") {
             let [ground] = grounds else {
                 panic!("states on one ground: {cell}")
             };
@@ -1209,8 +1500,10 @@ fn contrast_cell(cell: &str, grounds: &[Ground]) -> Vec<(Ground, f64, usize, Opt
             );
             let (ratio, decimals) = written_ratio(value);
             let ground = Ground {
-                overlay: Some(overlay.to_owned()),
-                base: "accent".to_owned(),
+                overlay: Some("accentPressOverlay".to_owned()),
+                base: hover_fill
+                    .clone()
+                    .unwrap_or_else(|| panic!("press follows the hover fill: {cell}")),
             };
             stated.push((ground, ratio, decimals, None));
             continue;
@@ -1329,7 +1622,7 @@ fn stated_ratios(design: &str) -> Vec<StatedRatio> {
 
 /// How many ratios DESIGN.md §2.2 states for each theme: the parser must have reached every
 /// table. A row or column that is added changes its count here.
-const STATED_RATIO_COUNTS: &[(&str, usize)] = &[("dark", 48), ("light", 47)];
+const STATED_RATIO_COUNTS: &[(&str, usize)] = &[("dark", 51), ("light", 50)];
 
 /// Every text and background pair DESIGN.md §2.2 lists, in both themes, measured on Theme's own
 /// colours (blue, the default accent): each pair meets its minimum, a pair marked ✗ still fails
@@ -1473,19 +1766,23 @@ fn contrast_cells_are_read_as_written() {
         ]
     );
     let accent = Ground::plain("accent");
-    let state = |overlay: &str| Ground {
-        overlay: Some(overlay.to_owned()),
-        base: "accent".to_owned(),
-    };
     assert_eq!(
         contrast_cell(
-            "6.4 (hover 5.70, press 5.25, measured)",
+            "6.4 (hover on `accentHover` 8.9, press 6.9, measured)",
             std::slice::from_ref(&accent)
         ),
         [
             (accent, 6.4, 1, None),
-            (state("accentHoverOverlay"), 5.70, 2, None),
-            (state("accentPressOverlay"), 5.25, 2, None),
+            (Ground::plain("accentHover"), 8.9, 1, None),
+            (
+                Ground {
+                    overlay: Some("accentPressOverlay".to_owned()),
+                    base: "accentHover".to_owned(),
+                },
+                6.9,
+                1,
+                None
+            ),
         ]
     );
     assert_eq!(contrast_minimum("`text`", "text"), Some(4.5));

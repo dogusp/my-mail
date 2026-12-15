@@ -10,3 +10,6 @@
 
 # Written by cxx-qt-build on every build; holds a local absolute path.
 .qmlls.ini
+
+# Crash dumps from test sessions
+core.[0-9]*

@@ -87,25 +87,64 @@ TestCase {
     function test_defaults() {
         const button = makeButton()
         compare(button.variant, Button.Secondary)
-        compare(button.height, Theme.control)
-        compare(button.leftPadding, Theme.space12)
-        compare(button.rightPadding, Theme.space12)
-        compare(button.font.pixelSize, Theme.textMd)
+        compare(button.size, Button.Regular)
+        compare(button.height, Theme.controlLg)
+        compare(button.leftPadding, Theme.buttonPadding)
+        compare(button.rightPadding, Theme.buttonPadding)
+        compare(button.font.pixelSize, Theme.textBase)
         compare(button.font.weight, Theme.weightMedium)
         compare(button.font.family, "Ubuntu Sans")
         compare(button.focusPolicy, Qt.TabFocus, "a click does not take the focus")
-        verify(button.width >= button.contentItem.implicitWidth + 2 * Theme.space12)
+        verify(button.width >= button.contentItem.implicitWidth + 2 * Theme.buttonPadding)
+    }
+
+    // DESIGN §3.3: buttons 36 tall, padding 0 16, 14/500 (primary 600); first start's 44 at 15/600;
+    // the small (32) and compact (30) buttons at padding 0 12, 13/500.
+    function test_sizes_data() {
+        return [
+            { tag: "regular secondary", size: Button.Regular, variant: Button.Secondary,
+              height: "controlLg", padding: "buttonPadding", font: "textBase", weight: "weightMedium" },
+            { tag: "regular primary", size: Button.Regular, variant: Button.Primary,
+              height: "controlLg", padding: "buttonPadding", font: "textBase", weight: "weightSemiBold" },
+            { tag: "large primary", size: Button.Large, variant: Button.Primary,
+              height: "controlXl", padding: "buttonPadding", font: "textLg", weight: "weightSemiBold" },
+            { tag: "small secondary", size: Button.Small, variant: Button.Secondary,
+              height: "buttonSmallHeight", padding: "buttonSmallPadding", font: "buttonSmallFont",
+              weight: "buttonSmallWeight" },
+            { tag: "compact secondary", size: Button.Compact, variant: Button.Secondary,
+              height: "buttonCompactHeight", padding: "buttonCompactPadding",
+              font: "buttonCompactFont", weight: "buttonCompactWeight" }
+        ]
+    }
+
+    function test_sizes(data) {
+        const button = makeButton({ size: data.size, variant: data.variant })
+        compare(button.height, Theme[data.height])
+        compare(button.leftPadding, Theme[data.padding])
+        compare(button.rightPadding, Theme[data.padding])
+        compare(button.topPadding, 0)
+        compare(button.font.pixelSize, Theme[data.font])
+        compare(button.font.weight, Theme[data.weight])
+        compare(button.width, button.contentItem.implicitWidth + 2 * Theme[data.padding])
+    }
+
+    function test_sizes_follow_the_text_scale() {
+        Session.textScale = 1.5
+        compare(makeButton().height, 54)
+        compare(makeButton({ size: Button.Large }).height, 66)
+        compare(makeButton({ size: Button.Small }).height, 48)
+        compare(makeButton({ size: Button.Compact }).height, 45)
     }
 
     function test_variants_data() {
         return [
             { tag: "dark primary", theme: "dark", variant: Button.Primary, fill: "accent",
               text: "accentOn", border: 0 },
-            { tag: "dark secondary", theme: "dark", variant: Button.Secondary, fill: "pane",
+            { tag: "dark secondary", theme: "dark", variant: Button.Secondary, fill: "none",
               text: "text", border: 1 },
             { tag: "light primary", theme: "light", variant: Button.Primary, fill: "accent",
               text: "accentOn", border: 0 },
-            { tag: "light secondary", theme: "light", variant: Button.Secondary, fill: "pane",
+            { tag: "light secondary", theme: "light", variant: Button.Secondary, fill: "none",
               text: "text", border: 1 }
         ]
     }
@@ -115,6 +154,8 @@ TestCase {
         const button = makeButton({ variant: data.variant })
         verify(Qt.colorEqual(button.background.color, Theme[data.fill]))
         verify(Qt.colorEqual(button.contentItem.color, Theme[data.text]))
+        compare(button.font.weight, data.variant === Button.Primary ? Theme.weightSemiBold
+                                                                    : Theme.weightMedium)
         compare(button.background.border.width, data.border)
         if (data.border > 0)
             verify(Qt.colorEqual(button.background.border.color, Theme.border))
@@ -122,23 +163,35 @@ TestCase {
         compare(overlay(button).color.a, 0, "no overlay at rest")
     }
 
-    function test_hover_and_press_overlays_data() {
+    // DESIGN §2.1: a primary button under the pointer changes its fill to `accentHover`, and
+    // pressed gets `accentOn` at `pressOpacity` over it; a secondary one gets the overlays.
+    function test_hover_and_press_data() {
         return [
-            { tag: "primary", variant: Button.Primary, hover: "accentHoverOverlay",
-              press: "accentPressOverlay" },
-            { tag: "secondary", variant: Button.Secondary, hover: "hover", press: "press" }
+            { tag: "primary, dark", dark: true, variant: Button.Primary, hoverFill: "accentHover",
+              hover: "none", press: "accentPressOverlay", rest: "accent" },
+            { tag: "primary, light", dark: false, variant: Button.Primary, hoverFill: "accentHover",
+              hover: "none", press: "accentPressOverlay", rest: "accent" },
+            { tag: "secondary, dark", dark: true, variant: Button.Secondary, hoverFill: "none",
+              hover: "hover", press: "press", rest: "none" },
+            { tag: "secondary, light", dark: false, variant: Button.Secondary, hoverFill: "none",
+              hover: "hover", press: "press", rest: "none" }
         ]
     }
 
-    function test_hover_and_press_overlays(data) {
+    function test_hover_and_press(data) {
+        Session.dark = data.dark
         const button = makeButton({ variant: data.variant })
+        verify(Qt.colorEqual(button.fill, Theme[data.rest]))
         mouseMove(button, button.width / 2, button.height / 2)
         tryVerify(() => button.hovered)
+        verify(Qt.colorEqual(button.fill, Theme[data.hoverFill]))
         verify(Qt.colorEqual(button.stateOverlay, Theme[data.hover]))
         tryVerify(() => Qt.colorEqual(overlay(button).color, Theme[data.hover]))
+        tryVerify(() => Qt.colorEqual(button.background.color, Theme[data.hoverFill]))
 
         mousePress(button)
         verify(button.down)
+        verify(Qt.colorEqual(button.fill, Theme[data.hoverFill]), "pressed keeps the hover fill")
         verify(Qt.colorEqual(button.stateOverlay, Theme[data.press]))
         mouseRelease(button)
         verify(!button.down)
@@ -146,6 +199,7 @@ TestCase {
         mouseMove(testCase, testCase.width - 1, testCase.height - 1)
         tryVerify(() => !button.hovered)
         compare(button.stateOverlay.a, 0)
+        verify(Qt.colorEqual(button.fill, Theme[data.rest]))
     }
 
     function test_a_click_emits_clicked_once() {
@@ -239,7 +293,7 @@ TestCase {
         }
         button.enabled = true
         verify(Qt.colorEqual(button.contentItem.color, primary ? Theme.accentOn : Theme.text))
-        verify(Qt.colorEqual(button.background.color, primary ? Theme.accent : Theme.pane))
+        tryVerify(() => Qt.colorEqual(button.background.color, primary ? Theme.accent : Theme.none))
     }
 
     Component {
@@ -366,12 +420,16 @@ TestCase {
         verify(!button.hovered)
         compare(button.stateOverlay.a, 0, "no hover overlay while disabled")
         compare(overlay(button).color.a, 0)
+        verify(!Qt.colorEqual(button.fill, Theme.accentHover), "no hover fill while disabled")
 
         // Enabled again under the pointer, it reacts to it again.
         button.enabled = true
         mouseMove(button, button.width / 2 + 1, button.height / 2)
         tryVerify(() => button.hovered)
-        verify(button.stateOverlay.a > 0)
+        if (data.variant === Button.Primary)
+            verify(Qt.colorEqual(button.fill, Theme.accentHover))
+        else
+            verify(button.stateOverlay.a > 0)
     }
 
     function test_disabling_a_hovered_button_drops_its_hover_state() {
@@ -388,6 +446,6 @@ TestCase {
         const short = makeButton({ text: "OK go" })
         const long = makeButton({ text: "Open the project page in the browser" })
         verify(long.width > short.width)
-        compare(long.width, long.contentItem.implicitWidth + 2 * Theme.space12)
+        compare(long.width, long.contentItem.implicitWidth + 2 * Theme.buttonPadding)
     }
 }

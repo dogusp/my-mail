@@ -17,6 +17,9 @@ T.Label {
         Sm,
         Md,
         Base,
+        Paragraph,
+        Note,
+        Heading,
         Lg,
         Xl,
         Title,
@@ -30,7 +33,8 @@ T.Label {
         Soft,
         Muted,
         AccentOn,
-        Negative
+        Negative,
+        Warning
     }
 
     property int textStyle: Label.Md
@@ -42,6 +46,9 @@ T.Label {
         case Label.Xs: return Theme.textXs
         case Label.Sm: return Theme.textSm
         case Label.Base: return Theme.textBase
+        case Label.Paragraph: return Theme.paragraph
+        case Label.Note: return Theme.note
+        case Label.Heading: return Theme.textHeading
         case Label.Lg: return Theme.textLg
         case Label.Xl: return Theme.textXl
         case Label.Title: return Theme.title
@@ -52,11 +59,14 @@ T.Label {
         }
     }
 
-    readonly property int styleLineHeight: {
+    readonly property real styleLineHeight: {
         switch (textStyle) {
         case Label.Xs: return Theme.textXsLine
         case Label.Sm: return Theme.textSmLine
         case Label.Base: return Theme.textBaseLine
+        case Label.Paragraph: return Theme.paragraphLine
+        case Label.Note: return Theme.noteLine
+        case Label.Heading: return Theme.textHeadingLine
         case Label.Lg: return Theme.textLgLine
         case Label.Xl: return Theme.textXlLine
         case Label.Title: return Theme.titleLine
@@ -70,6 +80,7 @@ T.Label {
     readonly property int defaultWeight: {
         switch (textStyle) {
         case Label.Xs: return Theme.weightMedium
+        case Label.Heading:
         case Label.Xl:
         case Label.Title:
         case Label.TitleLg:
@@ -86,6 +97,7 @@ T.Label {
         case Label.Muted: return Theme.muted
         case Label.AccentOn: return Theme.accentOn
         case Label.Negative: return Theme.negative
+        case Label.Warning: return Theme.warning
         default: return Theme.text
         }
     }

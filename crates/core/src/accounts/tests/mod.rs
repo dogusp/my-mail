@@ -1,0 +1,15 @@
+//! The account manager's tests: every command, every sign-in state and every failure, with a
+//! fake identity platform, a keyring in memory and the real store in a temporary folder
+//! ([`support`]). The real keyring, the real portal and a whole core are in
+//! `crates/core/tests/accounts.rs`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod list;
+mod live;
+mod model;
+mod offline;
+mod races;
+mod sign_in;
+mod support;
+mod tokens;

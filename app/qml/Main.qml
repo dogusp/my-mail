@@ -5,8 +5,13 @@ import QtQuick.Templates as T
 import MyMail
 
 // The main window. It draws its own title bar on every desktop (client-side decorations,
-// docs/DESIGN.md §3.1). M0 shows only the header ("my-mail" and the window buttons, §3.3's
-// first-start header) on an empty `window` surface; the panes come with later milestones.
+// docs/DESIGN.md §3.1): the header ("my-mail" and the window buttons, §3.3's first-start header)
+// on the `window` surface. Under it, what `Session.screen` says (ARCHITECTURE §9.2):
+// - "first-start": the sign-in card (§3.3), centred;
+// - "accounts": until the main window's panes exist (M2), the empty surface with Settings →
+//   Accounts open over it (Ctrl+, opens it again);
+// - "" while the core starts: nothing.
+// The toast (§3.8) floats over all of it.
 T.ApplicationWindow {
     id: window
 
@@ -16,6 +21,13 @@ T.ApplicationWindow {
                                      && visibility !== Window.FullScreen
     readonly property bool rounded: floating && Session.compositing
     readonly property int frameWidth: floating ? Theme.borderWidth : 0
+
+    // Where the keyboard focus goes, for the debug log (Session.focusMoved): names, no text.
+    onActiveFocusItemChanged: {
+        const item = window.activeFocusItem
+        Session.focusMoved(item ? item.objectName : "",
+                           item ? item.toString().replace(/[_(].*$/, "") : "")
+    }
 
     function toggleMaximized() {
         if (visibility === Window.Maximized)
@@ -40,12 +52,61 @@ T.ApplicationWindow {
     font.family: Theme.fontFamily
     font.pixelSize: Theme.textMd
 
+    // The core's objects; tests hand in stand-ins.
+    property var signIn: SignIn
+    property var accounts: Accounts
+    property var toasts: Toasts
+    property var settings: Settings
+
+    readonly property string shownScreen: Session.screen
+    readonly property alias settingsDialog: settingsPopup
+    readonly property alias signInCard: firstStartCard
+
+    function openSettings() {
+        if (window.shownScreen === "accounts" && !settingsPopup.visible)
+            settingsPopup.openFromKeyboard()
+    }
+
+    onShownScreenChanged: {
+        if (window.shownScreen === "accounts") {
+            openSettings()
+        } else {
+            settingsPopup.close()
+            if (window.shownScreen === "first-start")
+                Qt.callLater(firstStartCard.focusFirstAction)
+        }
+    }
+    Component.onCompleted: {
+        if (window.shownScreen === "accounts")
+            Qt.callLater(openSettings)
+        else if (window.shownScreen === "first-start")
+            Qt.callLater(firstStartCard.focusFirstAction)
+    }
+
     Connections {
         target: Session
 
         function onQuitRequested() {
             window.close()
         }
+    }
+
+    // A sign-in that ended with an account shows it: in Settings → Accounts until M2.
+    Connections {
+        target: window.signIn
+
+        function onFinished(accountId: string) {
+            if (accountId.length === 0 || window.shownScreen !== "accounts")
+                return
+            window.openSettings()
+            settingsPopup.showAccount(accountId)
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+,"
+        enabled: window.shownScreen === "accounts" && !settingsPopup.visible
+        onActivated: window.openSettings()
     }
 
     Rectangle {
@@ -160,6 +221,45 @@ T.ApplicationWindow {
                 }
             }
         }
+    }
+
+    // --- First start (DESIGN §3.3): the card, centred under the header ------------------------
+    Item {
+        id: firstStartPage
+
+        objectName: "firstStartPage"
+        x: window.frameWidth
+        y: window.frameWidth + Theme.headerHeight
+        width: window.width - 2 * window.frameWidth
+        height: window.height - y - window.frameWidth
+        visible: window.shownScreen === "first-start"
+
+        SignInCard {
+            id: firstStartCard
+
+            anchors.centerIn: parent
+            width: Theme.signInCardWidth
+            signIn: window.signIn
+            framed: true
+        }
+    }
+
+    // --- Settings (DESIGN §3.9), with Accounts ------------------------------------------------
+    SettingsDialog {
+        id: settingsPopup
+
+        settings: window.settings
+        accounts: window.accounts
+        signIn: window.signIn
+    }
+
+    // --- The toast (DESIGN §3.8) -------------------------------------------------------------
+    ToastHost {
+        id: toastHost
+
+        objectName: "toastHost"
+        anchors.fill: parent
+        toasts: window.toasts
     }
 
     // --- Resize band (inside the frame; see docs/DESIGN.md §3.1) -------------------------------

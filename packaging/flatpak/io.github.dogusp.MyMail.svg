@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- The app mark (docs/DESIGN.md, first start): the mail glyph in accentOn on an accent tile
+       with a 25 % radius, flat. Light theme, default (blue) accent. -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="#005db9"/>
+  <g transform="translate(34 34) scale(3.75)" fill="none" stroke="#ffffff" stroke-width="1.6"
+     stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2" y="3.5" width="12" height="9" rx="1.5"/>
+    <path d="M2.6 4.6L8 8.6l5.4-4"/>
+  </g>
+</svg>

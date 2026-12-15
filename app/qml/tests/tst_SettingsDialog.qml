@@ -1,0 +1,737 @@
+import QtQuick
+import QtTest
+import MyMail
+import "mock" as Core
+
+// Settings (DESIGN §3.9) and Settings → Accounts (§3.10) with the toast of a removal (§3.8),
+// driven through the stand-in core objects.
+TestCase {
+    id: testCase
+
+    name: "SettingsDialog"
+    width: 1280
+    height: 800
+    visible: true
+    when: windowShown
+
+    Component {
+        id: harness
+
+        FocusScope {
+            id: root
+
+            property alias opener: opener
+            property alias dialog: dialog
+            property alias settings: settings
+            property alias accounts: accounts
+            property alias toasts: toasts
+            property alias signIn: signIn
+            property alias host: host
+
+            width: testCase.width
+            height: testCase.height
+            focus: true
+
+            Core.Settings {
+                id: settings
+            }
+            Core.Toasts {
+                id: toasts
+            }
+            Core.Accounts {
+                id: accounts
+
+                toasts: toasts
+            }
+            Core.SignIn {
+                id: signIn
+            }
+
+            Button {
+                id: opener
+
+                x: 10
+                y: 10
+                text: "Settings"
+                onClicked: dialog.openFromPointer()
+            }
+
+            SettingsDialog {
+                id: dialog
+
+                settings: settings
+                accounts: accounts
+                signIn: signIn
+            }
+
+            ToastHost {
+                id: host
+
+                toasts: toasts
+            }
+        }
+    }
+
+    function make() {
+        const h = createTemporaryObject(harness, testCase)
+        verify(h)
+        h.forceActiveFocus()
+        return h
+    }
+
+    // Opened from the keyboard, as `Ctrl+,` does: the focus shows.
+    function openFromKeyboard(h) {
+        h.opener.forceActiveFocus(Qt.TabFocusReason)
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        if (h.dialog.accountsPage)
+            waitForPolish(h.dialog.accountsPage.list)
+        return h.dialog.accountsPage
+    }
+
+    function cleanup() {
+        Session.reset()
+    }
+
+    function rowAt(page, index) {
+        return page.list.itemAtIndex(index)
+    }
+
+    function names(h) {
+        const list = []
+        for (let i = 0; i < h.accounts.count; ++i)
+            list.push(h.accounts.get(i).displayName)
+        return list
+    }
+
+    // --- The frame (§3.9) -------------------------------------------------------------------
+
+    function test_size_and_place() {
+        const h = make()
+        openFromKeyboard(h)
+        compare(h.dialog.width, Theme.settingsWidth)
+        compare(h.dialog.height, Theme.settingsHeight)
+        compare(h.dialog.x, (testCase.width - Theme.settingsWidth) / 2)
+        compare(h.dialog.y, 90, "10 px above centre: top 90 in an 800 px window")
+        compare(h.dialog.title, "Settings")
+        compare(findChild(h.dialog.header, "dialogTitle").text, "Settings")
+        compare(findChild(h.dialog.header, "dialogTitle").textStyle, Label.Heading)
+        compare(h.dialog.header.height, Theme.dialogHeaderHeight)
+        verify(h.dialog.modal)
+        compare(h.dialog.background.elevation, FloatingSurface.Dialog)
+    }
+
+    function test_a_small_window_shrinks_it() {
+        const window = testCase.Window.window
+        const h = make()
+        window.width = 700
+        window.height = 500
+        openFromKeyboard(h)
+        compare(h.dialog.width, 700 - 2 * Theme.dialogMargin)
+        compare(h.dialog.height, 500 - 2 * Theme.dialogMargin)
+        compare(h.dialog.y, Theme.dialogMargin)
+        window.width = testCase.width
+        window.height = testCase.height
+    }
+
+    function test_it_opens_on_the_navigation_and_returns_the_focus_data() {
+        return [
+            { tag: "Esc", how: "esc" },
+            { tag: "Close button", how: "close" },
+            { tag: "Ctrl+,", how: "shortcut" }
+        ]
+    }
+
+    function test_it_opens_on_the_navigation_and_returns_the_focus(data) {
+        const h = make()
+        openFromKeyboard(h)
+        verify(h.dialog.navigation.activeFocus)
+        verify(h.dialog.navigation.visualFocus, "opened from the keyboard, the focus shows")
+        if (data.how === "esc")
+            keyClick(Qt.Key_Escape)
+        else if (data.how === "close")
+            mouseClick(h.dialog.closeButton)
+        else
+            keySequence("Ctrl+,")
+        tryVerify(() => !h.dialog.visible)
+        tryVerify(() => h.opener.activeFocus, 1000, "the focus goes back to what opened it")
+    }
+
+    function test_opened_with_the_pointer_the_focus_does_not_show() {
+        const h = make()
+        mouseClick(h.opener)
+        tryVerify(() => h.dialog.opened)
+        verify(h.dialog.navigation.activeFocus)
+        verify(!h.dialog.navigation.visualFocus)
+    }
+
+    function test_tab_cycles_inside() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.list.currentIndex = 0
+        const order = [page.listControl, rowAt(page, 0).moreButton, page.addButton,
+                       h.dialog.closeButton, h.dialog.navigation, page.listControl]
+        for (const item of order) {
+            keyClick(Qt.Key_Tab)
+            verify(item.activeFocus, item + " has the focus")
+        }
+        keyClick(Qt.Key_Backtab)
+        verify(h.dialog.navigation.activeFocus)
+        keyClick(Qt.Key_Backtab)
+        verify(h.dialog.closeButton.activeFocus, "Shift+Tab goes round too")
+        verify(!h.opener.activeFocus)
+    }
+
+    function test_the_navigation_keys() {
+        const h = make()
+        openFromKeyboard(h)
+        const title = findChild(h.dialog.contentItem, "sectionTitle")
+        compare(title.text, "Accounts")
+        verify(h.dialog.accountsPage)
+        keyClick(Qt.Key_Down)
+        compare(h.settings.section, 1)
+        compare(title.text, "Appearance")
+        verify(!h.dialog.accountsPage, "only Accounts is built")
+        keyClick(Qt.Key_End)
+        compare(h.settings.section, 5)
+        keyClick(Qt.Key_Down)
+        compare(h.settings.section, 5, "the last stays the last")
+        keyClick(Qt.Key_Up)
+        compare(h.settings.section, 4)
+        keyClick(Qt.Key_Home)
+        compare(h.settings.section, 0)
+        keyClick(Qt.Key_Up)
+        compare(h.settings.section, 0)
+        compare(h.settings.calls, ["showSection 1", "showSection 5", "showSection 4", "showSection 0"])
+        verify(h.dialog.navigation.activeFocus, "the navigation keeps the focus")
+    }
+
+    function test_the_navigation_with_the_pointer() {
+        const h = make()
+        openFromKeyboard(h)
+        const list = h.dialog.navigation.contentItem
+        const item = list.itemAtIndex(3)
+        compare(item.modelData, "Writing")
+        mouseClick(item)
+        compare(h.settings.section, 3)
+        verify(h.dialog.navigation.activeFocus)
+        verify(!h.dialog.navigation.visualFocus)
+    }
+
+    function test_the_navigation_looks_data() {
+        return [{ tag: "light", dark: false }, { tag: "dark", dark: true }]
+    }
+
+    function test_the_navigation_looks(data) {
+        Session.dark = data.dark
+        const h = make()
+        openFromKeyboard(h)
+        const list = h.dialog.navigation.contentItem
+        const selected = list.itemAtIndex(0)
+        const other = list.itemAtIndex(1)
+        compare(selected.height, Theme.control)
+        compare(selected.radius, Theme.radiusControl)
+        verify(Qt.colorEqual(selected.color, Theme.selection))
+        compare(other.color.a, 0)
+        compare(selected.Accessible.role, Accessible.PageTab)
+        verify(selected.Accessible.selected)
+        verify(!other.Accessible.selected)
+        compare(h.dialog.navigation.Accessible.role, Accessible.PageTabList)
+        compare(list.width, Theme.settingsNavWidth - 2 * Theme.space10 - Theme.borderWidth)
+        const ring = findChild(selected, "focusRing")
+        verify(ring.visible, "keyboard focus shows on the selected section")
+        verify(!findChild(other, "focusRing").visible)
+    }
+
+    function test_settings_reopens_at_the_section_last_shown() {
+        const h = make()
+        h.settings.section = 2
+        openFromKeyboard(h)
+        compare(findChild(h.dialog.contentItem, "sectionTitle").text, "Mail")
+        compare(h.dialog.navigation.contentItem.currentIndex, 2)
+    }
+
+    // --- Accounts (§3.10) -------------------------------------------------------------------
+
+    function test_the_rows() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        compare(page.list.count, 3)
+        const first = rowAt(page, 0)
+        const third = rowAt(page, 2)
+        compare(findChild(first, "nameLine").text, "Alex Morgan")
+        compare(findChild(first, "addressText").text, "<alex.morgan@example.com>")
+        compare(findChild(first, "kindLine").text, "Work · Microsoft 365")
+        verify(!findChild(first, "needsSignInLine").visible)
+        verify(!first.signInButton.visible)
+        verify(findChild(third, "needsSignInLine").visible)
+        verify(third.signInButton.visible)
+        compare(third.signInButton.size, Button.Small)
+        compare(findChild(third, "kindLine").text,
+                "Work · Microsoft 365 · your organisation's own app registration")
+        compare(first.Accessible.role, Accessible.ListItem)
+        compare(first.Accessible.name, "Alex Morgan, alex.morgan@example.com, Work, Microsoft 365")
+        verify(third.Accessible.name.endsWith(", needs you to sign in again"))
+        verify(findChild(first, "grip").Accessible.ignored, "the grip is decorative")
+        compare(first.moreButton.text, "More for this account")
+        compare(page.listControl.Accessible.role, Accessible.List)
+        // The kind line and the warning line are 2 px apart (§3.10).
+        verify(third.height > first.height)
+    }
+
+    // An account without a name is shown by its address alone (DESIGN §6).
+    function test_a_row_without_a_name() {
+        const h = make()
+        h.accounts.setProperty(1, "displayName", "")
+        const page = openFromKeyboard(h)
+        const row = rowAt(page, 1)
+        compare(findChild(row, "nameLine").text, "sam.lee@example.org")
+        verify(!findChild(row, "addressText").visible, "the address is not repeated")
+    }
+
+    // The sign-in dialog closes when the core says the sign-in is over; showing the account it
+    // ended with is the window's (one handler, tst_Main), not the dialog's.
+    function test_a_finished_sign_in_closes_the_card() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.addButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => h.dialog.signInDialog.opened)
+        h.signIn.finished("a3")
+        tryVerify(() => !h.dialog.signInDialog.visible)
+        tryVerify(() => page.addButton.activeFocus, 1000, "the focus goes back to Add an account")
+        compare(page.list.currentIndex, 0, "the dialog itself moves nothing")
+    }
+
+    // The window opens Settings and shows the new account in the same turn (first start's
+    // sign-in): the account wins over the dialog's own first focus, once it has opened.
+    function test_an_account_shown_while_opening_gets_the_focus() {
+        const h = make()
+        h.opener.forceActiveFocus(Qt.TabFocusReason)
+        h.dialog.openFromKeyboard()
+        h.dialog.showAccount("a2")
+        verify(!h.dialog.opened, "still opening")
+        tryVerify(() => h.dialog.opened)
+        const page = h.dialog.accountsPage
+        tryCompare(page.list, "currentIndex", 1)
+        tryVerify(() => page.listControl.activeFocus)
+        verify(page.listControl.visualFocus)
+        compare(h.dialog.pendingAccount, "")
+    }
+
+    function test_back_to_the_start_closes_the_card() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        h.dialog.signInDialog.open()
+        tryVerify(() => h.dialog.signInDialog.opened)
+        h.signIn.finished("")
+        tryVerify(() => !h.dialog.signInDialog.visible)
+        compare(page.list.currentIndex, 0, "nothing to show")
+        verify(h.dialog.opened, "Settings stays")
+    }
+
+    function test_the_list_keys() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        verify(page.listControl.activeFocus)
+        verify(page.listControl.visualFocus)
+        compare(page.list.currentIndex, 0)
+        verify(findChild(rowAt(page, 0), "focusRing").visible, "the current row shows the focus")
+        keyClick(Qt.Key_Down)
+        compare(page.list.currentIndex, 1)
+        verify(findChild(rowAt(page, 1), "focusRing").visible)
+        verify(!findChild(rowAt(page, 0), "focusRing").visible)
+        keyClick(Qt.Key_End)
+        compare(page.list.currentIndex, 2)
+        keyClick(Qt.Key_Down)
+        compare(page.list.currentIndex, 2)
+        keyClick(Qt.Key_Home)
+        compare(page.list.currentIndex, 0)
+        keyClick(Qt.Key_Up)
+        compare(page.list.currentIndex, 0)
+        compare(h.accounts.calls, [], "moving the focus changes nothing")
+    }
+
+    // Delete removes the current account, as in every mail and file app; Undo is on the toast.
+    function test_delete_removes_the_current_account() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Delete, Qt.ShiftModifier)
+        compare(page.list.count, 3, "Shift+Delete is not this key")
+        keyClick(Qt.Key_Delete)
+        compare(names(h), ["Alex Morgan", "Jordan Ellis"])
+        compare(h.accounts.calls, ["removeAccount 1"])
+        compare(page.list.currentIndex, 1, "the next account takes its place")
+        verify(page.listControl.activeFocus)
+        verify(page.listControl.visualFocus, "the keyboard's focus shows")
+        keyClick(Qt.Key_Delete)
+        keyClick(Qt.Key_Delete)
+        compare(page.list.count, 0)
+        verify(page.addButton.activeFocus, "with no account left, Add an account has the focus")
+        verify(page.addButton.visualFocus)
+        keyClick(Qt.Key_Delete)
+        compare(h.accounts.calls.length, 3, "nothing more to remove")
+    }
+
+    // The last account removed, then brought back (Undo): the list has a current row again,
+    // so the keys act on it.
+    function test_a_row_that_comes_back_is_current() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Delete)
+        keyClick(Qt.Key_Delete)
+        keyClick(Qt.Key_Delete)
+        compare(page.list.count, 0)
+        h.accounts.append({ accountId: "a1", displayName: "Alex Morgan",
+                            address: "alex.morgan@example.com", initials: "AM",
+                            kindLine: "Work · Microsoft 365", needsSignIn: false,
+                            spokenName: "Alex Morgan, alex.morgan@example.com, Work, Microsoft 365" })
+        tryCompare(page.list, "currentIndex", 0)
+        page.listControl.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Delete)
+        compare(page.list.count, 0, "Delete acts on the row that came back")
+    }
+
+    function test_the_menu_shows_the_delete_key() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Return)
+        const menu = findChild(page, "accountMenu")
+        tryVerify(() => menu.opened)
+        compare(findChild(menu, "menuRemove").shortcut, "Delete")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !menu.visible)
+    }
+
+    function test_alt_arrows_move_the_account() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        const spy = createTemporaryQmlObject("import QtTest; SignalSpy { signalName: 'announcement' }",
+                                             testCase)
+        spy.target = h.accounts
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Down, Qt.AltModifier)
+        compare(names(h), ["Sam Lee", "Alex Morgan", "Jordan Ellis"])
+        compare(page.list.currentIndex, 1, "the focus stays on the moved account")
+        compare(spy.count, 1)
+        compare(spy.signalArguments[0][0], "Moved Alex Morgan to position 2 of 3")
+        keyClick(Qt.Key_Down, Qt.AltModifier)
+        compare(names(h), ["Sam Lee", "Jordan Ellis", "Alex Morgan"])
+        keyClick(Qt.Key_Down, Qt.AltModifier)
+        compare(names(h), ["Sam Lee", "Jordan Ellis", "Alex Morgan"], "the last stays the last")
+        keyClick(Qt.Key_Up, Qt.AltModifier)
+        keyClick(Qt.Key_Up, Qt.AltModifier)
+        keyClick(Qt.Key_Up, Qt.AltModifier)
+        compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"])
+        compare(page.list.currentIndex, 0)
+        compare(h.accounts.calls, ["move 0 1", "move 1 2", "move 2 1", "move 1 0"])
+        compare(spy.count, 4)
+        compare(spy.signalArguments[3][0], "Moved Alex Morgan to position 1 of 3")
+    }
+
+    function test_the_menu_opens_from_the_keyboard_data() {
+        return [
+            { tag: "Enter", key: Qt.Key_Return, modifiers: Qt.NoModifier },
+            { tag: "Menu", key: Qt.Key_Menu, modifiers: Qt.NoModifier },
+            { tag: "Shift+F10", key: Qt.Key_F10, modifiers: Qt.ShiftModifier }
+        ]
+    }
+
+    function test_the_menu_opens_from_the_keyboard(data) {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(data.key, data.modifiers)
+        tryVerify(() => page.menu.opened)
+        compare(page.menuRow, 0)
+        // Under the More button, right edges aligned.
+        const more = rowAt(page, 0).moreButton
+        const edge = more.mapToItem(page, more.width, more.height)
+        compare(page.menu.x + page.menu.width, edge.x)
+        verify(page.menu.y > edge.y)
+        compare(page.menu.width, Theme.menuWidth)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !page.menu.visible)
+        verify(h.dialog.visible, "the first Esc closes only the menu")
+        tryVerify(() => page.listControl.activeFocus, 1000, "the focus goes back to the list")
+        verify(page.listControl.visualFocus, "and shows, as the keyboard moved it")
+    }
+
+    function test_the_menu_items_data() {
+        return [
+            { tag: "first row", row: 0, up: false, down: true },
+            { tag: "middle row", row: 1, up: true, down: true },
+            { tag: "last row", row: 2, up: true, down: false }
+        ]
+    }
+
+    function test_the_menu_items(data) {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.openMenu(data.row, null, false)
+        tryVerify(() => page.menu.opened)
+        const signIn = findChild(page.menu.contentItem, "menuSignInAgain")
+        const up = findChild(page.menu.contentItem, "menuMoveUp")
+        const down = findChild(page.menu.contentItem, "menuMoveDown")
+        const remove = findChild(page.menu.contentItem, "menuRemove")
+        compare(signIn.text, "Sign in again")
+        verify(signIn.enabled, "always offered")
+        compare(up.shortcut, "Alt+Up")
+        compare(down.shortcut, "Alt+Down")
+        compare(up.enabled, data.up)
+        compare(down.enabled, data.down)
+        verify(remove.destructive)
+        compare(remove.text, "Remove from my-mail")
+        compare(page.menu.count, 5, "four items and a separator")
+    }
+
+    function test_move_from_the_menu() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.openMenu(1, null, false)
+        tryVerify(() => page.menu.opened)
+        mouseClick(findChild(page.menu.contentItem, "menuMoveUp"))
+        compare(names(h), ["Sam Lee", "Alex Morgan", "Jordan Ellis"])
+        tryVerify(() => !page.menu.visible)
+        page.openMenu(0, null, false)
+        tryVerify(() => page.menu.opened)
+        mouseClick(findChild(page.menu.contentItem, "menuMoveDown"))
+        compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"])
+    }
+
+    function test_first_letters_jump_in_the_menu() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => page.menu.opened)
+        verify(findChild(page.menu.contentItem, "menuSignInAgain").activeFocus,
+               "opened from the keyboard, the first item has the focus")
+        verify(findChild(page.menu.contentItem, "menuSignInAgain").visualFocus)
+        keyClick("r")
+        verify(findChild(page.menu.contentItem, "menuRemove").activeFocus)
+        keyClick("m")
+        // "Move up" is disabled on the first row, so M finds "Move down".
+        verify(findChild(page.menu.contentItem, "menuMoveDown").activeFocus)
+        keyClick("s")
+        verify(findChild(page.menu.contentItem, "menuSignInAgain").activeFocus)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => h.dialog.signInDialog.opened)
+        compare(h.signIn.calls, ["signInAgain a1"])
+        compare(h.accounts.calls, [])
+        compare(h.dialog.signInDialog.title, "Sign in again")
+    }
+
+    function test_remove_and_undo_with_the_toast() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => page.menu.opened)
+        mouseClick(findChild(page.menu.contentItem, "menuRemove"))
+        compare(names(h), ["Alex Morgan", "Jordan Ellis"])
+        compare(h.accounts.calls, ["removeAccount 1"])
+        tryVerify(() => h.host.toast.opened)
+        compare(h.host.toast.message, "Removed sam.lee@example.org from my-mail. Its mail stays on the server.")
+        compare(h.host.toast.actionText, "Undo")
+        tryVerify(() => page.listControl.activeFocus, 1000, "the focus stays in the list")
+        compare(page.list.currentIndex, 1)
+        verify(h.dialog.visible)
+
+        mouseClick(h.host.toast.actionButton)
+        compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"], "back where it was")
+        compare(h.toasts.calls, ["act"])
+        tryVerify(() => !h.host.toast.visible)
+    }
+
+    function test_ctrl_z_undoes_a_removal_inside_settings() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.removeAccount(0)
+        tryVerify(() => h.host.toast.opened)
+        keySequence("Ctrl+Z")
+        compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"])
+        compare(h.toasts.calls, ["act"])
+        tryVerify(() => !h.host.toast.visible)
+        verify(h.dialog.visible, "Settings stays open")
+    }
+
+    function test_removing_the_last_account_moves_the_focus_to_add() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.removeAccount(2)
+        page.removeAccount(1)
+        page.removeAccount(0)
+        compare(h.accounts.count, 0)
+        verify(page.addButton.activeFocus)
+    }
+
+    function test_sign_in_again_from_the_row() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.list.currentIndex = 2
+        keyClick(Qt.Key_Tab)
+        verify(page.listControl.activeFocus)
+        keyClick(Qt.Key_Tab)
+        verify(rowAt(page, 2).signInButton.activeFocus, "the current row's Sign in again")
+        keyClick(Qt.Key_Tab)
+        verify(rowAt(page, 2).moreButton.activeFocus)
+        keyClick(Qt.Key_Tab)
+        verify(page.addButton.activeFocus)
+        keyClick(Qt.Key_Backtab)
+        keyClick(Qt.Key_Backtab)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => h.dialog.signInDialog.opened)
+        compare(h.signIn.calls, ["signInAgain a3"])
+        // Closing it cancels the sign-in and gives the focus back to the button.
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.signInDialog.visible)
+        compare(h.signIn.calls, ["signInAgain a3", "cancel"])
+        verify(h.dialog.visible)
+        tryVerify(() => rowAt(page, 2).signInButton.activeFocus)
+    }
+
+    function test_add_an_account_opens_the_card_over_settings() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        compare(h.signIn.state, "first-start")
+        // The dialog never shows first start's words: the sign-in has started when it opens.
+        let stateWhenOpening = ""
+        h.dialog.signInDialog.aboutToShow.connect(() => { stateWhenOpening = h.signIn.state })
+        mouseClick(page.addButton)
+        compare(stateWhenOpening, "waiting")
+        tryVerify(() => h.dialog.signInDialog.opened)
+        compare(h.signIn.calls, ["start"])
+        compare(h.accounts.calls, [])
+        compare(h.dialog.signInDialog.title, "Add an account")
+        verify(!h.dialog.signInDialog.card.framed)
+        compare(h.dialog.signInDialog.width, Theme.signInCardWidth)
+        tryVerify(() => findChild(h.dialog.signInDialog.card, "secondaryAction").activeFocus,
+                  1000, "Cancel has the focus")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.signInDialog.visible)
+        verify(h.dialog.visible, "Settings is still open")
+    }
+
+    // The card remembers where its focus was ("Go to it" in state 5); opened again on a state
+    // where that button is hidden, the focus never lands on it, not even while it fades in.
+    function test_a_reopened_sign_in_never_focuses_a_hidden_button() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        h.signIn.state = "already-here"
+        page.addAccount()
+        tryVerify(() => h.dialog.signInDialog.opened)
+        h.signIn.state = "already-here"
+        tryVerify(() => findChild(h.dialog.signInDialog.card, "primaryAction").activeFocus,
+                  1000, "Go to it has the focus")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.signInDialog.visible)
+        h.signIn.state = "first-start"
+        const hidden = []
+        const record = () => {
+            const item = h.host.Window.window.activeFocusItem
+            if (item && !item.visible)
+                hidden.push(item.objectName)
+        }
+        h.host.Window.window.activeFocusItemChanged.connect(record)
+        page.addAccount()
+        record()
+        tryVerify(() => h.dialog.signInDialog.opened)
+        record()
+        h.host.Window.window.activeFocusItemChanged.disconnect(record)
+        compare(hidden, [])
+        verify(findChild(h.dialog.signInDialog.card, "secondaryAction").activeFocus,
+               "Cancel has the focus")
+    }
+
+    function test_a_click_on_a_row_selects_it() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        mouseClick(rowAt(page, 1), 200, 10)
+        compare(page.list.currentIndex, 1)
+        verify(page.listControl.activeFocus)
+        verify(!page.listControl.visualFocus, "no ring after a click")
+        verify(!findChild(rowAt(page, 1), "focusRing").visible)
+    }
+
+    function test_right_click_opens_the_menu_at_the_pointer() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        const row = rowAt(page, 1)
+        mouseClick(row, 300, 20, Qt.RightButton)
+        tryVerify(() => page.menu.opened)
+        compare(page.menuRow, 1)
+        const at = row.mapToItem(page, 300, 20)
+        compare(page.menu.x, at.x)
+        compare(page.menu.y, at.y)
+        mouseClick(row.moreButton)
+        tryVerify(() => !page.menu.visible || page.menuRow === 1)
+    }
+
+    function test_the_more_button_opens_the_menu_from_the_keyboard() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Tab)
+        verify(rowAt(page, 0).moreButton.activeFocus)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => page.menu.opened)
+        verify(findChild(page.menu.contentItem, "menuSignInAgain").activeFocus)
+        keyClick(Qt.Key_Down)
+        verify(findChild(page.menu.contentItem, "menuMoveDown").activeFocus,
+               "Down skips the disabled Move up")
+        keyClick(Qt.Key_Return)
+        compare(names(h), ["Sam Lee", "Alex Morgan", "Jordan Ellis"])
+    }
+
+    function test_the_more_button_opens_the_menu() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        mouseClick(rowAt(page, 2).moreButton)
+        tryVerify(() => page.menu.opened)
+        compare(page.menuRow, 2)
+        verify(!findChild(page.menu.contentItem, "menuMoveDown").enabled)
+    }
+
+    function test_drag_a_row() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        const first = rowAt(page, 0)
+        const line = findChild(page, "dropLine")
+        const step = first.height
+        mousePress(first, 300, 20)
+        for (let y = 20; y <= 20 + 2 * step + 4; y += 8)
+            mouseMove(first, 300, y)
+        tryVerify(() => page.dragFrom === 0)
+        compare(page.dropIndex, 2)
+        verify(line.visible, "the drop line shows")
+        compare(line.height, Theme.focusRingWidth)
+        verify(Qt.colorEqual(line.color, Theme.accent))
+        const target = rowAt(page, 2)
+        compare(line.y, target.y + target.height - line.height / 2, "under the last row")
+        mouseRelease(first, 300, 20 + 2 * step + 4)
+        compare(names(h), ["Sam Lee", "Jordan Ellis", "Alex Morgan"])
+        verify(!line.visible)
+        compare(page.dragFrom, -1)
+    }
+
+    function test_dropping_a_row_where_it_was_changes_nothing() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        const second = rowAt(page, 1)
+        mousePress(second, 300, 20)
+        for (let y = 20; y <= 60; y += 8)
+            mouseMove(second, 300, y)
+        for (let y = 60; y >= 20; y -= 8)
+            mouseMove(second, 300, y)
+        mouseRelease(second, 300, 20)
+        compare(h.accounts.calls, [])
+        compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"])
+    }
+}

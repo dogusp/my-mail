@@ -57,14 +57,14 @@ Hex values for the default accent (blue). The neutral colours are my-kde's graph
 | `pane` | `#1a1e24` | `#e9ecf0` | message list, cards, search field, invitation card (my-kde `bg2`) |
 | `raised` | `#232830` | `#e9ecf0` | menus, popups, tooltips, toasts, the command palette (dark `bg3`, light `bg2`: a raised surface is never darker than what is under it) |
 | `border` | `#2c323b` | `#c5ccd6` | separators, outlines of cards, chips, fields and secondary buttons |
-| `borderStrong` | `#4a5361` | `#a3adba` | outline of everything on `raised` (menus, popups, toasts); field outlines in higher contrast mode |
+| `borderStrong` | `#4a5361` | `#a3adba` | outline of everything that floats: menus, popups, toasts, and dialogs (which are `pane` filled, §3.9); field outlines in higher contrast mode |
 | `text` | `#e6e9ef` | `#232831` | primary text, titles, sender and subject |
 | `textSoft` | `#c9cfd8` | `#3a414c` | body text, toolbar labels, secondary text **on a selected row** |
 | `muted` | `#9aa3b2` | `#565d6a` | metadata: times, previews, counts, labels, placeholders, idle icons |
-| `faint` | `#6b7381` | `#7d8592` | **disabled** text and icons only. It never carries information (fails 4.5:1) |
+| `faint` | `#6b7381` | `#7d8592` | **disabled** text and icons, and purely decorative marks (the drag grip in Settings → Accounts). It never carries information (fails 4.5:1) |
 | `accent` | `#62a9ef` | `#005db9` | primary buttons, unread dot and counts, links, focus ring, progress, active tab underline |
 | `accentOn` | `#0d0f12` | `#ffffff` | text and icons on `accent` (my-kde dark `bg0` / white) |
-| `accentHover` | `#89bef3` | `#004990` | links under the pointer (an underline appears as well) |
+| `accentHover` | `#89bef3` | `#004990` | links and text buttons under the pointer (links also get an underline); the **fill** of a primary button under the pointer (as drawn) |
 | `link` | = `accent` | = `accent` | links in our own interface and in message bodies |
 | `selection` | `#203f5f` | `#bfd2e6` | the selected row, folder, chip and switch segment; the invitation's month strip |
 | `selectionInactive` | `#262e3a` | `#d6dce4` | selection while the window is not active; recipient chips; the remote-pictures bar; progress track |
@@ -73,13 +73,19 @@ Hex values for the default accent (blue). The neutral colours are my-kde's graph
 | `press` | `rgba(230,233,239,0.11)` | `rgba(35,40,49,0.10)` | overlay while pressed or while the control's menu is open |
 | `focusRing` | = `accent` | = `accent` | 2 px keyboard focus ring |
 | `positive` | `#36c888` | `#146c43` | "You are free then", the synced dot, the lock on first start (light differs from my-kde, see §2.2) |
-| `warning` | `#feca6e` | `#8f5c0c` | **icons and shapes only**: flag, conflict, offline dot, admin-consent sign (my-kde `neutral`) |
-| `negative` | `#f15e5f` | `#a11620` | errors, high importance, failed sending, invalid recipient |
-| `scrim` | `rgba(0,0,0,0.40)` | `rgba(35,40,49,0.20)` | behind the rare modal dialog |
+| `warning` | `#feca6e` | `#84550b` | flag, conflict, offline dot, sign-in warning and lock circles; as **text** only for the account warning line in Settings → Accounts (dark is my-kde `neutral`; light is `neutral` `#8f5c0c` darkened 8 % toward black so it reads as text, §2.2) |
+| `negative` | `#f15e5f` | `#a11620` | errors, high importance, failed sending, invalid recipient, destructive menu items ("Remove from my-mail") |
+| `negativeHover` | `#f47b7c` | `#a11620` | a destructive menu item under the pointer (dark: `mix(negative, white, 0.18)`, §2.2; light: unchanged) |
+| `scrimTint` | `window` at 0.45 | `window` at 0.45 | first scrim layer behind a modal dialog: it dims the window toward its own ground (the drawing shows the window at 55 %) |
+| `scrim` | `rgba(0,0,0,0.40)` | `rgba(35,40,49,0.20)` | second scrim layer, over `scrimTint` |
 
-**State overlays.** For hover and press, the state colour is drawn over whatever is underneath. On a
-primary (accent) button the overlay is `accentOn` at the same opacity. A selected row shows no hover
-overlay.
+**State overlays.** For hover and press, the state colour is drawn over whatever is underneath. A
+selected row shows no hover overlay. Three exceptions, as drawn on 2026-12-15:
+- a **primary button** under the pointer changes its fill to `accentHover`. Pressed, it gets
+  `accentOn` at `pressOpacity` over `accentHover`;
+- a **text button** (`tx`) under the pointer gets the `hover` overlay and its text turns
+  `accentHover`;
+- a **destructive menu item** under the pointer gets the overlay and its text turns `negativeHover`.
 
 **Text on a selected row** (active or inactive selection): `text` stays `text`. `muted` becomes
 `textSoft`. `accent` text (unread counts) becomes `text`. Icons keep their colours (they pass 3:1).
@@ -136,9 +142,9 @@ gets corrected. The other nine accents are checked when the accent setting is bu
 | `accentHover` | 9.2 | – | – | – | – | – |
 | `positive` | 8.4 | 7.8 | – | – | – | – |
 | `negative` | 5.6 | 5.2 | 4.6 | – | – | – |
-| `warning` (icons) | – | 11.1 | – | 7.2 | 9.1 | – |
+| `warning` | 11.9 | 11.1 | 9.8 | 7.2 | 9.1 | 9.2 (measured) |
 | `faint` (disabled) | 3.8 | 3.5 | – | – | – | – |
-| `accentOn` on `accent` | 7.7 (hover 6.8, press 6.3) | | | | | |
+| `accentOn` on `accent` | 7.7 (hover on `accentHover` 9.8, press 7.9) | | | | | |
 | `focusRing` | 7.2 | 6.7 | 6.0 | 4.4 | 5.5 | – |
 
 **Light**
@@ -146,15 +152,15 @@ gets corrected. The other nine accents are checked when the accent setting is bu
 | Foreground | on `window` | on `pane` / `raised` | on `selection` | on `selectionInactive` | on `avatar` | on `hover` over `window` / `pane` |
 | --- | --- | --- | --- | --- | --- | --- |
 | `text` | 11.6 | 12.5 | 9.6 | 10.7 | – | – |
-| `textSoft` | 8.1 | 8.7 | 6.7 | 7.5 | – | – |
+| `textSoft` | 8.1 | 8.7 | 6.7 | 7.5 | 7.7 | – |
 | `muted` | 5.2 | 5.6 | **4.3 ✗** → `textSoft` | 4.8 | 4.9 | 4.7 / 5.0 |
 | `accent` | 5.05 (measured) | 5.4 | **4.2 ✗** → `text` | – | 4.8 | 4.54 (measured) / 4.9 |
 | `accentHover` | 7.0 | – | – | – | – | – |
 | `positive` | 5.1 | 5.4 | – | – | – | – |
 | `negative` | 6.2 | 6.7 | – | – | – | – |
-| `warning` (icons) | 4.5 | 4.8 | 3.7 | 4.1 | – | – |
+| `warning` | 5.0 | 5.4 | – | 4.6 | 4.8 | 4.5 / 4.8 |
 | `faint` (disabled) | 2.9 | 3.1 | – | – | – | – |
-| `accentOn` on `accent` | 6.4 (hover 5.71, press 5.23, measured) | | | | | |
+| `accentOn` on `accent` | 6.4 (hover on `accentHover` 8.9, press 6.9) | | | | | |
 | `focusRing` | 5.05 (measured) | 5.4 | 4.2 | – | – | – |
 
 **Failures found in the drawings and how they are fixed**
@@ -167,8 +173,13 @@ gets corrected. The other nine accents are checked when the accent setting is bu
 | light `accent` `#005fbf` on a hovered folder row (unread count) | 4.4 | the accent rule's guard (§2.3) takes blue one step darker, to `#005db9` (4.54). The selection follows: `#bfd3e7` becomes `#bfd2e6`. Neither change is visible to the eye |
 | light `accent` on my-kde `selection_inactive` `#d6dce4` (avatar initials of unread mail) | 4.5 for blue, below 4.5 for some accents | light `avatar` is its own token, `#d9dfe7`, so that any accent the rule produces reads at 4.5:1 or more |
 | **state** of selected rows, folders, chips and the Mail/Calendar switch: `selection` against its ground (WCAG 1.4.11) | 1.5 dark, 1.3 light | the fill stays, and a second cue is added: a 3 px `accent` bar at the leading edge of a selected row or folder, and a 1 px `accent` outline on a selected chip or switch segment. Drawn and approved by the owner on 2026-12-15. |
+| dark `negative` on a menu row under the pointer ("Remove from my-mail", Settings → Accounts drawing) | 3.8 on `hover` over `raised` | under the pointer a destructive label turns `negativeHover` `#f47b7c` (4.6). Light `negative` passes (6.0) and stays |
+| light `warning` `#8f5c0c` as text (the account warning line) on a hovered row | 4.3 on `hover` over `pane` | light `warning` is `#84550b` (4.8 there, 5.4 on `pane`). It is still `warning`, only darker |
+| the primary button under the pointer is drawn with an `accentHover` fill, not the old `accentOn` overlay (sign-in and Settings drawings) | 9.8 dark / 8.9 light | none needed. This replaces the measured overlay values (5.71 / 5.23 light) of the M0 review, and `theme_contrast` measures the new rule |
 
-`faint` stays below 4.5:1 on purpose and is only allowed for disabled things, which WCAG exempts.
+`faint` stays below 4.5:1 on purpose and is only allowed for disabled things and decorative marks,
+which WCAG exempts. `warning` never sits on `selection`: on a selected row only the flag icon uses
+it, and it measures 4.1:1 there in light (3:1 is enough for an icon).
 `border` (1.4:1 dark) is decorative. Every bordered control is identified by its label, icon or
 placeholder, and its focus ring is ≥ 3:1. When the portal asks for higher contrast (§2.10), borders
 become `borderStrong` and `muted` becomes `textSoft`.
@@ -224,10 +235,13 @@ heights are fixed, so every row measures the same everywhere.
 | `textXs` | 11 / 14 | 500 (400 provider label) | `kbd` hints, conversation count, invitation month/weekday, account provider label |
 | `textSm` | 12 / 16 | 400, 500 labels | times, folder counts, chips, section labels ("Favourites", date groups), status bar, field labels, sizes |
 | `textMd` | 13 / 18 | 400, 500 buttons, 600 unread subject | buttons, toolbar labels, list subject and preview, search, header metadata, bars, attachment names |
-| `textBase` | 14 / 20 | 400, 500, 600 | folder names, sender in the list, "New mail", recipient input, sign-in buttons |
+| `textBase` | 14 / 20 | 400, 500, 600 | folder names, sender in the list, "New mail", recipient input, sign-in buttons, toast message, menu rows, Settings navigation and account names |
+| `paragraph` | 14 / 21 | 400 (500 for an inline name) | multi-line explanations in `textSoft`: sign-in state paragraphs, the consent explanation (14 at line height 1.5, as drawn) |
+| `note` | 13 / 19.5 | 400 | secondary explanations in `muted`: sign-in notes, the notes in Settings → Accounts (13 at line height 1.5, as drawn) |
+| `textHeading` | 16 / 20 | 600 | dialog header titles ("Settings") |
 | `textLg` | 15 / 24 | 400 body, 600 titles | message body (1.6), invitation title, writing subject, first-start paragraph and its 44 px button |
 | `textXl` | 18 / 24 | 600 | dialog titles, empty-state headlines, the command palette input |
-| `title` | 20 / 26 | 600 | list title ("Inbox"), sign-in state titles, invitation day number |
+| `title` | 20 / 26 | 600 | list title ("Inbox"), sign-in state titles, Settings section titles, invitation day number |
 | `titleLg` | 22 / 28 | 600 | message subject in the reading pane |
 | `display` | 26 / 32 | 600 | first-start headline |
 | `mono` | 13 / 18 | 400 | client and tenant IDs, message source, plain-text tables when the sender used fixed width |
@@ -250,10 +264,12 @@ A 2 px base. The tokens are named by their size (`space2` … `space48`) so they
 | `space14` | 14 | reading pane block gap, invitation card padding (vertical) |
 | `space16` | 16 | invitation card padding (horizontal), writing field left inset |
 | `space18` | 18 | list content left inset (title, chips, group headers) |
-| `space20` | 20 | reading pane top padding |
+| `space20` | 20 | reading pane top padding, dialog header left padding |
+| `space22` | 22 | Settings content top and bottom padding (as drawn) |
 | `space24` | 24 | writing body side padding, sign-in outer padding |
 | `space28` | 28 | reading pane side padding |
-| `space32` | 32 | consent card side padding, gap between sign-in cards |
+| `space32` | 32 | consent card side padding, sign-in state card top and bottom padding |
+| `space36` | 36 | sign-in state card side padding (as drawn) |
 | `space40` | 40 | first-start card padding |
 | `space48` | 48 | sign-in page side padding |
 
@@ -289,8 +305,25 @@ new pill height gets its own token here, rather than computing it in QML.
 | `toolbarHeight` | 48 | reading pane toolbar |
 | `actionBarHeight` | 52 | writing window action bar |
 | `statusBarHeight` | 28 | status bar |
-| `iconSm` / `icon` / `iconLg` | 12 / 16 / 18 | window glyphs and chevrons / everything / file icons |
-| `avatarSm` / `avatarLg` | 32 / 38 | list / reading header |
+| `iconSm` / `icon` / `iconLg` | 12 / 16 / 18 | window glyphs and chevrons / everything / file icons and status-circle glyphs |
+| `iconInline` | 13 | the warning icon inside a 12 px text line (Settings → Accounts) |
+| `iconBack` | 14 | the Back chevron in sign-in |
+| `iconDismiss` | 10 | the × in the toast's dismiss button |
+| `avatarSm` / `avatarMd` / `avatarLg` | 32 / 36 / 38 | list and "already here" box / Settings account rows and sign-in status circles / reading header |
+| `buttonCompact` | 30 tall, padding 0 12, 13/500 | the Copy and Copy details buttons inside a copy box |
+| `buttonSmall` | 32 tall, padding 0 12, 13/500 | "Sign in again" in an account row |
+| `textButtonPadding` | 8 | horizontal padding of a text button (`tx`, 32 tall) |
+| `buttonPadding` | 16 | horizontal padding of 36 px buttons |
+| `controlToastClose` | 28 | the toast's dismiss button |
+| `spinnerSize` / `spinnerStroke` | 16 / 2 | the sign-in spinner |
+| `gripWidth` / `gripHeight` | 12 / 16 | drag grip (six dots, radius 1.2) |
+| `signInCardWidth` / `signInCardMinHeight` | 540 / 480 | sign-in card |
+| `settingsWidth` / `settingsHeight` | 880 / 600 | the Settings dialog |
+| `dialogMargin` | 24 | the smallest gap between a dialog and the window edge |
+| `dialogHeaderHeight` | 52 | dialog header |
+| `settingsNavWidth` | 200 | Settings navigation |
+| `menuWidth` | 230 | menus (the account menu as drawn; longer labels may widen a menu, never narrow it) |
+| `menuPadding` / `menuRowHeight` / `menuSeparatorMargin` | 6 / 32 / 4 | menus |
 | `unreadDot` / `statusDot` | 7 / 6 | |
 | `rowLineGap` | 1 | between the text lines of a message row (comfortable) |
 | `focusRingWidth` | 2 | drawn 1 px outside the control (inside for list rows) |
@@ -359,10 +392,24 @@ at `durationFast`, and the spinner becomes a static "…" in the text.
 
 ### 2.9 Elevation
 
-None. Surfaces are told apart by tone (`window` < `pane` < `raised` in dark; `window` < `pane` =
-`raised` in light) and by 1 px borders. Things that float (menus, popups, tooltips, toasts, the
-palette) are `raised` with a 1 px `borderStrong` outline. No drop shadows anywhere, including the
-window itself (§3.1). Modal dialogs, which are rare, sit on `scrim`.
+Surfaces in the window are told apart by tone (`window` < `pane` < `raised` in dark; `window` <
+`pane` = `raised` in light) and by 1 px borders. They have no shadows. Only things that float above
+the window cast a shadow, because the shadow says "this is on top and will go away", which is
+information, not decoration. That covers menus, popups, tooltips, toasts, the palette and dialogs
+(as drawn and approved on 2026-12-15).
+- **Menus, popups, tooltips, toasts, the palette**: `raised` fill, 1 px `borderStrong`, `shadowPopup`.
+- **Dialogs**: `pane` fill, 1 px `borderStrong`, `shadowDialog`, on `scrimTint` + `scrim`.
+- **The window** casts no shadow of its own (§3.1).
+
+| Token | Dark | Light | |
+| --- | --- | --- | --- |
+| `shadowPopup` | offset 0 8, blur 24, `rgba(0,0,0,0.40)` | offset 0 8, blur 24, `rgba(0,0,0,0.15)` | menus, popups, tooltips, toasts, the palette |
+| `shadowDialog` | offset 0 16, blur 48, `rgba(0,0,0,0.45)` | offset 0 16, blur 48, `rgba(0,0,0,0.17)` | dialogs |
+
+The dark values are as drawn. Only dark was drawn, so the light alphas are derived: the dark alpha
+times my-kde's light-to-dark shadow ratio (0.16 / 0.42), because a dark shadow on a light ground
+reads far heavier. "Blur" is the CSS blur radius. Qt Quick's `MultiEffect` takes
+`shadowBlur` = blur / 64 (blurMax 64) and `shadowVerticalOffset` = the y offset.
 
 ### 2.10 Theme selection and system preferences
 
@@ -397,25 +444,30 @@ These values appear in §3 but belong in `Theme` too, so the 1:1 test covers the
 
 | Token | Value | |
 | --- | --- | --- |
-| `hoverOpacity` | 0.07 dark / 0.06 light | the `hover` overlay's alpha (of `text`, or of `accentOn` on primary buttons) |
-| `pressOpacity` | 0.11 dark / 0.10 light | the `press` overlay's alpha |
+| `hoverOpacity` | 0.07 dark / 0.06 light | the `hover` overlay's alpha (of `text`). Primary buttons use an `accentHover` fill instead (§2.1) |
+| `pressOpacity` | 0.11 dark / 0.10 light | the `press` overlay's alpha (of `text`, or of `accentOn` over a pressed primary button) |
+| `scrimTintOpacity` | 0.45 | `scrimTint`'s alpha of `window` |
 | `headerTitleWidth` | 190 | the "my-mail" zone in the header |
 | `searchWidth` / `searchMinWidth` | 460 / 240 | header search field |
 | `windowButtonsZone` | 236 | right header zone, keeps search centred |
 | `paletteWidth` / `paletteTop` / `paletteRows` / `paletteRowHeight` | 560 / 72 / 8 / 36 | command palette |
-| `toastHeight` / `toastMinWidth` / `toastMaxWidth` / `toastBottom` | 44 / 320 / 560 / 12 | toast; `toastBottom` is the gap above the status bar |
+| `toastMinWidth` / `toastMaxWidth` / `toastBottom` | 320 / 720 / 24 | toast; `toastBottom` is the gap from the window's bottom edge. Its height follows its content: padding 10, the 32 px text button, so 52 plus borders on one line |
+| `toastPadding` / `toastGap` | 10 10 10 16 / 16 | toast insets and the gap between message, action and dismiss |
 | `attachmentCardWidth` | 280 | reading pane |
 | `composeAttachmentMinWidth` / `composeAttachmentMaxWidth` | 240 / 300 | writing window tray |
 | `dateTileWidth` | 46 | invitation date tile |
 | `appMarkSize` | 56 | first-start app mark |
-| `signInCardWidth` | 540 | sign-in card |
 | `bodyMaxWidth` | 600 | plain-text body line length |
 | `toolbarLabelsMinWidth` | 560 | below this reading pane width, Reply/Reply all/Forward lose their labels |
 | `quoteBarWidth` | 2 | quoted-text bar in plain-text bodies |
 | `progressHeight` | 3 | progress bars |
 | `tooltipDelay` | 600 ms | |
-| `toastDuration` / `sentToastDuration` | 6000 ms / 3000 ms | errors stay until closed |
-| `copiedFeedback` | 2000 ms | "Copied" on Copy message |
+| `toastDuration` / `toastInfoDuration` | 10000 ms / 4000 ms | with an action / without one; both × `textScale` when it is above 1; paused while hovered, focused or the window is inactive; errors stay until dismissed (§3.8) |
+| `copiedFeedback` | 2000 ms | "Copied" on Copy and Copy message |
+| `copyBoxPadding` | 10 10 10 14 | sign-in copy boxes (12 14 when holding an account) |
+| `accountRowPadding` | 12 10 12 8 | Settings → Accounts rows |
+| `settingsContentPadding` | 22 28 | Settings content |
+| `dialogHeaderPadding` | 0 10 0 20 | dialog header |
 | `searchDebounce` | 150 ms | |
 | `bodyPlaceholderDelay` | 300 ms | |
 | `draftSaveDelay` | 2000 ms | after typing stops |
@@ -466,8 +518,9 @@ bar and under the reading toolbar.
 **Changes to the first drawing.** Drawn and approved by the owner on 2026-12-15, so they are built
 with this screen: the selection cue (a 3 px accent bar on selected rows and folders, a 1 px accent
 outline on the selected chip and switch segment, §2.2) and the sender's address next to the name
-in the reading header (below). Still **to be drawn** before they are built: Focused/Other tabs,
-snooze, compact density, undo toasts and the palette (§3.4–§3.8).
+in the reading header (below). The toast is drawn too (§3.8). Still **to be drawn** before they
+are built: Focused/Other tabs, snooze, compact density, the undo-send countdown and the palette
+(§3.4–§3.8).
 
 #### Header (44)
 
@@ -758,19 +811,80 @@ cards drawn side by side are two states of this card.
   sign-in in your system's keyring.";
 - footer (border above, 13 `muted`): "Gmail, IMAP and other accounts come in a later version."
 
-**Sign-in states** (all in the same card; the states other than first start and the consent card
-are **to be drawn**):
+**Sign-in states** (drawn and approved by the owner on 2026-12-15). The same card, 540 wide,
+`signInCardMinHeight` (480) tall or more. The state card has padding 32 36 (`space32` `space36`)
+and a 14 px gap (`space14`) between blocks. The buttons sit at the bottom, after a flexible gap.
 
-| State | Content |
-| --- | --- |
-| Waiting for the browser | "Finish signing in in your browser" (20/600), a 16 px spinner, "Didn't see a page? Open it again" (text button), "Copy the link" (for another browser), Cancel. It waits as long as needed. Cancel stops the loopback listener. |
-| Browser couldn't be opened | "Couldn't open your browser." with the link in `mono` and Copy. The rest is as above. |
-| Signed in | "Getting your mail…" for at most a moment, then the main window, already showing the cached Inbox as it fills. |
-| Cancelled in the browser | "Sign-in was cancelled." with "Try again". |
-| Already added | "This account is already in my-mail." with "Go to it". |
-| Offline | "You're offline. Connect to the internet to add an account." The primary button reads "Try again". |
-| Blocked by the organisation's rules (conditional access and the like) | "Your organisation's rules don't allow signing in from here." plus "Ask your IT team; this code helps them:" and the AADSTS code in `mono` with Copy. |
-| Anything else | One plain sentence, "Try again", and "Details" with the technical error and "Copy details". |
+*Parts every state uses:*
+- **Back**: a text button at the card's top left, in `muted`, with a 14 px chevron and a 4 px gap.
+  It is pulled 8 px left and 12 px up (and takes 4 px less below) so its text lines up with the
+  content edge. It returns to first start and cancels whatever was waiting. Every state has it
+  except "Signed in".
+- **Title row**: a 36 px status circle (`avatarMd`, `avatar` fill) with an 18 px glyph, 12 px gap,
+  then the title (20/600, `title`). States without a status circle show the title alone.
+
+  | Glyph | Colour | States |
+  | --- | --- | --- |
+  | warning (triangle) | `warning` | browser couldn't be opened, blocked by rules, a different account |
+  | lock | `warning` | keyring locked, no keyring |
+  | negative (circle with a mark) | `negative` | anything else, couldn't save your sign-in, couldn't save the account |
+  | info (circle with an i) | `muted` | cancelled, already here, account removed meanwhile |
+  | offline (crossed-out signal) | `muted` | offline (6 and 6b) |
+  | ok (check) | `positive` | signed in |
+- **Paragraph**: `paragraph` (14 / 21) in `textSoft`. A **note** line is `note` (13 / 19.5) in
+  `muted`.
+- **Spinner line**: a 16 px spinner (`spinnerSize`; 2 px ring in `border` with an `accent` arc,
+  `spinnerStroke`), a 10 px gap, then 14 `textSoft` text.
+- **Copy box** (`copyBox`): `window` fill, 1 px `border`, radius 8 (`radiusCard`), padding 10 10 10
+  14, gap 10, text in `mono` 13 `textSoft` (ellipsised on one line unless stated). On the right is a
+  compact secondary **Copy** button (`buttonCompact`: 30 tall, padding 0 12, 13/500). After copying,
+  it shows "Copied" for `copiedFeedback`.
+- **Text buttons** (`tx`): 32 tall, padding 0 8, radius 6, 14/500 in `accent`. Under the pointer
+  they get the `hover` overlay and turn `accentHover`.
+- **Buttons**: 36 tall, padding 0 16, 14/500 (primary 600), gap 8. Primary first.
+
+| # | State | Circle | Title | Content (exact words) | Buttons |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Waiting for the browser | – | "Finish signing in in your browser" | "Microsoft's sign-in page is open in your browser. When it says you can close it, come back here; my-mail waits as long as you need." Spinner: "Waiting for Microsoft…". At the bottom, two text buttons stacked (gap 2, pulled 8 px left): "Didn't see a page? Open it again", "Copy the link to use another browser". | Cancel (secondary) |
+| 2 | The browser couldn't be opened | warning | "Couldn't open your browser" | "Open this link in any browser on this computer and sign in there:" Copy box with the full sign-in link (ellipsised in the middle of the query is fine; Copy takes it whole). Spinner: "Waiting for Microsoft…". | Try the browser again (primary), Cancel |
+| 3 | Signed in | ok | "Getting your mail…" | "Signed in as **Alex Morgan** <alex.morgan@example.com>. The main window opens in a moment and fills as mail arrives." (the name in 14/500 `text`). Spinner: "Getting your folders…". No Back. | none |
+| 4 | Cancelled in the browser | info | "Sign-in was cancelled" | "Nothing was added. You can start again whenever you like." | Try again (primary) |
+| 5 | The account is already here | info | "This account is already in my-mail" | A box (copy-box style, padding 12 14) with the account: 32 px avatar (initials 13/600 `textSoft`), name 14/500 `text`, then "alex.morgan@example.com · Work" 13 `muted`. Then "To add a different account, choose "Use another account" on Microsoft's page." | Go to it (primary), Add another account |
+| 6 | Offline, and the system reports the connection (the NetworkMonitor portal is available and the automatic retry is armed) | offline | "You're offline" | "Connect to the internet to add an account. my-mail tries again by itself when the connection is back." | Try again (primary) |
+| 6b | Offline, and the system can't report the connection (no NetworkMonitor portal, so there is no automatic retry and none is promised) | offline | "You're offline" | "Connect to the internet, then try again." | Try again (primary) |
+| 7 | Blocked by the organisation's rules (conditional access and the like) | warning | "Your organisation's rules don't allow signing in from here" | "This is a rule set by your IT team (for example, sign-in only from managed devices or certain networks). Ask them; this code helps them:" Copy box: "AADSTS53003 · Access blocked by Conditional Access" (the real code and Microsoft's short description). | Try again (primary) |
+| 8 | Anything else | negative | "Couldn't sign in" | "Microsoft's sign-in service didn't answer as expected. Trying again usually helps." Then a **Details** disclosure: a text button in `textSoft` with a 12 px chevron (pointing right when closed, down when open), pulled 8 px left, 8 px above its box. Open, it shows a copy box laid out as a column (gap 8, top-aligned) holding the technical lines in `mono` 13, line height 1.5, wrapping (endpoint and HTTP status, OAuth error, AADSTS code and message, trace and correlation ids, UTC time), then **Copy details** (compact). Closed by default. | Try again (primary) |
+| 9 | The keyring is locked | lock | "Unlock your keyring to finish" | "my-mail keeps your sign-in only in your system's keyring, and it is locked. Unlock it in the window your system shows, then continue." Note: "You signed in successfully; nothing is lost while you wait." | Continue (primary), Cancel |
+| 10 | No keyring on this system | lock | "my-mail needs a keyring" | "my-mail keeps sign-ins only in a keyring that follows the freedesktop Secret Service standard, never in a file. None is running on this computer." Note: "GNOME Keyring, KWallet and KeePassXC (with Secret Service on) all work. Start or install one, then try again." | Try again (primary) |
+| 11 | Signed in with a different account (while signing in again to an existing one) | warning | "That was a different account" | "This sign-in is for this account. On Microsoft's page, choose it, or "Use another account" and enter its address." Then the expected account in a box exactly as in state 5: 32 px avatar, name 14/500 `text`, "alex.morgan@example.com · Work" 13 `muted`. Note: "Nothing was changed." | Try again (primary) |
+| 12 | The account was removed meanwhile (removed in Settings while its sign-in-again was in the browser) | info | "This account was removed" | "Alex Morgan was removed from my-mail while you were signing in, so the sign-in wasn't kept." (the account's display name, or its address when it has none) | Add it again (primary) |
+| 13 | The keyring refused the sign-in | negative | "Couldn't save your sign-in" | "Your keyring didn't accept it, so the account wasn't added. Your Microsoft sign-in itself worked." Then the **Details** disclosure as in state 8, **closed** (chevron pointing right). Open, it shows the keyring's error with Copy details. | Try again (primary) |
+| 14 | my-mail couldn't write its data | negative | "Couldn't save the account" | "my-mail couldn't write to its data on this computer; the disk may be full. The account wasn't added." Then the **Details** disclosure, **closed**, as in state 13. Open, it shows the storage error with Copy details. | Try again (primary) |
+
+*Behaviour:*
+- **States 1 and 2** wait as long as needed. There is no timeout, and the loopback listener stays
+  open until the browser answers, the user cancels, or Back is pressed.
+- **Cancel** stops the listener and returns to first start.
+- **State 3** lasts until the folders are in, then the main window takes over with the cached
+  Inbox filling.
+- **State 6** retries by itself when the network comes back. It is shown only when the
+  NetworkMonitor portal is available and the retry is armed. Otherwise **state 6b** is shown, which
+  promises nothing and waits for Try again.
+- **State 11** keeps the existing account and its stored sign-in as they were. The sign-in that came
+  back is dropped. Try again reopens Microsoft's page for the expected account.
+- **State 12** drops the sign-in that came back. **Add it again** starts a fresh "Add an account"
+  sign-in.
+- **States 13 and 14** add nothing and keep nothing:
+  - the sign-in that came back is dropped;
+  - in state 14, anything already written for the account is rolled back, and a sign-in already
+    stored in the keyring is removed;
+  - Try again starts the sign-in again.
+- **State 9** holds the new sign-in in memory only:
+  - **Continue** stores it once the keyring is unlocked. If it is still locked, the system's unlock
+    prompt is asked for again.
+  - **Cancel** drops the sign-in and returns to first start; nothing is written.
+  - The sign-in is never written to a file.
+- **State 10** keeps nothing, so the user signs in again after starting a keyring.
 
 **When the organisation must approve the app** (`AADSTS65001`, `AADSTS90094` and their kin;
 padding 28 32, gap 12):
@@ -793,10 +907,11 @@ padding 28 32, gap 12):
   (`contoso.onmicrosoft.com`). Invalid input shows a 12 `negative` line under the field, "This
   doesn't look like an ID: it has the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", and the button
   stays enabled (pressing it focuses the first wrong field).
-- a "Back" text button (top left of the card) returns to first start.
+- the **Back** text button, as in the states below, returns to first start.
 
-Adding a second account: the palette ("Add an account"), Settings → Accounts, or the account
-context menu. It shows the same card in a dialog over the main window.
+Adding a second account: the palette ("Add an account"), Settings → Accounts ("Add an account"),
+or the account context menu. It shows the same card in a dialog over the main window
+(the dialog frame of §3.9).
 
 ### 3.4 Command palette (`Ctrl+K`; also `Ctrl+Shift+P`) (to be drawn)
 
@@ -837,35 +952,160 @@ tabs are on. Other shows a count, never a notification.
 Comfortable (as drawn) or Compact, set in Settings and in the list's Sort and view menu. Values in
 §2.7. It changes live, and the selection and scroll position are kept.
 
-### 3.8 Toasts, undo and undo send (to be drawn)
+### 3.8 Toasts, undo and undo send
 
-- **Toast**: `raised`, `borderStrong`, radius 8, height 44, 320–560 wide, padding 0 4 0 14, bottom
-  centre of the main window 12 px above the status bar. Message 13 `text`, then text buttons in
-  `accent` ("Undo", "Try again"…), then a close icon button. One at a time: a new toast replaces the
-  old. A toast stays 6 s, longer while it is hovered or holds focus. Errors stay until closed, with
-  a `negative` icon before the text.
+**The toast** (drawn and approved on 2026-12-15, in "an account removed, with undo"):
+- **Place**: bottom centre of the main window, `toastBottom` (24 px) from the window's bottom edge.
+  It floats over whatever is there (the status bar, an open dialog and its scrim) and sits above
+  everything.
+- **Look**:
+  - `raised` fill, 1 px `borderStrong`, radius 8 (`radiusCard`), `shadowPopup` (§2.9);
+  - padding 10 10 10 16, gap 16, content centred vertically;
+  - the message in 14 `text` (`textBase`), on one line while it fits;
+  - then the action as a text button (`tx`, 32 tall) in `accent` at weight 600 ("Undo", "Try
+    again", "Open draft");
+  - then a 28 px dismiss icon button (`controlToastClose`) with a 10 px × glyph, named "Dismiss".
+- **Width**: as wide as its content, from `toastMinWidth` (320) to `toastMaxWidth` (720). Longer
+  text wraps to a second line, and the toast never truncates.
+- **Errors** put a 16 px `negative` error icon before the text.
+- **One at a time.** A newer toast replaces the one showing.
+- **How long it stays** (WCAG 2.2.1, adjustable timing):
+  - A toast with an action stays `toastDuration` (10 s). A toast without one stays
+    `toastInfoDuration` (4 s). Both are multiplied by `textScale` when text is enlarged.
+  - The timer pauses while the pointer is over the toast, while keyboard focus is in it, and while
+    the window is not active. When the pointer or focus leaves, it starts again from the full
+    duration.
+  - A toast never closes on its own while it holds keyboard focus.
+  - Errors stay until dismissed.
+  - Reduced motion: it appears and goes without sliding (§2.8).
+- **Reaching it**: `F6` includes the toast in the pane cycle while it is showing, and `Ctrl+Z` runs
+  its Undo from anywhere.
+- **Screen readers**: it is a status region (`role=status`, a polite live region). Errors are
+  alerts (assertive).
+
 - **Undo** is not tied to the toast. `Ctrl+Z` undoes the last action and keeps going back through
   this session's last 20 (archive, delete, move, flag, read, snooze, categories, Focused/Other).
-  The toast is only the visible shortcut.
+  The toast is only the visible shortcut. **One exception: removing an account** (§3.10), which can
+  be undone only while its toast is showing.
 - **Undo send**: Send closes the writing window, and the toast reads "Sending “Thursday deploy…” in
   10 s" with **Undo**. The number counts down each second visually, and is announced only once.
   Undo (or `Ctrl+Z` while it shows) reopens the writing window with everything as it was. When the
-  time is up: "Sent", for 3 s. Offline: "Will send when you're back online", and the message waits in
+  time is up: "Sent", for `toastInfoDuration`. Offline: "Will send when you're back online", and the message waits in
   the outbox. Failure: an error toast "Couldn't send “…”: <reason>" with "Open draft". The message
   stays in the outbox and the status bar counts it. The delay is a setting (Off, 5, 10, 20, 30 s;
   default 10). Quitting with a message in its undo window sends it right away (the user asked to
   send). If offline, it stays in the outbox for the next start.
-- **Permanent deletion** (`Shift+Delete`, or Delete inside Deleted Items) is the one confirmation:
-  a dialog (`raised`, radius 12, on `scrim`) "Delete 3 messages permanently? This can't be undone."
-  with **Delete** (`negative` text on a secondary button) and **Cancel** (focused by default).
+- The undo-send toast's countdown wording is **to be drawn**. Its frame is the drawn toast.
+- **Permanent deletion** (`Shift+Delete`, or Delete inside Deleted Items) asks first, because it
+  cannot be undone:
+  a dialog in the §3.9 frame (sized to its content, 440 wide) "Delete 3 messages permanently? This
+  can't be undone." with **Delete** (`negative` text on a secondary button) and **Cancel** (focused
+  by default). **(to be drawn)**
 
-### 3.9 Not yet drawn, needed in this scope
+### 3.9 Settings (drawn and approved on 2026-12-15)
 
-Settings (appearance, accent, density, text size, reduce motion, title bar, undo-send delay,
-Focused/Other and signatures per account, accounts), the keyboard shortcuts overlay (`?`), the
-agenda, multi-selection, conversations in the reading pane, categories (colour dot + name in rows
-and the header), "Propose a new time", sign-in waiting and error states, and every empty and error
-state described above. Each one is drawn and approved before it is built.
+**Opening and closing.**
+- **Opens**: `Ctrl+,`, the Settings button in the folder pane, or the palette ("Settings").
+- **Closes**: `Esc`, the Close button, or `Ctrl+,` again.
+- Changes apply at once. There is no Save and no Cancel (GNOME and KDE convention), and anything
+  that can be lost is undoable (§3.10).
+- It reopens at the section last shown.
+
+**The dialog frame** (shared with every modal dialog):
+- **Window**: modal, inside the main window, on the scrim (§2.1 `scrimTint` + `scrim`).
+- **Size**: `settingsWidth` × `settingsHeight` (880 × 600). In a smaller window it shrinks to the
+  window size minus `dialogMargin` (24) on every side.
+- **Position**: horizontally centred, with its top at (window height − dialog height) / 2 − 10, so
+  it sits 10 px above centre (top 90 in an 800 px window).
+- **Look**: `pane` fill, 1 px `borderStrong`, radius 12 (`radiusLarge`), `shadowDialog` (§2.9).
+- **Header** (`dialogHeaderHeight` 52, padding 0 10 0 20, `border` below): the title "Settings" in
+  `textHeading` (16/600), then a 32 px Close icon button with the 12 px × glyph.
+- **Navigation** (`settingsNavWidth` 200, padding 12 10, gap 2, `border` on its right): Accounts,
+  Appearance, Mail, Writing, Notifications, Keyboard.
+  - Items: 32 tall (`control`), padding 0 10, radius 6, 14 `textSoft`.
+  - Pointer: the `hover` overlay.
+  - Selected: `selection` fill, `text`, and the 3 px `accent` bar at the leading edge
+    (`selectionBar`).
+  - The list is one `Tab` stop. `Up`/`Down` move the selection and show the section at once.
+- **Content** (padding 22 28: `space22` `space28`; gap 6): the section title in `title` (20/600),
+  then the section.
+
+Only the **Accounts** section is drawn. Appearance, Mail, Writing, Notifications and Keyboard are in
+§3.11 and are drawn before they are built.
+
+### 3.10 Settings → Accounts (drawn and approved on 2026-12-15)
+
+**Top to bottom:**
+- the title "Accounts";
+- the note (`note`, `muted`): "The order here is the order in the folder list. Drag a row, or press
+  Alt+Up and Alt+Down." It has 12 px below it, on top of the 6 px gap;
+- **the account list**: a 1 px `border` line above the first row and one under every row;
+- **Add an account** (primary, 36), 16 px below the list. It opens the sign-in card (§3.3) in a
+  dialog on top of Settings;
+- a flexible gap;
+- the closing note (`note`, `muted`): "Removing an account deletes only what my-mail keeps on this
+  computer: its cached mail and its sign-in in your keyring. Nothing changes on the server."
+
+**Account row** (padding 12 10 12 8, gap 12, items centred; the `hover` overlay over the whole row,
+square):
+
+| Part | Spec |
+| --- | --- |
+| Grip | 12 × 16 (`gripWidth` × `gripHeight`), six 1.2 px-radius dots in `faint`. Decorative: the same reordering is in the row's menu and on `Alt+Up`/`Alt+Down`, so it is hidden from screen readers. Dragging the row (anywhere but its buttons) reorders it, and a 2 px `accent` line shows where it will land. |
+| Avatar | 36 (`avatarMd`), `avatar` fill, initials 13/600 in `textSoft`. |
+| Line 1 | The display name in 14/500 `text`, a space, then `<address>` in 14/400 `muted`. Ellipsised at the end. An account without a display name shows its address alone, in 14/500 `text`, without the brackets (2026-12-15). |
+| Line 2 (2 px below) | 12 `muted`, the kind: "Work · Microsoft 365" or "Personal · Outlook.com". When the account signs in through its organisation's own app registration (§3.3), "· your organisation's own app registration" is added. |
+| Line 3, only when the account needs signing in again (2 px more above) | A 13 px warning icon (`iconInline`), gap 6, then 12 `warning`: "Needs you to sign in again: its mail is not updating". |
+| Sign in again | Only on rows that need it. A small secondary button (`buttonSmall`: 32 tall, padding 0 12, 13/500). It opens the sign-in card for that account. |
+| More | A 32 px icon button with three dots (radius 1.3), named "More for this account". `Menu`, `Shift+F10` or right-click on the row open the same menu. |
+
+**The row's menu** (`menuWidth` 230, padding 6, gap 1, `raised`, 1 px `borderStrong`, radius 8,
+`shadowPopup`; it opens under the More button, right edges aligned):
+- **Sign in again**: always offered (it renews the sign-in even when nothing is wrong);
+- **Move up** with the `kbd` "Alt+Up", and **Move down** with "Alt+Down". They are disabled (§2.1)
+  on the first and last row;
+- a separator: 1 px `border`, 4 px above and below;
+- **Remove from my-mail**, in `negative` (`negativeHover` under the pointer, §2.1), with the `kbd`
+  "Delete": `Delete` on the current row removes it the same way (2026-12-15, the key every mail
+  and file manager uses; undoable, so it does not ask).
+
+Menu rows are 32 tall (`menuRowHeight`), padding 0 10, radius 6, 14 `text`, with the `kbd` on the
+right. This is the menu style for the whole app.
+
+**Removing an account** (undo, no confirmation):
+- **Remove from my-mail** hides the account at once, from this list, the folder pane and
+  Favourites. Its sync stops.
+- The toast says "Removed sam.lee@example.org from my-mail. Its mail stays on the server." with
+  **Undo**. The address is used because two accounts may share a name.
+- **Undo** (or `Ctrl+Z` while the toast shows) brings it back exactly where it was.
+- The account's cache and its keyring entry are deleted only when the toast goes without Undo:
+  timed out, dismissed, replaced by a newer toast, or the app quits.
+- If the app ends any other way, the account stays hidden and is deleted at the next start.
+- If the account has messages in the outbox or changes not yet synced, Remove first asks, in a
+  dialog in the §3.9 frame: "Sam Lee has 2 messages that haven't been sent yet. Remove anyway?"
+  The buttons are **Remove** (`negative` text) and **Cancel** (focused). **(to be drawn)**
+- Removing the last account returns to first start once the toast has gone.
+
+**Reordering** (drag, `Alt+Up`/`Alt+Down`, or the menu) applies at once and updates the folder pane.
+Screen readers hear "Moved Sam Lee to position 1 of 3".
+
+### 3.11 Not yet drawn, needed in this scope
+
+- **Settings sections**:
+  - Appearance: theme, accent, density, text size, reduce motion, title bar;
+  - Mail: Focused/Other per account, mark as read, conversations;
+  - Writing: signatures per account, undo-send delay;
+  - Notifications;
+  - Keyboard: the shortcut list.
+- **Dialogs**: confirmation for removing an account with unsent mail; permanent deletion.
+- **Main window**: the keyboard shortcuts overlay (`?`), the agenda, multi-selection,
+  conversations in the reading pane, categories (colour dot + name in rows and the header),
+  "Propose a new time", the undo-send countdown toast.
+- **Keyring and states**: the keyring locked at start-up (with accounts already added); every empty
+  and error state of the main and writing windows described above. Sign-in itself has no undrawn
+  states left (§3.3: 1–14 and 6b, plus first start and the consent card).
+
+Each one is drawn and approved before it is built.
 
 ---
 
@@ -893,7 +1133,7 @@ actions.
 | `Ctrl+Q` | Mark as read | Outlook. A misfire is harmless, while Linux's "quit" misfiring for an Outlook user would not be. Quit is the window's Close or the palette. |
 | `Ctrl+U` | Mark as unread | Outlook |
 | `Ctrl+H` | Snooze… | our choice (no Outlook key; "hold") |
-| `Ctrl+Z` | Undo the last action (repeatable, 20 deep) | universal |
+| `Ctrl+Z` | Undo the last action (repeatable, 20 deep). It also works in Settings, where it undoes an account removal while that toast shows | universal |
 | `Ctrl+K`, `Ctrl+Shift+P` | Command palette | owner-approved; VS Code |
 | `Ctrl+1` / `Ctrl+2` | Mail / Calendar | Outlook |
 | `Ctrl+Shift+I` | Go to Inbox | Outlook |
@@ -903,7 +1143,7 @@ actions.
 | `F9`, `F5` | Sync now | Outlook `F9` |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Focused ↔ Other | tab convention |
 | `Ctrl+.` / `Ctrl+Shift+.` | Next / previous message, from anywhere | Outlook `Ctrl+.` (its `Ctrl+,` is Settings here) |
-| `Ctrl+,` | Settings | Linux convention |
+| `Ctrl+,` | Settings (open; pressed again in Settings, close) | Linux convention |
 | `?`, `Ctrl+?`, `F1` | Keyboard shortcuts | Outlook on the web, GNOME |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom the message body | browsers |
 | `Esc` | Close the open popup; in search, clear it and return to the list; in the reading pane, return to the list | |
@@ -920,6 +1160,21 @@ moves focus to the list, `Menu`/`Shift+F10` context menu.
 invitation buttons, pictures bar, attachments and links. `Esc` returns to the list.
 
 **In menus and the palette**: `Up`/`Down`, `Enter`, `Esc`, first letters jump (menus only).
+
+**In Settings** (§3.9):
+- `Esc` closes it; inside an open menu, the first `Esc` closes the menu.
+- The navigation is one `Tab` stop: `Up`/`Down` change the section at once, and `Home`/`End` go to
+  the first or last.
+- `Tab` and `Shift+Tab` cycle inside the dialog and never leave it.
+
+**In the account list** (Settings → Accounts):
+- The list is one `Tab` stop. `Up`/`Down` move between accounts.
+- **`Alt+Up` / `Alt+Down` move the focused account up or down** (the order of the folder pane). The
+  same keys are shown in its menu, and focus stays on the moved account.
+- `Menu`, `Shift+F10` or `Enter` open the account's menu.
+- `Tab` from a row reaches its "Sign in again" button (when shown) and its More button, then
+  "Add an account".
+- `Ctrl+Z` undoes a removal while its toast shows.
 
 ### 4.2 Writing window
 
@@ -955,7 +1210,15 @@ invitation buttons, pictures bar, attachments and links. `Esc` returns to the li
   action bar (Send → Attach → Discard) → From. Formatting buttons are one tab stop (arrows inside).
   `Shift+Tab` goes back.
 - **Popups and dialogs** take focus when they open and return it to where it was when they close.
-  The palette's input has focus. Dialogs focus the safe button.
+  The palette's input has focus. Confirmation dialogs focus the safe button.
+- **Settings:** it opens with focus on the selected section in the navigation (Accounts the first
+  time). The `Tab` order is navigation → the section's controls in reading order → Close, then
+  round again. Focus stays inside while it is open. On closing, focus returns to what opened it
+  (the Settings button, or the control that had focus when `Ctrl+,` was pressed). A dialog opened
+  from Settings ("Add an account", a confirmation) returns focus to the control in Settings that
+  opened it.
+- **Toast:** while one shows, `F6` includes it after the last pane. `Tab` inside it goes action →
+  Dismiss. When it goes away while focused, focus returns to where it came from.
 - **Focus is shown** with a 2 px `focusRing` whenever focus came from the keyboard, and never for
   mouse clicks (`:focus-visible` behaviour).
 - **A click on a button does not move the focus** (2026-12-15): text buttons, icon buttons, toolbar
@@ -991,8 +1254,21 @@ invitation buttons, pictures bar, attachments and links. `Esc` returns to the li
   after its last link.
 - **Tooltips** appear after 600 ms on hover and on keyboard focus, stay while pointed at, and close
   with `Esc` (WCAG 1.4.13). They include the shortcut.
+- **Dialogs** (Settings and every modal dialog) have `Accessible.role` Dialog, with the header
+  title as their name.
+  - **Focus**: they trap focus (`Tab` cycles inside; the window behind is inert to the pointer and
+    the keyboard), set focus on open (§4.3), return it on close, and close with `Esc`.
+  - **Settings navigation**: it is a page-tab list (`Accessible.PageTabList`, items
+    `Accessible.PageTab` with "selected" state), and the content is the page of the selected tab. A
+    section change is announced with the section title.
+  - **Account rows** speak as "Alex Morgan, alex.morgan@example.com, Work, Microsoft 365", adding
+    ", needs you to sign in again" when it applies. Reordering announces the new position.
+  - **The grip** is hidden from screen readers (decorative; §3.10).
 - **Time**: every timed thing can be extended or reversed. Undo send is a setting up to 30 s or
-  off. Toasts wait while focused. `Ctrl+Z` works after a toast has gone.
+  off. Toasts last 10 s (4 s without an action), longer with larger text. They pause while hovered,
+  focused or while the window is inactive, never close while they hold focus, and `F6` reaches them.
+  `Ctrl+Z` works after a toast has gone, except for an account removal, which is final once its
+  toast has gone.
 - **Motion and size**: reduced motion (§2.8). Text size 90–150 % (§2.10), and the layout reflows
   with no clipped text (rows grow with the type).
 - **Checked with Orca** on GNOME and on KDE Plasma (Wayland), keyboard only, in light and dark,
@@ -1020,6 +1296,28 @@ languages, so there is no localisation layer and no room left for text expansion
   Favourites, Flag, Categories, Snooze. Folder and category names are the server's data and are
   shown exactly as the server gives them, even when the mailbox's language isn't English.
 - **Our name** is "my-mail", always lower case.
+- **Accounts** are named by display name and address together ("Alex Morgan
+  <alex.morgan@example.com>") wherever they are listed. A message that must be unambiguous uses the
+  address alone ("Removed sam.lee@example.org from my-mail."). Their kind is "Work" or "Personal",
+  then the service, "Microsoft 365" or "Outlook.com".
+- **Waiting** is said with the thing waited for and an ellipsis ("Waiting for Microsoft…", "Getting
+  your folders…"), never "Loading…" or "Please wait".
+- **The keyring** is "your system's keyring" to users. The standard is named only where it helps
+  fix the problem ("the freedesktop Secret Service standard"), together with programs that provide
+  it.
+- **Reassurance is explicit** where users fear loss: "Nothing was added.", "nothing is lost while you
+  wait", "Its mail stays on the server.", "Nothing changes on the server."
+
+New strings in the drawings of 2026-12-15 (exact, with their place):
+
+| Where | Strings |
+| --- | --- |
+| Sign-in (§3.3) | "Back", "Finish signing in in your browser", "Waiting for Microsoft…", "Didn't see a page? Open it again", "Copy the link to use another browser", "Couldn't open your browser", "Try the browser again", "Getting your mail…", "Getting your folders…", "Sign-in was cancelled", "This account is already in my-mail", "Go to it", "Add another account", "You're offline", "Your organisation's rules don't allow signing in from here", "Couldn't sign in", "Details", "Copy", "Copy details", "Unlock your keyring to finish", "Continue", "my-mail needs a keyring", plus the paragraphs and notes quoted in §3.3 |
+| Sign-in, more states (§3.3, 11–14 and 6b) | "That was a different account", "This sign-in is for this account. On Microsoft's page, choose it, or "Use another account" and enter its address.", "Nothing was changed.", "This account was removed", "<name> was removed from my-mail while you were signing in, so the sign-in wasn't kept.", "Add it again", "Couldn't save your sign-in", "Your keyring didn't accept it, so the account wasn't added. Your Microsoft sign-in itself worked.", "Couldn't save the account", "my-mail couldn't write to its data on this computer; the disk may be full. The account wasn't added.", "Connect to the internet, then try again." |
+| Settings (§3.9) | "Settings", "Close", "Accounts", "Appearance", "Mail", "Writing", "Notifications", "Keyboard" |
+| Settings → Accounts (§3.10) | "The order here is the order in the folder list. Drag a row, or press Alt+Up and Alt+Down.", "Work · Microsoft 365", "Personal · Outlook.com", "· your organisation's own app registration", "Needs you to sign in again: its mail is not updating", "Sign in again", "More for this account", "Move up", "Move down", "Remove from my-mail", "Add an account", "Removing an account deletes only what my-mail keeps on this computer: its cached mail and its sign-in in your keyring. Nothing changes on the server." |
+| Toast (§3.8) | "Removed <address> from my-mail. Its mail stays on the server.", "Undo", "Dismiss" |
+| Error toasts for accounts (§3.8, §3.10; written 2026-12-15 by the rule above, not drawn: the drawn error toast with other words) | "Couldn't move <address>. The list is back as it was.", "Couldn't remove <address>. It's still in my-mail; try again.", "Couldn't finish removing <address>. my-mail finishes it the next time it starts.", "Couldn't bring back <address>. It stays removed." |
 - **Numbers** are digits. Sizes are "212 KB", "18.4 MB".
 - **Dates and times:** the *conventions* follow the system locale (`LC_TIME`): 12- or 24-hour clock,
   day-before-month or month-before-day, and the first day of the week (agenda, date picker). The
@@ -1044,9 +1342,9 @@ All on 2026-12-15, with design D approved by the owner the same day.
 | Light `avatar` `#d9dfe7` as its own token | Accent initials must read at 4.5:1 for every accent. |
 | On a selected row, `muted` → `textSoft` and `accent` → `text` | Both fail 4.5:1 on the selection colour. |
 | Selected rows/folders get a 3 px accent bar, and selected chips/segments a 1 px accent outline (drawn and approved 2026-12-15) | The selection fill alone is 1.3–1.5:1, which fails WCAG 1.4.11 for states. Outlook draws the same bar. |
-| `warning` is for icons and shapes only, and `faint` for disabled things only | Neither reaches 4.5:1 as text in both themes. |
+| `faint` is only for disabled things and decorative marks; `warning` was icons-only until the light value changed (see the `#84550b` row) | `faint` doesn't reach 4.5:1 as text. |
 | Solid 2 px accent focus ring, keyboard-only | ≥ 3:1 on every surface, including the selection, and no rings on mouse clicks. |
-| No shadows at all, `raised` surfaces outlined with `borderStrong` | Calm and flat, as the principle says, and popups still separate. |
+| ~~No shadows at all~~ superseded: only floating layers cast a shadow (`shadowPopup` for menus, popups, tooltips, toasts and the palette; `shadowDialog` for dialogs), the window and its surfaces none, and floating layers keep their `borderStrong` outline | As drawn and approved on 2026-12-15. A shadow there says "on top, temporary", which is information. Light alphas are derived from my-kde's shadow ratio because only dark was drawn. |
 | Hover = text colour at 7 % (dark) / 6 % (light), press 11 % / 10 % | As drawn, and the same rule as my-kde's states. |
 | Ubuntu Sans and Ubuntu Sans Mono bundled, pixel sizes with fixed line heights | Identical measurement on every desktop. |
 | Type scale 11/12/13/14/15/18/20/22/26 | Exactly the sizes the drawings use, plus 18 for dialogs and empty states. |
@@ -1081,10 +1379,40 @@ All on 2026-12-15, with design D approved by the owner the same day.
 | Attachments open only on click, and program files are never opened, only saved | The untrusted-content rule made visible. |
 | Static placeholders instead of shimmer, and no sync spinner | Calm, and nothing loops. |
 | The next-meeting card covers all accounts and shrinks to "Nothing else today" | It is always useful, and never empty chrome. |
-| Toasts at the bottom centre, one at a time, 6 s, errors stay | Predictable, and only one thing speaks at a time. |
+| Toasts at the bottom centre, 24 px from the window edge, one at a time (a newer replaces it), 14 px text, Undo as a 600-weight accent text button, dismiss ×, a polite status region (as drawn) | Predictable, and only one thing speaks at a time. |
+| Toasts stay 10 s with an action and 4 s without, × `textScale` above 1, paused while hovered, focused or the window is inactive, never closing while focused, errors until dismissed, reachable with `F6` | WCAG 2.2.1 (timing adjustable) and 2.1.1. 10 s is the long end of the usual 4–10 s, because the action is an undo. |
+| Removing an account: no confirmation; hidden at once, an Undo toast, deleted (cache and keyring entry) only when the toast goes without Undo or the app quits; a pending removal survives a crash. It asks first only when unsent mail or unsynced changes would be lost (to be drawn) | Undo instead of confirmation, with nothing lost without warning. The removal is final at that point, so its undo cannot outlive the toast. |
+| Sign-in: fifteen drawn states (1–14 and 6b) in one card (padding 32 36, gap 14), Back on all but "Signed in", 36 px status circles (warning, lock, negative, info, offline, ok), copy boxes with Copy, details closed by default | As drawn and approved. The states follow one pattern, so each problem is told the same way. |
+| Keyring locked: the new sign-in is held in memory until Continue, never written to a file; no keyring: nothing is kept, and the user signs in again | The rule "refresh tokens only in the OS credential store", made visible. |
+| Two offline states: 6 promises an automatic retry only when the NetworkMonitor portal is available and the retry is armed; 6b says "Connect to the internet, then try again." otherwise (drawn and approved 2026-12-15) | Never promise what the app can't do: without the portal there is no connectivity signal to retry on. |
+| A sign-in that comes back for a different account than the one being renewed is dropped, the existing account is untouched, and the expected account is shown ("Nothing was changed.") (state 11, drawn and approved) | The user's real mistake is told plainly, and nothing is swapped silently. |
+| An account removed while its sign-in was in the browser stays removed, and the returning sign-in is dropped, with "Add it again" offered (state 12, drawn and approved) | The removal the user made wins. Adding it back is one click. |
+| A keyring refusal (13) and a storage failure (14) add nothing and keep nothing. Partial writes are rolled back, and Details is closed by default (drawn and approved) | No half-added accounts, the plain sentence first, technical detail on request. |
+| Settings is a modal dialog inside the main window (880 × 600, shrinking to window − 24 px) with left navigation; changes apply at once; `Esc`/Close/`Ctrl+,` close it; it reopens at the last section | As drawn. The GNOME and KDE convention is that preferences apply live, so there is no Save or Cancel. |
+| Accounts are ordered in Settings by drag, `Alt+Up`/`Alt+Down` or the row menu, and the folder pane follows | As drawn. The keyboard keys make the drag optional (WCAG 2.5.7). |
+| The menu style is the drawn account menu (32 px rows, 14 px text, `kbd` on the right, padding 6, separators with 4 px margins) for every menu | One menu look everywhere. |
+| A primary button under the pointer fills with `accentHover`, and text buttons turn `accentHover` | As drawn. It replaces the earlier overlay rule and still meets AA (9.8 / 8.9). |
+| Dark `negativeHover` `#f47b7c` for destructive menu items under the pointer | The drawn `#f15e5f` is 3.8:1 on a hovered menu row. |
+| Light `warning` `#84550b` (was `#8f5c0c`), which may now be text | The account warning line is drawn as text, and the old value was 4.3:1 on a hovered row. |
+| New type tokens `paragraph` 14/21, `note` 13/19.5, `textHeading` 16/20; new spacing `space22`, `space36`; new sizes `avatarMd` 36, `iconInline` 13, `buttonCompact` 30, `buttonSmall` 32, the spinner, the grip, the dialog and menu sizes; `scrimTint` | Values the approved drawings use that were not tokens yet. |
 | Sign-in is one centred card whose content changes by state | The two drawn cards are states, not a layout. |
 | Tenant field accepts a GUID or a domain; the client id must be a GUID | Entra accepts both for the tenant. |
 | English only, British spelling, sentence case | The owner's rule; matches the drawings and the docs. |
 | Date/time conventions from the system locale, words always English | People read their own clock and date order, and the product stays English. |
 | Folder and category names shown as the server gives them | They are the user's data, not our words. |
 | Text size setting 90–150 % and the portal's higher-contrast preference honoured | Accessibility without depending on any one desktop. |
+| Text fields show the focus ring whenever they have the focus, also after a click | Typing goes there next, and it is what `:focus-visible` does for text fields; buttons and lists keep the keyboard-only ring. |
+| A menu opened from the keyboard (`Enter`, `Menu`, `Shift+F10`, `Space` on More) focuses its first enabled item; opened with the pointer, nothing is highlighted | Arrows, `Enter` and first letters work at once, as in the file and mail apps users know. |
+| The sign-in dialog over Settings is titled "Add an account" or "Sign in again", after the button that opened it | The §3.9 frame needs a title; the words are the opening button's. |
+| The Back chevron, not its word, lines up with the content edge | As drawn: the 8 px pull puts the glyph on the edge. |
+| Line heights are kept to half pixels | `note` is 13/19.5 as drawn; whole pixels would make it 19 or 20. |
+| The consent message keeps the font's own line spacing | It must be selectable (§3.3), and Qt's selectable text has no fixed line height; the drawn 1.5 applies to every other paragraph. |
+| Settings lists only the sections the core offers | An unbuilt section would be an empty page; the drawn six appear as they are built (§3.11). |
+| "Add an account" in Settings starts the sign-in at once; the dialog opens on state 1 | The first-start card's welcome, privacy note and "Gmail, IMAP…" line are for the empty window; inside Settings the user has already chosen to add an account, and Microsoft's page is where the account is chosen. |
+| `Delete` on an account row removes it (undoable), and the menu item shows the key | The key every mail and file app uses; the removal has Undo, so it does not ask. |
+| An account without a display name is shown by its address alone | Line 1 would otherwise start with an empty name and a bracketed address. |
+| With accounts and no main window yet (before M2), the window shows Settings → Accounts over the empty window; a finished sign-in makes the new account the current row | It is the drawn screen that is true about what exists; the main window replaces it in M2. The owner decides whether anything else should show meanwhile. |
+| A dialog closing gives the focus back to what had it, or to the window when that is no longer shown | Focus on an invisible item would swallow the keys (Esc, Tab) until the user clicked. |
+| A list with rows always has a current row | After the last row is removed and brought back (Undo), the keys would otherwise act on nothing. |
+| State 3's name and address wrap with the sentence and are never cut off | They are how the user checks the right account was added; a long address wraps inside itself. |
+| The surfaces of menus, dialogs and toasts are drawn without the shadow effect, the shadow under them | With Qt's software renderer (no GPU) the surface still shows and only the shadow is missing. |

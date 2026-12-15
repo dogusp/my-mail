@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata of my-mail: what software centres and Flathub show. -->
+<component type="desktop-application">
+  <id>io.github.dogusp.MyMail</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <!-- my-mail's own licence, and the licence of the Ubuntu Sans fonts compiled into the binary. -->
+  <project_license>GPL-3.0-or-later AND Ubuntu-font-1.0</project_license>
+
+  <name>my-mail</name>
+  <summary>Microsoft 365 and Outlook.com mail</summary>
+  <developer id="io.github.dogusp">
+    <name>dogusp</name>
+  </developer>
+
+  <description>
+    <p>
+      A native mail client for Linux, written in Rust with a Qt Quick interface. It looks and works
+      the same on every distribution and every desktop, on Wayland and on X11.
+    </p>
+    <p>
+      my-mail talks to your mail provider directly. There is no account with us, no server of
+      ours, no telemetry and no ads, and it is free and open source for good. Your sign-in stays
+      in your system's keyring.
+    </p>
+    <p>
+      Mail is treated as untrusted: HTML is cleaned before it is shown, scripts never run, remote
+      pictures load only when you ask, and attachments never open by themselves.
+    </p>
+    <p>
+      my-mail is in early development: Microsoft 365 and Outlook.com accounts come first, and
+      every other provider follows.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.dogusp.MyMail.desktop</launchable>
+  <provides>
+    <binary>my-mail</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/dogusp/my-mail</url>
+  <url type="bugtracker">https://github.com/dogusp/my-mail/issues</url>
+  <url type="vcs-browser">https://github.com/dogusp/my-mail</url>
+  <url type="contribute">https://github.com/dogusp/my-mail</url>
+
+  <categories>
+    <category>Network</category>
+    <category>Email</category>
+  </categories>
+  <keywords>
+    <keyword>email</keyword>
+    <keyword>mail</keyword>
+    <keyword>outlook</keyword>
+    <keyword>microsoft 365</keyword>
+    <keyword>exchange</keyword>
+  </keywords>
+
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#bfd2e6</color>
+    <color type="primary" scheme_preference="dark">#203f5f</color>
+  </branding>
+
+  <!-- Mail lets anyone write to the user, and it shows and sends e-mail addresses. -->
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-contacts">intense</content_attribute>
+  </content_rating>
+</component>

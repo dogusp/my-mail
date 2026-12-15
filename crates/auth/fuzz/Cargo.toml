@@ -1,0 +1,76 @@
+# Fuzz targets for the parsers of my-mail-auth that read untrusted input: the ID token, the token
+# endpoint's answers, Microsoft's error fields, `Retry-After`, the tenant the user types, and the
+# browser's request to the loopback listener (cargo-fuzz, libFuzzer). Not a workspace member:
+# fuzzing needs the nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run id_token -- -max_total_time=120
+#
+# (run from crates/auth; see the `testing` skill).
+
+[package]
+name = "my-mail-auth-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+libfuzzer-sys = "0.4.13"
+my-mail-auth = { path = "..", features = ["fuzzing"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "id_token"
+path = "fuzz_targets/id_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token_success"
+path = "fuzz_targets/token_success.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token_error"
+path = "fuzz_targets/token_error.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_error"
+path = "fuzz_targets/server_error.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "retry_after"
+path = "fuzz_targets/retry_after.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tenant"
+path = "fuzz_targets/tenant.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "callback"
+path = "fuzz_targets/callback.rs"
+test = false
+doc = false
+bench = false

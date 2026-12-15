@@ -77,7 +77,8 @@ without a display.
 - Authorisation code flow with **PKCE**, as a **public client**: no client secret exists or is
   ever needed. The system browser opens Microsoft's page; the answer comes back to a loopback
   redirect (`http://localhost:<random port>`), which Entra allows for native apps.
-- Scopes: `offline_access`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `MailboxSettings.ReadWrite`,
+- Scopes: `openid`, `profile` (the ID token's `oid`, `tid`, `preferred_username` and `name` need
+  them), `offline_access`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `MailboxSettings.ReadWrite`,
   `Calendars.ReadWrite` (answering invitations and the agenda, phase 1). Contacts add
   `Contacts.ReadWrite` in phase 2.
 - The refresh token goes to the Secret Service (the freedesktop secrets API; inside Flatpak through
@@ -93,7 +94,160 @@ without a display.
 **The app registration.** One multi-tenant Entra app registration ("accounts in any organisational
 directory and personal Microsoft accounts"), platform "Mobile and desktop", redirect `http://localhost`.
 Its client id is public and lives in the source. Microsoft's **publisher verification** (free) removes
-the "unverified" label on the consent page.
+the "unverified" label on the consent page. The owner registered it on 2026-12-15: client id
+`31fc2592-a617-428d-94d9-d556bbd1859e` (`crates/auth`, `OUR_CLIENT_ID`). "Allow public client flows"
+stays off: the authorisation code flow with PKCE does not need it (only device code and similar do).
+
+**How sign-in is built** (`crates/auth`, 2026-12-15):
+- *Redirect `http://localhost:<port>`, listener on `127.0.0.1` and `[::1]`.* Microsoft prefers
+  `127.0.0.1`, but an `http://127.0.0.1` redirect can only be added through the manifest editor, while
+  `http://localhost` is added in the portal's own form: easier for the owner and for every IT team
+  registering its own app. Entra ignores the port of loopback redirects. Listening on both loopback
+  addresses at the same port covers a browser that resolves `localhost` to either. A port that is
+  free on `127.0.0.1` but taken on `[::1]` is given up for another (up to 16 tries): another program
+  on `[::1]` would otherwise receive the code. Only a computer without IPv6 (`EADDRNOTAVAIL`,
+  `EAFNOSUPPORT`) listens on `127.0.0.1` alone.
+- *The listener* takes exactly one answer: `GET /` with exactly one `state` equal to this
+  sign-in's (constant-time) and exactly one of `code` or `error`. Anything else (favicons, another
+  program on the port, repeated parameters, oversized requests, other methods) gets a static page
+  and changes nothing. It parses with `hyper`, reads at most 16 KiB per request, serves 8
+  connections at once with a 10 s header timeout, and stops when the answer arrives, on Cancel, or
+  when dropped. There is no overall timeout: it waits as long as the user needs. Its pages are
+  static English HTML with `default-src 'none'`, `no-referrer` and `no-store`. The browser is opened
+  by the caller (the OpenURI portal); the crate starts no process.
+- *Errors are sorted by what the user can do* (`AuthErrorKind`, DESIGN §3.3): cancelled, admin
+  approval, blocked by the organisation's rules (with the AADSTS code), offline, sign in again, or
+  other with details. The AADSTS table and its sources (Microsoft's error-code reference) live in
+  `crates/auth/src/aadsts.rs`; the whole `53xxx`/`530xxx` Conditional Access series counts as
+  "blocked". A known code decides first. Without one, the browser's answer is "cancelled" only
+  when it says so: `error_subcode=cancel` (as MSAL reads it), or `access_denied` with no code at all;
+  an `access_denied` with a code the table does not know is shown with its details rather than
+  passed off as a cancel. Microsoft's description can name the account, so it is shown and copied
+  on request but never logged or printed in `Debug`; it and every other field are cut to length and
+  stripped of control characters and of Unicode's default-ignorable ones (bidirectional overrides,
+  zero-width characters), the same set `my-mail-model` refuses in addresses.
+- *Consent: unverified until the live run.* Microsoft documents `AADSTS65001` and `AADSTS90094`
+  for "an administrator must approve this app", and `AADSTS65004` for "the user declined consent".
+  When an organisation requires admin approval, the browser shows Microsoft's page and the user can
+  press "return to the application"; whether that redirect carries 90094/65001 (shown as "your
+  organisation needs to approve my-mail") or 65004 (shown as "sign-in was cancelled") is not
+  documented, and has not been seen yet: it needs a test tenant with user consent turned off. Both
+  answers are classified (the unit test `a_cancel_is_told_by_its_code_its_subcode_or_a_bare_access_denied`
+  covers each), and a known consent code wins over `error_subcode=cancel`. If the live run shows
+  65004 there, the interface's cancelled state needs a hint about admin approval; that decision
+  waits for the run.
+- *The ID token's signature is not checked*: it comes straight from the token endpoint over TLS in
+  exchange for a PKCE-bound code, which OpenID Connect Core §3.1.3.7 (6) allows, as MSAL does. Its
+  audience and tenant are checked, and accounts are told apart by `my-mail-model`'s `IdentityKey`
+  (`tid`, `oid`); the refresh token is filed in the keyring under `<oid>.<tid>`. The names it
+  carries (`preferred_username`, `name`) are for display only, cleaned the same way as error text,
+  and never shown by `Debug` (neither is a login hint).
+- *One set of identifiers.* Client, tenant and object ids, the account's `IdentityKey` and the
+  `AppRegistration` an account keeps are `my-mail-model`'s. `crates/auth` adds only what a sign-in
+  needs: `Tenant` (`common`, `organizations`, `consumers`, an id, or a domain the user typed) and
+  `SignInRegistration`. After a sign-in an organisation's registration is pinned to the directory
+  id from the token, so a domain is never stored.
+- *Tokens*: access tokens stay in memory and are replaced 5 minutes before expiry, measured on the
+  wall clock (`expires_on`, as MSAL does), so a laptop that slept past the expiry does not keep
+  using a dead token; the monotonic clock stops during a suspend. A request Microsoft Graph refuses
+  with `401` follows one contract: `Session::reject` the token, take a new one, retry **once**, then
+  report. Each rotated refresh token is saved in the background, never under the session's lock and
+  never with a prompt: a locked keyring leaves it in memory until the next refresh (a save that
+  hangs gives up after 30 s). The unlock prompt is only for the save right after a sign-in (DESIGN
+  §3.3, state 9), when the user is at the screen. Meanwhile the stored token keeps working because
+  Microsoft does not revoke the old refresh token; the live test `refresh_and_use` checks that.
+  `429`/`5xx` from the token endpoint are retried twice, after `Retry-After` or a jittered back-off
+  (at most 60 s). Network failures are not retried, so "offline" is said at once.
+- *Only HTTPS.* The identity platform's address must be `https`. Plain `http` on the loopback
+  interface, for the tests' fake platform, exists only behind the `test-endpoints` feature, which
+  only the tests enable; no build of the app can send a token over plain HTTP.
+- *Crates*: `reqwest` with rustls (its default aws-lc-rs provider; no OpenSSL, no process-wide
+  provider to install), and `oo7` for the Secret Service: pure Rust, on zbus 6 like the core (no
+  second zbus), D-Bus on the host and the secret portal inside Flatpak. Through the portal the app
+  gets a key held by the host's keyring and keeps its secrets encrypted in its sandbox, as libsecret
+  does there. Without a Secret Service, or when it stays locked, the store fails with a typed error;
+  there is no file fallback. `oo7` 0.7 needs Rust 1.95, the workspace's minimum.
+- *Fuzzing*: the parsers of untrusted input (the ID token, the token endpoint's answers and error
+  fields, `Retry-After`, the tenant the user types, the browser's request to the listener) have
+  cargo-fuzz targets in `crates/auth/fuzz`, outside the workspace like `my-mail-model`'s.
+
+**Accounts in the core** (`crates/core/src/accounts`, 2026-12-15):
+- *One account manager.* A single task owns the account list (a cache of the database, which is
+  always written first), the sign-in in progress and every account's token service. It takes the
+  interface's commands and the results of its own work from one channel, one at a time. Database
+  requests are quick and awaited in place; whatever can wait on the user or the network (the
+  browser, Microsoft's answer, every keyring write, which may bring up the unlock prompt) runs as a
+  task of its own and reports back. Each sign-in has a generation number, so the answer of one that
+  was cancelled or replaced is dropped.
+- *Commands and events* (`Command`, `Event` in `crates/core`): `StartSignIn` (ours, or an
+  organisation's client id and tenant, checked first with `check_registration`), `SignInAgain`,
+  `OpenSignInPage`, `CancelSignIn`, `ContinueSignIn`, `MoveAccount`, `RemoveAccount`,
+  `UndoRemoveAccount`, `FinishRemovingAccount`, `QueryAccounts`. The core answers with
+  `Accounts` (the visible list, after the first status and after every change), `SignIn` (the
+  state of DESIGN §3.3: `Idle`, `WaitingForBrowser{url}`, `BrowserNotOpened{url}`, `Finishing`,
+  `SignedIn`, `KeyringLocked`, `NoKeyring`, `Failed` with `Cancelled`, `AlreadyAdded{existing}`,
+  `Offline{retries_when_online}`, `Blocked{code, summary, details}`,
+  `AdminApprovalNeeded{client_id, details}`, `WrongAccount{expected}`, `AccountGone`,
+  `Local{problem: Keyring | Storage, details}` (this computer's keyring or database failed while
+  the sign-in was saved: states 13 and 14), `InvalidRegistration`, `Other{details}`),
+  `AccountRemoved` (the Undo toast), `AccountMoved{position, count}` (the screen reader's
+  sentence) and `AccountsProblem` (an action that failed; the list is re-sent as the database has
+  it). §9.2's objects map onto them one to one: `SignIn.state` is the state's name;
+  `Finishing` is `waiting` **without its links** (`linkReady` false: the page was answered, and
+  the core ignores `OpenSignInPage` in it), never `WaitingForBrowser`'s look;
+  `Toasts.act()` on a removal toast is `UndoRemoveAccount`, and
+  `dismiss()`, `expire()` or a newer toast is `FinishRemovingAccount`; `tryAgain()` resends the
+  last `StartSignIn` or `SignInAgain`, which the bridge keeps. Values that carry an address, a name
+  or Microsoft's text print nothing of them in `Debug`; the core logs events by kind only.
+- *Adding never leaves half an account.* The row is written hidden (`removal_pending`), then the
+  refresh token is saved (the one keyring write that may ask to unlock), then the row is confirmed.
+  A locked or dismissed keyring removes the row again and holds the sign-in in memory until
+  Continue (state 9), never in a file; no Secret Service is state 10. A crash at any step leaves a
+  pending row, which the next start finishes like any removal. "Already added" compares identities
+  (`tid`, `oid`): the same account with the same registration quietly renews its refresh token;
+  with another registration nothing changes. Added again inside its Undo window, a removed account
+  comes back (same registration) or is replaced (another registration). Sign in again must sign
+  in the same identity, or it ends in `WrongAccount` and changes nothing.
+- *An account removed during its own sign-in* (while it is being saved, or held for a locked
+  keyring) ends that sign-in in `AccountGone`: a save that has not reached it yet writes nothing,
+  one that already wrote leaves the token to the removal, and a held one ends at once. A hidden row
+  of the same person met while adding (its removal failed, or a half-added account was left) is
+  replaced like one in its Undo window.
+- *A new sign-in wins over a refresh.* Before a sign-in's refresh token is written, the account's
+  old token service is retired inside the keyring lock; a refresh it still had running ends with
+  its access token, but its quiet save finds the service retired and writes nothing, so it cannot
+  put an older refresh token over the new one. If the save then fails, the account gets a new
+  service that reads the keyring.
+- *Offline, then online* (state 6): the core follows the `NetworkMonitor` portal
+  (`GetConnectivity`, `changed`; only "full network" counts) on the same bus as `OpenURI`. A
+  sign-in whose code could not be redeemed because Microsoft was unreachable is started again by
+  itself, once: at once if the portal already says the network is there, otherwise when it says
+  so; the new attempt opens the browser again in the same window (an authorisation code is not
+  redeemed twice). `Offline{retries_when_online: true}` promises that retry;
+  `false` (no portal, the portal went away while waiting, or the attempt was the retry already)
+  offers "Try again" only. `CancelSignIn` or any other sign-in disarms it, so the bridge cancels
+  when the card closes.
+- *Removing waits for its Undo.* The row is marked at once and the account disappears; its keyring
+  entry and its row are deleted only on `FinishRemovingAccount`, at quit (bounded to 3 s, inside
+  the core's shutdown timeout), or at the next start. Every keyring write and the database writes
+  that go with it hold one lock, so a removal, a sign-in and a background token save never
+  interleave, and a refresh that ends after its account was removed saves nothing.
+  **Every `UndoRemoveAccount` is answered**, so the interface never waits on one: a pending
+  account comes back (`Accounts`); an account that is visible already, or one the core never knew,
+  gets `Accounts` again; one whose removal was finished, is being finished, or whose row was
+  replaced by a sign-in with another registration in its Undo window gets
+  `AccountsProblem{action: Undo}` with its name ("already removed for good"; the core remembers the
+  last 16 accounts removed in the run for this).
+- *Token services.* One per visible account: the refresh token is read from the keyring the first
+  time an access token is asked for; access tokens stay in memory (auth's `Session`), and
+  concurrent callers share one load and one refresh. A refused refresh token (`invalid_grant` and
+  its kin, or an ID token for someone else), or no usable entry in the keyring, marks the account
+  "needs sign-in again" once, re-sends the list, and from then on answers at once without asking
+  Microsoft, until a new sign-in replaces the service. A locked keyring or an unreachable Microsoft
+  marks nothing. Microsoft Graph's client (M2) is the first caller.
+- *Not yet*: the core cannot list the keyring's my-mail entries (auth's credential store has no
+  search), so an entry whose database row was lost outside my-mail (the database deleted by hand)
+  stays in the keyring; every path through my-mail itself is covered by the pending row.
 
 **Sync**
 - Folders: `GET /me/mailFolders/delta`.
@@ -140,6 +294,40 @@ the "unverified" label on the consent page.
   maps into the app's own folders.
 - **SQLite** (`rusqlite`, bundled SQLite): accounts (without secrets), folders, message headers,
   flags, the sync state (delta links), the outbox. Schema changes are numbered migrations.
+- **The database** (`crates/store`) is `$XDG_DATA_HOME/my-mail/mail.db` (an unset, empty or
+  relative `XDG_DATA_HOME` means `$HOME/.local/share`, as the spec says). Directories the store
+  creates are `0700`, the database and its `-wal`/`-shm` files `0600`; an existing `my-mail`
+  directory and existing files lose any access for others, while a directory the caller only
+  pointed the store at keeps its mode (the store changes no permission it did not set). The
+  directory and the database must belong to the user running my-mail (the effective uid), and the
+  database and its side files are never symbolic links (`O_NOFOLLOW`, `SQLITE_OPEN_NOFOLLOW`);
+  both are typed errors and nothing is changed. Each file is checked and tightened through the
+  one descriptor it was opened with (`fstat`, `fchmod`), never by path twice; a side file that is
+  not a plain file or is someone else's is refused too. Logs never carry the database's path. The
+  connection runs in WAL mode with `synchronous=NORMAL`, except the account writes that go with a
+  keyring write (adding, confirming, marking or unmarking a removal, deleting), which run with
+  `FULL` so a power cut cannot undo one and keep the other; foreign keys on, a 5 s busy timeout,
+  SQLite's defensive mode and an untrusted schema. The schema version is `PRAGMA user_version`
+  and `PRAGMA application_id` marks the file as ours ("myML"); each migration runs in its own
+  transaction with the version it sets. A file that is not SQLite or is damaged, another
+  program's database, or one from a newer my-mail is refused with a typed error carrying its
+  path and is never changed; the interface offers to move a damaged or foreign file aside, and
+  the store never deletes anything by itself. Read-only and full disks are typed errors too.
+  Accounts are keyed by a random id of ours (a GUID that keys everything the database keeps about
+  the account) and are unique by directory and user (`tid`, `oid`), which is how "already added"
+  is recognised. The keyring entry is filed under that identity (`<oid>.<tid>`), not under our
+  id, so it is found again after the account is added anew or the database is replaced. An
+  account's kind (work or personal) follows from its `tid` and the schema refuses a row that
+  says otherwise. A removal waits in the row (`removal_pending`) until it is final, so a crash in
+  the undo window leaves the account hidden and the core finishes the removal at the next start
+  (§5, "Accounts in the core").
+- **One connection on a thread of its own.** The store owns a single SQLite connection on a
+  dedicated thread (`my-mail-store`) that takes requests from a bounded channel one at a time and
+  answers each through a one-shot channel; the async API only awaits channels. Chosen over
+  `spawn_blocking` per call: no runtime thread ever blocks on the disk, requests are serialised
+  without a lock around the connection, prepared statements stay cached, and the store works from
+  any runtime. One writer is all a mail client needs; if reads ever wait noticeably behind sync
+  writes, read-only connections can be added beside it (WAL lets them read during a write).
 - **Bodies and attachments** as files next to it, by content hash.
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
   and attachment names; for mail not cached locally the server's `$search` (KQL) fills in. One
@@ -158,8 +346,8 @@ the "unverified" label on the consent page.
 - Attachments are never opened automatically.
 - **Everything else the interface shows is plain text.** Every QML element that shows text sets
   `textFormat: Text.PlainText`, so a subject or a sender's name that looks like HTML is shown as
-  written and loads nothing. `Text.StyledText` is allowed only for markup Rust built from escaped
-  text, marked `core-built` in the source; rich, auto and markdown text are never used.
+  written and loads nothing. Styled, rich, auto and markdown text are never used: text that mixes
+  weights (a name in bold inside a sentence) is drawn as separate plain runs.
   `app/tests/qml.rs` (`every_text_is_plain`) enforces it.
 - **The QML engine loads nothing on its own** (`app/shims/engine_policy.cpp`). A URL interceptor
   sees every URL before it is loaded (QML, JavaScript, qmldir, and every `source` an image, font,
@@ -206,6 +394,186 @@ the "unverified" label on the consent page.
 - Accessibility: every control has an accessible name and role; contrast checked in both themes.
 - **English only** (the owner's decision, 2026-12-15): one interface language, no translations and
   no translation tooling.
+
+### 9.1 How the views reach the core
+
+The views never decide; they draw a core object's properties and call its invokables. Each view
+takes the objects it needs as `required property` values, so it can be tested with stand-ins
+(`app/qml/tests/mock/`) and the real application hands it the bridge's singletons. The bridge
+registers each object below as a QML singleton of the `MyMail` module (`cxx-qt`
+`#[qml_singleton]`, the way `Session` is); `Main.qml` passes them in. The QML tests register the
+stand-ins under the same singleton names (`mock/singletons/`), and `tests/qml.rs`
+(`the_stand_ins_match_the_real_objects`) fails when a stand-in's properties, signals or invokables
+(with their types) differ from the real object's.
+
+Words that are fixed by DESIGN §3 and §6 live in the views. Words that carry data (an address,
+a name, an error code) and every decision come from the core. Pure presentation state stays in
+QML: hover, which menu is open, whether "Details" is open, and the two seconds of "Copied".
+
+The bridge holds the view logic: what each property shows and what each invokable sends is
+decided in Rust, next to the object, and the QML only draws it. The bridge objects receive the
+core's events through the dispatcher (`app/src/dispatch.rs`) on Qt's thread; each event is queued
+to every object in the order they attached, and whatever an object queues while handling it (a
+change to the shared state below) runs after every object has seen that event. What they share
+is `hub::Shared` in `app/src/bridge/hub.rs` (thread-local on Qt's thread, plain Rust, unit-tested):
+how the last sign-in was started, so "Try again" repeats it wherever it began, and what keeps the
+accounts on screen although the core's list may be empty (a removal waiting for its toast or its
+Undo; a sign-in started over the accounts). Everything the views show is computed by plain Rust
+next to each object (`sign_in_view.rs`, `accounts_view.rs`, `toast_view.rs`, `session_view.rs`)
+and unit-tested there without Qt.
+
+**Shortcuts** (2026-12-15). Each `Shortcut` belongs to one place and is enabled only while that
+place is in use; `tst_Main` (`test_no_two_enabled_shortcuts_share_a_key`) fails when two enabled
+shortcuts share a key in any screen. M1's few (`Ctrl+,`, the toast's `Ctrl+Z` and `F6`) are
+`ApplicationShortcut`s; from M2 on, every shortcut is routed through the core's command list (the
+palette's source, §9), so a key's meaning is decided once, in Rust, and the main window's own
+`Ctrl+Z` (its undo history) takes over the toast's.
+
+### 9.2 The M1 contract (sign-in, accounts, toasts, Settings)
+
+Written on 2026-12-15 from the approved drawings (DESIGN §3.3, §3.8–§3.10), and built the same day
+(`app/src/bridge/`). The stand-ins in `app/qml/tests/mock/` implement exactly this, and the views'
+tests (`tst_SignInCard`, `tst_SettingsDialog`, `tst_Toast`, `tst_Main`) define the behaviour the
+bridge keeps.
+
+**`Session.screen`** (`QString`): what the window shows. `""` until the core is ready and has sent
+its list; `first-start` (the sign-in card, centred) when there is no account; `accounts`
+otherwise. The number of accounts (`accountCount`, `hasAccounts`) is the length of the core's
+`Accounts` list, not `Status.accounts`: the screen is then decided from the same event the
+`Accounts` model and `Toasts` act on, and what `Toasts` changes while handling it (an Undo's wait
+ending) is worked out after it, against the same count (the status follows in a later event and
+would be one event late). A removed account whose Undo toast still shows keeps `accounts`
+(DESIGN §3.10: first start comes once the toast has gone), and so does a sign-in started from
+Settings (Add an account, Sign in again) until it is over (`finished`): its dialog is never left
+over first start when the last account's removal ends meanwhile; closing the dialog ends the
+sign-in, and first start shows then. Until the main window's panes exist (M2), `accounts` is the empty window
+with Settings → Accounts open over it (drawn and approved); `Ctrl+,` opens it again after `Esc`.
+What the window shows with accounts before M2 is the owner's call; this is the drawn screen that
+is honest about what exists. After Undo the window stays on `accounts` until the core answers it
+(every Undo is answered, §5: the list with the account back, the list again, or `AccountsProblem`),
+so first start never flashes in between.
+
+State 3 ("Getting your mail…") is not on screen in M1. The core sends the list with the new
+account before `SignedIn`, so the window has already switched to `accounts` (first start) or the
+sign-in dialog closes on `finished` (Settings) by the time state 3 would show; and there are no
+folders to wait for until M2 syncs mail. Its card is built and tested (`tst_SignInCard`) for M2,
+where it stays up until the folders are in.
+
+**`Session.focusMoved(item, kind)`** (invokable): the window reports every move of the keyboard
+focus (the item's `objectName` and type, never its text) and `Session` logs it at debug level
+(`focus moved item=accountList kind=…`). It decides nothing; it makes a keyboard path readable in
+the log, and the end-to-end test (`app/tests/accounts.rs`) waits on it instead of on timers.
+
+**`SignIn`** (QObject, one per application). The sign-in in progress, for the first account and
+for every later one.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString`, read-only | One of `first-start`, `waiting` (1), `browser-failed` (2), `signed-in` (3), `cancelled` (4), `already-here` (5), `offline` (6 and 6b), `blocked` (7), `failed` (8), `keyring-locked` (9), `no-keyring` (10), `wrong-account` (11), `account-gone` (12), `keyring-refused` (13), `storage-failed` (14), `needs-consent` (the organisation must approve the app). The numbers are DESIGN §3.3's. The core's `Finishing` is `waiting` without its links; `InvalidRegistration` (only reachable when a check was skipped) is `needs-consent`, where the fields are. |
+| `linkReady` | `bool` | State 1's links ("Open it again", "Copy the link") are offered: the core has the page. False while a sign-in starts (no link yet) and while it finishes (the link would start nothing). |
+| `autoRetry` | `bool` | State 6 (the core retries by itself when the connection is back) rather than 6b (the user tries again): the core's `Offline { retries_when_online }`. The retry opens the browser again and the state goes back to `waiting`; if the network monitor goes away meanwhile the core sends `false` and the card shows 6b. Closing the card or the dialog sends `CancelSignIn`, which disarms it. |
+| `authorizeUrl` | `QString` | The full authorisation URL of the sign-in waiting now (states 1, 2). |
+| `errorSummary` | `QString` | State 7: the AADSTS code and Microsoft's short description, "AADSTS53003 · Access blocked by Conditional Access". |
+| `details` | `QString` | States 8, 13, 14: the technical lines, `\n`-separated: endpoint and HTTP status, OAuth error, AADSTS code and message, trace and correlation ids, UTC time; the keyring's or the database's error. No token, code or secret ever. |
+| `accountName`, `accountAddress`, `accountInitials`, `accountKind` | `QString` | The account a state is about: state 3 (signed in), 5 (already here), 11 (the account the sign-in was for), 12 (the account "Sign in again" was started for; empty after an add or a held sign-in that met a removal, and the card then says "This account"); `accountKind` is "Work" or "Personal". Shown as plain text: state 3 draws "Signed in as", the name (500 `text`) and "<address>." as separate plain runs; nothing the server sends is ever markup. |
+| `clientId` | `QString` | The application (client) id the administrator approves in the consent card: the one the core's `AdminApprovalNeeded` names, which is my-mail's own or the organisation's own registration. my-mail's own before any. |
+| `consentMessage` | `QString` | The message for the IT team with `clientId` (DESIGN §3.3), what `copyMessage` copies. |
+| `consentLead`, `consentIdLabel`, `consentClose` | `QString`, constant | The message's fixed parts, so the card draws the same words with the id in `mono` between them: `consentLead + "\n" + consentIdLabel + clientId + "\n" + consentClose` is `consentMessage` (the words are written once, in Rust; `tst_SignInCard` checks shown = copied). |
+| `finished(accountId)` | signal | The sign-in shown is over, decided by the core's states: signed in (the account), "Go to it" (the account already here), or back to `first-start` from any other state (empty). The sign-in dialog closes on it; with an account, the window (`Main.qml`, its only handler) opens Settings → Accounts with that account the current row (until M2, where the main window shows it). |
+| `start()` | invokable | Sign in with my-mail's registration: Add a Microsoft account (first start), Settings → Add an account, Add another account, Add it again (12). Shows `waiting` without links before it returns, so a view that opens the sign-in dialog right after never shows first start's words in it. Names no account (an earlier sign-in's account is cleared). |
+| `signInAgain(accountId)` | invokable | "Sign in again" for that account (a row of Settings → Accounts): `SignInAgain`, `waiting` at once, and the account is remembered with the start, so states 11 and 12 name it, also after "Try again". An id not in the core's last list starts nothing. |
+| `startWith(clientId, tenant)` | invokable | Sign in with the organisation's own registration. Both values are checked again in Rust; unchecked values start nothing. |
+| `clientIdProblem(text) → QString` | invokable | "" when `text` (trimmed) is a GUID, else "This doesn't look like an ID: it has the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (the core's `check_registration`). |
+| `tenantProblem(text) → QString` | invokable | "" for a GUID or a domain name, else the same sentence. |
+| `cancel()` | invokable | Back and Cancel: `CancelSignIn` (stops the loopback listener, drops a sign-in held for a locked keyring, disarms the offline retry); the core answers `first-start`. Closing the sign-in dialog calls it; the core ignores it when nothing waits. |
+| `openAgain()` | invokable | `OpenSignInPage`: opens `authorizeUrl` in the browser again (through the portal); states 1, 2. |
+| `tryAgain()` | invokable | Starts again the way the last sign-in was started (`StartSignIn` with ours or the organisation's registration, or `SignInAgain` for its account), wherever it was started; ours when none was. States 4, 6, 7, 8, 10, 11, 13, 14 and the consent card. |
+| `goToAccount()` | invokable | State 5: `finished` with the account that is already here. |
+| `continueSignIn()` | invokable | State 9: `ContinueSignIn`, which stores the held sign-in once the keyring is unlocked, or asks for the unlock again. |
+| `copyLink()`, `copyErrorSummary()`, `copyDetails()`, `copyConsentMessage()` | invokables | Put exactly the value shown on the clipboard (`QClipboard`, through `app/shims/desktop.cpp`): `authorizeUrl` (only while `linkReady`; otherwise nothing is copied), `errorSummary`, `details`, `consentMessage`. Nothing clears the clipboard later. |
+
+When the last account goes while `signed-in` is the state, `SignIn` shows `first-start` again by
+itself; the core has nothing to stop, so no command is sent.
+
+The browser is opened by the core, through the `OpenURI` portal. Its `parent_window` is
+`x11:<window id>` on X11 (the shim reads the active window's id); on Wayland it is empty, because
+an `xdg-foreign` handle needs Qt's private Wayland API, which my-mail does not use: the portal then
+opens the browser without putting it in front of a particular window.
+
+**`Accounts`** (`QAbstractListModel`, in the order of the folder pane). Each list the core sends
+is replayed as row removals, moves, inserts and changes (`accounts_view::plan`), never as a reset,
+so the list keeps its current row and focus. A list that comes while moves made on screen wait for
+the core's answer (each move is answered by a list, then `AccountMoved` or `AccountsProblem`) is
+older than the rows shown: it is held, and the last one held is shown once every move is answered
+(`accounts_view::Moves`), so two quick Alt+Down never put the row back in between. A list with
+other accounts in it (one added or removed meanwhile) is shown at once.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `accountId` | `QString` | The core's stable id. |
+| `displayName`, `address` | `QString` | As the server gives them; a row without a name shows its address alone. |
+| `initials` | `QString` | One or two letters for the avatar. |
+| `kindLine` | `QString` | "Work · Microsoft 365", "Personal · Outlook.com", with " · your organisation's own app registration" when it applies. |
+| `needsSignIn` | `bool` | Its sign-in no longer works; the row shows the warning and Sign in again. |
+| `spokenName` | `QString` | The row's sentence for screen readers (DESIGN §5); without a name, the address leads. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `count` | property | The number of accounts shown (a hidden, removed account is not counted). |
+| `moveAccount(from, to)` | invokable | Reorders at once (`beginMoveRows`) and sends `MoveAccount`; the core's `AccountMoved` becomes `announcement("Moved Sam Lee to position 1 of 3")`. Out-of-range or equal indexes do nothing. A move the core could not save comes back as the old order and an error toast. |
+| `removeAccount(row)` | invokable | Removes the row at once and sends `RemoveAccount`; the core's `AccountRemoved` raises the removal toast on `Toasts`. The data is deleted only when that toast goes without Undo (DESIGN §3.10). |
+| `announcement(text)` | signal | Words for screen readers; the view calls `Accessible.announce`. |
+
+**`Toasts`** (QObject). The one toast showing (DESIGN §3.8).
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `message`, `actionText` | `QString` | The words; `actionText` empty for a toast without an action. |
+| `error` | `bool` | An error toast: icon, assertive, stays until dismissed. |
+| `undoable` | `bool` | Its action is an undo, so `Ctrl+Z` runs it and the button shows the `Ctrl+Z` hint. |
+| `showing` | `bool` | A toast is up. |
+| `serial` | `int` | Changes with every new toast, even with the same words; the view restarts its time and announces it. |
+| `act()`, `dismiss()`, `expire()` | invokables | What became of it: its action, Dismiss, or its time ran out. On a removal toast, `act()` sends `UndoRemoveAccount`; `dismiss()`, `expire()` or a newer toast replacing it send `FinishRemovingAccount`. A late report about a toast that is gone does nothing. |
+
+The core raises: `AccountRemoved` → "Removed <address> from my-mail. Its mail stays on the
+server." with Undo; `AccountsProblem` → an error toast in plain words (DESIGN §6): "Couldn't move
+<address>. The list is back as it was.", "Couldn't remove <address>. It's still in my-mail; try
+again." (still listed), "Couldn't finish removing <address>. my-mail finishes it the next time it
+starts." (hidden), "Couldn't bring back <address>. It stays removed." The technical cause is in
+the core's log, not in the toast.
+
+Settings → Accounts starts sign-ins on `SignIn`, not here: Add an account calls `SignIn.start()`
+and a row's Sign in again `SignIn.signInAgain(accountId)`, and only then opens the sign-in dialog,
+so the dialog opens on state 1. It never shows the first-start card (its title, privacy note and
+"Gmail, IMAP…" footer belong to the window's first start, DESIGN §3.3); an organisation's own
+registration is reached from the consent card, as on first start.
+
+The view keeps the time (it pauses on hover, focus and an inactive window, and restarts from the
+full `toastDuration`/`toastInfoDuration` × `textScale`) and reports `expire()`; the core decides
+what the outcome means. After Undo, the window waits for the core's answer (above): any list
+ends the wait (the account back, or the list again when it was already visible or is unknown),
+and so does `AccountsProblem` for the Undo, which shows "Couldn't bring back <address>. It stays
+removed."
+
+**`Settings`** (QObject).
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `sections` | `QStringList` | The titles of the sections that are built, in order: today only "Accounts". The navigation lists exactly these. |
+| `section` | `int` | The section shown; kept between openings. With one section there is nothing to keep between runs; the setting is stored with the others when the second section is built (the core has no settings store yet). |
+| `showSection(index)` | invokable | Shows that section (out of range does nothing). |
+
+**The tests' identity platform.** Builds with the app's `test-endpoints` feature (turned on only
+by the app's own dev-dependency on itself, so only for `cargo test`) read
+`MY_MAIL_TEST_IDENTITY_PLATFORM` and accept plain `http` on a loopback address for it (auth's
+feature of the same name); no shipped build has the code. A value that is set but not usable
+stops the app with an error before anything starts: a test never falls back to Microsoft.
+
+**Logging.** `MY_MAIL_DEBUG=1` turns on debug lines for my-mail's own code only (every `my_mail*`
+target) and keeps every other library at warnings, so their debug output (request headers and
+bodies) never reaches the log. Nothing secret is logged at any level: the end-to-end test checks
+every app's log for tokens, the authorisation code, ID tokens (`eyJ`) and the people's names and
+addresses.
 
 ## 10. Packaging
 

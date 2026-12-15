@@ -1,0 +1,460 @@
+//! The store: one SQLite connection, owned by a thread of its own, behind an async API.
+//!
+//! SQLite is synchronous and a connection is used by one thread at a time. Rather than lending
+//! the connection to Tokio's blocking pool for every request, the store keeps it on a dedicated
+//! thread that takes requests from a channel, one after the other, and answers each through its
+//! own one-shot channel. Async callers only ever await channels, so no runtime thread blocks on
+//! the disk; requests are serialised without a lock; prepared statements stay cached on the one
+//! connection; and the store works from any runtime, or none.
+
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+
+use my_mail_model::{Account, AccountId, DisplayName, NewAccount, Timestamp};
+use rusqlite::Connection;
+use tokio::sync::{mpsc, oneshot};
+use tracing::error;
+
+use crate::{StoreError, accounts, database, paths, schema};
+
+/// How many requests may wait for the store's thread before callers wait to send theirs.
+const QUEUE_LENGTH: usize = 64;
+
+/// The name of the store's thread, as debuggers and `top -H` show it.
+const THREAD_NAME: &str = "my-mail-store";
+
+/// The open database, as the store's thread holds it.
+struct Database {
+    connection: Connection,
+    path: PathBuf,
+}
+
+/// A request for the store's thread. It gets the database, or `None` when the store is closing
+/// and the request must be answered with [`StoreError::Closed`].
+type Job = Box<dyn FnOnce(Option<&mut Database>) + Send>;
+
+enum Message {
+    Job(Job),
+    Close(oneshot::Sender<Result<(), StoreError>>),
+}
+
+/// my-mail's local database.
+///
+/// Open it with [`Store::open`] (or [`Store::open_default`] for the user's data directory).
+/// A `Store` is a cheap handle: clones share the one database and its thread, and every method
+/// takes `&self`, so any number of tasks can use it at once; their requests are handled one at a
+/// time, in the order they arrive. The database closes when [`Store::close`] is called or the
+/// last handle is dropped.
+///
+/// A request that was sent is carried out even if the future awaiting it is dropped.
+#[derive(Clone, Debug)]
+pub struct Store {
+    sender: mpsc::Sender<Message>,
+    path: Arc<Path>,
+}
+
+impl Store {
+    /// Opens the database in `directory` (`mail.db` inside it), creating the directory and the
+    /// database when they do not exist, and brings its schema up to date.
+    ///
+    /// # Errors
+    ///
+    /// - [`StoreError::RelativeDirectory`] when `directory` is not absolute;
+    /// - [`StoreError::ReadOnly`] or [`StoreError::DiskFull`] when the directory or the file
+    ///   cannot be created or written;
+    /// - [`StoreError::Corrupt`] when the file is not an SQLite database or is damaged,
+    ///   [`StoreError::NotMyMail`] when it is another program's, [`StoreError::TooNew`] when a
+    ///   newer my-mail wrote it; in all three cases nothing in the file was changed;
+    /// - [`StoreError::Busy`] when another process holds the database locked too long;
+    /// - [`StoreError::Io`] and [`StoreError::Sqlite`] for any other failure, and
+    ///   [`StoreError::Thread`] when the store's thread cannot be started.
+    pub async fn open(directory: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        Self::open_with(directory.into(), schema::MIGRATIONS).await
+    }
+
+    /// Opens the database in my-mail's data directory, `$XDG_DATA_HOME/my-mail`
+    /// ([`default_data_directory`](crate::default_data_directory)).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NoDataDirectory`] when the environment names no data directory, and the
+    /// errors of [`Store::open`].
+    pub async fn open_default() -> Result<Self, StoreError> {
+        Self::open(paths::default_data_directory()?).await
+    }
+
+    pub(crate) async fn open_with(
+        directory: PathBuf,
+        migrations: &'static [&'static str],
+    ) -> Result<Self, StoreError> {
+        if !directory.is_absolute() {
+            return Err(StoreError::RelativeDirectory { path: directory });
+        }
+        let (sender, receiver) = mpsc::channel(QUEUE_LENGTH);
+        let (opened, opening) = oneshot::channel();
+        thread::Builder::new()
+            .name(THREAD_NAME.to_owned())
+            .spawn(move || run(&directory, migrations, receiver, opened))
+            .map_err(StoreError::Thread)?;
+        let path = opening.await.map_err(|_| StoreError::Interrupted)??;
+        Ok(Self {
+            sender,
+            path: Arc::from(path),
+        })
+    }
+
+    /// The database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Every account, in the user's order (by [`Account::position`]), including those whose
+    /// removal is pending ([`Account::removal_pending`]): they keep their place until the removal
+    /// is final.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidRow`] when a stored account cannot be read, [`StoreError::Closed`]
+    /// after [`Store::close`], and the database errors of [`Store::open`].
+    pub async fn accounts(&self) -> Result<Vec<Account>, StoreError> {
+        self.call(|connection, path| accounts::list(connection, path))
+            .await
+    }
+
+    /// The account with `id`, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn account(&self, id: AccountId) -> Result<Option<Account>, StoreError> {
+        self.call(move |connection, path| accounts::get(connection, path, id))
+            .await
+    }
+
+    /// Adds an account at the end of the list, with a new [`AccountId`] and the current time,
+    /// and returns it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::AlreadyAdded`], with the id of the account already there, when an account
+    /// with the same [`IdentityKey`](my_mail_model::IdentityKey) exists; nothing is changed.
+    /// [`StoreError::DiskFull`] and [`StoreError::ReadOnly`] when it cannot be written, and the
+    /// errors of [`Store::accounts`].
+    pub async fn add_account(&self, new: NewAccount) -> Result<Account, StoreError> {
+        self.call(move |connection, path| {
+            accounts::add(connection, path, new, Timestamp::now(), false)
+        })
+        .await
+    }
+
+    /// Adds an account the way [`Store::add_account`] does, but with its removal pending from
+    /// the start ([`Account::removal_pending`]): it is hidden, and it becomes a usable account
+    /// only when [`Store::set_removal_pending`] takes the mark away.
+    ///
+    /// This is how the core adds an account whose refresh token is not in the keyring yet: the
+    /// row comes first, the keyring entry second, the confirmation last. If my-mail stops anywhere
+    /// in between, the next start finds a pending removal and finishes it, so neither a row
+    /// without its sign-in nor a keyring entry without its account is left behind.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::add_account`]; an account with the same identity, pending or not, is
+    /// [`StoreError::AlreadyAdded`].
+    pub async fn add_pending_account(&self, new: NewAccount) -> Result<Account, StoreError> {
+        self.call(move |connection, path| {
+            accounts::add(connection, path, new, Timestamp::now(), true)
+        })
+        .await
+    }
+
+    /// Gives the account `id` a new display name and returns the account.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account, and the write errors of
+    /// [`Store::add_account`].
+    pub async fn rename_account(
+        &self,
+        id: AccountId,
+        name: DisplayName,
+    ) -> Result<Account, StoreError> {
+        self.call(move |connection, path| accounts::rename(connection, path, id, &name))
+            .await
+    }
+
+    /// Marks the removal of the account `id` as pending (`true`), or takes the mark away again
+    /// (`false`, the user's Undo), and returns the account.
+    ///
+    /// A pending removal is how a removal survives a crash: the account keeps its row and its
+    /// place, [`Account::removal_pending`](my_mail_model::Account::removal_pending) tells the core
+    /// to hide it, and the core finishes the removal (keyring entry, then
+    /// [`Store::remove_account`]) when the undo window ends, at quit, or at the next start.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account, and the write errors of
+    /// [`Store::add_account`].
+    pub async fn set_removal_pending(
+        &self,
+        id: AccountId,
+        pending: bool,
+    ) -> Result<Account, StoreError> {
+        self.call(move |connection, path| {
+            accounts::set_removal_pending(connection, path, id, pending)
+        })
+        .await
+    }
+
+    /// Puts the accounts in the order of `order` (first is first) and returns them in it. The
+    /// order names every account, those with a pending removal included.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OrderMismatch`] when `order` does not name every account exactly once (an
+    /// account was added or removed since the list was read); nothing is changed. The write
+    /// errors of [`Store::add_account`].
+    pub async fn reorder_accounts(
+        &self,
+        order: Vec<AccountId>,
+    ) -> Result<Vec<Account>, StoreError> {
+        self.call(move |connection, path| accounts::reorder(connection, path, &order))
+            .await
+    }
+
+    /// Removes the account `id` and returns it as it was, so the caller can remove what is kept
+    /// outside the database for it (its refresh token, filed in the keyring under its
+    /// [`IdentityKey`](my_mail_model::IdentityKey)). The accounts after it move up one place.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account, and the write errors of
+    /// [`Store::add_account`].
+    pub async fn remove_account(&self, id: AccountId) -> Result<Account, StoreError> {
+        self.call(move |connection, path| accounts::remove(connection, path, id))
+            .await
+    }
+
+    /// Closes the database after the requests already sent, for every handle. Requests sent after
+    /// this, through any handle, fail with [`StoreError::Closed`]. Closing a closed store does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// The error SQLite gave when closing the connection.
+    pub async fn close(self) -> Result<(), StoreError> {
+        let (reply, answer) = oneshot::channel();
+        if self.sender.send(Message::Close(reply)).await.is_err() {
+            return Ok(());
+        }
+        answer.await.map_err(|_| StoreError::Interrupted)?
+    }
+
+    /// Runs `work` on the store's thread and returns its answer.
+    pub(crate) async fn call<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection, &Path) -> Result<T, StoreError> + Send + 'static,
+    {
+        let (reply, answer) = oneshot::channel();
+        let job: Job = Box::new(move |database| {
+            let result = match database {
+                Some(database) => work(&mut database.connection, &database.path),
+                None => Err(StoreError::Closed),
+            };
+            // The caller may have stopped waiting; then nobody needs the answer.
+            let _ = reply.send(result);
+        });
+        self.sender
+            .send(Message::Job(job))
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        answer.await.map_err(|_| StoreError::Interrupted)?
+    }
+}
+
+/// The store's thread: opens the database, reports how that went, then serves requests.
+fn run(
+    directory: &Path,
+    migrations: &[&str],
+    receiver: mpsc::Receiver<Message>,
+    opened: oneshot::Sender<Result<PathBuf, StoreError>>,
+) {
+    let (connection, path) =
+        match panic::catch_unwind(AssertUnwindSafe(|| database::open(directory, migrations))) {
+            Ok(Ok(open)) => open,
+            Ok(Err(failure)) => {
+                let _ = opened.send(Err(failure));
+                return;
+            }
+            Err(_) => {
+                // Dropping `opened` tells the caller: StoreError::Interrupted.
+                error!("opening the mail database panicked");
+                return;
+            }
+        };
+    if opened.send(Ok(path.clone())).is_err() {
+        // Whoever opened the store stopped waiting; there is nobody to serve.
+        return;
+    }
+    serve(Database { connection, path }, receiver);
+}
+
+/// Handles requests until the store is closed or every handle is dropped.
+fn serve(mut database: Database, mut receiver: mpsc::Receiver<Message>) {
+    while let Some(message) = receiver.blocking_recv() {
+        match message {
+            Message::Job(job) => handle(&mut database, job),
+            Message::Close(reply) => {
+                close(database, receiver, reply);
+                return;
+            }
+        }
+    }
+    // Every handle is gone; dropping the connection closes it.
+}
+
+/// Runs one request. A request that panics (a bug) loses its answer, which its caller sees as
+/// [`StoreError::Interrupted`]; its transaction is rolled back and the store goes on.
+fn handle(database: &mut Database, job: Job) {
+    if panic::catch_unwind(AssertUnwindSafe(|| job(Some(database)))).is_err() {
+        error!("a request to the mail database panicked");
+        if !database.connection.is_autocommit()
+            && let Err(failure) = database.connection.execute_batch("ROLLBACK")
+        {
+            error!(error = %failure, "rolling back after the panic failed");
+        }
+    }
+}
+
+/// Refuses what is still queued, closes the connection and answers every caller of `close`.
+fn close(
+    database: Database,
+    mut receiver: mpsc::Receiver<Message>,
+    reply: oneshot::Sender<Result<(), StoreError>>,
+) {
+    receiver.close();
+    let mut also_closing = Vec::new();
+    while let Some(message) = receiver.blocking_recv() {
+        match message {
+            Message::Job(job) => job(None),
+            Message::Close(reply) => also_closing.push(reply),
+        }
+    }
+    let Database { connection, path } = database;
+    let result = connection
+        .close()
+        .map_err(|(_, failure)| StoreError::from_sqlite(&path, failure));
+    let _ = reply.send(result);
+    for reply in also_closing {
+        // The store is closed; how that went is the first caller's to hear.
+        let _ = reply.send(Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use my_mail_model::{AppRegistration, IdentityKey, ObjectId, TenantId};
+
+    use super::*;
+
+    fn new_account(object: u8) -> NewAccount {
+        let mut bytes = [0x22; 16];
+        bytes[15] = object;
+        NewAccount {
+            identity: IdentityKey {
+                tenant_id: TenantId::PERSONAL_ACCOUNTS,
+                object_id: ObjectId::from_bytes(bytes).unwrap(),
+            },
+            address: format!("user{object}@example.com").parse().unwrap(),
+            display_name: DisplayName::new("User"),
+            registration: AppRegistration::MyMail,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_is_a_typed_error_and_nothing_is_half_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        // Cap the file at its current size: SQLite then reports SQLITE_FULL exactly as it does
+        // when the disk is full.
+        store
+            .call(|connection, _| {
+                let pages: i64 = connection
+                    .query_row("PRAGMA page_count", [], |row| row.get(0))
+                    .unwrap();
+                connection
+                    .pragma_update(None, "max_page_count", pages)
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut added = Vec::new();
+        let error = loop {
+            match store
+                .add_account(new_account(u8::try_from(added.len()).unwrap()))
+                .await
+            {
+                Ok(account) => added.push(account),
+                Err(error) => break error,
+            }
+            assert!(added.len() < 200, "the capped database never filled");
+        };
+        assert!(
+            matches!(&error, StoreError::DiskFull { path, .. } if path == store.path()),
+            "{error:?}"
+        );
+        assert_eq!(store.accounts().await.unwrap(), added);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_request_is_interrupted_and_the_store_goes_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let error = store
+            .call::<(), _>(|connection, _| {
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
+                         'work_or_school', '11111111-2222-4333-8444-555555555555', \
+                         '11111111-2222-4333-8444-555555555556', 'a@example.com', '', NULL, \
+                         NULL, 0, 0, 0)",
+                        [],
+                    )
+                    .unwrap();
+                panic!("a bug in a request");
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Interrupted), "{error:?}");
+        // The half-done write was rolled back and the store still answers.
+        assert_eq!(store.accounts().await.unwrap(), []);
+        store.add_account(new_account(1)).await.unwrap();
+        assert_eq!(store.accounts().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_panic_outside_a_transaction_needs_no_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let error = store
+            .call::<(), _>(|_, _| panic!("a bug before any write"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Interrupted));
+        assert_eq!(store.accounts().await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn opening_with_a_broken_migration_reports_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = Store::open_with(directory.path().to_path_buf(), &["NOT SQL"])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Sqlite { .. }), "{error:?}");
+    }
+}

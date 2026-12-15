@@ -1,0 +1,742 @@
+//! Keeping an account signed in: the refresh token against a fake identity platform, its
+//! rotation, the session's access token cache, and every failure on the way.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+mod common;
+
+use std::future::Future;
+use std::net::TcpListener as StdListener;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::{OBJECT, OTHER_OBJECT, Platform, fixture, id_token, json_response, registration};
+use my_mail_auth::{
+    AccessToken, AccountIdentity, AuthConfig, AuthError, AuthErrorKind, Authenticator,
+    CredentialStoreError, IdentityPlatform, RefreshToken, RefreshTokenStore, RetryPolicy, Session,
+};
+use my_mail_model::IdentityKey;
+use wiremock::{Mock, ResponseTemplate, matchers};
+
+fn account() -> IdentityKey {
+    common::identity_key(OBJECT)
+}
+
+fn identity() -> AccountIdentity {
+    AccountIdentity {
+        id: account(),
+        username: Some("person@example.com".to_owned()),
+        display_name: None,
+    }
+}
+
+fn old_token() -> RefreshToken {
+    RefreshToken::new("FAKE-REFRESH-TOKEN-1".to_owned())
+}
+
+async fn refresh(platform: &Platform) -> Result<my_mail_auth::Tokens, AuthError> {
+    platform
+        .authenticator()
+        .refresh(&registration(), &account(), &old_token())
+        .await
+}
+
+#[tokio::test]
+async fn a_refresh_rotates_the_refresh_token() {
+    let platform = Platform::start().await;
+    platform
+        .answer(json_response(
+            200,
+            fixture("token-refresh.json", &id_token(OBJECT)),
+        ))
+        .await;
+    let tokens = refresh(&platform).await.unwrap();
+    assert_eq!(tokens.access.expose_secret(), "FAKE-ACCESS-TOKEN-2");
+    assert_eq!(tokens.refresh.expose_secret(), "FAKE-REFRESH-TOKEN-2");
+    let requests = platform.token_requests().await;
+    assert_eq!(requests.len(), 1);
+    let form = &requests[0];
+    assert_eq!(form["grant_type"], "refresh_token");
+    assert_eq!(form["refresh_token"], "FAKE-REFRESH-TOKEN-1");
+    assert_eq!(form["client_id"], common::CLIENT);
+    assert_eq!(
+        form["scope"],
+        "openid profile offline_access User.Read Mail.ReadWrite Mail.Send \
+         MailboxSettings.ReadWrite Calendars.ReadWrite"
+    );
+    assert_eq!(form.len(), 4);
+}
+
+#[tokio::test]
+async fn without_a_new_refresh_token_the_old_one_is_kept() {
+    let platform = Platform::start().await;
+    platform
+        .answer(json_response(
+            200,
+            r#"{"token_type":"Bearer","expires_in":3599,"access_token":"FAKE-ACCESS-TOKEN-2"}"#
+                .to_owned(),
+        ))
+        .await;
+    let tokens = refresh(&platform).await.unwrap();
+    assert_eq!(tokens.refresh.expose_secret(), "FAKE-REFRESH-TOKEN-1");
+    assert_eq!(tokens.granted_scopes, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_answer_for_another_account_is_refused() {
+    let platform = Platform::start().await;
+    platform
+        .answer(json_response(
+            200,
+            fixture("token-refresh.json", &id_token(OTHER_OBJECT)),
+        ))
+        .await;
+    assert!(matches!(
+        refresh(&platform).await,
+        Err(AuthError::AccountMismatch)
+    ));
+}
+
+#[tokio::test]
+async fn refresh_errors_lead_to_their_states() {
+    let cases = [
+        ("error-70008.json", AuthErrorKind::SignInAgain),
+        ("error-50076.json", AuthErrorKind::SignInAgain),
+        ("error-65001.json", AuthErrorKind::SignInAgain),
+        ("error-53003.json", AuthErrorKind::BlockedByPolicy),
+        ("error-7000218.json", AuthErrorKind::Other),
+    ];
+    for (name, kind) in cases {
+        let platform = Platform::start().await;
+        platform.answer(json_response(400, fixture(name, ""))).await;
+        let error = refresh(&platform).await.unwrap_err();
+        assert_eq!(error.kind(), kind, "{name}");
+        assert!(
+            !error.technical_details().contains("FAKE-REFRESH"),
+            "{name}"
+        );
+        assert_eq!(
+            platform.token_requests().await.len(),
+            1,
+            "{name}: not retried"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_closed_port_is_offline() {
+    // A port that was free a moment ago: the connection is refused.
+    let port = StdListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let platform =
+        IdentityPlatform::at(format!("http://127.0.0.1:{port}").parse().unwrap()).unwrap();
+    let authenticator = Authenticator::new(&AuthConfig::default().with_platform(platform)).unwrap();
+    let error = authenticator
+        .refresh(&registration(), &account(), &old_token())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::Offline(_)), "{error:?}");
+    assert_eq!(error.kind(), AuthErrorKind::Offline);
+    assert_eq!(
+        error.to_string(),
+        "Microsoft's sign-in service cannot be reached"
+    );
+    assert!(
+        error.technical_details().contains("Caused by:"),
+        "{}",
+        error.technical_details()
+    );
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_resolve_is_offline() {
+    // `.invalid` never resolves (RFC 6761).
+    let platform =
+        IdentityPlatform::at("https://login.my-mail-test.invalid".parse().unwrap()).unwrap();
+    let authenticator = Authenticator::new(
+        &AuthConfig::default()
+            .with_platform(platform)
+            .with_timeouts(Duration::from_secs(10), Duration::from_secs(20)),
+    )
+    .unwrap();
+    let error = authenticator
+        .refresh(&registration(), &account(), &old_token())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), AuthErrorKind::Offline, "{error:?}");
+}
+
+#[tokio::test]
+async fn an_answer_that_never_comes_times_out() {
+    let platform = Platform::start().await;
+    platform
+        .answer(
+            json_response(200, fixture("token-refresh.json", &id_token(OBJECT)))
+                .set_delay(Duration::from_secs(10)),
+        )
+        .await;
+    let authenticator = Authenticator::new(
+        &platform
+            .config()
+            .with_timeouts(Duration::from_secs(2), Duration::from_millis(500)),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let error = authenticator
+        .refresh(&registration(), &account(), &old_token())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::Network(_)), "{error:?}");
+    assert_eq!(error.kind(), AuthErrorKind::Other);
+    assert_eq!(
+        error.to_string(),
+        "the connection to Microsoft's sign-in service failed"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn throttling_is_retried_then_reported() {
+    let platform = Platform::start().await;
+    platform
+        .answer(json_response(503, fixture("error-503.json", "")).insert_header("retry-after", "0"))
+        .await;
+    let error = refresh(&platform).await.unwrap_err();
+    // Three attempts (two retries), then Microsoft's own answer.
+    assert_eq!(platform.token_requests().await.len(), 3);
+    assert!(
+        matches!(error, AuthError::Server(ref details) if details.error() == "temporarily_unavailable" && details.http_status() == Some(503)),
+        "{error:?}"
+    );
+
+    // Without a body that says anything.
+    let platform = Platform::start().await;
+    platform.answer(ResponseTemplate::new(502)).await;
+    let error = refresh(&platform).await.unwrap_err();
+    assert!(matches!(
+        error,
+        AuthError::UnexpectedResponse {
+            status: 502,
+            problem: "the service is busy or failing"
+        }
+    ));
+    assert_eq!(platform.token_requests().await.len(), 3);
+
+    // No retries at all when the policy says so.
+    let platform = Platform::start().await;
+    platform.answer(ResponseTemplate::new(429)).await;
+    let authenticator = Authenticator::new(&platform.config().with_retry(RetryPolicy::new(
+        0,
+        Duration::ZERO,
+        Duration::ZERO,
+    )))
+    .unwrap();
+    let error = authenticator
+        .refresh(&registration(), &account(), &old_token())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AuthError::UnexpectedResponse { status: 429, .. }
+    ));
+    assert_eq!(platform.token_requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_throttled_request_succeeds_when_the_endpoint_recovers() {
+    let platform = Platform::start().await;
+    platform.answer_times(2, ResponseTemplate::new(429)).await;
+    platform
+        .answer(json_response(
+            200,
+            fixture("token-refresh.json", &id_token(OBJECT)),
+        ))
+        .await;
+    let tokens = refresh(&platform).await.unwrap();
+    assert_eq!(tokens.access.expose_secret(), "FAKE-ACCESS-TOKEN-2");
+    assert_eq!(platform.token_requests().await.len(), 3);
+}
+
+#[tokio::test]
+async fn answers_that_are_not_microsofts_are_refused() {
+    let huge = format!(
+        r#"{{"error":"x","error_description":"{}"}}"#,
+        "a".repeat(2 * 1024 * 1024)
+    );
+    let cases = [
+        (json_response(400, huge), 400, "the answer is too large"),
+        (
+            ResponseTemplate::new(302).insert_header("location", "https://evil.example/"),
+            302,
+            "the answer is not an OAuth error",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_string("<html>captive portal</html>"),
+            200,
+            "the token answer is not the expected JSON",
+        ),
+        (
+            ResponseTemplate::new(403).set_body_string("<html>proxy says no</html>"),
+            403,
+            "the answer is not an OAuth error",
+        ),
+    ];
+    for (response, status, problem) in cases {
+        let platform = Platform::start().await;
+        platform.answer(response).await;
+        let error = refresh(&platform).await.unwrap_err();
+        assert!(
+            matches!(error, AuthError::UnexpectedResponse { status: s, problem: p } if s == status && p == problem),
+            "{error:?}"
+        );
+        assert_eq!(
+            platform.token_requests().await.len(),
+            1,
+            "a redirect is not followed"
+        );
+    }
+}
+
+/// A store in memory that can be told to fail, or to never finish.
+#[derive(Default, Clone)]
+struct MemoryStore {
+    saved: Arc<Mutex<Vec<String>>>,
+    fail: Arc<Mutex<bool>>,
+    hang: Arc<Mutex<bool>>,
+    attempts: Arc<AtomicUsize>,
+}
+
+impl MemoryStore {
+    fn saved(&self) -> Vec<String> {
+        self.saved.lock().unwrap().clone()
+    }
+
+    /// Waits until `n` saves have started.
+    async fn attempted(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.attempts.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "no save number {n}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl RefreshTokenStore for MemoryStore {
+    fn save_quietly(
+        &self,
+        account: &AccountIdentity,
+        token: &RefreshToken,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
+        assert_eq!(account.id, self::account());
+        let hang = *self.hang.lock().unwrap();
+        let result = if *self.fail.lock().unwrap() {
+            Err(CredentialStoreError::Locked)
+        } else {
+            if !hang {
+                self.saved
+                    .lock()
+                    .unwrap()
+                    .push(token.expose_secret().to_owned());
+            }
+            Ok(())
+        };
+        let attempts = Arc::clone(&self.attempts);
+        async move {
+            if hang {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            attempts.fetch_add(1, Ordering::SeqCst);
+            result
+        }
+    }
+}
+
+/// The future's output, which must come within five seconds.
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("an answer within five seconds")
+}
+
+/// Waits until the session's newest refresh token is in the store.
+async fn saved(session: &Session<MemoryStore>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.has_unsaved_refresh_token().await {
+        assert!(
+            Instant::now() < deadline,
+            "the refresh token was never saved"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A token endpoint that hands out numbered tokens, each valid `lifetime` seconds.
+async fn counting_platform(lifetime: u64) -> (Platform, Arc<AtomicUsize>) {
+    let platform = Platform::start().await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    let id = id_token(OBJECT);
+    platform
+        .answer_with(move |_| {
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            json_response(
+                200,
+                format!(
+                    r#"{{"token_type":"Bearer","expires_in":{lifetime},"access_token":"AT-{n}","refresh_token":"RT-{n}","id_token":"{id}"}}"#
+                ),
+            )
+        })
+        .await;
+    (platform, count)
+}
+
+fn session(platform: &Platform, store: &MemoryStore) -> Session<MemoryStore> {
+    Session::new(
+        platform.authenticator(),
+        registration(),
+        identity(),
+        old_token(),
+        store.clone(),
+    )
+}
+
+#[tokio::test]
+async fn a_session_reuses_a_fresh_access_token() {
+    let (platform, count) = counting_platform(3600).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    assert_eq!(session.account(), &identity());
+    assert_eq!(session.registration(), &registration());
+    let shown = format!("{session:?}");
+    assert!(shown.starts_with("Session"), "{shown}");
+    assert!(!shown.contains("person@example.com"), "{shown}");
+    assert_eq!(
+        session.access_token().await.unwrap().expose_secret(),
+        "AT-1"
+    );
+    assert_eq!(
+        session.access_token().await.unwrap().expose_secret(),
+        "AT-1"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    saved(&session).await;
+    assert_eq!(store.saved(), ["RT-1"]);
+    // The first refresh used the stored token; none since.
+    assert_eq!(
+        platform.token_requests().await[0]["refresh_token"],
+        "FAKE-REFRESH-TOKEN-1"
+    );
+}
+
+#[tokio::test]
+async fn a_token_within_the_margin_is_replaced_and_the_newest_refresh_token_saved() {
+    // Four minutes left is inside the five-minute margin: every call refreshes.
+    let (platform, count) = counting_platform(240).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    for n in 1..=3 {
+        assert_eq!(
+            session.access_token().await.unwrap().expose_secret(),
+            format!("AT-{n}")
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    saved(&session).await;
+    // Saves run in the background: one may be overtaken by the next rotation, but they are saved
+    // in order and the newest is saved last.
+    let saved = store.saved();
+    assert_eq!(saved.last().map(String::as_str), Some("RT-3"));
+    assert!(saved.is_sorted(), "{saved:?}");
+    let requests = platform.token_requests().await;
+    assert_eq!(
+        requests[1]["refresh_token"], "RT-1",
+        "the rotated token is used next"
+    );
+    assert_eq!(requests[2]["refresh_token"], "RT-2");
+}
+
+#[tokio::test]
+async fn concurrent_callers_share_one_refresh() {
+    let (platform, count) = counting_platform(3600).await;
+    let store = MemoryStore::default();
+    let session = Arc::new(session(&platform, &store));
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let session = Arc::clone(&session);
+        tasks.push(tokio::spawn(async move {
+            session.access_token().await.unwrap()
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().expose_secret(), "AT-1");
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_rejected_token_is_refreshed_once() {
+    let (platform, count) = counting_platform(3600).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    let first = session.access_token().await.unwrap();
+    session.reject(&first).await;
+    let second = session.access_token().await.unwrap();
+    assert_eq!(second.expose_secret(), "AT-2");
+    // Rejecting a token that was already replaced changes nothing.
+    session.reject(&first).await;
+    assert_eq!(
+        session.access_token().await.unwrap().expose_secret(),
+        "AT-2"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+/// What the Graph client does (the contract in `Session`'s documentation): send with the
+/// session's token; on `401`, reject it and send once more with a new one. Returns the last
+/// status.
+async fn graph_get(session: &Session<MemoryStore>, url: &str) -> u16 {
+    let http = reqwest::Client::new();
+    let send = |token: AccessToken| {
+        let request = http.get(url).bearer_auth(token.expose_secret());
+        async move { (request.send().await.unwrap().status().as_u16(), token) }
+    };
+    let (status, token) = send(session.access_token().await.unwrap()).await;
+    if status != 401 {
+        return status;
+    }
+    session.reject(&token).await;
+    send(session.access_token().await.unwrap()).await.0
+}
+
+/// A fake Microsoft Graph `/me` on the platform's server that accepts only `accepted`.
+async fn graph(platform: &Platform, accepted: &'static str) -> String {
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/graph/me"))
+        .and(matchers::header(
+            "authorization",
+            format!("Bearer {accepted}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .with_priority(1)
+        .mount(&platform.server)
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/graph/me"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(2)
+        .mount(&platform.server)
+        .await;
+    format!("{}/graph/me", platform.server.uri())
+}
+
+async fn graph_calls(platform: &Platform) -> usize {
+    platform
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/graph/me")
+        .count()
+}
+
+#[tokio::test]
+async fn a_token_graph_refuses_while_fresh_by_the_clock_is_refreshed_and_retried_once() {
+    // AT-1 is valid for an hour by the clock, but Graph has stopped accepting it (revoked, or the
+    // computer's clock is wrong); AT-2 works.
+    let (platform, count) = counting_platform(3600).await;
+    let url = graph(&platform, "AT-2").await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    assert_eq!(graph_get(&session, &url).await, 200);
+    assert_eq!(count.load(Ordering::SeqCst), 2, "one refresh after the 401");
+    assert_eq!(graph_calls(&platform).await, 2);
+    // The new token is kept: the next request needs no refresh.
+    assert_eq!(graph_get(&session, &url).await, 200);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(graph_calls(&platform).await, 3);
+}
+
+#[tokio::test]
+async fn a_second_401_is_reported_not_retried() {
+    let (platform, count) = counting_platform(3600).await;
+    let url = graph(&platform, "never").await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    assert_eq!(graph_get(&session, &url).await, 401);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(graph_calls(&platform).await, 2);
+}
+
+#[tokio::test]
+async fn requests_refused_together_cause_one_refresh() {
+    let (platform, count) = counting_platform(3600).await;
+    let url = graph(&platform, "AT-2").await;
+    let store = MemoryStore::default();
+    let session = Arc::new(session(&platform, &store));
+    // Every request starts with AT-1 before any of them is refused.
+    session.access_token().await.unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let session = Arc::clone(&session);
+        let url = url.clone();
+        tasks.push(tokio::spawn(async move { graph_get(&session, &url).await }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), 200);
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 2, "one refresh for all eight");
+}
+
+#[tokio::test]
+async fn a_save_that_never_finishes_holds_nothing_up() {
+    let (platform, count) = counting_platform(3600).await;
+    let store = MemoryStore::default();
+    *store.hang.lock().unwrap() = true;
+    let session = session(&platform, &store);
+    let first = within(session.access_token()).await.unwrap();
+    assert_eq!(first.expose_secret(), "AT-1");
+    store.attempted(1).await;
+    // The save hangs; the session answers everything at once meanwhile.
+    assert!(within(session.has_unsaved_refresh_token()).await);
+    assert_eq!(
+        within(session.access_token())
+            .await
+            .unwrap()
+            .expose_secret(),
+        "AT-1"
+    );
+    within(session.reject(&first)).await;
+    let second = within(session.access_token()).await.unwrap();
+    assert_eq!(second.expose_secret(), "AT-2");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    // The stuck save is still the only one; the newest token waits in memory.
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
+    assert!(session.has_unsaved_refresh_token().await);
+    assert_eq!(store.saved(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_locked_store_keeps_the_new_token_in_memory_and_the_next_refresh_saves_it() {
+    let (platform, _) = counting_platform(240).await;
+    let store = MemoryStore::default();
+    *store.fail.lock().unwrap() = true;
+    let session = session(&platform, &store);
+    assert_eq!(
+        session.access_token().await.unwrap().expose_secret(),
+        "AT-1"
+    );
+    store.attempted(1).await;
+    assert!(session.has_unsaved_refresh_token().await);
+    *store.fail.lock().unwrap() = false;
+    assert_eq!(
+        session.access_token().await.unwrap().expose_secret(),
+        "AT-2"
+    );
+    saved(&session).await;
+    assert_eq!(store.saved(), ["RT-2"]);
+    assert_eq!(platform.token_requests().await[1]["refresh_token"], "RT-1");
+}
+
+#[tokio::test]
+async fn an_unsaved_token_is_saved_at_the_next_refresh_even_without_a_rotation() {
+    let platform = Platform::start().await;
+    // The first answer rotates; the next ones do not.
+    platform
+        .answer_times(
+            1,
+            json_response(
+                200,
+                r#"{"token_type":"Bearer","expires_in":240,"access_token":"AT","refresh_token":"RT-NEW"}"#
+                    .to_owned(),
+            ),
+        )
+        .await;
+    platform
+        .answer(json_response(
+            200,
+            r#"{"token_type":"Bearer","expires_in":240,"access_token":"AT"}"#.to_owned(),
+        ))
+        .await;
+    let store = MemoryStore::default();
+    *store.fail.lock().unwrap() = true;
+    let session = session(&platform, &store);
+    session.access_token().await.unwrap();
+    store.attempted(1).await;
+    *store.fail.lock().unwrap() = false;
+    session.access_token().await.unwrap();
+    saved(&session).await;
+    assert_eq!(store.saved(), ["RT-NEW"]);
+}
+
+#[tokio::test]
+async fn an_unrotated_token_is_not_saved_again() {
+    let platform = Platform::start().await;
+    platform
+        .answer(json_response(
+            200,
+            r#"{"token_type":"Bearer","expires_in":240,"access_token":"AT"}"#.to_owned(),
+        ))
+        .await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    session.access_token().await.unwrap();
+    session.access_token().await.unwrap();
+    assert!(!session.has_unsaved_refresh_token().await);
+    assert_eq!(store.attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_failed_refresh_keeps_the_session_as_it_was() {
+    let platform = Platform::start().await;
+    platform
+        .answer_times(1, json_response(400, fixture("error-70008.json", "")))
+        .await;
+    platform
+        .answer(json_response(
+            200,
+            fixture("token-refresh.json", &id_token(OBJECT)),
+        ))
+        .await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    assert_eq!(
+        session.access_token().await.unwrap_err().kind(),
+        AuthErrorKind::SignInAgain
+    );
+    assert_eq!(
+        session.access_token().await.unwrap().expose_secret(),
+        "FAKE-ACCESS-TOKEN-2"
+    );
+    let requests = platform.token_requests().await;
+    assert_eq!(requests[1]["refresh_token"], "FAKE-REFRESH-TOKEN-1");
+}
+
+#[tokio::test]
+async fn a_session_after_sign_in_starts_with_its_access_token() {
+    let (platform, count) = counting_platform(3600).await;
+    let tokens = platform
+        .authenticator()
+        .refresh(&registration(), &account(), &old_token())
+        .await
+        .unwrap();
+    let store = MemoryStore::default();
+    let signed_in = my_mail_auth::SignedIn {
+        account: identity(),
+        registration: registration(),
+        tokens,
+    };
+    let session = Session::signed_in(platform.authenticator(), signed_in, store.clone());
+    assert_eq!(
+        session.access_token().await.unwrap().expose_secret(),
+        "AT-1"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1, "no refresh needed");
+    assert!(!session.has_unsaved_refresh_token().await);
+}

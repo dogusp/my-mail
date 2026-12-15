@@ -1,0 +1,237 @@
+import QtQuick
+import QtTest
+import MyMail
+
+// The dialog frame of DESIGN §3.9: size, place, look, header, focus trap and focus return.
+TestCase {
+    id: testCase
+
+    name: "Dialog"
+    width: 1000
+    height: 700
+    visible: true
+    when: windowShown
+
+    Component {
+        id: dialogComponent
+
+        Item {
+            property alias dialog: dialog
+            property alias opener: opener
+            property alias first: first
+            property alias second: second
+            property alias behind: behind
+
+            width: testCase.width
+            height: testCase.height
+
+            Rectangle {
+                anchors.fill: parent
+                color: "#ffffff"
+            }
+
+            Button {
+                id: opener
+
+                x: 10
+                y: 10
+                text: "Open"
+            }
+
+            Button {
+                id: behind
+
+                x: 10
+                y: 60
+                text: "Behind"
+            }
+
+            Dialog {
+                id: dialog
+
+                title: "Remove an account"
+                preferredWidth: 440
+                preferredHeight: 300
+                initialFocusItem: second
+
+                contentItem: Row {
+                    padding: Theme.space16
+                    spacing: Theme.space8
+
+                    Button {
+                        id: first
+
+                        text: "Remove"
+                    }
+
+                    Button {
+                        id: second
+
+                        text: "Cancel"
+                    }
+                }
+            }
+        }
+    }
+
+    function make() {
+        const h = createTemporaryObject(dialogComponent, testCase)
+        verify(h)
+        return h
+    }
+
+    function cleanup() {
+        Session.reset()
+    }
+
+    function test_size_place_and_look_data() {
+        return [{ tag: "light", dark: false }, { tag: "dark", dark: true }]
+    }
+
+    function test_size_place_and_look(data) {
+        Session.dark = data.dark
+        const h = make()
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        compare(h.dialog.width, 440)
+        compare(h.dialog.height, 300)
+        compare(h.dialog.x, (testCase.width - 440) / 2)
+        compare(h.dialog.y, (testCase.height - 300) / 2 - Theme.space10)
+        const surface = h.dialog.background
+        compare(surface.elevation, FloatingSurface.Dialog)
+        verify(Qt.colorEqual(surface.shape.color, Theme.pane))
+        verify(Qt.colorEqual(surface.shape.border.color, Theme.borderStrong))
+        compare(surface.shape.radius, Theme.radiusLarge)
+        const shadow = findChild(surface, "shadow")
+        verify(Qt.colorEqual(shadow.shadowColor, Theme.shadowDialogColor))
+        compare(shadow.shadowVerticalOffset, Theme.shadowDialogOffsetY)
+        compare(shadow.shadowBlur, Theme.shadowDialogBlur / Theme.shadowBlurMax)
+        verify(h.dialog.modal)
+        compare(h.dialog.header.height, Theme.dialogHeaderHeight)
+        const title = findChild(h.dialog.header, "dialogTitle")
+        compare(title.text, "Remove an account")
+        compare(title.textStyle, Label.Heading)
+        compare(title.Accessible.role, Accessible.Heading)
+        compare(title.x, Theme.dialogHeaderPaddingLeft)
+        compare(h.dialog.closeButton.text, "Close")
+        compare(h.dialog.closeButton.iconSize, Theme.iconSm)
+        compare(h.dialog.closeButton.x + h.dialog.closeButton.width,
+                h.dialog.header.width - Theme.dialogHeaderPaddingRight)
+    }
+
+    function test_the_scrim_dims_then_darkens_data() {
+        return [{ tag: "light", dark: false }, { tag: "dark", dark: true }]
+    }
+
+    function test_the_scrim_dims_then_darkens(data) {
+        Session.dark = data.dark
+        const h = make()
+        h.dialog.open()
+        tryVerify(() => h.dialog.opened)
+        waitForRendering(h)
+        // The window is `window`; tinted toward itself it stays `window`, then the scrim darkens it.
+        const image = grabImage(testCase)
+        const pixel = image.pixel(2, testCase.height - 2)
+        // The ground is white: the tint mixes it toward `window`, then `scrim` goes over it.
+        const window = Theme.window
+        const tint = Theme.scrimTint.a
+        const scrim = Theme.scrim
+        for (const channel of ["r", "g", "b"]) {
+            const tinted = 1 - tint + window[channel] * tint
+            const expected = tinted * (1 - scrim.a) + scrim[channel] * scrim.a
+            verify(Math.abs(pixel[channel] - expected) < 2 / 255,
+                   channel + ": " + pixel[channel] + " vs " + expected)
+        }
+    }
+
+    function test_the_size_shrinks_with_the_window() {
+        const h = make()
+        h.dialog.preferredWidth = 2000
+        h.dialog.preferredHeight = 2000
+        h.dialog.open()
+        tryVerify(() => h.dialog.opened)
+        compare(h.dialog.width, testCase.width - 2 * Theme.dialogMargin)
+        compare(h.dialog.height, testCase.height - 2 * Theme.dialogMargin)
+        compare(h.dialog.y, Theme.dialogMargin)
+        compare(h.dialog.x, Theme.dialogMargin)
+    }
+
+    function test_focus_goes_in_and_comes_back_data() {
+        return [
+            { tag: "Esc", how: "esc", shown: true },
+            { tag: "Close", how: "close", shown: false },
+            { tag: "close()", how: "call", shown: true }
+        ]
+    }
+
+    function test_focus_goes_in_and_comes_back(data) {
+        const h = make()
+        h.opener.forceActiveFocus(Qt.TabFocusReason)
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        verify(h.second.activeFocus, "the initial focus item")
+        verify(h.second.visualFocus, "opened from the keyboard, shown")
+        if (data.how === "esc")
+            keyClick(Qt.Key_Escape)
+        else if (data.how === "close")
+            mouseClick(h.dialog.closeButton)
+        else
+            h.dialog.close()
+        tryVerify(() => !h.dialog.visible)
+        verify(h.opener.activeFocus, "back where it was")
+        compare(h.opener.visualFocus, data.shown)
+    }
+
+    // What had the focus was hidden while the dialog was open: the window's content gets it,
+    // not an item nobody sees.
+    function test_focus_is_not_given_back_to_a_hidden_item() {
+        const h = make()
+        h.opener.forceActiveFocus(Qt.TabFocusReason)
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        h.opener.visible = false
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.visible)
+        verify(!h.opener.activeFocus, "not the hidden opener")
+        verify(testCase.Window.window.contentItem.activeFocus, "the window's content")
+    }
+
+    function test_opened_with_the_pointer_the_focus_is_not_shown() {
+        const h = make()
+        h.opener.forceActiveFocus(Qt.MouseFocusReason)
+        h.dialog.openFromPointer()
+        tryVerify(() => h.dialog.opened)
+        verify(h.second.activeFocus)
+        verify(!h.second.visualFocus)
+    }
+
+    function test_tab_is_trapped() {
+        const h = make()
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        const seen = []
+        for (let i = 0; i < 6; ++i) {
+            keyClick(Qt.Key_Tab)
+            verify(!h.opener.activeFocus && !h.behind.activeFocus, "never leaves the dialog")
+            seen.push(h.first.activeFocus ? "first" : h.second.activeFocus ? "second"
+                      : h.dialog.closeButton.activeFocus ? "close" : "?")
+        }
+        verify(seen.indexOf("?") < 0, seen.join(" "))
+        verify(seen.indexOf("first") >= 0 && seen.indexOf("close") >= 0)
+        for (let i = 0; i < 4; ++i) {
+            keyClick(Qt.Key_Backtab)
+            verify(!h.opener.activeFocus && !h.behind.activeFocus)
+        }
+    }
+
+    function test_the_window_behind_is_inert() {
+        const h = make()
+        let clicked = 0
+        h.behind.clicked.connect(() => clicked++)
+        h.dialog.open()
+        tryVerify(() => h.dialog.opened)
+        mouseClick(h.behind)
+        compare(clicked, 0)
+        verify(h.dialog.visible, "a click outside does not close it")
+    }
+}

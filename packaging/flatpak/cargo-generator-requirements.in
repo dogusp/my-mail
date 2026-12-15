@@ -1,0 +1,6 @@
+# The Python dependencies of flatpak-cargo-generator (its pyproject.toml), for
+# update-cargo-sources.sh. Compile the hashed lock from this file with:
+#   uv pip compile --universal --generate-hashes --python-version 3.10 \
+#     cargo-generator-requirements.in -o cargo-generator-requirements.txt
+aiohttp==3.14.5
+tomlkit==0.15.3

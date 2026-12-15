@@ -1,0 +1,195 @@
+//! `Toasts`: the QML singleton for the one toast showing (ARCHITECTURE §9.2, DESIGN §3.8).
+//!
+//! The core raises toasts through events (an account removed, an account action that failed);
+//! the view keeps the time and reports what became of each toast, and [`Toasts`] turns that into
+//! the core's commands: Undo brings a removed account back, anything else finishes its removal.
+
+use core::pin::Pin;
+
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::QString;
+use my_mail_core::{AccountId, Event};
+
+use super::hub;
+use super::sign_in::send;
+use super::toast_view::{Outcome, ToastView, Toasts};
+use crate::context;
+use crate::dispatch::Delivery;
+
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/qstring.h");
+        /// Qt's string type.
+        type QString = cxx_qt_lib::QString;
+    }
+
+    #[auto_cxx_name]
+    extern "RustQt" {
+        #[qobject]
+        #[qml_element]
+        #[qml_singleton]
+        #[qproperty(QString, message, READ, NOTIFY)]
+        #[qproperty(QString, action_text, READ, NOTIFY)]
+        #[qproperty(bool, error, READ, NOTIFY)]
+        #[qproperty(bool, undoable, READ, NOTIFY)]
+        #[qproperty(bool, showing, READ, NOTIFY)]
+        #[qproperty(i32, serial, READ, NOTIFY)]
+        type Toasts = super::ToastsRust;
+
+        /// The toast's action was chosen (Undo).
+        #[qinvokable]
+        fn act(self: Pin<&mut Toasts>);
+
+        /// The toast was dismissed.
+        #[qinvokable]
+        fn dismiss(self: Pin<&mut Toasts>);
+
+        /// The toast's time ran out.
+        #[qinvokable]
+        fn expire(self: Pin<&mut Toasts>);
+    }
+
+    impl cxx_qt::Threading for Toasts {}
+    impl cxx_qt::Initialize for Toasts {}
+}
+
+/// The Rust side of `Toasts`.
+#[derive(Default)]
+pub struct ToastsRust {
+    message: QString,
+    action_text: QString,
+    error: bool,
+    undoable: bool,
+    showing: bool,
+    serial: i32,
+    toasts: Toasts,
+    /// The accounts in the core's last list, to word a failed removal.
+    listed: Vec<AccountId>,
+}
+
+impl cxx_qt::Initialize for qobject::Toasts {
+    fn initialize(self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        let Some(context) = context::get() else {
+            tracing::error!("Toasts created without an application context; it stays empty");
+            return;
+        };
+        context.dispatcher.attach(Box::new(move |event: &Event| {
+            if !matches!(
+                event,
+                Event::Accounts(_) | Event::AccountRemoved(_) | Event::AccountsProblem(_)
+            ) {
+                return Delivery::Delivered;
+            }
+            let event = event.clone();
+            match thread.queue(move |toasts| toasts.apply(&event)) {
+                Ok(()) => Delivery::Delivered,
+                Err(_) => Delivery::Gone,
+            }
+        }));
+    }
+}
+
+impl qobject::Toasts {
+    fn apply(mut self: Pin<&mut Self>, event: &Event) {
+        let command = match event {
+            Event::Accounts(list) => {
+                let listed: Vec<AccountId> = list.iter().map(|account| account.id).collect();
+                // Only an Undo's wait ends here; a removal's own flag is the Accounts model's
+                // and the removal toast's. `Session` works the screen out after this event, from
+                // the same list (ARCHITECTURE §9.1).
+                if self.as_mut().rust_mut().toasts.listed() {
+                    let pending = self.toasts.removal_pending();
+                    hub::change(|shared| shared.set_removal_pending(pending));
+                }
+                self.as_mut().rust_mut().listed = listed;
+                return;
+            }
+            Event::AccountRemoved(account) => {
+                let command = self
+                    .as_mut()
+                    .rust_mut()
+                    .toasts
+                    .removed(account.id, &account.address);
+                hub::change(|shared| shared.set_removal_pending(true));
+                command
+            }
+            Event::AccountsProblem(problem) => {
+                let listed = self.listed.contains(&problem.account.id);
+                let command = self.as_mut().rust_mut().toasts.problem(problem, listed);
+                let pending = self.toasts.removal_pending();
+                hub::change(|shared| shared.set_removal_pending(pending));
+                command
+            }
+            _ => return,
+        };
+        self.as_mut().refresh();
+        if let Some(command) = command {
+            send(command);
+        }
+    }
+
+    fn act(self: Pin<&mut Self>) {
+        self.finish(Outcome::Act);
+    }
+
+    fn dismiss(self: Pin<&mut Self>) {
+        self.finish(Outcome::Dismiss);
+    }
+
+    fn expire(self: Pin<&mut Self>) {
+        self.finish(Outcome::Expire);
+    }
+
+    fn finish(mut self: Pin<&mut Self>, outcome: Outcome) {
+        let command = self.as_mut().rust_mut().toasts.outcome(outcome);
+        let pending = self.toasts.removal_pending();
+        hub::change(|shared| shared.set_removal_pending(pending));
+        self.as_mut().refresh();
+        if let Some(command) = command {
+            send(command);
+        }
+    }
+
+    /// Copies the toast into the properties and notifies those that changed; the serial last,
+    /// so a view that restarts on it sees the new words.
+    fn refresh(mut self: Pin<&mut Self>) {
+        let ToastView {
+            message,
+            action_text,
+            error,
+            undoable,
+            showing,
+            serial,
+        } = self.toasts.view.clone();
+        if self.message.to_string() != message {
+            self.as_mut().rust_mut().message = QString::from(&message);
+            self.as_mut().message_changed();
+        }
+        if self.action_text.to_string() != action_text {
+            self.as_mut().rust_mut().action_text = QString::from(&action_text);
+            self.as_mut().action_text_changed();
+        }
+        if self.error != error {
+            self.as_mut().rust_mut().error = error;
+            self.as_mut().error_changed();
+        }
+        if self.undoable != undoable {
+            self.as_mut().rust_mut().undoable = undoable;
+            self.as_mut().undoable_changed();
+        }
+        if self.serial != serial {
+            self.as_mut().rust_mut().serial = serial;
+            self.as_mut().serial_changed();
+            tracing::debug!(serial, error, undoable, "toast shown");
+        }
+        if self.showing != showing {
+            self.as_mut().rust_mut().showing = showing;
+            self.as_mut().showing_changed();
+            if !showing {
+                tracing::debug!("toast gone");
+            }
+        }
+    }
+}

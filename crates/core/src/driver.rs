@@ -5,12 +5,15 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 
+use crate::accounts::AccountSummary;
+use crate::accounts::manager::Input;
 use crate::command::Message;
 use crate::event::EventSink;
-use crate::{Command, Event, Phase, Status};
+use crate::status::StatusCell;
+use crate::{Command, Event, Phase};
 
 /// The slow part of a command: it runs concurrently with the loop and with other work.
 pub(crate) type Work = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -21,43 +24,111 @@ pub(crate) trait Handler: Send + 'static {
     /// The loop has started; the core is ready for commands.
     fn started(&mut self, events: &EventSink);
 
+    /// What runs beside the loop for the core's whole life (the account manager), started right
+    /// after [`Handler::started`].
+    fn background(&mut self) -> Option<Work> {
+        None
+    }
+
     /// Handles one command: changes the state and answers what it can at once, and returns the
     /// slow part, if any, to run on its own.
     fn handle(&mut self, command: Command, events: &EventSink) -> Option<Work>;
+
+    /// Every accepted command was handled; the core is shutting down. The returned work (ending
+    /// what runs in the background) is waited for with the commands' work.
+    fn shutdown(&mut self) -> Option<Work> {
+        None
+    }
 
     /// Every accepted command was handled and its work finished; the core is about to stop.
     fn stopping(&mut self, events: &EventSink);
 }
 
+/// The accounts' side of the core, when it manages accounts.
+pub(crate) struct AccountsLink {
+    /// Where account commands go.
+    pub(crate) inputs: mpsc::UnboundedSender<Input>,
+    /// The accounts at start, announced after the first status.
+    pub(crate) initial: Vec<AccountSummary>,
+    /// The account manager, until it is started.
+    pub(crate) run: Option<Work>,
+}
+
 /// The core's real behaviour.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct MailCore {
-    status: Status,
+    status: StatusCell,
+    accounts: Option<AccountsLink>,
+}
+
+impl std::fmt::Debug for MailCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailCore")
+            .field("status", &self.status.get())
+            .field("accounts", &self.accounts.is_some())
+            .finish()
+    }
 }
 
 impl MailCore {
-    fn set_phase(&mut self, phase: Phase, events: &EventSink) {
-        self.status.phase = phase;
-        events.emit(Event::Status(self.status));
+    /// A core that manages accounts through the manager behind `accounts`.
+    pub(crate) fn with_accounts(status: StatusCell, accounts: AccountsLink) -> Self {
+        status.init_accounts(accounts.initial.len());
+        Self {
+            status,
+            accounts: Some(accounts),
+        }
     }
 }
 
 impl Handler for MailCore {
     fn started(&mut self, events: &EventSink) {
-        self.set_phase(Phase::Ready, events);
+        self.status.set_phase(Phase::Ready, events);
+        if let Some(accounts) = &mut self.accounts {
+            events.emit(Event::Accounts(std::mem::take(&mut accounts.initial)));
+        }
+    }
+
+    fn background(&mut self) -> Option<Work> {
+        self.accounts
+            .as_mut()
+            .and_then(|accounts| accounts.run.take())
     }
 
     fn handle(&mut self, command: Command, events: &EventSink) -> Option<Work> {
         match command {
-            Command::QueryStatus => {
-                events.emit(Event::Status(self.status));
-                None
+            Command::QueryStatus => events.emit(Event::Status(self.status.get())),
+            Command::QueryAccounts if self.accounts.is_none() => {
+                events.emit(Event::Accounts(Vec::new()));
             }
+            command => match &self.accounts {
+                Some(accounts) => {
+                    if accounts.inputs.send(Input::Command(command)).is_err() {
+                        tracing::error!("the account manager has stopped; the command is dropped");
+                    }
+                }
+                None => {
+                    tracing::debug!("the core manages no accounts here; the command is ignored");
+                }
+            },
         }
+        None
+    }
+
+    fn shutdown(&mut self) -> Option<Work> {
+        let accounts = self.accounts.as_ref()?;
+        let (reply, done) = oneshot::channel();
+        if accounts.inputs.send(Input::Shutdown(reply)).is_err() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            // An error means the manager is gone already; either way it has stopped.
+            let _ = done.await;
+        }))
     }
 
     fn stopping(&mut self, events: &EventSink) {
-        self.set_phase(Phase::Stopping, events);
+        self.status.set_phase(Phase::Stopping, events);
     }
 }
 
@@ -133,6 +204,9 @@ pub(crate) async fn run_started<H: Handler>(
             channels.handle(&mut handler, command);
         }
     }
+    if let Some(work) = handler.shutdown() {
+        channels.work.spawn(work);
+    }
     while let Some(result) = channels.work.join_next().await {
         finished(result);
     }
@@ -146,7 +220,7 @@ mod tests {
 
     use super::*;
     use crate::command::CommandSender;
-    use crate::{CoreError, Events};
+    use crate::{CoreError, Events, Status};
 
     /// What a handler was asked to do, in order.
     #[derive(Clone, Default)]
@@ -172,6 +246,7 @@ mod tests {
         fn handle(&mut self, command: Command, _events: &EventSink) -> Option<Work> {
             match command {
                 Command::QueryStatus => self.0.push("query"),
+                _ => self.0.push("other"),
             }
             None
         }
@@ -293,7 +368,83 @@ mod tests {
     #[test]
     fn mail_core_starts_with_no_accounts() {
         let core = MailCore::default();
-        assert_eq!(core.status, Status::default());
+        assert_eq!(core.status.get(), Status::default());
+        assert!(format!("{core:?}").contains("accounts: false"));
+    }
+
+    #[test]
+    fn without_accounts_the_list_is_empty_and_account_commands_are_ignored() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Message::Command(Command::QueryAccounts)).unwrap();
+        tx.send(Message::Command(Command::CancelSignIn)).unwrap();
+        tx.send(Message::Shutdown).unwrap();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        block_on(run(MailCore::default(), rx, EventSink::new(event_tx)));
+        let mut events = Events::new(event_rx);
+        let status = |phase| Event::Status(Status { phase, accounts: 0 });
+        assert_eq!(events.try_recv(), Some(status(Phase::Ready)));
+        assert_eq!(events.try_recv(), Some(Event::Accounts(Vec::new())));
+        assert_eq!(events.try_recv(), Some(status(Phase::Stopping)));
+        assert_eq!(events.try_recv(), None);
+    }
+
+    #[test]
+    fn with_accounts_the_core_forwards_commands_and_waits_for_the_manager() {
+        let (inputs, mut received) = mpsc::unbounded_channel();
+        let link = AccountsLink {
+            inputs,
+            initial: Vec::new(),
+            run: Some(Box::pin(async {})),
+        };
+        let mut core = MailCore::with_accounts(StatusCell::default(), link);
+        assert!(core.background().is_some());
+        assert!(core.background().is_none(), "the manager starts once");
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Message::Command(Command::QueryAccounts)).unwrap();
+        tx.send(Message::Command(Command::QueryStatus)).unwrap();
+        tx.send(Message::Shutdown).unwrap();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let manager = std::thread::spawn(move || {
+            let mut forwarded = Vec::new();
+            while let Some(input) = received.blocking_recv() {
+                match input {
+                    Input::Command(command) => forwarded.push(command),
+                    Input::Shutdown(reply) => {
+                        reply.send(()).unwrap();
+                        break;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            forwarded
+        });
+        block_on(run(core, rx, EventSink::new(event_tx)));
+        assert_eq!(manager.join().unwrap(), [Command::QueryAccounts]);
+        let mut events = Events::new(event_rx);
+        let status = |phase| Event::Status(Status { phase, accounts: 0 });
+        assert_eq!(events.try_recv(), Some(status(Phase::Ready)));
+        assert_eq!(events.try_recv(), Some(Event::Accounts(Vec::new())));
+        assert_eq!(events.try_recv(), Some(status(Phase::Ready)));
+        assert_eq!(events.try_recv(), Some(status(Phase::Stopping)));
+    }
+
+    #[test]
+    fn a_stopped_manager_does_not_hold_up_the_shutdown() {
+        let (inputs, received) = mpsc::unbounded_channel();
+        drop(received);
+        let link = AccountsLink {
+            inputs,
+            initial: Vec::new(),
+            run: None,
+        };
+        let mut core = MailCore::with_accounts(StatusCell::default(), link);
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        // Forwarding to a stopped manager is logged, not a failure.
+        assert!(
+            core.handle(Command::CancelSignIn, &EventSink::new(event_tx))
+                .is_none()
+        );
+        assert!(core.shutdown().is_none());
     }
 
     /// Each command's work waits for a gate, then records that it finished.

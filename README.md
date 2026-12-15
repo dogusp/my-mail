@@ -4,7 +4,8 @@ A native mail client **for Linux**, written in **Rust** with a **Qt Quick** inte
 same way on every distribution and every desktop, and it is free and open source for good. For
 people who want their Microsoft 365 mail without Outlook.
 
-> **Status: planning.** There is no code yet. The plan is written down in
+> **Status: early development, not released.** my-mail opens and signs in to Microsoft 365 and
+> Outlook.com accounts; it cannot read mail yet. The plan is in
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What it will be

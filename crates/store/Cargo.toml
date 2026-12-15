@@ -1,0 +1,32 @@
+[package]
+name = "my-mail-store"
+description = "my-mail's local database: SQLite, its schema and migrations, behind an async API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+my-mail-model.workspace = true
+# SQLite, built from the bundled amalgamation so every Linux gets the same, current version (STRICT
+# tables, FTS5 later) whatever the distribution ships. `cache` keeps prepared statements.
+rusqlite = { workspace = true, features = ["bundled", "cache"] }
+# `O_NOFOLLOW` for opening the database file.
+libc.workspace = true
+# The effective user id, to check who owns the database's directory: a safe wrapper over the
+# system call (the workspace forbids `unsafe`). Already in the dependency tree through tempfile.
+rustix = { workspace = true, features = ["process"] }
+thiserror.workspace = true
+# Only the channels between async callers and the store's own thread; the store runs no tasks.
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time"] }

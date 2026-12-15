@@ -5,7 +5,10 @@
 //! - A **second** signal ends the process at once with status 128 + the signal's number (143 for
 //!   `SIGTERM`, 130 for `SIGINT`), the shell's convention: the user pressed Ctrl+C twice, or the
 //!   session is done waiting. The signal handler itself exits, so this works even when every
-//!   other thread is stuck.
+//!   other thread is stuck. The handler checks, then arms, in two steps (safe code has no atomic
+//!   swap in a signal handler): two signals handled at the same moment on two threads can both
+//!   find it unarmed. The listener catches that case: after the first signal it waits for the
+//!   next one and exits with its code.
 //! - If the application has not started shutting the core down within the **grace period** after
 //!   the first signal (a window that does not close), the process exits the same way.
 //! - Once the core has shut down, the signals' **default** actions apply again, so a signal that
@@ -146,8 +149,16 @@ async fn listen(
     // The request first, the log line after: nothing a log writer does can stop the quit.
     events.emit(Event::QuitRequested(reason));
     tracing::info!(signal = reason.signal_name(), "quit requested by signal");
-
-    tokio::time::sleep(grace).await;
+    // A second signal that both handlers missed (two at the same moment, on two threads) ends the
+    // process here; nothing is logged first, so a stuck log writer cannot delay it.
+    let second = tokio::select! {
+        () = tokio::time::sleep(grace) => None,
+        _ = terminate.recv() => Some(QuitReason::Terminate),
+        _ = interrupt.recv() => Some(QuitReason::Interrupt),
+    };
+    if let Some(second) = second {
+        signal_hook::low_level::exit(second.exit_code());
+    }
     tracing::error!(
         signal = reason.signal_name(),
         ?grace,

@@ -47,6 +47,9 @@ TestCase {
             { tag: "Sm", style: Label.Sm, size: 12, line: 16, weight: Font.Normal },
             { tag: "Md", style: Label.Md, size: 13, line: 18, weight: Font.Normal },
             { tag: "Base", style: Label.Base, size: 14, line: 20, weight: Font.Normal },
+            { tag: "Paragraph", style: Label.Paragraph, size: 14, line: 21, weight: Font.Normal },
+            { tag: "Note", style: Label.Note, size: 13, line: 19.5, weight: Font.Normal },
+            { tag: "Heading", style: Label.Heading, size: 16, line: 20, weight: Font.DemiBold },
             { tag: "Lg", style: Label.Lg, size: 15, line: 24, weight: Font.Normal },
             { tag: "Xl", style: Label.Xl, size: 18, line: 24, weight: Font.DemiBold },
             { tag: "Title", style: Label.Title, size: 20, line: 26, weight: Font.DemiBold },
@@ -80,11 +83,13 @@ TestCase {
             { tag: "dark muted", theme: "dark", tone: Label.Muted, token: "muted" },
             { tag: "dark on accent", theme: "dark", tone: Label.AccentOn, token: "accentOn" },
             { tag: "dark negative", theme: "dark", tone: Label.Negative, token: "negative" },
+            { tag: "dark warning", theme: "dark", tone: Label.Warning, token: "warning" },
             { tag: "light normal", theme: "light", tone: Label.Normal, token: "text" },
             { tag: "light soft", theme: "light", tone: Label.Soft, token: "textSoft" },
             { tag: "light muted", theme: "light", tone: Label.Muted, token: "muted" },
             { tag: "light on accent", theme: "light", tone: Label.AccentOn, token: "accentOn" },
-            { tag: "light negative", theme: "light", tone: Label.Negative, token: "negative" }
+            { tag: "light negative", theme: "light", tone: Label.Negative, token: "negative" },
+            { tag: "light warning", theme: "light", tone: Label.Warning, token: "warning" }
         ]
     }
 
@@ -164,6 +169,20 @@ TestCase {
         })
         verify(label.lineCount > 1, "it wraps")
         compare(label.implicitHeight, label.lineCount * Theme.textBaseLine)
+    }
+
+    // The note's line is 19.5: half pixels are kept, not rounded away (§2.4).
+    function test_a_half_pixel_line_height() {
+        const label = makeLabel({
+            width: 120,
+            wrapMode: Text.Wrap,
+            textStyle: Label.Note,
+            text: "A sentence long enough to wrap over several lines in a narrow column"
+        })
+        verify(label.lineCount > 1)
+        compare(label.lineHeight, 19.5)
+        verify(Math.abs(label.implicitHeight - label.lineCount * 19.5) <= 1,
+               label.implicitHeight + " for " + label.lineCount + " lines")
     }
 
     function test_an_empty_label_keeps_one_line_of_height() {
