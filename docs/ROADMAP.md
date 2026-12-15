@@ -8,8 +8,8 @@ and this file says so. Linux is the only platform (2026-12-15).
 
 | # | Milestone | Done when |
 | --- | --- | --- |
-| M0 | **Skeleton** | Cargo workspace and `app/` build; a Qt Quick window opens from Rust through `cxx-qt` on Wayland and X11; CI runs fmt, clippy, the Rust tests and the QML tests on Linux |
-| M1 | **Sign-in** | add and remove Microsoft accounts (work, school, personal); refresh token in the Secret Service; the admin-approval case explained with a ready message for the IT team; sign-in with the organisation's own app registration (client and tenant id); several accounts at once |
+| M0 | **Skeleton** · done 2026-12-15 | Cargo workspace and `app/` build; a Qt Quick window opens from Rust through `cxx-qt` on Wayland and X11; CI runs fmt, clippy, the Rust tests and the QML tests on Linux |
+| M1 | **Sign-in** · code done 2026-12-15; live tests pending (run at the end, the owner's decision) | add and remove Microsoft accounts (work, school, personal); refresh token in the Secret Service; the admin-approval case explained with a ready message for the IT team; sign-in with the organisation's own app registration (client and tenant id); several accounts at once |
 | M2 | **Folders and list** | folder tree with unread counts and Favourites (All inboxes); message list from SQLite, kept current by delta sync, grouped by conversation; Focused and Other; filters (All, Unread, Flagged, To me, Has files); comfortable and compact density; 100 000 rows scroll smoothly; works offline with what is cached |
 | M3 | **Reading** | reading pane: sanitised HTML in a locked-down WebEngine view, plain text, attachments listed, saved and opened on request; remote pictures on request, per message or per sender; meeting invitations answered from the message (accept, maybe, decline, propose a new time) with "you are free then" |
 | M4 | **Actions** | read/unread, flag, categories, move, archive, delete (to Deleted Items), junk, snooze; applied locally at once, synced, undoable; multi-select; the command palette (`Ctrl+K`) reaches every action |
