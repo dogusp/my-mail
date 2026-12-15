@@ -1,8 +1,8 @@
 # my-mail
 
-A native, cross-platform mail client written in **Rust** with a **Qt Quick** interface. It opens the
-same way on every Linux distribution and desktop, on Windows and on macOS, and it is free and open
-source for good.
+A native mail client **for Linux**, written in **Rust** with a **Qt Quick** interface. It opens the
+same way on every distribution and every desktop, and it is free and open source for good. For
+people who want their Microsoft 365 mail without Outlook.
 
 > **Status: planning.** There is no code yet. The plan is written down in
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -13,8 +13,9 @@ source for good.
   a reading pane, writing in rich text, attachments, search, flags, categories, offline mail.
 - **Then every other account:** Gmail and Google Workspace, Yahoo, iCloud, Fastmail and any IMAP/SMTP
   or JMAP server; calendar and contacts after mail.
-- **The same product everywhere.** It draws its own interface and does not take the look of the
-  desktop it runs on, so a screenshot from Fedora, Ubuntu, Windows and macOS shows the same window.
+- **Linux only, done properly.** No Windows or macOS version, ever: every hour goes into Linux.
+  It draws its own interface, so GNOME, KDE Plasma, Xfce or a bare Wayland compositor show the
+  same window; Wayland first, X11 too.
 - **Safe with what strangers send.** Mail content is untrusted: HTML is sanitised, scripts never run,
   remote pictures load only when you ask.
 
@@ -24,13 +25,13 @@ source for good.
 - **No server of ours.** The app talks to your mail provider directly. There is no account with us,
   no telemetry, no analytics, no crash reporting that leaves your computer unless you send it.
 - **Your sign-in stays with your system.** Tokens live in the operating system's credential store
-  (Secret Service on Linux, Credential Manager on Windows, Keychain on macOS), never in our files or logs.
+  (Secret Service), never in our files or logs.
 
 ## Technology
 
 Rust (core: accounts, sync, storage, search) · Qt 6 Qt Quick (interface, drawn by our own controls) ·
 `cxx-qt` (the bridge) · SQLite (local cache) · Tantivy (full-text search) · Qt WebEngine (showing
-HTML mail, sandboxed). Packages: Flatpak on Linux, an installer on Windows, an app bundle on macOS.
+HTML mail, sandboxed). Package: a Flatpak, on Flathub.
 
 ## Licence
 

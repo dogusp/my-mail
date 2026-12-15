@@ -5,8 +5,9 @@ fix it in the same change.
 
 ## 1. Goals that shape every decision
 
-1. **The same product everywhere.** Linux (any distribution, any desktop), Windows, macOS. The app
-   draws its own controls; nothing depends on KDE, GNOME or any desktop's style.
+1. **Linux only, the same on every desktop.** Any distribution, any desktop, Wayland first and X11
+   too. Windows and macOS are not targets (the owner's decision, 2026-12-15). The app draws its own
+   controls; nothing depends on KDE, GNOME or any desktop's style.
 2. **Native and fast.** No Electron, no web view for the interface. A list of 100 000 messages
    scrolls at the display's refresh rate.
 3. **Safe with untrusted input.** Every message is written by a stranger. Parsing happens in Rust,
@@ -46,14 +47,12 @@ app/
   shims/                   the few C++ files (see §2)
   resources/               icons, bundled fonts, translations
 packaging/
-  flatpak/                 io.github.dogusp.MyMail manifest
-  windows/                 installer
-  macos/                   app bundle, Info.plist
+  flatpak/                 io.github.dogusp.MyMail manifest, desktop file, AppStream metadata
 docs/
 ```
 
-`crates/` builds and tests without Qt. That keeps most tests fast and lets CI test the core on
-every platform without a display.
+`crates/` builds and tests without Qt. That keeps most tests fast and lets CI test the core
+without a display.
 
 ## 4. Threads and data flow
 
@@ -76,7 +75,8 @@ every platform without a display.
   redirect (`http://localhost:<random port>`), which Entra allows for native apps.
 - Scopes: `offline_access`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `MailboxSettings.ReadWrite`.
   Calendar and contacts add `Calendars.ReadWrite` and `Contacts.ReadWrite` later.
-- The refresh token goes to the OS credential store (crate `keyring`); access tokens live in memory.
+- The refresh token goes to the Secret Service (the freedesktop secrets API; inside Flatpak through
+  the secret portal); access tokens live in memory.
 - Some organisations let only an administrator approve a new app. The app recognises that answer,
   explains it in plain words and gives the user a short message to send to their administrator.
 
@@ -106,8 +106,9 @@ the "unverified" label on the consent page.
 
 ## 6. Storage
 
-- Per-user data folder from the `directories` crate (XDG on Linux, `%APPDATA%` on Windows,
-  `~/Library/Application Support` on macOS).
+- Per-user folders by the XDG Base Directory spec (`$XDG_DATA_HOME/my-mail`, cache in
+  `$XDG_CACHE_HOME/my-mail`, settings in `$XDG_CONFIG_HOME/my-mail`), which the Flatpak sandbox
+  maps into the app's own folders.
 - **SQLite** (`rusqlite`, bundled SQLite): accounts (without secrets), folders, message headers,
   flags, the sync state (delta links), the outbox. Schema changes are numbered migrations.
 - **Bodies and attachments** as files next to it, by content hash.
@@ -146,16 +147,16 @@ the "unverified" label on the consent page.
 
 ## 10. Packaging
 
-| Platform | Package | Notes |
-| --- | --- | --- |
-| Linux | **Flatpak** (`io.github.dogusp.MyMail`), published on Flathub | the KDE runtime only supplies Qt; nothing of KDE's look is used |
-| Windows | an installer (`.msi`) | code signing for free through an open-source signing programme, if accepted |
-| macOS | an app bundle in a `.dmg` | unsigned until a decision on Apple's paid developer account (see ROADMAP, open decisions) |
+One package: a **Flatpak** (`io.github.dogusp.MyMail`), published on Flathub. The KDE runtime
+only supplies Qt; nothing of KDE's look is used. Distribution packages (Fedora, Arch…) are welcome
+from their packagers; the build needs nothing beyond `cargo` and Qt.
 
 ## 11. Quality
 
-- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` on Linux, Windows and macOS in CI.
-- Graph responses are recorded as fixtures and replayed with `wiremock`; no test needs a real account.
-- An opt-in integration test runs against a real test mailbox, never in public CI.
+- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` and the QML tests (headless) in CI, Linux.
+- Graph responses are recorded as fixtures and replayed with `wiremock`, so CI needs no account.
+- Live tests run against real test mailboxes for every provider operation, locally before every
+  change that touches a provider (never in public CI); a provider feature is done only when its live
+  test passed (the `testing` skill).
 - Parsers and the sanitiser get fuzz targets (`cargo fuzz`).
 - Logs (`tracing`) never contain tokens, message bodies or addresses beyond what a bug report needs.

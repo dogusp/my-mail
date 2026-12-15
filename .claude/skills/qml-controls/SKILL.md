@@ -5,7 +5,8 @@ description: my-mail's own Qt Quick control set and design tokens: how to build 
 
 # Our controls and the Theme
 
-The app must look and behave the same on every platform, so it draws its own controls.
+The app must look and behave the same on every Linux distribution and desktop, so it draws its own
+controls. The visual language (palette, type, icons, shapes) is in `docs/DESIGN.md`.
 
 ## Structure
 - `app/qml/Theme.qml`: a singleton with every token (colours for light and dark, type scale,

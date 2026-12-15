@@ -1,13 +1,14 @@
 # Roadmap
 
-Each milestone ends with something that runs. A milestone is done when it works on Linux and
-Windows (macOS as soon as CI covers it), its tests pass in CI, and this file says so.
+Each milestone ends with something that runs. A milestone is done when it works on Linux (Wayland
+and X11), its tests are complete and pass in CI, its live tests passed against the test accounts,
+and this file says so. Linux is the only platform (2026-12-15).
 
 ## Phase 1: Microsoft 365 and Outlook.com
 
 | # | Milestone | Done when |
 | --- | --- | --- |
-| M0 | **Skeleton** | Cargo workspace and `app/` build; a Qt Quick window opens from Rust through `cxx-qt` on Linux, Windows and macOS; CI runs fmt, clippy and tests on all three |
+| M0 | **Skeleton** | Cargo workspace and `app/` build; a Qt Quick window opens from Rust through `cxx-qt` on Wayland and X11; CI runs fmt, clippy, the Rust tests and the QML tests on Linux |
 | M1 | **Sign-in** | add and remove Microsoft accounts (work, school, personal); refresh token in the OS credential store; the admin-approval case explained; several accounts at once |
 | M2 | **Folders and list** | folder tree with unread counts; message list from SQLite, kept current by delta sync; 100 000 rows scroll smoothly; works offline with what is cached |
 | M3 | **Reading** | reading pane: sanitised HTML in a locked-down WebEngine view, plain text, attachments listed, saved and opened on request; remote pictures on request, per message or per sender |
@@ -15,7 +16,7 @@ Windows (macOS as soon as CI covers it), its tests pass in CI, and this file say
 | M5 | **Writing** | new mail, reply, reply all, forward; rich-text editor; attachments (upload sessions over 3 MB); server drafts; signatures; outbox that works offline |
 | M6 | **Search** | one search box over the local index and the server's search; filters (from, to, has attachment, date, unread, flagged) |
 | M7 | **Daily use** | desktop notifications for new mail, `mailto:` handling, automatic replies (out of office), settings, light and dark, keyboard shortcuts for everything |
-| R1 | **Release 0.1** | Flatpak on Flathub, Windows installer, macOS bundle; user guide in the README |
+| R1 | **Release 0.1** | Flatpak on Flathub; user guide in the README |
 
 ## Phase 2: calendar and contacts (Microsoft)
 
@@ -43,15 +44,15 @@ Taken in the project by industry standards and ease of use, recorded in `docs/DE
 waiting for the owner (CLAUDE.md, "How to work"), except where money or the owner's accounts are
 involved.
 
-- **The look** (before M2's first screen). Three directions for the main screen were drawn (three
-  panes; a dense keyboard-first "commander"; conversations with the day's agenda beside them).
+- **The look** (before M2's first screen). Drawn on the owner's design canvas: three directions
+  (2026-12-14) and a proposal (2026-12-15) waiting for the owner's approval. Unlike other decisions,
+  this one is the owner's: no interface code before the approval.
 - **The typeface** to bundle.
-- **macOS signing.** Apple's developer account costs money every year; without it the app runs
-  after the user allows it once. The project itself stays free either way.
 - **Gmail verification** (Phase 3, see above).
 
 ## Things the owner has to do by hand
 
 - Register the Entra app (ARCHITECTURE §5) and put its client id in the source; later apply for
   publisher verification (free, needs a Microsoft partner id).
-- Create a Microsoft 365 test mailbox for the integration tests.
+- Create the test mailboxes the live tests need: a Microsoft 365 work mailbox and an Outlook.com
+  personal one. Provider milestones (M1 on) cannot be marked done without them.

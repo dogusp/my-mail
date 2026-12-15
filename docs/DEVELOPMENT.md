@@ -5,9 +5,11 @@
 | Tool | Version | Where from |
 | --- | --- | --- |
 | Rust | latest stable, edition 2024 | `rustup` (https://rustup.rs) |
-| Qt | Qt 6, the current LTS: Qt Quick, Qt Quick Controls, Qt WebEngine | Linux: the distribution's packages or the Qt online installer; Windows and macOS: the Qt online installer, or `aqtinstall` |
-| C++ compiler | what Qt was built with | Linux: GCC or Clang; Windows: MSVC (Visual Studio Build Tools); macOS: Xcode command-line tools |
-| Flatpak tooling | `flatpak-builder` | Linux only, for packaging |
+| Qt | Qt 6: Qt Quick, Qt Quick Controls, Qt Quick Test, Qt WebEngine | the distribution's packages (Fedora: `qt6-qtbase-devel`, `qt6-qtdeclarative-devel`, `qt6-qtwebengine-devel`) |
+| C++ compiler | GCC or Clang | the distribution's packages |
+| Flatpak tooling | `flatpak-builder` | for packaging |
+
+Linux is the only platform (2026-12-15); there is nothing to set up for Windows or macOS.
 
 `cxx-qt` finds Qt through `qmake` (set `QMAKE` to its full path when several Qt versions are
 installed). The whole app builds with `cargo build`; no CMake is needed.

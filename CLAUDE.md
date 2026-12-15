@@ -1,9 +1,9 @@
 # my-mail
 
-The owner's own mail client: **Rust core, Qt Quick interface, the same product on every platform**
-(any Linux distribution and desktop, Windows, macOS). Phase 1 supports only Microsoft 365 and
-Outlook.com; every other provider follows. It stands on its own: no code is shared with the owner's
-other projects.
+The owner's own mail client: **Rust core, Qt Quick interface, for Linux only** (any distribution,
+any desktop). Windows and macOS are not targets and never will be. Phase 1 supports only Microsoft
+365 and Outlook.com; every other provider follows. It stands on its own: no code is shared with the
+owner's other projects.
 
 Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the plan.
 
@@ -12,10 +12,13 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Everything is written in English**: code, comments, file names, docs, commit messages.
 - **Free and open source, forever** (the owner's rule, 2026-12-14): GPL-3.0-or-later. No paid tier,
   no paid features, no ads, no telemetry, no server of ours. Never add anything that phones home.
-- **The same product everywhere.** No dependency on KDE, GNOME or any desktop: no Kirigami, no
-  desktop styles, no KDE Frameworks. Our own controls draw everything; fonts are bundled. Only
-  freedesktop standards and portals are used on Linux (notifications, Secret Service, file chooser,
-  light/dark preference), never something one desktop alone has.
+- **Linux only** (the owner's rule, 2026-12-15). No Windows or macOS code paths, builds, CI jobs,
+  packages or docs; do not add `cfg(windows)`/`cfg(target_os = "macos")` branches or keep
+  "portable" abstractions that exist only for them.
+- **The same product on every Linux desktop.** No dependency on KDE, GNOME or any desktop: no
+  Kirigami, no desktop styles, no KDE Frameworks. Our own controls draw everything; fonts are
+  bundled. Only freedesktop standards and portals are used (notifications, Secret Service, file
+  chooser, light/dark preference), never something one desktop alone has. Wayland first, X11 too.
 - **The boundary.** All logic and state live in Rust (`crates/`); QML only draws and reports input.
   C++ only for the few shims Qt offers no other way to reach (ARCHITECTURE §2).
 - **Mail is untrusted input.** HTML is sanitised in Rust and shown with JavaScript off and remote
@@ -28,7 +31,13 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   before every commit. The commit email is the GitHub noreply address (set in this repo's config).
 - **Decisions are recorded**: each one with its date in the list below and its reasoning in the
   docs (see "How to work").
-- **Verification is real.** Something works only after it ran; say which platforms it ran on.
+- **Verification is real.** Something works only after it ran; say where it ran (desktop, Wayland
+  or X11).
+- **No shortcuts** (the owner's rule, 2026-12-15). Never solve a task the quick way: no stubs,
+  hard-coded answers or "for now" paths in place of the real thing. Tests are complete (every
+  branch, every error path, the edge cases), and **live tests run** against the test accounts for
+  everything that talks to a provider. A provider feature without a passing live run is not done
+  (the `testing` skill).
 
 ## How to work (the owner's standing instructions, 2026-12-14)
 
@@ -38,13 +47,16 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   afterwards. Only what truly needs the owner's own hands (an account in their name, a payment, a
   registration in their Microsoft or Google account) is listed under "Things the owner has to do by
   hand" in ROADMAP; everything else continues meanwhile, with fixtures and fakes where needed.
+  **One exception: the look** (the owner's rule, 2026-12-15). Screens are drawn on the design canvas
+  first; no interface code is written for a screen until the owner has approved its drawing.
 - **End to end, industry standard.** A milestone is built through every layer (core, bridge,
   interface, tests, docs, CI) to production quality, not as a prototype: typed errors, no panics in
   library code, documented public APIs, accessible and keyboard-operable interface, light and dark.
-- **Tests always run.** Unit, integration (recorded fixtures), property and fuzz tests, live tests
-  against the test accounts when they exist, and running the app on Linux and Windows. Before every
-  commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`. The `testing` skill has the details. Report real results only.
+- **Tests always run.** Unit, integration (recorded fixtures), property, fuzz and QML tests, live
+  tests against the test accounts, and running the app on Linux. Before every commit:
+  `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, plus the live tests when the change touches a provider. The `testing`
+  skill has the details. Report real results only.
 - **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
   `.claude/agents/` in parallel: `rust-core`, `provider-api` for the core, `qml-ui` for the
   interface after `ux-designer` has decided how it works, `test-engineer` after every change,
@@ -56,13 +68,13 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   (2026-12-14). Small commits, each passing the checks above; no AI attribution trailers in commit
   messages. CI must stay green; a red CI is fixed first.
 - **Never release on your own.** No version tag, no GitHub release, no package published
-  (Flathub, installers) until the owner has tested the build on real accounts and says to release
+  (Flathub) until the owner has tested the build on real accounts and says to release
   (the owner's rule, 2026-12-14). Until then, prepare everything a release needs (changelog,
   packaging, CI) and stop there.
 
 ## Working conventions
 
-- Development happens on Windows; Linux is tested in a Fedora VM. Build and run on both.
+- Development and testing happen on the owner's Fedora machine (2026-12-15).
 - Small, tested steps that follow the roadmap's milestones; mark a milestone done in ROADMAP.md
   in the change that finishes it.
 - **Self-contained.** This project shares no code with the owner's other projects (`my-drive`,
@@ -72,11 +84,15 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 ## Design decisions
 
 - **Rust + Qt Quick, `cxx-qt` bridge** (2026-12-14): chosen over Slint, egui, Flutter, GTK and web
-  stacks for a native look that is identical everywhere, with rich-text editing and HTML rendering
-  ready in Qt.
+  stacks for a native look that is identical on every desktop, with rich-text editing and HTML
+  rendering ready in Qt.
 - **Name: `my-mail`** (2026-12-14), a technical name.
 - **Microsoft 365 first** (2026-12-14), through Microsoft Graph; the rest in later phases.
-- **Packaging** (2026-12-14): Flatpak on Linux, an installer on Windows, an app bundle on macOS.
-- **The look**: to be decided by `ux-designer` by industry standards and ease of use, before the
-  first screen is built. Three directions drawn on 2026-12-14 (three panes, commander,
-  conversations) are input, not constraints.
+- **Linux only** (2026-12-15): Windows and macOS dropped for good, by the owner.
+- **Packaging** (2026-12-15): Flatpak, published on Flathub; nothing else.
+- **Complete tests and live tests, no shortcuts** (2026-12-15), the owner's rule (see Hard rules).
+- **The look**: drawn on the owner's design canvas ("Mail client main screen", private to the owner)
+  in the my-kde visual language (Ubuntu Sans, the my-kde
+  graphite palette, Ubuntu's accent colours, thin stroke icons). Three directions drawn on 2026-12-14
+  (A three panes, B commander, C conversations); a proposal (D) drawn on 2026-12-15 waits for the
+  owner's approval. Once approved, its decisions go into `docs/DESIGN.md`.

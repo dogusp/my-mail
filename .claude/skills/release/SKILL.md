@@ -1,14 +1,15 @@
 ---
 name: release
-description: How my-mail is versioned, built in CI and released: GitHub Actions, Flatpak, Windows installer, macOS bundle, changelog, tags. Read before changing CI or cutting a release.
+description: How my-mail is versioned, built in CI and released: GitHub Actions on Linux, the Flatpak, changelog, tags. Read before changing CI or cutting a release.
 ---
 
 # CI and releases
 
 ## CI (`.github/workflows/ci.yml`)
 - Triggers: every push and pull request.
-- Jobs on `ubuntu-latest`, `windows-latest`, `macos-latest`: install Qt (pinned version) and Rust,
-  then `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
+- Linux only (no Windows or macOS jobs): install Qt (pinned version) and Rust, then
+  `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and the QML tests
+  under a headless display (`QT_QPA_PLATFORM=offscreen`).
 - `cargo deny check` (advisories, licences: all GPL-3.0 compatible, bans) on Linux.
 - A Flatpak build on Linux.
 - Cache cargo and Qt downloads. CI must be green; a red CI is fixed before anything else.
@@ -26,6 +27,5 @@ be prepared in advance.
   section as notes, attach the packages and their SHA-256 checksums.
 
 ## Packages
-- Linux: Flatpak (`packaging/flatpak/`), submitted to Flathub at the first release.
-- Windows: an `.msi` installer.
-- macOS: an app bundle in a `.dmg` (unsigned until the signing decision in ROADMAP).
+- Flatpak (`packaging/flatpak/`), submitted to Flathub at the first release. The only package; there
+  are no Windows or macOS builds.
