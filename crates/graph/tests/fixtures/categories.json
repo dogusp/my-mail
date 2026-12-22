@@ -1,0 +1,7 @@
+{
+  "@odata.context": "{{base}}/$metadata#users('00000000-0000-4000-8000-00000000000a')/outlook/masterCategories",
+  "value": [
+    { "id": "00000000-0000-4000-8000-0000000000c1", "displayName": "Red category", "color": "preset0" },
+    { "id": "00000000-0000-4000-8000-0000000000c2", "displayName": "Travel", "color": "none" }
+  ]
+}

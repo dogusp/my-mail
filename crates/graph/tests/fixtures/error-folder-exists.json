@@ -1,0 +1,11 @@
+{
+  "error": {
+    "code": "ErrorFolderExists",
+    "message": "A folder with the specified name already exists.",
+    "innerError": {
+      "date": "2026-12-22T09:00:00",
+      "request-id": "00000000-0000-4000-8000-000000000003",
+      "client-request-id": "00000000-0000-4000-8000-000000000004"
+    }
+  }
+}

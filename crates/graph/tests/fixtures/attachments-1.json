@@ -1,0 +1,26 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/messages('AAkALgAAFAKEmessage0001AAA%3D')/attachments(id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId)",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.fileAttachment",
+      "@odata.mediaContentType": "application/pdf",
+      "id": "AAkALgAAFAKEmessage0001AAABEgAQAFAKEfile0001=",
+      "name": "notes-tuesday.pdf",
+      "contentType": "application/pdf",
+      "size": 217088,
+      "isInline": false,
+      "contentId": null
+    },
+    {
+      "@odata.type": "#microsoft.graph.fileAttachment",
+      "@odata.mediaContentType": "image/png",
+      "id": "AAkALgAAFAKEmessage0001AAABEgAQAFAKEfile0002=",
+      "name": "image001.png",
+      "contentType": "image/png",
+      "size": 5120,
+      "isInline": true,
+      "contentId": "image001.png@01DB4F00.00000001"
+    }
+  ],
+  "@odata.nextLink": "{{base}}/me/messages('AAkALgAAFAKEmessage0001AAA%3D')/attachments?$skip=2"
+}

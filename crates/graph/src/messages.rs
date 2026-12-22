@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use crate::delta::RemovalReason;
 use crate::folders::{FolderId, MAX_ID_LEN, boolean};
 use crate::text;
+use crate::wall_time::WallTime;
 
 /// The properties a message delta asks for (`$select`); `id` always comes.
 pub(crate) const MESSAGE_SELECT: &str = "subject,bodyPreview,from,sender,toRecipients,\
@@ -30,11 +31,11 @@ ccRecipients,receivedDateTime,sentDateTime,lastModifiedDateTime,isRead,isDraft,h
 flag,importance,inferenceClassification,conversationId,categories,parentFolderId";
 
 /// The longest subject kept, in characters. Outlook keeps 255.
-const MAX_SUBJECT_CHARS: usize = 1024;
+pub(crate) const MAX_SUBJECT_CHARS: usize = 1024;
 /// The longest preview kept, in characters. Graph sends at most 255.
 const MAX_PREVIEW_CHARS: usize = 1024;
 /// The longest display name kept, in characters.
-const MAX_NAME_CHARS: usize = 256;
+pub(crate) const MAX_NAME_CHARS: usize = 256;
 /// The longest address kept, in bytes: RFC 5321 allows 254, Exchange's own forms are a little
 /// longer. A longer one is not an address.
 const MAX_ADDRESS_BYTES: usize = 512;
@@ -200,6 +201,8 @@ pub struct MessageRecord {
     pub has_attachments: bool,
     /// The follow-up flag.
     pub flag: FlagStatus,
+    /// The days the flag is about: when to begin, and when it is due. Outlook keeps both or none.
+    pub flag_dates: Option<(WallTime, WallTime)>,
     /// The importance.
     pub importance: Importance,
     /// Focused or Other.
@@ -225,6 +228,7 @@ impl fmt::Debug for MessageRecord {
             .field("is_draft", &self.is_draft)
             .field("has_attachments", &self.has_attachments)
             .field("flag", &self.flag)
+            .field("flag_dates", &self.flag_dates)
             .field("importance", &self.importance)
             .field("inference", &self.inference)
             .field("conversation_id", &self.conversation_id)
@@ -430,6 +434,7 @@ pub(crate) fn parse_message(item: &Value) -> Result<MessageChange, &'static str>
             .nullable("flag", MessageField::Flag, flag)
             .value()
             .unwrap_or(FlagStatus::NotFlagged),
+        flag_dates: object.get("flag").and_then(flag_dates),
         importance: reader
             .value("importance", MessageField::Importance, importance)
             .unwrap_or(Importance::Normal),
@@ -568,7 +573,7 @@ fn item_kind(value: &Value) -> Option<ItemKind> {
 }
 
 /// A `recipient`: `{"emailAddress": {"name", "address"}}`. `None` when it names nobody.
-fn mailbox(value: &Value) -> Option<Mailbox> {
+pub(crate) fn mailbox(value: &Value) -> Option<Mailbox> {
     let email = value.get("emailAddress")?.as_object()?;
     let name = email
         .get("name")
@@ -617,7 +622,7 @@ fn sender(value: &Value) -> Option<Person> {
 }
 
 /// A recipient list; entries that name nobody are skipped, and at most [`MAX_RECIPIENTS`] kept.
-fn recipients(value: &Value) -> Option<Vec<Mailbox>> {
+pub(crate) fn recipients(value: &Value) -> Option<Vec<Mailbox>> {
     Some(
         value
             .as_array()?
@@ -628,7 +633,7 @@ fn recipients(value: &Value) -> Option<Vec<Mailbox>> {
     )
 }
 
-fn time(value: &Value) -> Option<Timestamp> {
+pub(crate) fn time(value: &Value) -> Option<Timestamp> {
     value.as_str().and_then(text::parse_timestamp)
 }
 
@@ -653,6 +658,13 @@ fn flag(value: &Value) -> Option<FlagStatus> {
     }
 }
 
+/// `followupFlag`: `startDateTime` and `dueDateTime`. A day without the other one, or that cannot
+/// be read, is none.
+fn flag_dates(value: &Value) -> Option<(WallTime, WallTime)> {
+    let day = |name| value.get(name).and_then(WallTime::from_json);
+    day("startDateTime").zip(day("dueDateTime"))
+}
+
 fn importance(value: &Value) -> Option<Importance> {
     let value = value.as_str()?;
     if value.eq_ignore_ascii_case("low") {
@@ -666,7 +678,7 @@ fn importance(value: &Value) -> Option<Importance> {
     }
 }
 
-fn inference(value: &Value) -> Option<Inference> {
+pub(crate) fn inference(value: &Value) -> Option<Inference> {
     let value = value.as_str()?;
     if value.eq_ignore_ascii_case("focused") {
         Some(Inference::Focused)
@@ -730,6 +742,32 @@ mod tests {
             "conversationId": "AAQkAD-conv-1=",
             "categories": ["Blue category", "Work"]
         })
+    }
+
+    #[test]
+    fn a_flag_has_both_its_days_or_none() {
+        let day = |day: u8| json!({"dateTime": format!("2026-12-{day}T00:00:00.0000000"), "timeZone": "UTC"});
+        let dates = |flag: Value| {
+            let mut message = full();
+            message["flag"] = flag;
+            upsert(&message).flag_dates
+        };
+        let wall = |day| WallTime::midnight((2026, 12, day), "UTC").unwrap();
+        assert_eq!(
+            dates(
+                json!({"flagStatus": "flagged", "startDateTime": day(23), "dueDateTime": day(24)})
+            ),
+            Some((wall(23), wall(24)))
+        );
+        for flag in [
+            json!({"flagStatus": "flagged"}),
+            json!({"flagStatus": "flagged", "dueDateTime": day(24)}),
+            json!({"flagStatus": "flagged", "startDateTime": day(23), "dueDateTime": day(99)}),
+            json!({"flagStatus": "flagged", "startDateTime": 5, "dueDateTime": null}),
+            json!(null),
+        ] {
+            assert_eq!(dates(flag.clone()), None, "{flag}");
+        }
     }
 
     #[test]

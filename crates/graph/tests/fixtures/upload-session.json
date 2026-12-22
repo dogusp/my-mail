@@ -1,0 +1,6 @@
+{
+  "@odata.context": "{{base}}/$metadata#microsoft.graph.uploadSession",
+  "uploadUrl": "{{upload}}",
+  "expirationDateTime": "2026-12-29T09:00:00.0000000Z",
+  "nextExpectedRanges": ["0-"]
+}

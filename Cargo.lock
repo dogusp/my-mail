@@ -1553,9 +1553,12 @@ dependencies = [
 name = "my-mail-graph"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "bytes",
  "futures-util",
  "getrandom 0.4.4",
  "httpdate",
+ "hyper",
  "my-mail-auth",
  "my-mail-graph",
  "my-mail-model",

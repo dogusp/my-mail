@@ -21,7 +21,7 @@ use crate::delta::{self, RawNext};
 use crate::error::{GraphError, ServiceError};
 use crate::folders::{self, FolderChange};
 use crate::messages::{self, MessageChange};
-use crate::{profile, text};
+use crate::{agenda, attachments, bodies, calendar, meetings, pages, profile, text};
 
 fn assert_line(text: &str, max_chars: usize) {
     assert!(text.chars().count() <= max_chars, "longer than {max_chars}");
@@ -132,6 +132,97 @@ pub fn message(item: &serde_json::Value) {
     }
 }
 
+/// A mailbox of a message: clean, and naming somebody.
+fn mailbox(mailbox: &crate::Mailbox) {
+    assert!(!mailbox.name.is_empty() || !mailbox.address.is_empty());
+    assert_line(&mailbox.name, 256);
+    assert!(mailbox.address.len() <= 512);
+}
+
+/// A web address offered to the browser.
+fn web_link(link: Option<&url::Url>) {
+    if let Some(link) = link {
+        assert_eq!(link.scheme(), "https");
+        assert!(link.has_host() && link.username().is_empty() && link.password().is_none());
+    }
+}
+
+/// An event of the calendar.
+fn event(event: &crate::CalendarEvent) {
+    assert_id(event.id.as_str());
+    assert_line(&event.subject, 1024);
+    assert_line(&event.location, 512);
+    assert_line(&event.time_zone, 256);
+    event.organizer.iter().for_each(mailbox);
+    web_link(event.join_link.as_ref());
+    web_link(event.web_link.as_ref());
+    let span = event.time.span(crate::CalendarDate::utc_midnight);
+    assert!(span.start() <= span.end());
+    if event.takes_time() {
+        let events = std::slice::from_ref(event);
+        let midnight = crate::CalendarDate::utc_midnight;
+        assert_eq!(crate::conflicts(events, span, None, midnight).len(), 1);
+        assert!(crate::conflicts(events, span, Some(event), midnight).is_empty());
+    }
+}
+
+/// Everything read when a message is opened: its body, an attachment, an attached item, a
+/// meeting message and an event of the calendar.
+pub fn reading(value: &serde_json::Value) {
+    if let Ok(opened) = bodies::parse_body(value) {
+        web_link(opened.body.web_link.as_ref());
+        assert!(opened.body.reply_to.len() <= 1_000 && opened.body.bcc.len() <= 1_000);
+        opened
+            .body
+            .reply_to
+            .iter()
+            .chain(&opened.body.bcc)
+            .for_each(mailbox);
+    }
+    if let Ok(attachment) = attachments::parse_attachment(value) {
+        assert_id(attachment.id.as_str());
+        assert_line(&attachment.name, 512);
+        assert!(attachment.media_type.is_ascii() && attachment.media_type.len() <= 998);
+        assert_ne!(attachment.content_id.as_deref(), Some(""));
+        let name = attachment.file_name();
+        let mut parts = std::path::Path::new(name.as_str()).components();
+        assert!(matches!(
+            parts.next(),
+            Some(std::path::Component::Normal(_))
+        ));
+        assert!(parts.next().is_none());
+    }
+    if let Ok(crate::AttachedItem::Message(message)) = attachments::parse_item(value) {
+        assert_line(&message.subject, 1024);
+        message
+            .from
+            .iter()
+            .chain(&message.to)
+            .chain(&message.cc)
+            .for_each(mailbox);
+    }
+    if let Ok(read) = calendar::parse_event(value) {
+        event(&read);
+    }
+    if let Some(item) = agenda::parse_item(value) {
+        assert_line(&item.preview, 255);
+        assert!(item.people.len() <= crate::MAX_INVITED);
+        item.people
+            .iter()
+            .for_each(|person| mailbox(&person.mailbox));
+    }
+    if let Ok(meeting) = meetings::parse_meeting(value) {
+        assert_line(meeting.location(), 512);
+        meeting.event.iter().for_each(event);
+        if let crate::MeetingState::Open(open) = meeting.state() {
+            assert!(!open.is_cancelled && !open.is_organizer);
+        }
+    }
+    if let Ok(page) = pages::parse_list(value.to_string().as_bytes()) {
+        page.items.iter().for_each(reading);
+    }
+}
+
 /// Graph's error answer, for every status the client can see.
 pub fn service_error(status: u16, body: &[u8]) {
     let Ok(status) = StatusCode::from_u16(status) else {
@@ -221,4 +312,42 @@ pub fn timestamp(value: &str) {
             assert_eq!(again.map(seconds), Some(seconds(time)));
         }
     }
+}
+
+/// The answers to what the app changes: a batch's, a saved draft, a category, an instruction for a
+/// sender, automatic replies, and an upload's.
+pub fn written(body: &[u8]) {
+    for (_, answer) in crate::batch::parse_answer(body).unwrap_or_default() {
+        assert!((100..1000).contains(&answer.status.as_u16()));
+    }
+    let _ = crate::uploads::next_range(body);
+    if let Ok(text) = std::str::from_utf8(body)
+        && let Some(id) = crate::uploads::attachment_in_location(text)
+    {
+        assert_id(id.as_str());
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return;
+    };
+    if let Ok(saved) = crate::drafts::parse_saved(&value) {
+        assert_id(saved.message.id.as_str());
+        if let Some(id) = &saved.internet_message_id {
+            assert!(id.len() <= 998 && id.bytes().all(|byte| byte.is_ascii_graphic()));
+        }
+    }
+    if let Ok(category) = crate::organise::parse_category(&value) {
+        assert_id(category.id.as_str());
+        assert_line(&category.name, 255);
+        assert!(category.color.number().is_none_or(|number| number < 25));
+    }
+    if let Ok(instruction) = crate::organise::parse_override(&value) {
+        assert_id(instruction.id.as_str());
+    }
+    if let Ok(replies) = crate::automatic_replies::parse(&value)
+        && let crate::ReplyPeriod::Between { start, .. } = replies.period
+    {
+        assert_eq!(start.local().len(), 19);
+        assert_line(start.zone(), 128);
+    }
+    let _ = crate::uploads::parse_session(&value);
 }

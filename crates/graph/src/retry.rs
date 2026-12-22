@@ -69,6 +69,13 @@ pub(crate) fn is_throttling(status: StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 509)
 }
 
+/// Whether an answer with this status leaves open whether the request was done: the server gave up
+/// waiting (`408`) or failed (any `5xx`), at a point it does not tell. `509` is throttling: the
+/// request was turned away.
+pub(crate) fn leaves_open(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT || (status.is_server_error() && !is_throttling(status))
+}
+
 /// The longest `Retry-After` taken seriously; anything longer is read as this. A day is far beyond
 /// any wait Microsoft asks for, and keeps the arithmetic far from overflowing.
 const MAX_RETRY_AFTER: Duration = Duration::from_hours(24);

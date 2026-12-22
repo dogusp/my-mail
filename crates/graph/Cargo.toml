@@ -9,12 +9,19 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Attachments under 3 MB travel as base64 inside JSON.
+base64.workspace = true
+# A request body that can be sent again without copying it (reqwest's own body type).
+bytes = "1.12.2"
 # `join_all`: the well-known folders are asked at once, within the mailbox's limit.
 futures-util = { workspace = true, features = ["alloc"] }
 # The jitter of the back-off comes from the operating system's random numbers.
 getrandom = { workspace = true, features = ["std"] }
 # `Retry-After` may be an HTTP date.
 httpdate.workspace = true
+# Only to tell a connection that broke in the middle of an answer from an answer that cannot be
+# decoded, in reqwest's error chain (`hyper::Error`); the hyper reqwest already uses.
+hyper.workspace = true
 # Access tokens and the session that keeps them fresh (the 401 contract).
 my-mail-auth.workspace = true
 # Timestamps, and the test for invisible characters in text that reaches the interface.
@@ -28,7 +35,7 @@ reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "gz
 rustls = { version = "0.23.49", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "io-util"] }
 tracing.workspace = true
 url.workspace = true
 

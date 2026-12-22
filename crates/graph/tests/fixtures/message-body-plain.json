@@ -1,0 +1,17 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/messages(body,replyTo,bccRecipients,hasAttachments,webLink,lastModifiedDateTime,internetMessageHeaders)/$entity",
+  "@odata.etag": "W/\"CQAAABYAAAAFAKEetag0002\"",
+  "id": "AAkALgAAFAKEmessage0002AAA=",
+  "lastModifiedDateTime": "2026-12-15T10:00:00Z",
+  "hasAttachments": false,
+  "webLink": "https://outlook.office365.com/owa/?ItemID=AAkALgAAFAKEmessage0002AAA%3D&exvsurl=1&viewmodel=ReadMessageItem",
+  "body": {
+    "contentType": "html",
+    "content": "<html><body><div class=\"PlainText\">Hi,<br>&gt; Shall we?<br>Yes.</div></body></html>"
+  },
+  "bccRecipients": [],
+  "replyTo": [],
+  "internetMessageHeaders": [
+    { "name": "Content-Type", "value": "text/plain; charset=\"utf-8\"" }
+  ]
+}

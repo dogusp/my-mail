@@ -1,0 +1,35 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/messages('AAkALgAAFAKEmessage0001AAA%3D')/attachments(microsoft.graph.itemAttachment/item())/$entity",
+  "@odata.type": "#microsoft.graph.itemAttachment",
+  "id": "AAkALgAAFAKEmessage0001AAABEgAQAFAKEitem0001=",
+  "lastModifiedDateTime": "2026-12-15T09:58:00Z",
+  "name": "Reminder: bring the plans",
+  "contentType": null,
+  "size": 32005,
+  "isInline": false,
+  "item": {
+    "@odata.type": "#microsoft.graph.message",
+    "id": "",
+    "createdDateTime": "2026-12-14T08:00:41Z",
+    "lastModifiedDateTime": "2026-12-14T08:00:34Z",
+    "receivedDateTime": "2026-12-14T08:00:00Z",
+    "sentDateTime": "2026-12-14T07:59:52Z",
+    "hasAttachments": false,
+    "internetMessageId": "<fake-0001@example.com>",
+    "subject": "Reminder: bring the plans",
+    "bodyPreview": "Please bring the plans.",
+    "importance": "normal",
+    "isRead": true,
+    "isDraft": false,
+    "webLink": "https://outlook.office365.com/owa/?AttachmentItemID=FAKE&exvsurl=1&viewmodel=ItemAttachment",
+    "body": { "contentType": "html", "content": "<html><body>Please bring the plans.</body></html>" },
+    "sender": { "emailAddress": { "name": "Aiko Kimura", "address": "aiko@example.com" } },
+    "from": { "emailAddress": { "name": "Aiko Kimura", "address": "aiko@example.com" } },
+    "toRecipients": [
+      { "emailAddress": { "name": "Priya Raman", "address": "priya@example.com" } }
+    ],
+    "ccRecipients": [],
+    "bccRecipients": [],
+    "replyTo": []
+  }
+}

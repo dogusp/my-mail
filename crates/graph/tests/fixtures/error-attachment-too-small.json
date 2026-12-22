@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "ErrorAttachmentSizeShouldNotBeLessThanMinimumSize",
+    "message": "The attachment size is less than the minimum size for an upload session."
+  }
+}

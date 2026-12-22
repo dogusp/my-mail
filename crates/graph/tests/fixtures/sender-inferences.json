@@ -1,0 +1,10 @@
+{
+  "@odata.context": "{{base}}/$metadata#users('00000000-0000-4000-8000-00000000000a')/inferenceClassification/overrides",
+  "value": [
+    {
+      "id": "00000000-0000-4000-8000-0000000000d1",
+      "classifyAs": "focused",
+      "senderEmailAddress": { "name": "Sam Example", "address": "sam@example.com" }
+    }
+  ]
+}

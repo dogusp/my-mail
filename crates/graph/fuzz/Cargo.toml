@@ -74,3 +74,17 @@ path = "fuzz_targets/www_authenticate.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "reading"
+path = "fuzz_targets/reading.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "written"
+path = "fuzz_targets/written.rs"
+test = false
+doc = false
+bench = false

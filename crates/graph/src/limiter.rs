@@ -16,6 +16,8 @@ use tokio::time::{Duration, Instant};
 #[derive(Debug)]
 pub(crate) struct Limiter {
     slots: Semaphore,
+    /// How many slots there are.
+    limit: usize,
     /// No request starts before this moment.
     paused_until: Mutex<Option<Instant>>,
 }
@@ -23,26 +25,31 @@ pub(crate) struct Limiter {
 impl Limiter {
     /// At most `concurrent` requests at once (at least one).
     pub(crate) fn new(concurrent: usize) -> Self {
+        let limit = concurrent.clamp(1, Semaphore::MAX_PERMITS);
         Self {
-            slots: Semaphore::new(concurrent.clamp(1, Semaphore::MAX_PERMITS)),
+            slots: Semaphore::new(limit),
+            limit,
             paused_until: Mutex::new(None),
         }
     }
 
-    /// Waits for the end of a pause and for a free slot. The slot is held as long as the
+    /// Waits for the end of a pause and for `weight` free slots (at least one, at most all there
+    /// are): a batch is one request that Microsoft Graph runs as several at once. They are held as long as the
     /// returned permit lives: for the request and the reading of its answer, never for a wait
     /// before a retry.
     ///
     /// A pause longer than `longest_wait` is not sat through: the request is not sent, and the
     /// error is how much of the pause is left (Microsoft may ask a mailbox to wait for minutes;
     /// the sync engine schedules the work for later instead of holding a task that long).
-    pub(crate) async fn slot(
+    pub(crate) async fn slots(
         &self,
+        weight: usize,
         longest_wait: Duration,
     ) -> Result<SemaphorePermit<'_>, Duration> {
+        let weight = u32::try_from(weight.clamp(1, self.limit)).unwrap_or(u32::MAX);
         loop {
             self.wait_out_pause(longest_wait).await?;
-            let Ok(permit) = self.slots.acquire().await else {
+            let Ok(permit) = self.slots.acquire_many(weight).await else {
                 unreachable!("the limiter's semaphore is never closed")
             };
             // A pause may have begun while this request waited for its slot.
@@ -112,7 +119,7 @@ mod tests {
         for _ in 0..12 {
             let (limiter, running, most) = (limiter.clone(), running.clone(), most.clone());
             tasks.push(tokio::spawn(async move {
-                let _slot = limiter.slot(LONG).await.unwrap();
+                let _slot = limiter.slots(1, LONG).await.unwrap();
                 let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                 most.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -136,26 +143,26 @@ mod tests {
         limiter.pause(Duration::from_secs(10));
         // A shorter pause does not shorten it.
         limiter.pause(Duration::from_secs(2));
-        drop(limiter.slot(LONG).await.unwrap());
+        drop(limiter.slots(1, LONG).await.unwrap());
         assert_eq!(started.elapsed(), Duration::from_secs(10));
         // Over: the next starts at once.
-        drop(limiter.slot(LONG).await.unwrap());
+        drop(limiter.slots(1, LONG).await.unwrap());
         assert_eq!(started.elapsed(), Duration::from_secs(10));
         // A longer pause extends it.
         limiter.pause(Duration::from_secs(1));
         limiter.pause(Duration::from_secs(5));
-        drop(limiter.slot(LONG).await.unwrap());
+        drop(limiter.slots(1, LONG).await.unwrap());
         assert_eq!(started.elapsed(), Duration::from_secs(15));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_pause_that_begins_while_waiting_for_a_slot_is_obeyed() {
         let limiter = Arc::new(Limiter::new(1));
-        let held = limiter.slot(LONG).await.unwrap();
+        let held = limiter.slots(1, LONG).await.unwrap();
         let waiting = {
             let limiter = limiter.clone();
             tokio::spawn(async move {
-                let _slot = limiter.slot(LONG).await.unwrap();
+                let _slot = limiter.slots(1, LONG).await.unwrap();
                 Instant::now()
             })
         };
@@ -173,18 +180,33 @@ mod tests {
         let limiter = Limiter::new(4);
         let started = Instant::now();
         limiter.pause(Duration::from_secs(120));
-        let left = limiter.slot(Duration::from_secs(60)).await.unwrap_err();
+        let left = limiter.slots(1, Duration::from_secs(60)).await.unwrap_err();
         assert_eq!(left, Duration::from_secs(120));
         assert_eq!(started.elapsed(), Duration::ZERO, "it returned at once");
         assert_eq!(limiter.free_slots(), 4);
         // Once the rest fits, it is waited out.
         tokio::time::sleep(Duration::from_secs(70)).await;
-        drop(limiter.slot(Duration::from_secs(60)).await.unwrap());
+        drop(limiter.slots(1, Duration::from_secs(60)).await.unwrap());
         assert_eq!(started.elapsed(), Duration::from_secs(120));
         // Exactly the ceiling is waited out.
         limiter.pause(Duration::from_secs(60));
-        drop(limiter.slot(Duration::from_secs(60)).await.unwrap());
+        drop(limiter.slots(1, Duration::from_secs(60)).await.unwrap());
         assert_eq!(started.elapsed(), Duration::from_secs(180));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_takes_the_slots_of_its_requests() {
+        let limiter = Limiter::new(4);
+        let batch = limiter.slots(3, LONG).await.unwrap();
+        assert_eq!(limiter.free_slots(), 1);
+        drop(batch);
+        // More than there are is all of them, none is one.
+        let all = limiter.slots(20, LONG).await.unwrap();
+        assert_eq!(limiter.free_slots(), 0);
+        drop(all);
+        let one = limiter.slots(0, LONG).await.unwrap();
+        assert_eq!(limiter.free_slots(), 3);
+        drop(one);
     }
 
     #[test]

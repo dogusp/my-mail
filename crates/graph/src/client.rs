@@ -5,10 +5,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use my_mail_auth::AccessToken;
 use my_mail_model::Timestamp;
-use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
+use reqwest::{Method, StatusCode};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use url::Url;
 
 use crate::GraphEndpoint;
@@ -25,7 +27,10 @@ use crate::{challenge, profile, text};
 /// megabyte; a mailing list with thousands of recipients on every message is not.
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// The largest error answer read; Graph's are a few hundred bytes.
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// The longest a download may take in all; what ends one that hangs is
+/// [`GraphConfig::request_timeout`], applied to each wait.
+const LONGEST_DOWNLOAD: Duration = Duration::from_hours(24);
 /// The most pages [`GraphClient::folder_round`] reads before it gives up: a mailbox has a few
 /// hundred folders (Exchange Online warns from 10 000), a page holds up to 100.
 const MAX_FOLDER_PAGES: usize = 2_000;
@@ -38,7 +43,7 @@ const MIN_PAGE_ITEMS_LIMIT: usize = 1_000;
 /// `Prefer: IdType="ImmutableId"`: a message keeps its id when it moves to another folder
 /// (<https://learn.microsoft.com/graph/outlook-immutable-id>, which says delta links work with
 /// both kinds of id).
-const IMMUTABLE_IDS: HeaderValue = HeaderValue::from_static("IdType=\"ImmutableId\"");
+pub(crate) const IMMUTABLE_IDS: HeaderValue = HeaderValue::from_static("IdType=\"ImmutableId\"");
 
 /// How the client reaches Microsoft Graph.
 #[derive(Debug, Clone)]
@@ -50,6 +55,9 @@ pub struct GraphConfig {
     pub connect_timeout: Duration,
     /// How long one request may take, to the end of its answer.
     pub request_timeout: Duration,
+    /// How long one request that carries a file, or a part of one, may take: up to 4 MB have to
+    /// get through a slow connection.
+    pub upload_timeout: Duration,
     /// How throttling and transient failures are retried.
     pub retry: RetryPolicy,
     /// How many requests may run at once for the mailbox. Outlook allows four.
@@ -60,13 +68,14 @@ pub struct GraphConfig {
 }
 
 impl Default for GraphConfig {
-    /// Microsoft Graph, 15 s to connect, 60 s per request, the default retries, four requests at
-    /// once, pages of 100.
+    /// Microsoft Graph, 15 s to connect, 60 s per request (five minutes with a file), the default
+    /// retries, four requests at once, pages of 100.
     fn default() -> Self {
         Self {
             endpoint: GraphEndpoint::microsoft(),
             connect_timeout: Duration::from_secs(15),
             request_timeout: Duration::from_secs(60),
+            upload_timeout: Duration::from_mins(5),
             retry: RetryPolicy::default(),
             max_concurrent_requests: 4,
             page_size: 100,
@@ -90,6 +99,13 @@ impl GraphConfig {
         self
     }
 
+    /// The same configuration with another time limit for requests that carry a file.
+    #[must_use]
+    pub fn with_upload_timeout(mut self, upload: Duration) -> Self {
+        self.upload_timeout = upload;
+        self
+    }
+
     /// The same configuration with another retry policy.
     #[must_use]
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
@@ -109,6 +125,11 @@ impl GraphConfig {
     pub fn with_max_concurrent_requests(mut self, limit: usize) -> Self {
         self.max_concurrent_requests = limit.max(1);
         self
+    }
+
+    /// How many of the requests at a time may be downloads: half of them.
+    pub(crate) fn max_downloads(&self) -> usize {
+        (self.max_concurrent_requests / 2).max(1)
     }
 }
 
@@ -177,9 +198,102 @@ impl WellKnownFolders {
 
 /// Whether a request is a delta round, where `410 Gone` means "start the round again".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Request {
+pub(crate) enum Request {
     Plain,
     Delta,
+    /// The raw content of an item (`/$value`), read as it arrives: its answer is not JSON, and
+    /// may take longer than any other request.
+    Content,
+}
+
+/// Whether a request may be sent again when nobody knows what became of it: the connection broke
+/// after it was sent, the answer did not come in time, or the server failed (`408`, any `5xx`) at a
+/// point it does not tell.
+///
+/// Two answers are never in doubt, whatever the request: throttling (`429`, `509`) and a refused
+/// token (`401`) turn a request away before anything is done, so it is always sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Repeat {
+    /// Doing it twice is doing it once: reading, setting a value, moving to a given folder,
+    /// deleting. Sent again after a transient failure.
+    Harmless,
+    /// Doing it twice does it twice: sending a message, creating or copying something. Never sent
+    /// again when in doubt; the request then ends in [`GraphError::OutcomeUnknown`], and the
+    /// caller finds out before it asks again.
+    Never,
+}
+
+/// One request to Microsoft Graph.
+pub(crate) struct Call {
+    method: Method,
+    url: Url,
+    prefer: Vec<HeaderValue>,
+    body: Option<Bytes>,
+    kind: Request,
+    repeat: Repeat,
+    /// How many of the mailbox's requests it counts as (a batch is run by Graph up to four
+    /// requests at a time).
+    weight: usize,
+    upload: bool,
+}
+
+impl Call {
+    fn new(method: Method, url: Url, repeat: Repeat) -> Self {
+        Self {
+            method,
+            url,
+            prefer: Vec::new(),
+            body: None,
+            kind: Request::Plain,
+            repeat,
+            weight: 1,
+            upload: false,
+        }
+    }
+
+    /// `GET url`.
+    pub(crate) fn get(url: Url) -> Self {
+        Self::new(Method::GET, url, Repeat::Harmless)
+    }
+
+    /// `POST url`; what a repetition would do is each operation's own.
+    pub(crate) fn post(url: Url, repeat: Repeat) -> Self {
+        Self::new(Method::POST, url, repeat)
+    }
+
+    /// `PATCH url`: it sets values, so doing it twice changes nothing.
+    pub(crate) fn patch(url: Url) -> Self {
+        Self::new(Method::PATCH, url, Repeat::Harmless)
+    }
+
+    /// `DELETE url`: what is gone stays gone.
+    pub(crate) fn delete(url: Url) -> Self {
+        Self::new(Method::DELETE, url, Repeat::Harmless)
+    }
+
+    /// With a JSON body.
+    pub(crate) fn json(mut self, body: &serde_json::Value) -> Self {
+        self.body = Some(Bytes::from(body.to_string()));
+        self
+    }
+
+    /// With a `Prefer` preference.
+    pub(crate) fn prefer(mut self, preference: HeaderValue) -> Self {
+        self.prefer.push(preference);
+        self
+    }
+
+    /// Counting as `weight` of the mailbox's requests at a time.
+    pub(crate) fn weight(mut self, weight: usize) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// Carrying a file: with [`GraphConfig::upload_timeout`] to get through.
+    pub(crate) fn upload(mut self) -> Self {
+        self.upload = true;
+        self
+    }
 }
 
 /// Microsoft Graph for one mailbox.
@@ -187,15 +301,18 @@ enum Request {
 /// Create one per account and clone it where it is needed: the clones share the connection pool,
 /// the access tokens and the mailbox's limit of four requests at a time.
 pub struct GraphClient<T> {
-    inner: Arc<Inner<T>>,
+    pub(crate) inner: Arc<Inner<T>>,
 }
 
-struct Inner<T> {
-    http: reqwest::Client,
-    config: GraphConfig,
-    tokens: T,
-    limiter: Limiter,
+pub(crate) struct Inner<T> {
+    pub(crate) http: reqwest::Client,
+    pub(crate) config: GraphConfig,
+    pub(crate) tokens: T,
+    pub(crate) limiter: Limiter,
     page_size: HeaderValue,
+    pub(crate) downloads: Semaphore,
+    /// Held by the batch on its way: each may take all of the mailbox's requests.
+    pub(crate) batching: Semaphore,
 }
 
 impl<T> Clone for GraphClient<T> {
@@ -237,6 +354,8 @@ impl<T: AccessTokens> GraphClient<T> {
         let page_size =
             HeaderValue::from_str(&format!("odata.maxpagesize={}", config.page_size.max(1)))
                 .unwrap_or_else(|_| unreachable!("digits are a valid header value"));
+        // At least one request at a time stays free for everything that is not a download.
+        let downloads = Semaphore::new(config.max_downloads());
         Ok(Self {
             inner: Arc::new(Inner {
                 http,
@@ -244,6 +363,8 @@ impl<T: AccessTokens> GraphClient<T> {
                 config,
                 tokens,
                 page_size,
+                downloads,
+                batching: Semaphore::new(1),
             }),
         })
     }
@@ -349,7 +470,11 @@ impl<T: AccessTokens> GraphClient<T> {
     }
 
     /// `GET url` for one item: `None` when Graph says it does not exist.
-    async fn get_item(&self, url: Url, prefer: &[HeaderValue]) -> Result<Option<Body>, GraphError> {
+    pub(crate) async fn get_item(
+        &self,
+        url: Url,
+        prefer: &[HeaderValue],
+    ) -> Result<Option<Body>, GraphError> {
         match self.get(url, Request::Plain, prefer).await {
             Ok(body) => Ok(Some(body)),
             Err(error) if error.is_missing_item() => Ok(None),
@@ -540,7 +665,7 @@ impl<T: AccessTokens> GraphClient<T> {
     }
 
     /// A link from an answer, if the token may follow it.
-    fn checked_answer_link(&self, url: Url) -> Result<Url, GraphError> {
+    pub(crate) fn checked_answer_link(&self, url: Url) -> Result<Url, GraphError> {
         if self.inner.config.endpoint.owns(&url) {
             Ok(url)
         } else {
@@ -558,22 +683,80 @@ impl<T: AccessTokens> GraphClient<T> {
         }
     }
 
-    /// `GET url` with an access token, following auth's contract for a refused token: reject
-    /// it, take a new one, send once more, and report a second refusal. A refusal with a claims
-    /// challenge is reported at once: no refresh can answer it.
-    async fn get(
+    /// The address of something in the mailbox: `{base}me/{segments…}`.
+    pub(crate) fn me<'a>(&self, segments: impl IntoIterator<Item = &'a str>) -> Url {
+        self.inner.config.endpoint.me(segments)
+    }
+
+    /// `GET url`, its answer read whole.
+    pub(crate) async fn get(
         &self,
         url: Url,
         request: Request,
         prefer: &[HeaderValue],
     ) -> Result<Body, GraphError> {
+        let mut call = Call::get(url);
+        call.kind = request;
+        call.prefer = prefer.to_vec();
+        self.call(&call).await
+    }
+
+    /// Sends a request of any kind and reads its answer whole, with the guarantees of every
+    /// request: the token goes to Microsoft Graph only, a refused token is replaced once,
+    /// throttling is obeyed within the mailbox's limit, and errors are typed and hold neither the
+    /// address nor the body.
+    ///
+    /// [`GraphError::OutcomeUnknown`] comes only from a [`Repeat::Never`].
+    pub(crate) async fn call(&self, call: &Call) -> Result<Body, GraphError> {
+        let opened = self.open(call).await?;
+        // The slot is held until the answer is read. It was done, whatever becomes of the answer;
+        // only what it says can still be lost.
+        Ok(Body {
+            status: opened.response.status().as_u16(),
+            bytes: read_body(opened.response, MAX_BODY_BYTES)
+                .await
+                .map_err(|error| call.failed(error))?,
+        })
+    }
+
+    /// Sends a request whose answer says nothing but that it was done: once the status says so,
+    /// nothing that happens to the rest of the answer matters.
+    pub(crate) async fn done(&self, call: &Call) -> Result<(), GraphError> {
+        self.open(call).await.map(drop)
+    }
+
+    /// `GET url` for raw content (`/$value`), handed over as it arrives.
+    ///
+    /// Half of the mailbox's requests at most are downloads, so that saving several large files
+    /// never keeps the message the user opens next, or the sync, waiting. The time limit of a
+    /// request ([`GraphConfig::request_timeout`]) is not one for the whole download, which takes
+    /// as long as the file is large, but for its start and for each wait for more of it.
+    pub(crate) async fn content(&self, url: Url) -> Result<Content<'_>, GraphError> {
+        let Ok(download) = self.inner.downloads.acquire().await else {
+            unreachable!("the downloads' semaphore is never closed")
+        };
+        let mut call = Call::get(url).prefer(IMMUTABLE_IDS);
+        call.kind = Request::Content;
+        let opened = self.open(&call).await?;
+        Ok(Content {
+            response: opened.response,
+            longest_wait: self.inner.config.request_timeout,
+            _slot: opened.slot,
+            _download: download,
+        })
+    }
+
+    /// Sends a request with an access token, following auth's contract for a refused token: reject
+    /// it, take a new one, send once more, and report a second refusal. A refusal with a claims
+    /// challenge is reported at once: no refresh can answer it.
+    async fn open(&self, call: &Call) -> Result<Opened<'_>, GraphError> {
         // Every address is checked once more here: the token never leaves Microsoft Graph.
-        if !self.inner.config.endpoint.owns(&url) {
+        if !self.inner.config.endpoint.owns(&call.url) {
             return Err(GraphError::ForeignLink);
         }
         let token = self.inner.tokens.access_token().await?;
-        match self.send(&url, &token, request, prefer).await? {
-            Answer::Body(body) => return Ok(body),
+        match self.send(call, &token).await? {
+            Answer::Opened(opened) => return Ok(opened),
             Answer::Unauthorized {
                 error,
                 claims: Some(claims),
@@ -590,8 +773,8 @@ impl<T: AccessTokens> GraphClient<T> {
             }
         }
         let token = self.inner.tokens.access_token().await?;
-        match self.send(&url, &token, request, prefer).await? {
-            Answer::Body(body) => Ok(body),
+        match self.send(call, &token).await? {
+            Answer::Opened(opened) => Ok(opened),
             Answer::Unauthorized { error, claims } => {
                 Err(GraphError::Unauthorized { error, claims })
             }
@@ -600,44 +783,32 @@ impl<T: AccessTokens> GraphClient<T> {
 
     /// Sends one request until it is answered: throttling and transient failures are retried by
     /// the policy, within the mailbox's limit.
-    async fn send(
-        &self,
-        url: &Url,
-        token: &AccessToken,
-        request: Request,
-        prefer: &[HeaderValue],
-    ) -> Result<Answer, GraphError> {
+    async fn send(&self, call: &Call, token: &AccessToken) -> Result<Answer<'_>, GraphError> {
         let policy = self.inner.config.retry;
         let mut retry = 0;
         loop {
             let slot = self
                 .inner
                 .limiter
-                .slot(policy.max_delay)
+                .slots(call.weight, policy.max_delay)
                 .await
                 .map_err(|left| GraphError::MailboxPaused { retry_after: left })?;
-            let mut builder = self
-                .inner
-                .http
-                .get(url.clone())
-                .bearer_auth(token.expose_secret())
-                .header(ACCEPT, "application/json")
-                // Microsoft lists it as required for the delta functions, even on a GET.
-                .header(CONTENT_TYPE, "application/json");
-            for preference in prefer {
-                builder = builder.header("Prefer", preference.clone());
-            }
+            let limit = if call.upload {
+                self.inner.config.upload_timeout
+            } else {
+                self.inner.config.request_timeout
+            };
+            let request = self.request(call, token, limit);
             #[cfg(feature = "test-endpoints")]
-            my_mail_auth::guard::local_only(url);
-            let response = builder.send().await.map_err(transport_error)?;
+            my_mail_auth::guard::local_only(&call.url);
+            let response = match tokio::time::timeout(limit, request.send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(call.failed(transport_error(error))),
+                Err(_) => return Err(call.failed(GraphError::Stalled)),
+            };
             let status = response.status();
             if status.is_success() {
-                let bytes = read_body(response, MAX_BODY_BYTES).await?;
-                drop(slot);
-                return Ok(Answer::Body(Body {
-                    status: status.as_u16(),
-                    bytes,
-                }));
+                return Ok(Answer::Opened(Opened { response, slot }));
             }
             let retry_after = retry::retry_after(response.headers(), SystemTime::now());
             let claims = challenge::claims(response.headers());
@@ -650,10 +821,11 @@ impl<T: AccessTokens> GraphClient<T> {
             if status == StatusCode::UNAUTHORIZED {
                 return Ok(Answer::Unauthorized { error, claims });
             }
-            if !retry::is_retryable(status) {
+            let in_doubt = call.repeat == Repeat::Never && retry::leaves_open(status);
+            if !retry::is_retryable(status) && !in_doubt {
                 return Err(GraphError::from_answer(
                     error,
-                    request == Request::Delta,
+                    call.kind == Request::Delta,
                     retry_after,
                 ));
             }
@@ -665,12 +837,14 @@ impl<T: AccessTokens> GraphClient<T> {
                 // Microsoft counts every request of a throttled client: hold the whole mailbox.
                 self.inner.limiter.pause(wait);
             }
-            if retry >= policy.max_retries || wait > policy.max_delay {
-                return Err(GraphError::from_answer(
-                    error,
-                    request == Request::Delta,
-                    retry_after,
-                ));
+            if in_doubt || retry >= policy.max_retries || wait > policy.max_delay {
+                let error =
+                    GraphError::from_answer(error, call.kind == Request::Delta, retry_after);
+                return Err(if in_doubt {
+                    GraphError::unknown(error)
+                } else {
+                    error
+                });
             }
             let wait = if retry_after.is_some() {
                 retry::spread(wait, retry::jitter())
@@ -687,24 +861,108 @@ impl<T: AccessTokens> GraphClient<T> {
             retry += 1;
         }
     }
+
+    /// The HTTP request of a call, `limit` to its answer.
+    fn request(
+        &self,
+        call: &Call,
+        token: &AccessToken,
+        limit: Duration,
+    ) -> reqwest::RequestBuilder {
+        let mut builder = self
+            .inner
+            .http
+            .request(call.method.clone(), call.url.clone())
+            .bearer_auth(token.expose_secret());
+        builder = if call.kind == Request::Content {
+            builder.header(ACCEPT, "*/*").timeout(LONGEST_DOWNLOAD)
+        } else {
+            builder
+                .header(ACCEPT, "application/json")
+                // Microsoft lists it as required for the delta functions, even on a GET.
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(limit)
+        };
+        for preference in &call.prefer {
+            builder = builder.header("Prefer", preference.clone());
+        }
+        match &call.body {
+            Some(body) => builder.body(body.clone()),
+            // Microsoft requires `Content-Length: 0` for a POST without a body (message: send).
+            None if call.method == Method::POST => builder.header(CONTENT_LENGTH, "0"),
+            None => builder,
+        }
+    }
 }
 
-/// A successful answer.
-struct Body {
-    status: u16,
-    bytes: Vec<u8>,
+impl Call {
+    /// A request that ended without a readable answer. One that must not be repeated is in doubt
+    /// from the moment it may have reached Microsoft: only a connection that was never made says
+    /// it did not.
+    pub(crate) fn failed(&self, error: GraphError) -> GraphError {
+        let never_sent = matches!(error, GraphError::Offline(_) | GraphError::Tls(_));
+        if self.repeat == Repeat::Never && !never_sent {
+            GraphError::unknown(error)
+        } else {
+            error
+        }
+    }
+}
+
+/// A successful answer, read whole.
+pub(crate) struct Body {
+    pub(crate) status: u16,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl Body {
+    /// The answer as JSON.
+    pub(crate) fn json(&self) -> Result<serde_json::Value, GraphError> {
+        serde_json::from_slice(&self.bytes)
+            .map_err(|_| unexpected(self.status, "the answer is not JSON"))
+    }
+}
+
+/// A successful answer whose content has not been read yet, and the mailbox's slot it takes until
+/// it has.
+struct Opened<'a> {
+    response: reqwest::Response,
+    slot: SemaphorePermit<'a>,
+}
+
+/// Raw content as it arrives. Dropping it ends the request.
+pub(crate) struct Content<'a> {
+    response: reqwest::Response,
+    longest_wait: Duration,
+    _slot: SemaphorePermit<'a>,
+    _download: SemaphorePermit<'a>,
+}
+
+impl Content<'_> {
+    /// How many bytes are coming, when Graph says.
+    pub(crate) fn length(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    /// The next bytes; `None` at the end.
+    pub(crate) async fn next(&mut self) -> Result<Option<impl AsRef<[u8]> + use<>>, GraphError> {
+        tokio::time::timeout(self.longest_wait, self.response.chunk())
+            .await
+            .map_err(|_| GraphError::Stalled)?
+            .map_err(transport_error)
+    }
 }
 
 /// What one request came back with.
-enum Answer {
-    Body(Body),
+enum Answer<'a> {
+    Opened(Opened<'a>),
     Unauthorized {
         error: ServiceError,
         claims: Option<String>,
     },
 }
 
-fn unexpected(status: u16, problem: &'static str) -> GraphError {
+pub(crate) fn unexpected(status: u16, problem: &'static str) -> GraphError {
     GraphError::UnexpectedResponse { status, problem }
 }
 
@@ -712,37 +970,56 @@ fn unexpected(status: u16, problem: &'static str) -> GraphError {
 /// dropped from the error first: it holds folder ids and delta tokens, and the error may be
 /// logged or shown under "Details".
 ///
-/// - The TLS handshake failed or the certificate was refused ([`GraphError::Tls`]): looked for
-///   in the whole source chain, as reqwest reports it as a failure to connect.
-/// - No connection at all: [`GraphError::Offline`].
+/// - No secure connection could be made, the certificate was refused ([`GraphError::Tls`]): a
+///   failure to connect with one of rustls in its source chain. TLS that fails later, on a
+///   connection that carried the request, is not this: the request may have arrived.
+/// - No connection at all: [`GraphError::Offline`]. These two alone say that nothing was sent.
 /// - Connected, but no answer in time: [`GraphError::Timeout`].
-/// - The answer could not be decoded: [`GraphError::Decode`].
-/// - Anything else (the connection broke): [`GraphError::Network`].
-fn transport_error(error: reqwest::Error) -> GraphError {
+/// - The answer arrived and could not be decoded: [`GraphError::Decode`]. When its content is
+///   decoded as it arrives, reqwest reports a connection that broke in the middle as a failure to
+///   decode too; that one is a network error, by the failure to read underneath.
+/// - Anything else (the connection broke, TLS included): [`GraphError::Network`].
+pub(crate) fn transport_error(error: reqwest::Error) -> GraphError {
     let error = error.without_url();
-    if is_tls(&error) {
-        GraphError::Tls(error)
-    } else if error.is_connect() {
-        GraphError::Offline(error)
+    if error.is_connect() {
+        if is_tls(&error) {
+            GraphError::Tls(error)
+        } else {
+            GraphError::Offline(error)
+        }
     } else if error.is_timeout() {
         GraphError::Timeout(error)
-    } else if error.is_decode() {
+    } else if error.is_decode() && !broke_off(&error) {
         GraphError::Decode(error)
     } else {
         GraphError::Network(error)
     }
 }
 
-/// Whether rustls failed somewhere in the error's source chain. An `io::Error` hides the error
-/// it wraps from `source()` (it returns that error's own source, skipping it), so the walk goes
-/// through `get_ref` there; reqwest's chain for a failed handshake is two `io::Error`s deep.
+/// Whether rustls failed somewhere underneath.
 fn is_tls(error: &reqwest::Error) -> bool {
+    any_cause(error, <dyn std::error::Error>::is::<rustls::Error>)
+}
+
+/// Whether the connection broke while the answer's content came: hyper's error is underneath, as
+/// it is not when the content arrived and its compression was at fault.
+fn broke_off(error: &reqwest::Error) -> bool {
+    any_cause(error, <dyn std::error::Error>::is::<hyper::Error>)
+}
+
+/// Whether `test` holds for the error or anything in its source chain. An `io::Error` hides the
+/// error it wraps from `source()` (it returns that error's own source, skipping it), so the walk
+/// goes through `get_ref` there; reqwest's chain for a failed handshake is two `io::Error`s deep.
+fn any_cause(
+    error: &reqwest::Error,
+    test: impl Fn(&(dyn std::error::Error + 'static)) -> bool,
+) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
     for _ in 0..32 {
         let Some(error) = current else {
             return false;
         };
-        if error.is::<rustls::Error>() {
+        if test(error) {
             return true;
         }
         current = match error.downcast_ref::<std::io::Error>() {
@@ -756,7 +1033,10 @@ fn is_tls(error: &reqwest::Error) -> bool {
 }
 
 /// The answer's body, at most `limit` bytes.
-async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, GraphError> {
+pub(crate) async fn read_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, GraphError> {
     let status = response.status().as_u16();
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
@@ -816,5 +1096,41 @@ mod tests {
         );
         let order: Vec<WellKnownFolder> = folders.iter().map(|(folder, _)| folder).collect();
         assert_eq!(order, [WellKnownFolder::Root, WellKnownFolder::Inbox]);
+    }
+
+    /// A request body that fails with an error of rustls, as the connection does when TLS breaks
+    /// after the handshake.
+    struct TlsBreaks;
+
+    impl hyper::body::Body for TlsBreaks {
+        type Data = Bytes;
+        type Error = rustls::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, rustls::Error>>> {
+            std::task::Poll::Ready(Some(Err(rustls::Error::DecryptError)))
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_that_breaks_after_the_handshake_does_not_say_never_sent() {
+        let server = wiremock::MockServer::start().await;
+        my_mail_auth::guard::local_only(&server.uri().parse().unwrap());
+        let error = reqwest::Client::new()
+            .post(server.uri())
+            .body(reqwest::Body::wrap(TlsBreaks))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(any_cause(
+            &error,
+            <dyn std::error::Error>::is::<rustls::Error>
+        ));
+        let error = transport_error(error);
+        assert!(matches!(error, GraphError::Network(_)), "{error:?}");
+        let send = Call::post(server.uri().parse().unwrap(), Repeat::Never);
+        assert!(matches!(send.failed(error), GraphError::OutcomeUnknown(_)));
     }
 }

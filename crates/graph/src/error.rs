@@ -9,6 +9,7 @@
 //! (checked to be identifiers), Microsoft's request id and the date of the answer.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -182,6 +183,22 @@ const MAILBOX_UNAVAILABLE_CODES: &[&str] = &[
     "MailboxNotSupportedForRESTAPI",
 ];
 
+/// The message or an attachment is over a size limit: Exchange's `ErrorMessageSizeExceeded` ("the
+/// message that you are trying to send exceeds the allowed limits") and
+/// `ErrorAttachmentSizeLimitExceeded` (these and the three lists below are from the EWS
+/// `ResponseCode` reference).
+const TOO_LARGE_CODES: &[&str] = &[
+    "ErrorMessageSizeExceeded",
+    "ErrorAttachmentSizeLimitExceeded",
+];
+/// "An attempt is made to create a folder that has the same name as another folder in the same
+/// parent."
+const ALREADY_EXISTS_CODES: &[&str] = &["ErrorFolderExists"];
+/// "The recipient collection on your message […] is invalid", for example when there is none.
+const RECIPIENT_CODES: &[&str] = &["ErrorInvalidRecipients", "ErrorMissingRecipients"];
+/// "A user cannot immediately send more requests because the submission quota has been reached."
+const SENDING_LIMIT_CODES: &[&str] = &["ErrorSubmissionQuotaExceeded"];
+
 /// What the sync engine does about an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -206,6 +223,19 @@ pub enum ErrorKind {
     /// The mailbox cannot be reached through Microsoft Graph: it is on an Exchange server of its
     /// own, or inactive, or has no Exchange Online licence. Nothing the app does changes that.
     MailboxUnavailable,
+    /// Nobody knows whether it was done, and doing it again could do it twice: find out first
+    /// ([`GraphError::OutcomeUnknown`]).
+    OutcomeUnknown,
+    /// The message or an attachment is larger than the mailbox allows.
+    TooLarge,
+    /// A folder of that name is already there.
+    AlreadyExists,
+    /// The message has no usable recipient, or one that is not an address.
+    InvalidRecipients,
+    /// The account sent as much as it may for now; the message was not sent.
+    SendingLimit,
+    /// The user cancelled it.
+    Cancelled,
     /// Anything else; [`GraphError`]'s details say what.
     Other,
 }
@@ -245,6 +275,10 @@ pub enum GraphError {
     /// Microsoft Graph did not answer in time: connected, but slow.
     #[error("Microsoft Graph did not answer in time")]
     Timeout(#[source] reqwest::Error),
+
+    /// A download stopped: nothing more came for as long as a request may take.
+    #[error("Microsoft Graph stopped answering")]
+    Stalled,
 
     /// No secure connection could be made: the certificate was not accepted or the TLS handshake
     /// failed (a network that intercepts HTTPS, a wrong clock, …). Never "offline": retrying the
@@ -304,6 +338,51 @@ pub enum GraphError {
     #[error("this mailbox is not available through Microsoft Graph ({0})")]
     MailboxUnavailable(ServiceError),
 
+    /// A request that must not be repeated (sending, creating, copying) got no answer that says
+    /// whether it was done: the connection broke after it was sent, the answer did not come in
+    /// time or could not be read, or the server failed. It may have been done.
+    #[error("it is not known whether Microsoft Graph did what it was asked ({0})")]
+    OutcomeUnknown(#[source] Arc<GraphError>),
+
+    /// The message or attachment is over a size limit (`413`, `ErrorMessageSizeExceeded`).
+    #[error("too large for the mailbox ({0})")]
+    TooLarge(ServiceError),
+
+    /// The file is larger than Outlook takes as an attachment; nothing was sent.
+    #[error("a file of {size} bytes is over the limit of {limit} bytes for an attachment")]
+    AttachmentTooLarge {
+        /// The file's size in bytes.
+        size: u64,
+        /// The largest size in bytes.
+        limit: u64,
+    },
+
+    /// A folder of the same name is already in that place (`ErrorFolderExists`).
+    #[error("a folder of that name already exists ({0})")]
+    AlreadyExists(ServiceError),
+
+    /// The recipients cannot be used (`ErrorInvalidRecipients`): there are none, or one is not an
+    /// address.
+    #[error("the recipients cannot be used ({0})")]
+    InvalidRecipients(ServiceError),
+
+    /// The account's sending quota is used up for now (`ErrorSubmissionQuotaExceeded`).
+    #[error("the account may not send more for now ({0})")]
+    SendingLimit(ServiceError),
+
+    /// The file to attach could not be read, or its size changed meanwhile.
+    #[error("the file to attach could not be read")]
+    AttachmentRead(#[source] std::io::Error),
+
+    /// The upload was cancelled and nothing of it is attached.
+    #[error("the upload was cancelled")]
+    Cancelled,
+
+    /// Something asked for that Microsoft Graph would refuse (an empty folder name, …); nothing
+    /// was sent.
+    #[error("not a usable request: {0}")]
+    InvalidInput(&'static str),
+
     /// Any other refusal.
     #[error("Microsoft Graph refused the request ({0})")]
     Rejected(ServiceError),
@@ -354,14 +433,24 @@ impl GraphError {
             Self::Unauthorized { .. } => ErrorKind::SignInAgain,
             Self::Offline(_) | Self::Network(_) => ErrorKind::Offline,
             Self::Throttled { .. } | Self::MailboxPaused { .. } => ErrorKind::Throttled,
-            Self::ServiceUnavailable { .. } | Self::Timeout(_) => ErrorKind::ServiceUnavailable,
+            Self::ServiceUnavailable { .. } | Self::Timeout(_) | Self::Stalled => {
+                ErrorKind::ServiceUnavailable
+            }
             // A stored link that cannot be used is as good as expired: start the round again.
             Self::DeltaExpired(_) | Self::InvalidLink => ErrorKind::DeltaExpired,
             Self::NotFound(_) => ErrorKind::NotFound,
             Self::AccessDenied(_) => ErrorKind::AccessDenied,
             Self::QuotaExceeded(_) => ErrorKind::QuotaExceeded,
             Self::MailboxUnavailable(_) => ErrorKind::MailboxUnavailable,
+            Self::OutcomeUnknown(_) => ErrorKind::OutcomeUnknown,
+            Self::TooLarge(_) | Self::AttachmentTooLarge { .. } => ErrorKind::TooLarge,
+            Self::AlreadyExists(_) => ErrorKind::AlreadyExists,
+            Self::InvalidRecipients(_) => ErrorKind::InvalidRecipients,
+            Self::SendingLimit(_) => ErrorKind::SendingLimit,
+            Self::Cancelled => ErrorKind::Cancelled,
             Self::Rejected(_)
+            | Self::AttachmentRead(_)
+            | Self::InvalidInput(_)
             | Self::Tls(_)
             | Self::Decode(_)
             | Self::UnexpectedResponse { .. }
@@ -369,6 +458,16 @@ impl GraphError {
             | Self::ForeignLink
             | Self::InvalidEndpoint(_)
             | Self::HttpClient(_) => ErrorKind::Other,
+        }
+    }
+
+    /// What went wrong underneath an [`GraphError::OutcomeUnknown`] (no connection, no answer in
+    /// time, a server failure); any other error is its own.
+    #[must_use]
+    pub fn underlying(&self) -> &Self {
+        match self {
+            Self::OutcomeUnknown(cause) => cause.underlying(),
+            _ => self,
         }
     }
 
@@ -380,6 +479,7 @@ impl GraphError {
                 *retry_after
             }
             Self::MailboxPaused { retry_after } => Some(*retry_after),
+            Self::OutcomeUnknown(cause) => cause.retry_after(),
             _ => None,
         }
     }
@@ -396,7 +496,12 @@ impl GraphError {
             | Self::AccessDenied(error)
             | Self::QuotaExceeded(error)
             | Self::MailboxUnavailable(error)
+            | Self::TooLarge(error)
+            | Self::AlreadyExists(error)
+            | Self::InvalidRecipients(error)
+            | Self::SendingLimit(error)
             | Self::Rejected(error) => Some(error),
+            Self::OutcomeUnknown(cause) => cause.service_error(),
             _ => None,
         }
     }
@@ -408,6 +513,11 @@ impl GraphError {
             Self::Unauthorized { claims, .. } => claims.as_deref(),
             _ => None,
         }
+    }
+
+    /// A request whose outcome `cause` leaves open.
+    pub(crate) fn unknown(cause: Self) -> Self {
+        Self::OutcomeUnknown(Arc::new(cause))
     }
 
     /// Whether Graph said the item asked for does not exist: a `404` sorted as "not found" (not a
@@ -433,6 +543,18 @@ impl GraphError {
         }
         if any(QUOTA_CODES) || error.status == 507 {
             return Self::QuotaExceeded(error);
+        }
+        if any(TOO_LARGE_CODES) || error.status == 413 {
+            return Self::TooLarge(error);
+        }
+        if any(ALREADY_EXISTS_CODES) {
+            return Self::AlreadyExists(error);
+        }
+        if any(RECIPIENT_CODES) {
+            return Self::InvalidRecipients(error);
+        }
+        if any(SENDING_LIMIT_CODES) {
+            return Self::SendingLimit(error);
         }
         if any(NOT_FOUND_CODES) || matches!(error.status, 404 | 410) {
             return Self::NotFound(error);

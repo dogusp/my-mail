@@ -14,6 +14,20 @@
 //!   `GET /me/mailFolders/{id}/messages/delta` with the list's fields, newest first, with
 //!   immutable ids; the caller stores each page and follows [`PageNext::More`] until
 //!   [`PageNext::Done`] hands it the link of the next round.
+//! - **Reading**: [`GraphClient::message_body`] opens a message (body, Reply-To, Bcc);
+//!   [`GraphClient::attachments`] lists what is attached and
+//!   [`GraphClient::download_attachment`] streams it to a writer, never whole in memory.
+//! - **Meetings**: [`GraphClient::meeting_message`] opens an invitation with its event,
+//!   [`GraphClient::answer_meeting`] answers it, and [`GraphClient::calendar_view`] reads the
+//!   calendar for [`conflicts`], the day's agenda and the [`next_meeting`].
+//! - **Actions**: [`GraphClient::act`] reads, flags, categorises, moves, copies and
+//!   deletes any number of messages, twenty per request, and says what became of each;
+//!   [`GraphClient::mark_all_read`] does a folder. Folders, the category list, Focused and Other
+//!   for a sender and automatic replies have methods of their own.
+//! - **Writing**: [`GraphClient::create_draft`], [`GraphClient::create_answer`],
+//!   [`GraphClient::update_draft`], [`GraphClient::attach`] and [`GraphClient::send_draft`]. What
+//!   must not happen twice is never sent again when its answer is lost:
+//!   [`GraphError::OutcomeUnknown`] says so, [`GraphClient::settle_send`] finds out.
 //! - **The user's addresses**: [`GraphClient::mailbox_addresses`], for the "To me" filter.
 //! - **Throttling** is normal: `429` and `503` are retried after their `Retry-After` (never
 //!   sooner), other transient failures after a back-off with jitter, at most four requests run
@@ -55,35 +69,73 @@
 //! # }
 //! ```
 
+mod actions;
+mod agenda;
+mod attachments;
+mod automatic_replies;
+mod batch;
+mod bodies;
+mod calendar;
 mod challenge;
 mod client;
 mod delta;
+mod drafts;
 mod endpoint;
 mod error;
 mod folders;
 mod limiter;
+mod meetings;
 mod messages;
+mod organise;
+mod pages;
 mod profile;
+mod recurrence;
 mod retry;
 mod text;
 mod tokens;
+mod uploads;
+mod wall_time;
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
 
+pub use actions::{
+    ActionOutcome, ActionReport, Destination, FlagChange, MarkedRead, MessageAction,
+};
+pub use agenda::{AgendaItem, Invited, MAX_INVITED};
+pub use attachments::{
+    AttachedItem, AttachedMessage, Attachment, AttachmentId, AttachmentKind, DownloadError,
+    DownloadProgress,
+};
+pub use automatic_replies::{AutomaticReplies, OutsideAudience, ReplyPeriod};
+pub use bodies::{BodyContent, MessageBody};
+pub use calendar::{
+    CalendarEvent, EventId, EventKind, MeetingTime, OrganizerAsks, ResponseState, ShowAs, TimeSpan,
+    conflicts, next_meeting, upcoming_meeting,
+};
 pub use client::{
     FolderDelta, GraphClient, GraphConfig, MessageDelta, MessageWindow, WellKnownFolders,
 };
 pub use delta::{DeltaLink, NextLink, Page, PageNext, RemovalReason, Round};
+pub use drafts::{
+    AnswerKind, Draft, DraftKey, SEND_PATIENCE, SavedDraft, SendState, USUAL_RECIPIENT_LIMIT,
+};
 pub use endpoint::GraphEndpoint;
 pub use error::{ErrorKind, GraphError, ServiceError};
 pub use folders::{
     FolderChange, FolderField, FolderFields, FolderId, FolderKind, FolderRecord, WellKnownFolder,
 };
+pub use meetings::{MeetingAnswer, MeetingMessage, MeetingMessageKind, MeetingReply, MeetingState};
 pub use messages::{
     ConversationId, FlagStatus, Importance, Inference, ItemKind, Mailbox, MessageChange,
     MessageField, MessageFields, MessageId, MessageRecord,
 };
+pub use organise::{Category, CategoryColor, CategoryId, SenderInference, SenderInferenceId};
+pub use recurrence::{
+    CalendarDate, Recurrence, RecurrenceEnd, RecurrencePattern, WeekOfMonth, Weekday,
+};
 pub use retry::RetryPolicy;
 pub use tokens::{AccessTokens, TokenProblem, TokenUnavailable};
+pub use uploads::{AttachmentUpload, MAX_ATTACHMENT_BYTES, NewAttachment};
+pub use wall_time::WallTime;

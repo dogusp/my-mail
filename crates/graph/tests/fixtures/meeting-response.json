@@ -1,0 +1,22 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/messages(microsoft.graph.eventMessage/event())/$entity",
+  "@odata.type": "#microsoft.graph.eventMessageResponse",
+  "id": "AAkALgAAFAKEmessage0001AAA=",
+  "subject": "New Time Proposed: Q1 planning",
+  "meetingMessageType": "meetingTenativelyAccepted",
+  "type": "singleInstance",
+  "isOutOfDate": false,
+  "isAllDay": false,
+  "isDelegated": false,
+  "responseType": "tentativelyAccepted",
+  "body": { "contentType": "html", "content": "" },
+  "startDateTime": { "dateTime": "2026-12-17T13:00:00.0000000", "timeZone": "UTC" },
+  "endDateTime": { "dateTime": "2026-12-17T14:00:00.0000000", "timeZone": "UTC" },
+  "location": { "displayName": "Room 4", "locationType": "default", "uniqueIdType": "unknown" },
+  "recurrence": null,
+  "proposedNewTime": {
+    "start": { "dateTime": "2026-12-18T13:00:00.0000000", "timeZone": "UTC" },
+    "end": { "dateTime": "2026-12-18T14:00:00.0000000", "timeZone": "UTC" }
+  },
+  "event": null
+}

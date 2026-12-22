@@ -115,6 +115,27 @@ impl GraphEndpoint {
         url
     }
 
+    /// `{base}$batch`.
+    pub(crate) fn batch(&self) -> Url {
+        let mut url = self.base.clone();
+        let path = format!("{}$batch", self.base.path());
+        url.set_path(&path);
+        url
+    }
+
+    /// An address under the base as a request inside a batch names it: relative to the service,
+    /// with its query (`/me/messages/…`).
+    pub(crate) fn relative(&self, url: &Url) -> String {
+        let path = url
+            .path()
+            .strip_prefix(self.base.path().trim_end_matches('/'))
+            .unwrap_or_else(|| url.path());
+        match url.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        }
+    }
+
     /// Whether a link Graph handed back may be followed with the access token: the same scheme,
     /// host and port as the base, a path under the base's, and no credentials or fragment.
     pub(crate) fn owns(&self, link: &Url) -> bool {
@@ -197,6 +218,22 @@ mod tests {
                 assert_safe(&link);
             }
         }
+    }
+
+    #[test]
+    fn a_batch_names_addresses_relative_to_the_service() {
+        let endpoint = GraphEndpoint::microsoft();
+        assert_eq!(
+            endpoint.batch().as_str(),
+            "https://graph.microsoft.com/v1.0/$batch"
+        );
+        let mut url = endpoint.me(["messages", "a/b?c=", "move"]);
+        assert_eq!(endpoint.relative(&url), "/me/messages/a%2Fb%3Fc=/move");
+        url.set_query(Some("$select=id"));
+        assert_eq!(
+            endpoint.relative(&url),
+            "/me/messages/a%2Fb%3Fc=/move?$select=id"
+        );
     }
 
     #[test]

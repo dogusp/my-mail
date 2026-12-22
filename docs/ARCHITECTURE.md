@@ -384,8 +384,8 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   not, "To me" knows only the account's own address there.
 - *Fuzzing*: the delta page and item parsers, the error answer, `Retry-After`, the
   claims challenge, the link check and the date parser have cargo-fuzz targets in `crates/graph/fuzz`, outside the workspace.
-- Changes made here go out as Graph calls (`PATCH` for read/flag/categories, `POST …/move`,
-  `DELETE` only for already-deleted items) and are grouped with `$batch` (at most 20 per batch).
+- Changes made here go out as Graph calls, grouped with `$batch` ("How the Graph client writes",
+  below).
 - **Throttling** is normal, not an error: `429` and `503` carry `Retry-After`, which the client obeys.
   Outlook also limits concurrent requests per mailbox, so the client keeps a small per-mailbox
   concurrency limit (4).
@@ -400,6 +400,55 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   single-value extended property on the message. At the due time (or at the next start, if the app
   was closed) it moves the message back and marks it unread. Another my-mail install reads the same
   property, so either can wake it.
+
+**How the Graph client writes** (`crates/graph`, 2026-12-22; M4 and M5). Checked that day against
+Microsoft's pages for each call below; no live run yet (`tests/live_write.rs` waits for the test
+accounts).
+- *Nothing happens twice because an answer was lost.* Every changing request says whether repeating
+  it is harmless. Harmless ones (`PATCH`, `DELETE`, moving, permanent delete, setting a
+  sender's instruction, opening an upload session) are retried like reads. The others (sending,
+  copying, creating a draft, an answer, a folder or a category, attaching in one request) are sent
+  again only after `429`, `509` or `401`, which say that nothing was done. After `408`, any other `5xx`
+  (`507` too, whose quota code is in the cause), a broken connection or no answer in time they end with
+  `GraphError::OutcomeUnknown`, which carries the cause. Only a connection that was never made says
+  "not sent" (offline, or TLS that could not start); TLS that breaks later does not.
+- *Finding out.* **Sent?** A message keeps its immutable id when it is sent, so `settle_send` asks
+  for the draft's id until `isDraft` is `false` (sent), for 2 minutes at most, because Microsoft
+  says the copy in Sent Items "might take time". Still a draft after that means it was very probably
+  not sent; Microsoft promises no bound, so the app says so and lets the user send again, and never
+  does it alone. **Draft created?** Each new draft carries a random key of ours in an extended
+  property; after a lost answer it is looked up by that key. Microsoft documents no such property
+  for `createReply`, so a lost answer there can leave an unused draft behind, which is the lesser harm.
+- *Many messages*: `act` takes any list of (message, action) and says for each what became of it:
+  done, copied, failed, or pending when the run stopped (offline, sign in again, a wait over a
+  minute). 20 go in a `$batch`; a part turned away with `429` or `5xx` goes again without the rest,
+  after its own `Retry-After`. Two actions on one message never share a batch, because Graph answers
+  a batch in any order, and what follows a failed one on the same message is not tried (`Skipped`):
+  "copy, then delete for good" must not delete what was not copied. Graph runs up to 4 parts of a batch at once, which is the mailbox's whole
+  limit: a batch takes all 4 slots and batches run one after the other; while an attachment is
+  downloading, batches shrink to the free slots instead of waiting for it.
+- *Deleting* is a move to Deleted Items. The page of `DELETE /me/messages/{id}` does not say where
+  the message goes, so it is not used; `permanentDelete` is for deleting for good. What is gone
+  already counts as deleted. A folder whose name is taken in Deleted Items gets "name (2)", as
+  Exchange refuses two of the same name; when it cannot be moved after all, it gets its own name back.
+- *Junk* and *not junk* are plain moves to Junk Email and to the Inbox, as the approved board says.
+  Graph's `reportMessage` would also tell Microsoft about the message, so it is not used.
+- *Mark all as read* has no call of its own: the unread messages received until the user's click
+  are listed and marked, until a listing brings nothing new.
+- *Attachments*: one request under 3 MB, an upload session in ranges of 2 MiB up to 150 MB. The
+  server's `nextExpectedRanges` decides where to go on. The session's address carries its own
+  authorisation on another server: it gets no access token, is used over HTTPS only and stays in
+  memory, so an upload resumes while the app runs and starts over after a restart. An expired
+  session is opened again, at most twice. Cancelling deletes the session; in the last moment, when
+  the file may be attached already, it waits for the answer and removes the attachment; if that fails, the upload keeps its id
+  (`leftover`) and removes it before anything else is sent. A file that may be attached is not sent
+  again until the caller has looked (`attachments`) and said that it is not there
+  (`is_not_attached`), also when the caller dropped the upload halfway.
+- *Limits* are typed: message or attachment too large, sending limit, recipients refused, name
+  taken. The mailbox's own message limit (35 MB by default) is known only to the server.
+- *Drafts*: the last writer wins; Microsoft documents no condition (`If-Match`) for a message.
+- *Categories* cannot be renamed on the server (only recoloured). *Automatic replies* are read and
+  set whole, times as local time and zone.
 
 **The sync engine** (`crates/sync`, `my-mail-sync`, 2026-12-22; M2: folders and message lists, read
 only). One `Engine` per account keeps the store current; the interface reads the store and never
@@ -493,13 +542,64 @@ manager closes the store, all inside the core's shutdown timeout.
 - *The order can be trusted.* The hub does one thing at a time. A window that was read before a change
   is answered before the change is told, so the newest thing the interface heard is always right.
 
-**Calendar in phase 1**
-- An invitation (`eventMessage` with `meetingMessageType` `meetingRequest`) is answered through its
-  event: `POST /me/events/{id}/accept`, `tentativelyAccept`, `decline`, with a proposed new time where
-  the organiser allows it.
-- "You are free then" comes from `GET /me/calendarView` over the meeting's time.
-- The next-meeting card and today's agenda read `calendarView` for today, refreshed with the mail
-  poll. Read-only; the full calendar is phase 2.
+**Reading and meetings in the Graph client** (`crates/graph`: `bodies.rs`, `attachments.rs`,
+`meetings.rs`, `calendar.rs`, `recurrence.rs`; 2026-12-22). Checked that day against Microsoft's pages
+and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and have not run yet.
+- *A message's body* (`message_body`): `GET /me/messages/{id}?$select=body,replyTo,bccRecipients,
+  hasAttachments,webLink,lastModifiedDateTime,internetMessageHeaders`. Graph gives HTML also for mail
+  written as plain text, which would lose the design's plain text with its quoted lines. So when the
+  message's own `Content-Type` header is `text/plain`, the body is asked for once more with
+  `Prefer: outlook.body-content-type="text"`. A plain text with attachments is `multipart/mixed` and stays
+  Graph's HTML. Nothing else of the headers is kept: the approved boards show neither List-Unsubscribe
+  nor authentication results. `outlook.allow-unsafe-html` is never sent, and the body is untrusted all
+  the same (§7).
+- *Attachments* (`attachments`): always with a `$select`, because without one the list carries every
+  file whole in base64. `contentId`, by which the body names its pictures, belongs to the derived
+  `fileAttachment` and is selected as `microsoft.graph.fileAttachment/contentId`: OData's form, which
+  Microsoft's pages do not show, so the live test checks it. `hasAttachments` leaves inline
+  attachments out: ask for the list also when the body has `cid:` parts. A file shared as a link
+  (`referenceAttachment`) has no content (`405`) and v1.0 does not give its address; the way to it is
+  the message's `webLink`, in Outlook on the web.
+- *Content* (`download_attachment`, `download_message` for ".eml" and "View source"): `/$value`, written to
+  the caller's writer as it arrives, never whole in memory, with progress and a limit on what comes out
+  of the compression. Dropping the future cancels it and closes the connection. There is no resuming:
+  Microsoft documents no ranges for it, so a broken download starts over in an empty file. The time limit
+  of a request applies to the start and to each wait, not to the whole. At most half of the
+  mailbox's four requests are downloads, so "Save all" never holds up the message opened next.
+- *Names.* An attachment has the name its sender wrote (`name`, cleaned, only to show) and
+  `file_name()`, a `SafeFileName`, the only one to save under. It is in `my-mail-model`, because saving a
+  message and every later provider need the same: one component, never hidden or an option, no invisible
+  characters, no character or device name FAT and NTFS refuse (a USB stick is read elsewhere), at most
+  200 bytes with the extension kept. An attached item gets `.eml`, `.ics` or `.vcf`.
+- *An attached message* (`attached_item`) is read in place through
+  `$expand=microsoft.graph.itemattachment/item`; meetings and contacts are opened as files.
+- *A meeting message* (`meeting_message`): `GET /me/messages/{id}?$expand=microsoft.graph.eventMessage/event`,
+  as Microsoft shows it and without `$select`: no page documents selecting a derived type's properties
+  here, and a refused request would cost the invitation its buttons. The event in the calendar is the
+  truth, since it follows later updates; the message's own time and place are used when the event is
+  gone. `MeetingMessage::state` says what the card can offer: `Open` (answer it, or change the answer),
+  `Cancelled` ("Remove from calendar", `remove_event`), `OutOfDate` (a newer invitation replaced it),
+  `NotInCalendar`, `Own`, `Notice` (somebody's answer, with the time they propose). An event that cannot
+  be read is an error, never "not in the calendar".
+- *Answers* (`answer_meeting`): `POST /me/events/{id}/accept`, `/tentativelyAccept` or `/decline`. Another time
+  goes only with a maybe or a no, and with it or a comment the organiser is always told, as Microsoft
+  refuses the rest. An answer that sends a mail is never repeated when its outcome is not known
+  (`OutcomeUnknown`): read the event first (`event`), whose `response` tells. Removing a meeting the user
+  organises would send everybody a cancellation: `remove_event` takes the event and refuses that.
+- *The calendar* (`calendar_view`): `GET /me/calendarView` with `$top=100`, every page, in UTC; the default calendar
+  only. An event that cannot be read fails the whole answer, because leaving it out would make the
+  user look free. `conflicts` finds what takes the user's time: not what is cancelled, declined, shown as
+  free or "working elsewhere", nor the invitation itself, which stands in the calendar as tentative
+  while unanswered. What is certain comes before what is tentative. `next_meeting` picks the meeting
+  going on until it ends, or the first to come; `upcoming_meeting` is the first still to start, so that a
+  long one hides nothing. Both leave out what does not take the user's time. Refreshed with the mail poll; the full calendar is phase 2.
+- *Times.* A meeting is a span of moments, or, when it lasts all day, dates: the same dates in every
+  zone. When a day starts where the user is, the caller says (`midnight`), as this crate knows no
+  time zones. The zone the organiser made it in is kept as Microsoft names it. How a meeting repeats is
+  data (`Recurrence`), and the interface puts it into words.
+- *A connection that breaks* in the middle of an answer is a network error (offline). reqwest calls it
+  a failure to decode, since it decompresses as it reads; hyper's error underneath tells the two apart.
+- *Fuzzing*: the target `reading` runs every parser above on any JSON.
 
 **Sending**
 - Drafts are real server drafts (`POST /me/messages`, then `PATCH`), so they appear in Outlook on the

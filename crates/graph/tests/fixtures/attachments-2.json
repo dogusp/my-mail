@@ -1,0 +1,20 @@
+{
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.itemAttachment",
+      "id": "AAkALgAAFAKEmessage0001AAABEgAQAFAKEitem0001=",
+      "name": "Reminder: bring the plans",
+      "contentType": null,
+      "size": 32005,
+      "isInline": false
+    },
+    {
+      "@odata.type": "#microsoft.graph.referenceAttachment",
+      "id": "AAkALgAAFAKEmessage0001AAABEgAQAFAKElink0001=",
+      "name": "budget-2027.xlsx",
+      "contentType": null,
+      "size": 382,
+      "isInline": false
+    }
+  ]
+}

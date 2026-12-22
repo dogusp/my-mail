@@ -1,0 +1,30 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/calendarView(subject,start,end)",
+  "value": [
+    {
+      "@odata.etag": "W/\"FAKEetag0006\"",
+      "id": "AAkALgAAFAKEevent0002AAA=",
+      "iCalUId": "040000008200E00074C5B7101A82E008FAKE0002",
+      "originalStartTimeZone": "W. Europe Standard Time",
+      "subject": "Platform stand-up",
+      "isAllDay": false,
+      "isCancelled": false,
+      "isOrganizer": false,
+      "responseRequested": true,
+      "allowNewTimeProposals": true,
+      "seriesMasterId": "AAkALgAAFAKEseries0001AAA=",
+      "showAs": "busy",
+      "type": "occurrence",
+      "webLink": "https://outlook.office365.com/owa/?itemid=AAkALgAAFAKEevent0002AAA%3D&exvsurl=1&path=/calendar/item",
+      "onlineMeetingUrl": null,
+      "recurrence": null,
+      "responseStatus": { "response": "accepted", "time": "2026-12-01T10:37:00Z" },
+      "start": { "dateTime": "2026-12-17T13:30:00.0000000", "timeZone": "UTC" },
+      "end": { "dateTime": "2026-12-17T13:45:00.0000000", "timeZone": "UTC" },
+      "location": { "displayName": "", "locationType": "default", "uniqueIdType": "unknown" },
+      "organizer": { "emailAddress": { "name": "Jonas Weber", "address": "jonas@example.com" } },
+      "onlineMeeting": { "joinUrl": "https://teams.example.com/l/meetup-join/FAKE2" }
+    }
+  ],
+  "@odata.nextLink": "{{base}}/me/calendarView?startDateTime=2026-12-17T00%3a00%3a00Z&endDateTime=2026-12-18T00%3a00%3a00Z&$top=100&$skip=100"
+}

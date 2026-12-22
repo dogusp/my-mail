@@ -1,0 +1,27 @@
+{
+  "value": [
+    {
+      "id": "AAkALgAAFAKEevent0003AAA=",
+      "iCalUId": "040000008200E00074C5B7101A82E008FAKE0003",
+      "originalStartTimeZone": "UTC",
+      "subject": "Company day",
+      "isAllDay": true,
+      "isCancelled": false,
+      "isOrganizer": true,
+      "responseRequested": true,
+      "allowNewTimeProposals": true,
+      "seriesMasterId": null,
+      "showAs": "free",
+      "type": "singleInstance",
+      "webLink": null,
+      "onlineMeetingUrl": null,
+      "onlineMeeting": null,
+      "recurrence": null,
+      "responseStatus": { "response": "organizer", "time": "0001-01-01T00:00:00Z" },
+      "start": { "dateTime": "2026-12-17T00:00:00.0000000", "timeZone": "UTC" },
+      "end": { "dateTime": "2026-12-18T00:00:00.0000000", "timeZone": "UTC" },
+      "location": { "displayName": "Head office", "locationType": "default", "uniqueIdType": "unknown" },
+      "organizer": { "emailAddress": { "name": "Alex Doe", "address": "alex@example.com" } }
+    }
+  ]
+}

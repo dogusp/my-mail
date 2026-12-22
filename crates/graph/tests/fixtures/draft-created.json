@@ -1,0 +1,38 @@
+{
+  "@odata.context": "{{base}}/$metadata#users('00000000-0000-4000-8000-00000000000a')/messages/$entity",
+  "@odata.etag": "W/\"CQAAABYAAAFAKE\"",
+  "id": "AAkALgAAFAKE-draft=",
+  "createdDateTime": "2026-12-22T09:00:00Z",
+  "lastModifiedDateTime": "2026-12-22T09:00:01Z",
+  "changeKey": "CQAAABYAAAFAKE",
+  "categories": [],
+  "receivedDateTime": "2026-12-22T09:00:01Z",
+  "sentDateTime": "2026-12-22T09:00:01Z",
+  "hasAttachments": false,
+  "internetMessageId": "<FAKE0001@FAKE0001.eurprd01.prod.outlook.example>",
+  "subject": "Lunch on Friday",
+  "bodyPreview": "One o'clock?",
+  "importance": "normal",
+  "parentFolderId": "AAMkAGFAKE-drafts=",
+  "conversationId": "AAQkAGFAKE-conversation=",
+  "conversationIndex": "AQHTFAKE==",
+  "isDeliveryReceiptRequested": false,
+  "isReadReceiptRequested": false,
+  "isRead": true,
+  "isDraft": true,
+  "webLink": "https://outlook.example.com/owa/?ItemID=AAkALgAAFAKE",
+  "inferenceClassification": "focused",
+  "body": {
+    "contentType": "html",
+    "content": "<html>\r\n<head>\r\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\r\n</head>\r\n<body>\r\n<p>One o'clock?</p>\r\n</body>\r\n</html>\r\n"
+  },
+  "toRecipients": [
+    { "emailAddress": { "name": "Alex Example", "address": "alex@example.com" } }
+  ],
+  "ccRecipients": [],
+  "bccRecipients": [
+    { "emailAddress": { "name": "Sam Example", "address": "sam@example.com" } }
+  ],
+  "replyTo": [],
+  "flag": { "flagStatus": "notFlagged" }
+}

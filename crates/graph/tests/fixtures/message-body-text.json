@@ -1,0 +1,6 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/messages(body)/$entity",
+  "@odata.etag": "W/\"CQAAABYAAAAFAKEetag0002\"",
+  "id": "AAkALgAAFAKEmessage0002AAA=",
+  "body": { "contentType": "text", "content": "Hi,\r\n> Shall we?\r\nYes.\r\n" }
+}

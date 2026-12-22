@@ -1,0 +1,10 @@
+{
+  "@odata.context": "{{base}}/$metadata#users('00000000-0000-4000-8000-00000000000a')/mailFolders/$entity",
+  "id": "AAMkAGFAKE-folder=",
+  "displayName": "{{name}}",
+  "parentFolderId": "AAMkAGFAKE-parent=",
+  "childFolderCount": 0,
+  "unreadItemCount": 0,
+  "totalItemCount": 0,
+  "isHidden": false
+}
