@@ -34,6 +34,7 @@ use my_mail_graph::{
     GraphClient, GraphConfig, ItemKind, MessageChange, MessageDelta, MessageField, MessageId,
     MessageRecord, MessageWindow, PageNext, WellKnownFolder, WellKnownFolders,
 };
+use my_mail_model::Timestamp;
 use serde_json::{Value, json};
 
 const PREFIX: &str = "my-mail live test";
@@ -128,13 +129,28 @@ impl Raw {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(serde_json::to_vec(&body).unwrap());
         }
-        let response = request.send().await.unwrap();
+        // The address holds ids of the mailbox: a panic must not print it.
+        let response = request
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .unwrap();
         let status = response.status();
-        let bytes = response.bytes().await.unwrap();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .unwrap();
         assert!(
             status.is_success(),
             "{method} {}: HTTP {status}",
-            path.split('?').next().unwrap_or_default()
+            path.split('?')
+                .next()
+                .unwrap_or_default()
+                .split('/')
+                .map(|part| if part.len() > 32 { "{id}" } else { part })
+                .collect::<Vec<_>>()
+                .join("/")
         );
         if bytes.is_empty() {
             Value::Null
@@ -159,19 +175,29 @@ impl Raw {
         self.call(reqwest::Method::DELETE, path, None).await;
     }
 
-    /// Deletes the test folders a crashed run left under the Inbox.
-    async fn delete_leftover_folders(&self) {
-        let children = self
-            .get("/me/mailFolders/inbox/childFolders?includeHiddenFolders=true&$select=id,displayName&$top=250")
+    /// Deletes a folder and what is in it for good, wherever it is now.
+    async fn delete_folder_for_good(&self, id: &str) {
+        self.post(&format!("/me/mailFolders/{id}/permanentDelete"), json!({}))
             .await;
-        for folder in children["value"].as_array().unwrap() {
-            if folder["displayName"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with(PREFIX)
-            {
-                let id = folder["id"].as_str().unwrap();
-                self.delete(&format!("/me/mailFolders/{id}")).await;
+    }
+
+    /// Deletes the test folders a crashed run left, under the Inbox or already in Deleted Items.
+    async fn delete_leftover_folders(&self) {
+        for place in ["inbox", "deleteditems"] {
+            let children = self
+                .get(&format!(
+                    "/me/mailFolders/{place}/childFolders?includeHiddenFolders=true&$select=id,displayName&$top=250"
+                ))
+                .await;
+            for folder in children["value"].as_array().unwrap() {
+                if folder["displayName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with(PREFIX)
+                {
+                    self.delete_folder_for_good(folder["id"].as_str().unwrap())
+                        .await;
+                }
             }
         }
     }
@@ -349,13 +375,28 @@ async fn folders(slot: LiveTestSlot) {
         None => eprintln!("{slot}: the folder delta leaves hidden folders out"),
     }
 
-    // Deleting the parent removes it and what is under it.
+    // Microsoft does not say whether `DELETE` removes a folder or moves it to Deleted Items:
+    // either way it leaves the Inbox.
     raw.delete(&format!("/me/mailFolders/{}", parent_id.as_str()))
         .await;
     folder_rounds_until(&graph, &mut folders, &mut link, |folders| {
-        !folders.contains_key(&parent_id)
+        folders
+            .get(&parent_id)
+            .is_none_or(|record| record.parent_id.as_ref() != Some(&inbox))
     })
     .await;
+    if folders.contains_key(&parent_id) {
+        eprintln!("{slot}: a deleted folder moves to Deleted Items");
+        raw.delete_folder_for_good(parent_id.as_str()).await;
+        folder_rounds_until(&graph, &mut folders, &mut link, |folders| {
+            !folders.contains_key(&parent_id)
+        })
+        .await;
+    } else {
+        eprintln!("{slot}: a deleted folder is reported removed");
+        // Whatever Deleted Items still holds of it.
+        raw.delete_leftover_folders().await;
+    }
     if folders.contains_key(&child_id) {
         eprintln!(
             "{slot}: the child of a deleted folder was not reported removed in the same round"
@@ -448,6 +489,36 @@ async fn inbox_page(slot: LiveTestSlot, graph: &GraphClient<Live>, inbox: &Folde
         "{slot}: {} messages on the Inbox's first page",
         page.changes.len()
     );
+    // What Graph calls an invitation can only be seen on a real one: the app's permissions do
+    // not include sending meetings, so the test reports the kinds the page happens to hold.
+    let meetings = page
+        .changes
+        .iter()
+        .filter(|change| {
+            matches!(change, MessageChange::Upsert(record) if record.kind != ItemKind::Message)
+        })
+        .count();
+    eprintln!("{slot}: {meetings} of them are invitations or answers to one");
+}
+
+/// Reads rounds of a folder from `link` until `done` holds, for at most a minute.
+async fn message_rounds_until(
+    slot: LiveTestSlot,
+    graph: &GraphClient<Live>,
+    messages: &mut HashMap<MessageId, MessageRecord>,
+    link: &mut DeltaLink<MessageChange>,
+    what: &str,
+    done: impl Fn(&HashMap<MessageId, MessageRecord>) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done(messages) {
+        assert!(
+            Instant::now() < deadline,
+            "{slot}: {what} never reached the delta"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        *link = message_round(graph, MessageDelta::Resume(link), messages).await;
+    }
 }
 
 /// Messages: a first page of the Inbox, then a draft made by the test through a first round,
@@ -458,11 +529,16 @@ async fn messages(slot: LiveTestSlot) {
     raw.delete_leftover_drafts().await;
     let graph = client(&tokens, 10);
     let known = graph
-        .well_known_folders(&[WellKnownFolder::Inbox, WellKnownFolder::Drafts])
+        .well_known_folders(&[
+            WellKnownFolder::Inbox,
+            WellKnownFolder::Drafts,
+            WellKnownFolder::DeletedItems,
+        ])
         .await
         .unwrap();
     let inbox = known.get(WellKnownFolder::Inbox).unwrap().clone();
     let drafts = known.get(WellKnownFolder::Drafts).unwrap().clone();
+    let deleted = known.get(WellKnownFolder::DeletedItems).unwrap().clone();
 
     inbox_page(slot, &graph, &inbox).await;
 
@@ -489,15 +565,10 @@ async fn messages(slot: LiveTestSlot) {
         &mut messages,
     )
     .await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !messages.contains_key(&draft_id) {
-        assert!(
-            Instant::now() < deadline,
-            "{slot}: the draft never reached the delta"
-        );
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        link = message_round(&graph, MessageDelta::Resume(&link), &mut messages).await;
-    }
+    message_rounds_until(slot, &graph, &mut messages, &mut link, "the draft", |all| {
+        all.contains_key(&draft_id)
+    })
+    .await;
     let record = &messages[&draft_id];
     assert!(record.is_draft);
     assert_eq!(record.subject, subject);
@@ -507,44 +578,26 @@ async fn messages(slot: LiveTestSlot) {
     assert_eq!(record.to[0].address, "nobody@example.com");
     assert_eq!(record.sent_at, None);
 
+    window(slot, &graph, &drafts, &draft_id, record).await;
+
     // A change made elsewhere arrives in the next round.
     raw.patch(
         &format!("/me/messages/{}", draft_id.as_str()),
         json!({ "flag": { "flagStatus": "flagged" } }),
     )
     .await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        link = message_round(&graph, MessageDelta::Resume(&link), &mut messages).await;
-        if messages[&draft_id].flag == FlagStatus::Flagged {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{slot}: the flag never reached the delta"
-        );
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
+    message_rounds_until(slot, &graph, &mut messages, &mut link, "the flag", |all| {
+        all[&draft_id].flag == FlagStatus::Flagged
+    })
+    .await;
 
-    // Deleted: it leaves the folder.
-    raw.delete(&format!("/me/messages/{}", draft_id.as_str()))
-        .await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        link = message_round(&graph, MessageDelta::Resume(&link), &mut messages).await;
-        if !messages.contains_key(&draft_id) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{slot}: the removal never reached the delta"
-        );
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
-    // Deleting moved it to Deleted Items with the same (immutable) id: delete it for good.
-    raw.post(
-        &format!("/me/messages/{}/permanentDelete", draft_id.as_str()),
-        json!({}),
+    move_and_delete(
+        slot,
+        &raw,
+        &graph,
+        &deleted,
+        &draft_id,
+        (&mut messages, &mut link),
     )
     .await;
 
@@ -556,6 +609,112 @@ async fn messages(slot: LiveTestSlot) {
         .unwrap_err();
     eprintln!("{slot}: an invalid message delta link: {error}");
     assert_eq!(error.kind(), ErrorKind::DeltaExpired, "{slot}: {error}");
+}
+
+/// Moves the draft to Deleted Items and then deletes it for good, following it through both
+/// folders' deltas. `from` is what is stored of the folder it leaves, and its delta link.
+async fn move_and_delete(
+    slot: LiveTestSlot,
+    raw: &Raw,
+    graph: &GraphClient<Live>,
+    deleted: &FolderId,
+    draft_id: &MessageId,
+    from: (
+        &mut HashMap<MessageId, MessageRecord>,
+        &mut DeltaLink<MessageChange>,
+    ),
+) {
+    let (messages, link) = from;
+    // The folder it goes to, read before the move.
+    let mut in_deleted = HashMap::new();
+    let mut deleted_link = message_round(
+        graph,
+        MessageDelta::Start {
+            folder: deleted,
+            window: MessageWindow::All,
+        },
+        &mut in_deleted,
+    )
+    .await;
+
+    // Moved: the ids are immutable, so the move answers with the same id, and the message
+    // leaves one folder's delta and enters the other's under it.
+    let moved = raw
+        .post(
+            &format!("/me/messages/{}/move", draft_id.as_str()),
+            json!({ "destinationId": "deleteditems" }),
+        )
+        .await;
+    assert_eq!(
+        moved["id"].as_str(),
+        Some(draft_id.as_str()),
+        "{slot}: the id changed with the folder"
+    );
+    message_rounds_until(slot, graph, messages, link, "the move out", |all| {
+        !all.contains_key(draft_id)
+    })
+    .await;
+    message_rounds_until(
+        slot,
+        graph,
+        &mut in_deleted,
+        &mut deleted_link,
+        "the move in",
+        |all| all.contains_key(draft_id),
+    )
+    .await;
+    let arrived = &in_deleted[draft_id];
+    assert!(arrived.fields.is_complete(), "{slot}: {arrived:?}");
+    assert_eq!(arrived.folder_id.as_ref(), Some(deleted));
+    let fetched = graph.fetch_message(draft_id).await.unwrap().unwrap();
+    assert_eq!(fetched.folder_id.as_ref(), Some(deleted));
+
+    // Deleted for good: it leaves the folder, and cannot be fetched any more.
+    raw.post(
+        &format!("/me/messages/{}/permanentDelete", draft_id.as_str()),
+        json!({}),
+    )
+    .await;
+    message_rounds_until(
+        slot,
+        graph,
+        &mut in_deleted,
+        &mut deleted_link,
+        "the removal",
+        |all| !all.contains_key(draft_id),
+    )
+    .await;
+}
+
+/// A round of a time window (`$filter`, `$orderby` and `$select` together): it holds the draft
+/// when the window begins at its time, and not when it begins a day later.
+async fn window(
+    slot: LiveTestSlot,
+    graph: &GraphClient<Live>,
+    folder: &FolderId,
+    draft: &MessageId,
+    record: &MessageRecord,
+) {
+    let received = record.received_at.unwrap();
+    for (since, expected) in [
+        (received, true),
+        (
+            Timestamp::from_unix_millis(received.unix_millis() + 86_400_000),
+            false,
+        ),
+    ] {
+        let mut found = HashMap::new();
+        message_round(
+            graph,
+            MessageDelta::Start {
+                folder,
+                window: MessageWindow::ReceivedSince(since),
+            },
+            &mut found,
+        )
+        .await;
+        assert_eq!(found.contains_key(draft), expected, "{slot}: the window");
+    }
 }
 
 #[tokio::test]

@@ -5,8 +5,9 @@
 //! A folder is found again by its server id within its account, so it keeps its [`FolderId`]
 //! however often the server sends it; a removed folder takes its subfolders (the server does not
 //! promise to report them) and its messages with it (`ON DELETE CASCADE`). A page's removals are
-//! applied after its upserts, so a subfolder the page moves out of a removed folder stays. Each role but `regular` belongs to one folder per account: a folder given a role
-//! another folder holds takes it over, and the other becomes a regular folder.
+//! applied after its upserts, so a subfolder the page moves out of a removed folder stays. Each
+//! role but `regular` belongs to one folder per account: a folder given a role another folder
+//! holds takes it over, and the other becomes a regular folder.
 
 use std::path::Path;
 

@@ -269,8 +269,9 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   `Session` implements it, and so will the core's token service (its `TokenError` maps onto
   `TokenProblem`: sign in again, offline, other). A `401` follows auth's contract: reject the token,
   take a new one, send once more, report a second refusal (`ErrorKind::SignInAgain`). A
-  Conditional Access claims challenge (`401` with `insufficient_claims`) ends there too: answering
-  it needs an interactive sign-in, which is the user's "Sign in again".
+  Conditional Access claims challenge (`401` with `insufficient_claims`) is reported at once,
+  without spending a refresh: answering it needs an interactive sign-in, which is the user's "Sign
+  in again". The error keeps the challenge's `claims`, for that sign-in to send.
 - *HTTP* as auth does it: `reqwest` with rustls and the platform's verifier, HTTPS only (plain
   `http` to a loopback address exists only behind the `test-endpoints` feature, for the tests'
   fake Graph), no redirects at all, gzip asked for (Microsoft's SDKs do; a first sync of a large
@@ -281,15 +282,21 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   times. With `Retry-After` the client waits exactly that (plus up to a tenth, at most 1 s, of
   jitter) and never less; without it, an exponential back-off from 1 s with equal jitter, at most
   60 s. A `Retry-After` longer than 60 s is not waited out in place: the call ends with
-  `ErrorKind::Throttled` and the wait, so the sync engine schedules the folder for later instead of
+  `ErrorKind::Throttled` (`ServiceUnavailable` for a `503`) and the wait, and until it has passed
+  every other call for the mailbox ends at once with `MailboxPaused` and what is left of it,
+  without sending anything, so the sync engine schedules the folder for later instead of
   holding a task for minutes (DESIGN §3.1's "Microsoft is slow to answer · trying again in 1
   min"). At most **4 requests** are in flight per mailbox (Outlook's documented limit of four
   concurrent requests per app and mailbox), and a throttled answer pauses every request of that
   mailbox until its `Retry-After` has passed, because Microsoft keeps counting a throttled
-  client's requests. Network failures are not retried: "offline" is said at once.
+  client's requests. Network failures are not retried: "offline" is said at once. Only a connection that could
+  not be made or broke is "offline"; no answer in time is "service unavailable", and a refused
+  certificate or an unreadable answer is "other", with its details. The address is taken off every
+  such error, because it holds folder ids and delta tokens.
 - *Errors* are typed and sorted by what the sync engine does (`ErrorKind`): sign in again,
   offline, throttled, service unavailable, **delta expired** (start the round again), not found
-  (the folder is gone), access denied, quota exceeded, other. Graph's codes decide before the
+  (the folder is gone), access denied, quota exceeded, mailbox unavailable (the account has no
+  mailbox Graph can reach: `MailboxNotEnabledForRESTAPI`), other. Graph's codes decide before the
   status, the most detailed one included: `syncStateNotFound`, `resyncRequired` (Graph) and
   `ErrorInvalidSyncStateData` (Exchange) and a `410 Gone` on a delta request (Microsoft's
   "synchronization reset") are "delta expired"; `itemNotFound`, `ErrorItemNotFound`,
@@ -299,7 +306,7 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   to be short identifiers), the request id and the date, which `Display` shows for "Details".
 - *Folders*: `GET /me/mailFolders/delta?$select=displayName,parentFolderId,childFolderCount,
   unreadItemCount,totalItemCount,isHidden` with `Prefer: odata.maxpagesize=100`, read to its end by
-  `folder_round` (at most 10 000 pages; a page that repeats its link is an error). Microsoft
+  `folder_round` (at most 2 000 pages and 100 000 changes; a link that comes back is an error). Microsoft
   documents the delta as the folders "added, deleted, or removed from the user's mailbox", while
   listing `/me/mailFolders` "doesn't return all mail folders in a mailbox, only the child folders of
   the root folder": the round is taken as the whole tree, flattened, and the tree is built from
@@ -345,18 +352,23 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
 - *Records* are the crate's own (`FolderRecord`, `MessageRecord`), not my-mail-model's; the sync
   engine maps them. Microsoft says an updated item comes "with at least the updated properties", so
   every record says which fields the answer carried (`FolderFields`, `MessageFields`), a field left
-  out keeps the stored value, and a JSON `null` is a value (no sender, no subject). A value of the
+  out keeps the stored value, and a JSON `null` is a value (no sender, no subject). An update that
+  does not carry every field, for an id that is not stored, is never inserted: the sync engine
+  fetches the item whole (`fetch_folder`, `fetch_message`) or skips it. Nor does Microsoft promise
+  a removal for each folder under a deleted one: the sync engine removes the descendants itself. A value of the
   wrong form is left out rather than guessed (Microsoft's own example writes `"isRead": "true"`,
   which is read); an item without a usable id fails the page. Text is untrusted: subjects,
   previews, names, categories and folder names are cut to length (1024, 1024, 256, 255 and 512
   characters; at most 256 categories, addresses at most 512 bytes), lose
   control characters (one line) and Unicode's bidirectional controls, and keep other invisible
-  characters (emoji and Persian need the joiners). Addresses are kept as sent, without control
-  characters, for my-mail-model's `EmailAddress` to check. Ids are visible ASCII of at most 1024
+  characters (emoji and Persian need the joiners). Addresses are kept as sent, for my-mail-model's
+  `EmailAddress` to check; one with control, bidirectional or other invisible characters is dropped.
+  A message keeps at most 1 000 To and 1 000 Cc recipients, and a page with over ten times the items
+  asked for (at least 1 000) is refused. Ids are visible ASCII of at most 1024
   bytes. `Debug` prints ids, states and times, never a subject, a preview, a name, an address or a
   category. Answers are read up to 32 MiB (64 KiB for errors).
-- *Fuzzing*: the delta page and item parsers, the error answer, `Retry-After` and the date parser
-  have cargo-fuzz targets in `crates/graph/fuzz`, outside the workspace.
+- *Fuzzing*: the delta page and item parsers, the error answer, `Retry-After`, the
+  claims challenge, the link check and the date parser have cargo-fuzz targets in `crates/graph/fuzz`, outside the workspace.
 - Changes made here go out as Graph calls (`PATCH` for read/flag/categories, `POST …/move`,
   `DELETE` only for already-deleted items) and are grouped with `$batch` (at most 20 per batch).
 - **Throttling** is normal, not an error: `429` and `503` carry `Retry-After`, which the client obeys.
