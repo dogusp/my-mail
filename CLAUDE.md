@@ -57,8 +57,14 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Tests always run.** Unit, integration (recorded fixtures), property, fuzz and QML tests, live
   tests against the test accounts, and running the app on Linux. Before every commit:
   `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`, plus the live tests when the change touches a provider. The `testing`
+  the tests of what changed (next rule), plus the live tests when the change touches a provider. The `testing`
   skill has the details. Report real results only.
+- **Test what changed, once** (the owner's rule, 2026-12-22). While working and before a commit, run only
+  the tests of the crates, controls and views that changed (`cargo test -p <crate>`, a filter, or
+  one QML file), once. Never the whole workspace, never the same green tests again "to be sure", no
+  long fuzz runs or benchmarks for a change that does not touch them. CI runs the whole suite on
+  every push and is the safety net; a red CI is fixed first. A test that fails now and then is
+  repeated only to find out why. This goes into every agent's brief.
 - **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
   `.claude/agents/` in parallel: `rust-core`, `provider-api` for the core, `qml-ui` for the
   interface after `ux-designer` has decided how it works, `test-engineer` after every change,
