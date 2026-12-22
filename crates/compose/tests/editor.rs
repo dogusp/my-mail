@@ -4,12 +4,16 @@
 // Test helpers outside `#[test]` functions fail by panicking, like the tests themselves.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use my_mail_compose::{Fragment, MAX_EDITOR_BYTES, PictureSource, TextTooLong};
+use my_mail_compose::{Fragment, MAX_EDITOR_BYTES, PictureSource, SavedBody, TextTooLong};
 use my_mail_sanitize::{Policy, sanitize};
 use proptest::prelude::*;
+
+/// The signature of a PNG file as a picture inside the HTML.
+const DATA: &str = "data:image/png;base64,iVBORw0KGgo=";
 
 fn corpus(kind: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -167,7 +171,7 @@ fn pasted_html_is_reduced_to_what_the_editor_has() {
     assert_eq!(
         converted.fragment.html(),
         "<p style=\"margin:12px 0\"><b>Title</b></p>\
-         <p style=\"margin:12px 0\"><span style=\"color:#c01c28\">red </span>dark</p>\
+         <p style=\"margin:12px 0\">red dark</p>\
          <ul style=\"margin-top:0;margin-bottom:0\"><li><p style=\"margin:12px 0\">a</p></li></ul>\
          <div>one <b>cell</b></div>"
     );
@@ -185,6 +189,111 @@ fn a_draft_from_another_program_keeps_its_pictures_on_the_web() {
     assert_survives_sanitising(&fragment);
     let loaded = fragment.for_editor(name);
     assert!(loaded.contains("https://example.com/a.png") && loaded.contains("image://compose/b c"));
+}
+
+/// A draft as Outlook for Windows writes it.
+const OUTLOOK: &str = "<html><head><style>\
+     p.MsoNormal, li.MsoNormal{margin:0cm;margin-bottom:.0001pt;font-size:11.0pt;font-family:\"Calibri\",sans-serif}\
+     span.EmailStyle17{color:windowtext} .red{color:red} .red.blue{color:blue} #big{font-size:20pt}\
+     .hidden{display:none!important} div.WordSection1 .deep{font-weight:bold}\
+     @media print{p{display:none}} p.MsoNormal{color:black}</style></head>\
+     <body lang=EN-GB><div class=WordSection1><p class=MsoNormal>one</p>\
+     <p class=MsoNormal><span class=EmailStyle17>two</span> <span class=red>three</span></p>\
+     <p class=MsoNormal><span class='red blue' id=big>four</span><i class=deep>five</i></p>\
+     <div class=hidden style='display:block'>HIDDEN</div></div></body></html>";
+
+#[test]
+fn a_draft_from_outlook_looks_the_same_without_its_style_sheet() {
+    let expected = "<div>one</div><div>two <span style=\"color:#ff0000\">three</span></div>\
+         <div><span style=\"font-size:20pt;color:#0000ff\">four</span><b><i>five</i></b></div>";
+    assert_eq!(Fragment::from_mail(OUTLOOK).fragment.html(), expected);
+    let written = SavedBody::read(OUTLOOK).written.fragment;
+    assert_eq!(written.html(), expected);
+    // Pasted, it has the structure only.
+    let pasted = Fragment::from_paste(OUTLOOK).fragment;
+    assert_eq!(pasted.text(), "one\ntwo three\nfourfive");
+    assert!(!pasted.html().contains("style"));
+}
+
+#[test]
+fn what_the_style_sheet_costs_has_a_limit() {
+    let mut rules = String::new();
+    for n in 0..15_000 {
+        write!(rules, ".a .b{n} .c{{color:red}}.a.c.d{n}{{color:red}}").unwrap();
+    }
+    let html = format!(
+        "<style>{rules}.c{{display:none}}</style>{}<p class='c'>hidden</p>",
+        "<p class='a c x'>x</p>".repeat(30_000)
+    );
+    let start = std::time::Instant::now();
+    assert!(Fragment::from_mail(&html).fragment.is_empty());
+    assert!(start.elapsed().as_secs() < 60);
+}
+
+#[test]
+fn preformatted_text_with_very_many_lines_is_cut() {
+    let html = |lines: usize| format!("<pre>{}</pre><p>end</p>", "a\n".repeat(lines));
+    let whole = Fragment::from_mail(&html(100_000));
+    assert!(!whole.is_cut && whole.fragment.text().ends_with("end"));
+    let long = Fragment::from_mail(&html(300_000));
+    assert!(long.is_cut && long.fragment.text().lines().count() < 201_000);
+}
+
+#[test]
+fn indentation_is_on_an_element_whose_margin_word_reads() {
+    let fragment = typed("<p style=\"margin:0; -qt-block-indent:2;\">x</p>");
+    assert_eq!(
+        fragment.html(),
+        "<p style=\"margin:0;margin-left:80px\">x</p>"
+    );
+}
+
+#[test]
+fn a_table_has_its_font_on_every_cell() {
+    let html = Fragment::from_mail("<table><tr><td>a<td>b</table>").fragment;
+    let font = "style=\"font-family:Arial,Helvetica,sans-serif;font-size:11pt\"";
+    assert_eq!(html.html().matches(font).count(), 2);
+    assert!(!html.for_editor(name).contains("Arial"));
+    assert_survives_sanitising(&html);
+}
+
+#[test]
+fn a_picture_gets_the_width_it_has() {
+    let fragment = Fragment::from_mail(
+        "<img src='cid:small'><img src='cid:photo'><img src='cid:unknown'><img src='cid:set' width=50>",
+    )
+    .fragment;
+    let sized = fragment.with_picture_widths(|picture| match picture {
+        PictureSource::Inline(id) if id == "small" => Some(100),
+        PictureSource::Inline(id) if id == "photo" => Some(4000),
+        PictureSource::Inline(id) if id == "set" => Some(300),
+        _ => None,
+    });
+    for width in ["width=\"100\"", "width=\"640\"", "width=\"50\""] {
+        assert!(sized.html().contains(width), "{width}: {}", sized.html());
+    }
+    assert_eq!(sized.html().matches(" width=").count(), 3);
+    assert_eq!(sized.pictures(), fragment.pictures());
+}
+
+#[test]
+fn a_picture_inside_the_html_becomes_a_part() {
+    let html = format!("<img src='{DATA}' alt=dot><img src='{DATA}'>");
+    let converted = Fragment::from_mail(&html);
+    assert_eq!(converted.pictures_left_out, 0);
+    let [picture] = converted.embedded.as_slice() else {
+        panic!("{converted:?}");
+    };
+    assert_eq!(picture.media_type, "image/png");
+    assert!(picture.bytes.starts_with(b"\x89PNG"));
+    let source = PictureSource::Inline(picture.content_id.clone());
+    assert_eq!(converted.fragment.pictures(), [source]);
+    assert!(!converted.fragment.html().contains("data:"));
+    assert_eq!(Fragment::from_paste(&html).embedded, []);
+    assert!(!format!("{picture:?}").contains(&picture.content_id));
+    let saved = SavedBody::read(&html);
+    assert_eq!(saved.embedded.len(), 1);
+    assert_eq!(saved.written.pictures_left_out, 0);
 }
 
 #[test]
@@ -215,6 +324,27 @@ fn loose_and_broken_html_is_read() {
         assert_eq!(fragment.text(), text, "{html}");
         assert_survives_sanitising(&fragment);
     }
+}
+
+#[test]
+fn the_setting_of_a_list_items_first_line_is_its_own() {
+    for html in [
+        "<ul><center>&</center><br>",
+        "<ul><li><center>a</center>b</li></ul>",
+        "<ul><li><div dir=rtl>a</div><div>b</div></li></ul>",
+        "<ol><li><p align=right style='margin:0'>a</p><ul><li>b</li></ul></li></ol>",
+    ] {
+        for fragment in [
+            Fragment::from_mail(html).fragment,
+            Fragment::from_paste(html).fragment,
+            typed(html),
+        ] {
+            assert_survives_sanitising(&fragment);
+        }
+    }
+    // Alone it stays on the item, so that the bullet goes with it.
+    let alone = Fragment::from_mail("<ul><li align=center>a</li></ul>").fragment;
+    assert!(alone.html().contains("<li align=\"center\">a</li>"));
 }
 
 #[test]

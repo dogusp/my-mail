@@ -3,12 +3,13 @@
 //! The grammar is RFC 5322's address list as people and programs really write it: names with and
 //! without quotes, comments, groups (`Team: a@example.com, b@example.com;`), and commas,
 //! semicolons, line breaks or only spaces between addresses. Nothing is dropped without a word:
-//! what is no address becomes an [invalid entry](crate::RecipientEntry::Invalid) with its text.
+//! what is no address becomes an [invalid entry](crate::RecipientEntry::Invalid) with its text, and
+//! a quotation mark or bracket that is never closed does not hide what is after it.
 
 use my_mail_model::{EmailAddress, is_default_ignorable};
 use percent_encoding::percent_decode_str;
 
-use crate::recipient::RecipientEntry;
+use crate::recipient::{Recipient, RecipientEntry};
 
 /// The longest text that is read, in bytes: more than any server's limit of recipients takes. The
 /// rest is left out, and [`AddressList::is_cut`] says so.
@@ -31,10 +32,12 @@ pub struct AddressList {
 ///   brackets or of a bare one. `Weber, Mara <mara@example.com>`, as Outlook copies it, is one
 ///   recipient when it is alone or semicolons separate the others; otherwise a comma always
 ///   separates.
-/// - The name of a group is left out and its members are kept; a header's name in front of a pasted
-///   line (`To:`) goes the same way, and so does `mailto:`.
-/// - Comments (`(at work)`) and invisible characters, which come along from web pages and other
-///   programs, are left out.
+/// - The name of a group in front of its first member is left out; a header's name in front of a
+///   pasted line (`To:`) goes the same way, and so does `mailto:`.
+/// - A comment is the name (`mara@example.com (Mara Weber)`), or goes to its end. The address can be
+///   in it (`Mara Weber (mara@example.com)`); a second address in one makes the entry invalid, since
+///   whoever it belongs to would be left out unseen.
+/// - Invisible characters, which come along from web pages and other programs, are left out.
 #[must_use]
 pub fn parse_address_list(text: &str) -> AddressList {
     let end = text.floor_char_boundary(MAX_ADDRESS_LIST_BYTES);
@@ -56,7 +59,10 @@ pub fn parse_address_list(text: &str) -> AddressList {
         {
             let name = format!("{}, {}", segment.name(), next.name());
             let whole = format!("{}, {}", segment.raw, next.raw);
+            let start = entries.len();
             entries.push(entry(&name, address, &whole));
+            let comments = [segment.comments.as_slice(), &next.comments].concat();
+            add_comments(&comments, &whole, start, &mut entries);
             index += 1;
             continue;
         }
@@ -74,7 +80,7 @@ pub fn parse_address_list(text: &str) -> AddressList {
 pub fn is_complete(text: &str) -> bool {
     let mut scanner = Scanner::default();
     for c in text.chars() {
-        scanner.step(c);
+        scanner.step(c, true);
     }
     !scanner.is_inside() && !text.trim().is_empty()
 }
@@ -98,6 +104,8 @@ struct Segment {
     quoted: String,
     /// What is in angle brackets.
     address: Option<String>,
+    /// What is in parentheses, without those around it and without empty ones.
+    comments: Vec<String>,
     end: End,
 }
 
@@ -107,7 +115,7 @@ impl Segment {
     }
 
     fn is_empty(&self) -> bool {
-        self.address.is_none() && self.quoted.trim().is_empty()
+        self.address.is_none() && self.quoted.trim().is_empty() && self.comments.is_empty()
     }
 }
 
@@ -115,9 +123,19 @@ impl Segment {
 #[derive(Debug, Default)]
 struct Scanner {
     in_quotes: bool,
-    in_angle: bool,
+    angle: Angle,
     comments: usize,
     escaped: bool,
+}
+
+/// Whether a character stands in angle brackets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Angle {
+    #[default]
+    Outside,
+    Inside,
+    /// In one that is never closed, which ends with the recipient.
+    Loose,
 }
 
 /// What a character is.
@@ -139,18 +157,26 @@ enum Part {
 }
 
 impl Scanner {
-    const fn is_inside(&self) -> bool {
-        self.in_quotes || self.in_angle || self.comments > 0
+    const fn is_in_angle(&self) -> bool {
+        !matches!(self.angle, Angle::Outside)
     }
 
-    fn step(&mut self, c: char) -> Part {
+    const fn is_inside(&self) -> bool {
+        self.in_quotes || self.is_in_angle() || self.comments > 0
+    }
+
+    /// Reads `c`. `is_closed` says for a sign that opens something whether it is closed later.
+    fn step(&mut self, c: char, is_closed: bool) -> Part {
+        if self.angle == Angle::Loose && (c == '<' || separator(c).is_some()) {
+            self.angle = Angle::Outside;
+        }
         let part = if self.in_quotes || self.comments > 0 {
             if self.in_quotes {
                 Part::Quoted
             } else {
                 Part::Comment
             }
-        } else if self.in_angle {
+        } else if self.is_in_angle() {
             Part::Angle
         } else {
             Part::Text
@@ -164,11 +190,11 @@ impl Scanner {
                 self.escaped = true;
                 if self.in_quotes { Part::Syntax } else { part }
             }
-            '"' if self.comments == 0 && !self.in_angle => {
+            '"' if self.comments == 0 && !self.is_in_angle() && (self.in_quotes || is_closed) => {
                 self.in_quotes = !self.in_quotes;
                 Part::Syntax
             }
-            '(' if !self.in_quotes && !self.in_angle => {
+            '(' if self.comments > 0 || part == Part::Text && is_closed => {
                 self.comments += 1;
                 Part::Comment
             }
@@ -177,11 +203,15 @@ impl Scanner {
                 Part::Comment
             }
             '<' if part == Part::Text => {
-                self.in_angle = true;
+                self.angle = if is_closed {
+                    Angle::Inside
+                } else {
+                    Angle::Loose
+                };
                 Part::AngleOpen
             }
             '>' if part == Part::Angle => {
-                self.in_angle = false;
+                self.angle = Angle::Outside;
                 Part::AngleClose
             }
             _ => part,
@@ -189,15 +219,62 @@ impl Scanner {
     }
 }
 
+/// What `c` ends when it separates recipients.
+const fn separator(c: char) -> Option<End> {
+    match c {
+        ',' | '，' | '、' => Some(End::Comma),
+        ';' | '；' => Some(End::Semicolon),
+        '\t' => Some(End::Other),
+        _ => None,
+    }
+}
+
+/// For every byte of `line` whether a quotation mark or bracket stands there that is closed.
+fn closed(line: &str) -> Vec<bool> {
+    let bytes = line.as_bytes();
+    let mut closed = vec![false; bytes.len()];
+    // Whether an odd number of backslashes is in front.
+    let mut escaped = vec![false; bytes.len()];
+    for index in 1..bytes.len() {
+        escaped[index] = bytes[index - 1] == b'\\' && !escaped[index - 1];
+    }
+    let mut open = Vec::new();
+    for (index, byte) in bytes.iter().enumerate().filter(|(i, _)| !escaped[*i]) {
+        match byte {
+            b'(' => open.push(index),
+            b')' => {
+                if let Some(start) = open.pop() {
+                    closed[start] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut quote_follows, mut end_follows) = (false, false);
+    for (index, byte) in bytes.iter().enumerate().rev() {
+        match byte {
+            b'"' => {
+                closed[index] = quote_follows;
+                quote_follows |= !escaped[index];
+            }
+            // `<a, B <b>`: the end is that of the second.
+            b'<' => closed[index] = std::mem::take(&mut end_follows),
+            b'>' => end_follows = true,
+            _ => {}
+        }
+    }
+    closed
+}
+
 /// Splits `text` at everything that separates recipients.
 fn split(text: &str) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut current = Current::default();
     for line in text.split(['\n', '\r']) {
-        // An unfinished quote, comment or bracket does not swallow the lines after it.
+        let closed = closed(line);
         let mut rest = line;
         while !rest.is_empty() {
-            rest = current.read(rest, &mut segments);
+            rest = current.read(rest, &closed[line.len() - rest.len()..], &mut segments);
         }
         current.finish(End::Other, &mut segments);
     }
@@ -211,46 +288,57 @@ struct Current {
     words: String,
     quoted: String,
     address: Option<String>,
+    comments: Vec<String>,
+    /// The name of a group in front (`Team:`).
+    group: String,
+    /// Whether there is an `@` in `quoted`.
+    has_at: bool,
+    /// Whether an address literal (`[IPv6:…]`) began, in which a colon is no group's.
+    in_literal: bool,
 }
 
 impl Current {
-    /// Reads up to the next separator and returns what is after it.
-    fn read<'a>(&mut self, text: &'a str, segments: &mut Vec<Segment>) -> &'a str {
+    /// Reads up to the next separator and returns what is after it. `closed` is about `text`.
+    fn read<'a>(&mut self, text: &'a str, closed: &[bool], segments: &mut Vec<Segment>) -> &'a str {
         let mut scanner = Scanner::default();
-        let mut angle = String::new();
-        let mut literal = false;
+        let (mut angle, mut comment) = (String::new(), String::new());
         for (index, c) in text.char_indices() {
             let after = &text[index + c.len_utf8()..];
-            let part = scanner.step(c);
+            let was_in_angle = scanner.is_in_angle();
+            let part = scanner.step(c, closed[index]);
+            if was_in_angle && !matches!(part, Part::Angle | Part::AngleClose) {
+                // `Mara <mara@example.com` without its end.
+                self.address = Some(std::mem::take(&mut angle));
+            }
             if part == Part::Text {
-                let end = match c {
-                    ',' | '，' | '、' => Some(End::Comma),
-                    ';' | '；' => Some(End::Semicolon),
-                    '\t' => Some(End::Other),
-                    _ => None,
-                };
-                if let Some(end) = end {
+                if let Some(end) = separator(c) {
                     self.finish(end, segments);
                     return after;
                 }
-                if c == ':' && self.address.is_none() && !self.quoted.contains('@') && !literal {
+                let is_group = self.address.is_none() && !self.has_at && !self.in_literal;
+                if c == ':' && is_group && !after.starts_with("//") {
                     // `Team:`, `To:` or `mailto:`.
-                    let is_mailto = self.words.trim().eq_ignore_ascii_case("mailto");
-                    *self = Self::default();
-                    if is_mailto {
+                    if self.words.trim().eq_ignore_ascii_case("mailto") {
+                        *self = Self::default();
                         return self.mailto(after, segments);
                     }
+                    let group = std::mem::take(&mut self.group) + &self.raw + ":";
+                    *self = Self {
+                        group,
+                        ..Self::default()
+                    };
                     continue;
                 }
                 if !c.is_whitespace() && self.address.is_some() {
                     // Another recipient right after the brackets of the last.
                     self.finish(End::Other, segments);
                 }
-                literal |= c == '[';
+                self.in_literal |= c == '[';
             }
             if is_default_ignorable(c) {
                 continue;
             }
+            self.has_at |= c == '@' && matches!(part, Part::Text | Part::Quoted);
             match part {
                 Part::Text => {
                     self.words.push(c);
@@ -276,15 +364,29 @@ impl Current {
                 }
                 Part::Angle => angle.push(c),
                 Part::AngleClose => self.address = Some(std::mem::take(&mut angle)),
-                Part::Syntax | Part::Comment => {}
+                Part::Comment => {
+                    comment.push(c);
+                    if scanner.comments == 0 {
+                        self.comment(&std::mem::take(&mut comment));
+                    }
+                }
+                Part::Syntax => {}
             }
             self.raw.push(c);
         }
-        if scanner.in_angle {
-            // `Mara <mara@example.com` without its end.
+        if scanner.is_in_angle() {
             self.address = Some(angle);
         }
         ""
+    }
+
+    /// Keeps a comment, given with its parentheses, unless there is nothing in it.
+    fn comment(&mut self, comment: &str) {
+        let inner = comment.get(1..comment.len() - 1).unwrap_or_default();
+        let words = inner.split_whitespace().collect::<Vec<_>>();
+        if !words.is_empty() {
+            self.comments.push(words.join(" "));
+        }
     }
 
     /// Reads the addresses of a `mailto:` link (RFC 6068), which are percent-encoded, up to what is
@@ -296,6 +398,13 @@ impl Current {
             .unwrap_or(text.len());
         let (link, after) = text.split_at(end);
         let addresses = link.split('?').next().unwrap_or_default();
+        if addresses.bytes().all(|byte| byte == b',') {
+            // To nobody.
+            self.raw = format!("mailto:{link}");
+            self.quoted.clone_from(&self.raw);
+            self.finish(End::Other, segments);
+            return after;
+        }
         for address in addresses.split(',') {
             let address = percent_decode_str(address).decode_utf8_lossy();
             let address = address
@@ -303,6 +412,7 @@ impl Current {
                 .filter(|c| !is_default_ignorable(*c))
                 .collect::<String>();
             self.raw.clone_from(&address);
+            self.words.clone_from(&address);
             self.quoted = address;
             self.finish(End::Other, segments);
         }
@@ -315,14 +425,30 @@ impl Current {
             words,
             quoted,
             address,
+            comments,
+            group,
+            ..
         } = std::mem::take(self);
-        let segment = Segment {
+        let group = group.trim();
+        // The name of a group is dropped only when somebody in it is found, and for one that says it
+        // is empty (`undisclosed-recipients:;`). Those of a header say nothing in any case.
+        let is_header = ["to:", "cc:", "bcc:", "from:", "reply-to:"]
+            .iter()
+            .any(|name| group.eq_ignore_ascii_case(name));
+        let mut segment = Segment {
             raw: raw.trim().to_owned(),
             words,
             quoted,
             address,
+            comments,
             end,
         };
+        if !group.is_empty() && !is_header {
+            if segment.is_empty() && end != End::Semicolon {
+                group.clone_into(&mut segment.quoted);
+            }
+            segment.raw = format!("{group} {}", segment.raw);
+        }
         if !segment.is_empty() {
             segments.push(segment);
         } else if end == End::Semicolon
@@ -340,16 +466,53 @@ impl Current {
 
 /// Adds the recipients of a segment.
 fn read_segment(segment: &Segment, entries: &mut Vec<RecipientEntry>) {
-    if let Some(address) = &segment.address {
-        // `<mara@example.com>` and, from some web pages, `mara@example.com <>`.
-        if address.trim().is_empty() && !segment.name().is_empty() {
-            read_words(segment, entries);
-        } else {
+    let start = entries.len();
+    match &segment.address {
+        // `<mara@example.com>`
+        Some(address) if !address.trim().is_empty() || segment.name().is_empty() => {
             entries.push(entry(&segment.name(), address, &segment.raw));
         }
-        return;
+        // From some web pages, `mara@example.com <>`.
+        Some(_) => read_words(segment, entries),
+        None => match segment.comments.as_slice() {
+            // `Mara Weber (mara@example.com)`
+            [only] if !segment.quoted.contains('@') && address_of(only).is_some() => {
+                entries.push(entry(&segment.name(), only, &segment.raw));
+                return;
+            }
+            _ => read_words(segment, entries),
+        },
     }
-    read_words(segment, entries);
+    add_comments(&segment.comments, &segment.raw, start, entries);
+}
+
+/// Adds `comments` to the name of the last of the entries from `start` on, which were made from
+/// `whole`.
+fn add_comments(comments: &[String], whole: &str, start: usize, entries: &mut Vec<RecipientEntry>) {
+    // One that is no address has the whole text already.
+    let Some(RecipientEntry::Valid(recipient)) = entries[start..].last() else {
+        return;
+    };
+    let address = recipient.address().clone();
+    let mut name = recipient.name().to_string();
+    for comment in comments {
+        if comment.eq_ignore_ascii_case(address.as_str()) {
+            continue;
+        }
+        if comment.contains('@') {
+            entries.truncate(start);
+            entries.push(RecipientEntry::new("", whole, whole));
+            return;
+        }
+        if name.is_empty() {
+            name.clone_from(comment);
+        } else {
+            name = format!("{name} ({comment})");
+        }
+    }
+    if let Some(last) = entries.last_mut() {
+        *last = RecipientEntry::Valid(Recipient::new(&name, address));
+    }
 }
 
 /// Reads a segment without angle brackets.
@@ -411,7 +574,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::{Recipient, RecipientProblem};
+    use crate::RecipientProblem;
 
     /// Every entry as text, an invalid one with `!` in front.
     fn read(text: &str) -> Vec<String> {
@@ -459,8 +622,12 @@ mod tests {
             ("'Mara Weber' <m@example.com>", "Mara Weber <m@example.com>"),
             (
                 "Mara (at work) <m@example.com> (x, y)",
-                "Mara <m@example.com>",
+                "\"Mara (at work) (x, y)\" <m@example.com>",
             ),
+            ("m@example.com (Mara Weber)", "Mara Weber <m@example.com>"),
+            ("Mara Weber (m@example.com)", "Mara Weber <m@example.com>"),
+            ("(m@example.com)", "m@example.com"),
+            ("m@example.com (M@example.com) ()", "m@example.com"),
             ("'m@example.com' <m@example.com>", "m@example.com"),
             ("'m@example.com'", "m@example.com"),
             ("m@example.com <>", "m@example.com"),
@@ -523,7 +690,10 @@ mod tests {
             ["a+b@example.com", "c@example.com", "d@example.com"]
         );
         assert_eq!(read("MAILTO: a@example.com b"), ["a@example.com", "!b"]);
-        assert_eq!(read("mailto:?subject=x"), [""; 0]);
+        assert_eq!(read("mailto:?subject=x"), ["!mailto:?subject=x"]);
+        assert_eq!(read("mailto:"), ["!mailto:"]);
+        // Nothing of it ends a line, and nothing is lost.
+        assert_eq!(read("mailto:a%0D%0Ab@example.com"), ["a <b@example.com>"]);
     }
 
     #[test]
@@ -552,11 +722,91 @@ mod tests {
     }
 
     #[test]
-    fn an_unfinished_quote_ends_with_its_line() {
-        assert_eq!(
-            read("\"Mara <m@example.com>\nb@example.com"),
-            ["!\"Mara <m@example.com>", "b@example.com"]
-        );
+    fn a_sign_that_is_never_closed_swallows_nobody() {
+        for (text, expected) in [
+            (
+                "m@example.com (work, b@example.com",
+                vec!["!m@example.com (work", "b@example.com"],
+            ),
+            (
+                "Mara <m@example.com, b@example.com",
+                vec!["Mara <m@example.com>", "b@example.com"],
+            ),
+            (
+                "Mara <m@example.com, Bob <b@example.com>",
+                vec!["Mara <m@example.com>", "Bob <b@example.com>"],
+            ),
+            (
+                "\"Mara <m@example.com>, b@example.com",
+                vec!["\"\\\"Mara\" <m@example.com>", "b@example.com"],
+            ),
+            (
+                "Bob (HR <b@example.com>, e@example.com",
+                vec!["\"Bob (HR\" <b@example.com>", "e@example.com"],
+            ),
+            (
+                "\"Mara <m@example.com>\nb@example.com",
+                vec!["\"\\\"Mara\" <m@example.com>", "b@example.com"],
+            ),
+        ] {
+            assert_eq!(read(text), expected, "{text}");
+        }
+        let many = (0..60).map(|n| format!("user{n}@example.com"));
+        let many = many.collect::<Vec<_>>().join(", ");
+        assert_eq!(read(&format!("Mara <{many}")).len(), 60);
+    }
+
+    #[test]
+    fn a_comment_is_not_dropped() {
+        for (text, expected) in [
+            ("(work)", "!(work)"),
+            // Somebody else's address would be hidden behind the first.
+            (
+                "a@example.com (cc b@example.com)",
+                "!a@example.com (cc b@example.com)",
+            ),
+            (
+                "A <a@example.com> (b@example.com)",
+                "!A <a@example.com> (b@example.com)",
+            ),
+        ] {
+            assert_eq!(read(text), [expected], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_colon_and_nothing_behind_it_stays() {
+        assert_eq!(read("Team:"), ["!Team:"]);
+        // The empty lines of a pasted header, and a group that says it is empty.
+        assert_eq!(read("To: a@example.com\nCc:\nBcc: "), ["a@example.com"]);
+        assert_eq!(read("Team:;"), [""; 0]);
+    }
+
+    #[test]
+    fn a_web_address_is_nobody() {
+        for text in [
+            "https://medium.example/@bob.example",
+            "http://a@example.com",
+        ] {
+            assert_eq!(read(text), [format!("!{text}")]);
+        }
+    }
+
+    #[test]
+    fn a_long_text_that_is_no_address_is_kept_whole() {
+        let text = "word ".repeat(1000);
+        assert_eq!(read(&text), [format!("!{}", text.trim())]);
+    }
+
+    #[test]
+    fn the_longest_text_is_read_in_time_that_follows_its_length() {
+        for text in [":", "a:", "(", "<", "\"", "\\", "<a(\"", "@:"] {
+            let text = format!("[{}", text.repeat(MAX_ADDRESS_LIST_BYTES / text.len() - 1));
+            let start = std::time::Instant::now();
+            assert!(!parse_address_list(&text).is_cut);
+            // Under a second in a debug build; it was minutes.
+            assert!(start.elapsed().as_secs() < 20, "{}", &text[..4]);
+        }
     }
 
     #[test]
@@ -603,6 +853,14 @@ mod tests {
             let read = parse_address_list(&text).entries;
             let expected = people.into_iter().map(RecipientEntry::Valid).collect::<Vec<_>>();
             prop_assert_eq!(read, expected);
+        }
+
+        #[test]
+        fn nothing_typed_disappears(text in "([a-z@.<>\"'(),; \\\\]|a@example\\.com| b@example\\.com){0,30}") {
+            let read = read(&text).join(" ").to_lowercase();
+            for word in text.split(|c: char| !c.is_alphanumeric()) {
+                prop_assert!(read.contains(word), "{word} is not in {read}");
+            }
         }
 
         #[test]

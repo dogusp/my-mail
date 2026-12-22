@@ -5,5 +5,7 @@ cd "$(dirname "$0")"
 mkdir -p corpus/editor corpus/quote corpus/address_list
 cp ../tests/corpus/editor/*.html corpus/editor/
 cp ../../sanitize/tests/corpus/mail/*.html corpus/quote/
+# Drafts of other programs, with their style sheets.
+cp ../../sanitize/tests/corpus/mail/*.html corpus/editor/
 printf '%s' '"Weber, Mara" <mara@example.com>; Team: a@example.com, b@example.com; (x) mailto:c%2B@example.com?subject=y' \
     > corpus/address_list/list

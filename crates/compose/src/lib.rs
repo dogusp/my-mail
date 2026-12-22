@@ -28,6 +28,7 @@ mod picture;
 mod quote;
 mod recipient;
 mod scope;
+mod sheet;
 mod style;
 mod thread;
 mod write_html;
@@ -35,20 +36,22 @@ mod write_text;
 
 pub use address_list::{AddressList, MAX_ADDRESS_LIST_BYTES, is_complete, parse_address_list};
 pub use body::{Body, SavedBody};
-pub use check::{AttachmentWords, Blocker, Checked, Field, Warning, check};
+pub use check::{
+    AttachmentWords, Blocker, Checked, Field, MANY_PEOPLE, Mention, Warning, check, large_audience,
+};
 pub use date::SentAt;
 pub use draft::{
     Answering, Attachment, AttachmentId, Changes, Draft, DraftSignature, Envelope, Parts, Save,
     SavedState, Sender, SignatureId,
 };
-pub use fragment::{Converted, Fragment, MAX_EDITOR_BYTES, TextTooLong};
+pub use fragment::{Converted, Fragment, MAX_EDITOR_BYTES, MAX_PICTURE_WIDTH, TextTooLong};
 pub use link::link_target;
 pub use original::{AnswerKind, AnswerRecipients, Original, OriginalBody, OwnAddresses};
 pub use outbox::{
     AttemptId, Evidence, FailureReason, MAX_ATTEMPTS, NotNow, OutboxItem, Outcome, Record, State,
     UndoWindow, Wait,
 };
-pub use picture::{PictureSource, new_content_id};
+pub use picture::{EmbeddedPicture, PictureSource, new_content_id};
 pub use quote::Quote;
 pub use recipient::{
     Added, AddressKey, InvalidRecipient, Recipient, RecipientEntry, RecipientList, RecipientProblem,

@@ -7,9 +7,6 @@ use my_mail_model::{DisplayName, EmailAddress, Mailbox, ParseAddressError};
 
 use crate::address_list;
 
-/// The most characters kept of a text that is no address.
-const MAX_INVALID_CHARS: usize = 320;
-
 /// A person or a list a message can be sent to, or the address it is sent from.
 ///
 /// Its `Debug` output shows neither the name nor the address; [`Display`](fmt::Display) writes both
@@ -52,10 +49,12 @@ impl Recipient {
         &self.address
     }
 
-    /// The name, or the address when there is none: what a chip shows.
+    /// The name, or the address when there is none or when the name looks like another one
+    /// (`ceo@example.com <x@evil.example>`): what a chip shows. Whoever sends a message chooses the
+    /// name in it, and an answer must not seem to go to somebody it does not go to.
     #[must_use]
     pub fn label(&self) -> &str {
-        if self.name.is_empty() {
+        if self.name.is_empty() || looks_like_address(self.name.as_str()) {
             self.address.as_str()
         } else {
             self.name.as_str()
@@ -69,6 +68,11 @@ impl Recipient {
     pub fn key(&self) -> AddressKey {
         AddressKey::of(&self.address)
     }
+}
+
+/// Whether a name can be taken for an address: it has an `@`, in any of the forms it has.
+pub(crate) fn looks_like_address(name: &str) -> bool {
+    name.contains(['@', '\u{ff20}', '\u{fe6b}'])
 }
 
 impl From<EmailAddress> for Recipient {
@@ -187,7 +191,7 @@ impl RecipientEntry {
             .filter(|word| !word.is_empty())
             .collect::<Vec<_>>();
         Self::Invalid(InvalidRecipient {
-            text: words.join(" ").chars().take(MAX_INVALID_CHARS).collect(),
+            text: words.join(" "),
             problem,
         })
     }
@@ -437,6 +441,20 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(recipient("'", "m@example.com").label(), "'");
+    }
+
+    #[test]
+    fn a_name_that_looks_like_another_address_hides_nothing() {
+        for name in [
+            "ceo@company.example",
+            "CEO ceo\u{ff20}company.example",
+            "x\u{fe6b}y",
+        ] {
+            let recipient = recipient(name, "x@evil.example");
+            assert_eq!(recipient.label(), "x@evil.example", "{name}");
+            // Both are there for whoever edits it.
+            assert!(recipient.to_string().contains("<x@evil.example>"));
+        }
     }
 
     #[test]

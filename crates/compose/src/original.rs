@@ -109,13 +109,15 @@ pub struct AnswerRecipients {
 impl Original<'_> {
     /// Who an answer goes to.
     ///
-    /// - A reply goes to the `Reply-To` addresses, or to whoever the message is from. One to the
-    ///   user's own message (from Sent Items) goes on to the people it was sent to.
+    /// - A reply goes to the `Reply-To` addresses, or to whoever the message is from. That is so for
+    ///   a message from the user's own address too: a contact form writes to its owner in their own
+    ///   name, and only `Reply-To` says who filled it in. Without one, a reply to the user's own
+    ///   message (from Sent Items) goes on to the people it was sent to.
     /// - A reply to all goes to those and the others in To, and keeps the ones in Cc there. The
     ///   user's own addresses are left out, and nobody is in it twice.
-    /// - Some mailing lists set `Reply-To` to the list itself. "Reply" goes to the author all the
-    ///   same, as in Thunderbird: a private answer sent to a whole list cannot be taken back, while
-    ///   "Reply all" is one key away and goes to both.
+    /// - Some mailing lists set `Reply-To` to the list itself, alone or beside the author. "Reply"
+    ///   goes to the author only, as in Thunderbird: a private answer sent to a whole list cannot be
+    ///   taken back, while "Reply all" is one key away and goes to both.
     /// - Somebody whose address is none stays in the field, marked, so that they are not lost
     ///   without a word.
     /// - Only when nobody would be left does it go to the user's own address: they wrote to
@@ -141,7 +143,10 @@ impl Original<'_> {
                 .collect::<Vec<_>>()
         };
         let author = self.from.as_ref().or(self.sender.as_ref());
-        if author.is_some_and(is_own) {
+        let is_from_user = author.is_some_and(is_own);
+        let reply_to = others(&self.reply_to);
+        let is_lists_doing = self.goes_to_list(&reply_to, author);
+        if is_from_user && (reply_to.is_empty() || is_lists_doing) {
             // The user's own message: on to the people it was sent to.
             answer.to.extend(others(&self.to));
             if kind == AnswerKind::ReplyAll || answer.to.is_empty() {
@@ -151,12 +156,10 @@ impl Original<'_> {
                 answer.to = std::mem::take(&mut answer.cc);
             }
         } else {
-            let reply_to = others(&self.reply_to);
-            let to_list_only = !reply_to.is_empty() && self.goes_to_list(&reply_to);
-            if to_list_only || reply_to.is_empty() {
+            if is_lists_doing || reply_to.is_empty() {
                 answer.to.extend(author.and_then(entry));
             }
-            if !to_list_only || kind == AnswerKind::ReplyAll {
+            if !is_lists_doing || kind == AnswerKind::ReplyAll {
                 answer.to.extend(reply_to);
             }
             if kind == AnswerKind::ReplyAll {
@@ -178,17 +181,26 @@ impl Original<'_> {
         answer
     }
 
-    /// Whether every address in `reply_to` is the mailing list's.
-    fn goes_to_list(&self, reply_to: &[RecipientEntry]) -> bool {
-        let list = self.list_post.as_ref().map(RecipientEntry::from);
-        let Some(list) = list.as_ref().and_then(RecipientEntry::recipient) else {
+    /// Whether `reply_to` is what a mailing list made of it: the list, with nobody else but the
+    /// `author`, who can be written to instead.
+    fn goes_to_list(&self, reply_to: &[RecipientEntry], author: Option<&Mailbox>) -> bool {
+        let key = |mailbox: Option<&Mailbox>| {
+            let entry = RecipientEntry::from(mailbox?);
+            entry.recipient().map(Recipient::key)
+        };
+        let (Some(list), Some(author)) = (key(self.list_post.as_ref()), key(author)) else {
             return false;
         };
-        reply_to.iter().all(|entry| {
-            entry
-                .recipient()
-                .is_some_and(|recipient| recipient.key() == list.key())
-        })
+        let keys = reply_to
+            .iter()
+            .map(|entry| entry.recipient().map(Recipient::key))
+            .collect::<Vec<_>>();
+        keys.contains(&Some(list.clone()))
+            && keys
+                .iter()
+                .flatten()
+                .all(|key| *key == list || *key == author)
+            && !keys.contains(&None)
     }
 
     /// The user's address an answer is from: the one the message was sent to (To before Cc), or the
@@ -320,11 +332,31 @@ mod tests {
         message.list_post = Some(mailbox("List@x.example"));
         assert_eq!(answer(&message, Reply), "a@x.example | ");
         assert_eq!(answer(&message, ReplyAll), "a@x.example list@x.example | ");
+        // The list added itself to the author, as Mailman does: that is the list's doing too.
+        message.reply_to = mailboxes("list@x.example A@x.example");
+        assert_eq!(answer(&message, Reply), "a@x.example | ");
+        assert_eq!(answer(&message, ReplyAll), "a@x.example list@x.example | ");
         // Reply-To names somebody else too: that is meant.
         message.reply_to = mailboxes("list@x.example desk@x.example");
         assert_eq!(answer(&message, Reply), "list@x.example desk@x.example | ");
         message.list_post = Some(mailbox("nothing"));
         assert_eq!(answer(&message, Reply), "list@x.example desk@x.example | ");
+    }
+
+    #[test]
+    fn an_answer_to_a_contact_form_goes_to_who_filled_it_in() {
+        let mut message = original("me@example.com", "me@example.com", "team@example.com");
+        message.reply_to = mailboxes("customer@x.example");
+        assert_eq!(answer(&message, Reply), "customer@x.example | ");
+        assert_eq!(
+            answer(&message, ReplyAll),
+            "customer@x.example | team@example.com"
+        );
+        // An own message that came back from a list that wants the answers.
+        let mut message = original("me@example.com", "list@x.example b@x.example", "");
+        message.reply_to = mailboxes("list@x.example me@example.com");
+        message.list_post = Some(mailbox("list@x.example"));
+        assert_eq!(answer(&message, Reply), "list@x.example b@x.example | ");
     }
 
     #[test]

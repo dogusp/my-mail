@@ -5,14 +5,21 @@ use std::fmt;
 
 use my_mail_sanitize::{Policy, sanitize};
 
+use crate::body::whole_draft;
 use crate::document::{self, Block, Document, Inline, Source};
 use crate::markup::{ROOT, Tree};
-use crate::picture::PictureSource;
+use crate::picture::{EmbeddedPicture, PictureSource, take_embedded};
+use crate::quote::restore_content_ids;
+use crate::sheet::Rules;
 use crate::write_html::{self, Target};
 use crate::write_text;
 
 /// The most HTML the editor may give, in bytes: what the sanitiser reads of a message.
 pub const MAX_EDITOR_BYTES: usize = 8 * 1024 * 1024;
+
+/// How wide a picture is at most when nobody chose its size, in pixels: a line of mail in a reading
+/// pane of the usual width.
+pub const MAX_PICTURE_WIDTH: u32 = 640;
 
 /// The text in the editor is longer than a message can be. It is not cut: that would lose what the
 /// user wrote.
@@ -40,9 +47,19 @@ pub struct Converted {
     pub pictures_left_out: usize,
     /// Whether the end is missing, because there was more than the sanitiser reads.
     pub is_cut: bool,
+    /// Pictures that stood in the HTML itself. The fragment shows them by their Content-IDs, so
+    /// they have to become attachments of the draft.
+    pub embedded: Vec<EmbeddedPicture>,
 }
 
 impl Fragment {
+    /// Nothing.
+    pub(crate) const EMPTY: Self = Self {
+        html: String::new(),
+        text: String::new(),
+        pictures: Vec::new(),
+    };
+
     /// What the editor holds: `html` is `QTextDocument::toHtml()` (the `text` of a rich-text
     /// `TextArea`).
     ///
@@ -61,11 +78,11 @@ impl Fragment {
         if html.len() > MAX_EDITOR_BYTES {
             return Err(TextTooLong);
         }
-        let (document, pictures_left_out) = document::read_editor(html, &pictures);
+        let read = document::read_editor(html, &pictures);
         Ok(Converted {
-            fragment: Self::new(&document),
-            pictures_left_out,
-            is_cut: false,
+            fragment: Self::new(&read.document),
+            pictures_left_out: read.pictures_left_out,
+            ..Converted::default()
         })
     }
 
@@ -76,16 +93,15 @@ impl Fragment {
     }
 
     /// HTML another program wrote (a draft from the server, a signature file). It is sanitised
-    /// first.
+    /// first. What its style sheet says about names, classes and ids is applied.
     #[must_use]
     pub fn from_mail(html: &str) -> Converted {
-        Self::from_foreign(html, &Policy::allowing_remote_pictures(), Source::Mail)
+        Self::from_foreign(html, &whole_draft(), Source::Mail)
     }
 
-    /// Pasted HTML, sanitised and reduced to what the editor's buttons can make: bold, italic,
-    /// underlined, lists, quotes, links, colours and plain tables. Pictures are left out (a
-    /// pasted picture arrives as a picture, not as HTML), and so are sizes, fonts and backgrounds,
-    /// with the colours that need them.
+    /// Pasted HTML, sanitised and reduced to its structure (DESIGN §3.2): paragraphs, lists,
+    /// quotes, plain tables, links, bold, italic and underlined text. Pictures are left out (a
+    /// pasted picture arrives as a picture, not as HTML), and so are sizes, fonts and colours.
     #[must_use]
     pub fn from_paste(html: &str) -> Converted {
         Self::from_foreign(html, &Policy::default(), Source::Paste)
@@ -93,14 +109,21 @@ impl Fragment {
 
     fn from_foreign(html: &str, policy: &Policy, source: Source) -> Converted {
         let safe = sanitize(html, policy);
-        let tree = Tree::parse(safe.body());
-        let (document, pictures_left_out) = document::read(&tree, ROOT, source, &|src| {
-            document::sanitised_picture(src).filter(|_| source == Source::Mail)
+        let mut tree = Tree::parse(safe.body());
+        let mut embedded = Vec::new();
+        if source == Source::Mail {
+            restore_content_ids(&mut tree);
+            embedded = take_embedded(&mut tree);
+        }
+        let rules = Rules::parse(safe.css());
+        let read = document::read(&tree, ROOT, source, &rules, &|src| {
+            PictureSource::from_url(src).filter(|_| source == Source::Mail)
         });
         Converted {
-            fragment: Self::new(&document),
-            pictures_left_out,
-            is_cut: safe.report().limits.text_is_missing(),
+            fragment: Self::new(&read.document),
+            pictures_left_out: read.pictures_left_out,
+            is_cut: safe.report().limits.text_is_missing() || read.is_cut,
+            embedded,
         }
     }
 
@@ -117,8 +140,41 @@ impl Fragment {
         }
     }
 
-    /// The HTML for a message: elements for its `<body>`, without a font of its own. Empty when
-    /// there is nothing to see.
+    fn document(&self) -> Document {
+        let tree = Tree::parse(&self.html);
+        let pictures = &PictureSource::from_url;
+        document::read(&tree, ROOT, Source::Mail, &Rules::default(), pictures).document
+    }
+
+    /// The same with a width on every picture that has no size: `width_of` gives the width the
+    /// picture itself has, in pixels.
+    ///
+    /// Outlook for Windows ignores `max-width` and shows a picture without a width as large as it
+    /// is, so one wider than [`MAX_PICTURE_WIDTH`] is written with that. Do this before sending.
+    #[must_use]
+    pub fn with_picture_widths(&self, width_of: impl Fn(&PictureSource) -> Option<u32>) -> Self {
+        let mut document = self.document();
+        document.for_each_picture(&mut |picture| {
+            if picture.width.is_none() && picture.height.is_none() {
+                picture.width = width_of(&picture.source)
+                    .filter(|width| *width > 0)
+                    .map(|width| width.min(MAX_PICTURE_WIDTH));
+            }
+        });
+        Self::new(&document)
+    }
+
+    /// The lines as they stand in the editor, without what [`text`](Self::text) adds (the addresses
+    /// of links, descriptions of pictures, bullets), and whether each is quoted.
+    pub(crate) fn lines(&self) -> Vec<(String, bool)> {
+        let document = self.document();
+        let mut lines = Vec::new();
+        add_lines(&document.blocks, false, &mut lines);
+        lines
+    }
+
+    /// The HTML for a message: elements for its `<body>`, without a font of its own
+    /// except on table cells. Empty when there is nothing to see.
     #[must_use]
     pub fn html(&self) -> &str {
         &self.html
@@ -146,8 +202,7 @@ impl Fragment {
     /// [`from_editor`](Self::from_editor) is asked for it when the text comes back.
     #[must_use]
     pub fn for_editor(&self, name: impl Fn(&PictureSource) -> String) -> String {
-        let tree = Tree::parse(&self.html);
-        let (document, _) = document::read(&tree, ROOT, Source::Mail, &PictureSource::from_url);
+        let document = self.document();
         write_html::write(&document, Target::Editor(&name))
     }
 }
@@ -175,6 +230,40 @@ fn is_blank(blocks: &[Block]) -> bool {
         Block::Quote(blocks) => is_blank(blocks),
         Block::List(_) | Block::Table(_) | Block::Rule => false,
     })
+}
+
+fn add_lines(blocks: &[Block], is_quoted: bool, lines: &mut Vec<(String, bool)>) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(paragraph) => {
+                let mut line = String::new();
+                for inline in &paragraph.inlines {
+                    match inline {
+                        Inline::Text(text, _) => line.push_str(text),
+                        Inline::Break => line.push('\n'),
+                        Inline::Picture(_) => line.push('\u{fffc}'),
+                    }
+                }
+                for line in line.split('\n') {
+                    // Quoted by hand.
+                    let is_quoted = is_quoted || line.starts_with('>');
+                    lines.push((line.to_owned(), is_quoted));
+                }
+            }
+            Block::Quote(blocks) => add_lines(blocks, true, lines),
+            Block::List(list) => {
+                for item in &list.items {
+                    add_lines(item, is_quoted, lines);
+                }
+            }
+            Block::Table(table) => {
+                for cell in table.rows.iter().flatten() {
+                    add_lines(&cell.blocks, is_quoted, lines);
+                }
+            }
+            Block::Rule => {}
+        }
+    }
 }
 
 /// Adds the pictures in `blocks` that are not in `seen`.

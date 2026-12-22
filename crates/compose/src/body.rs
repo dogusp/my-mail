@@ -7,13 +7,14 @@
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 
-use my_mail_sanitize::{BODY_ELEMENT, Policy, sanitize};
+use my_mail_sanitize::{BODY_ELEMENT, Limits, Policy, sanitize};
 
 use crate::document::{self, Source};
 use crate::fragment::{Converted, Fragment};
-use crate::markup::{Node, NodeId, ROOT, Tree};
-use crate::picture::PictureSource;
-use crate::quote::{Quote, content_ids_in_css, html_of, restore_content_ids};
+use crate::markup::{Node, NodeId, ROOT, Tree, write_attribute};
+use crate::picture::{EmbeddedPicture, PictureSource, take_embedded};
+use crate::quote::{Quote, html_of, restore_content_ids};
+use crate::sheet::{Rules, style_elements};
 
 /// The classes that mark the parts in a saved draft. (Those that start with `my-mail-` are the
 /// viewer's, and the sanitiser removes them.)
@@ -24,7 +25,7 @@ const QUOTE_CLASS: &str = "mail-quote";
 /// The font of a message. Without one Outlook shows Times New Roman. These are on every computer
 /// and phone, and Outlook measures in points. There is no colour: the text has the reader's own, in
 /// dark mode too.
-const FONT: &str = "font-family:Arial,Helvetica,sans-serif;font-size:11pt";
+pub(crate) const FONT: &str = "font-family:Arial,Helvetica,sans-serif;font-size:11pt";
 
 /// An empty line.
 const GAP: &str = "<div><br></div>";
@@ -54,16 +55,14 @@ impl fmt::Debug for Body {
 
 impl Body {
     /// Puts a body together: the text, the signature under it, the quote last, as Outlook and
-    /// Gmail do.
+    /// Gmail do. An empty signature is one the user took out: nothing shows, but
+    /// [`SavedBody::read`] finds it.
     #[must_use]
     pub fn new(written: &Fragment, signature: Option<&Fragment>, quote: Option<&Quote>) -> Self {
+        let is_removed = signature.is_some_and(Fragment::is_empty);
         let signature = signature.filter(|signature| !signature.is_empty());
         let css = quote.map_or("", Quote::css);
-        let style = if css.is_empty() {
-            String::new()
-        } else {
-            format!("<style>{css}</style>")
-        };
+        let style = style_elements(css);
         let mut html = format!(
             "<!DOCTYPE html><html><head><meta http-equiv=\"Content-Type\" \
              content=\"text/html; charset=utf-8\">{style}</head><body>"
@@ -83,6 +82,9 @@ impl Body {
             let has_line = signature.text().lines().next().map(str::trim_end) == Some("--");
             text.push_str(if has_line { "\n\n" } else { "\n\n-- \n" });
             text.push_str(signature.text());
+        }
+        if is_removed {
+            part(SIGNATURE_CLASS, "", "");
         }
         if let Some(quote) = quote {
             part(QUOTE_CLASS, GAP, quote.html());
@@ -112,15 +114,36 @@ impl Body {
     }
 }
 
+/// The policy for a draft of ours: the limits are those of what goes into one, the longest text the
+/// editor gives and the longest quote. With those for a message from outside, a long text would push
+/// the quote below it out.
+pub(crate) fn whole_draft() -> Policy {
+    Policy {
+        limits: Limits {
+            max_input_bytes: 32 * 1024 * 1024,
+            max_output_bytes: 32 * 1024 * 1024,
+            max_elements: 1_000_000,
+            // Confining the rules of a quote makes a sheet several times as long.
+            max_css_bytes: 8 * 1024 * 1024,
+            ..Limits::default()
+        },
+        ..Policy::allowing_remote_pictures()
+    }
+}
+
 /// The parts of a saved draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedBody {
     /// What the user wrote.
     pub written: Converted,
-    /// The signature, when there is one.
+    /// The signature, when there is one; empty when the user took it out (see
+    /// [`DraftSignature::restored`](crate::DraftSignature::restored)).
     pub signature: Option<Fragment>,
     /// The quote, when there is one.
     pub quote: Option<Quote>,
+    /// Pictures another program put into the HTML itself, wherever they are in the draft. They have
+    /// to become attachments of it.
+    pub embedded: Vec<EmbeddedPicture>,
 }
 
 impl SavedBody {
@@ -128,12 +151,25 @@ impl SavedBody {
     /// signature or the quote is what the user wrote: a draft from another program, or one in
     /// which another program put text under the quote.
     ///
+    /// When the end is missing (`written.is_cut`), saving it again would delete that from the
+    /// server: open such a draft as a copy.
+    ///
     /// Call it on a blocking thread, as everything that sanitises.
     #[must_use]
     pub fn read(html: &str) -> Self {
-        let safe = sanitize(html, &Policy::allowing_remote_pictures());
+        let safe = sanitize(html, &whole_draft());
         let mut tree = Tree::parse(safe.body());
         restore_content_ids(&mut tree);
+        let embedded = take_embedded(&mut tree);
+        let rules = Rules::parse(safe.css());
+        // What the body itself says holds for all of it.
+        let mut around = "<".to_owned() + BODY_ELEMENT;
+        if let Some(body) = tree.find(BODY_ELEMENT).and_then(|id| tree.element(id)) {
+            for (name, value) in &body.attrs {
+                write_attribute(name, value, &mut around);
+            }
+        }
+        let fragment = |html: &str| fragment(&format!("{around}>{html}</{BODY_ELEMENT}>"), &rules);
         let mut parts = parts(&tree);
         let mut last_with = |class: &str| {
             let last = *parts.last()?;
@@ -150,28 +186,29 @@ impl SavedBody {
             })
             .collect::<String>();
         let content = |id: NodeId| html_of(&tree, without_gap(&tree, id));
+        let mut written = fragment(&written);
+        // Without its markup the parts cannot be told apart.
+        let limits = safe.report().limits;
+        written.is_cut |= limits.text_is_missing() || limits.markup;
         Self {
-            written: Converted {
-                is_cut: safe.report().limits.text_is_missing(),
-                ..fragment(&written)
-            },
-            signature: signature
-                .map(|id| fragment(&content(id)).fragment)
-                .filter(|signature| !signature.is_empty()),
-            quote: quote.map(|id| Quote::from_draft(content(id), &content_ids_in_css(safe.css()))),
+            written,
+            signature: signature.map(|id| fragment(&content(id)).fragment),
+            quote: quote.map(|id| Quote::from_draft(content(id), safe.css())),
+            embedded,
         }
     }
 }
 
 /// Sanitised HTML with `cid:` addresses as a fragment.
-fn fragment(html: &str) -> Converted {
+fn fragment(html: &str, rules: &Rules) -> Converted {
     let tree = Tree::parse(html);
     let pictures = &PictureSource::from_url;
-    let (document, pictures_left_out) = document::read(&tree, ROOT, Source::Mail, pictures);
+    let read = document::read(&tree, ROOT, Source::Mail, rules, pictures);
     Converted {
-        fragment: Fragment::new(&document),
-        pictures_left_out,
-        is_cut: false,
+        fragment: Fragment::new(&read.document),
+        pictures_left_out: read.pictures_left_out,
+        is_cut: read.is_cut,
+        ..Converted::default()
     }
 }
 

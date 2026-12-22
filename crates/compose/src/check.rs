@@ -1,8 +1,11 @@
 //! What is looked at before a message is sent (DESIGN §3.2, "Sending").
 
+use std::fmt;
+
 use my_mail_model::MAX_RECIPIENTS;
 
 use crate::draft::Draft;
+use crate::original::AnswerKind;
 
 /// A recipient field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,13 +37,40 @@ pub enum Blocker {
     },
 }
 
-/// Something the user may have forgotten. The message can be sent all the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Something the user may have forgotten, which the interface asks about before it sends. The
+/// message can be sent all the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Warning {
-    /// It has no subject. DESIGN sends it without asking and says so afterwards.
+    /// It has no subject: "Add a subject" or "Send anyway".
     NoSubject,
     /// The text speaks of a file and there is none.
-    NoAttachment,
+    NoAttachment(Mention),
+}
+
+/// Where the words are that speak of a file, for underlining them.
+///
+/// The editor counts positions its own way, so this says which words to look for in it (whole words,
+/// in any case) and how many of the same come before them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Mention {
+    /// The words in lower case, with one space between them; in the text there can be more, or a
+    /// line break.
+    pub phrase: String,
+    /// How many times the same words stand before these, quotes in the text included.
+    pub occurrence: usize,
+    /// Whether they are in the subject rather than in the text.
+    pub is_in_subject: bool,
+}
+
+impl fmt::Debug for Mention {
+    /// Without the words: they can be the user's own.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Mention")
+            .field("occurrence", &self.occurrence)
+            .field("is_in_subject", &self.is_in_subject)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What was found.
@@ -86,12 +116,29 @@ impl AttachmentWords {
         self
     }
 
-    /// Whether `text` has one of them.
-    fn are_in(&self, text: &str) -> bool {
-        let text = words(text).collect::<Vec<_>>();
-        self.words
+    /// The first of them in `lines` that is not in a quoted one.
+    fn first_in(&self, lines: &[(String, bool)], is_in_subject: bool) -> Option<Mention> {
+        let text = lines
             .iter()
-            .any(|phrase| text.windows(phrase.len()).any(|part| part == phrase))
+            .flat_map(|(line, is_quoted)| words(line).map(move |word| (word, *is_quoted)))
+            .collect::<Vec<_>>();
+        let is_at = |phrase: &[String], start: usize| {
+            text.get(start..start + phrase.len())
+                .is_some_and(|part| part.iter().map(|(word, _)| word).eq(phrase))
+        };
+        let is_own = |start: usize, len: usize| text[start..start + len].iter().all(|word| !word.1);
+        let (start, phrase) = (0..text.len()).find_map(|start| {
+            let phrase = self
+                .words
+                .iter()
+                .find(|phrase| is_at(phrase, start) && is_own(start, phrase.len()))?;
+            Some((start, phrase))
+        })?;
+        Some(Mention {
+            phrase: phrase.join(" "),
+            occurrence: (0..start).filter(|before| is_at(phrase, *before)).count(),
+            is_in_subject,
+        })
     }
 }
 
@@ -136,19 +183,36 @@ pub fn check(draft: &Draft, words: &AttachmentWords) -> Checked {
     if draft.subject.is_empty() {
         checked.warnings.push(Warning::NoSubject);
     }
-    if draft.attachments.is_empty() && speaks_of_a_file(draft, words) {
-        checked.warnings.push(Warning::NoAttachment);
+    // A picture in the text, such as the logo in a signature, is not the file meant.
+    let has_file = draft
+        .attachments
+        .iter()
+        .any(|attachment| attachment.content_id.is_none());
+    if !has_file && let Some(mention) = mention_of_a_file(draft, words) {
+        checked.warnings.push(Warning::NoAttachment(mention));
     }
     checked
 }
 
-fn speaks_of_a_file(draft: &Draft, words: &AttachmentWords) -> bool {
-    let own_lines = draft
-        .written
-        .text()
-        .lines()
-        .filter(|line| !line.starts_with('>'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    words.are_in(&own_lines) || (draft.answering.is_none() && words.are_in(draft.subject.as_str()))
+fn mention_of_a_file(draft: &Draft, words: &AttachmentWords) -> Option<Mention> {
+    words.first_in(&draft.written.lines(), false).or_else(|| {
+        let subject = (draft.subject.to_string(), false);
+        let is_own = draft.answering.is_none();
+        is_own.then(|| words.first_in(&[subject], true)).flatten()
+    })
+}
+
+/// From how many people on an answer says how many it goes to (DESIGN §3.2, "Sending").
+pub const MANY_PEOPLE: usize = 20;
+
+/// How many people an answer goes to, when they are [`MANY_PEOPLE`] or more in To and Cc: "This goes
+/// to 24 people." It is said while the user writes and is no question on sending. The interface
+/// offers beside it to answer only those that
+/// [`answer_recipients`](crate::Original::answer_recipients) gives for a [`Reply`](AnswerKind::Reply).
+#[must_use]
+pub fn large_audience(draft: &Draft) -> Option<usize> {
+    let kind = draft.answering.as_ref()?.kind;
+    let envelope = draft.envelope();
+    let count = envelope.to.len() + envelope.cc.len();
+    (kind != AnswerKind::Forward && count >= MANY_PEOPLE).then_some(count)
 }

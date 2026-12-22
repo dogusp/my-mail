@@ -3,11 +3,13 @@
 //! The markup is what Outlook (whose Windows program lays mail out with Word), Gmail and phones all
 //! show the same: a `div` for a line, as those programs write themselves; margins only on elements
 //! where Word honours them (`p`, `blockquote`, lists); old attributes (`align`, `bgcolor`) where
-//! they say the same as CSS; and no classes, which Gmail renames.
+//! they say the same as CSS; the font again on every table cell, where Outlook would use Times New
+//! Roman; and no classes, which Gmail renames.
 
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+use crate::body::FONT;
 use crate::document::{
     Block, Cell, Document, Inline, Kind, List, Paragraph, Picture, STEP, Setting, Table,
 };
@@ -72,7 +74,8 @@ impl Writer<'_> {
     /// Opens the element of a paragraph and returns its name.
     fn open(&mut self, setting: Setting) -> &'static str {
         let name = match setting.kind {
-            Kind::Text if setting.spaced => "p",
+            // Word ignores the margins of a `div`.
+            Kind::Text if setting.spaced || setting.indent > 0 => "p",
             Kind::Text => "div",
             Kind::Heading(level) => {
                 ["h1", "h2", "h3", "h4", "h5", "h6"][usize::from(level.clamp(1, 6)) - 1]
@@ -83,16 +86,15 @@ impl Writer<'_> {
         self.out.push_str(name);
         self.setting(setting);
         let mut style = match (setting.kind, setting.spaced) {
-            (Kind::Text, false) => String::new(),
+            (Kind::Text, false) if setting.indent == 0 => String::new(),
             (_, true) => "margin:12px 0".to_owned(),
             (_, false) => "margin:0".to_owned(),
         };
         if setting.indent > 0 {
             #[allow(clippy::cast_precision_loss)] // At most 8.
             let indent = setting.indent as f32 * STEP;
-            let separator = if style.is_empty() { "" } else { ";" };
             // Writing into a `String` cannot fail, here and below.
-            let _ = write!(style, "{separator}margin-left:{indent}px");
+            let _ = write!(style, ";margin-left:{indent}px");
         }
         // QTextDocument makes ordinary paragraphs of a `pre` that says this.
         if setting.kind == Kind::Pre && matches!(self.target, Target::Mail) {
@@ -248,7 +250,8 @@ impl Writer<'_> {
             }
         }
         if matches!(self.target, Target::Mail) {
-            // A phone's screen is narrower than most pictures.
+            // A phone's screen is narrower than most pictures. Outlook goes by `width` alone, see
+            // `Fragment::with_picture_widths`.
             write_attribute("style", "max-width:100%;height:auto", &mut self.out);
         }
         self.out.push('>');
@@ -279,7 +282,10 @@ impl Writer<'_> {
             Some((Block::Paragraph(first), rest))
                 if first.setting.kind == Kind::Text
                     && !first.setting.spaced
-                    && first.setting.indent == 0 =>
+                    && first.setting.indent == 0
+                    // On the item it would hold for everything else in it too.
+                    && (rest.is_empty()
+                        || (first.setting.align.is_none() && !first.setting.rtl)) =>
             {
                 self.setting(first.setting);
                 // QTextDocument gives an item without margins those of a paragraph.
@@ -326,6 +332,10 @@ impl Writer<'_> {
         }
         if let Some(colour) = cell.background {
             write_attribute("bgcolor", &colour.to_string(), &mut self.out);
+        }
+        if matches!(self.target, Target::Mail) {
+            // In Outlook a table does not have the font of what is around it.
+            write_attribute("style", FONT, &mut self.out);
         }
         self.out.push('>');
         self.blocks(&cell.blocks);

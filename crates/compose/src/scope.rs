@@ -30,15 +30,22 @@ pub(crate) fn scope(css: &str, sheet: Sheet) -> String {
     out
 }
 
-fn rules(css: &str, sheet: Sheet, out: &mut String) {
+/// The rules of a sheet: what is in front of each block, and the block.
+pub(crate) fn blocks(css: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = css;
-    while let Some(open) = find_outside_strings(rest, '{') {
+    std::iter::from_fn(move || {
+        let open = find_outside_strings(rest, '{')?;
         let (prelude, block) = (rest[..open].trim(), &rest[open + 1..]);
         let end = block_end(block);
-        let (content, after) = (&block[..end], block.get(end + 1..).unwrap_or_default());
-        rest = after;
+        rest = block.get(end + 1..).unwrap_or_default();
+        Some((prelude, &block[..end]))
+    })
+}
+
+fn rules(css: &str, sheet: Sheet, out: &mut String) {
+    for (prelude, content) in blocks(css) {
         if prelude.starts_with('@') {
-            // The sanitiser keeps `@media` only, and nothing nested in it.
+            // The sanitiser keeps `@media` only.
             out.push_str(prelude);
             out.push('{');
             rules(content, sheet, out);

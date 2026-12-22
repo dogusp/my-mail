@@ -47,12 +47,23 @@ pub enum DraftSignature {
 
 impl DraftSignature {
     /// The signature of a draft that was saved, told apart from one the user changed by comparing
-    /// it with the user's signatures.
+    /// it with the user's signatures. An empty one was taken out.
     #[must_use]
     pub fn restored(content: Fragment, known: &[(SignatureId, Fragment)]) -> Self {
         match known.iter().find(|(_, own)| *own == content) {
             Some((id, _)) => Self::Kept { id: *id, content },
+            None if content.is_empty() => Self::Removed,
             None => Self::Changed(content),
+        }
+    }
+
+    /// What of it is in the message: an empty one says that the user took it out, so that the
+    /// draft does not get it back when it is opened again.
+    fn stored(&self) -> Option<&Fragment> {
+        static NOTHING: Fragment = Fragment::EMPTY;
+        match self {
+            Self::Removed => Some(&NOTHING),
+            signature => signature.content(),
         }
     }
 
@@ -83,7 +94,7 @@ pub struct AttachmentId(pub i64);
 
 /// A file or picture that goes with a message. Where its bytes are is the business of whoever
 /// sends it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attachment {
     /// Its number.
     pub id: AttachmentId,
@@ -94,6 +105,18 @@ pub struct Attachment {
     pub size: u64,
     /// The Content-ID, for a picture in the text; `None` for a file.
     pub content_id: Option<String>,
+}
+
+impl fmt::Debug for Attachment {
+    /// Without the name, or the Content-ID, which other programs make from it.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Attachment")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .field("is_inline", &self.content_id.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A message being written.
@@ -193,7 +216,7 @@ impl Draft {
     /// The body as it is sent and saved.
     #[must_use]
     pub fn body(&self) -> Body {
-        Body::new(&self.written, self.signature.content(), self.quote.as_ref())
+        Body::new(&self.written, self.signature.stored(), self.quote.as_ref())
     }
 
     /// The people the message goes to, everybody once: somebody in To is not repeated in Cc, and
@@ -237,17 +260,25 @@ impl Draft {
         }
     }
 
-    /// Whether the user has put nothing into it: closing such a draft leaves nothing to keep.
+    /// Whether the user has changed nothing since the program made it: closing such a draft leaves
+    /// nothing to keep. `created` is the draft as it was then, with the quote and the files of a
+    /// forwarded message.
+    ///
+    /// Another address to send from, with the signature that belongs to it, is no change.
     #[must_use]
-    pub fn is_untouched(&self) -> bool {
-        self.written.is_empty()
-            && self.attachments.is_empty()
-            && !matches!(self.signature, DraftSignature::Changed(_))
-            && (self.answering.is_some()
-                || (self.to.is_empty()
-                    && self.cc.is_empty()
-                    && self.bcc.is_empty()
-                    && self.subject.is_empty()))
+    pub fn is_untouched(&self, created: &Self) -> bool {
+        let is_accounts = |signature: &DraftSignature| {
+            matches!(
+                signature,
+                DraftSignature::None | DraftSignature::Kept { .. }
+            )
+        };
+        let mut changes = self.changes_since(created);
+        changes.from = false;
+        if is_accounts(&self.signature) && is_accounts(&created.signature) {
+            changes.body = self.written != created.written || self.quote != created.quote;
+        }
+        !changes.any()
     }
 
     /// What is different from `saved`.
@@ -276,7 +307,7 @@ impl Draft {
             bcc: self.bcc != saved.bcc,
             subject: self.subject != saved.subject,
             body: self.written != saved.written
-                || self.signature.content() != saved.signature.content()
+                || self.signature.stored() != saved.signature.stored()
                 || self.quote != saved.quote,
             importance: self.importance != saved.importance,
             attachments_added: only_in(self, &before),
@@ -365,20 +396,29 @@ impl Changes {
 
 /// What is known to be saved of a draft while the user goes on writing.
 ///
-/// Saving takes a while and can fail. What was typed meanwhile is still to be saved afterwards, and
-/// after a failure so is everything the attempt was to save.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Saving takes a while and can fail. What was typed meanwhile is still to be saved afterwards. After
+/// a failure nobody knows what the server has: the request may have arrived although its answer did
+/// not. The next save writes everything then, even when the draft is again as it was before, so
+/// that nothing the user deleted meanwhile stays on the server and is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedState {
-    saved: Option<Draft>,
+    /// The draft as it was saved last, or as it was made.
+    base: Draft,
+    is_saved: bool,
+    /// Whether a save may have arrived without a word.
+    is_unclear: bool,
     saving: Option<Draft>,
 }
 
 impl SavedState {
-    /// A draft never saved.
+    /// A draft the program just made, which is saved nowhere: a new message or an answer. It is
+    /// saved as soon as the user changes something.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn created(draft: Draft) -> Self {
         Self {
-            saved: None,
+            base: draft,
+            is_saved: false,
+            is_unclear: false,
             saving: None,
         }
     }
@@ -387,17 +427,32 @@ impl SavedState {
     #[must_use]
     pub const fn opened(draft: Draft) -> Self {
         Self {
-            saved: Some(draft),
+            base: draft,
+            is_saved: true,
+            is_unclear: false,
             saving: None,
+        }
+    }
+
+    /// The program itself added something to the draft it made, such as the quote, which is ready a
+    /// moment after the editor. `add` does the same to the draft it is given.
+    pub fn added(&mut self, add: impl FnOnce(&mut Draft)) {
+        // Once it is saved, what is added is not on the server yet.
+        if !self.is_saved {
+            add(&mut self.base);
         }
     }
 
     /// Whether `draft` has something that is neither saved nor being saved.
     #[must_use]
     pub fn needs_saving(&self, draft: &Draft) -> bool {
-        match self.saving.as_ref().or(self.saved.as_ref()) {
-            Some(latest) => draft.changes_since(latest).any(),
-            None => !draft.is_untouched(),
+        if let Some(saving) = &self.saving {
+            return draft.changes_since(saving).any();
+        }
+        if self.is_saved {
+            self.is_unclear || draft.changes_since(&self.base).any()
+        } else {
+            self.is_unclear || !draft.is_untouched(&self.base)
         }
     }
 
@@ -408,14 +463,15 @@ impl SavedState {
     }
 
     /// Begins to save `draft` and says what to write: `None` when a save is under way or nothing
-    /// changed. The first save writes everything, whatever the changes say.
+    /// changed.
     pub fn begin(&mut self, draft: &Draft) -> Option<Save> {
         if self.is_saving() || !self.needs_saving(draft) {
             return None;
         }
-        let save = match &self.saved {
-            Some(saved) => Save::Changes(draft.changes_since(saved)),
-            None => Save::Everything,
+        let save = if self.is_saved && !self.is_unclear {
+            Save::Changes(draft.changes_since(&self.base))
+        } else {
+            Save::Everything
         };
         self.saving = Some(draft.clone());
         Some(save)
@@ -424,12 +480,21 @@ impl SavedState {
     /// The save that was under way succeeded.
     pub fn succeeded(&mut self) {
         if let Some(saving) = self.saving.take() {
-            self.saved = Some(saving);
+            self.base = saving;
+            self.is_saved = true;
+            self.is_unclear = false;
         }
     }
 
-    /// The save that was under way failed; nothing of it counts as saved.
+    /// The save that was under way failed, whole or in part, or its answer never came. The next one
+    /// writes everything.
     pub fn failed(&mut self) {
+        self.is_unclear |= self.saving.take().is_some();
+    }
+
+    /// The save that was under way certainly wrote nothing, because no request was made (there was
+    /// no connection): the next one writes what changed, without uploading every file again.
+    pub fn not_begun(&mut self) {
         self.saving = None;
     }
 }
@@ -437,7 +502,9 @@ impl SavedState {
 /// What a save writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Save {
-    /// The whole draft, for the first time.
+    /// The whole draft, attachments included, in place of whatever the server has of it: it has
+    /// nothing yet, or an earlier save failed and nobody knows how far it came. After a first save
+    /// whose answer was lost the draft may be there already: look for it before making another.
     Everything,
     /// What changed.
     Changes(Changes),

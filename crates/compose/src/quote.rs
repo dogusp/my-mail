@@ -10,16 +10,17 @@ use std::collections::HashSet;
 use std::fmt;
 
 use my_mail_model::Mailbox;
-use my_mail_sanitize::{BODY_ELEMENT, CID_SCHEME, Policy, sanitize};
+use my_mail_sanitize::{BODY_ELEMENT, CID_SCHEME, Limits, Policy, sanitize};
 
 use crate::document::{self, Block, Document, Inline, Paragraph, Source};
 use crate::fragment::{Converted, Fragment, collect_pictures};
 use crate::markup::{NodeId, ROOT, Tree};
 use crate::original::{AnswerKind, Original, OriginalBody};
-use crate::picture::PictureSource;
-use crate::recipient::RecipientEntry;
+use crate::picture::{EmbeddedPicture, PictureSource, take_embedded};
+use crate::recipient::{RecipientEntry, looks_like_address};
 use crate::scope::{ORIGINAL_CLASS, Sheet, scope};
-use crate::style::Style;
+use crate::sheet::{Rules, needed};
+use crate::style::{Declarations, Style};
 use crate::write_html::{self, Target};
 use crate::write_text;
 
@@ -31,6 +32,7 @@ pub struct Quote {
     text: String,
     pictures: Vec<PictureSource>,
     is_cut: bool,
+    embedded: Vec<EmbeddedPicture>,
 }
 
 impl Quote {
@@ -40,12 +42,12 @@ impl Quote {
     /// Sanitising a long message takes a while: call it on a blocking thread.
     #[must_use]
     pub fn new(original: &Original<'_>, kind: AnswerKind) -> Self {
-        let (body, css, is_cut) = match original.body {
-            OriginalBody::Text(text) => (
-                Fragment::from_text(text).html().to_owned(),
-                String::new(),
-                false,
-            ),
+        let (body, css, is_cut, embedded) = match original.body {
+            OriginalBody::Text(text) => {
+                let start = cut(text, &Limits::default());
+                let html = Fragment::from_text(start).html().to_owned();
+                (html, String::new(), start.len() < text.len(), Vec::new())
+            }
             OriginalBody::Html(html) => sanitised(html),
         };
         let html = if kind == AnswerKind::Forward {
@@ -58,28 +60,35 @@ impl Quote {
                  padding:0 0 0 6pt\">{body}</blockquote>"
             )
         };
-        Self::from_parts(html, css, is_cut)
+        let mut quote = Self::from_parts(html, &css);
+        quote.is_cut |= is_cut;
+        quote.embedded = embedded;
+        quote
     }
 
     /// The quote of a draft that was saved: `html` is what [`html`](Self::html) gave, sanitised
     /// since, and `css` the rules of the whole draft.
     pub(crate) fn from_draft(html: String, css: &str) -> Self {
-        Self::from_parts(html, scope(css, Sheet::Draft), false)
+        Self::from_parts(html, &scope(css, Sheet::Draft))
     }
 
-    fn from_parts(html: String, css: String, is_cut: bool) -> Self {
+    fn from_parts(html: String, css: &str) -> Self {
         let tree = Tree::parse(&html);
-        let (document, _) = document::read(&tree, ROOT, Source::Mail, &PictureSource::from_url);
+        let css = needed(css, &tree);
+        let rules = Rules::parse(&css);
+        let pictures = &PictureSource::from_url;
+        let read = document::read(&tree, ROOT, Source::Mail, &rules, pictures);
         let mut pictures = Vec::new();
-        collect_pictures(&document.blocks, &mut HashSet::new(), &mut pictures);
+        collect_pictures(&read.document.blocks, &mut HashSet::new(), &mut pictures);
         // Backgrounds are pictures too, though a document has none.
-        add_backgrounds(&tree, &css, &mut pictures);
+        add_backgrounds(&tree, &mut pictures);
         Self {
-            text: write_text::write(&document),
+            text: write_text::write(&read.document),
             html,
             css,
             pictures,
-            is_cut,
+            is_cut: read.is_cut,
+            embedded: Vec::new(),
         }
     }
 
@@ -92,7 +101,16 @@ impl Quote {
             text: fragment.text().to_owned(),
             pictures: fragment.pictures().to_vec(),
             is_cut: false,
+            embedded: Vec::new(),
         }
+    }
+
+    /// The pictures that stood in the HTML of the original itself (`data:`), which Gmail and Outlook
+    /// do not show there. The quote shows them by their Content-IDs, so each has to become an
+    /// attachment of the draft: take them out before the quote goes into it.
+    #[must_use]
+    pub fn take_embedded(&mut self) -> Vec<EmbeddedPicture> {
+        std::mem::take(&mut self.embedded)
     }
 
     /// The quote as the editor can hold it, for changing it. What the editor cannot show, such as
@@ -109,7 +127,8 @@ impl Quote {
         &self.html
     }
 
-    /// Its style sheet. Every rule matches only inside the quote.
+    /// Its style sheet: the rules that match something in it, without pictures. Every rule matches
+    /// only inside the quote.
     #[must_use]
     pub fn css(&self) -> &str {
         &self.css
@@ -127,7 +146,8 @@ impl Quote {
         &self.pictures
     }
 
-    /// Whether the end of the original is missing, because it is larger than the sanitiser reads.
+    /// Whether the end of the original is missing, because it is larger than a message we read
+    /// ([`Limits`]).
     /// Somebody who forwards it should know.
     #[must_use]
     pub const fn is_cut(&self) -> bool {
@@ -144,15 +164,19 @@ impl fmt::Debug for Quote {
             .field("css_bytes", &self.css.len())
             .field("pictures", &self.pictures.len())
             .field("is_cut", &self.is_cut)
+            .field("embedded", &self.embedded.len())
             .finish_non_exhaustive()
     }
 }
 
-/// The body of an HTML original as a `div`, its style sheet, and whether its end is missing.
-fn sanitised(html: &str) -> (String, String, bool) {
+/// The body of an HTML original as a `div`, its style sheet, whether its end is missing, and the
+/// pictures that were in it.
+fn sanitised(html: &str) -> (String, String, bool, Vec<EmbeddedPicture>) {
     let safe = sanitize(html, &Policy::allowing_remote_pictures());
     let mut tree = Tree::parse(safe.body());
     restore_content_ids(&mut tree);
+    let embedded = take_embedded(&mut tree);
+    hide(&mut tree, &Rules::parse(safe.css()));
     for element in tree.elements_mut() {
         if element.name != BODY_ELEMENT {
             continue;
@@ -168,8 +192,59 @@ fn sanitised(html: &str) -> (String, String, bool) {
     }
     let mut body = String::new();
     tree.write_children(ROOT, &mut body);
-    let css = scope(&content_ids_in_css(safe.css()), Sheet::Original);
-    (body, css, safe.report().limits.text_is_missing())
+    let css = scope(safe.css(), Sheet::Original);
+    let is_cut = safe.report().limits.text_is_missing();
+    (body, css, is_cut, embedded)
+}
+
+/// Writes on every element that a rule hides that it is hidden: programs that do not read style
+/// sheets would show it.
+fn hide(tree: &mut Tree, rules: &Rules) {
+    if rules.is_empty() {
+        return;
+    }
+    let parents = tree.parents();
+    let hidden = (0..parents.len())
+        .filter(|id| rules.of(*id, tree, &parents).is_hidden())
+        .collect::<Vec<_>>();
+    for id in hidden {
+        let Some(element) = tree.element_mut(id) else {
+            continue;
+        };
+        let style = element.attrs.iter_mut().find(|(name, _)| name == "style");
+        match style {
+            Some((_, style)) if Declarations::parse(style).get("display").is_some() => {}
+            Some((_, style)) => style.push_str(";display:none"),
+            None => {
+                let style = ("style".to_owned(), "display:none".to_owned());
+                element.attrs.push(style);
+            }
+        }
+    }
+}
+
+/// The start of a plain text whose HTML is within the limits an HTML original has.
+fn cut<'a>(text: &'a str, limits: &Limits) -> &'a str {
+    let (mut bytes, mut elements) = (0, 1);
+    let mut after_space = true;
+    for (index, c) in text.char_indices() {
+        // At least what `Fragment::from_text` writes for it.
+        bytes += match c {
+            '\n' | '\r' => "<div><br></div>".len(),
+            '\t' => " &nbsp; &nbsp;".len(),
+            ' ' if after_space => "&nbsp;".len(),
+            '&' => "&amp;".len(),
+            '<' | '>' => "&lt;".len(),
+            '\u{a0}' => "&nbsp;".len(),
+            c => c.len_utf8(),
+        };
+        after_space = matches!(c, ' ' | '\t' | '\n' | '\r');
+        elements += usize::from(matches!(c, '\n' | '\r'));
+        if bytes > limits.max_output_bytes || elements > limits.max_elements {
+            return &text[..index];
+        }
+    }
+    text
 }
 
 /// Turns the addresses the sanitiser gives the parts of a message for the viewer back into `cid:`
@@ -195,12 +270,12 @@ pub(crate) fn restore_content_ids(tree: &mut Tree) {
 
 /// The same in CSS, where the sanitiser writes every address as `url("…")`; inside a string it
 /// escapes the quotation mark, so this is found nowhere else.
-pub(crate) fn content_ids_in_css(css: &str) -> String {
+fn content_ids_in_css(css: &str) -> String {
     css.replace(&format!("url(\"{CID_SCHEME}:"), "url(\"cid:")
 }
 
 /// Adds the parts of the message used as backgrounds.
-fn add_backgrounds(tree: &Tree, css: &str, pictures: &mut Vec<PictureSource>) {
+fn add_backgrounds(tree: &Tree, pictures: &mut Vec<PictureSource>) {
     let mut seen = pictures.iter().cloned().collect::<HashSet<_>>();
     let mut add = |url: &str| {
         if let Some(picture) = PictureSource::from_url(url)
@@ -222,7 +297,6 @@ fn add_backgrounds(tree: &Tree, css: &str, pictures: &mut Vec<PictureSource>) {
             in_css(style, &mut add);
         }
     }
-    in_css(css, &mut add);
 }
 
 fn text(text: &str, bold: bool) -> Inline {
@@ -240,10 +314,19 @@ fn line(inlines: Vec<Inline>) -> Block {
     })
 }
 
+/// The name of `mailbox`, or its address when there is none or the name looks like another one.
+fn shown_name(mailbox: &Mailbox) -> &str {
+    if looks_like_address(mailbox.name.as_str()) && !mailbox.address.as_str().is_empty() {
+        mailbox.address.as_str()
+    } else {
+        mailbox.label()
+    }
+}
+
 /// `On Mon, 14 Dec 2026 at 09:58, Mara Weber wrote:`
 fn attribution(original: &Original<'_>) -> Document {
     let author = original.from.as_ref().or(original.sender.as_ref());
-    let author = author.map(Mailbox::label).filter(|label| !label.is_empty());
+    let author = author.map(shown_name).filter(|label| !label.is_empty());
     let sent = original.sent.map(|sent| {
         let (date, time) = sent.date_and_time();
         format!("On {date} at {time}")

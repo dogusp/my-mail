@@ -13,7 +13,10 @@ my-mail-model.workspace = true
 # The original of a reply or forward, and pasted HTML, are a stranger's: only sanitised HTML is
 # quoted or put in the editor.
 my-mail-sanitize = { path = "../sanitize" }
-# The colour names of CSS. In the tree already through crates/sanitize.
+# Pictures inside the HTML (`data:` URLs) become parts of the message. In the workspace already.
+base64.workspace = true
+# The colour names of CSS, and reading the selectors of a sanitised sheet. In the tree already
+# through crates/sanitize.
 cssparser = "0.38.0"
 # The HTML tokenizer (the same version as crates/sanitize, so one copy is built), for the markup
 # QTextDocument and the sanitiser write.

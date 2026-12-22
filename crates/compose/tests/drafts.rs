@@ -4,14 +4,15 @@
 // Test helpers outside `#[test]` functions fail by panicking, like the tests themselves.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use my_mail_compose::{
     AnswerKind, Attachment, AttachmentId, AttachmentWords, Blocker, Body, Changes, Draft,
-    DraftSignature, Field, Fragment, Original, OriginalBody, OwnAddresses, PictureSource, Quote,
-    Recipient, RecipientList, Save, SavedBody, SavedState, Sender, SentAt, SignatureId, Warning,
-    check, new_content_id,
+    DraftSignature, Field, Fragment, MANY_PEOPLE, Mention, Original, OriginalBody, OwnAddresses,
+    PictureSource, Quote, Recipient, RecipientList, Save, SavedBody, SavedState, Sender, SentAt,
+    SignatureId, Warning, check, large_audience, new_content_id,
 };
 use my_mail_model::{
     AccountId, ClaimedAddress, Importance, MAX_RECIPIENTS, Mailbox, MessageId, SafeFileName,
@@ -145,6 +146,11 @@ fn the_line_above_a_quote_says_what_is_known() {
     assert_eq!(line(&message), "Original message:");
     message.sent = Some(SentAt::new(Timestamp::from_unix_millis(0), 0));
     assert_eq!(line(&message), "On Thu, 1 Jan 1970 at 00:00:");
+    message.sender = Some(mailbox("ceo@example.com", "x@evil.example"));
+    assert_eq!(
+        line(&message),
+        "On Thu, 1 Jan 1970 at 00:00, x@evil.example wrote:"
+    );
     message.sender = Some(mailbox("", "s@example.com"));
     assert_eq!(
         line(&message),
@@ -189,6 +195,66 @@ fn a_quoted_message_is_confined_and_harmless() {
 }
 
 #[test]
+fn the_style_sheet_of_a_quote_is_small() {
+    let html = "<style>p{color:red;background:url(https://example.com/a.png)}\
+                .gone, p.here{margin:0} #gone{margin:0} td{margin:0} .x{background:url(cid:q)}\
+                @media (max-width:9px){.gone{margin:0} .here{margin:0}}\
+                @media (max-width:8px){.gone{margin:0}}</style>\
+                <p class='here x'>Hi<b style='background:url(cid:own)'>x</b>";
+    let quote = Quote::new(&original(OriginalBody::Html(html)), AnswerKind::Reply);
+    assert_eq!(
+        quote.css(),
+        ".mail-original p{color:red}.mail-original p.here{margin:0}\
+         @media (max-width: 9px){.mail-original .here, .mail-original.here{margin:0}}"
+    );
+    assert_eq!(quote.pictures(), [PictureSource::Inline("own".to_owned())]);
+    // Gmail drops a style element that is longer than 8192 characters, and all after it.
+    let (mut rules, mut used) = (String::new(), String::new());
+    for n in 0..900 {
+        write!(rules, ".c{n}{{color:red}}").unwrap();
+        write!(used, "<i class=c{n}>x</i>").unwrap();
+    }
+    let html = format!("<style>{rules}</style>{used}");
+    let quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Reply);
+    let body = Body::new(&Fragment::from_text("a"), None, Some(&quote));
+    let sheets = body.html.split("<style>").skip(1);
+    let lengths = sheets.map(|sheet| sheet.find("</style>").unwrap());
+    let lengths = lengths.collect::<Vec<_>>();
+    assert!(lengths.len() > 3 && lengths.iter().all(|length| *length <= 8192));
+    assert_eq!(SavedBody::read(&body.html).quote, Some(quote));
+}
+
+#[test]
+fn hidden_text_of_the_original_does_not_appear() {
+    let html = "<style>.pre{display:none}</style><div class=pre style='color:red'>HIDDEN</div>seen";
+    let quote = Quote::new(&original(OriginalBody::Html(html)), AnswerKind::Reply);
+    assert!(quote.text().contains("seen") && !quote.text().contains("HIDDEN"));
+    // Where style sheets are not read either.
+    assert!(quote.html().contains("style=\"color:red;display:none\""));
+    assert!(!quote.to_fragment().fragment.text().contains("HIDDEN"));
+    let body = Body::new(&Fragment::from_text("a"), None, Some(&quote));
+    assert_eq!(SavedBody::read(&body.html).quote, Some(quote));
+}
+
+#[test]
+fn pictures_inside_the_html_of_an_original_become_parts() {
+    let data = "data:image/png;base64,iVBORw0KGgo=";
+    let html = format!(
+        "<table background='{data}'><tr><td style='background:url({data})'><img src='{data}'></table>"
+    );
+    let mut quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Forward);
+    let embedded = quote.take_embedded();
+    let [picture] = embedded.as_slice() else {
+        panic!("{embedded:?}");
+    };
+    assert!(!quote.html().contains("data:"));
+    let part = PictureSource::Inline(picture.content_id.clone());
+    assert_eq!(quote.html().matches(&part.url()).count(), 3);
+    assert_eq!(quote.pictures(), [part]);
+    assert_eq!(quote.take_embedded(), []);
+}
+
+#[test]
 fn a_cut_original_says_so() {
     let html = "x".repeat(9 * 1024 * 1024);
     let quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Forward);
@@ -199,7 +265,9 @@ fn a_cut_original_says_so() {
 fn real_messages_survive_being_quoted_saved_and_opened() {
     for (name, html) in mail_corpus() {
         for kind in [AnswerKind::Reply, AnswerKind::Forward] {
-            let quote = Quote::new(&original(OriginalBody::Html(&html)), kind);
+            let mut quote = Quote::new(&original(OriginalBody::Html(&html)), kind);
+            // They are attachments of the draft, not of the quote, once it is saved.
+            let _ = quote.take_embedded();
             let written = Fragment::from_text("Hello");
             let signature = Fragment::from_text("Me");
             let body = Body::new(&written, Some(&signature), Some(&quote));
@@ -309,6 +377,51 @@ fn a_signature_is_swapped_unless_the_user_changed_it() {
     assert!(matches!(restored("five"), DraftSignature::Changed(_)));
 }
 
+#[test]
+fn a_signature_taken_out_stays_out_when_the_draft_is_opened() {
+    let mut draft = reply(AnswerKind::Reply);
+    let opened = |draft: &Draft| {
+        let signature = SavedBody::read(&draft.body().html).signature;
+        signature.map_or(DraftSignature::None, |s| DraftSignature::restored(s, &[]))
+    };
+    for left in [DraftSignature::Removed, DraftSignature::None] {
+        draft.signature = left.clone();
+        assert_eq!(opened(&draft), left);
+        assert!(!draft.body().text.contains("-- "));
+    }
+}
+
+#[test]
+fn a_long_text_does_not_push_the_quote_out() {
+    let mut draft = reply(AnswerKind::Reply);
+    draft.written = Fragment::from_text(&"line\n".repeat(120_000));
+    let saved = SavedBody::read(&draft.body().html);
+    assert!(!saved.written.is_cut && saved.written.fragment == draft.written);
+    assert_eq!(saved.quote, draft.quote);
+}
+
+#[test]
+fn a_very_long_plain_original_is_cut_and_the_rest_comes_back() {
+    let tabs = "\t".repeat(2 * 1024 * 1024);
+    let long = "word & ".repeat(1024 * 1024);
+    let short = "a\n".repeat(512 * 1024);
+    for text in [&tabs, &long, &short] {
+        let quote = Quote::new(&original(OriginalBody::Text(text)), AnswerKind::Forward);
+        assert!(quote.is_cut() && quote.html().len() < 7 * 1024 * 1024);
+        if text.len() > short.len() {
+            // Within the length; the many lines are what used to be lost.
+            continue;
+        }
+        let written = Fragment::from_text("Hello");
+        let saved = SavedBody::read(&Body::new(&written, None, Some(&quote)).html);
+        assert_eq!(saved.written.fragment, written);
+        assert_eq!(saved.quote.unwrap().text(), quote.text());
+    }
+    let whole = "a\n".repeat(20_000);
+    let quote = Quote::new(&original(OriginalBody::Text(&whole)), AnswerKind::Forward);
+    assert!(!quote.is_cut());
+}
+
 fn file(id: i64, content_id: Option<&str>) -> Attachment {
     Attachment {
         id: AttachmentId(id),
@@ -385,7 +498,8 @@ fn a_forgotten_file_is_noticed_in_the_users_own_words() {
     let warns = |draft: &Draft, words: &AttachmentWords| {
         check(draft, words)
             .warnings
-            .contains(&Warning::NoAttachment)
+            .iter()
+            .any(|warning| matches!(warning, Warning::NoAttachment(_)))
     };
     let words = AttachmentWords::english();
     let mut draft = Draft::new(me("me@example.com"), signature(1, "attachment policy"));
@@ -399,6 +513,9 @@ fn a_forgotten_file_is_noticed_in_the_users_own_words() {
         assert_eq!(warns(&draft, &words), expected, "{text}");
     }
     draft.subject = Subject::new("Report attached");
+    assert!(warns(&draft, &words));
+    // A picture in the text is not the file.
+    draft.attachments.push(file(2, Some("logo")));
     assert!(warns(&draft, &words));
     draft.attachments.push(file(1, None));
     assert!(!warns(&draft, &words));
@@ -415,6 +532,69 @@ fn a_forgotten_file_is_noticed_in_the_users_own_words() {
         draft.written = Fragment::from_text(text);
         assert!(warns(&draft, &more) && !warns(&draft, &words), "{text}");
     }
+}
+
+#[test]
+fn the_word_about_a_file_can_be_found() {
+    let words = AttachmentWords::english().with(["see the file"]);
+    let mention = |draft: &Draft| {
+        check(draft, &words)
+            .warnings
+            .into_iter()
+            .find_map(|warning| match warning {
+                Warning::NoAttachment(mention) => Some(mention),
+                Warning::NoSubject => None,
+            })
+    };
+    let mut draft = Draft::new(me("me@example.com"), DraftSignature::None);
+    // Neither the address of a link nor the description of a picture is the user's text.
+    draft.written = Fragment::from_mail(
+        "<a href='https://example.com/attached'>x</a><img src='cid:a' alt='attached'>",
+    )
+    .fragment;
+    assert_eq!(mention(&draft), None);
+    draft.written = Fragment::from_mail(
+        "<blockquote>is it attached?</blockquote><p>&gt; or Attached</p>\
+         <ul><li>unattached</li><li>It is <b>Att</b>ached. The attachment</li></ul>",
+    )
+    .fragment;
+    let expected = Mention {
+        phrase: "attached".to_owned(),
+        occurrence: 2,
+        is_in_subject: false,
+    };
+    assert_eq!(mention(&draft), Some(expected));
+    draft.written =
+        Fragment::from_mail("<table><tr><td>See<br>the FILE</td></tr></table>").fragment;
+    let expected = Mention {
+        phrase: "see the file".to_owned(),
+        occurrence: 0,
+        is_in_subject: false,
+    };
+    assert_eq!(mention(&draft), Some(expected));
+    draft.written = Fragment::default();
+    draft.subject = Subject::new("Enclosed: plans");
+    assert!(mention(&draft).unwrap().is_in_subject);
+}
+
+#[test]
+fn an_answer_to_many_people_says_so() {
+    let people = |count: usize| {
+        let people = (0..count).map(|n| format!("p{n}@example.com"));
+        recipients(&people.collect::<Vec<_>>().join(";"))
+    };
+    let mut draft = reply(AnswerKind::ReplyAll);
+    draft.to = people(MANY_PEOPLE - 1);
+    draft.cc = recipients("p0@example.com, bad");
+    assert_eq!(large_audience(&draft), None);
+    draft.cc = recipients("p0@example.com, x@example.com");
+    // Those in Bcc are the user's own addition.
+    draft.bcc = recipients("y@example.com");
+    assert_eq!(large_audience(&draft), Some(MANY_PEOPLE));
+    draft.answering.as_mut().unwrap().kind = AnswerKind::Forward;
+    assert_eq!(large_audience(&draft), None);
+    draft.answering = None;
+    assert_eq!(large_audience(&draft), None);
 }
 
 #[test]
@@ -479,6 +659,13 @@ fn what_changed_is_known_field_by_field() {
             },
         ),
         (
+            changed(&|d| d.signature = DraftSignature::None),
+            Changes {
+                body: true,
+                ..none.clone()
+            },
+        ),
+        (
             changed(&|d| d.quote = None),
             Changes {
                 body: true,
@@ -512,31 +699,19 @@ fn what_changed_is_known_field_by_field() {
 #[test]
 fn what_is_typed_while_saving_is_saved_next() {
     let mut draft = Draft::new(me("me@example.com"), signature(1, "Me"));
-    let mut state = SavedState::new();
-    assert!(draft.is_untouched() && state.begin(&draft).is_none());
+    let mut state = SavedState::created(draft.clone());
+    assert!(state.begin(&draft).is_none());
     draft.written = Fragment::from_text("a");
     assert_eq!(state.begin(&draft), Some(Save::Everything));
     assert!(state.is_saving() && !state.needs_saving(&draft));
     draft.written = Fragment::from_text("ab");
     assert!(state.needs_saving(&draft) && state.begin(&draft).is_none());
-    state.failed();
-    assert_eq!(state.begin(&draft), Some(Save::Everything));
-    draft.subject = Subject::new("s");
     state.succeeded();
+    draft.subject = Subject::new("s");
     let Some(Save::Changes(changes)) = state.begin(&draft) else {
         panic!("{state:?}");
     };
-    assert_eq!(
-        changes,
-        Changes {
-            subject: true,
-            ..Changes::default()
-        }
-    );
-    // A failed save counts for nothing, whatever it had been writing.
-    state.failed();
-    assert!(state.needs_saving(&draft));
-    state.begin(&draft);
+    assert!(changes.subject && changes.body && !changes.to);
     state.succeeded();
     state.succeeded();
     assert!(!state.needs_saving(&draft));
@@ -544,22 +719,112 @@ fn what_is_typed_while_saving_is_saved_next() {
 }
 
 #[test]
-fn an_untouched_answer_leaves_nothing_behind() {
-    let mut answer = reply(AnswerKind::ReplyAll);
-    assert!(!answer.is_untouched());
-    answer.written = Fragment::default();
-    assert!(answer.is_untouched());
-    answer.signature = DraftSignature::Changed(Fragment::from_text("x"));
-    assert!(!answer.is_untouched());
-    let mut new = Draft::new(me("me@example.com"), DraftSignature::None);
-    new.to = recipients("a@example.com");
-    assert!(!new.is_untouched());
+fn after_a_lost_answer_everything_is_written_again() {
+    let mut draft = Draft::new(me("me@example.com"), DraftSignature::None);
+    draft.written = Fragment::from_text("Hi");
+    draft.attachments.push(file(1, None));
+    let mut state = SavedState::opened(draft.clone());
+    let mut more = draft.clone();
+    more.written = Fragment::from_text("Hi, and what I should not say");
+    assert!(matches!(state.begin(&more), Some(Save::Changes(_))));
+    state.failed();
+    // Deleted again: the server may have it all the same.
+    assert!(state.needs_saving(&draft));
+    assert_eq!(state.begin(&draft), Some(Save::Everything));
+    state.failed();
+    assert_eq!(state.begin(&draft), Some(Save::Everything));
+    state.succeeded();
+    assert!(!state.needs_saving(&draft));
+
+    // The same for the first save of a draft that is empty again.
+    let empty = Draft::new(me("me@example.com"), DraftSignature::None);
+    let mut state = SavedState::created(empty.clone());
+    state.begin(&draft);
+    state.failed();
+    assert_eq!(state.begin(&empty), Some(Save::Everything));
+}
+
+#[test]
+fn a_save_that_never_began_leaves_the_server_as_it_was() {
+    let saved = reply(AnswerKind::Reply);
+    let mut state = SavedState::opened(saved.clone());
+    let mut draft = saved.clone();
+    draft.written = Fragment::from_text("more");
+    state.begin(&draft);
+    state.not_begun();
+    assert!(state.needs_saving(&draft) && !state.needs_saving(&saved));
+    assert!(matches!(state.begin(&draft), Some(Save::Changes(_))));
+    // It says nothing about an earlier attempt that may have arrived.
+    state.failed();
+    state.begin(&draft);
+    state.not_begun();
+    assert_eq!(state.begin(&draft), Some(Save::Everything));
+    // Without a save under way there is nothing to fail.
+    state.succeeded();
+    state.failed();
+    assert!(!state.needs_saving(&draft));
+}
+
+#[test]
+fn an_answer_is_saved_as_soon_as_the_user_changed_anything() {
+    let created = {
+        let mut draft = reply(AnswerKind::ReplyAll);
+        draft.written = Fragment::default();
+        draft.attachments.push(file(1, None));
+        draft
+    };
+    let state = SavedState::created(created.clone());
+    assert!(created.is_untouched(&created) && !state.needs_saving(&created));
+    let edited = |change: &dyn Fn(&mut Draft)| {
+        let mut draft = created.clone();
+        change(&mut draft);
+        draft
+    };
+    for draft in [
+        edited(&|d| d.quote = Some(Quote::edited(&Fragment::from_text("> a\nno")))),
+        edited(&|d| d.quote = None),
+        edited(&|d| d.to = recipients("x@example.com")),
+        edited(&|d| d.cc = recipients("x@example.com")),
+        edited(&|d| d.bcc = recipients("x@example.com")),
+        edited(&|d| d.subject = Subject::new("y")),
+        edited(&|d| d.written = Fragment::from_text("z")),
+        edited(&|d| d.importance = Importance::High),
+        edited(&|d| d.signature = DraftSignature::Removed),
+        edited(&|d| d.signature = DraftSignature::Changed(Fragment::from_text("x"))),
+        edited(&|d| d.attachments.clear()),
+        edited(&|d| d.attachments.push(file(2, None))),
+    ] {
+        assert!(!draft.is_untouched(&created) && state.needs_saving(&draft));
+    }
+    // Another address to send from, with its signature, is nothing to keep.
+    let from = edited(&|d| d.set_from(me("alias@example.com"), signature(2, "two")));
+    assert!(from.is_untouched(&created) && !state.needs_saving(&from));
+}
+
+#[test]
+fn what_the_program_adds_later_is_not_the_users_change() {
+    let mut draft = reply(AnswerKind::Forward);
+    draft.written = Fragment::default();
+    let quote = draft.quote.take();
+    let mut state = SavedState::created(draft.clone());
+    let add = |draft: &mut Draft| draft.quote.clone_from(&quote);
+    add(&mut draft);
+    state.added(add);
+    assert!(!state.needs_saving(&draft));
+    // On the server it is not until it is saved.
+    let mut early = draft.clone();
+    early.quote = None;
+    let mut state = SavedState::opened(early);
+    state.added(add);
+    assert!(state.needs_saving(&draft));
 }
 
 #[test]
 fn debug_output_holds_nothing_personal() {
     let mut draft = reply(AnswerKind::ReplyAll);
-    draft.attachments.push(file(1, None));
+    draft
+        .attachments
+        .push(file(1, Some("one-photo-of-mara.pdf")));
     let shown = format!("{draft:?} {:?} {:?}", draft.body(), draft.envelope()).to_lowercase();
     for private in ["example", "mara", "jonas", "plans", "yes.", "pdf", "one"] {
         // "None" is not "one".

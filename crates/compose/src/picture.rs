@@ -1,11 +1,16 @@
 //! Pictures in the text of a message.
 
+use std::collections::HashMap;
 use std::fmt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use percent_encoding::{
     AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode,
 };
 use uuid::Uuid;
+
+use crate::markup::Tree;
 
 /// What a `cid:` URL holds unescaped, as the sanitiser writes it.
 const CONTENT_ID: &AsciiSet = &NON_ALPHANUMERIC
@@ -62,6 +67,78 @@ impl fmt::Debug for PictureSource {
             Self::Remote(_) => "Remote(<redacted>)",
         })
     }
+}
+
+/// A picture that stood in the HTML itself (a `data:` URL), which Gmail and Outlook do not show: it
+/// has to go with the message as a part with this Content-ID.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmbeddedPicture {
+    /// The Content-ID the HTML shows it by now.
+    pub content_id: String,
+    /// What it is, such as `image/png`: the type its bytes begin as.
+    pub media_type: String,
+    /// The picture.
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for EmbeddedPicture {
+    /// Without the picture and its Content-ID.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EmbeddedPicture")
+            .field("media_type", &self.media_type)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Takes the pictures out of the HTML the sanitiser wrote and gives each a Content-ID instead; the
+/// same picture is taken once.
+pub(crate) fn take_embedded(tree: &mut Tree) -> Vec<EmbeddedPicture> {
+    let mut urls = HashMap::new();
+    let mut found = Vec::new();
+    let mut part = |url: &str| -> Option<String> {
+        if let Some(part) = urls.get(url) {
+            return Some(PictureSource::url(part));
+        }
+        let (media_type, encoded) = url.strip_prefix("data:")?.split_once(";base64,")?;
+        let bytes = STANDARD.decode(encoded).ok()?;
+        let content_id = new_content_id();
+        let source = PictureSource::Inline(content_id.clone());
+        let address = source.url();
+        urls.insert(url.to_owned(), source);
+        found.push(EmbeddedPicture {
+            content_id,
+            media_type: media_type.to_owned(),
+            bytes,
+        });
+        Some(address)
+    };
+    for element in tree.elements_mut() {
+        for (name, value) in &mut element.attrs {
+            match name.as_str() {
+                "src" | "background" => {
+                    if let Some(address) = part(value) {
+                        *value = address;
+                    }
+                }
+                "style" if value.contains("url(\"data:") => {
+                    let mut pieces = value.split("url(\"");
+                    let mut out = pieces.next().unwrap_or_default().to_owned();
+                    for piece in pieces {
+                        let (url, after) = piece.split_once('"').unwrap_or((piece, ""));
+                        out.push_str("url(\"");
+                        out.push_str(part(url).as_deref().unwrap_or(url));
+                        out.push('"');
+                        out.push_str(after);
+                    }
+                    *value = out;
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 /// A Content-ID for a picture put in a message: random, so it says nothing about the computer or

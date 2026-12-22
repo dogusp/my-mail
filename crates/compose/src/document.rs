@@ -3,17 +3,22 @@
 //! reader makes it from HTML, one writer makes mail HTML from it (`write_html`) and one plain text
 //! (`write_text`), so nothing of a program's markup reaches a message.
 
+use std::cell;
 use std::rc::Rc;
 
-use my_mail_sanitize::content_id_of;
+use my_mail_sanitize::BODY_ELEMENT;
 
 use crate::link::link_target;
 use crate::markup::{Element, Node, NodeId, ROOT, Tree};
 use crate::picture::PictureSource;
+use crate::sheet::Rules;
 use crate::style::{Declarations, Script, Side, Style, colour, font_size};
 
 /// How far a quote level or an indentation step moves text, in pixels: what `QTextDocument` uses.
 pub(crate) const STEP: f32 = 40.0;
+
+/// The least margin that is a space between paragraphs, in pixels: Word writes `.0001pt` for none.
+const MIN_SPACE: f32 = 3.0;
 
 /// The most steps text is indented.
 const MAX_INDENT: usize = 8;
@@ -28,6 +33,39 @@ const MAX_SPAN: u32 = 1000;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Document {
     pub(crate) blocks: Vec<Block>,
+}
+
+impl Document {
+    /// Calls `change` for every picture.
+    pub(crate) fn for_each_picture(&mut self, change: &mut dyn FnMut(&mut Picture)) {
+        for_each_picture(&mut self.blocks, change);
+    }
+}
+
+fn for_each_picture(blocks: &mut [Block], change: &mut dyn FnMut(&mut Picture)) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(paragraph) => {
+                for inline in &mut paragraph.inlines {
+                    if let Inline::Picture(picture) = inline {
+                        change(picture);
+                    }
+                }
+            }
+            Block::Quote(blocks) => for_each_picture(blocks, change),
+            Block::List(list) => {
+                for item in &mut list.items {
+                    for_each_picture(item, change);
+                }
+            }
+            Block::Table(table) => {
+                for cell in table.rows.iter_mut().flatten() {
+                    for_each_picture(&mut cell.blocks, change);
+                }
+            }
+            Block::Rule => {}
+        }
+    }
 }
 
 /// Something that starts on a line of its own.
@@ -129,19 +167,41 @@ pub(crate) enum Source {
     Paste,
 }
 
-/// Reads the HTML in `root`. `pictures` gives the picture a `src` stands for; without one the
+/// The most lines of preformatted text that are read from outside. Elements have a limit of their
+/// own, but each of these costs as much and only two bytes of the message.
+const MAX_PREFORMATTED_LINES: usize = 200_000;
+
+/// What was read.
+#[derive(Debug, Default)]
+pub(crate) struct Read {
+    pub(crate) document: Document,
+    /// How many pictures nothing was known about.
+    pub(crate) pictures_left_out: usize,
+    /// Whether lines are missing, because there were too many.
+    pub(crate) is_cut: bool,
+}
+
+/// Reads the HTML in `root`, which looks as `rules` say. `pictures` gives the picture a `src` stands for; without one the
 /// picture is left out and counted.
 pub(crate) fn read(
     tree: &Tree,
     root: NodeId,
     source: Source,
+    rules: &Rules,
     pictures: &dyn Fn(&str) -> Option<PictureSource>,
-) -> (Document, usize) {
+) -> Read {
     let mut reader = Reader {
         tree,
+        rules,
+        parents: if rules.is_empty() {
+            Vec::new()
+        } else {
+            tree.parents()
+        },
         source,
         pictures,
         left_out: 0,
+        lines: cell::Cell::new(0),
     };
     let mut out = reader.builder();
     let flow = Flow {
@@ -149,12 +209,13 @@ pub(crate) fn read(
         ..Flow::default()
     };
     reader.children(root, &flow, &mut out);
-    (
-        Document {
+    Read {
+        document: Document {
             blocks: out.finish(),
         },
-        reader.left_out,
-    )
+        pictures_left_out: reader.left_out,
+        is_cut: reader.lines.get() > MAX_PREFORMATTED_LINES,
+    }
 }
 
 /// Plain text: every line a paragraph.
@@ -179,25 +240,15 @@ pub(crate) fn from_text(text: &str) -> Document {
 }
 
 /// Reads what the editor gives as its HTML.
-pub(crate) fn read_editor(
-    html: &str,
-    pictures: &dyn Fn(&str) -> Option<PictureSource>,
-) -> (Document, usize) {
+pub(crate) fn read_editor(html: &str, pictures: &dyn Fn(&str) -> Option<PictureSource>) -> Read {
     // A list item whose number or bullet is formatted gets two `style` attributes from
     // QTextDocument, `<li style="…;" style="…">`, and an HTML parser keeps only the first. A quote
     // inside a value or a text is written `&quot;`, so this is found nowhere else.
     let html = html.replace(";\" style=\"", "; ");
     let tree = Tree::parse(&html);
     let root = tree.find("body").unwrap_or(ROOT);
-    read(&tree, root, Source::Editor, pictures)
-}
-
-/// The picture a `src` of the sanitiser stands for.
-pub(crate) fn sanitised_picture(src: &str) -> Option<PictureSource> {
-    content_id_of(src).map(PictureSource::Inline).or_else(|| {
-        src.starts_with("https://")
-            .then(|| PictureSource::Remote(src.to_owned()))
-    })
+    // Its style sheet is the same for every document and says nothing about this one.
+    read(&tree, root, Source::Editor, &Rules::default(), pictures)
 }
 
 /// What an element hands down to what is in it.
@@ -212,12 +263,21 @@ struct Flow {
 
 struct Reader<'a> {
     tree: &'a Tree,
+    rules: &'a Rules,
+    parents: Vec<NodeId>,
     source: Source,
     pictures: &'a dyn Fn(&str) -> Option<PictureSource>,
     left_out: usize,
+    /// How many lines of preformatted text were read.
+    lines: cell::Cell<usize>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    /// What the style sheet and its `style` attribute say about an element.
+    fn css(&self, id: NodeId) -> Declarations<'a> {
+        self.rules.of(id, self.tree, &self.parents)
+    }
+
     fn builder(&self) -> Builder {
         Builder {
             last_break_counts: self.source == Source::Editor,
@@ -252,7 +312,15 @@ impl Reader<'_> {
         for c in text.chars() {
             match c {
                 '\n' if self.source == Source::Editor => {}
-                '\n' if flow.keeps_spaces => out.line_break(flow.setting),
+                '\n' if flow.keeps_spaces => {
+                    if flow.setting.kind == Kind::Pre {
+                        self.lines.set(self.lines.get() + 1);
+                        if self.lines.get() > MAX_PREFORMATTED_LINES {
+                            return;
+                        }
+                    }
+                    out.line_break(flow.setting);
+                }
                 '\u{2028}' | '\u{2029}' => out.line_break(flow.setting),
                 '\t' if flow.setting.kind == Kind::Pre => out.push(c, &style, flow.setting),
                 '\t' if flow.keeps_spaces => {
@@ -267,7 +335,7 @@ impl Reader<'_> {
     }
 
     fn element(&mut self, id: NodeId, element: &Element, outer: &Flow, out: &mut Builder) {
-        let css = Declarations::parse(element.attr("style").unwrap_or_default());
+        let css = self.css(id);
         if self.source != Source::Editor && (css.is_hidden() || element.attr("hidden").is_some()) {
             return;
         }
@@ -331,13 +399,11 @@ impl Reader<'_> {
             }
             _ => {}
         }
-        if let Some(value) = element.attr("bgcolor")
-            && self.source == Source::Paste
-        {
-            // Only to know whether the text needs it.
-            style.background = colour(&value.to_ascii_lowercase()).or(style.background);
-        }
         style.apply(css);
+        if element.name == BODY_ELEMENT {
+            // The colour of the page is not one behind the words, unless they need it.
+            style.background = style.background.filter(|colour| !colour.is_light());
+        }
         if let Some(keeps) = css.keeps_spaces()
             && self.source != Source::Editor
         {
@@ -381,7 +447,7 @@ impl Reader<'_> {
             .chain(css.margin(Side::Bottom))
             .reduce(f32::max);
         setting.spaced = setting.kind != Kind::Pre
-            && margin.map_or(heading || element.name == "p", |margin| margin > 0.0);
+            && margin.map_or(heading || element.name == "p", |margin| margin >= MIN_SPACE);
         let left = css.margin(Side::Left).unwrap_or_default();
         let quoted = if self.source == Source::Editor {
             quote_level(css)
@@ -475,7 +541,7 @@ impl Reader<'_> {
         for child in tree.children(id) {
             match tree.node(*child) {
                 Node::Element(item) if item.name == "li" => {
-                    let css = Declarations::parse(item.attr("style").unwrap_or_default());
+                    let css = self.css(*child);
                     if self.source != Source::Editor && css.is_hidden() {
                         continue;
                     }
@@ -570,7 +636,7 @@ impl Reader<'_> {
             let Node::Element(element) = tree.node(*child) else {
                 continue;
             };
-            let css = Declarations::parse(element.attr("style").unwrap_or_default());
+            let css = self.css(*child);
             if self.source != Source::Editor && css.is_hidden() {
                 continue;
             }
@@ -598,7 +664,7 @@ impl Reader<'_> {
             let Some(element) = tree.element(*child) else {
                 continue;
             };
-            let css = Declarations::parse(element.attr("style").unwrap_or_default());
+            let css = self.css(*child);
             if !matches!(element.name.as_str(), "td" | "th")
                 || (self.source != Source::Editor && css.is_hidden())
             {
@@ -612,9 +678,6 @@ impl Reader<'_> {
                 let value = element.attr("bgcolor")?.to_ascii_lowercase();
                 colour(&value)
             });
-            if self.source == Source::Paste {
-                inner.style.background = own;
-            }
             table.bordered |= css.has_border();
             let span = |name: &str| {
                 let value = element.attr(name).and_then(|value| value.parse().ok());
@@ -691,7 +754,7 @@ fn is_block(name: &str) -> bool {
             | "th"
             | "thead"
             | "tr"
-            | my_mail_sanitize::BODY_ELEMENT
+            | BODY_ELEMENT
     )
 }
 

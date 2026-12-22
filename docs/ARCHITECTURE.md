@@ -976,7 +976,8 @@ swapping the signature when From changes, or taking the quote out, cannot touch 
 there is nothing to look for in the text. A signature the user changed or removed in this message is not
 swapped (`DraftSignature`). In the message the parts are three `div`s with the classes `mail-text`,
 `mail-signature` and `mail-quote`; `SavedBody::read` takes a server draft apart by them, and gives all
-of it as the user's text when another program changed that order.
+of it as the user's text when another program changed that order. An empty `mail-signature` says that
+the user took the signature out, so opening the draft does not bring it back.
 
 **From the editor.** `QTextDocument::toHtml()` writes its own dialect: a `<style>`, fonts on `<body>`,
 six margins on every paragraph, quotes as margins of 40 px on both sides, two `style` attributes on a
@@ -990,33 +991,58 @@ What the interface has to do for it:
   40 px or an indent on the left alone for plain indentation;
 - name every picture in the editor by a `src` it can turn into a `PictureSource` and back;
 - paste HTML through `Fragment::from_paste` and `for_editor`, never straight from the clipboard;
-- pass a link's address through `link_target`.
+- pass a link's address through `link_target`;
+- underline the word of "Did you mean to attach a file?" by looking for `Mention::phrase` in the
+  editor, whole words in any case, past the first `Mention::occurrence` of them.
+
+What whoever keeps the draft has to do:
+- make a `SavedState::created` from the draft as the program made it, and tell it with `added` what the
+  program puts in later (the quote, the files of a forwarded message). Everything that differs from
+  that is the user's and is saved, a changed quote and an added recipient too;
+- after a save that failed call `failed`, or `not_begun` when certainly no request was made. After
+  `failed` the next save is `Save::Everything`: the server may have what the user has deleted since;
+- turn `Quote::take_embedded`, `Converted::embedded` and `SavedBody::embedded` into attachments with
+  those Content-IDs;
+- call `Fragment::with_picture_widths` before sending;
+- report an upload that failed for good with `OutboxItem::fail`;
+- not save over a draft whose `written.is_cut` is set.
 
 | Decision | Why |
 | --- | --- |
 | The editor's HTML is read into a model and written anew, not cleaned up | Nothing Qt adds can slip through, and the plain text, the way back into the editor and pasted HTML come from the same model. |
-| A line is a `div`; margins only on `p`, lists and `blockquote`; `align` and `bgcolor` as attributes; no classes on text | Outlook for Windows lays mail out with Word, which ignores margins on `div`; Gmail and Outlook write lines as `div` themselves. |
+| A line is a `div`, an indented one a `p`; margins only on `p`, lists and `blockquote`; `align` and `bgcolor` as attributes; no classes on text | Outlook for Windows lays mail out with Word, which ignores margins on `div`; Gmail and Outlook write lines as `div` themselves. |
+| The font again on every table cell | In Outlook a table does not take the font of what is around it and falls back to Times New Roman. |
+| A picture without a chosen size gets its own width, at most 640 px | Outlook ignores `max-width` and would show a photo as large as it is. |
+| HTML of other programs is read with its style sheet: selectors of names, classes and ids, one inside the other, outside `@media` | Outlook writes margins and colours as classes (`p.MsoNormal`); without them an opened draft gets blank lines between its lines and shows what was hidden. The sheet is the sanitiser's, so its rules are allow-listed. |
+| 11 pt is not written on text | It is the message's own size, which Outlook repeats on every paragraph. |
 | Arial, 11 pt, on each part; no colour | Without a font Outlook shows Times New Roman. Black on white is left out so that dark mode works for the reader. Black on a highlight stays. |
 | A link has no colour or underline of its own | Qt writes its theme's link colour into every link, and the reader's program has its own. A colour the user gave to a link is lost with it: the two cannot be told apart. |
 | Fonts other than monospaced are dropped | The editor offers none. |
-| Pasted HTML loses sizes, highlights, pictures and colours that need a dark background | It is reduced to what the formatting bar can make, and white text copied from a dark page would be unseen. |
+| Pasted HTML loses sizes, fonts, colours and pictures | As drawn (DESIGN §3.2). The colours of a page belong to it: white text from a dark one would be unseen. |
 | Links go to `http`, `https` and `mailto` only | The same as in shown mail (§7.1): others would be removed at the other end. |
 | Content-IDs are random | A file or computer name in one would leave with the message. |
 
 **The quote** is the sanitised original as it was, not what the editor could hold of it. It is changed
 only when the user asks to (`Quote::to_fragment`, `Quote::edited`). Its style sheet goes into the
 message's `<head>` with `.mail-original` in front of every selector, since Gmail and Outlook do not read
-the `:where()` of the viewer's page. Pictures on the web stay in it as addresses, for the recipient's
+the `:where()` of the viewer's page. Rules that match nothing in the quote and `url()` are left out, and
+the rest is written in `<style>` elements of at most 8192 bytes: Gmail drops a longer one, and one with a
+picture in it. What a rule hides is marked `display:none` on the element too, for programs that read no
+sheet. Pictures inside the HTML (`data:`), which Gmail and Outlook do not show, become parts of the message.
+Pictures on the web stay in it as addresses, for the recipient's
 program to block or show; tracking pixels do not. my-mail itself loads none of them: the interface shows a
 quote through the sanitiser with remote content blocked, like any message.
 
 | Decision | Why |
 | --- | --- |
 | A reply says "On Mon, 14 Dec 2026 at 09:58, Mara Weber wrote:"; a forwarded message has From, Sent (with the time zone), To, Cc and Subject | The first is for orientation, the second is a record. The date is in English and unambiguous: whoever reads it has other settings than the user. |
-| "Reply" to a mailing list that sets `Reply-To` to itself goes to the author; "Reply all" goes to both | A private answer sent to a whole list cannot be taken back. Thunderbird does the same. |
-| A reply to the user's own message goes to the people it was sent to | That is who the conversation is with. |
+| "Reply" to a mailing list that sets `Reply-To` to itself, alone or beside the author, goes to the author; "Reply all" goes to both (2026-12-22: also with the author beside it, as Mailman writes it) | A private answer sent to a whole list cannot be taken back. With a third address in `Reply-To` it is meant and stays. |
+| A reply to the user's own message goes to the people it was sent to, unless `Reply-To` names somebody else | That is who the conversation is with. A contact form writes to its owner in their own name, and only `Reply-To` says who filled it in. |
+| A name with an `@` in it is not shown as the name: the address is, on the chip and above a quote | `ceo@example.com <x@evil.example>` must not look like an answer to the first. |
+| From 20 people in To and Cc, `large_audience` gives their number | DESIGN §3.2. It is said while writing, not asked on sending. |
+| Limits: an original is quoted up to 100 000 lines or elements and 6 MiB of HTML (`Quote::is_cut` says so); a draft is opened with limits large enough for the longest text and the longest quote | A plain original of 8 MB took seconds and gigabytes, and a draft longer than a message may be from outside came back without its quote. |
 | Subjects get one `Re:` or `Fw:`, whatever markers were there | As Outlook does. |
-| A text that is no address stays in its field as an invalid entry | Nobody is dropped without a word. |
+| A text that is no address stays in its field as an invalid entry, however long; a comment becomes the name or part of it; a quotation mark or bracket that is never closed is plain text | Nothing typed or pasted is dropped without a word. Only the name in front of a group's or header's addresses (`To:`) is. |
 | `Weber, Mara <…>` without quotes is one person only when it is alone or the list uses semicolons | Outlook copies names like that. With commas between recipients it could be two, and losing one is worse than a chip to remove. |
 | Addresses are compared without regard to case, domains in their `xn--` form | Two spellings of one mailbox would get two copies. |
 
@@ -1030,7 +1056,8 @@ when the user decides so, knowing that it may arrive twice. The sync engine must
 3. pass every stored item through `OutboxItem::restored` when the program starts: one that was being sent
    becomes unknown, one that was held goes out.
 
-Eight attempts without a word to the user, then it is failed; being offline or signed out costs none. A
+A message whose file cannot be uploaded fails before any attempt (`OutboxItem::fail`). Eight attempts
+without a word to the user, then it is failed; being offline or signed out costs none. A
 property test plays random orders of events (lost and late answers, restarts, undo) against a server
 that counts copies.
 

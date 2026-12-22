@@ -1,6 +1,7 @@
 //! What a `style` attribute and the old presentational attributes say about text, as far as mail
 //! being written needs it.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// An opaque colour.
@@ -12,10 +13,13 @@ pub(crate) struct Rgb(pub(crate) u8, pub(crate) u8, pub(crate) u8);
 const PAPER: Rgb = Rgb(255, 255, 255);
 const INK: Rgb = Rgb(0, 0, 0);
 
+/// The size of a message's text, in tenths of a point (`body::FONT`).
+const TEXT_SIZE: u16 = 110;
+
 impl Rgb {
     /// Whether text in this colour can hardly be read on white: over half of white's luminance
     /// (WCAG 2), a contrast of less than 2.
-    fn is_light(self) -> bool {
+    pub(crate) fn is_light(self) -> bool {
         let linear = |channel: u8| {
             let value = f64::from(channel) / 255.0;
             if value <= 0.04045 {
@@ -60,10 +64,14 @@ pub(crate) struct Style {
 }
 
 impl Style {
-    /// The style as it is kept. Colours that are only ink on paper go, and so do the colour and
+    /// The style as it is kept. The size every message has and colours that are only ink on paper
+    /// go, and so do the colour and
     /// the line of a link, which the editor writes into every link and which belong to the
     /// reader's mail program.
     pub(crate) fn settled(mut self) -> Self {
+        if self.size == Some(TEXT_SIZE) {
+            self.size = None;
+        }
         if self.background == Some(PAPER) {
             self.background = None;
         }
@@ -77,13 +85,9 @@ impl Style {
         self
     }
 
-    /// Reduces it to what the editor's buttons can make: no sizes, no backgrounds, and no colour
-    /// that needs the background it had.
+    /// Reduces it to what pasting keeps (DESIGN §3.2): no sizes and no colours.
     pub(crate) fn reduced(mut self) -> Self {
-        let had_background = self.background.is_some_and(|colour| colour != PAPER);
-        if had_background || self.colour.is_some_and(Rgb::is_light) {
-            self.colour = None;
-        }
+        self.colour = None;
         self.background = None;
         self.size = None;
         self
@@ -91,12 +95,16 @@ impl Style {
 
     /// Applies the declarations of a `style` attribute.
     pub(crate) fn apply(&mut self, declarations: &Declarations<'_>) {
-        for (name, value) in &declarations.0 {
-            match name.as_str() {
+        for (name, value, _) in declarations.iter() {
+            match name {
                 "font-weight" => self.bold = is_bold(value),
-                "font-style" => self.italic = matches!(&**value, "italic" | "oblique"),
+                "font-style" => self.italic = matches!(value, "italic" | "oblique"),
                 "font-family" => self.mono = is_mono(value),
                 "font-size" => self.size = size(value).or(self.size),
+                // The reader's own, as Outlook writes it.
+                "color" if matches!(value, "windowtext" | "canvastext" | "initial") => {
+                    self.colour = None;
+                }
                 "color" => self.colour = colour(value).or(self.colour),
                 "background-color" | "background" => {
                     if let Some(colour) = first_colour(value) {
@@ -110,7 +118,7 @@ impl Style {
                     self.underline |= value.contains("underline");
                     self.strike |= value.contains("line-through");
                 }
-                "vertical-align" => match &**value {
+                "vertical-align" => match value {
                     "sub" => self.script = Some(Script::Sub),
                     "super" => self.script = Some(Script::Super),
                     "baseline" => self.script = None,
@@ -135,42 +143,79 @@ fn is_mono(value: &str) -> bool {
         .any(|name| value.contains(name))
 }
 
-/// The declarations of a `style` attribute, in order: names and values in lower case, trimmed.
+/// Declarations, the strongest last: names and values in lower case, trimmed.
 #[derive(Debug, Default)]
-pub(crate) struct Declarations<'a>(Vec<(String, std::borrow::Cow<'a, str>)>);
+pub(crate) struct Declarations<'a>(Vec<Declared<'a>>);
+
+#[derive(Debug)]
+struct Declared<'a> {
+    name: Cow<'a, str>,
+    value: Cow<'a, str>,
+    is_important: bool,
+}
 
 impl<'a> Declarations<'a> {
+    /// Reads a `style` attribute or the block of a rule.
     pub(crate) fn parse(style: &'a str) -> Self {
-        Self(
-            split_outside_strings(style, ';')
-                .filter_map(|declaration| declaration.split_once(':'))
-                .map(|(name, value)| {
-                    let value = value.trim();
-                    // Nothing that is read here depends on case.
-                    let value = if value.bytes().any(|b| b.is_ascii_uppercase()) {
-                        value.to_ascii_lowercase().into()
-                    } else {
-                        value.into()
-                    };
-                    (name.trim().to_ascii_lowercase(), value)
-                })
-                .collect(),
-        )
+        // Nothing that is read here depends on case.
+        let lower = |text: &'a str| {
+            if text.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(text.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(text)
+            }
+        };
+        let declarations = split_outside_strings(style, ';')
+            .filter_map(|declaration| declaration.split_once(':'))
+            .map(|(name, value)| {
+                let value = value.trim();
+                // The sanitiser writes it like this.
+                let plain = value.strip_suffix("!important");
+                Declared {
+                    name: lower(name.trim()),
+                    value: lower(plain.unwrap_or(value).trim_end()),
+                    is_important: plain.is_some(),
+                }
+            })
+            .collect();
+        Self(declarations).sorted()
     }
 
-    /// The last value given to `name`.
+    /// These over weaker ones from a style sheet (name, value, whether it is important), which
+    /// count only where these say nothing, or when they are important and these are not.
+    pub(crate) fn over(self, weaker: impl Iterator<Item = (&'a str, &'a str, bool)>) -> Self {
+        let weaker = weaker.map(|(name, value, is_important)| Declared {
+            name: name.into(),
+            value: value.into(),
+            is_important,
+        });
+        Self(weaker.chain(self.0).collect()).sorted()
+    }
+
+    /// Puts the important ones last; otherwise the order stays.
+    fn sorted(mut self) -> Self {
+        if self.0.iter().any(|declared| declared.is_important) {
+            self.0.sort_by_key(|declared| declared.is_important);
+        }
+        self
+    }
+
+    /// Every declaration: name, value, whether it is important.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        let declared = self.0.iter();
+        declared.map(|own| (&*own.name, &*own.value, own.is_important))
+    }
+
+    /// The value that counts for `name`.
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .rev()
-            .find(|(own, _)| own == name)
-            .map(|(_, value)| &**value)
+        let own = self.0.iter().rev().find(|own| own.name == name)?;
+        Some(&own.value)
     }
 
     /// One side of the margin, in pixels.
     pub(crate) fn margin(&self, side: Side) -> Option<f32> {
         let mut margin = None;
-        for (name, value) in &self.0 {
+        for (name, value, _) in self.iter() {
             if name == "margin" {
                 let parts = value.split_ascii_whitespace().collect::<Vec<_>>();
                 let index = match (side, parts.len()) {
@@ -200,9 +245,9 @@ impl<'a> Declarations<'a> {
 
     /// Whether it draws a line around something.
     pub(crate) fn has_border(&self) -> bool {
-        self.0.iter().any(|(name, value)| {
+        self.iter().any(|(name, value, _)| {
             matches!(
-                name.as_str(),
+                name,
                 "border" | "border-top" | "border-bottom" | "border-style"
             ) && ["solid", "double", "dashed", "dotted"]
                 .iter()
@@ -271,9 +316,13 @@ fn pixels(value: &str) -> Option<f32> {
     match &value[end..] {
         "px" => Some(number),
         "pt" => Some(number * 4.0 / 3.0),
-        "em" | "rem" => Some(number * 16.0),
+        "em" | "rem" | "pc" => Some(number * 16.0),
         "ex" => Some(number * 8.0),
-        "" if number == 0.0 => Some(0.0),
+        "in" => Some(number * 96.0),
+        "cm" => Some(number * 96.0 / 2.54),
+        "mm" => Some(number * 96.0 / 25.4),
+        // Nothing is nothing in every unit.
+        _ if number == 0.0 => Some(0.0),
         _ => None,
     }
 }
@@ -420,7 +469,7 @@ mod tests {
         assert_eq!(style.get("font-family"), Some("\"a;b:c\\\"\""));
         assert_eq!(style.get("color"), Some("blue"));
         assert_eq!(style.get("bad"), None);
-        assert_eq!(style.0.len(), 4);
+        assert_eq!(style.iter().count(), 4);
     }
 
     #[test]
@@ -443,6 +492,10 @@ mod tests {
             [Some(16.0), Some(2.0), Some(3.0), Some(8.0)]
         );
         assert_eq!(margins("margin:auto;margin-left:5"), [None; 4]);
+        // As Word writes them.
+        let margins = margins("margin:0cm 1cm 1in 10mm").map(|side| side.map(f32::round));
+        assert_eq!(margins, [Some(0.0), Some(38.0), Some(96.0), Some(38.0)]);
+        assert_eq!(pixels("0foo"), Some(0.0));
     }
 
     #[test]
@@ -519,22 +572,31 @@ mod tests {
     }
 
     #[test]
-    fn pasted_text_can_be_read_without_its_background() {
-        let reduced = |colour, background| {
-            Style {
-                colour,
-                background,
-                size: Some(100),
-                ..Style::default()
-            }
-            .reduced()
+    fn pasted_text_has_no_look_of_its_own() {
+        let style = Style {
+            bold: true,
+            colour: Some(PAPER),
+            background: Some(INK),
+            size: Some(100),
+            ..Style::default()
         };
-        let red = Some(Rgb(200, 0, 0));
-        assert_eq!(reduced(red, Some(PAPER)).colour, red);
-        assert_eq!(reduced(red, Some(INK)).colour, None);
-        assert_eq!(reduced(Some(PAPER), None).colour, None);
-        let plain = reduced(red, None);
-        assert_eq!((plain.size, plain.background), (None, None));
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
+        assert_eq!(style.reduced(), bold);
+    }
+
+    #[test]
+    fn important_declarations_count_more() {
+        let style = Declarations::parse("display:none !important;color:red;display:block");
+        assert!(style.is_hidden());
+        assert_eq!(style.get("color"), Some("red"));
+        let over = style.over([("color", "blue", false), ("width", "1px", false)].into_iter());
+        assert_eq!(
+            (over.get("color"), over.get("width")),
+            (Some("red"), Some("1px"))
+        );
     }
 
     #[test]

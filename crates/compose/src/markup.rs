@@ -105,6 +105,27 @@ impl Tree {
             .map_or(&[], |element| element.children.as_slice())
     }
 
+    /// The parent of every node, by its index; the root is its own.
+    pub(crate) fn parents(&self) -> Vec<NodeId> {
+        let mut parents = vec![ROOT; self.nodes.len()];
+        for (id, node) in self.nodes.iter().enumerate() {
+            if let Node::Element(element) = node {
+                for child in &element.children {
+                    parents[*child] = id;
+                }
+            }
+        }
+        parents
+    }
+
+    /// The element `id`, for changing it.
+    pub(crate) fn element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
+        match &mut self.nodes[id] {
+            Node::Element(element) => Some(element),
+            Node::Text(_) => None,
+        }
+    }
+
     /// Every element, in document order.
     pub(crate) fn elements(&self) -> impl Iterator<Item = &Element> {
         self.nodes.iter().filter_map(|node| match node {

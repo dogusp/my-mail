@@ -19,7 +19,7 @@
 //! TakenBack ◄────────────┤  ├─────────────────────┘ Unknown ──────────┘
 //!  ▲                     │  │ proven not sent, or the user's word │
 //!  │                     │  └─────────────────────────────────────┘
-//!  └───────── Failed ◄───┴── refused, or tried too often
+//!  └───────── Failed ◄───┴── refused, tried too often, or a file could not be uploaded
 //! ```
 
 use std::time::Duration;
@@ -338,6 +338,20 @@ impl OutboxItem {
         self.uploads_pending = pending;
     }
 
+    /// Something that has to be done before it can be sent failed for good, such as the upload of a
+    /// file. (For one that may work later, see [`wait_for`](Self::wait_for).) When the user
+    /// [sends it again](Self::send_again) it has to be done again.
+    ///
+    /// # Errors
+    /// When it is neither held nor queued: an attempt has its own [outcome](Self::finish).
+    pub fn fail(&mut self, reason: FailureReason) -> Result<(), NotNow> {
+        if !matches!(self.state, State::Held { .. } | State::Queued(_)) {
+            return Err(self.not_now());
+        }
+        self.state = State::Failed(reason);
+        Ok(())
+    }
+
     /// Something it needs is not there: the connection, or the user's sign-in.
     ///
     /// # Errors
@@ -606,6 +620,29 @@ mod tests {
     }
 
     #[test]
+    fn a_message_whose_file_cannot_be_uploaded_fails() {
+        for undo in [UndoWindow::Off, UndoWindow::Seconds10] {
+            let mut item = OutboxItem::new(NOW, undo, true);
+            item.fail(FailureReason::AttachmentFailed).unwrap();
+            assert_eq!(item.state(), State::Failed(FailureReason::AttachmentFailed));
+            assert!(item.is_open() && item.can_take_back());
+            assert_eq!(OutboxItem::restored(item.record()), item);
+            // Sent again it waits for the file again.
+            item.send_again().unwrap();
+            assert!(!item.is_ready(NOW));
+            item.set_uploads_pending(false);
+            assert!(item.is_ready(NOW));
+        }
+        // What may have been sent is not called failed.
+        let (mut item, attempt) = sending();
+        assert!(item.fail(FailureReason::AttachmentFailed).is_err());
+        item.finish(attempt, Outcome::NoAnswer).unwrap();
+        assert!(item.fail(FailureReason::AttachmentFailed).is_err());
+        item.verified(Evidence::Sent).unwrap();
+        assert!(item.fail(FailureReason::AttachmentFailed).is_err());
+    }
+
+    #[test]
     fn after_a_restart_nothing_is_sent_twice_or_forgotten() {
         let restored = |item: OutboxItem| OutboxItem::restored(item.record());
         let held = OutboxItem::new(NOW, UndoWindow::Seconds30, false);
@@ -647,6 +684,7 @@ mod tests {
             lost: bool,
         },
         Look,
+        Fail,
         SendAgain,
         Restart,
     }
@@ -660,6 +698,7 @@ mod tests {
             any::<bool>().prop_map(|arrives| Happens::Begin { arrives }),
             (0_usize..3, any::<bool>()).prop_map(|(back, lost)| Happens::Answer { back, lost }),
             Just(Happens::Look),
+            Just(Happens::Fail),
             Just(Happens::SendAgain),
             Just(Happens::Restart),
         ]
@@ -714,6 +753,11 @@ mod tests {
                     Happens::Look => {
                         let evidence = if copies > 0 { Evidence::Sent } else { Evidence::NotSent };
                         let _ = item.verified(evidence);
+                    }
+                    Happens::Fail => {
+                        if item.fail(FailureReason::AttachmentFailed).is_ok() && risks_taken == 0 {
+                            prop_assert_eq!(copies, 0, "called failed after it was sent");
+                        }
                     }
                     Happens::SendAgain => {
                         let may_be_sent = matches!(item.state(), State::Unknown(_));
