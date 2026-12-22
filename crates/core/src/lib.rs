@@ -25,6 +25,12 @@
 //! shows what is stored: it opens a list and reads it in windows ([`MailCommand`]), and hears
 //! what changed ([`MailEvent`]; `docs/ARCHITECTURE.md` §9.4).
 //!
+//! A message is read through [`ReadingCommand`]s and [`ReadingEvent`]s: its body made safe, its
+//! attachments, its invitation (`docs/ARCHITECTURE.md` §9.8).
+//!
+//! A mail is written and sent through [`writing::WritingCommand`]s and [`writing::WritingEvent`]s
+//! (`docs/ARCHITECTURE.md` §9.12).
+//!
 //! What the user chose about the window (pane widths, density, …) is a [`Settings`], changed with
 //! [`Command::ChangeSetting`] and kept in a file of the user's.
 //!
@@ -32,53 +38,116 @@
 //! resolved against the desktop's preferences, which it reads from the freedesktop Settings
 //! portal. This crate knows nothing about Qt or pixels; it builds and tests without a display.
 
+mod accent;
 mod accounts;
+mod agenda;
+mod app;
 mod appearance;
+mod chooser;
 mod command;
+pub mod commands;
 mod driver;
 mod error;
 mod event;
+mod licences;
 mod mail;
+mod notify;
+pub mod palette;
+mod reading;
+mod replies;
 mod runtime;
+mod search;
 mod settings;
 mod signals;
 mod status;
+mod storage;
+pub mod times;
+pub mod writing;
 
+pub use accent::{AccentColour, AccentTokens, Rgb};
 pub use accounts::{
     AccountAction, AccountSummary, AccountsConfig, AccountsError, AccountsProblem, Bus,
     LocalProblem, ParentWindow, RegistrationProblems, SignInFailure, SignInState, SignInTarget,
     check_registration, initials,
 };
-pub use appearance::{
-    Appearance, AppearanceReader, AppearanceSource, ColorScheme, Contrast, Motion, SystemAppearance,
+pub use agenda::{
+    AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Card,
+    CardContent, CardMeeting, Countdown, EventDetails, EventKey, EventPhase, Known, LinkText,
+    MeetingService, MonthDay, Participant, Place, RepeatPattern, Repeats, Trouble, Upcoming,
 };
+pub use app::{
+    AppCommand, AppConfig, AppEvent, Started, Stopped, TaughtKey, crash_file,
+    default_state_directory,
+};
+pub use appearance::{
+    Appearance, AppearanceReader, AppearanceSource, ColorScheme, Contrast, Look, Motion,
+    SystemAppearance,
+};
+pub use chooser::{Chosen, FileChoice};
 pub use command::{Command, CommandSender};
 pub use error::CoreError;
 pub use event::{Event, Events, QuitReason};
+pub use licences::{Licence, licences};
+pub use mail::{
+    AccountCategories, ActionCommand, ActionDone, ActionEvent, ActionFailed, ActionUndone,
+    Category, CategoryProblem, FolderProblem, Question, QuestionId, QuestionKind, Selection,
+    SelectionFacts, UndoHistory, WaitingChanges,
+};
 pub use mail::{
     AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
     ListChange, ListClosed, ListId, ListState, ListUpdate, MailCommand, MailConfig, MailEvent,
     WindowAnswer, WindowProblem,
 };
+pub use notify::{Activation, NotifyCommand, NotifyEvent};
+pub use reading::{
+    ANSWER_DELAY, AllowedSender, AnswerProgress, AttachedFile, Attachments, Availability,
+    BodyState, BusyTime, FileId, FileKind, FileProblem, FileState, Folded, HtmlBody, Invitation,
+    InvitationState, InvitationTime, MAX_AHEAD, MAX_LINKS, PaneId, Problem, ProblemReason, Quote,
+    ReadMessage, ReadingCommand, ReadingConfig, ReadingEvent, ReadingTarget, RemotePictures, Shown,
+    TextBody, TextLink,
+};
+pub use replies::{
+    LocalMinute, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm, RepliesMistake,
+    RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone,
+};
 pub use runtime::{Core, CoreConfig, MAX_WORKER_THREADS};
+pub use search::{
+    Choices, ChoicesOf, DateRange, FilterValue, MAX_ROWS, ResultKey, ResultRow, SearchCommand,
+    SearchEvent, SearchFilter, SearchId, SearchMarks, SearchRequest, SearchResults, ServerMessage,
+    ServerSearch, SetFilter, clear_filter, filters_set, mail_from, searches_for_anything,
+    set_filter, utf16_marks,
+};
 pub use settings::{
-    Density, ParseThemePreferenceError, SettingChange, Settings, ThemePreference,
-    default_settings_directory,
+    AccentPreference, AfterRemoving, Density, KeepOffline, MarkRead, MotionPreference,
+    NotificationContent, ParseThemePreferenceError, SettingChange, Settings, TEXT_SIZE_STEP,
+    TEXT_SIZES, ThemePreference, default_settings_directory,
 };
 pub use status::{Phase, Status};
+pub use storage::{StorageCommand, StorageEvent};
 
 /// The types the commands and events carry, and what configures sign-in and the sync, from the
 /// crates that define them, so the interface needs no other dependency.
+pub use jiff::tz::TimeZone;
 pub use my_mail_auth::{AuthConfig, IdentityPlatform, OUR_CLIENT_ID, RetryPolicy};
+pub use my_mail_compose::{MailLink, Recipient};
 pub use my_mail_graph::{GraphConfig, GraphEndpoint};
 pub use my_mail_model::{
-    AccountId, AccountKind, Classification, ConversationId, ConversationKey, ConversationSummary,
-    CountShown, FlagStatus, FolderId, FolderName, FolderRole, Grouping, Importance, ListFilter,
-    ListScope, ListView, Mailbox, MessageId, MessageSummary, SortBy, Timestamp,
+    AccountId, AccountKind, ActionKind, CategoryColour, CategoryName, Classification,
+    ConversationId, ConversationKey, ConversationSummary, CountShown, Day, FailureReason,
+    FlagChange, FlagDates, FlagStatus, FolderId, FolderName, FolderRole, Grouping, Importance,
+    ListFilter, ListScope, ListView, MailAction, Mailbox, MessageId, MessageSummary, ServerId,
+    SortBy, StepId, Subject, Timestamp, is_bidi_control,
+};
+pub use my_mail_pictures::Picture;
+pub use my_mail_sanitize::{Link, RemoteContent, Sanitized};
+pub use my_mail_search::{DateOrder, Field as SearchField, Snippet, Weekday};
+pub use my_mail_store::{
+    CalendarAnswer, CalendarTime, ConversationRow, ConversationWindow, FavouriteCounts,
+    HistoryStep, InvitationAnswer, ListRow, MAX_WINDOW, PaneRow, RowKey, StoreError, Window,
+    WindowStart,
 };
 pub use my_mail_store::{
-    ConversationRow, ConversationWindow, FavouriteCounts, ListRow, MAX_WINDOW, PaneRow, RowKey,
-    StoreError, Window, WindowStart,
+    FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, SearchOrder,
 };
 pub use my_mail_sync::{Activity, Backoff, FirstLoad, ProblemKind, SyncConfig, SyncStatus};
 

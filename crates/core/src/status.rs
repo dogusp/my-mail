@@ -2,7 +2,11 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use my_mail_model::AccountKind;
+use tokio::sync::watch;
+
 use crate::Event;
+use crate::accounts::AccountSummary;
 use crate::event::EventSink;
 
 /// Where the core is in its life.
@@ -49,22 +53,67 @@ impl Status {
     }
 }
 
+/// How many accounts there are of each kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct AccountKinds {
+    /// Of an organisation.
+    pub(crate) work: usize,
+    /// Outlook.com and the like.
+    pub(crate) personal: usize,
+}
+
+impl AccountKinds {
+    /// Whether there is an account at all.
+    pub(crate) const fn any(self) -> bool {
+        self.work + self.personal > 0
+    }
+
+    fn of(accounts: &[AccountSummary]) -> Self {
+        let personal = accounts
+            .iter()
+            .filter(|account| account.kind == AccountKind::Personal)
+            .count();
+        Self {
+            work: accounts.len() - personal,
+            personal,
+        }
+    }
+}
+
 /// The status, shared by the command loop (its phase) and the account manager (how many
 /// accounts there are). Every change is announced as [`Event::Status`].
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StatusCell(Arc<Mutex<Status>>);
+pub(crate) struct StatusCell {
+    status: Arc<Mutex<Status>>,
+    kinds: watch::Sender<AccountKinds>,
+}
 
 impl StatusCell {
     /// The status now.
     pub(crate) fn get(&self) -> Status {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many accounts of which kind there are, followed.
+    pub(crate) fn kinds(&self) -> watch::Receiver<AccountKinds> {
+        self.kinds.subscribe()
+    }
+
+    /// Sets how many accounts of which kind there are.
+    pub(crate) fn set_kinds(&self, accounts: &[AccountSummary]) {
+        let now = AccountKinds::of(accounts);
+        self.kinds.send_if_modified(|kinds| {
+            let changed = *kinds != now;
+            *kinds = now;
+            changed
+        });
     }
 
     /// Sets the phase and announces the status. The event is sent while the cell is held, so
     /// two changes from different threads are announced in the order they were made (sending is
     /// a non-blocking push onto an unbounded channel).
     pub(crate) fn set_phase(&self, phase: Phase, events: &EventSink) {
-        let mut status = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         status.phase = phase;
         events.emit(Event::Status(*status));
     }
@@ -72,7 +121,7 @@ impl StatusCell {
     /// Sets the number of accounts and announces the status if it changed (under the cell, as
     /// [`Self::set_phase`]).
     pub(crate) fn set_accounts(&self, accounts: usize, events: &EventSink) {
-        let mut status = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         if status.accounts != accounts {
             status.accounts = accounts;
             events.emit(Event::Status(*status));
@@ -81,7 +130,7 @@ impl StatusCell {
 
     /// Sets the number of accounts without announcing it (before the first event).
     pub(crate) fn init_accounts(&self, accounts: usize) {
-        self.0
+        self.status
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .accounts = accounts;
@@ -89,8 +138,39 @@ impl StatusCell {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use my_mail_model::AccountId;
+
     use super::*;
+
+    /// An account of this kind.
+    pub(crate) fn summary(kind: AccountKind) -> AccountSummary {
+        AccountSummary {
+            id: AccountId::random(),
+            display_name: String::new(),
+            address: "a@example.com".to_owned(),
+            initials: "A".to_owned(),
+            kind,
+            own_registration: false,
+            needs_sign_in: false,
+        }
+    }
+
+    #[test]
+    fn accounts_are_counted_by_their_kind() {
+        let cell = StatusCell::default();
+        let mut kinds = cell.kinds();
+        assert!(!kinds.borrow_and_update().any());
+        let work = summary(AccountKind::WorkOrSchool);
+        cell.set_kinds(&[work.clone(), summary(AccountKind::Personal), work]);
+        let now = *kinds.borrow_and_update();
+        assert_eq!((now.work, now.personal, now.any()), (2, 1, true));
+        cell.set_kinds(&[
+            summary(AccountKind::WorkOrSchool),
+            summary(AccountKind::Personal),
+        ]);
+        assert!(kinds.has_changed().unwrap());
+    }
 
     #[test]
     fn the_cell_announces_phases_always_and_counts_only_when_they_change() {

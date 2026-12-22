@@ -1,0 +1,630 @@
+//! Reading one message: its body from the store or from the server, made safe and shown as soon as
+//! there is something to show, with its attachments, the pictures inside it and its invitation.
+//!
+//! Each reading is a task of its own that reports to the hub as it goes. The hub starts it with a number
+//! and drops what comes under an older one, so an answer that is late changes nothing.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use futures_util::{StreamExt as _, stream};
+use my_mail_graph::{
+    AttachmentId, BodyContent, GraphClient, GraphError, MessageId as GraphMessageId,
+};
+use my_mail_model::{MessageId, ServerId};
+use my_mail_pictures::{MAX_PICTURE_BYTES, Picture};
+use my_mail_sanitize::{Limits, Policy, RemoteContent, Sanitized, sanitize};
+use my_mail_store::{
+    AttachmentKind, AttachmentRecord, BodyKind, Keeping, KeptBody, MessageToRead, Store, StoreError,
+};
+use tokio::sync::mpsc;
+
+use super::files::is_program;
+use super::meeting::{self, Meeting};
+use super::plain;
+use super::view::{
+    AttachedFile, Attachments, Availability, BodyState, FileId, FileKind, HtmlBody, Problem,
+    ProblemReason, RemotePictures,
+};
+use crate::mail::Mailbox;
+
+/// The most bytes of inline pictures one message shows.
+const MAX_PARTS_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most attached items whose kind is asked for, a request each.
+const MAX_ITEMS: usize = 20;
+
+/// How many pictures of a message are fetched at a time; the client holds the limit for its mailbox.
+const PICTURES_AT_A_TIME: usize = 4;
+
+/// What a reading says to the hub.
+pub(super) enum Told {
+    Body(BodyState),
+    Attachments(Attachments),
+    /// The body that is shown, to use again without reading it again.
+    Loaded(Known),
+    Meeting(Meeting, Availability),
+    /// It is over.
+    End(End),
+}
+
+/// How a reading ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum End {
+    /// Everything there is was told.
+    Done,
+    /// The message is gone.
+    Gone,
+    /// The newest state could not be had. What was kept, if anything, is shown.
+    Failed(Problem),
+}
+
+/// A body that was read, and why its attachments are not known.
+#[derive(Clone)]
+pub(super) struct Known {
+    pub(super) body: Arc<KeptBody>,
+    pub(super) problem: Option<Problem>,
+}
+
+/// A message to be read.
+pub(super) struct Job {
+    pub(super) message: MessageToRead,
+    /// Its body, when it was read a moment ago.
+    pub(super) known: Option<Known>,
+    pub(super) remote: RemoteContent,
+}
+
+/// One body is fetched once, also when it is asked for twice at a time.
+#[derive(Clone, Default)]
+pub(super) struct Locks(Arc<Mutex<HashMap<MessageId, Weak<tokio::sync::Mutex<()>>>>>);
+
+impl Locks {
+    fn of(&self, id: MessageId) -> Arc<tokio::sync::Mutex<()>> {
+        // Nothing panics while it is held.
+        let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+/// Reads messages of one account.
+pub(super) struct Reader<M> {
+    pub(super) store: Store,
+    pub(super) client: GraphClient<M>,
+    pub(super) mailbox: M,
+    pub(super) locks: Locks,
+    /// Where it reports; `None` when a message is only fetched ahead.
+    pub(super) hub: Option<mpsc::UnboundedSender<(MessageId, u64, Told)>>,
+    pub(super) number: u64,
+    /// [`ReadingConfig::pictures_patience`](super::ReadingConfig::pictures_patience).
+    pub(super) pictures_patience: Duration,
+}
+
+enum Fetched {
+    /// The body, and why its attachments are not known.
+    Body(Arc<KeptBody>, Option<Problem>),
+    Gone,
+}
+
+enum Failure {
+    Graph(GraphError),
+    Store(StoreError),
+}
+
+impl From<GraphError> for Failure {
+    fn from(error: GraphError) -> Self {
+        Self::Graph(error)
+    }
+}
+
+impl From<StoreError> for Failure {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl Failure {
+    fn problem(&self) -> Problem {
+        match self {
+            Self::Graph(error) => Problem::from_graph(error),
+            Self::Store(error) => Problem::from_store(error),
+        }
+    }
+}
+
+impl<M: Mailbox> Reader<M> {
+    fn tell(&self, id: MessageId, told: Told) {
+        if let Some(hub) = &self.hub {
+            // The hub stops before its readers only when the core does.
+            let _ = hub.send((id, self.number, told));
+        }
+    }
+
+    /// Reads a message to the end.
+    pub(super) async fn read(self, job: Job) -> End {
+        let id = job.message.message.id;
+        let end = self.read_all(&job).await;
+        self.tell(id, Told::End(end.clone()));
+        end
+    }
+
+    async fn read_all(&self, job: &Job) -> End {
+        let id = job.message.message.id;
+        let kept = match &job.known {
+            Some(known) => Some((Arc::clone(&known.body), true)),
+            None => match self.store.body(id).await {
+                Ok(kept) => kept.map(|(body, current)| (Arc::new(body), current)),
+                Err(error) => {
+                    // The server may still have it.
+                    tracing::warn!(%error, "a kept body could not be read");
+                    None
+                }
+            },
+        };
+        let old = kept
+            .as_ref()
+            .and_then(|(body, _)| Meeting::read(body.meeting.as_deref()?));
+        if let Some(old) = &old {
+            self.tell(id, Told::Meeting(old.clone(), Availability::Unknown));
+        }
+        let (body, new) = tokio::join!(self.body(job, kept), self.meeting(job, old));
+        if let Some(new) = new.as_ref().and_then(Meeting::write)
+            && let Err(error) = self.store.keep_meeting(id, new).await
+        {
+            tracing::warn!(%error, "an invitation could not be kept");
+        }
+        body
+    }
+
+    /// Shows the body that is kept and, unless it is current, the one the server has.
+    async fn body(&self, job: &Job, kept: Option<(Arc<KeptBody>, bool)>) -> End {
+        let id = job.message.message.id;
+        if let Some((body, current)) = &kept {
+            let problem = job.known.as_ref().and_then(|known| known.problem.clone());
+            self.show(job, body, problem).await;
+            if *current {
+                return End::Done;
+            }
+        } else {
+            self.tell(id, Told::Body(BodyState::Loading));
+        }
+        match self.fetch(&job.message).await {
+            Ok(Fetched::Body(body, problem)) => {
+                let same = kept.is_some_and(|(old, _)| {
+                    (old.kind, &old.content, &old.attachments)
+                        == (body.kind, &body.content, &body.attachments)
+                });
+                if !same || problem.is_some() {
+                    self.show(job, &body, problem).await;
+                }
+                End::Done
+            }
+            Ok(Fetched::Gone) => {
+                self.tell(id, Told::Body(BodyState::Gone));
+                End::Gone
+            }
+            Err(failure) => {
+                let problem = failure.problem();
+                if let Failure::Graph(error) = &failure
+                    && problem.reason == ProblemReason::SignInAgain
+                {
+                    // The account's row says so at once, with what the next sign-in has to ask for.
+                    self.mailbox.refused(error.claims().map(str::to_owned));
+                }
+                tracing::debug!(reason = ?problem.reason, "a message's body could not be fetched");
+                if kept.is_none() {
+                    self.tell(
+                        id,
+                        Told::Body(if problem.reason == ProblemReason::Offline {
+                            BodyState::Offline
+                        } else {
+                            BodyState::Error(problem.clone())
+                        }),
+                    );
+                }
+                End::Failed(problem)
+            }
+        }
+    }
+
+    /// Fetches the body and the list of its attachments, and keeps them.
+    async fn fetch(&self, message: &MessageToRead) -> Result<Fetched, Failure> {
+        let id = message.message.id;
+        let lock = self.locks.of(id);
+        let _one_at_a_time = lock.lock().await;
+        // Whoever had the lock may have fetched it.
+        if let Some((body, true)) = self.store.body(id).await? {
+            return Ok(Fetched::Body(Arc::new(body), None));
+        }
+        // The revision from before the request: news that comes meanwhile makes the answer old.
+        let Some(now) = self.store.message_to_read(id).await? else {
+            return Ok(Fetched::Gone);
+        };
+        let Some(server_id) = GraphMessageId::from_stored(now.message.server_id.as_str()) else {
+            return Ok(Fetched::Gone);
+        };
+        let Some(answer) = self.client.message_body(&server_id).await? else {
+            return Ok(Fetched::Gone);
+        };
+        let (kind, content) = match answer.content {
+            BodyContent::Html(html) => (BodyKind::Html, html),
+            BodyContent::Text(text) => (BodyKind::Text, text),
+        };
+        // Pictures inside the text do not count as attachments for the server.
+        let has_parts = kind == BodyKind::Html && mentions_parts(&content);
+        let (attachments, problem) =
+            if answer.has_attachments || now.message.has_attachments || has_parts {
+                match self.attachments(&server_id).await {
+                    Ok(attachments) => (attachments, None),
+                    Err(GraphError::NotFound(_)) => return Ok(Fetched::Gone),
+                    Err(error) => (Vec::new(), Some(Problem::from_graph(&error))),
+                }
+            } else {
+                (Vec::new(), None)
+            };
+        let people = |people: Vec<my_mail_graph::Mailbox>| -> Vec<my_mail_model::Mailbox> {
+            people
+                .into_iter()
+                .map(|person| my_mail_model::Mailbox {
+                    name: my_mail_model::DisplayName::new(&person.name),
+                    address: my_mail_model::ClaimedAddress::new(&person.address),
+                })
+                .collect()
+        };
+        let body = Arc::new(KeptBody {
+            kind,
+            content,
+            reply_to: people(answer.reply_to),
+            bcc: people(answer.bcc),
+            web_link: answer.web_link.map(String::from),
+            attachments,
+            meeting: None,
+        });
+        // Without its attachments it is not whole: it is shown, and asked for again next time.
+        if problem.is_none() {
+            match self
+                .store
+                .keep_body(id, now.revision, Arc::clone(&body))
+                .await
+            {
+                Ok(Keeping::Kept) => {}
+                Ok(Keeping::Gone) => return Ok(Fetched::Gone),
+                // A full disk is no reason not to show it.
+                Err(error) => tracing::warn!(%error, "a body could not be kept"),
+            }
+        }
+        Ok(Fetched::Body(body, problem))
+    }
+
+    async fn attachments(
+        &self,
+        message: &GraphMessageId,
+    ) -> Result<Vec<AttachmentRecord>, GraphError> {
+        let mut records = Vec::new();
+        let mut items = 0;
+        for attachment in self.client.attachments(message).await? {
+            let Ok(server_id) = attachment.id.as_str().parse::<ServerId>() else {
+                tracing::warn!("an attachment's id cannot be used; it is left out");
+                continue;
+            };
+            let mut file_name = attachment.file_name();
+            if attachment.kind == my_mail_graph::AttachmentKind::Item && items < MAX_ITEMS {
+                items += 1;
+                // Only its name depends on it: a message's when it cannot be had.
+                match self.client.attached_item(message, &attachment.id).await {
+                    Ok(Some(item)) => file_name = item.file_name(&attachment),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(kind = ?error.kind(), "what is attached is unknown");
+                    }
+                }
+            }
+            records.push(AttachmentRecord {
+                server_id,
+                kind: match attachment.kind {
+                    my_mail_graph::AttachmentKind::File => AttachmentKind::File,
+                    my_mail_graph::AttachmentKind::Item => AttachmentKind::Item,
+                    my_mail_graph::AttachmentKind::Link => AttachmentKind::Link,
+                    my_mail_graph::AttachmentKind::Other => AttachmentKind::Other,
+                },
+                name: attachment.name,
+                file_name,
+                media_type: attachment.media_type,
+                size: attachment.size,
+                is_inline: attachment.is_inline,
+                content_id: attachment.content_id,
+            });
+        }
+        Ok(records)
+    }
+
+    /// Shows a body: made safe first, then with its pictures.
+    async fn show(&self, job: &Job, body: &Arc<KeptBody>, problem: Option<Problem>) {
+        let id = job.message.message.id;
+        self.tell(
+            id,
+            Told::Loaded(Known {
+                body: Arc::clone(body),
+                problem: problem.clone(),
+            }),
+        );
+        let message = match prepare(Arc::clone(body), job.remote).await {
+            Ok(message) => Arc::new(message),
+            Err(ready) => {
+                let is_text = matches!(ready, BodyState::Text(_));
+                self.tell(id, Told::Body(ready));
+                if is_text {
+                    self.tell_files(id, body, &HashSet::new(), problem);
+                }
+                return;
+            }
+        };
+        let wanted = parts_of(&message, &body.attachments);
+        let mut inside: HashSet<ServerId> = wanted
+            .iter()
+            .map(|(_, record)| record.server_id.clone())
+            .collect();
+        self.tell_files(id, body, &inside, problem.clone());
+        let page = |parts: &HashMap<String, Picture>| {
+            let found = message.report().remote.pictures > 0;
+            Told::Body(BodyState::Html(HtmlBody {
+                message: Arc::clone(&message),
+                remote: job.remote,
+                parts: Arc::new(parts.clone()),
+                pictures: match job.remote {
+                    _ if !found => RemotePictures::None,
+                    RemoteContent::Block => RemotePictures::Blocked,
+                    RemoteContent::Allow => RemotePictures::Allowed,
+                },
+            }))
+        };
+        let mut parts = HashMap::new();
+        let mut missing = Vec::new();
+        let mut room = MAX_PARTS_BYTES;
+        for (content_id, record) in wanted {
+            match self.store.part(id, record.server_id.clone()).await {
+                Ok(Some(bytes)) => {
+                    room = room.saturating_sub(bytes.len());
+                    if let Some(picture) = picture(bytes).await {
+                        parts.insert(content_id, picture);
+                    }
+                }
+                Ok(None) => missing.push((content_id, record)),
+                Err(error) => {
+                    tracing::warn!(%error, "a kept picture could not be read");
+                    missing.push((content_id, record));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let kept = parts.clone();
+            let mut fetching = std::pin::pin!(self.fetch_parts(job, missing, room, &mut parts));
+            if tokio::time::timeout(self.pictures_patience, &mut fetching)
+                .await
+                .is_err()
+            {
+                self.tell(id, page(&kept));
+                fetching.await;
+            }
+        }
+        self.tell(id, page(&parts));
+        // What could not be shown inside the text is a file like any other: nothing is lost.
+        let shown = |record: &AttachmentRecord| {
+            record
+                .content_id
+                .as_ref()
+                .is_some_and(|content_id| parts.contains_key(content_id))
+        };
+        let before = inside.len();
+        inside.retain(|server_id| {
+            let record = body.attachments.iter().find(|a| a.server_id == *server_id);
+            record.is_some_and(shown)
+        });
+        if inside.len() != before {
+            self.tell_files(id, body, &inside, problem);
+        }
+    }
+
+    /// Fetches the pictures that are not kept, and keeps those that are pictures.
+    async fn fetch_parts(
+        &self,
+        job: &Job,
+        missing: Vec<(String, AttachmentRecord)>,
+        mut room: usize,
+        parts: &mut HashMap<String, Picture>,
+    ) {
+        let id = job.message.message.id;
+        let Some(message) = GraphMessageId::from_stored(job.message.message.server_id.as_str())
+        else {
+            return;
+        };
+        let mut fetching = stream::iter(missing)
+            .map(|(content_id, record)| {
+                let message = &message;
+                async move {
+                    let bytes = self.fetch_part(message, &record).await?;
+                    let kept = Arc::new(bytes.clone());
+                    Some((content_id, record, kept, picture(bytes).await?))
+                }
+            })
+            .buffer_unordered(PICTURES_AT_A_TIME);
+        while let Some(got) = fetching.next().await {
+            let Some((content_id, record, bytes, picture)) = got else {
+                continue;
+            };
+            if bytes.len() > room {
+                continue;
+            }
+            room -= bytes.len();
+            parts.insert(content_id, picture);
+            if let Err(error) = self.store.keep_part(id, record.server_id, bytes).await {
+                tracing::warn!(%error, "a picture could not be kept");
+            }
+        }
+    }
+
+    async fn fetch_part(
+        &self,
+        message: &GraphMessageId,
+        record: &AttachmentRecord,
+    ) -> Option<Vec<u8>> {
+        let attachment = AttachmentId::from_stored(record.server_id.as_str())?;
+        let mut bytes = Vec::new();
+        let limit = MAX_PICTURE_BYTES as u64;
+        let got = self
+            .client
+            .download_attachment(message, &attachment, &mut bytes, limit, |_| {})
+            .await;
+        match got {
+            Ok(_) => Some(bytes),
+            Err(error) => {
+                tracing::debug!(%error, "a picture inside a message could not be fetched");
+                None
+            }
+        }
+    }
+
+    fn tell_files(
+        &self,
+        id: MessageId,
+        body: &KeptBody,
+        inside: &HashSet<ServerId>,
+        problem: Option<Problem>,
+    ) {
+        let files = files_of(id, body, inside);
+        self.tell(id, Told::Attachments(Attachments { files, problem }));
+    }
+
+    /// Asks the calendar about the message's meeting; what is new to keep, if anything.
+    async fn meeting(&self, job: &Job, old: Option<Meeting>) -> Option<Meeting> {
+        let message = &job.message.message;
+        // An answer somebody gave has no card.
+        if !matches!(
+            message.meeting,
+            Some(my_mail_model::MeetingMessage::Request | my_mail_model::MeetingMessage::Notice)
+        ) {
+            return None;
+        }
+        let server_id = GraphMessageId::from_stored(message.server_id.as_str())?;
+        let answer = match self.client.meeting_message(&server_id).await {
+            Ok(answer) => answer?,
+            Err(error) => {
+                tracing::debug!(kind = ?error.kind(), "an invitation could not be read");
+                return None;
+            }
+        };
+        let new = Meeting::of(&answer, message.subject.as_str())?;
+        if self.hub.is_some() {
+            let availability = meeting::availability(&self.client, &new).await;
+            self.tell(message.id, Told::Meeting(new.clone(), availability));
+        }
+        (old.as_ref() != Some(&new)).then_some(new)
+    }
+}
+
+/// Whether the HTML refers to a part of its message.
+fn mentions_parts(html: &str) -> bool {
+    html.as_bytes()
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"cid:"))
+}
+
+/// Makes `body` safe to show, off the runtime. `Err` is what shows as it is: a plain text, or that
+/// it could not be done.
+async fn prepare(body: Arc<KeptBody>, remote: RemoteContent) -> Result<Sanitized, BodyState> {
+    let made = tokio::task::spawn_blocking(move || match body.kind {
+        BodyKind::Text => Err(BodyState::Text(plain::read(&body.content))),
+        BodyKind::Html => Ok(sanitize(
+            &body.content,
+            &Policy {
+                remote_content: remote,
+                limits: Limits::default(),
+            },
+        )),
+    });
+    made.await.unwrap_or_else(|error| {
+        tracing::error!(panicked = error.is_panic(), "a body could not be made safe");
+        Err(BodyState::Error(Problem {
+            reason: ProblemReason::Unexpected,
+            details: "The message could not be prepared for showing.".to_owned(),
+        }))
+    })
+}
+
+/// The pictures the page shows from the message's own parts, by their Content-ID.
+fn parts_of(
+    message: &Sanitized,
+    attachments: &[AttachmentRecord],
+) -> Vec<(String, AttachmentRecord)> {
+    let shown = &message.report().inline_parts;
+    shown
+        .iter()
+        .filter_map(|content_id| {
+            let record = attachments.iter().find(|attachment| {
+                attachment.kind == AttachmentKind::File
+                    && attachment.content_id.as_ref() == Some(content_id)
+            })?;
+            Some((content_id.clone(), record.clone()))
+        })
+        .collect()
+}
+
+/// The attachments the page shows as pictures, as far as they are kept: these are not files for the
+/// user.
+pub(super) async fn inside(store: &Store, id: MessageId, body: Arc<KeptBody>) -> HashSet<ServerId> {
+    let mut inside = HashSet::new();
+    let Ok(message) = prepare(Arc::clone(&body), RemoteContent::Block).await else {
+        return inside;
+    };
+    for (_, record) in parts_of(&message, &body.attachments) {
+        if let Ok(Some(bytes)) = store.part(id, record.server_id.clone()).await
+            && picture(bytes).await.is_some()
+        {
+            inside.insert(record.server_id);
+        }
+    }
+    inside
+}
+
+/// The files of a message, without those shown inside its text.
+pub(super) fn files_of(
+    message: MessageId,
+    body: &KeptBody,
+    inside: &HashSet<ServerId>,
+) -> Vec<AttachedFile> {
+    body.attachments
+        .iter()
+        .filter(|attachment| !inside.contains(&attachment.server_id))
+        .map(|attachment| AttachedFile {
+            id: FileId {
+                message,
+                attachment: attachment.server_id.clone(),
+            },
+            name: attachment.file_name.clone(),
+            size: attachment.size,
+            kind: match attachment.kind {
+                AttachmentKind::Link => FileKind::CloudLink,
+                _ if is_program(&attachment.file_name) => FileKind::Program,
+                _ => FileKind::File,
+            },
+        })
+        .collect()
+}
+
+/// Reads a picture away from the runtime's threads.
+async fn picture(bytes: Vec<u8>) -> Option<Picture> {
+    let read = tokio::task::spawn_blocking(move || Picture::read(bytes)).await;
+    match read.ok()? {
+        Ok(picture) => Some(picture),
+        Err(error) => {
+            tracing::debug!(%error, "a part of a message is not shown as a picture");
+            None
+        }
+    }
+}

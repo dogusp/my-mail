@@ -1,0 +1,424 @@
+//! The steps a user takes: what each did, whether it can be undone, and what of it failed.
+//!
+//! A step is one thing the user did, to one message or to ten thousand. Its rows in `step_changes`
+//! say what became of each message, which is what Undo and "Try again" work from. The history is
+//! of this run ([`HISTORY`] steps); a step that is not in it any more is kept only while something of it
+//! is on its way or its failure has not been told.
+
+use my_mail_model::{ActionKind, FailureReason, FolderName, StepId, Subject, Timestamp};
+use rusqlite::params;
+
+use super::kind::{self, reason_column, reason_from_column};
+use super::organise::Other;
+use super::value::{Field, Value};
+use super::{overlay, snooze};
+use crate::StoreError;
+use crate::db::Db;
+
+/// How many steps can be undone (DESIGN, `undoDepth`).
+pub const HISTORY: u32 = 20;
+/// How many steps whose failure was told are kept for "Try again".
+const RETRIES_KEPT: i64 = 20;
+
+/// Whether something of step `?` is on its way: the condition on `s.id`.
+const ON_ITS_WAY: &str = "(EXISTS (SELECT 1 FROM message_changes AS c WHERE c.step_id = s.id) \
+     OR EXISTS (SELECT 1 FROM message_deletions AS d WHERE d.step_id = s.id) \
+     OR EXISTS (SELECT 1 FROM folder_changes AS f WHERE f.step_id = s.id) \
+     OR EXISTS (SELECT 1 FROM categories AS k WHERE k.step_id = s.id) \
+     OR EXISTS (SELECT 1 FROM sender_rules AS r WHERE r.step_id = s.id))";
+
+/// The newest step that can be undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryStep {
+    /// The step.
+    pub step: StepId,
+    /// What it was.
+    pub kind: ActionKind,
+    /// How many messages it changed.
+    pub messages: u32,
+}
+
+/// What failed of a step, once nothing of it is on its way any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepFailure {
+    /// The step.
+    pub step: StepId,
+    /// What it was.
+    pub kind: ActionKind,
+    /// How many of its messages failed; 0 when it was about a folder, a category or a sender.
+    pub failed: u32,
+    /// How many messages it was about.
+    pub messages: u32,
+    /// The message's subject, when it was about one.
+    pub subject: Option<Subject>,
+    /// The folder the messages are back in, when it is one.
+    pub back_in: Option<FolderName>,
+    /// Why; the most common reason when there are several.
+    pub reason: FailureReason,
+    /// The technical detail.
+    pub details: Option<String>,
+}
+
+fn step_id(db: Db<'_>, id: i64) -> Result<StepId, StoreError> {
+    StepId::from_raw(id).ok_or_else(|| db.invalid("action_steps", "id"))
+}
+
+/// Starts a step.
+pub(crate) fn begin(db: Db<'_>, kind: &ActionKind) -> Result<i64, StoreError> {
+    let id = db.first(
+        "INSERT INTO action_steps (kind) VALUES (?1) RETURNING id",
+        [kind::write(kind)],
+        |row| row.get(0),
+    )?;
+    id.ok_or_else(|| db.invalid("action_steps", "id"))
+}
+
+/// Ends a step that changed `messages` messages (`only`: the one) and `others`, and puts it in the
+/// history when it can be undone.
+pub(crate) fn finish(
+    db: Db<'_>,
+    step: i64,
+    messages: u32,
+    only: Option<i64>,
+    others: &[Other],
+    undoable: bool,
+) -> Result<(), StoreError> {
+    // Plain data with text keys: it always has a JSON form.
+    let others = serde_json::to_string(others).unwrap_or_default();
+    db.run(
+        "UPDATE action_steps SET messages = ?2, \
+         subject = coalesce(subject, (SELECT subject FROM messages WHERE id = ?3)), \
+         others = ?4, undoable = ?5 WHERE id = ?1",
+        params![step, messages, only, others, undoable],
+    )?;
+    if undoable {
+        db.run(
+            "UPDATE action_steps SET undoable = 0 WHERE undoable = 1 AND id NOT IN \
+             (SELECT id FROM action_steps WHERE undoable = 1 ORDER BY id DESC LIMIT ?1)",
+            [HISTORY],
+        )?;
+    }
+    tidy(db)
+}
+
+/// Drops the steps nobody needs any more.
+fn tidy(db: Db<'_>) -> Result<(), StoreError> {
+    db.run(
+        &format!(
+            "DELETE FROM action_steps AS s WHERE s.undoable = 0 AND NOT {ON_ITS_WAY} \
+             AND NOT EXISTS (SELECT 1 FROM read_marks AS r WHERE r.step_id = s.id) \
+             AND ((s.failed IS NULL AND NOT EXISTS (SELECT 1 FROM step_changes AS c \
+                   WHERE c.step_id = s.id AND c.failed IS NOT NULL)) \
+                  OR (s.told = 1 AND s.id <= (SELECT max(id) FROM action_steps) - {RETRIES_KEPT}))"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// A new run: the history is of the run before.
+pub(crate) fn new_run(db: Db<'_>) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE action_steps SET undoable = 0 WHERE undoable = 1",
+        [],
+    )?;
+    tidy(db)
+}
+
+pub(crate) fn newest(db: Db<'_>) -> Result<Option<HistoryStep>, StoreError> {
+    let row = db.first(
+        "SELECT id, kind, messages FROM action_steps WHERE undoable = 1 ORDER BY id DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?)),
+    )?;
+    row.map(|(id, kind, messages)| {
+        Ok(HistoryStep {
+            step: step_id(db, id)?,
+            kind: kind::read(db, &kind)?,
+            messages,
+        })
+    })
+    .transpose()
+}
+
+/// How many steps have something on its way to the server.
+pub(crate) fn waiting(db: Db<'_>) -> Result<u32, StoreError> {
+    db.count(
+        "SELECT count(*) FROM (SELECT step_id FROM message_changes \
+         UNION SELECT step_id FROM message_deletions UNION SELECT step_id FROM folder_changes \
+         UNION SELECT step_id FROM categories WHERE step_id IS NOT NULL \
+         UNION SELECT step_id FROM sender_rules WHERE step_id IS NOT NULL)",
+        [],
+    )
+}
+
+/// What a step was and did, as stored.
+pub(crate) struct Step {
+    pub(crate) id: i64,
+    pub(crate) kind: ActionKind,
+    pub(crate) others: Vec<Other>,
+}
+
+pub(crate) fn load(db: Db<'_>, id: i64) -> Result<Option<Step>, StoreError> {
+    let row = db.first(
+        "SELECT kind, others FROM action_steps WHERE id = ?1",
+        [id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    row.map(|(kind, others)| {
+        Ok(Step {
+            id,
+            kind: kind::read(db, &kind)?,
+            others: serde_json::from_str(&others)
+                .map_err(|_| db.invalid("action_steps", "others"))?,
+        })
+    })
+    .transpose()
+}
+
+/// Whether step `id` can be undone.
+pub(crate) fn is_undoable(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM action_steps WHERE id = ?1 AND undoable = 1",
+        [id],
+    )
+}
+
+/// What a step did to one field of one message.
+pub(crate) struct Done {
+    /// Our id of the message now; `None` when it is gone.
+    pub(crate) message: Option<i64>,
+    pub(crate) was: Value,
+    pub(crate) became: Value,
+}
+
+/// What step `id` did, message by message; only what `failed`, when asked.
+pub(crate) fn done(db: Db<'_>, id: i64, failed: bool) -> Result<Vec<Done>, StoreError> {
+    let rows = db.all(
+        "SELECT message_id, account_id, server_id, was, became FROM step_changes \
+         WHERE step_id = ?1 AND (?2 = 0 OR failed IS NOT NULL) ORDER BY message_id, field",
+        params![id, failed],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        },
+    )?;
+    let mut done = Vec::with_capacity(rows.len());
+    for (id, account, server_id, was, became) in rows {
+        // The row may have come anew since, with another id: the server's id tells.
+        let message = if overlay::identity(db, id)?.is_some() {
+            Some(id)
+        } else {
+            overlay::find(db, &account, &server_id)?
+        };
+        done.push(Done {
+            message,
+            was: Value::read(db, "step_changes", "was", &was)?,
+            became: Value::read(db, "step_changes", "became", &became)?,
+        });
+    }
+    Ok(done)
+}
+
+/// Takes back one field of a message, for step `step`, when it still is as it became. Answers whether
+/// it changed, and `None` when the folder it was in is gone.
+pub(crate) fn take_back(
+    db: Db<'_>,
+    message: i64,
+    was: &Value,
+    became: &Value,
+    step: i64,
+) -> Result<Option<bool>, StoreError> {
+    let back = match (was, became) {
+        (_, Value::Categories(delta)) => {
+            return overlay::change(db, message, &Value::Categories(delta.undone()), step)
+                .map(Some);
+        }
+        (_, Value::Snooze { .. }) => {
+            if !snooze::has(db, message, became)? {
+                return Ok(Some(false));
+            }
+            return snooze::set(db, message, was, step).map(Some);
+        }
+        (_, Value::Gone) => return Ok(Some(false)),
+        (was, _) => was.clone(),
+    };
+    let Some(now) = overlay::shown(db, message)? else {
+        return Ok(Some(false));
+    };
+    if !now.has(became) {
+        return Ok(Some(false));
+    }
+    if let Value::Place {
+        folder: Some(folder),
+        ..
+    } = back
+        && !db.exists("SELECT 1 FROM folders WHERE id = ?1", [folder])?
+    {
+        return Ok(None);
+    }
+    overlay::change(db, message, &back, step).map(Some)
+}
+
+/// The server refused one field of message `id`: it goes back to what the server has, and the step it
+/// belongs to keeps why.
+pub(crate) fn refuse(
+    db: Db<'_>,
+    id: i64,
+    field: Field,
+    step: i64,
+    reason: FailureReason,
+    details: Option<&str>,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let (Some(shadow), Some(now_shown)) = (overlay::shadow(db, id)?, overlay::shown(db, id)?)
+    else {
+        return Ok(());
+    };
+    let mut shown = now_shown.clone();
+    match field {
+        Field::Categories => shown.categories.clone_from(&shadow.state.categories),
+        field => shown.set(&shadow.state.get(field)),
+    }
+    overlay::drop_change(db, id, field)?;
+    overlay::show(db, id, &now_shown, &shown)?;
+    db.run(
+        "UPDATE step_changes SET failed = ?4, details = ?5 \
+         WHERE step_id = ?1 AND message_id = ?2 AND field = ?3",
+        params![step, id, field.column(), reason_column(reason), details],
+    )?;
+    if field == Field::Place {
+        // It was not snoozed, or not brought back, after all. A time that has passed is not set
+        // again: it would only fail again.
+        let was: Option<String> = db.first(
+            "UPDATE step_changes SET failed = ?3 WHERE step_id = ?1 AND message_id = ?2 \
+             AND field = ?4 RETURNING was",
+            params![step, id, reason_column(reason), Field::Snooze.column()],
+            |row| row.get(0),
+        )?;
+        if let Some(was) = was
+            && let Value::Snooze { until, stands } = Value::read(db, "step_changes", "was", &was)?
+        {
+            let until = until.filter(|until| *until > now.unix_millis());
+            snooze::write(db, id, until, stands)?;
+        }
+    }
+    overlay::settle(db, id)
+}
+
+/// The deletion of a message failed.
+pub(crate) fn fail_deletion(
+    db: Db<'_>,
+    step: i64,
+    account: &str,
+    server_id: &str,
+    reason: FailureReason,
+    details: Option<&str>,
+) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE step_changes SET failed = ?4, details = ?5 \
+         WHERE step_id = ?1 AND account_id = ?2 AND server_id = ?3",
+        params![step, account, server_id, reason_column(reason), details],
+    )?;
+    Ok(())
+}
+
+/// What a step did besides messages failed.
+pub(crate) fn fail(
+    db: Db<'_>,
+    step: i64,
+    reason: FailureReason,
+    details: Option<&str>,
+) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE action_steps SET failed = ?2, details = ?3 WHERE id = ?1",
+        params![step, reason_column(reason), details],
+    )?;
+    Ok(())
+}
+
+/// The failures not told yet, of steps with nothing on its way any more; each is given once.
+pub(crate) fn failures(db: Db<'_>) -> Result<Vec<StepFailure>, StoreError> {
+    let ready = db.all(
+        &format!(
+            "SELECT s.id, s.kind, s.messages, s.subject, s.failed, s.details \
+             FROM action_steps AS s WHERE s.told = 0 AND (s.failed IS NOT NULL OR EXISTS \
+             (SELECT 1 FROM step_changes AS c WHERE c.step_id = s.id AND c.failed IS NOT NULL)) \
+             AND NOT {ON_ITS_WAY} ORDER BY s.id"
+        ),
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        },
+    )?;
+    let mut failures = Vec::with_capacity(ready.len());
+    for (id, kind, messages, subject, own, own_details) in ready {
+        let failed = db.count(
+            "SELECT count(DISTINCT message_id) FROM step_changes \
+             WHERE step_id = ?1 AND failed IS NOT NULL",
+            [id],
+        )?;
+        let common: Option<(String, Option<String>)> = db.first(
+            "SELECT failed, max(details) FROM step_changes WHERE step_id = ?1 \
+             AND failed IS NOT NULL GROUP BY failed ORDER BY count(*) DESC, failed LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (reason, details) = match (own, common) {
+            (Some(own), _) => (own, own_details),
+            (None, Some(common)) => common,
+            (None, None) => continue,
+        };
+        let folders = db.all(
+            "SELECT DISTINCT f.name FROM step_changes AS c \
+             JOIN messages AS m ON m.id = c.message_id JOIN folders AS f ON f.id = m.folder_id \
+             WHERE c.step_id = ?1 AND c.failed IS NOT NULL AND c.field = 4 LIMIT 2",
+            [id],
+            |row| row.get::<_, String>(0),
+        )?;
+        failures.push(StepFailure {
+            step: step_id(db, id)?,
+            kind: kind::read(db, &kind)?,
+            failed,
+            messages,
+            subject: subject.as_deref().map(Subject::new),
+            back_in: match folders.as_slice() {
+                [only] => Some(FolderName::new(only)),
+                _ => None,
+            },
+            reason: reason_from_column(&reason),
+            details,
+        });
+        db.run("UPDATE action_steps SET told = 1 WHERE id = ?1", [id])?;
+    }
+    Ok(failures)
+}
+
+/// Whether step `id` failed at what it did besides messages.
+pub(crate) fn failed_itself(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM action_steps WHERE id = ?1 AND failed IS NOT NULL",
+        [id],
+    )
+}
+
+/// Replaces what step `id` did besides messages.
+pub(crate) fn set_others(db: Db<'_>, id: i64, others: &[Other]) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE action_steps SET others = ?2 WHERE id = ?1",
+        params![id, serde_json::to_string(others).unwrap_or_default()],
+    )?;
+    Ok(())
+}

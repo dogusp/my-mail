@@ -74,6 +74,13 @@ impl Table {
                 listed(4, FolderRole::Regular, whole),
             ]),
         );
+        // Nothing is left from an earlier run. The stored Inbox is looked at even before that.
+        if whole {
+            assert_eq!(self.turn(), Turn::Do(job(1)));
+        } else {
+            assert_eq!(self.turn(), Turn::Do(Job::Changes));
+        }
+        self.done(&Job::Changes, Outcome::NothingToSend(None));
     }
 
     fn turn(&mut self) -> Turn {
@@ -86,10 +93,12 @@ impl Table {
 
     fn done(&mut self, job: &Job, outcome: Outcome) {
         self.agenda.started(job.clone(), self.now);
-        let outcome = if *job == Job::Addresses {
-            Outcome::Addresses
-        } else {
-            outcome
+        let outcome = match (job, outcome) {
+            (_, outcome @ Outcome::Failed(_)) => outcome,
+            (Job::Addresses, _) => Outcome::Addresses,
+            (Job::Categories, _) => Outcome::Categories,
+            (Job::Changes, Outcome::Page { .. }) => Outcome::NothingToSend(None),
+            (_, outcome) => outcome,
         };
         self.agenda.finished(job, outcome, self.now);
     }
@@ -123,7 +132,8 @@ impl Table {
         self.agenda.items.iter().map(listed).collect()
     }
 
-    /// Everything done from now on until nothing is due, in order.
+    /// Everything done from now on until nothing is due, in order. That there is nothing to send is
+    /// left out: it has tests of its own.
     fn order(&mut self) -> Vec<Job> {
         let mut order = Vec::new();
         while let Turn::Do(job) = self.turn() {
@@ -133,7 +143,9 @@ impl Table {
                 page(false)
             };
             self.done(&job, outcome);
-            order.push(job);
+            if job != Job::Changes {
+                order.push(job);
+            }
         }
         order
     }
@@ -155,7 +167,10 @@ fn the_first_sync_reads_the_inbox_then_the_opened_folder_then_the_rest() {
         assert_eq!(table.turn(), Turn::Do(job(3)));
         table.done(&job(3), page(more));
     }
-    assert_eq!(table.order(), [job(1), Job::Addresses, job(2), job(4)]);
+    assert_eq!(
+        table.order(),
+        [job(1), Job::Addresses, Job::Categories, job(2), job(4)]
+    );
     assert_eq!(table.activity(), Activity::UpToDate);
 }
 
@@ -169,6 +184,7 @@ fn a_check_of_a_stored_folder_comes_before_a_long_first_pass() {
     assert_eq!(table.turn(), Turn::Do(job(1)), "the Inbox is due again");
     table.done(&job(1), page(false));
     table.done(&Job::Addresses, page(false));
+    table.done(&Job::Categories, page(false));
     assert_eq!(table.turn(), Turn::Do(job(2)));
 }
 
@@ -241,7 +257,14 @@ fn a_refresh_checks_everything_and_says_so() {
     assert_eq!(table.activity(), Activity::Syncing);
     assert_eq!(
         table.order(),
-        [Job::Folders, job(1), job(2), job(3), job(4)]
+        [
+            Job::Folders,
+            job(1),
+            Job::Categories,
+            job(2),
+            job(3),
+            job(4)
+        ]
     );
     assert_eq!(table.activity(), Activity::UpToDate);
     assert_eq!(
@@ -338,7 +361,7 @@ fn a_failing_folder_waits_alone_and_a_failing_server_holds_the_account() {
     table.fails(&job(1), failing());
     assert_eq!(
         table.order(),
-        [Job::Folders, job(2), job(3), job(4)],
+        [Job::Folders, Job::Categories, job(2), job(3), job(4)],
         "the others go on"
     );
     assert_eq!(table.activity(), Activity::UpToDate, "it may be passing");
@@ -670,6 +693,8 @@ fn a_folder_whose_counts_moved_comes_before_the_folders_never_read() {
     table.agenda.refresh();
     table.done(&Job::Folders, Outcome::Folders(table.same_folders()));
     table.done(&job(1), page(false));
+    table.done(&Job::Changes, page(false));
+    table.done(&Job::Categories, page(false));
     assert_eq!(table.turn(), Turn::Do(job(5)));
 }
 
@@ -706,4 +731,99 @@ fn a_network_that_comes_and_goes_does_not_ask_a_locked_keyring_again() {
     }
     table.agenda.refresh();
     assert_eq!(table.turn(), Turn::Do(Job::Folders));
+}
+
+#[test]
+fn what_the_user_changed_goes_out_at_once_and_piece_by_piece() {
+    let mut table = Table::settled();
+    let sent = || Outcome::Sent { folders: false };
+    table.agenda.changed();
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+    table.done(&Job::Changes, sent());
+    assert_eq!(table.turn(), Turn::Do(Job::Changes), "there may be more");
+    // A long queue does not keep new mail away.
+    table.pass(30 * SECOND);
+    assert_eq!(table.turn(), Turn::Do(job(1)));
+    table.done(&job(1), page(false));
+    table.done(&Job::Changes, Outcome::Sent { folders: true });
+    assert_eq!(table.turn(), Turn::Do(Job::Folders), "a folder is gone");
+    let folders = table.same_folders();
+    table.done(&Job::Folders, Outcome::Folders(folders));
+    table.done(&Job::Changes, Outcome::NothingToSend(None));
+    assert_eq!(table.order(), []);
+}
+
+#[test]
+fn a_change_made_while_the_queue_is_read_is_not_missed() {
+    let mut table = Table::settled();
+    table.agenda.changed();
+    table.agenda.started(Job::Changes, table.now);
+    table.agenda.changed();
+    table
+        .agenda
+        .finished(&Job::Changes, Outcome::NothingToSend(None), table.now);
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+}
+
+#[test]
+fn what_was_put_off_is_sent_when_its_time_comes() {
+    let mut table = Table::settled();
+    table.agenda.changed();
+    let later = table.now.after(12 * SECOND);
+    table.done(&Job::Changes, Outcome::NothingToSend(Some(later.wall)));
+    assert_eq!(table.wait(), Some(12 * SECOND));
+    table.pass(12 * SECOND);
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+    // One whose time has gone by is not waited for.
+    let before = Timestamp::from_unix_millis(5);
+    table.done(&Job::Changes, Outcome::NothingToSend(Some(before)));
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+}
+
+#[test]
+fn changes_wait_after_a_failure_until_the_user_changes_something_else() {
+    let mut table = Table::settled();
+    table.agenda.changed();
+    table.fails(
+        &Job::Changes,
+        Fault::Job {
+            kind: ProblemKind::Unexpected,
+            details: details(),
+        },
+    );
+    assert!(table.wait().unwrap() >= 15 * SECOND);
+    assert_eq!(
+        table.activity(),
+        Activity::UpToDate,
+        "the mail here is current"
+    );
+    table.agenda.changed();
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+    // Without a connection they wait with everything else, and go first after it.
+    table.fails(&Job::Changes, Fault::Offline);
+    table.agenda.changed();
+    assert!(table.wait().is_some());
+}
+
+#[test]
+fn sending_does_not_make_the_account_up_to_date() {
+    let mut table = Table::settled();
+    let synced_at = table.agenda.status(table.now).synced_at;
+    table.pass(SECOND);
+    table.agenda.changed();
+    table.done(&Job::Changes, Outcome::Sent { folders: false });
+    table.done(&Job::Changes, Outcome::NothingToSend(None));
+    assert_eq!(table.order(), []);
+    assert_eq!(table.agenda.status(table.now).synced_at, synced_at);
+}
+
+#[test]
+fn the_categories_are_asked_for_every_hour_and_on_request() {
+    let mut table = Table::settled();
+    table.pass(Duration::from_hours(1));
+    assert!(table.order().contains(&Job::Categories));
+    table.pass(SECOND);
+    table.agenda.refresh();
+    table.agenda.changes.check.asap = false;
+    assert!(table.order().contains(&Job::Categories));
 }

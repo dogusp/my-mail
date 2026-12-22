@@ -13,6 +13,8 @@ publish.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 # The jitter of the back-off comes from the operating system's random numbers.
 getrandom = { workspace = true, features = ["std"] }
+# The days of a flag are days where the user is: the system's time zone.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat"] }
 # The server: Microsoft Graph's delta rounds.
 my-mail-graph.workspace = true
 # The types both sides are mapped onto.

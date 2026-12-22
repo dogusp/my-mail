@@ -21,6 +21,7 @@ mod document;
 mod draft;
 mod fragment;
 mod link;
+mod mail_link;
 mod markup;
 mod original;
 mod outbox;
@@ -46,6 +47,7 @@ pub use draft::{
 };
 pub use fragment::{Converted, Fragment, MAX_EDITOR_BYTES, MAX_PICTURE_WIDTH, TextTooLong};
 pub use link::link_target;
+pub use mail_link::{MAX_MAIL_LINK_BYTES, MAX_MAIL_LINK_RECIPIENTS, MailLink, MailLinkError};
 pub use original::{AnswerKind, AnswerRecipients, Original, OriginalBody, OwnAddresses};
 pub use outbox::{
     AttemptId, Evidence, FailureReason, MAX_ATTEMPTS, NotNow, OutboxItem, Outcome, Record, State,

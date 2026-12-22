@@ -403,7 +403,7 @@ mod tests {
             },
             StoreError::RowKeyMismatch {
                 key: SortBy::Date,
-                list: SortBy::Size,
+                list: SortBy::Subject,
             },
             StoreError::NotOwned {
                 path: path().into(),
@@ -434,7 +434,7 @@ mod tests {
         );
         assert_eq!(
             errors[16].to_string(),
-            "the row's position was read in a list sorted by Date, not by Size"
+            "the row's position was read in a list sorted by Date, not by Subject"
         );
     }
 
@@ -455,7 +455,7 @@ mod tests {
             },
             StoreError::RowKeyMismatch {
                 key: SortBy::Date,
-                list: SortBy::Size,
+                list: SortBy::Subject,
             },
             StoreError::Thread(io::Error::other("x")),
             StoreError::Closed,

@@ -7,7 +7,9 @@
 //! folder and the Inbox once they are stored), then the first page of an Inbox never read, so the
 //! newest mail is there at once, then what is left of the open folder, then what is left of the
 //! Inbox, then the stored folders something happened in (mail was filed there), then the other
-//! folders in the folder pane's order, those not yet stored before those only due for a check. A job reads one page, so a folder the user opens waits for one page at
+//! folders in the folder pane's order, those not yet stored before those only due for a check. What
+//! the user changed goes out right after the cheap checks, a piece at a time, so a long queue does
+//! not keep new mail away. A job reads one page, so a folder the user opens waits for one page at
 //! most, however large the folder being read.
 //!
 //! **Failures.** What is wrong with one folder makes only that folder wait. What is wrong with
@@ -66,6 +68,10 @@ pub(crate) enum Job {
     },
     /// The account's own addresses.
     Addresses,
+    /// The mailbox's list of categories.
+    Categories,
+    /// One piece of what the user changed.
+    Changes,
 }
 
 impl Job {
@@ -75,6 +81,8 @@ impl Job {
             Self::Folders => "folders",
             Self::Messages { .. } => "messages",
             Self::Addresses => "addresses",
+            Self::Categories => "categories",
+            Self::Changes => "changes",
         }
     }
 }
@@ -103,6 +111,15 @@ pub(crate) enum Outcome {
     Restarted,
     /// The addresses are stored, or cannot be read; either way they wait for their next turn.
     Addresses,
+    /// As [`Outcome::Addresses`], for the categories.
+    Categories,
+    /// A piece of what the user changed was sent and reported on; there may be more.
+    Sent {
+        /// The folder list is wanted: a folder something was to be moved to is gone.
+        folders: bool,
+    },
+    /// Nothing the user changed is to be sent before this (`None`: before they change something).
+    NothingToSend(Option<Timestamp>),
     Failed(Fault),
 }
 
@@ -237,6 +254,16 @@ enum Why {
     Problem(ProblemKind, String),
 }
 
+/// When what the user changed is looked at.
+#[derive(Debug)]
+struct Changes {
+    /// Due when `asap` says so, or at `at`.
+    check: Check,
+    at: Option<Instant>,
+    /// The user changed something while the queue was being looked at.
+    meanwhile: bool,
+}
+
 /// See the module's documentation.
 #[derive(Debug)]
 pub(crate) struct Agenda {
@@ -247,6 +274,8 @@ pub(crate) struct Agenda {
     /// Whether the folder list is known, from the store or from the server.
     listed: bool,
     addresses: Check,
+    categories: Check,
+    changes: Changes,
     opened: Option<ListScope>,
     network: Connectivity,
     hold: Option<Hold>,
@@ -277,6 +306,16 @@ impl Agenda {
             folders: Check::default(),
             listed: false,
             addresses: Check::default(),
+            categories: Check::default(),
+            // An earlier run may have left something.
+            changes: Changes {
+                check: Check {
+                    asap: true,
+                    ..Check::default()
+                },
+                at: None,
+                meanwhile: false,
+            },
             opened: None,
             network: Connectivity::Unknown,
             hold: None,
@@ -364,10 +403,27 @@ impl Agenda {
         self.failures = 0;
         self.folders.succeeded();
         self.folders.asap = true;
+        self.categories.succeeded();
+        self.categories.asap = true;
+        self.changed();
         for item in &mut self.items {
             item.check.succeeded();
             item.check.asap = true;
         }
+    }
+
+    /// The user changed something. What failed before is not waited for, as far as it is only the
+    /// changes' own wait.
+    pub(crate) fn changed(&mut self) {
+        self.changes.check.succeeded();
+        self.changes.check.asap = true;
+        self.changes.meanwhile = true;
+    }
+
+    /// A page left messages the server has to be asked for. A wait after a failure still holds.
+    pub(crate) fn asks(&mut self) {
+        self.changes.check.asap = true;
+        self.changes.meanwhile = true;
     }
 
     /// The desktop says whether the computer is online.
@@ -471,16 +527,38 @@ impl Agenda {
                 ((rank, !is_open(self.opened, item), position), item)
             })
             .min_by_key(|(key, _)| *key);
+        // What the user did goes before everything but a look at what they look at.
+        if self.changes_are_due(now) && messages.is_none_or(|((rank, ..), _)| rank != Rank::Watched)
+        {
+            return Some(Job::Changes);
+        }
         let addresses = self.addresses.is_due(self.config.addresses_every, now);
+        let categories = self.categories.is_due(self.config.categories_every, now);
         match messages {
-            Some(((rank, ..), item)) if !addresses || rank < Rank::Addresses => {
+            Some(((rank, ..), item)) if !(addresses || categories) || rank < Rank::Addresses => {
                 Some(Job::Messages {
                     folder: item.id,
                     server: item.server.clone(),
                 })
             }
-            _ => addresses.then_some(Job::Addresses),
+            _ if addresses => Some(Job::Addresses),
+            _ => categories.then_some(Job::Categories),
         }
+    }
+
+    /// Whether a piece of what the user changed is to be sent now.
+    fn changes_are_due(&self, now: Instant) -> bool {
+        let ready = self.changes.check.retry.is_none_or(|retry| retry.at <= now);
+        ready && (self.changes.check.asap || self.changes.at.is_some_and(|at| at <= now))
+    }
+
+    /// When the next piece is, when none is now.
+    fn changes_due(&self) -> Option<Instant> {
+        self.changes
+            .check
+            .retry
+            .map(|retry| retry.at)
+            .or(self.changes.at)
     }
 
     fn rank(&self, item: &Item) -> Rank {
@@ -514,7 +592,12 @@ impl Agenda {
         self.items
             .iter()
             .map(|item| item.check.due(self.every(item)))
-            .chain([folders, self.addresses.due(self.config.addresses_every)])
+            .chain([
+                folders,
+                self.addresses.due(self.config.addresses_every),
+                self.categories.due(self.config.categories_every),
+                self.changes_due(),
+            ])
             .flatten()
             .min()
     }
@@ -535,6 +618,9 @@ impl Agenda {
 
     /// The job is being done.
     pub(crate) fn started(&mut self, job: Job, now: Now) {
+        if job == Job::Changes {
+            self.changes.meanwhile = false;
+        }
         self.running = Some((job, now.at));
     }
 
@@ -551,6 +637,8 @@ impl Agenda {
         match job {
             Job::Folders => Some(&mut self.folders),
             Job::Addresses => Some(&mut self.addresses),
+            Job::Categories => Some(&mut self.categories),
+            Job::Changes => Some(&mut self.changes.check),
             Job::Messages { folder, .. } => self
                 .items
                 .iter_mut()
@@ -567,7 +655,10 @@ impl Agenda {
             self.hold = None;
             self.failures = 0;
             self.slow_since = None;
-            self.done = self.done.saturating_add(1);
+            // Sending says nothing about whether the mail here is current.
+            if *job != Job::Changes {
+                self.done = self.done.saturating_add(1);
+            }
         }
         match outcome {
             Outcome::Folders(folders) => {
@@ -576,6 +667,20 @@ impl Agenda {
                 self.list(folders);
             }
             Outcome::Addresses => self.addresses.finished(now),
+            Outcome::Categories => self.categories.finished(now),
+            Outcome::Sent { folders } => {
+                self.changes.check.succeeded();
+                self.changes.check.asap = true;
+                self.folders.asap |= folders;
+            }
+            Outcome::NothingToSend(next) => {
+                self.changes.check.finished(now);
+                self.changes.check.asap = self.changes.meanwhile;
+                self.changes.at = next.map(|next| {
+                    let wait = next.unix_millis().saturating_sub(now.wall.unix_millis());
+                    now.at + Duration::from_millis(u64::try_from(wait).unwrap_or(0))
+                });
+            }
             Outcome::Restarted => self.restarted(job, now),
             Outcome::Page { added, more } => self.page(job, added, more, now),
             Outcome::Failed(fault) => self.failed(job, fault, started, now),

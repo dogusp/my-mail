@@ -11,11 +11,14 @@ repository = "https://github.com/dogusp/my-mail"
 publish = false
 
 [workspace.dependencies]
+my-mail-compose = { path = "crates/compose" }
 my-mail-core = { path = "crates/core" }
 my-mail-auth = { path = "crates/auth" }
 my-mail-graph = { path = "crates/graph" }
 my-mail-model = { path = "crates/mail-model" }
+my-mail-pictures = { path = "crates/pictures" }
 my-mail-sanitize = { path = "crates/sanitize" }
+my-mail-search = { path = "crates/search" }
 my-mail-store = { path = "crates/store" }
 my-mail-sync = { path = "crates/sync" }
 

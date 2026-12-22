@@ -359,12 +359,12 @@ async fn windows_refuse_what_they_cannot_answer() {
         .unwrap();
     assert_eq!(full.rows.len(), 1);
     let key = full.rows[0].key.clone();
-    let by_size = ListView {
-        sort: SortBy::Size,
+    let by_sender = ListView {
+        sort: SortBy::From,
         ..view
     };
     let error = store
-        .list_window(by_size, WindowStart::After(key.clone()), 5)
+        .list_window(by_sender, WindowStart::After(key.clone()), 5)
         .await
         .unwrap_err();
     assert!(
@@ -372,7 +372,7 @@ async fn windows_refuse_what_they_cannot_answer() {
             error,
             StoreError::RowKeyMismatch {
                 key: SortBy::Date,
-                list: SortBy::Size
+                list: SortBy::From
             }
         ),
         "{error:?}"

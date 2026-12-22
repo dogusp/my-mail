@@ -12,10 +12,10 @@ use std::time::Duration;
 use fake::{FakeGraph, FakeTokens};
 use my_mail_graph::GraphClient;
 use my_mail_model::{
-    AccountId, AppRegistration, DisplayName, Folder, FolderId, FolderRole, Grouping, IdentityKey,
-    ListScope, ListView, MessageSummary, NewAccount,
+    AccountId, AppRegistration, DisplayName, FlagStatus, Folder, FolderId, FolderRole, Grouping,
+    IdentityKey, ListScope, ListView, MessageSummary, NewAccount,
 };
-use my_mail_store::{Store, WindowStart};
+use my_mail_store::{Store, StoreError, WindowStart};
 use my_mail_sync::{
     Activity, Backoff, Connectivity, Engine, Notice, Parts, SyncConfig, SyncStatus,
 };
@@ -117,6 +117,13 @@ impl Bench {
         self.engine.as_ref().unwrap()
     }
 
+    /// The user changed something in the store.
+    pub(crate) fn changed(&self) {
+        if let Some(engine) = &self.engine {
+            engine.changed();
+        }
+    }
+
     pub(crate) async fn stop(&mut self) {
         self.engine.take().unwrap().stop().await;
         while let Ok((_, notice)) = self.notices.try_recv() {
@@ -166,6 +173,15 @@ impl Bench {
         self.engine().refresh();
         self.status(|activity| *activity == Activity::Syncing).await;
         self.up_to_date().await
+    }
+
+    /// Waits until the server has everything the user changed.
+    pub(crate) async fn sent(&mut self) {
+        let started = std::time::Instant::now();
+        while self.store.waiting_steps().await.unwrap() > 0 {
+            assert!(started.elapsed() < PATIENCE, "changes are still waiting");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 
     /// Asserts that no notice comes for a short while.
@@ -245,7 +261,9 @@ impl Bench {
                         id.clone(),
                         message.subject.clone(),
                         message.read,
-                        message.flagged,
+                        format!("{:?}", status(&message.flag)),
+                        message.focused,
+                        message.categories.clone(),
                     )
                 })
                 .collect();
@@ -258,13 +276,27 @@ impl Bench {
                         message.server_id.to_string(),
                         message.subject.to_string(),
                         message.read,
-                        message.flag == my_mail_model::FlagStatus::Flagged,
+                        format!("{:?}", message.flag),
+                        message.classification == my_mail_model::Classification::Focused,
+                        message
+                            .categories
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
                     )
                 })
                 .collect();
             found.sort();
             assert_eq!(found, expected, "the messages of {id}");
         }
+    }
+}
+
+fn status(flag: &str) -> FlagStatus {
+    match flag {
+        "flagged" => FlagStatus::Flagged,
+        "complete" => FlagStatus::Complete,
+        _ => FlagStatus::NotFlagged,
     }
 }
 
@@ -282,14 +314,19 @@ pub(crate) fn role(server: &str) -> FolderRole {
 
 /// Every message of a folder, newest first.
 pub(crate) async fn messages(store: &Store, folder: FolderId) -> Vec<MessageSummary> {
+    messages_if_there(store, folder).await.unwrap()
+}
+
+/// Every message of a folder, newest first, or `None` when the folder is not in the store.
+pub(crate) async fn messages_if_there(
+    store: &Store,
+    folder: FolderId,
+) -> Option<Vec<MessageSummary>> {
     let mut view = ListView::new(ListScope::Folder(folder));
     view.grouping = Grouping::Messages;
-    store
-        .list_window(view, WindowStart::Offset(0), 1000)
-        .await
-        .unwrap()
-        .rows
-        .into_iter()
-        .map(|row| row.message)
-        .collect()
+    let window = match store.list_window(view, WindowStart::Offset(0), 1000).await {
+        Err(StoreError::FolderNotFound { id }) if id == folder => return None,
+        window => window.unwrap(),
+    };
+    Some(window.rows.into_iter().map(|row| row.message).collect())
 }

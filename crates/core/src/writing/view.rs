@@ -1,0 +1,1014 @@
+//! What the interface sends to and hears from the writing hub (`docs/ARCHITECTURE.md` §9.12).
+//!
+//! `Debug` shows nothing of what the user writes, nor to whom.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use my_mail_compose::{
+    AnswerKind, FailureReason, Field, Recipient, RecipientEntry, RecipientList, SignatureId,
+};
+use my_mail_model::{AccountId, DraftId, MessageId, SafeFileName, Timestamp};
+use my_mail_pictures::Picture;
+
+use crate::reading::Problem;
+
+/// One opening of a mail to write. The interface takes a new number each time, so what is said of an
+/// earlier one is recognised and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ComposeId(pub u64);
+
+/// What is to be written.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Start {
+    /// A new mail from `account`; without one from the first.
+    New {
+        /// The account of the folder on screen.
+        account: Option<AccountId>,
+    },
+    /// A new mail that is filled in already (a mail link).
+    Filled {
+        /// The account of the folder on screen.
+        account: Option<AccountId>,
+        /// To.
+        to: Vec<Recipient>,
+        /// Cc.
+        cc: Vec<Recipient>,
+        /// Bcc.
+        bcc: Vec<Recipient>,
+        /// The subject.
+        subject: String,
+        /// The text, plain.
+        text: String,
+    },
+    /// An answer to a message, or forwarding it.
+    Answer {
+        /// The message.
+        message: MessageId,
+        /// How.
+        kind: AnswerKind,
+    },
+    /// A message in Drafts.
+    Message(MessageId),
+    /// A draft of this computer: after a crash, or a toast's "Open". One in the outbox is not opened;
+    /// that is [`WritingCommand::TakeBack`].
+    Draft(DraftId),
+}
+
+impl fmt::Debug for Start {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::New { account } => f.debug_struct("New").field("account", account).finish(),
+            Self::Filled { account, .. } => f
+                .debug_struct("Filled")
+                .field("account", account)
+                .finish_non_exhaustive(),
+            Self::Answer { message, kind } => f
+                .debug_struct("Answer")
+                .field("message", message)
+                .field("kind", kind)
+                .finish(),
+            Self::Message(message) => f.debug_tuple("Message").field(message).finish(),
+            Self::Draft(draft) => f.debug_tuple("Draft").field(draft).finish(),
+        }
+    }
+}
+
+/// Where a picture comes from.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PictureFrom {
+    /// A file of this computer.
+    File(PathBuf),
+    /// Its bytes, from the clipboard.
+    Bytes(Vec<u8>),
+}
+
+/// What the interface asks for. Those with a `compose` are ignored once it is closed.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WritingCommand {
+    /// Open a mail to write. Answered with [`WritingEvent::Opened`] or [`WritingEvent::NotOpened`].
+    Open {
+        /// The new opening.
+        compose: ComposeId,
+        /// What to write.
+        start: Start,
+    },
+    /// The user changed the text in an editor. Two seconds after the last one
+    /// [`WritingEvent::ContentWanted`] asks for it.
+    Edited {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// The text as the editors have it. Send it when it is wanted, and before
+    /// [`Send`](Self::Send), [`Save`](Self::Save) and [`Close`](Self::Close).
+    Content {
+        /// The mail.
+        compose: ComposeId,
+        /// What the user wrote, as Qt writes it.
+        body: String,
+        /// The signature; `None` when the user did not touch it.
+        signature: Option<String>,
+        /// The quote; `None` when the user did not touch it.
+        quote: Option<String>,
+    },
+    /// The subject.
+    SetSubject {
+        /// The mail.
+        compose: ComposeId,
+        /// The subject.
+        subject: String,
+    },
+    /// Whom it is from.
+    SetAccount {
+        /// The mail.
+        compose: ComposeId,
+        /// The account.
+        account: AccountId,
+    },
+    /// The signature in it.
+    SetSignature {
+        /// The mail.
+        compose: ComposeId,
+        /// Which; `None` takes it out.
+        signature: Option<SignatureId>,
+    },
+    /// Takes the quote out of an answer.
+    RemoveQuote {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// Adds what was typed or pasted into a field: any number of addresses.
+    AddRecipients {
+        /// The mail.
+        compose: ComposeId,
+        /// The field.
+        field: Field,
+        /// The text.
+        text: String,
+    },
+    /// Takes a recipient out, also to edit it ([`RecipientEntry`] as text is what goes back into the
+    /// field).
+    RemoveRecipient {
+        /// The mail.
+        compose: ComposeId,
+        /// The field.
+        field: Field,
+        /// Its place.
+        index: usize,
+    },
+    /// "Reply only to Priya": the recipients of a plain reply.
+    ReplyToSenderOnly {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// Attach files of this computer. With `in_text`, pictures go into the text
+    /// ([`WritingEvent::Picture`]).
+    AttachFiles {
+        /// The mail.
+        compose: ComposeId,
+        /// Where they are.
+        files: Vec<PathBuf>,
+        /// Whether pictures are meant for the text.
+        in_text: bool,
+    },
+    /// Put a picture into the text that is no file (from the clipboard).
+    AttachPicture {
+        /// The mail.
+        compose: ComposeId,
+        /// Its bytes.
+        bytes: Vec<u8>,
+    },
+    /// A picture taken out of the text goes as a file.
+    PictureAsFile {
+        /// The mail.
+        compose: ComposeId,
+        /// Its Content-ID.
+        content_id: String,
+    },
+    /// Take a file out. One on its way is stopped.
+    RemoveFile {
+        /// The mail.
+        compose: ComposeId,
+        /// The file.
+        file: i64,
+    },
+    /// Upload a file again that could not be.
+    TryFileAgain {
+        /// The mail.
+        compose: ComposeId,
+        /// The file.
+        file: i64,
+    },
+    /// Send it. Answered with [`WritingEvent::Closed`], [`WritingEvent::Blocked`] or
+    /// [`WritingEvent::Asked`].
+    Send {
+        /// The mail.
+        compose: ComposeId,
+        /// Whether what would be asked about is meant so ("Send anyway").
+        anyway: bool,
+    },
+    /// Save it now.
+    Save {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// Throw it away, with Undo.
+    Discard {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// Bring back what was thrown away: a draft, or a message of the outbox to where it was.
+    UndoDiscard {
+        /// The draft.
+        draft: DraftId,
+        /// The opening to show it in; `None` for a message of the outbox.
+        compose: Option<ComposeId>,
+    },
+    /// Close it and keep the draft. Answered with [`WritingEvent::Closed`], or
+    /// [`WritingEvent::CannotKeep`] when it can be kept nowhere.
+    Close {
+        /// The mail.
+        compose: ComposeId,
+        /// Close it whatever is lost: the answer to [`WritingEvent::CannotKeep`].
+        lose: bool,
+    },
+    /// Whom to write to: people whose name or address matches. Answered with
+    /// [`WritingEvent::Suggestions`].
+    Suggest {
+        /// The mail.
+        compose: ComposeId,
+        /// The field.
+        field: Field,
+        /// What was typed.
+        text: String,
+    },
+
+    /// Ask for the outbox; answered with [`WritingEvent::Outbox`].
+    QueryOutbox,
+    /// Ask for a message's text; answered with [`WritingEvent::OutboxText`].
+    QueryOutboxText {
+        /// The message.
+        draft: DraftId,
+    },
+    /// "Undo" on Send, and "Open draft": it is a draft again and opens. When it is on its way already
+    /// [`Notice::TooLate`] says so.
+    TakeBack {
+        /// The message.
+        draft: DraftId,
+        /// The opening to show it in.
+        compose: ComposeId,
+    },
+    /// Look once more whether a message was sent.
+    Look {
+        /// The message.
+        draft: DraftId,
+    },
+    /// Send it again: after a failure, or although it may have been sent.
+    SendAgain {
+        /// The message.
+        draft: DraftId,
+    },
+    /// The user found it among the sent messages.
+    WasSent {
+        /// The message.
+        draft: DraftId,
+    },
+    /// Send it without the files that could not be uploaded.
+    SendWithoutFiles {
+        /// The message.
+        draft: DraftId,
+    },
+    /// Take it out of the outbox and throw it away, with Undo ([`Self::UndoDiscard`]).
+    DeleteUnsent {
+        /// The message.
+        draft: DraftId,
+    },
+
+    /// Ask for the signatures; answered with [`WritingEvent::Signatures`].
+    QuerySignatures,
+    /// Add an empty signature.
+    AddSignature {
+        /// Its name.
+        name: String,
+    },
+    /// Give it another name. An empty one is not taken.
+    RenameSignature {
+        /// Which.
+        signature: SignatureId,
+        /// The name.
+        name: String,
+    },
+    /// What it says.
+    ChangeSignature {
+        /// Which.
+        signature: SignatureId,
+        /// The text as Qt writes it.
+        html: String,
+    },
+    /// Put a picture into it, where the cursor is; answered with
+    /// [`WritingEvent::SignaturePicture`] when it is one.
+    AttachSignaturePicture {
+        /// Which.
+        signature: SignatureId,
+        /// The picture.
+        picture: PictureFrom,
+    },
+    /// Remove it, with Undo.
+    RemoveSignature {
+        /// Which.
+        signature: SignatureId,
+    },
+    /// Bring back the one removed last.
+    UndoRemoveSignature,
+    /// Which one an account starts with.
+    ChooseSignature {
+        /// The account.
+        account: AccountId,
+        /// For replies, or for new mail and forwards.
+        replies: bool,
+        /// Which; `None` for none.
+        signature: Option<SignatureId>,
+    },
+}
+
+impl WritingCommand {
+    /// The command's name without its contents, for logs.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Open { .. } => "Open",
+            Self::Edited { .. } => "Edited",
+            Self::Content { .. } => "Content",
+            Self::SetSubject { .. } => "SetSubject",
+            Self::SetAccount { .. } => "SetAccount",
+            Self::SetSignature { .. } => "SetSignature",
+            Self::RemoveQuote { .. } => "RemoveQuote",
+            Self::AddRecipients { .. } => "AddRecipients",
+            Self::RemoveRecipient { .. } => "RemoveRecipient",
+            Self::ReplyToSenderOnly { .. } => "ReplyToSenderOnly",
+            Self::AttachFiles { .. } => "AttachFiles",
+            Self::AttachPicture { .. } => "AttachPicture",
+            Self::PictureAsFile { .. } => "PictureAsFile",
+            Self::RemoveFile { .. } => "RemoveFile",
+            Self::TryFileAgain { .. } => "TryFileAgain",
+            Self::Send { .. } => "Send",
+            Self::Save { .. } => "Save",
+            Self::Discard { .. } => "Discard",
+            Self::UndoDiscard { .. } => "UndoDiscard",
+            Self::Close { .. } => "Close",
+            Self::Suggest { .. } => "Suggest",
+            Self::QueryOutbox => "QueryOutbox",
+            Self::QueryOutboxText { .. } => "QueryOutboxText",
+            Self::TakeBack { .. } => "TakeBack",
+            Self::Look { .. } => "Look",
+            Self::SendAgain { .. } => "SendAgain",
+            Self::WasSent { .. } => "WasSent",
+            Self::SendWithoutFiles { .. } => "SendWithoutFiles",
+            Self::DeleteUnsent { .. } => "DeleteUnsent",
+            Self::QuerySignatures => "QuerySignatures",
+            Self::AddSignature { .. } => "AddSignature",
+            Self::RenameSignature { .. } => "RenameSignature",
+            Self::ChangeSignature { .. } => "ChangeSignature",
+            Self::AttachSignaturePicture { .. } => "AttachSignaturePicture",
+            Self::RemoveSignature { .. } => "RemoveSignature",
+            Self::UndoRemoveSignature => "UndoRemoveSignature",
+            Self::ChooseSignature { .. } => "ChooseSignature",
+        }
+    }
+}
+
+impl fmt::Debug for WritingCommand {
+    /// Its name only: nearly all of them carry what the user writes.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}(..)", self.kind())
+    }
+}
+
+/// What the writing hub tells the interface.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WritingEvent {
+    /// The mail is open: load these texts into the editors. Followed by [`Self::State`] and the
+    /// pictures of the texts.
+    Opened(Box<Content>),
+    /// It could not be opened.
+    NotOpened {
+        /// The opening.
+        compose: ComposeId,
+        /// Why.
+        problem: Problem,
+    },
+    /// It is open already: bring that window to the front.
+    Raise {
+        /// The opening that was asked for, which is over.
+        compose: ComposeId,
+        /// The one that shows it.
+        open: ComposeId,
+    },
+    /// The signature is another one now: load it.
+    SignatureReplaced {
+        /// The mail.
+        compose: ComposeId,
+        /// Its HTML for the editor, empty for none.
+        html: String,
+    },
+    /// Everything of a mail but its texts, whenever some of it changed.
+    State(Box<DraftState>),
+    /// Send [`WritingCommand::Content`].
+    ContentWanted {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// The words that speak of a file while there is none, to be underlined; `None` for none.
+    Mention {
+        /// The mail.
+        compose: ComposeId,
+        /// The words.
+        words: Option<String>,
+    },
+    /// A picture of the text, by its Content-ID.
+    Picture {
+        /// The mail.
+        compose: ComposeId,
+        /// The name the text calls it by.
+        content_id: String,
+        /// The picture.
+        picture: Picture,
+        /// Whether it is new and goes where the cursor is.
+        place: bool,
+    },
+    /// A picture for the text is none that can be shown.
+    PictureRefused {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// It cannot be sent like this.
+    Blocked {
+        /// The mail.
+        compose: ComposeId,
+        /// What has to be put right.
+        blocker: SendBlocker,
+    },
+    /// Something is asked before it is sent.
+    Asked {
+        /// The mail.
+        compose: ComposeId,
+        /// What.
+        question: Question,
+    },
+    /// It can be kept nowhere: the disk refuses it and Microsoft cannot be reached. The window stays.
+    CannotKeep {
+        /// The mail.
+        compose: ComposeId,
+        /// Why not on this computer.
+        problem: Problem,
+    },
+    /// The mail is closed: take its window away.
+    Closed {
+        /// The mail.
+        compose: ComposeId,
+        /// What became of it.
+        how: Closed,
+    },
+    /// Answers [`WritingCommand::Suggest`]: at most six, the best first.
+    Suggestions {
+        /// The mail.
+        compose: ComposeId,
+        /// The field.
+        field: Field,
+        /// What was typed.
+        text: String,
+        /// The people.
+        people: Vec<Suggestion>,
+    },
+    /// What waits to go out, those that need the user first; whenever it changed.
+    Outbox(Vec<OutboxMessage>),
+    /// Answers [`WritingCommand::QueryOutboxText`].
+    OutboxText {
+        /// The message.
+        draft: DraftId,
+        /// The plain text it is sent with.
+        text: String,
+    },
+    /// Something to say in a toast.
+    Notice(Notice),
+    /// The user's signatures, whenever they changed.
+    Signatures(Signatures),
+    /// A picture of the signatures, by its Content-ID. Those that were there before come after
+    /// [`Self::Signatures`].
+    SignaturePicture {
+        /// The name the text calls it by.
+        content_id: String,
+        /// The picture.
+        picture: Picture,
+        /// The signature it is new in, where the cursor is.
+        place: Option<SignatureId>,
+    },
+    /// The signatures could not be read or written.
+    SignaturesFailed(Problem),
+}
+
+impl WritingEvent {
+    /// The event's name without its contents, for logs.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Opened(_) => "Writing.Opened",
+            Self::NotOpened { .. } => "Writing.NotOpened",
+            Self::Raise { .. } => "Writing.Raise",
+            Self::SignatureReplaced { .. } => "Writing.SignatureReplaced",
+            Self::State(_) => "Writing.State",
+            Self::ContentWanted { .. } => "Writing.ContentWanted",
+            Self::Mention { .. } => "Writing.Mention",
+            Self::Picture { .. } => "Writing.Picture",
+            Self::PictureRefused { .. } => "Writing.PictureRefused",
+            Self::Blocked { .. } => "Writing.Blocked",
+            Self::Asked { .. } => "Writing.Asked",
+            Self::CannotKeep { .. } => "Writing.CannotKeep",
+            Self::Closed { .. } => "Writing.Closed",
+            Self::Suggestions { .. } => "Writing.Suggestions",
+            Self::Outbox(_) => "Writing.Outbox",
+            Self::OutboxText { .. } => "Writing.OutboxText",
+            Self::Notice(_) => "Writing.Notice",
+            Self::Signatures(_) => "Writing.Signatures",
+            Self::SignaturePicture { .. } => "Writing.SignaturePicture",
+            Self::SignaturesFailed(_) => "Writing.SignaturesFailed",
+        }
+    }
+}
+
+impl fmt::Debug for WritingEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State(state) => state.fmt(f),
+            Self::Notice(notice) => notice.fmt(f),
+            Self::Outbox(messages) => f.debug_tuple("Outbox").field(messages).finish(),
+            Self::Closed { compose, how } => f
+                .debug_struct("Closed")
+                .field("compose", compose)
+                .field("how", how)
+                .finish(),
+            Self::NotOpened { compose, problem } => f
+                .debug_struct("NotOpened")
+                .field("compose", compose)
+                .field("reason", &problem.reason)
+                .finish(),
+            Self::Blocked { compose, blocker } => f
+                .debug_struct("Blocked")
+                .field("compose", compose)
+                .field("blocker", blocker)
+                .finish(),
+            other => write!(f, "{}(..)", other.kind()),
+        }
+    }
+}
+
+/// What a mail is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DraftKind {
+    /// New mail.
+    New,
+    /// An answer to the sender.
+    Reply,
+    /// An answer to everybody.
+    ReplyAll,
+    /// Forwarding.
+    Forward,
+}
+
+/// The texts of a mail, for the editors: safe HTML, with pictures named by
+/// [`picture_name`](super::picture_name).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Content {
+    /// The mail.
+    pub compose: ComposeId,
+    /// What it is.
+    pub kind: DraftKind,
+    /// What was written.
+    pub body: String,
+    /// The signature, empty for none.
+    pub signature: String,
+    /// The quote as an editor can hold it, empty for none. It is shown folded; the original goes out as
+    /// it was unless the user changes it here.
+    pub quote: String,
+    /// Who wrote what is quoted, for the line above it.
+    pub quote_from: String,
+    /// When they wrote it.
+    pub quote_at: Option<Timestamp>,
+    /// It is a copy of a draft that is too long to be written over.
+    pub is_copy: bool,
+}
+
+/// A mail being written, without its texts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DraftState {
+    /// The mail.
+    pub compose: ComposeId,
+    /// Its number once something of it is kept, for bringing it back after a crash.
+    pub draft: Option<DraftId>,
+    /// What it is.
+    pub kind: DraftKind,
+    /// The account it is sent from.
+    pub account: AccountId,
+    /// The subject.
+    pub subject: String,
+    /// To.
+    pub to: RecipientList,
+    /// Cc.
+    pub cc: RecipientList,
+    /// Bcc.
+    pub bcc: RecipientList,
+    /// The signature in it.
+    pub signature: ShownSignature,
+    /// Whether it has a quote.
+    pub has_quote: bool,
+    /// Its files, without the pictures of the text.
+    pub files: Vec<FileRow>,
+    /// Where it is saved.
+    pub save: SaveState,
+    /// An answer to everybody that goes to so many people that it is said: how many.
+    pub audience: Option<usize>,
+}
+
+impl fmt::Debug for DraftState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DraftState")
+            .field("compose", &self.compose)
+            .field("draft", &self.draft)
+            .field("kind", &self.kind)
+            .field("files", &self.files)
+            .field("save", &self.save)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The signature in a mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownSignature {
+    /// None.
+    None,
+    /// One of the user's.
+    Kept(SignatureId),
+    /// Changed in this mail.
+    Changed,
+}
+
+/// Where a mail is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveState {
+    /// Nothing is written yet.
+    Nothing,
+    /// It is being saved, or will be in a moment.
+    Saving,
+    /// On this computer and with Microsoft.
+    Saved {
+        /// When.
+        at: Timestamp,
+        /// How many files are still on their way.
+        uploading: usize,
+    },
+    /// On this computer: there is no connection.
+    Local {
+        /// When.
+        at: Timestamp,
+    },
+    /// On this computer; Microsoft did not take it. It is tried again.
+    Warning(Problem),
+    /// Not on this computer: the text is only in the window. It is tried again.
+    Error(Problem),
+    /// The text is longer than a mail can be, so it is only in the window.
+    TooLong,
+}
+
+/// A file of a mail.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileRow {
+    /// Its number in this mail.
+    pub id: i64,
+    /// Its name.
+    pub name: SafeFileName,
+    /// Its size in bytes.
+    pub size: u64,
+    /// How it stands.
+    pub progress: FileProgress,
+}
+
+impl fmt::Debug for FileRow {
+    /// Without its name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileRow")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .field("progress", &self.progress)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a file stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileProgress {
+    /// It waits for the connection, or for its turn.
+    Waiting,
+    /// On its way: so many bytes are there.
+    Uploading {
+        /// The bytes.
+        sent: u64,
+    },
+    /// With Microsoft.
+    Ready,
+    /// It could not be uploaded; [`WritingCommand::TryFileAgain`].
+    Failed(FileFault),
+    /// Too large; it does not go with the mail.
+    Refused {
+        /// The largest size in bytes.
+        limit: u64,
+    },
+}
+
+/// Why a file could not be uploaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileFault {
+    /// It cannot be read (any more).
+    Unreadable,
+    /// The mailbox takes no file of this size.
+    TooLarge,
+    /// This computer has no room for it.
+    DiskFull,
+    /// The message it comes from is gone.
+    Gone,
+    /// Microsoft refused it.
+    Refused,
+}
+
+/// What stops the sending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendBlocker {
+    /// Nobody to send it to.
+    NoRecipient,
+    /// This recipient is no address.
+    InvalidRecipient {
+        /// The field.
+        field: Field,
+        /// Its place in the field.
+        index: usize,
+    },
+    /// More people than a message can have.
+    TooManyRecipients {
+        /// How many.
+        count: usize,
+    },
+    /// A file is refused or could not be uploaded: take it out or try again.
+    File {
+        /// The file.
+        file: i64,
+    },
+    /// The text is too long.
+    TooLong,
+    /// It cannot be written down on this computer, and nothing is sent that is not.
+    NotKept(Problem),
+}
+
+/// What is asked before a mail is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    /// The text speaks of a file and there is none.
+    Files,
+    /// There is no subject.
+    Subject,
+    /// Both.
+    Both,
+}
+
+/// What became of a mail that was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// Nothing was written or changed: there is nothing to say.
+    Nothing,
+    /// It is in the outbox.
+    Sending(DraftId),
+    /// It is a draft.
+    Kept {
+        /// Which; `None` when only Microsoft has it.
+        draft: Option<DraftId>,
+        /// Whether Microsoft has it or gets it now: it is in Drafts. Otherwise it waits on this computer
+        /// for the connection.
+        online: bool,
+    },
+    /// It was thrown away; [`WritingCommand::UndoDiscard`] brings it back.
+    Discarded(DraftId),
+    /// It was closed and what was not kept is lost, as the user wanted.
+    Lost,
+    /// Its account is gone and there is no other.
+    NoAccount,
+}
+
+/// Somebody to write to.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    /// The recipient.
+    pub person: Recipient,
+    /// What of the name matched: byte ranges.
+    pub name_marks: Vec<(usize, usize)>,
+    /// What of the address matched.
+    pub address_marks: Vec<(usize, usize)>,
+}
+
+impl fmt::Debug for Suggestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Suggestion(<redacted>)")
+    }
+}
+
+/// A message on its way out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboxMessage {
+    /// The message.
+    pub draft: DraftId,
+    /// Its account.
+    pub account: AccountId,
+    /// To, Cc and Bcc, everybody once.
+    pub people: Vec<RecipientEntry>,
+    /// The subject.
+    pub subject: String,
+    /// When the user pressed Send.
+    pub queued_at: Timestamp,
+    /// Where it is.
+    pub state: OutboxState,
+}
+
+impl OutboxMessage {
+    /// Whether it needs the user.
+    #[must_use]
+    pub const fn needs_you(&self) -> bool {
+        matches!(
+            self.state,
+            OutboxState::Unsure | OutboxState::Failed { .. } | OutboxState::SignIn
+        )
+    }
+}
+
+impl fmt::Debug for OutboxMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboxMessage")
+            .field("draft", &self.draft)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where a message of the outbox is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutboxState {
+    /// "Undo" is offered.
+    Held,
+    /// Its files are on their way.
+    Files {
+        /// The bytes that are there.
+        sent: u64,
+        /// The bytes in all.
+        total: u64,
+    },
+    /// There is no connection.
+    Offline,
+    /// It is next, or being prepared.
+    Waiting,
+    /// Microsoft asked to wait, or did not take it; it is tried again then.
+    Later {
+        /// When.
+        at: Timestamp,
+    },
+    /// It is being sent.
+    Sending,
+    /// No answer came; my-mail is looking whether it was sent.
+    Checking,
+    /// Nobody knows whether it was sent. Needs the user.
+    Unsure,
+    /// The account has to be signed in again. Needs the user.
+    SignIn,
+    /// It was not sent. Needs the user.
+    Failed {
+        /// Why.
+        reason: FailureReason,
+        /// The files that could not be uploaded: [`WritingCommand::SendWithoutFiles`].
+        files: Vec<SafeFileName>,
+    },
+}
+
+/// Something to say in a toast. Those of a `draft` replace what was said of it before.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Notice {
+    /// "Sending “…” in 10 s", with Undo; again each second. At 0 the time is over.
+    Sending {
+        /// The message.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+        /// The seconds left.
+        left: u64,
+    },
+    /// "Will send when photos.zip is uploaded", with Undo. The time to undo starts after that.
+    WaitsForFiles {
+        /// The message.
+        draft: DraftId,
+        /// The files.
+        files: Vec<SafeFileName>,
+    },
+    /// "Will send when you're back online", with Undo.
+    WaitsForConnection {
+        /// The message.
+        draft: DraftId,
+    },
+    /// "Sent".
+    Sent {
+        /// The message.
+        draft: DraftId,
+    },
+    /// It was not sent.
+    Failed {
+        /// The message.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+        /// Its account.
+        account: AccountId,
+        /// Why.
+        reason: FailureReason,
+    },
+    /// "my-mail isn't sure “…” was sent."
+    Unsure {
+        /// The message.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+    },
+    /// It could not be taken back: it is on its way.
+    TooLate {
+        /// The message.
+        draft: DraftId,
+    },
+    /// The draft was changed on another device meanwhile. Both are kept; what is written here is a draft of
+    /// its own now.
+    ChangedElsewhere {
+        /// The draft.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+    },
+}
+
+impl fmt::Debug for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sending { draft, left, .. } => write!(f, "Sending({draft}, {left})"),
+            Self::WaitsForFiles { draft, .. } => write!(f, "WaitsForFiles({draft})"),
+            Self::WaitsForConnection { draft } => write!(f, "WaitsForConnection({draft})"),
+            Self::Sent { draft } => write!(f, "Sent({draft})"),
+            Self::Failed { draft, reason, .. } => write!(f, "Failed({draft}, {reason:?})"),
+            Self::Unsure { draft, .. } => write!(f, "Unsure({draft})"),
+            Self::TooLate { draft } => write!(f, "TooLate({draft})"),
+            Self::ChangedElsewhere { draft, .. } => write!(f, "ChangedElsewhere({draft})"),
+        }
+    }
+}
+
+/// The user's signatures.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Signatures {
+    /// Every one, in order.
+    pub all: Vec<SignatureRow>,
+    /// The ones each account starts with, for every account in order.
+    pub choices: Vec<AccountSignatures>,
+}
+
+impl fmt::Debug for Signatures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Signatures({})", self.all.len())
+    }
+}
+
+/// One signature.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignatureRow {
+    /// Its number.
+    pub id: SignatureId,
+    /// Its name.
+    pub name: String,
+    /// What it says, for the editor.
+    pub html: String,
+}
+
+/// The signatures an account starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountSignatures {
+    /// The account.
+    pub account: AccountId,
+    /// For new mail and forwards.
+    pub for_new: Option<SignatureId>,
+    /// For replies.
+    pub for_replies: Option<SignatureId>,
+}

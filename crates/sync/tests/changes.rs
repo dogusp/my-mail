@@ -1,0 +1,595 @@
+//! What the user changed, from the store's queue to a fake mailbox: every kind of change, what the
+//! server refuses, what it does without saying so, and what others did meanwhile.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::Bench;
+use common::fake::{Trouble, error};
+use my_mail_auth as _;
+use my_mail_graph::TokenProblem;
+use my_mail_model::{
+    CategoryColour, CategoryName, Classification, Day, FailureReason, FlagChange, FlagDates,
+    MailAction, Timestamp,
+};
+use my_mail_store::{Acted, Chosen, StepFailure};
+use my_mail_sync::{Activity, Connectivity, Notice};
+use serde_json::json;
+
+impl Bench {
+    /// A mailbox with four messages in the Inbox and one in the folder Work, all of it here.
+    async fn ready() -> Self {
+        let mut bench = Self::new().await;
+        {
+            let mut mailbox = bench.fake.mailbox();
+            mailbox.fill("f-inbox", 4);
+            mailbox.add_folder("work", "root");
+            mailbox.fill("work", 1);
+        }
+        bench.start();
+        bench.up_to_date().await;
+        bench
+    }
+
+    async fn chosen(&self, servers: &[&str]) -> Chosen {
+        let mut ids = Vec::new();
+        for folder in self.folders().await.into_values() {
+            for message in common::messages(&self.store, folder.id).await {
+                if servers.contains(&message.server_id.as_str()) {
+                    ids.push(message.id);
+                }
+            }
+        }
+        assert_eq!(ids.len(), servers.len());
+        Chosen::Messages(ids)
+    }
+
+    /// Does it here and tells the engine.
+    async fn act(&self, servers: &[&str], action: MailAction) -> Acted {
+        let chosen = self.chosen(servers).await;
+        let acted = self.store.act(chosen, action).await.unwrap();
+        self.engine().changed();
+        acted
+    }
+
+    async fn failures(&self) -> Vec<StepFailure> {
+        self.store.take_failures().await.unwrap()
+    }
+}
+
+const FIRST: &str = "f-inbox-0000";
+const SECOND: &str = "f-inbox-0001";
+
+fn name(name: &str) -> CategoryName {
+    CategoryName::new(name).unwrap()
+}
+
+#[tokio::test]
+async fn every_change_of_a_message_reaches_the_server() {
+    let mut bench = Bench::ready().await;
+    let dates = FlagDates {
+        start: Day::new(2026, 12, 23).unwrap(),
+        due: Day::new(2026, 12, 24).unwrap(),
+    };
+    let work = bench.folder("work").await;
+    for action in [
+        MailAction::Read(true),
+        MailAction::Flag(FlagChange::Until(dates)),
+        MailAction::Categories {
+            add: vec![name("Trips")],
+            remove: vec![],
+        },
+        MailAction::Focus(Classification::Other),
+        MailAction::MoveTo(work),
+    ] {
+        bench.act(&[FIRST], action).await;
+    }
+    bench.sent().await;
+    {
+        let mailbox = bench.fake.mailbox();
+        let message = &mailbox.messages[FIRST];
+        assert!(message.read && message.flag == "flagged" && !message.focused);
+        assert_eq!(message.categories, ["Trips"]);
+        assert_eq!(message.folder, "work");
+        assert!(message.days.is_some());
+    }
+    bench.refresh().await;
+    bench.assert_same().await;
+    let moved = bench.messages("work").await;
+    let moved = moved.iter().find(|one| one.server_id.as_str() == FIRST);
+    assert_eq!(moved.unwrap().flag_dates, Some(dates), "the same days");
+    assert_eq!(bench.failures().await, []);
+}
+
+#[tokio::test]
+async fn a_flag_without_its_days_is_cleared_first() {
+    let mut bench = Bench::ready().await;
+    let day = Day::new(2026, 12, 24).unwrap();
+    let dates = FlagDates {
+        start: day,
+        due: day,
+    };
+    bench
+        .act(&[FIRST], MailAction::Flag(FlagChange::Until(dates)))
+        .await;
+    bench.sent().await;
+    assert!(bench.fake.mailbox().messages[FIRST].days.is_some());
+    bench
+        .act(&[FIRST], MailAction::Flag(FlagChange::Clear))
+        .await;
+    bench.sent().await;
+    bench
+        .act(&[FIRST], MailAction::Flag(FlagChange::Until(dates)))
+        .await;
+    bench.sent().await;
+    bench.store.undo(None).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    let mailbox = bench.fake.mailbox();
+    let message = &mailbox.messages[FIRST];
+    assert!(message.flag == "notFlagged" && message.days.is_none());
+}
+
+#[tokio::test]
+async fn undo_before_and_after_sending() {
+    let mut bench = Bench::ready().await;
+    bench.network.send(Connectivity::Offline).unwrap();
+    bench
+        .status(|activity| matches!(activity, Activity::Offline { .. }))
+        .await;
+    bench.act(&[FIRST, SECOND], MailAction::Delete).await;
+    assert_eq!(bench.ids("f-deleted").await.len(), 2);
+    bench.store.undo(None).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.network.send(Connectivity::Online).unwrap();
+    bench.refresh().await;
+    assert_eq!(
+        bench.fake.mailbox().writes,
+        [""; 0],
+        "nothing was left to send"
+    );
+    bench.act(&[FIRST, SECOND], MailAction::Delete).await;
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().messages[FIRST].folder, "f-deleted");
+    bench.store.undo(None).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().messages[FIRST].folder, "f-inbox");
+    bench.refresh().await;
+    bench.assert_same().await;
+}
+
+#[tokio::test]
+async fn what_was_done_offline_is_sent_by_the_next_run() {
+    let mut bench = Bench::ready().await;
+    bench.stop().await;
+    let chosen = bench.chosen(&[FIRST]).await;
+    bench.store.act(chosen, MailAction::Archive).await.unwrap();
+    bench.start();
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().messages[FIRST].folder, "f-archive");
+}
+
+#[tokio::test]
+async fn a_refusal_brings_only_that_message_back_and_says_why() {
+    let mut bench = Bench::ready().await;
+    bench.fake.mailbox().write_fails(
+        &format!("messages/{FIRST}/move"),
+        1,
+        Trouble::Refused(403, "ErrorAccessDenied"),
+    );
+    bench.act(&[FIRST, SECOND], MailAction::Delete).await;
+    bench.sent().await;
+    let failures = bench.failures().await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        (failures[0].reason, failures[0].failed, failures[0].messages),
+        (FailureReason::NotAllowed, 1, 2)
+    );
+    assert!(bench.ids("f-inbox").await.contains(&FIRST.to_owned()));
+    assert_eq!(bench.ids("f-deleted").await, [SECOND]);
+    bench.store.try_again(failures[0].step).await.unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().messages[FIRST].folder, "f-deleted");
+}
+
+#[tokio::test]
+async fn one_refused_change_does_not_hold_the_next_of_the_same_message() {
+    let mut bench = Bench::ready().await;
+    bench.stop().await;
+    for action in [MailAction::Read(true), MailAction::Archive] {
+        let chosen = bench.chosen(&[FIRST]).await;
+        bench.store.act(chosen, action).await.unwrap();
+    }
+    bench.fake.mailbox().write_fails(
+        &format!("PATCH /me/messages/{FIRST}"),
+        1,
+        Trouble::Refused(400, "ErrorInvalidProperty"),
+    );
+    bench.start();
+    bench.sent().await;
+    let mailbox = bench.fake.mailbox();
+    let message = &mailbox.messages[FIRST];
+    assert_eq!(
+        (message.read, message.folder.as_str()),
+        (false, "f-archive")
+    );
+}
+
+#[tokio::test]
+async fn a_message_that_went_meanwhile_goes_here_too() {
+    let mut bench = Bench::ready().await;
+    bench.fake.mailbox().delete(FIRST);
+    bench.act(&[FIRST, SECOND], MailAction::Read(true)).await;
+    bench.sent().await;
+    assert!(!bench.ids("f-inbox").await.contains(&FIRST.to_owned()));
+    assert!(bench.fake.mailbox().messages[SECOND].read);
+    assert_eq!(bench.failures().await, [], "there is nothing to try again");
+}
+
+#[tokio::test]
+async fn a_move_into_a_folder_that_went_is_refused() {
+    let mut bench = Bench::ready().await;
+    let work = bench.folder("work").await;
+    bench.fake.mailbox().remove_folder("work");
+    bench.act(&[FIRST], MailAction::MoveTo(work)).await;
+    bench
+        .until(|notice| matches!(notice, Notice::Folders(changes) if !changes.removed.is_empty()))
+        .await;
+    bench.sent().await;
+    bench.refresh().await;
+    let failures = bench.failures().await;
+    assert_eq!(failures[0].reason, FailureReason::FolderGone);
+    bench.assert_same().await;
+}
+
+#[tokio::test]
+async fn what_the_server_did_without_saying_so_is_asked_and_not_repeated_wrongly() {
+    let mut bench = Bench::ready().await;
+    // The batch is done, and its answer lost, for as often as the client asks.
+    bench
+        .fake
+        .mailbox()
+        .fail("$batch", 2, error(504, "ErrorTimeout"));
+    bench.act(&[FIRST], MailAction::Archive).await;
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().messages[FIRST].folder, "f-archive");
+    assert!(bench.fake.mailbox().asked(&format!("/me/messages/{FIRST}")) > 0);
+    bench.refresh().await;
+    bench.assert_same().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_that_ran_out_is_no_failure() {
+    let mut bench = Bench::ready().await;
+    *bench.tokens.problem.lock().unwrap() = Some(TokenProblem::SignInAgain);
+    bench.act(&[FIRST], MailAction::Read(true)).await;
+    bench
+        .status(|activity| *activity == Activity::NeedsSignIn)
+        .await;
+    assert_eq!(bench.failures().await, []);
+    assert_eq!(bench.store.waiting_steps().await.unwrap(), 1);
+    // After the new sign-in there is a new engine.
+    *bench.tokens.problem.lock().unwrap() = None;
+    bench.stop().await;
+    bench.start();
+    bench.sent().await;
+    assert!(bench.fake.mailbox().messages[FIRST].read);
+}
+
+#[tokio::test]
+async fn deleting_for_good_deletes_what_is_still_there_and_nothing_else() {
+    let mut bench = Bench::ready().await;
+    bench.act(&[FIRST, SECOND], MailAction::Delete).await;
+    bench.sent().await;
+    let acted = bench.act(&[FIRST, SECOND], MailAction::Delete).await;
+    let question = acted.ask.expect("asks before it deletes for good");
+    assert_eq!(question.messages(), 2);
+    assert_eq!(bench.fake.mailbox().destroyed, [""; 0]);
+    // While the question is open the other one is rescued on the telephone.
+    bench.fake.mailbox().move_message(SECOND, "work");
+    bench.store.delete_forever(question).await.unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().destroyed, [FIRST]);
+    let failures = bench.failures().await;
+    assert_eq!(failures[0].reason, FailureReason::MovedElsewhere);
+    bench.refresh().await;
+    bench.assert_same().await;
+    assert!(bench.ids("work").await.contains(&SECOND.to_owned()));
+}
+
+#[tokio::test]
+async fn a_message_nobody_can_find_is_not_deleted() {
+    let mut bench = Bench::ready().await;
+    bench.act(&[FIRST], MailAction::Delete).await;
+    bench.sent().await;
+    let question = bench.act(&[FIRST], MailAction::Delete).await.ask.unwrap();
+    bench.fake.mailbox().fail(
+        &format!("/me/messages/{FIRST}"),
+        2,
+        error(500, "ErrorInternalServerError"),
+    );
+    bench.store.delete_forever(question).await.unwrap();
+    bench.engine().changed();
+    while bench
+        .store
+        .next_retry(bench.account)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(bench.fake.mailbox().destroyed, [""; 0]);
+    assert_eq!(bench.store.waiting_steps().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_new_folder_can_be_used_before_the_server_has_it() {
+    let mut bench = Bench::ready().await;
+    bench.stop().await;
+    let chosen = bench.chosen(&[FIRST]).await;
+    let (folder, _) = bench
+        .store
+        .create_folder(bench.account, None, "Trips".to_owned(), Some(chosen))
+        .await
+        .unwrap()
+        .unwrap();
+    // The first answer is lost: the folder is there all the same, and becomes this one.
+    bench
+        .fake
+        .mailbox()
+        .write_fails("POST /me/mailFolders", 1, Trouble::DoneButFailed);
+    bench.start();
+    bench.sent().await;
+    bench.refresh().await;
+    bench.assert_same().await;
+    let stored = bench.store.folder(folder).await.unwrap().unwrap();
+    assert_eq!(stored.server_id.as_str(), "made1");
+    assert_eq!(bench.fake.mailbox().messages[FIRST].folder, "made1");
+    assert_eq!(bench.failures().await, []);
+}
+
+#[tokio::test]
+async fn folders_are_renamed_moved_deleted_and_brought_back() {
+    let mut bench = Bench::ready().await;
+    let (work, archive) = (bench.folder("work").await, bench.folder("f-archive").await);
+    bench
+        .store
+        .rename_folder(work, "Office".to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    bench
+        .store
+        .move_folder(work, Some(archive))
+        .await
+        .unwrap()
+        .unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    {
+        let mailbox = bench.fake.mailbox();
+        let folder = &mailbox.folders["work"];
+        assert_eq!(
+            (folder.name.as_str(), folder.parent.as_str()),
+            ("Office", "f-archive")
+        );
+    }
+    // Deleted Items has an "Office" already.
+    {
+        let mut mailbox = bench.fake.mailbox();
+        mailbox.add_folder("older", "f-deleted");
+        mailbox.change_folder("older", |folder| folder.name = "Office".to_owned());
+    }
+    bench.store.delete_folder(work).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().folders["work"].parent, "f-deleted");
+    bench.refresh().await;
+    bench.assert_same().await;
+    bench.store.undo(None).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    {
+        let mailbox = bench.fake.mailbox();
+        let folder = &mailbox.folders["work"];
+        assert_eq!(
+            (folder.name.as_str(), folder.parent.as_str()),
+            ("Office", "f-archive")
+        );
+    }
+    bench.refresh().await;
+    bench.assert_same().await;
+    assert_eq!(bench.failures().await, []);
+}
+
+#[tokio::test]
+async fn a_folder_with_new_mail_in_it_is_not_deleted_for_good() {
+    let mut bench = Bench::ready().await;
+    let work = bench.folder("work").await;
+    bench.store.delete_folder(work).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    let question = bench
+        .store
+        .delete_folder(work)
+        .await
+        .unwrap()
+        .unwrap()
+        .ask
+        .unwrap();
+    bench.fake.mailbox().add_message("late", "work", 50);
+    bench.store.delete_forever(question).await.unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert!(bench.fake.mailbox().messages.contains_key("late"));
+    assert_eq!(bench.fake.mailbox().destroyed, ["work-0000"]);
+    assert_eq!(bench.failures().await[0].reason, FailureReason::NotEmpty);
+    bench.refresh().await;
+    bench.assert_same().await;
+}
+
+#[tokio::test]
+async fn the_list_of_categories_is_kept_and_changed() {
+    let mut bench = Bench::new().await;
+    bench.fake.mailbox().fill("f-inbox", 1);
+    bench.fake.mailbox().categories = vec![
+        ("c1".to_owned(), "Blue".to_owned(), "preset7".to_owned()),
+        ("c2".to_owned(), "Plain".to_owned(), "none".to_owned()),
+    ];
+    bench.start();
+    bench.until(|notice| *notice == Notice::Categories).await;
+    let account = bench.account;
+    let red = CategoryColour::preset(0).unwrap();
+    let list = bench.store.categories(account).await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].colour, CategoryColour::preset(7).unwrap());
+    let create = |wanted: &str| {
+        bench
+            .store
+            .create_category(account, wanted.to_owned(), red, None)
+    };
+    create("Trips").await.unwrap().unwrap();
+    // Made on another device since: ours becomes that one.
+    bench.fake.mailbox().categories.push((
+        "c9".to_owned(),
+        "Family".to_owned(),
+        "preset3".to_owned(),
+    ));
+    create("Family").await.unwrap().unwrap();
+    bench
+        .store
+        .change_category(account, name("Blue"), Some(red))
+        .await
+        .unwrap()
+        .unwrap();
+    bench
+        .store
+        .change_category(account, name("Plain"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    let mut there: Vec<(String, String)> = bench
+        .fake
+        .mailbox()
+        .categories
+        .iter()
+        .map(|(_, name, colour)| (name.clone(), colour.clone()))
+        .collect();
+    there.sort();
+    let expected = ["Blue", "Family", "Trips"].map(|name| (name.to_owned(), "preset0".to_owned()));
+    assert_eq!(there, expected);
+    assert_eq!(bench.failures().await, []);
+}
+
+#[tokio::test]
+async fn a_senders_mail_goes_where_it_was_told_and_undo_restores_the_old_rule() {
+    for before in [None, Some("focused")] {
+        let mut bench = Bench::ready().await;
+        let rule = |bench: &Bench| {
+            let mailbox = bench.fake.mailbox();
+            mailbox.overrides.get("someone@example.com").cloned()
+        };
+        if let Some(before) = before {
+            bench
+                .fake
+                .mailbox()
+                .overrides
+                .insert("someone@example.com".to_owned(), before.to_owned());
+        }
+        let done = bench
+            .act(&[FIRST], MailAction::Focus(Classification::Other))
+            .await
+            .done
+            .unwrap();
+        assert_eq!(bench.store.always_for_sender(done.step).await.unwrap(), 1);
+        bench.engine().changed();
+        bench.sent().await;
+        assert_eq!(rule(&bench).as_deref(), Some("other"));
+        bench.store.undo(Some(done.step)).await.unwrap().unwrap();
+        bench.engine().changed();
+        bench.sent().await;
+        assert_eq!(rule(&bench).as_deref(), before);
+        assert!(bench.fake.mailbox().messages[FIRST].focused);
+    }
+}
+
+#[tokio::test]
+async fn a_snoozed_message_waits_in_a_folder_of_the_mailbox_and_comes_back() {
+    let mut bench = Bench::ready().await;
+    let until = Timestamp::from_unix_millis(Timestamp::now().unix_millis() + 3_600_000);
+    bench.act(&[FIRST], MailAction::Snooze(until)).await;
+    bench.sent().await;
+    let snoozed = bench.fake.mailbox().messages[FIRST].folder.clone();
+    assert_eq!(bench.fake.mailbox().folders[&snoozed].name, "Snoozed");
+    bench.refresh().await;
+    bench.assert_same().await;
+    assert_eq!(bench.store.next_wake().await.unwrap(), Some(until));
+    bench.store.wake(until).await.unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert_eq!(bench.fake.mailbox().messages[FIRST].folder, "f-inbox");
+}
+
+#[tokio::test]
+async fn hundreds_go_out_in_batches() {
+    let mut bench = Bench::new().await;
+    bench.fake.mailbox().page = 500;
+    bench.fake.mailbox().fill("f-inbox", 450);
+    bench.start();
+    bench.up_to_date().await;
+    let folder = bench.folder("f-inbox").await;
+    bench
+        .store
+        .empty_folder(folder)
+        .await
+        .unwrap()
+        .done
+        .unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    let mailbox = bench.fake.mailbox();
+    assert!(
+        mailbox
+            .messages
+            .values()
+            .all(|message| message.folder == "f-deleted")
+    );
+    assert_eq!(mailbox.wrote("/move"), 450);
+    assert!(mailbox.asked("$batch") <= 25, "{}", mailbox.asked("$batch"));
+}
+
+#[tokio::test]
+async fn a_page_that_comes_while_a_change_waits_does_not_take_it_back() {
+    let mut bench = Bench::ready().await;
+    bench
+        .fake
+        .mailbox()
+        .fail("$batch", 6, error(503, "ErrorServerBusy"));
+    bench.act(&[FIRST], MailAction::Read(true)).await;
+    bench.fake.mailbox().rename(FIRST, "Changed on the server");
+    bench.engine().refresh();
+    bench.sent().await;
+    let first = bench.messages("f-inbox").await;
+    let first = first
+        .iter()
+        .find(|one| one.server_id.as_str() == FIRST)
+        .unwrap();
+    assert!(first.read);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    bench.refresh().await;
+    bench.assert_same().await;
+    assert!(bench.fake.mailbox().messages[FIRST].read);
+    assert_ne!(
+        json!(null),
+        json!(bench.fake.mailbox().messages[FIRST].subject)
+    );
+}

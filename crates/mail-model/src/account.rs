@@ -120,6 +120,14 @@ impl DisplayName {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Whether the name can be taken for an address: it has an `@`, in any of the forms it has.
+    /// Whoever sends a message chooses the name in it, so such a name must never stand where the
+    /// address belongs.
+    #[must_use]
+    pub fn looks_like_address(&self) -> bool {
+        self.0.contains(['@', '\u{ff20}', '\u{fe6b}'])
+    }
 }
 
 impl fmt::Display for DisplayName {

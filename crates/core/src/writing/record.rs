@@ -1,0 +1,583 @@
+//! How a mail being written is written down, and how it goes to Microsoft Graph.
+//!
+//! In the store a draft is its text, as the HTML it is sent with, and everything else as JSON
+//! ([`Fields`]). The HTML is what the server gets too, so there is one form to test: what
+//! [`SavedBody::read`] takes apart. A recipient that is no address is only in the JSON, as it was typed.
+//!
+//! A message on its way is written as [`OutboxRow`]. A state nobody can read (a newer version, a
+//! damaged file) is read as "it may have been sent", which never sends anything.
+
+use my_mail_compose::{
+    AnswerKind, Answering, Attachment, AttachmentId, AttemptId, DraftSignature, EmbeddedPicture,
+    FailureReason, Fragment, OutboxItem, PictureSource, Recipient, RecipientEntry, RecipientList,
+    Record, SavedBody, Sender, SignatureId, State, ThreadHeaders, Wait, parse_address_list,
+};
+use my_mail_graph::{BodyContent, Importance as GraphImportance, Mailbox as GraphMailbox};
+use my_mail_model::{Account, Importance, MessageId, ServerId, Subject, Timestamp};
+use my_mail_store::{DraftFile, DraftRow, OutboxRow};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::view::DraftKind;
+
+/// Everything of a draft but its text and its files.
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub(super) struct Fields {
+    pub(super) subject: String,
+    pub(super) to: Vec<String>,
+    pub(super) cc: Vec<String>,
+    pub(super) bcc: Vec<String>,
+    /// Whom a plain reply would go to, in an answer to everybody.
+    pub(super) sender_only: Vec<String>,
+    pub(super) signature: SignatureMark,
+    pub(super) importance: i8,
+    pub(super) answers: Option<Answered>,
+    pub(super) quote_from: String,
+    /// In Unix milliseconds.
+    pub(super) quote_at: Option<i64>,
+}
+
+/// What the signature in the text is.
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SignatureMark {
+    #[default]
+    None,
+    Kept(i64),
+    Changed,
+    Removed,
+}
+
+/// The message a draft answers.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(super) struct Answered {
+    pub(super) kind: AnswerWord,
+    /// The account whose message it is.
+    pub(super) account: String,
+    /// Our number of it.
+    pub(super) message: i64,
+    /// The server's id, from which it makes the answer; so replies stay in their conversation.
+    pub(super) server_id: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AnswerWord {
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+impl From<AnswerKind> for AnswerWord {
+    fn from(kind: AnswerKind) -> Self {
+        match kind {
+            AnswerKind::Reply => Self::Reply,
+            AnswerKind::ReplyAll => Self::ReplyAll,
+            AnswerKind::Forward => Self::Forward,
+        }
+    }
+}
+
+impl From<AnswerWord> for AnswerKind {
+    fn from(kind: AnswerWord) -> Self {
+        match kind {
+            AnswerWord::Reply => Self::Reply,
+            AnswerWord::ReplyAll => Self::ReplyAll,
+            AnswerWord::Forward => Self::Forward,
+        }
+    }
+}
+
+impl AnswerWord {
+    pub(super) const fn for_graph(self) -> my_mail_graph::AnswerKind {
+        match self {
+            Self::Reply => my_mail_graph::AnswerKind::Reply,
+            Self::ReplyAll => my_mail_graph::AnswerKind::ReplyAll,
+            Self::Forward => my_mail_graph::AnswerKind::Forward,
+        }
+    }
+}
+
+/// What a draft is, by what it answers.
+pub(super) fn kind_of(draft: &my_mail_compose::Draft) -> DraftKind {
+    match draft.answering.as_ref().map(|answering| answering.kind) {
+        None => DraftKind::New,
+        Some(AnswerKind::Reply) => DraftKind::Reply,
+        Some(AnswerKind::ReplyAll) => DraftKind::ReplyAll,
+        Some(AnswerKind::Forward) => DraftKind::Forward,
+    }
+}
+
+/// A field as it is written.
+pub(super) fn written(list: &RecipientList) -> Vec<String> {
+    list.entries().iter().map(ToString::to_string).collect()
+}
+
+/// A field as it was written. A person's text is one entry each.
+pub(super) fn read_list(list: &[String]) -> RecipientList {
+    list.iter()
+        .flat_map(|text| parse_address_list(text).entries)
+        .collect()
+}
+
+impl Fields {
+    pub(super) fn read(json: &str) -> Self {
+        serde_json::from_str(json).unwrap_or_else(|error| {
+            // Its text is still there; that is what must not be lost.
+            tracing::error!(line = error.line(), "the fields of a draft cannot be read");
+            Self::default()
+        })
+    }
+
+    pub(super) fn write(&self) -> String {
+        // Only texts and numbers: this cannot fail.
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The people, everybody once.
+    pub(super) fn people(&self) -> Vec<RecipientEntry> {
+        let mut all = RecipientList::new();
+        for list in [&self.to, &self.cc, &self.bcc] {
+            all.extend(read_list(list).entries().iter().cloned());
+        }
+        all.entries().to_vec()
+    }
+
+    /// The draft for Microsoft Graph with this text: what no address is stays here.
+    pub(super) fn for_graph(&self, body: &str) -> my_mail_graph::Draft {
+        let mut seen = std::collections::HashSet::new();
+        let mut people = |list: &[String]| -> Vec<GraphMailbox> {
+            read_list(list)
+                .recipients()
+                .filter(|person| seen.insert(person.key()))
+                .map(|person| GraphMailbox {
+                    name: person.name().as_str().to_owned(),
+                    address: person.address().to_string(),
+                })
+                .collect()
+        };
+        my_mail_graph::Draft {
+            subject: self.subject.clone(),
+            body: BodyContent::Html(body.to_owned()),
+            to: people(&self.to),
+            cc: people(&self.cc),
+            bcc: people(&self.bcc),
+            reply_to: Vec::new(),
+            importance: match self.importance {
+                ..=-1 => GraphImportance::Low,
+                0 => GraphImportance::Normal,
+                1.. => GraphImportance::High,
+            },
+            read_receipt: false,
+        }
+    }
+}
+
+/// The importance as it is written.
+pub(super) const fn importance_number(importance: Importance) -> i8 {
+    match importance {
+        Importance::Low => -1,
+        Importance::Normal => 0,
+        Importance::High => 1,
+    }
+}
+
+const fn importance(number: i8) -> Importance {
+    match number {
+        ..=-1 => Importance::Low,
+        0 => Importance::Normal,
+        1.. => Importance::High,
+    }
+}
+
+/// Whom mail of `account` is from.
+pub(super) fn sender(account: &Account) -> Sender {
+    Sender {
+        account: account.id,
+        address: Recipient::new(account.display_name.as_str(), account.address.clone()),
+    }
+}
+
+/// A file as the compose crate knows it.
+pub(super) fn attachment(file: &DraftFile) -> Attachment {
+    Attachment {
+        id: AttachmentId(file.id),
+        name: file.name.clone(),
+        size: file.size,
+        content_id: file.content_id.clone(),
+    }
+}
+
+/// A stored draft, read again.
+pub(super) struct Revived {
+    pub(super) draft: my_mail_compose::Draft,
+    /// Pictures another program put into the text; they have to become files.
+    pub(super) embedded: Vec<EmbeddedPicture>,
+    /// The end is missing: it must not be written over what it was read from.
+    pub(super) is_cut: bool,
+}
+
+/// Reads a draft from what is stored of it. Blocks: it sanitises.
+pub(super) fn revive(
+    row: &DraftRow,
+    fields: &Fields,
+    body: &str,
+    from: Sender,
+    known: &[(SignatureId, Fragment)],
+) -> Revived {
+    let files = row.files.iter().filter(|file| !file.dropped);
+    revive_text(fields, body, from, known, files.map(attachment).collect())
+}
+
+/// The same for one that is not stored yet.
+pub(super) fn revive_text(
+    fields: &Fields,
+    body: &str,
+    from: Sender,
+    known: &[(SignatureId, Fragment)],
+    attachments: Vec<Attachment>,
+) -> Revived {
+    let saved = SavedBody::read(body);
+    let signature = match (fields.signature, saved.signature) {
+        (SignatureMark::Removed, _) => DraftSignature::Removed,
+        (SignatureMark::Kept(id), Some(content)) if !content.is_empty() => DraftSignature::Kept {
+            id: SignatureId(id),
+            content,
+        },
+        (SignatureMark::Changed, Some(content)) => DraftSignature::Changed(content),
+        // A draft of the server's, which says nothing of ours.
+        (SignatureMark::None, Some(content)) => DraftSignature::restored(content, known),
+        (_, _) => DraftSignature::None,
+    };
+    let answering = fields.answers.as_ref().and_then(|answers| {
+        Some(Answering {
+            kind: answers.kind.into(),
+            message: MessageId::from_raw(answers.message)?,
+            // The server makes them when it makes the answer.
+            headers: ThreadHeaders::default(),
+        })
+    });
+    Revived {
+        is_cut: saved.written.is_cut,
+        embedded: saved.embedded,
+        draft: my_mail_compose::Draft {
+            to: read_list(&fields.to),
+            cc: read_list(&fields.cc),
+            bcc: read_list(&fields.bcc),
+            subject: Subject::new(&fields.subject),
+            written: saved.written.fragment,
+            signature,
+            quote: saved.quote,
+            attachments,
+            importance: importance(fields.importance),
+            answering,
+            ..my_mail_compose::Draft::new(from, DraftSignature::None)
+        },
+    }
+}
+
+/// The signature's mark.
+pub(super) const fn mark(signature: &DraftSignature) -> SignatureMark {
+    match signature {
+        DraftSignature::None => SignatureMark::None,
+        DraftSignature::Kept { id, .. } => SignatureMark::Kept(id.0),
+        DraftSignature::Changed(_) => SignatureMark::Changed,
+        DraftSignature::Removed => SignatureMark::Removed,
+    }
+}
+
+/// The name an editor knows a picture by.
+pub(super) fn picture_name(source: &PictureSource) -> String {
+    let (kind, what) = match source {
+        PictureSource::Inline(id) => ("part", id),
+        PictureSource::Remote(url) => ("remote", url),
+    };
+    let escaped: String = url::form_urlencoded::byte_serialize(what.as_bytes()).collect();
+    format!("{PICTURES}{kind}/{escaped}")
+}
+
+/// Below what the pictures of the editors are.
+const PICTURES: &str = "image://compose/";
+
+/// The picture an editor knows by `name`; `None` for one it did not get from here.
+pub(super) fn picture_source(name: &str) -> Option<PictureSource> {
+    let (kind, escaped) = name.strip_prefix(PICTURES)?.split_once('/')?;
+    // One value without a name, read back the way it was written.
+    let what = url::form_urlencoded::parse(format!("x={escaped}").as_bytes())
+        .next()?
+        .1
+        .into_owned();
+    match kind {
+        "part" => Some(PictureSource::Inline(what)),
+        "remote" => Some(PictureSource::Remote(what)),
+        _ => None,
+    }
+}
+
+/// The hash of what the server says of a draft. A new date alone is no change by somebody.
+pub(super) fn seen(
+    record: &my_mail_graph::MessageRecord,
+    body: &my_mail_graph::MessageBody,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    let mut add = |part: &str| {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    };
+    add(&record.subject);
+    for (field, people) in [("to", &record.to), ("cc", &record.cc), ("bcc", &body.bcc)] {
+        add(field);
+        for person in people {
+            add(&person.address.to_lowercase());
+        }
+    }
+    match &body.content {
+        BodyContent::Html(content) | BodyContent::Text(content) => add(content),
+    }
+    hash.finalize().into()
+}
+
+/// The first server id that is one.
+pub(super) fn graph_id(id: &ServerId) -> Option<my_mail_graph::MessageId> {
+    my_mail_graph::MessageId::from_stored(id.as_str())
+}
+
+/// The words for why a message was not sent.
+const REASONS: [(FailureReason, &str); 7] = [
+    (FailureReason::RecipientRefused, "recipient"),
+    (FailureReason::TooLarge, "too_large"),
+    (FailureReason::SendingNotAllowed, "not_allowed"),
+    (FailureReason::FromRefused, "from"),
+    (FailureReason::AttachmentFailed, "attachment"),
+    (FailureReason::Refused, "refused"),
+    (FailureReason::TriedTooOften, "too_often"),
+];
+
+/// A message on its way, for the store.
+pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp) -> OutboxRow {
+    let Record {
+        state,
+        attempts,
+        counted,
+        uploads_pending,
+    } = item.record();
+    let state = match state {
+        State::Held { until } => format!("held:{}", until.unix_millis()),
+        State::Queued(Wait::Nothing) => "queued".to_owned(),
+        State::Queued(Wait::Connection) => "queued:connection".to_owned(),
+        State::Queued(Wait::SignIn) => "queued:sign_in".to_owned(),
+        State::Queued(Wait::Until(time)) => format!("queued:{}", time.unix_millis()),
+        State::Sending(attempt) => format!("sending:{}", attempt.raw()),
+        State::Unknown(attempt) => format!("unknown:{}", attempt.raw()),
+        State::Failed(reason) => {
+            let word = REASONS.iter().find(|(known, _)| *known == reason);
+            format!("failed:{}", word.map_or("refused", |(_, word)| word))
+        }
+        State::Sent => "sent".to_owned(),
+        State::TakenBack => "taken_back".to_owned(),
+    };
+    OutboxRow {
+        state,
+        attempts,
+        counted,
+        uploads_pending,
+        queued_at,
+    }
+}
+
+/// A message as it was written down before my-mail ended, by whatever way it did.
+pub(super) fn read_outbox(row: &OutboxRow) -> OutboxItem {
+    let state = state(&row.state).unwrap_or_else(|| {
+        tracing::error!("where a message of the outbox is cannot be read; it may have been sent");
+        State::Unknown(AttemptId::from_raw(row.attempts.max(1)))
+    });
+    OutboxItem::restored(Record {
+        state,
+        attempts: row.attempts,
+        counted: row.counted,
+        uploads_pending: row.uploads_pending,
+    })
+}
+
+fn state(text: &str) -> Option<State> {
+    let (word, rest) = text.split_once(':').unwrap_or((text, ""));
+    let time = || rest.parse().ok().map(Timestamp::from_unix_millis);
+    let attempt = || rest.parse().ok().map(AttemptId::from_raw);
+    Some(match (word, rest) {
+        ("held", _) => State::Held { until: time()? },
+        ("queued", "") => State::Queued(Wait::Nothing),
+        ("queued", "connection") => State::Queued(Wait::Connection),
+        ("queued", "sign_in") => State::Queued(Wait::SignIn),
+        ("queued", _) => State::Queued(Wait::Until(time()?)),
+        ("sending", _) => State::Sending(attempt()?),
+        ("unknown", _) => State::Unknown(attempt()?),
+        ("failed", word) => {
+            let (reason, _) = REASONS.iter().find(|(_, known)| *known == word)?;
+            State::Failed(*reason)
+        }
+        ("sent", "") => State::Sent,
+        ("taken_back", "") => State::TakenBack,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use my_mail_compose::{Draft, UndoWindow};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn at(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis)
+    }
+
+    fn row(state: &str, attempts: u32) -> OutboxRow {
+        OutboxRow {
+            state: state.to_owned(),
+            attempts,
+            counted: 0,
+            uploads_pending: false,
+            queued_at: at(1),
+        }
+    }
+
+    #[test]
+    fn every_state_is_read_as_it_was_written() {
+        let one = AttemptId::from_raw(1);
+        let states = [
+            State::Held { until: at(77) },
+            State::Queued(Wait::Nothing),
+            State::Queued(Wait::Connection),
+            State::Queued(Wait::SignIn),
+            State::Queued(Wait::Until(at(5))),
+            State::Sending(one),
+            State::Unknown(one),
+            State::Sent,
+            State::TakenBack,
+        ];
+        let failed = REASONS.map(|(reason, _)| State::Failed(reason));
+        for state_was in states.into_iter().chain(failed) {
+            let item = OutboxItem::restored(Record {
+                state: State::Queued(Wait::Nothing),
+                attempts: 1,
+                counted: 0,
+                uploads_pending: false,
+            });
+            // Through the text alone: `restored` changes some on purpose.
+            let text = if let State::Held { until } = state_was {
+                format!("held:{}", until.unix_millis())
+            } else {
+                let record = Record {
+                    state: state_was,
+                    ..item.record()
+                };
+                write_outbox(&OutboxItem::restored(record), at(1)).state
+            };
+            let expected = OutboxItem::restored(Record {
+                state: state_was,
+                ..item.record()
+            });
+            assert_eq!(read_outbox(&row(&text, 1)).state(), expected.state());
+        }
+        let held = OutboxItem::new(at(0), UndoWindow::Seconds5, false);
+        assert_eq!(state(&write_outbox(&held, at(1)).state), Some(held.state()));
+    }
+
+    #[test]
+    fn what_was_being_sent_or_cannot_be_read_may_have_been_sent() {
+        for text in [
+            "sending:2",
+            "sending",
+            "",
+            "flying",
+            "queued:soon",
+            "failed:x",
+            "sent:1",
+        ] {
+            let item = read_outbox(&row(text, 2));
+            assert!(matches!(item.state(), State::Unknown(_)), "{text}");
+            assert!(!item.is_ready(at(i64::MAX)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_picture_name_leads_back_to_the_picture() {
+        for source in [
+            PictureSource::Inline("a b/é@example.com".into()),
+            PictureSource::Remote("https://example.com/x?a=1&b=%20#c".into()),
+        ] {
+            let name = picture_name(&source);
+            assert!(name.starts_with("image://compose/") && !name.contains(['"', ' ', '&']));
+            assert_eq!(picture_source(&name), Some(source));
+        }
+        for foreign in [
+            "",
+            "https://example.com/x.png",
+            "image://other/part/a",
+            "image://compose/x/a",
+        ] {
+            assert_eq!(picture_source(foreign), None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn fields_nobody_can_read_are_empty() {
+        let read = Fields::read("{\"subject\": 5}");
+        assert!(read.subject.is_empty() && read.to.is_empty());
+        // What a newer version adds is no problem.
+        assert_eq!(Fields::read("{\"subject\":\"A\",\"new\":1}").subject, "A");
+    }
+
+    #[test]
+    fn an_entry_that_is_no_address_stays_here() {
+        let fields = Fields {
+            to: vec!["mara@".into(), "Mara <mara@example.com>".into()],
+            cc: vec!["MARA@example.com".into()],
+            ..Fields::default()
+        };
+        let graph = fields.for_graph("<p>x</p>");
+        assert_eq!(graph.to.len(), 1);
+        assert_eq!((graph.to[0].name.as_str(), graph.cc.len()), ("Mara", 0));
+        assert_eq!(fields.people().len(), 2);
+        assert_eq!(written(&read_list(&fields.to)), fields.to);
+    }
+
+    proptest! {
+        #[test]
+        fn a_draft_survives_being_written_down(
+            text in "[ a-zA-Z0-9<>&\"'\\n é]{0,60}",
+            subject in "[ -~]{0,30}",
+            names in prop::collection::vec("[^\\x00-\\x1f]{0,12}", 0..4),
+        ) {
+            let from = Sender {
+                account: my_mail_model::AccountId::random(),
+                address: Recipient::new("Me", "me@example.com".parse().unwrap()),
+            };
+            let mut draft = Draft::new(from.clone(), DraftSignature::Kept {
+                id: SignatureId(3),
+                content: Fragment::from_text("Me"),
+            });
+            draft.written = Fragment::from_text(&text);
+            draft.subject = Subject::new(&subject);
+            for (number, name) in names.iter().enumerate() {
+                let address = format!("p{number}@example.com").parse().unwrap();
+                draft.to.push(Recipient::new(name, address));
+            }
+            let fields = Fields {
+                subject: draft.subject.to_string(),
+                to: written(&draft.to),
+                signature: mark(&draft.signature),
+                ..Fields::default()
+            };
+            let fields = Fields::read(&fields.write());
+            let read = revive_text(&fields, &draft.body().html, from, &[], Vec::new());
+            prop_assert_eq!(&read.draft.written, &draft.written);
+            prop_assert_eq!(&read.draft.signature, &draft.signature);
+            prop_assert_eq!(&read.draft.subject, &draft.subject);
+            prop_assert_eq!(&read.draft.to, &draft.to);
+            prop_assert!(!read.is_cut && read.embedded.is_empty());
+        }
+    }
+}

@@ -361,6 +361,36 @@ async fn automatic_replies_are_read_and_set() {
 }
 
 #[tokio::test]
+async fn the_mailboxs_time_zone_is_read_by_either_name() {
+    for (answer, expected) in [
+        (
+            value!({"value": "Turkey Standard Time"}),
+            Some("Turkey Standard Time"),
+        ),
+        (value!({"value": "Europe/Oslo"}), Some("Europe/Oslo")),
+        (value!({"value": ""}), None),
+        (value!({"value": 3}), None),
+        (value!({}), None),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/mailboxSettings/timeZone"))
+            .respond_with(json(200, answer.to_string()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let zone = client(&server).mailbox_time_zone().await.unwrap();
+        assert_eq!(zone.as_deref(), expected);
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(json(403, "{}".into()))
+        .mount(&server)
+        .await;
+    assert!(client(&server).mailbox_time_zone().await.is_err());
+}
+
+#[tokio::test]
 async fn an_answer_without_automatic_replies_is_an_error() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

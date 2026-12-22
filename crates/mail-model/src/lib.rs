@@ -15,7 +15,9 @@
 //! list asks the store for.
 
 mod account;
+mod action;
 mod address;
+mod day;
 mod file_name;
 mod folder;
 mod guid;
@@ -29,10 +31,15 @@ pub use account::{
     Account, AccountKind, AppRegistration, DisplayName, IdentityKey, MAX_DISPLAY_NAME_CHARS,
     NewAccount,
 };
+pub use action::{
+    ActionKind, CategoryColour, CategoryName, FailureReason, FlagChange, FlagDates,
+    MAX_CATEGORY_CHARS, MailAction,
+};
 pub use address::{
     EmailAddress, MAX_ADDRESS_LEN, MAX_DOMAIN_LEN, MAX_LABEL_LEN, MAX_LOCAL_PART_LEN,
     ParseAddressError,
 };
+pub use day::Day;
 pub use file_name::{MAX_FILE_NAME_LEN, SafeFileName};
 pub use folder::{
     CountShown, Folder, FolderName, FolderRole, MAX_FOLDER_NAME_CHARS, RemoteFolder, TreeRow,
@@ -40,8 +47,8 @@ pub use folder::{
 };
 pub use guid::{AccountId, ClientId, ObjectId, ParseGuidError, TenantId};
 pub use ids::{
-    ConversationId, DeltaCursor, DeltaLink, FolderId, MAX_DELTA_LINK_LEN, MAX_SERVER_ID_LEN,
-    MessageId, ParseIdError, ServerId,
+    ConversationId, DeltaCursor, DeltaLink, DraftId, FolderId, MAX_DELTA_LINK_LEN,
+    MAX_SERVER_ID_LEN, MessageId, ParseIdError, ServerId, StepId,
 };
 pub use list::{ConversationKey, Grouping, ListFilter, ListScope, ListView, SortBy};
 pub use message::{

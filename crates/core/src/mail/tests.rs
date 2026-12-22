@@ -29,6 +29,8 @@ use crate::{Event, Events};
 #[path = "../../../sync/tests/common/fake.rs"]
 mod fake;
 
+mod acting;
+
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A mailbox's token source, which notes when its sign-in is refused.
@@ -108,8 +110,10 @@ impl Bench {
         let (tx, rx) = mpsc::unbounded_channel();
         let opened = super::open(
             MailConfig::default()
-                .with_graph(graph)
+                .with_graph(graph.clone())
                 .with_sync(on_demand()),
+            super::clients::Clients::new(graph),
+            super::News::default(),
             store.clone(),
             mailboxes.subscribe(),
             network.subscribe(),
@@ -326,7 +330,9 @@ async fn the_folder_pane_is_told_in_its_order_with_its_counts() {
             account,
             rows: Vec::new(),
             collapsed: false,
-            collapsed_unread: 0
+            collapsed_unread: 0,
+            snoozed: None,
+            recent: Vec::new(),
         })
     );
     bench.synced(account).await;
@@ -496,9 +502,9 @@ async fn windows_are_always_answered() {
         .await
         .unwrap();
     assert_eq!(rest.rows.len(), 2);
-    let mut by_size = folder_view(inbox);
-    by_size.sort = SortBy::Size;
-    let other = bench.open_list(by_size);
+    let mut by_subject = folder_view(inbox);
+    by_subject.sort = SortBy::Subject;
+    let other = bench.open_list(by_subject);
     assert_eq!(
         bench.window(other, after, 3).await,
         Err(WindowProblem::BadStart)
@@ -854,6 +860,8 @@ async fn stopping_in_the_middle_of_a_request_is_quick_and_what_is_stored_is_show
     let network = watch::Sender::new(Connectivity::Offline);
     let opened = super::open(
         MailConfig::default().with_graph(fake.config()),
+        super::clients::Clients::new(fake.config()),
+        super::News::default(),
         store,
         mailboxes.subscribe(),
         network.subscribe(),
@@ -865,6 +873,35 @@ async fn stopping_in_the_middle_of_a_request_is_quick_and_what_is_stored_is_show
     assert!(matches!(first, Some(Event::Mail(MailEvent::Folders(tree)))
         if tree.rows[0].total == 9 && tree.rows[0].loaded));
     // Nobody can tell it anything any more: it ends by itself.
+    drop(opened.inputs);
+    tokio::time::timeout(PATIENCE, hub).await.unwrap().unwrap();
+}
+
+/// The reading pane reads again whatever the sync wrote, also when no list is open.
+#[tokio::test]
+async fn the_reading_hub_hears_that_stored_messages_changed() {
+    let fake = FakeGraph::start().await;
+    fake.mailbox().add_message("one", "f-inbox", 1);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let mailboxes = watch::Sender::new(vec![(account(&store, 1).await, Tokens::default())]);
+    let network = watch::Sender::new(Connectivity::Unknown);
+    let (reading, mut heard) = mpsc::unbounded_channel();
+    let opened = super::open(
+        MailConfig::default().with_graph(fake.config()),
+        super::clients::Clients::new(fake.config()),
+        super::News {
+            reading: Some(reading),
+            ..super::News::default()
+        },
+        store,
+        mailboxes.subscribe(),
+        network.subscribe(),
+        EventSink::new(mpsc::unbounded_channel().0),
+    );
+    let hub = tokio::spawn(opened.run);
+    let news = tokio::time::timeout(PATIENCE, heard.recv()).await.unwrap();
+    assert!(matches!(news, Some(crate::reading::Input::Changed)));
     drop(opened.inputs);
     tokio::time::timeout(PATIENCE, hub).await.unwrap().unwrap();
 }
@@ -1137,6 +1174,44 @@ async fn what_is_collapsed_is_told_and_kept() {
     bench.stop().await;
 }
 
+#[tokio::test]
+async fn an_account_stops_sorting_into_focused_and_other() {
+    let mut bench = Bench::new(1, |mailbox| mailbox.fill("f-inbox", 3)).await;
+    let account = bench.account(0);
+    bench.synced(account).await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let mut view = folder_view(inbox);
+    view.focus = Some(Classification::Other);
+    bench.open_list(view);
+    assert_eq!(bench.list().await.state.rows, 0);
+    let focused = |event: &MailEvent| matches!(event, MailEvent::Focused(_));
+    bench.send(MailCommand::QueryFocused);
+    assert_eq!(
+        bench.until(focused).await,
+        MailEvent::Focused(vec![(account, true)])
+    );
+    bench.send(MailCommand::SetFocused { account, on: false });
+    assert_eq!(
+        bench.until(focused).await,
+        MailEvent::Focused(vec![(account, false)])
+    );
+    assert_eq!(
+        bench.store.sorts_focused().await.unwrap(),
+        [(account, false)]
+    );
+    // One that is gone changes nothing.
+    let gone = AccountId::random();
+    bench.send(MailCommand::SetFocused {
+        account: gone,
+        on: false,
+    });
+    assert_eq!(
+        bench.until(focused).await,
+        MailEvent::Focused(vec![(account, false)])
+    );
+    bench.stop().await;
+}
+
 /// The database fails: what cannot be kept is not shown as if it were, and nothing hangs.
 #[tokio::test]
 async fn a_pane_that_cannot_be_kept_stops_nothing() {
@@ -1225,4 +1300,75 @@ async fn what_could_not_be_read_is_told_later() {
     let update = bench.named().await;
     assert_eq!((update.list, update_of(&update.change)), (list, (1, 0, 0)));
     bench.stop().await;
+}
+
+#[tokio::test]
+async fn new_mail_is_passed_on_and_a_first_load_is_not() {
+    let fake = FakeGraph::start().await;
+    fake.mailbox().fill("f-inbox", 5);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let id = account(&store, 1).await;
+    let mailboxes = watch::Sender::new(vec![(id, Tokens::default())]);
+    let network = watch::Sender::new(Connectivity::Unknown);
+    let (notify, mut heard) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let opened = super::open(
+        MailConfig::default()
+            .with_graph(fake.config())
+            .with_sync(on_demand()),
+        super::clients::Clients::new(fake.config()),
+        super::News {
+            reading: None,
+            notify: Some(notify),
+            storage: None,
+        },
+        store.clone(),
+        mailboxes.subscribe(),
+        network.subscribe(),
+        EventSink::new(tx),
+    );
+    let hub = tokio::spawn(opened.run);
+    let mut events = Events::new(rx);
+    let synced = |event: &Event| {
+        matches!(event, Event::Mail(MailEvent::Sync(sync))
+            if sync.status.activity == Activity::UpToDate)
+    };
+    let up_to_date = async |events: &mut Events| {
+        while !synced(&events.recv().await.unwrap()) {}
+    };
+    tokio::time::timeout(PATIENCE, up_to_date(&mut events))
+        .await
+        .unwrap();
+    let scope = ListScope::AllInboxes;
+    let command = |command| opened.inputs.send(Input::Command(command)).unwrap();
+    command(MailCommand::OpenList {
+        list: ListId(1),
+        view: ListView::new(scope),
+    });
+    fake.mailbox().add_message("new", "f-inbox", 900);
+    command(MailCommand::Refresh);
+    let (mut lists, mut changes) = (Vec::new(), 0);
+    let came = loop {
+        match tokio::time::timeout(PATIENCE, heard.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            crate::notify::Input::Came { account, messages } => break (account, messages),
+            crate::notify::Input::List(list) => lists.push(list),
+            crate::notify::Input::Changed => changes += 1,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(lists, [Some(scope)]);
+    assert!(changes > 0);
+    // The first thing that came is the new message: the five before it were the first load.
+    assert_eq!((came.0, came.1.len()), (id, 1));
+    let message = store.message(came.1[0]).await.unwrap().unwrap();
+    assert_eq!(message.server_id.as_str(), "new");
+    let (reply, done) = oneshot::channel();
+    opened.inputs.send(Input::Shutdown(reply)).unwrap();
+    done.await.unwrap();
+    hub.await.unwrap();
 }

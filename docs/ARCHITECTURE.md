@@ -25,7 +25,7 @@ fix it in the same change.
 | Core | **Rust** (edition 2024, stable toolchain) | accounts, sign-in, provider clients, sync, storage, search, every rule and every piece of state |
 | Bridge | **Rust with `cxx-qt`** | Qt objects and list models that expose the core to QML, nothing else |
 | Interface | **QML** (Qt Quick) | drawing and input only |
-| Shims | **C++**, only where Qt has no QML or Rust API | e.g. Qt WebEngine's request interceptor |
+| Shims | **C++**, only where Qt has no QML or Rust API | e.g. Qt WebEngine's request interceptor; the handler that notes a crash, which safe Rust cannot install (§9.11) |
 
 **The boundary rule:** QML never decides anything. It shows what the core gives it and reports what
 the user did ("delete pressed on these ids"). The core never knows about pixels. A feature that
@@ -43,16 +43,16 @@ crates/
                            upload sessions, $batch, throttling (built: folders, well-known folders and
                            message lists by delta, throttling, typed errors; the rest comes with M3–M5)
   store/                   SQLite cache (schema, migrations), message bodies on disk, FTS5 index
-                           (built: accounts, folders, message lists, sync state; the rest comes with
+                           (built: accounts, folders, message lists, sync state, bodies; the rest comes with
                            M3 and M7)
   sync/                    the sync engine: per-folder delta, outbox, retries, offline queue (built:
                            folders and message lists, reading only; the outbox and the queue of
                            changes come with M4 and M5)
   sanitize/                HTML sanitising and the remote-content policy (built, §7.1)
-  compose/                 writing mail: drafts, recipients, bodies, quotes, signatures and the rules
-                           of the outbox; no I/O (built, §8.1)
   search/                  the search box's language, the full-text index, the server's query in KQL
                            (built, §6.1; the store uses it from D1 on)
+  compose/                 writing mail: drafts, recipients, bodies, quotes, signatures and the rules
+                           of the outbox; no I/O (built, §8.1)
   core/                    the facade the bridge talks to: commands in, events out
 app/
   src/                     main.rs, cxx-qt bridge objects and models
@@ -398,10 +398,12 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   them updates it on the server, so Outlook learns from it too.
 - **Conversations** group by `conversationId`; the list shows one row per conversation by default.
 - **Snooze.** Graph has no snooze. my-mail moves a snoozed message to a folder of its own
-  ("Snoozed") on the server, so it leaves the Inbox on every device, and stores the due time in a
-  single-value extended property on the message. At the due time (or at the next start, if the app
-  was closed) it moves the message back and marks it unread. Another my-mail install reads the same
-  property, so either can wake it.
+  ("Snoozed", made with the first one) on the server, so it leaves the Inbox on every device. The time is
+  kept here, in `snoozes`, by the message's Graph id (decided 2026-12-22; first planned as an extended
+  property of the message: writing one is a second request that can fail alone, and another client moving
+  the message would leave it behind). While my-mail runs, or at its next start, the message goes back to the
+  Inbox, unread and on top. Moved out of Snoozed by anybody, it is not snoozed any more. The price: another
+  computer's my-mail shows the folder but does not wake what was snoozed here.
 
 **How the Graph client writes** (`crates/graph`, 2026-12-22; M4 and M5). Checked that day against
 Microsoft's pages for each call below; no live run yet (`tests/live_write.rs` waits for the test
@@ -451,6 +453,52 @@ accounts).
 - *Drafts*: the last writer wins; Microsoft documents no condition (`If-Match`) for a message.
 - *Categories* cannot be renamed on the server (only recoloured). *Automatic replies* are read and
   set whole, times as local time and zone.
+
+**Changes on their way** (`crates/store/src/actions/`, `crates/sync/src/changes.rs`, 2026-12-22; M4).
+What the user does is applied to the store at once, kept there until the server has it, and taken back
+with a reason when it refuses. No live run yet: it is tested against a fake mailbox, with random mixes of
+actions, undo, pages, failures and restarts that must end with both sides equal.
+- *Two sides of a message.* `messages` holds what is **shown**. From its first change on, a message has a
+  *shadow* (`message_shadows`: what the server has) and a row in `message_changes` for each changed
+  field (read, flag, Focused/Other, categories, folder) with the value it is to have. Always: shown =
+  shadow with the changes over it. A page of the sync writes the shadow and only shows what nobody is
+  changing: an old state never flickers back, and a newer one of the server is never lost. Categories
+  change by name, so somebody else's category on the same message stays.
+- *Merging.* A field has one waiting value: the last. A change taken back before it was sent equals the
+  shadow and is never sent. The order between messages is the order of the user's steps.
+- *An answer that never came.* Before anything is sent the shadow is marked **unsure**, in the
+  transaction that hands out the work. When no answer is stored (the network went, my-mail was
+  stopped, `OutcomeUnknown`, `Skipped`), the message is asked for before anything about it is sent again;
+  then what is still missing is sent. So a crash between any two steps repeats nothing. Every change sets
+  a state (nothing here copies or sends), so asking and sending the rest is safe also after `Skipped`.
+- *Where it is.* When a page says that a changed message left its folder, it may have been moved by our own
+  request, by the user's telephone, or deleted: it is asked for, and its row stays meanwhile. A message the
+  server moved for us is remembered (`message_arrivals`) until a page of the new folder names it; if a
+  round of that folder ends without it, it is asked for, because it went on from there in between.
+- *Deleting for good* (`message_deletions`) is only ever what the user said yes to, message by message.
+  Right before each one the server is asked where it is: moved anywhere else, by anybody, it is not deleted
+  and comes back here. A folder is deleted for good only when the server says it is empty. Between that
+  answer and the deletion a moment is left in which another client could move the message; Graph has no
+  condition for it.
+- *Emptying* and deleting a folder need its whole content, so while it is still being read for the first
+  time they are refused with a reason. "Mark all as read" is not: what comes in of the mail received until
+  the click is marked as it comes.
+- *Folders and categories* are kept the same way: a new folder has a provisional id and can be
+  used at once; moves into it wait until the server has it.
+- *Failures.* No connection, throttling and a sign-in to renew are not failures: the change waits, for
+  days if need be. A server fault is tried again with growing pauses (30 s first) and given up after a while,
+  except where the outcome is unknown: then it is asked for as long as it takes. A refusal
+  (`FailureReason`) takes the change back. The step tells it once, when nothing of it is on its way.
+- *Undo* (20 steps of this run) is a step of its own that sets the values from before, on what still is as
+  the step left it. Deleting for good is not in it: it asks first.
+- *Many at once.* Archiving 100 000 messages is one step and one transaction; `bulk.rs` changes the
+  messages nobody is changing yet with a few statements (about 5 s of processor time for 100 000, 0.05 s for
+  1000, `cargo bench -p my-mail-store --bench actions`), and the server gets them 100 at a time.
+- *Flag days.* Graph keeps moments, the user means days: the local midnight is sent as UTC, and a moment is
+  read back as the local day it falls on 12 hours later, which is right for our midnight and for the
+  UTC midnights other clients write.
+- *The engine* sends after the folder list and the open folder are current, one piece at a time between
+  pages, and at once when the user did something. The categories' list is read every hour.
 
 **The sync engine** (`crates/sync`, `my-mail-sync`, 2026-12-22; M2: folders and message lists, read
 only). One `Engine` per account keeps the store current; the interface reads the store and never
@@ -594,7 +642,12 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
   free or "working elsewhere", nor the invitation itself, which stands in the calendar as tentative
   while unanswered. What is certain comes before what is tentative. `next_meeting` picks the meeting
   going on until it ends, or the first to come; `upcoming_meeting` is the first still to start, so that a
-  long one hides nothing. Both leave out what does not take the user's time. Refreshed with the mail poll; the full calendar is phase 2.
+  long one hides nothing. Both leave out what does not take the user's time. The full calendar is phase 2.
+- *The agenda* (`agenda.rs`): the same request with `attendees`, `bodyPreview` and `sensitivity`, `$top=50`. Here an event that
+  cannot be read is left out, as it must not hide the others. Rooms are not people, and what Teams writes under an
+  invitation's own words is cut off. When it is read: §9.9.
+- *Search* (`search.rs`): `$search` with the caller's KQL, in the mailbox or one folder, all pages up to the 1000 messages Graph
+  gives at most (`ServerFound::cut`). A message that cannot be read is left out. What is asked, and why: §6.1.
 - *Times.* A meeting is a span of moments, or, when it lasts all day, dates: the same dates in every
   zone. When a day starts where the user is, the caller says (`midnight`), as this crate knows no
   time zones. The zone the organiser made it in is kept as Microsoft names it. How a meeting repeats is
@@ -603,14 +656,58 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
   a failure to decode, since it decompresses as it reads; hyper's error underneath tells the two apart.
 - *Fuzzing*: the target `reading` runs every parser above on any JSON.
 
-**Sending**
-- Drafts are real server drafts (`POST /me/messages`, then `PATCH`), so they appear in Outlook on the
-  web and on the phone; `POST /me/messages/{id}/send` sends.
-- Attachments over 3 MB use an upload session (`…/attachments/createUploadSession`).
-- An **outbox**: sending works offline and goes out when the connection is back.
-- **Undo send.** A sent message waits in the outbox for 10 seconds (a setting) before the send call;
-  "Undo" in that window takes it back to the editor. Nothing has reached the server, so the undo is
-  certain.
+**Writing and sending in the core** (`crates/core/src/writing/`; its commands and events are §9.12). The
+rules are `crates/compose` (§8.1), the requests `crates/graph`; this puts them together, with two
+promises that hold whatever fails and whenever my-mail ends:
+
+- **What was written is never lost.** The text is on this computer before anything else is done with it: a
+  mail is written down 2 s after the last change, at the latest every 10 s while the user goes on
+  typing, and before it is closed, sent or moved to another account. A window closes when that
+  succeeded. When the disk refuses it, Microsoft is asked to keep it (a mail with files stays open, since
+  they would be missing); when that fails too the window stays and says so. The most a crash or a power
+  cut can take is what was typed since the last writing.
+- **No message is sent twice by itself.** An attempt is in the database before the request is made, and is
+  not made when it cannot be written there. One without an answer is only looked for (`settle_send`, once by
+  itself): found sent, it is done; still a draft, gone or not to be told, it waits under "Needs you".
+  A draft that is still there does not prove that the request is not under way, so it is not taken as
+  leave to try again (§8.1 allows that when it is proven; Graph proves it never). A state in the database that cannot be read
+  counts as "may have been sent".
+
+`tests/steps.rs` ends the hub, and fails a request, at each request of a sending in turn, whether the
+server did it or not.
+
+- **What is next follows from what is stored** (`parcels.rs`), so it makes no difference where my-mail
+  ended: throw away on the server, look for, save the text, upload or remove files, send. Text and files go side by
+  side; a message is sent only when the server has all of it.
+- *Drafts are real server drafts* (`POST /me/messages`, then `PATCH`), so they appear in Outlook on the
+  web and on the phone. An answer is made by `createReply`, `createReplyAll` or `createForward`, which keeps it in its
+  conversation, and then written over with ours; when the original is gone, or the user writes from another
+  account, it is a new mail. The first saving of a draft notes that it was asked for, so that after a
+  crash the draft is looked up by its key and not made twice. An answer has no such key: one spare empty draft can be
+  left behind.
+- *Changed on another device.* Graph has no "only if unchanged" for a message. The draft is read before it
+  is written, and compared (a hash of subject, people and text) with how it was after our last writing. If it says something else, **both
+  are kept**: ours becomes a draft of its own and a toast says so. Merging would guess, and asking would interrupt the writing. Between that look and the
+  writing a change can still be written over. A draft nobody changed here is read again from the server when it is opened.
+- *From another account*: the draft moves, and the one in the old account goes to its Deleted Items. Files
+  that were not on this computer are fetched from there.
+- *Files* are copied beside the database at once (`drafts/`, §6), so that what is sent is what was
+  attached, whatever happens to the file. A file whose upload got no answer is looked for in the draft's list first.
+  One that cannot be uploaded holds the message: it is never left out without a word.
+- *Pictures of the text* that the user deleted stay with the draft (undoing brings them back) and are taken out when it is
+  sent.
+- **Undo send** (10 s, a setting) begins when the last file is uploaded. Nothing is sent before it is over, so the
+  undo is certain. After a restart nothing is held any more. Quitting ends the time and gives what is on its way about 2.5 s; the
+  rest goes at the next start.
+- *Waiting*: for the connection (tried when the system says it is back, and every 15 s), for the sign-in, or
+  5 s, 15 s, 1 min and then every 5 min, unless the server says how long.
+- *Thrown away* means hidden here for 30 s, for Undo, and only then deleted on the server, if it is still a draft there.
+- *An account that is removed*: what is open goes on with another account; what is stored waits for Undo and
+  goes with the account.
+- *Suggestions* come from the mail in the database and nothing is collected: people written to first, old
+  habits fading (half after 90 days), machines (`no-reply`) only when they were written to.
+- *From* is always the account's own address. Graph's draft in `crates/graph` has no other sender yet, so an answer
+  to mail that came to an alias does not go out from it.
 
 ## 6. Storage
 
@@ -697,7 +794,7 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
   - Indexes: one per order, each **covering** the columns the filters and conversation grouping
     read, so a filtered window seeks and filters inside one index without touching the table:
     by date (`folder_id, received_at, id`, + conversation, read, flag, attachments, Focused),
-    by conversation, by correspondent, by subject, by size; a partial index of unread messages
+    by conversation, by correspondent, by subject; a partial index of unread messages
     (`WHERE is_read = 0`, which also counts "Other · 3" without a scan) and one of flagged messages
     across folders (`WHERE flag = 1`, the Flagged favourite). The tests check every query's plan
     (`EXPLAIN QUERY PLAN`): no window sorts in a temporary B-tree, keys turn into index seeks, and
@@ -711,9 +808,14 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
   arrives, the rows of that folder (or account) the pass did not see are deleted. So a start-over
   keeps our ids (and with them the interface's rows and, from M4, the changes waiting to go out),
   and nothing disappears in the middle of a pass. A stopped pass resumes after a restart: the pass
-  stays open in the table. The two places M4's pending changes have to hook into (an upsert must
-  not overwrite a local change not yet sent; the end of a pass must not delete a row a pending
-  change created) are marked `M4:` in `crates/store/src/messages.rs`.
+  stays open in the table. A row the user is changing is neither overwritten nor deleted by a pass: the
+  server's side goes to its shadow (§5, "Changes on their way").
+- **What the user changed** (migration 5, 2026-12-22; how it works is in §5): `message_shadows`, `message_changes`
+  and `message_arrivals` for messages, `message_deletions`, `folder_changes`, `categories` (wanted beside
+  known) and `sender_rules` for the rest; `action_steps` and `step_changes` are what each step did, for Undo,
+  "Try again" and the failures; `read_marks`, `snoozes` (by Graph id, so a row that comes back is still
+  snoozed), `snoozed_folders`, `recent_folders`. `messages` got the days of its flag and `message_categories`,
+  which nothing had asked for before, so the migration opens a full pass in every folder that was synced.
 - **Counts.** A folder's counts are counted here (from `messages`) once its messages are synced
   (a round has ended and no full pass is open); before, the server's counts from the folder list
   are shown (`FolderCounts::from_server`). The collapsed account shows its Inbox's unread count
@@ -753,7 +855,30 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
   messages take; a crash in between leaves the
   account pending and its removal is finished at the next start. The rest goes in one transaction
   by cascade.
-- **Bodies and attachments** as files next to it, by content hash.
+- **Bodies and the pictures inside them** as files next to it (`bodies/<2 hex>/<SHA-256>`, 0600), by
+  content hash (`crates/store/src/bodies.rs`, `contents.rs`). Rows say which message uses which file:
+  - what is read is checked against its hash; a damaged or missing file counts as not kept. That is why the
+    files are not synced to the disk one by one: a power cut costs a download, never a wrong body;
+  - a file is placed before its row is committed and removed after its row is gone, so a crash leaves
+    at most a file without a row, which the clean-up (at the start and every 6 h) finds;
+  - triggers note the files nobody uses any more, so whatever deletes a message, a folder or an account
+    deletes its bodies too;
+  - `messages.body_revision` counts the server's news that can mean another body (any of a draft; another
+    subject, preview or attachment of the rest), and a body is current only with the revision it was asked for at;
+  - kept for as long as the user chose (`keep_offline`, 3 months at first), for all accounts, and with no limit of size: a hidden one would
+    make "Everything" untrue. Older mail that was read stays a week after it was used. `crates/store/src/space.rs` counts the room
+    each account takes, frees it, and says what is to be fetched ahead (§9.11);
+  - the files of a message (its attachments) are kept the same way once they were fetched ahead (migration 8).
+- **Mail being written** (`crates/store/src/writing.rs`, `draft_files.rs`; migration 9): `drafts`, `draft_files`, `outbox`,
+  `signatures` and `signature_choices`. This is the first copy of the user's own words and not a cache, so every
+  one of these writes is flushed to the disk (`synchronous=FULL`) before it counts. The core
+  writes the fields as JSON, the text as the HTML that is sent, and the outbox's state as a word; the store
+  does not interpret them. `revision` and `saved_revision` say whether the server has the newest text. The copies of attached files
+  are in `drafts/` (0700, files 0600), flushed before their row is written and removed after it is gone;
+  what no row has is removed at the start. A draft the server has as it is goes a week after its last change.
+  Signatures belong to the user, with their pictures inside; which one an account starts with belongs to the account.
+- **The agenda** (`crates/store/src/agenda.rs`): one whole reading for each account with its span and time, replaced in one
+  transaction, and how the series in it repeat (§9.9).
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
   and attachment names; for mail not cached locally the server's `$search` (KQL) fills in. One
   search box, both sources. FTS5 keeps one store and one transaction per change (§6.1).
@@ -763,7 +888,8 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
 
 `crates/search` (`my-mail-search`, 2026-12-22) owns the language of the search box, the local index and
 the server's query. It has no network, no thread and no state: the store calls it on its own thread and
-inside its own transactions. It is not wired to the store yet (D1).
+inside its own transactions; `crates/store/src/search/` is that side (below), and `crates/core/src/search/` what the
+interface talks to (§9.10).
 
 **The language.** `Query::parse` reads whatever is typed; nothing is an error. Every item keeps its place
 in the text (filters as chips), `Query::complete` says what can be offered at the cursor, and items are
@@ -848,12 +974,57 @@ The alternatives, from 20 000 of the messages (58 MB of text), optimized; the se
 
 FTS5 is fast enough, so Tantivy is not needed.
 
+**In the store** (migrations 10 and 11, 2026-12-22).
+
+| Decision | Why |
+| --- | --- |
+| Triggers note a message in `search_queue`, in the transaction of the change; `Store::index_waiting` indexes the queue in pieces | A sync does not wait for the index, a crash forgets nothing, and mail from before the index gets in the same way (the migration queues all of it). |
+| What leaves (a deletion, a removed account) is out of the index in the same transaction; moves and flags are conditions on `messages` | A search never finds what is gone, and most changes cost the index nothing. |
+| `news` counts what happened to a queued message, and a piece takes out only what it read | What changes while it is being indexed is indexed again. |
+| `search_prints` keeps a hash of what was indexed | The sync writes recipients and categories again with every change. Without it, reading a message would index it again. |
+| A piece: at most 200 messages or 64 KB of text, the newest first; files are read and HTML made plain on the blocking pool | The store's thread serves lists in between. |
+| A text that is no longer kept leaves the index | "Keep 3 months" says what is on this computer, the index included. |
+| Searches run on a second connection, only for reading, with a thread of its own (`reader.rs`) | The slowest take hundreds of milliseconds; in WAL mode the lists and the sync do not wait for them. A search whose future is dropped is interrupted. |
+| `Store::written` changes after every write | The index and open results follow the mail without every writer telling them. |
+| At most 10 000 results (`MAX_FOUND`) | Nobody reads further, and "more than 10,000" says as much. |
+
+Measured once on the owner's Fedora machine on 2026-12-22, **far from quiet** (load 110 on 24 threads, ten builds beside it; a quiet run is still to be
+made), `cargo bench -p my-mail-store --bench search`: 100 000 made-up messages with HTML texts, medians in milliseconds, each with
+all ids (up to 10 000) and the first 20 rows with their snippets.
+
+| Typed | ms |
+| --- | --- |
+| one letter, two letters | 10 to 28, 12 to 16 |
+| three letters | 46, 113, 129 |
+| four letters | 16 to 38 |
+| two common words | 34 |
+| a word and `is:unread` | 59 (one run took 10 s) |
+| a sender; people for a word | 3; 2 to 6 |
+| best match, a very common word and another | 448, 73 (ids only) |
+
+The target, first results within 50 ms on a quiet machine, holds here for all but three letters of common words and a
+word with `is:unread`. `prefix='1 2 3'` would make three letters as fast as two, for an index about 40 % larger; it is not taken before a quiet
+run says that it is needed.
+
+While the index is filled the list waits for a piece. Of 10 000 messages, at a load of 110 to 130, 95 of 100 windows came within:
+
+| A piece | 95 of 100 | slowest | messages a second |
+| --- | --- | --- | --- |
+| 256 KB, on the disk | 227 | 965 | 530 |
+| **64 KB**, on the disk | 100 | 1103 | 110 |
+| 32 KB, on the disk | 104 | 1318 | 160 |
+| 64 KB, in memory (`tmpfs`) | 34 | 90 | 750 |
+
+The pauses of a second are the disk's, when SQLite moves the log into the database (a checkpoint waits for `fsync`) while other
+builds write: in memory there are none. Any write of the store can meet one, as lists are read on the thread that writes.
+
 **The server's query** (`Kql`) is written from Microsoft's documentation and has not been run against a
-mailbox yet; the live test comes with M6. `AND`, `OR` and `NOT` are always written, because a space means
+mailbox yet; nor has the request it goes into (`GraphClient::search_messages`: `$search` on `/me/messages` or one
+folder's, no `$orderby` or `$filter`, which Graph refuses beside it, 100 a page, immutable ids). `AND`, `OR` and `NOT` are always written, because a space means
 *and* in SharePoint's KQL and *or* in Exchange's. Only the properties Graph lists for messages are used.
 What cannot be said is reported with its reason (`Unexpressed`): the folder and the account are chosen by
 asking the right mailbox and folder (`AskThere`); read, flagged and category are checked on the messages
-that come back, and dates too, which are asked for a day wider because the documentation does not say in
+that come back (`admits`), and dates too, which are asked for a day wider because the documentation does not say in
 which zone a mailbox's day begins (`FilterResults`); addresses and words with punctuation match whole
 words only (`WholeWords`). A search returns at most 1000 messages, by the time they were sent.
 
@@ -863,8 +1034,8 @@ words only (`WholeWords`). A search returns at most 1000 messages, by the time t
 - HTML is **sanitised in Rust** (`crates/sanitize`, with our allow-lists) before the interface sees
   it; how, and what is decided there, is in §7.1.
 - It is rendered by **Qt WebEngine** in a dedicated profile: JavaScript off, plugins off, no local
-  file access, a strict Content-Security-Policy, and a request interceptor (the C++ shim) that blocks
-  every network request unless the user allowed remote content for this message or sender.
+  file access, a strict Content-Security-Policy, and no way to the network at all: the pictures the
+  user allowed for this message or sender are fetched by my-mail (§7.2).
 - Links show their real target before opening and open in the system browser.
 - Attachments are never opened automatically.
 - **Everything else the interface shows is plain text.** Every QML element that shows text sets
@@ -956,6 +1127,56 @@ about 110 MB at most: one more reason for `spawn_blocking`. `cargo bench -p my-m
 numbers.
 
 **Plain-text bodies** do not come here: they are shown as text by the interface, without the web view.
+
+### 7.2 The message view
+
+`MailBodyView` (`app/qml/Controls/`) shows one sanitised page in Qt WebEngine. What it shows and may ask
+for is decided in Rust, in plain modules with tests of their own; C++ (`app/shims/mail_view.cpp`) only
+carries the engine's questions there and the answers back.
+
+| Part | What it does |
+| --- | --- |
+| `bridge/mail_page.rs` | The messages that can be shown (`publish` gives a name for QML, and dropping it takes the page away), their loads, `judge` (may this request go on?) and `answer` (what with?). |
+| `bridge/mail_body.rs`, `mail_view.rs` | The state of one view (`MailBody` in QML): empty, loading, shown or failed, the reason in words, which address the engine may go to, which links are reported. |
+| `bridge/mail_engine.rs`, `shims/mail_view.*` | The profile, the interceptor, the scheme handler, the settings, the sandbox check. |
+| `crates/pictures` | Fetches remote pictures: HTTPS only, public addresses only (checked after the name is resolved and at each redirect), no cookies, no referrer, a neutral `User-Agent`, 20 MiB, 30 s, 8 at once; the bytes must be a PNG, JPEG, GIF, WebP or BMP of at most 64 megapixels. |
+
+**One load, one address.** Each time a page is shown it gets an address of its own
+(`my-mail-message://l7/`) that is answered once. The engine names the page that asks with every request,
+so an inline part (`my-mail-cid:`) is only ever looked up in the message on that page, and a page that has been
+left gets nothing. Nothing is cached, so the same Content-ID in the next message is asked for again.
+
+| Decision | Why |
+| --- | --- |
+| Our own scheme, not `loadHtml` | `loadHtml` turns the page into a `data:` address, which ends at 2 MB (mail reaches 8 MiB) and has no origin to tell loads apart by. A scheme also carries response headers: the CSP again, with `sandbox` (no scripts, no forms, no `<meta refresh>`), `no-referrer`, `nosniff`, no DNS prefetch. |
+| **The engine has no network.** It runs with `--host-resolver-rules="MAP * ~NOTFOUND"`; an allowed picture's request is redirected to an address of ours and answered with bytes that `crates/pictures` fetched | An interceptor is not enough: `<link rel="preconnect">` opens a connection without asking it (measured), for a host name and for an IP address. It also keeps cookies, `User-Agent`, TLS and the check for private addresses in our hands, and every picture is checked before Chromium decodes it. |
+| Everything is refused in two places at least: by the sanitiser, and by the engine's settings, the page's policy, the interceptor and the navigation handler | Neither depends on the other. The tests show the hostile corpus unsanitised too. |
+| `main` sets the engine's environment before any thread starts (`web_engine.rs`) and removes `QTWEBENGINE_DISABLE_SANDBOX` and `QTWEBENGINE_REMOTE_DEBUGGING`; an engine whose environment is not ours is not started | Chromium takes its switches from there, the user's as well. `LaunchEnvironment` gives the user's values back to what my-mail starts. |
+| Without a sandbox no HTML is shown, and the view says why | Chromium's sandbox needs unprivileged user namespaces, which some systems forbid. It would end the application; so it is tried first in a short-lived child. |
+| The engine starts with the first HTML message; the library is linked | Linking costs 11 MB and 10 to 20 ms at the start; the engine's processes come later, and only for who needs them. |
+| As high as the message up to `maximumHeight` (the window's height), then it scrolls inside | Every 1000 px of view cost about 7 MB of memory at 900 px wide (measured offscreen), and textures end at 16 384 px. In a view no higher than the window, Tab and find bring what they reach on screen by themselves. At either end, and when the message fits, the wheel goes on to the pane (the shim decides it, the engine would keep it); `scrollPage` lets the pane's keys do the same. |
+| The engine is asked for the height with a view of one pixel, and nudged by a pixel when pictures have come | It never says less than its view's height, and tells a new size only with a new size of the view. |
+| While the engine's view changes its size, the page is held on screen as a picture until the engine has drawn it again | For some frames the engine's view is empty, which is a hole in the window (measured on Wayland). Whether it is drawn is seen in the pixels: a page has a solid ground. |
+| The page is covered with its ground until the engine has left the page before and drawn this one | No flash of white, and never the previous message under this one's header. |
+| Links are reported, not followed: a click, the middle button, `target=_blank`, Enter. Only `http`, `https` and `mailto` | The reading pane opens them through the portal by its own rules. |
+| `unknownUrlSchemePolicy` lets a user's click through, and the navigation is then refused | With unknown schemes disallowed the engine drops a click on `mailto:` and tells nobody. |
+| Esc never reaches the engine, and keys it has no use for go to the items around the view | The engine keeps Esc even when it does nothing with it, and hands other keys only to its direct parent. |
+| GPU: Qt's own setting | Without scripts a page reaches neither WebGL nor canvas, which are off as well; drawing on the CPU would make scrolling slow. |
+| When the page's process ends, the view says so and offers "Try again" | It never reloads on its own: a message that crashes it would do it again. |
+
+The engine never shows anything of its own: no menu, tooltip, dialog, error page or scroll bar. The menu key
+and the right button are reported (`contextMenuRequested`) for a menu of ours, and `printToPdf` gives the
+bytes to print. A message is printed as it is shown, so for paper it is shown with `paper`.
+
+**In Flatpak** Chromium's sandbox cannot be used from within Flatpak's. The runtime has no WebEngine; the base app
+`io.qt.qtwebengine.BaseApp` brings it, patched to ask Flatpak for a sandbox of its own. The manifest needs it
+as `base` (in the runtime's branch), and `QTWEBENGINEPROCESS_PATH=/app/bin/QtWebEngineProcess`; the QML engine's
+policy (`engine_policy.cpp`) must then allow the base app's QML directory under `/app` too, and our fonts must
+be installed under `/app/share/fonts`, since the page's process finds fonts through fontconfig only.
+
+`app/tests/mail_view.rs` runs the view in the real engine, in the sandbox: the hostile messages with and
+without the sanitiser against a server that must see no connection, allowed pictures, parts of other messages,
+links, keys, the wheel, find, copy, PDF, and a page process that is killed.
 
 ## 8. Writing mail
 
@@ -1106,16 +1327,23 @@ change to the shared state below) runs after every object has seen that event. W
 is `hub::Shared` in `app/src/bridge/hub.rs` (thread-local on Qt's thread, plain Rust, unit-tested):
 how the last sign-in was started, so "Try again" repeats it wherever it began, and what keeps the
 accounts on screen although the core's list may be empty (a removal waiting for its toast or its
-Undo; a sign-in started over the accounts). Everything the views show is computed by plain Rust
-next to each object (`sign_in_view.rs`, `accounts_view.rs`, `toast_view.rs`, `session_view.rs`)
-and unit-tested there without Qt.
+Undo; a sign-in started over the accounts). The hub also holds the user's settings, and is how
+one object calls another (`Folders` opens a list in `Messages`, which tells `MailStatus` its counts
+and `Commands` whether there are tabs): the call is queued on the other's `qt_thread()`, never made
+inside the first. Everything the views show is computed by plain Rust next to each object
+(`sign_in_view.rs`, `accounts_view.rs`, `toast_view.rs`, `session_view.rs`, `folders_view.rs`,
+`messages_view.rs`, `reading_view.rs`, `mail_status_view.rs`, `commands_view.rs`) and unit-tested there without Qt.
+Shared by the mail objects are `mail_data.rs` (what the core told about accounts and folders),
+`message_text.rs` (a row's words; the reading pane's are in `reading_text.rs`), `when.rs` (times and date sections in the system's conventions)
+and `list_rows.rs` (the rows of a windowed list and their edits).
 
 **Shortcuts** (2026-12-15). Each `Shortcut` belongs to one place and is enabled only while that
 place is in use; `tst_Main` (`test_no_two_enabled_shortcuts_share_a_key`) fails when two enabled
-shortcuts share a key in any screen. M1's few (`Ctrl+,`, the toast's `Ctrl+Z` and `F6`) are
-`ApplicationShortcut`s; from M2 on, every shortcut is routed through the core's command list (the
-palette's source, §9), so a key's meaning is decided once, in Rust, and the main window's own
-`Ctrl+Z` (its undo history) takes over the toast's.
+shortcuts share a key in any screen. The main screen's keys come from the core's command list (the
+palette's source, §9.3 `Commands`), so a key's meaning is decided once, in Rust; they are off while
+Settings or the sign-in card is open over it. Outside it only Settings' own `Ctrl+,` (close) and the
+toast's `Ctrl+Z` and, where there are no panes, `F6` are written in QML; the main window's own
+`Ctrl+Z` (its undo history) takes over the toast's when it exists.
 
 ### 9.2 The M1 contract (sign-in, accounts, toasts, Settings)
 
@@ -1134,23 +1362,22 @@ would be one event late). A removed account whose Undo toast still shows keeps `
 (DESIGN §3.10: first start comes once the toast has gone), and so does a sign-in started from
 Settings (Add an account, Sign in again) until it is over (`finished`): its dialog is never left
 over first start when the last account's removal ends meanwhile; closing the dialog ends the
-sign-in, and first start shows then. Until the main window's panes exist (M2), `accounts` is the empty window
-with Settings → Accounts open over it (drawn and approved); `Ctrl+,` opens it again after `Esc`.
-What the window shows with accounts before M2 is the owner's call; this is the drawn screen that
-is honest about what exists. After Undo the window stays on `accounts` until the core answers it
+sign-in, and first start shows then.With `accounts` the window
+shows the main screen (`MainScreen`, §9.3), and Settings or the sign-in card over it when asked.
+After Undo the window stays on `accounts` until the core answers it
 (every Undo is answered, §5: the list with the account back, the list again, or `AccountsProblem`),
 so first start never flashes in between.
 
-State 3 ("Getting your mail…") is not on screen in M1. The core sends the list with the new
+State 3 ("Getting your mail…") is not on screen. The core sends the list with the new
 account before `SignedIn`, so the window has already switched to `accounts` (first start) or the
-sign-in dialog closes on `finished` (Settings) by the time state 3 would show; and there are no
-folders to wait for until M2 syncs mail. Its card is built and tested (`tst_SignInCard`) for M2,
-where it stays up until the folders are in.
+sign-in dialog closes on `finished` (Settings) by the time state 3 would show. The main screen itself
+says "Getting your mail…" and shows the folders and messages as they come, which is sooner than
+waiting on the card for them; the card is built and tested (`tst_SignInCard`).
 
 **`Session.focusMoved(item, kind)`** (invokable): the window reports every move of the keyboard
 focus (the item's `objectName` and type, never its text) and `Session` logs it at debug level
 (`focus moved item=accountList kind=…`). It decides nothing; it makes a keyboard path readable in
-the log, and the end-to-end test (`app/tests/accounts.rs`) waits on it instead of on timers.
+the log, and the end-to-end tests (`app/tests/accounts.rs`, `mail.rs`) wait on it instead of on timers.
 
 **`SignIn`** (QObject, one per application). The sign-in in progress, for the first account and
 for every later one.
@@ -1167,7 +1394,7 @@ for every later one.
 | `clientId` | `QString` | The application (client) id the administrator approves in the consent card: the one the core's `AdminApprovalNeeded` names, which is my-mail's own or the organisation's own registration. my-mail's own before any. |
 | `consentMessage` | `QString` | The message for the IT team with `clientId` (DESIGN §3.3), what `copyMessage` copies. |
 | `consentLead`, `consentIdLabel`, `consentClose` | `QString`, constant | The message's fixed parts, so the card draws the same words with the id in `mono` between them: `consentLead + "\n" + consentIdLabel + clientId + "\n" + consentClose` is `consentMessage` (the words are written once, in Rust; `tst_SignInCard` checks shown = copied). |
-| `finished(accountId)` | signal | The sign-in shown is over, decided by the core's states: signed in (the account), "Go to it" (the account already here), or back to `first-start` from any other state (empty). The sign-in dialog closes on it; with an account, the window (`Main.qml`, its only handler) opens Settings → Accounts with that account the current row (until M2, where the main window shows it). |
+| `finished(accountId)` | signal | The sign-in shown is over, decided by the core's states: signed in (the account), "Go to it" (the account already here), or back to `first-start` from any other state (empty). The sign-in dialog closes on it; with an account, the window (`Main.qml`, its only handler) makes it the current row of Settings → Accounts when that is open, and after Add an account in the folder pane opens its Inbox (`Folders.showAccount`). |
 | `start()` | invokable | Sign in with my-mail's registration: Add a Microsoft account (first start), Settings → Add an account, Add another account, Add it again (12). Shows `waiting` without links before it returns, so a view that opens the sign-in dialog right after never shows first start's words in it. Names no account (an earlier sign-in's account is cleared). |
 | `signInAgain(accountId)` | invokable | "Sign in again" for that account (a row of Settings → Accounts): `SignInAgain`, `waiting` at once, and the account is remembered with the start, so states 11 and 12 name it, also after "Try again". An id not in the core's last list starts nothing. |
 | `startWith(clientId, tenant)` | invokable | Sign in with the organisation's own registration. Both values are checked again in Rust; unchecked values start nothing. |
@@ -1217,6 +1444,7 @@ other accounts in it (one added or removed meanwhile) is shown at once.
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `message`, `actionText` | `QString` | The words; `actionText` empty for a toast without an action. |
+| `secondActionText` | `QString` | The button before it ("Always for this sender"), which `actSecond()` presses; empty for none. |
 | `error` | `bool` | An error toast: icon, assertive, stays until dismissed. |
 | `undoable` | `bool` | Its action is an undo, so `Ctrl+Z` runs it and the button shows the `Ctrl+Z` hint. |
 | `showing` | `bool` | A toast is up. |
@@ -1229,6 +1457,9 @@ server." with Undo; `AccountsProblem` → an error toast in plain words (DESIGN 
 again." (still listed), "Couldn't finish removing <address>. my-mail finishes it the next time it
 starts." (hidden), "Couldn't bring back <address>. It stays removed." The technical cause is in
 the core's log, not in the toast.
+
+The reading pane says its questions, failures and an answer's Undo here too (`hub::tell`, §9.8); its action sends the command that came with it
+or copies a text, and without the action nothing happens.
 
 Settings → Accounts starts sign-ins on `SignIn`, not here: Add an account calls `SignIn.start()`
 and a row's Sign in again `SignIn.signInAgain(accountId)`, and only then opens the sign-in dialog,
@@ -1266,12 +1497,12 @@ addresses.
 
 ### 9.3 The main window's contract (folders, list, status, commands)
 
-Written on 2026-12-22 from the approved drawings (DESIGN §3.1, §3.6, §3.7), before the bridge: the
-stand-ins in `app/qml/tests/mock/` have exactly this, `tests/qml.rs` (`the_main_window_s_contract_is_kept`)
-compares these tables with them and with the views' rows, and the views' tests (`tst_FolderPane`,
-`tst_MessageList`, `tst_StatusBar`, `tst_MainScreen`) define the behaviour the bridge keeps. When the
-objects exist they join `the_stand_ins_match_the_real_objects` and `mock/singletons/`, and `Main.qml`
-shows `MainScreen` for `Session.screen` `accounts`; until then the running app is as in §9.2.
+Written on 2026-12-22 from the approved drawings (DESIGN §3.1, §3.6, §3.7), and built the same day.
+The stand-ins in `app/qml/tests/mock/` have exactly this: `tests/qml.rs` compares these tables with
+them, with the roles the bridge gives and with the views' rows (`the_main_window_s_contract_is_kept`),
+and the stand-ins with the real objects (`the_stand_ins_match_the_real_objects`). The views' tests
+(`tst_FolderPane`, `tst_MessageList`, `tst_StatusBar`, `tst_MainScreen`) define the behaviour the bridge
+keeps.
 
 Everything here is on Qt's thread and answers at once from what the bridge holds. What needs the core
 is a `MailCommand`, and its events change the models later; no invokable waits. Invokables given a
@@ -1301,8 +1532,9 @@ so the keys and the scroll position stay.
 | `hasFavourites` | `bool` property | The "Favourites" heading shows. |
 | `openRow(row)` | invokable | Opens a favourite or a folder: `OpenList` with its scope, the filter back to All. |
 | `setExpanded(row, expanded)` | invokable | Opens or closes an account or a folder with subfolders. |
-| `favouriteAction(row)` | invokable, `QString` | What the menu offers: `add`, `remove`, or empty when it can be neither. |
+| `favouriteAction(row)` | invokable, `QString` | What the menu offers: `add`, `remove`, or empty when it can be neither (All inboxes, Flagged and Drafts are always there). |
 | `setFavourite(row, favourite)` | invokable | Adds the folder to the favourites or removes it. |
+| `showAccount(accountId)` | invokable | An account was added: its Inbox opens as soon as its folders are here, unless the user opens something else first. |
 | `accountOf(row)` | invokable, `QString` | The account's id, for `SignIn.signInAgain`. |
 | `parentRow(row)` | invokable, `int` | The row it is under, -1 for none (`Left`). |
 | `nextRow(row, step)` | invokable, `int` | The next row the keys can stand on, up (`step` -1) or down (1), -1 for none. |
@@ -1331,6 +1563,11 @@ first row of its section, so each window is read with one row before it.
 | `expanded` | `bool` | Its messages are shown under it. |
 | `importance`, `invitation`, `attachments`, `flagged` | `bool` | The marks. |
 | `spokenName` | `QString` | The row's sentence (DESIGN §5); the preview is its description. |
+| `checked` | `bool` | It is one of the messages being selected (`Actions.selecting`, §9.6). |
+| `category`, `categoryColour` | `QString` | Its first category and that one's colour in `Theme`; empty for none. |
+| `categoryOthers` | `int` | How many categories it has besides. |
+| `dueText` | `QString` | "Due Fri", "Overdue": only in Flagged. |
+| `overdue` | `bool` | Its date is gone by. |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
@@ -1342,8 +1579,8 @@ first row of its section, so each window is read with one row before it.
 | `focus` | `QString` property | `focused` or `other`; empty when the list has no tabs. |
 | `otherLabel` | `QString` property | "Other" or "Other · 3". |
 | `filter` | `QString` property | `all`, `unread`, `flagged`, `to-me` or `has-files`. |
-| `sort` | `QString` property | `date`, `from`, `subject` or `size`. |
-| `reversed` | `bool` property | Not the sort's first direction (oldest first, Z to A, smallest first). |
+| `sort` | `QString` property | `date`, `from` or `subject`. |
+| `reversed` | `bool` property | Not the sort's first direction (oldest first, Z to A). |
 | `conversations`, `canGroup` | `bool` properties | The setting, and whether this list can be grouped (`ListView::groups_conversations`). |
 | `signInText`, `signInAccount` | `QString` properties | The bar over the list, empty for none, and the account it signs in. |
 | `showRows(first, last)` | invokable | The rows on screen. |
@@ -1355,18 +1592,37 @@ first row of its section, so each window is read with one row before it.
 | `revealRequested(row)` | signal | Bring the row on screen; -1: another list, start at its top. |
 | `announcement(text)` | signal | Words for screen readers. |
 
-Rows are inserted, removed and changed one by one where the bridge knows where they are, and the view
-then keeps what is on screen in its place. After `ListChange::Everything` the rows keep their identity
-by message id.
+**The window onto the list** (`messages_view.rs`, `list_rows.rs`). 100 rows are read when a list opens.
+At least 60 rows beyond the screen are held on each side and about 200 are kept; what is further away is
+counted only. A step of up to 400 rows is read on from the row at the end of what is held; anything
+further is a jump and is read by its offset, from the nearer end. One window is asked for at a time, and
+only the answer to the last request counts: an answer for another list (`ListId`), or one that a change
+has overtaken, is dropped. After a failed read nothing is asked again until the user scrolls or the list
+changes.
+
+When `ListChanged` names changes, what is held is read again with room for as many rows as can have come
+or gone, and the two readings are compared: what stayed keeps its place, and the rest is inserted,
+removed or changed in ranges, never as a reset. A row is known by its conversation, or by its message.
+So the selection and what is on screen stay where they are; at the very top, new mail is shown as it
+comes. When the selected message goes, the row that takes its place is selected; when a conversation
+closes, or the message selected in it goes, the conversation is.
+
+An expanded conversation is read whole, and again when the core names it, when a message shown in it
+changed, or when its count is another. Scrolled far away it is folded, and opens again when it is near.
+
+`Folders` opens the first account's Inbox when the app starts (the next account's while the first has no
+folders yet), and an Inbox again when the open folder is gone. Focused and Other appear once an Inbox is
+read completely; until then its list is whole.
 
 **`MailStatus`** (QObject): the status bar, from every account's `MailEvent::Sync`.
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
-| `state` | `QString` property | `synced`, `syncing`, `offline`, `slow`, `needs-sign-in` or `first-load`: the dot's colour. |
+| `state` | `QString` property | `synced`, `syncing`, `offline`, `slow`, `needs-sign-in`, `problem` (mail could not be read or saved) or `first-load`: the dot's colour. Several accounts share the bar: offline first, then what needs the user, then what is slow, then what goes on. |
 | `text` | `QString` property | What it says; empty before the core has answered (no dot then). |
-| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. |
-| `hint` | `QString` property | "Press ? for keyboard shortcuts", from the milestone in which `?` works; empty before. |
+| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. While the agenda is shown: "Today · 5 meetings, next in 12 min". |
+| `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. |
+| `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown; "Press ? for keyboard shortcuts", from the milestone in which `?` works; empty otherwise. |
 | `signInAccount` | `QString` property | The account the "Sign in" link signs in; empty for no link. |
 | `announcement(text)` | signal | A state worth saying aloud, at most once in 10 s for the same one. |
 
@@ -1376,22 +1632,22 @@ disabled.
 
 | Role | Type | Meaning |
 | --- | --- | --- |
-| `commandId` | `QString` | M2: `toggle-folders`, `next-pane`, `previous-pane`, `sync-now`, `next-tab`, `previous-tab`, `go-to-inbox`, `next-message`, `previous-message`, `open-settings`, `show-mail`. Later: `new-mail`, `search`, `select-messages`, `show-calendar`. |
+| `commandId` | `QString` | The `id()` of the core's `CommandId` (§9.6), and `select-messages`, which has no key and so no row. |
 | `keys` | `QString` | One key sequence, as DESIGN §4.1 writes it. |
-| `ready` | `bool` | It can run now. |
+| `ready` | `bool` | It can run now (`availability`, §9.6). |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `available` | `QStringList` property | The commands that exist. |
 | `keysOf(commandId)` | invokable, `QString` | Its first key, for tooltips and screen readers; empty for none. |
 | `run(commandId)` | invokable | Does it, from a key, a button or later the palette. |
-| `requested(commandId)` | signal | The effect is the window's: `toggle-folders`, `next-pane`, `previous-pane`, `open-settings`. |
+| `requested(commandId)` | signal | The effect is the window's: `toggle-folders`, `next-pane`, `previous-pane`, `open-settings`, `add-account`, `show-mail`, `show-calendar`, `search`, and what opens a panel of `ActionsHost`: `move`, `go-to-folder`, `categories`, `manage-categories`, `flag-date`, `snooze`, `snooze-date`, `command-palette`, `shortcuts`. |
 
 **`MainView`** (QObject): how the window is laid out, kept between runs with the settings.
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
-| `folderPaneWidth`, `listPaneWidth` | `int` properties | The widths the user chose; the view fits them to the window. |
+| `folderPaneWidth`, `listPaneWidth` | `int` properties | The widths the user chose, 0 for the design's own; the view fits them to the window. A width counts at once; while more changes are on their way to the core, its older answers are passed over. |
 | `folderPaneShown` | `bool` property | Shown in a window wide enough for it. |
 | `previews` | `bool` property | Rows show previews. |
 | `setFolderPaneWidth(width)`, `setListPaneWidth(width)`, `setFolderPaneShown(shown)`, `setPreviews(shown)` | invokables | |
@@ -1449,6 +1705,1107 @@ core).
 (`FolderPaneWidth`, `ListPaneWidth`, `FolderPaneShown`, `Density`, `Previews`, `Conversations`) and
 is answered with `Event::Settings(Settings)` when something changed; `Command::QuerySettings` asks
 for them again. A width of `None` is the design's.
+
+### 9.5 The reading pane's contract
+
+Written on 2026-12-22 from the approved board (M3Reading; DESIGN §3.1), before the bridge. The stand-in
+`app/qml/tests/mock/Reading.qml` has exactly this, `tests/qml.rs` (`the_reading_pane_s_contract_is_kept`)
+compares these tables with it and with the views that draw them, and `tst_Reading` defines the behaviour
+the bridge keeps. The object is `app/src/bridge/reading.rs`, what it shows is worked out in `reading_view.rs`
+(plain Rust, tested without Qt), its words are in `reading_text.rs`, and the lists inside a row are objects of
+`reading_part.rs`; `the_stand_ins_match_the_real_objects` holds them to the stand-in.
+
+`ReadingPane` takes `reading` (below), `commands` (§9.3) and `htmlView`, the component that shows a page. The
+model answers at once from what it holds, as in §9.3; invokables given a row, person or attachment that does
+not exist do nothing. Everything a message says is untrusted: the core removes control characters and
+bidirectional overrides from the lines it composes, and the views draw all of it as plain text.
+
+**`Reading`** (`QAbstractListModel`): what the pane shows, one row for each message, newest first. A single
+message is one row. Another message or conversation is other rows, never the same rows with other data; a
+body that arrives, an answer or a download changes the row it belongs to.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `moreText` | `QString` | Not empty: this row is no message but the line in place of folded ones (§9.11), "Show 29 more messages, 24 November to 13 December"; its other roles are empty. |
+| `open` | `bool` | Shown whole; otherwise it is the folded line. A single message is always open. |
+| `unread` | `bool` | |
+| `sender`, `address` | `QString` | The name and the address of the sender; either may be empty. |
+| `initials` | `QString` | For the avatar. |
+| `summary` | `QString` | The line under the sender: "to you, Mara Lindqvist · Today 09:42". |
+| `time`, `preview` | `QString` | For the folded line. |
+| `spokenName` | `QString` | The folded line's sentence for screen readers. |
+| `nameMismatch` | `bool` | The name contains an address that is not the sender's: the warning shows. |
+| `people` | list model | The rows of Details, below. |
+| `invitation` | list model | None, or one row: the invitation. |
+| `picturesBlocked` | `bool` | The message has remote pictures that were not loaded: the bar shows. |
+| `picturesFrom` | `QString` | Who "Always for …" names; empty when it is not offered, because the sender may not be who the message says (§9.8). |
+| `attachments` | list model | The files, without the pictures shown inside the body. |
+| `bodyState` | `QString` | `loading`, `text`, `html`, `offline` (not downloaded yet, no connection), `error` or `gone` (moved or deleted elsewhere). |
+| `bodyText` | `QString` | The plain text, for `text`. |
+| `quotes`, `links` | list models | The quoted parts and the links of `bodyText`. |
+| `page` | `QString` | The handle of the sanitised page, for `html`: only the page's view can turn it into content (§7.2). |
+| `paper` | `bool` | The page has colours of its own and stands on white paper; otherwise it takes the theme's. |
+| `errorReason`, `errorDetails` | `QString` | The sentence, and the technical text behind "Details" (empty: no Details). Neither has an address, a subject or a token in it. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString` property | `none` (nothing selected), `several`, `message` or `conversation`. |
+| `folderText` | `QString` property | Under "Select a message to read it": "214 messages, 7 unread". |
+| `countText` | `QString` property | "3 messages selected" for `several`, "3 messages" for a conversation, from ten on "34 messages · 2 unread · Jonas, Mara, Priya and 5 more", otherwise empty. |
+| `missingText` | `QString` property | Offline: how many of the folded ones are not on this computer, else empty. |
+| `subject` | `QString` property | |
+| `unread`, `flagged` | `bool` properties | Of what is selected: which of Mark as read or unread, and Flag or Clear flag, the buttons offer. |
+| `zoom` | `real` property | The body's size, 1.0 for none. |
+| `allowedSenders` | `QStringList` property | The names of the senders shown here whose pictures always load: "Block pictures from …" in the More menu. |
+| `setOpen(row, open)` | invokable | Folds or unfolds a message of a conversation. |
+| `showMore(row)` | invokable | Unfolds up to 100 of the messages a line stands for. Their rows come in its place. |
+| `tryAgain(row)` | invokable | Asks for the body again. |
+| `showPictures(row)`, `alwaysShowPictures(row)` | invokables | For this message; for its sender from now on. |
+| `blockPictures(index)` | invokable | Takes `allowedSenders[index]` off the list. |
+| `copyAddress(row, person)` | invokable | Puts the address of a `people` row on the clipboard. |
+| `copyErrorDetails(row)` | invokable | Puts `errorDetails` on the clipboard. |
+| `openAttachment(row, attachment)` | invokable | Downloads when needed and opens it through the portal. A program is refused, whatever the view asks. |
+| `saveAttachment(row, attachment)`, `saveAllAttachments(row)` | invokables | Through the portal's file chooser. |
+| `tryAttachmentAgain(row, attachment)` | invokable | Does again what failed, opening or saving. |
+| `answerInvitation(row, answer)` | invokable | `accepted`, `tentative` or `declined`. |
+| `removeFromCalendar(row)` | invokable | For a cancelled meeting. |
+| `openLink(row, url)` | invokable | The core checks the link and opens it, or asks first when its words name another address. |
+| `pointAtLink(url)` | invokable | The link under the pointer or the keyboard, for the status bar; empty when there is none any more. |
+| `revealRequested(row)` | signal | Bring the message on screen; -1: something else is shown, start at its top. |
+| `announcement(text)` | signal | Words for screen readers. |
+
+**`people`** (a role of `Reading`): From, To, Cc, the date. A message to very many people has the first 100 and
+a last row "… more" without an address.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `label` | `QString` | "From", "To", "Cc", "Date"; empty when it is the same as the row above. |
+| `who` | `QString` | The name and the address, or the date in full. |
+| `address` | `QString` | What Copy copies; empty for no Copy. |
+
+**`attachments`** (a role of `Reading`):
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name` | `QString` | The file's name, one line. |
+| `note` | `QString` | Under it: the size, "Downloading… 4.1 of 12 MB", "Couldn't download.", "3 KB · my-mail doesn't open programs". |
+| `status` | `QString` | `ready`, `downloading`, `failed`, `program` (it can be saved, never opened) or `link` (a file in the cloud: it opens in the browser, there is nothing to save). When the files could not be listed, one `failed` row says so. |
+| `progress` | `real` | 0 to 1 while `downloading`. |
+
+**`invitation`** (a role of `Reading`):
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `title`, `when` | `QString` | The meeting, and its time and place as shown. |
+| `month`, `day`, `weekday` | `QString` | The date tile: "DEC", "17", "Thu". |
+| `availability` | `QString` | `free`, `conflict`, or empty when it is not known. |
+| `availabilityText` | `QString` | "You are free then", "Conflicts with …". |
+| `canAnswer` | `bool` | False for one's own meeting and one that needs no answer. |
+| `answer`, `answerText` | `QString` | The answer given (as in `answerInvitation`; empty for none), and its words: "You accepted". |
+| `canPropose` | `bool` | The organiser takes other times: "Propose a new time" is offered. |
+| `cancelled` | `bool` | |
+| `canRemove` | `bool` | The cancelled meeting is still in the calendar: "Remove from calendar" is offered. |
+
+**`quotes`** (a role of `Reading`), in UTF-16 positions of `bodyText`, whole lines, in order:
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `start`, `length` | `int` | |
+| `depth` | `int` | 1 for a quote, 2 for one inside it, and so on; the core stops at 5. |
+
+**`links`** (a role of `Reading`), in UTF-16 positions of `bodyText`, in order; the core gives at most 200:
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `start`, `length` | `int` | |
+| `url` | `QString` | |
+
+**The page's view** (`htmlView`, in the application `Component { MailBodyView {} }`, §7.2): an item with the
+properties `page`, `paper` and `zoom` as above, whose `implicitHeight` is the height of its page, and the signals
+`linkActivated(url)` and `linkPointed(url)`, handed on to `openLink` and `pointAtLink`. The pane scrolls, the
+page does not, but for a page higher than the window: it says `scrolls`, and the pane's keys scroll it with
+`scrollPage(distance)` (false at its end) once it fills the pane, so the message is read as one. While its
+`bodyState` is `failed`, what it says stands on the pane and not on paper.
+
+**`BodyText`** (`app/src/bridge/body_text.rs`, `app/shims/body_text.cpp`): a QML singleton with one
+invokable, `style`, that gives the document of a plain-text body its line height, quote indents, the colours
+of quotes and links, and each paragraph its own direction. QML cannot do this without turning the text into
+markup, which is never done with a message's words. `styleTitle` gives the subject its lines, at least so
+high: it is a `TextEdit` too (`ReadingSubject`), because only that says where a word stands, which the marks of a
+search need. `tests/body_text.rs` runs the real one; the QML tests
+have a stand-in that records what it was asked.
+
+**Slots.** `ReadingPane.replySlot` (a component, empty until M5) is the reply written above the messages: as
+wide as they are and as high as its `implicitHeight`; while it has the focus the pane leaves its keys alone.
+`ReadingPane.menuSlot` (empty until M4) holds the menus of the toolbar's actions;
+`ReadingPane.toolbar.buttonOf(command)` is the button to open one under.
+
+### 9.6 Actions, undo and the palette (M4)
+
+Written on 2026-12-22 from the approved boards (M4Actions, M4Pickers, M4Palette) before the code; the types
+are in `crates/core/src/mail/actions.rs` (what is sent and told), `crates/core/src/commands.rs` (the command list, what
+can run, the menus), `crates/core/src/palette.rs` (ranking) and `crates/core/src/times.rs` (the times snooze and flag offer), re-exported by the core. How the
+queue under it works is in §5, "Changes on their way". Everything is
+`Command::Mail(MailCommand::Do(ActionCommand))` and `Event::Mail(MailEvent::Did(ActionEvent))`.
+
+**Which messages.** The interface never sends 100 000 ids. A `Selection` is one of:
+
+| Selection | Meaning |
+| --- | --- |
+| `Messages(ids)` | Exactly these messages, wherever they are. |
+| `Rows{list, rows, messages, up_to}` | In the open list: `rows` are rows, named by their message; in a list of conversations each stands for the messages its row counts (its folder, the list's filter and tab). `messages` are single messages picked inside expanded conversations. |
+| `AllBut{list, rows, messages, up_to}` | Everything the open list holds ("Select all 214", `Ctrl+A`), without these rows and messages. |
+
+`up_to` is the `SelectionFacts::up_to` last heard (`None` before): messages that came in after it are not
+touched, so mail the user has not seen is never archived or deleted by a selection made before it came. A list that is not the open one selects nothing.
+
+| Command | Meaning |
+| --- | --- |
+| `DescribeSelection{request, selection}` | Answered with `Selection`. Ask when the selection changes, and again after `ListChanged` while several are selected. |
+| `Act{selection, action}` | Does a `MailAction` (below): at once here, then on the server. Answered with `Done`, `Ask` or `Failed`, or nothing when it changes nothing. |
+| `Undo{step}` | Takes back the step, or with `None` the newest one (`Ctrl+Z`). Answered with `Undone`; nothing happens when the step is not in the history any more. |
+| `TryAgain{failure}` | Does again what a `Failed` could not. |
+| `Answer{question, yes}` | The answer to an `Ask`. Without one nothing is deleted. A newer `Ask` replaces it. |
+| `AlwaysForSender{step}` | The toast's "Always for this sender", after a move to Focused or Other. It joins that step: its Undo takes both back. |
+| `MarkAllRead{scope}` | A folder or a favourite. |
+| `EmptyFolder{folder}` | Asks first in Deleted Items and Junk Email (and folders in Deleted Items); elsewhere it moves everything to Deleted Items, with Undo. |
+| `CreateFolder{request, account, parent, name, then_move}` | `parent` `None` is the top. `then_move`: a selection to move into it in the same step ("Create and move"). Answered with `FolderAnswer`. |
+| `RenameFolder{request, folder, name}` | Answered with `FolderAnswer`. |
+| `MoveFolder{request, folder, parent}` | Answered with `FolderAnswer`. |
+| `DeleteFolder{folder}` | To Deleted Items, with Undo; inside Deleted Items it asks and deletes for good. |
+| `CreateCategory{request, account, name, colour, add_to}` | `add_to`: a selection that gets it in the same step ("Create and add"). Answered with `CategoryAnswer`. |
+| `RecolourCategory{account, name, colour}`, `DeleteCategory{account, name}` | Answered with `Categories`; both can be undone. |
+
+| `MailAction` | Meaning |
+| --- | --- |
+| `Read(bool)` | |
+| `Flag(FlagChange)` | `Set` (no date; `Insert`), `Until(FlagDates)`, `Clear`, `Complete`. |
+| `Categories{add, remove}` | Names; only these change, the others stay as they are. |
+| `MoveTo(FolderId)` | A folder of the message's own account; messages of another account are left alone and counted in `Failed`. |
+| `Archive`, `Delete` | To the Archive folder (made when the mailbox has none) and Deleted Items. `Delete` inside Deleted Items is `DeleteForever`. |
+| `DeleteForever` | Asks first. |
+| `Junk`, `NotJunk` | Moves to Junk Email and back to the Inbox; nothing is reported to Microsoft. |
+| `Focus(Classification)` | Move to Focused or Other. |
+| `Snooze(Timestamp)`, `Unsnooze` | Also changes the time of a snoozed message. |
+
+| Event | Meaning |
+| --- | --- |
+| `Selection(SelectionAnswer)` | `request` and `SelectionFacts`: `messages`, `unread`, `flagged`; `folder` and `account` when all are in one; `subject`, `flag_dates` and `snoozed_until` when it is one message; `categories` with how many have each; `focused`, `other`; `snoozed`; `up_to`. |
+| `Done(ActionDone)` | `step`, what it was (`ActionKind`, with a folder's name, a time or categories), `messages`, `subject` when it was one. `toast` is false for reading and flagging a single message. `undo` is false for what cannot be taken back. `always_for`: the toast offers "Always for this sender". |
+| `Undone(ActionUndone)` | `kind`, `messages`, `back_in`: the folder they are back in when it is one ("12 messages are back in Inbox"). |
+| `Failed(ActionFailed)` | `failure`, `kind`, `failed` of `messages`, `subject` when it was one, `back_in`, `reason` (`FailureReason`), `try_again`, `details`. The messages are back as the server has them. |
+| `NotDone{details}` | The mail database refused (disk full): nothing was changed. |
+| `Ask(Question)` | `question`, `kind` (`Messages`, `Empty{folder}`, `Folder{folder}`), `messages`: exactly that many are deleted when the answer is yes, whatever came in meanwhile. |
+| `FolderAnswer{request, result}` | `Ok(FolderId)`, or a `FolderProblem`: `NameTaken`, `NoName`, `NameTooLong`, `Standard` (a folder of the mailbox's own), `InsideItself`, `Gone`, `Storage{details}`. The field stays open with it. |
+| `CategoryAnswer{request, result}` | `Ok(())`, or `NameTaken`, `NoName`, `NameTooLong`, `Gone`, `Storage{details}`. |
+| `Categories(AccountCategories)` | An account's list: `name`, `colour` (`None` or 0 to 24, Outlook's presets), `messages` that have it here. Sent at the start and when it changes. |
+| `Waiting(WaitingChanges)` | For all accounts together: `changes` not on the server yet ("3 changes waiting"), counted as the user made them. |
+| `History(UndoHistory)` | The newest step that can be undone (`step`, `kind`, `messages`), or none ("Nothing to undo yet"). |
+
+- **What rows and folders say besides.** `MessageSummary` has `categories`, `flag_dates`, `snoozed_until`
+  (in the Snoozed folder) and `woken_at` (it came back; `listed_at()` is the time it stands at in the list).
+  `AccountFolders::snoozed` is the account's Snoozed folder, and `recent` the folders last moved to.
+- **The history** has 20 steps of this run, single and bulk. Undo changes only what still is as the step
+  left it: a message that was moved elsewhere since stays there. A step whose undo fails is `Failed` like
+  any other.
+- **Failures come once per step**, when nothing of it is on its way any more, so "2 of 12" is the final
+  number. No connection, throttling and a sign-in that has to be renewed are not failures: the change
+  waits.
+- **A snoozed message that comes back** is told of by a notification like new mail (§9.9).
+
+**The commands** (`commands`). `COMMANDS` is the one list of them: `id` (`CommandId`, whose `id()` is the text used
+as `commandId` in §9.3), `name`, `keys` (the first is shown), `group`, `on` (messages, folder, window), `icon`, and `words`,
+other words that find it ("trash" for Delete).
+
+- `availability(id, &Situation)` is `Ok`, or an `Unavailable` whose `Display` is the reason as drawn ("Select a message
+  first"). Menus leave such commands out; the palette shows them last, grey, with the reason. `Situation` is plain
+  data the bridge fills from the events above: the selection's facts, the folder in focus or open, the list,
+  whether it has tabs, whether there is something to undo.
+- `label(id, &Situation)` is its name now: "Archive 12 messages", "Clear flag", "Empty Junk Email…".
+- `message_menu`, `more_menu`, `several_actions` and `folder_menu` are the lines of DESIGN §3.12, in groups, each with
+  text, keys, icon and whether it is `destructive`. Their `offered` says which commands the interface has, so
+  nothing dead is listed.
+- `shortcuts()` and `find_shortcuts(text)` are the shortcut list (DESIGN §3.14).
+
+**The palette** (`palette`) is plain Rust without a task or I/O, called on Qt's thread while the user types.
+`Places::new(accounts, trees, settings)` takes the accounts' names, the trees of `Folders` and the settings that can be
+gone to. `Palette::new(situation, places, recents, offered)`; `search(query, limit)` answers `Vec<Hit>`, best first: `target`
+(`Command`, `GoToFolder`, `MoveToFolder`, `EmptyFolder`, `GoToAccount`, `Setting`, or `SearchMail` when nothing matches),
+`heading` ("Recent", "For this message"), `name`, `marks` (byte ranges of the name; Qt counts UTF-16), `also` (the
+other word that matched), `place`, `keys`, `icon`, `unavailable`. Every word typed has to be found; the start of the name
+counts more than the start of a word, that more than another word, then the middle of a word (from three
+letters) and the place; what was used lately wins among equals. `Recents::used(target)` remembers. The folder picker is
+`Places::pick(account, without, query, limit)`: "Recent" and the tree, or the matches.
+
+**The folder pane's menus.** `pane_menu(&PaneRow, offered)` has the lines of every row: All inboxes, Flagged and Drafts, a
+favourite, a folder, an account, and the space under them. A `PaneLine` that is not `available` is shown and rests;
+the lines that are the pane's own (`pane::OPEN`, `MOVE_UP`…) are no commands. `takes_drop` says whether what is dragged can
+go to a folder. The words of the questions, of a drag and of the 25 colours are in `words.rs`.
+
+**The times** (`times`): `snooze_choices(now, &zone)` gives Later today (13:00, or 18:00 from noon on), Tomorrow, This weekend
+and Next week at 08:00, `flag_choices(today)` Today, Tomorrow, This week (Friday) and Next week (Monday), each
+moment once and only what makes sense. `at(day, hour, minute, now, &zone)` is the moment picked, `None` for one gone
+by; `local`, `today`, `month`, `plus_months`, `parse_time` and `USUAL_TIMES` are the calendar's arithmetic.
+
+**The interface's objects** (`app/src/bridge/`), all singletons, each a thin QObject over a tested `*_view.rs`. What they share is
+one plain value on Qt's thread, `acting.rs`: the selection and what is known of it, the folder in focus, the
+history, the categories, what was used last. The events change it, and `Commands`, `Actions` and `CategoryPicker` are written again
+from it. A command from a key, a menu, a button or the palette ends in one place, `commands.rs`. When a search result is read,
+it is what commands act on until the search is over.
+
+**`Actions`** (`QObject`): the selection, the menus, the question and the folder's name.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `selecting`, `everything` | `bool` properties | The boxes show; all of the list is selected. |
+| `count` | `int` property | How many messages are being selected; 0 when the boxes do not show. |
+| `selectedText`, `selectAllText` | `QString` properties | "12 selected", "Select all 214"; the second is empty when all are. |
+| `severalText`, `severalNote`, `severalActions` | `QString`s and an array | The reading pane for several: `command`, `text`, `keys`, `icon` of each button. |
+| `asking`, `questionTitle`, `questionText`, `questionAction` | `bool` and `QString` properties | The question before something final. |
+| `editRow`, `editText`, `editProblem` | `int` and `QString` properties | The row of `Folders` whose name is typed (-1: none), what stands there first, why the last one was refused. |
+| `dragText` | `QString` property | The label of a drag no folder takes. |
+| `messageEntries()`, `moreEntries()`, `folderEntries(row)`, `quickActions(row)` | invokables, arrays | Lines: `group`, `command`, `text`, `keys`, `icon`, `destructive`, `available`, `on`. Row -1 is the space under the folders. |
+| `runOnRow(command, row)`, `runOnFolder(command, row)` | invokables | To this row, whatever is selected. |
+| `setSelecting(on)`, `toggleRow(row)`, `extendTo(row)`, `selectAll()`, `clearSelection()` | invokables | |
+| `answer(yes)` | invokable | |
+| `acceptEdit(name)`, `cancelEdit()` | invokables | |
+| `beginDrag()`, `endDrag()`, `canDrop(row)`, `dropText(row)`, `dropMarks(row)`, `dropOn(row)` | invokables | Rows of `Folders`. |
+| `accountRequested(command, accountId)` | signal | `sign-in-again` or `account-settings`: the window does it. |
+
+**`FolderPicker`** (`QAbstractListModel`; roles `heading`, `name`, `marks`, `place`, `depth`, `spokenName`): "Move to…" (`open("move")`) and
+"Go to folder…" (`open("go-to")`); `page` is the list, the new folder or where it goes. `choose(row)`, `create(name)` and `finished()`.
+
+**`CategoryPicker`** (`QAbstractListModel`; roles `name`, `colour`, `box`, `countText`, `marks`, `messagesText`, `spokenName`): the categories of the selection
+(`open()`, `toggle(row)`) and of the mailbox (`manage()`, `recolour(row, colour)`, `deleteCategory(row)`).
+
+**`TimeChoices`** (`QObject`): `open("flag")` or `open("snooze")`; the short choices, then the month and the time (`page`).
+
+**`CommandPalette`** (`QAbstractListModel`; roles `heading`, `icon`, `name`, `marks`, `detail`, `keys`, `available`, `spokenName`): `search(text)`, `moveMark(step)`, `run(row)`,
+`back()`. `settingRequested(setting)`: the settings are to be shown there.
+
+**`Shortcuts`** (`QObject`): §9.13.
+
+`marks` are `start+length` pairs in UTF-16 units.
+
+### 9.7 Writing and sending (M5)
+
+Written on 2026-12-22 from the approved boards (M5Compose, M5Sending; DESIGN §3.2, §3.8, §3.9), before the
+bridge. The stand-ins in `app/qml/tests/mock/` have exactly this, `tests/qml.rs`
+(`the_writing_contract_is_kept`) compares these tables with them and with the views that draw the rows, and
+`tst_Compose`, `tst_Outbox` and `tst_SettingsWriting` define the behaviour the bridge keeps. `Editor` is
+real (`app/src/bridge/editor.rs`); when the others exist they join `the_stand_ins_match_the_real_objects`.
+
+`Compose`, `Outbox` and `Writing` are singletons. The others are QML elements, one set for each open draft,
+bound to it by their `draftId`; the views take a set as `ComposeParts`:
+
+```qml
+Component {
+    id: parts
+    ComposeParts {
+        id: set
+        required property string draftId
+        draft: Draft { draftId: set.draftId }
+        to: Recipients { draftId: set.draftId; field: "to" }
+        cc: Recipients { draftId: set.draftId; field: "cc" }
+        bcc: Recipients { draftId: set.draftId; field: "bcc" }
+        suggestions: Suggestions { draftId: set.draftId }
+        files: DraftFiles { draftId: set.draftId }
+    }
+}
+ComposeWindows { compose: Compose; partsOf: (id) => parts.createObject(null, { draftId: id }) }
+```
+
+What is checked, saved and sent, and every sentence shown, is decided in Rust (§8). Invokables given a row
+that does not exist do nothing. Names, addresses and file names are untrusted, as in §9.5.
+
+**`Compose`** (`QAbstractListModel`): a row for each draft with a window of its own. Rows are inserted and
+removed one by one, never reset: a reset would close every window. New mail, Reply, Reply all, Forward and
+opening a draft are commands (§9.3).
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `draftId` | `QString` | |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `inlineDraft` | `QString` property | The reply written in the reading pane, empty for none. |
+| `raiseRequested(draftId)` | signal | The draft has a window already: it comes to the front. |
+
+**`Draft`** (`QObject`): one mail being written.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `draftId` | `QString` property, set by QML | |
+| `kind` | `QString` property | `new`, `reply` or `forward`. |
+| `subject`, `setSubject(text)` | `QString` property, invokable | |
+| `accountNames`, `accountAddresses`, `account`, `setAccount(index)` | `QStringList` properties, `int` property, invokable | Whom it can be from: "Work · Microsoft 365" and the address. |
+| `signatureNames`, `signature`, `setSignature(index)` | `QStringList` property, `int` property, invokable | -1 is no signature. Changing the account changes it when the user did not choose one. |
+| `ccShown`, `bccShown`, `showField(field)` | `bool` properties, invokable | `cc` or `bcc`. |
+| `hasSignature`, `hasQuote`, `quoteShown`, `setQuoteShown(shown)`, `quoteIntro` | `bool` properties, invokable, `QString` property | "On Tuesday, Tom Becker wrote:". |
+| `bodyHtml`, `signatureHtml`, `quoteHtml` | `QString` properties | What the three editors start with: `Fragment::for_editor`, never anything else. |
+| `contentReplaced(part)` | signal | `body`, `signature` or `quote` is to be read again. Never while the user's own changes to it are not saved. |
+| `contentWanted()` | signal | The core wants the text (2 s after the last `edited`): the view answers with `setContent`. |
+| `setContent(body, signature, quote)` | invokable | The three texts as Qt writes them; the core reads them with `Fragment::from_editor`. Also called before `send`, `save`, `close`, `popOut` and `answerAsk(true)`. |
+| `edited()` | invokable | The user changed the text. |
+| `mentionFound(words)` | signal | The words that speak of a file while there is none ("attached"), to be underlined; empty for none. |
+| `saveState`, `saveText`, `saveShort` | `QString` properties | `saving`, `saved`, `local`, `warning` or `error`, the sentence and its short form ("Saved 09:51"). |
+| `problemField`, `problemText` | `QString` properties | What stops the sending: the field to go to and the sentence under it. |
+| `askKind`, `askText`, `askAction`, `answerAsk(anyway)` | `QString` properties, invokable | A question above the text: `files`, `subject`, `both` or `people`, its words and its button. `answerAsk(false)` does what the button says, except for `subject`, where the view goes to the field; `true` sends as it is. |
+| `attachFiles()`, `choosePicture()` | invokables | Through the portal's file chooser. |
+| `attachUrls(urls, inText)` | invokable | Files that were dropped; with `inText`, pictures for the text. |
+| `takeClipboard(primary)` | invokable | Files or a picture on the clipboard: attached, or put in the text. |
+| `pictureReady(name, bytes, place)` | signal | A picture for the text, checked by `my-mail-pictures`, under the name the text calls it by (`image://compose/part/<content id>`, §9.12); `place` puts it at the cursor. Sent for the pictures of `bodyHtml` too. |
+| `attachPicture(name)` | invokable | A picture taken out of the text goes as a file. |
+| `openLink(target)` | invokable | As in §9.5. |
+| `send()`, `save()`, `discard()`, `popOut()` | invokables | `popOut` moves the reply to a window. |
+| `close()`, `closeQuestion`, `answerClose(lose)` | invokable, `QString` property, invokable | Keeps the draft and takes its row away. When it can be kept nowhere `closeQuestion` says what is lost and the window stays. |
+
+**`Recipients`** (`QAbstractListModel`): one field of a draft (`RecipientList`).
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `address` | `QString` | |
+| `invalid` | `bool` | It is no address. |
+| `spokenName` | `QString` | |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `draftId`, `field` | `QString` properties, set by QML | |
+| `typed(text)` | invokable, `QString` | Takes the complete entries out of what is typed or pasted and returns what is left. |
+| `commit(text)` | invokable | Takes all of it. |
+| `removeRow(row)`, `takeBack(row)` | invokables | `takeBack` returns the entry as text, to be edited. |
+
+**`Suggestions`** (`QAbstractListModel`): whom to write to, best first, at most six.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `address`, `initials` | `QString` | |
+| `nameMarks`, `addressMarks` | `QString` | What matched, `start+length` pairs, as in §9.6. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `draftId` | `QString` property, set by QML | |
+| `search(field, text)`, `clear()` | invokables | |
+| `accept(row)` | invokable | Adds the person to the field that asked. |
+
+**`DraftFiles`** (`QAbstractListModel`): the files of a draft.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name` | `QString` | |
+| `note`, `shortNote` | `QString` | "18.4 MB · uploading, 62%", and where there is little room "uploading, 62%". |
+| `status` | `QString` | `ready`, `uploading`, `failed` (can be tried again) or `refused` (too large). |
+| `progress` | `real` | 0 to 1. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `draftId` | `QString` property, set by QML | |
+| `removeRow(row)`, `tryAgain(row)` | invokables | Removing one that is uploading stops it. |
+
+**`Outbox`** (`QAbstractListModel`): what waits to go out, for all accounts, those that need the user first.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `section` | `QString` | "Needs you" or "Goes by itself". |
+| `person`, `initials`, `subject`, `time` | `QString` | `person`: "Sam Lee, 2 more". |
+| `kind`, `stateText` | `QString` | `unsure`, `failed`, `sign-in`, `offline`, `files` or `waiting`, and its words. |
+| `spokenName` | `QString` | |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `countText` | `QString` property | "4 messages". |
+| `currentRow`, `selectRow(row)` | `int` property, invokable | -1 for none. The members below are of the current row. |
+| `kind`, `subject`, `sender`, `address`, `initials`, `recipients`, `bodyText` | `QString` properties | `recipients`: "to Sam Lee · Today 09:51". `bodyText` is the plain text it is sent with. |
+| `problemTitle`, `problemText`, `progress` | `QString`, `QString`, `real` properties | The card; `progress` is -1 for none. |
+| `actions`, `actionTexts` | `QStringList` properties | What can be done about it (`look`, `again`, `sent`, `edit`, `sign-in`, `without-file`), the best first, and the buttons' words. |
+| `act(action)` | invokable | One of these, `edit` (it is a draft again and opens) or `delete` (with Undo). |
+| `announcement(text)` | signal | For screen readers. |
+
+**`Writing`** (`QObject`): Settings → Writing. Everything applies at once.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `signatureNames`, `current`, `select(index)` | `QStringList` property, `int` property, invokable | |
+| `add()`, `rename(name)`, `removeCurrent()` | invokables | An empty name is not taken. Removing shows Undo. |
+| `html`, `contentReplaced()`, `setHtml(text)` | `QString` property, signal, invokable | The current signature, as `bodyHtml` above. |
+| `choosePicture()`, `takeClipboard(primary)`, `pictureReady(name, bytes, place)` | invokables, signal | As in `Draft`. |
+| `accountTitles`, `newChoices`, `replyChoices`, `choose(account, replies, signature)` | `QStringList`, `QList<int>`, `QList<int>` properties, invokable | The signature each account starts with, -1 for none. |
+| `undoTimes`, `undoTime`, `setUndoTime(index)` | `QStringList` property, `int` property, invokable | |
+
+**`Toasts`** gets `kind` (`success`, `offline`, `warning` or empty), `spoken` and `held` (`Toast.qml`) for
+sending: the core changes `message` each second without a new `serial`, and takes the toast away itself.
+
+**The editor.** `RichTextArea` is Qt's `TextArea` on a `QTextDocument`, the only element with
+`TextEdit.RichText` (`tests/qml.rs` allows that one line in that one file). `Editor` changes the document
+(`app/shims/editor.cpp`), because QML reaches neither a cursor's formats, lists and pictures nor the
+clipboard's HTML. HTML gets into a document in two ways only: `Editor.load`, with what the core made
+(`bodyHtml`…), and `Editor.paste`, where the clipboard goes through `Fragment::from_paste` first; keys and
+the middle click are taken before Qt's own pasting sees them. What our editor copied keeps its pictures, but
+only those the text already has, since any program can write our clipboard format. Nothing in a document can
+be fetched: the engine loads only `qrc:` and `image:` (§7), and the pictures are given to the document as
+images. A character that is to look other than the one
+before it (a format was chosen, a link ends) is typed by `Editor.typeText`, so that one undo takes it back.
+Each paragraph has the direction of its own words. The text's look (link colour, the mark under "attached") is painted by a highlighter and is never
+in the text, its undo or its HTML.
+
+### 9.8 Reading: commands and events
+
+Behind `Reading` (§9.5): `Command::Reading(ReadingCommand)` and `Event::Reading(ReadingEvent)`, from
+`crates/core/src/reading/`. The reading hub is a task beside the mail hub. It never waits for the network:
+each message's reading, each download and each answer is a task of its own that reports back.
+
+**The bridge's side.** It takes a new `PaneId` for each `Open`; what comes with another one is of an
+earlier showing and is dropped. It makes the words ("to you · Today 09:42", "Conflicts with …"), publishes the
+pages (§7.2) and never judges a link, a file or a sender itself.
+
+| §9.5 | Command | Event |
+| --- | --- | --- |
+| the rows, `open`, `unread`, `sender`, `address`, `people`, `subject`, `flagged` | `Open { pane, target }`, `Close`, `SetOpen` | `Shown { messages, folded, total, unread, people, more_people }`: first and whenever one came, went or changed (long conversations: §9.11). `Gone { pane }`: there is nothing to show |
+| `nameMismatch` | | `ReadMessage::name_claims` |
+| `bodyState`, `bodyText`, `quotes`, `links`, `page`, `paper`, `errorReason`, `errorDetails` | `TryAgain` | `Body { body }`: `Loading`, `Html`, `Text`, `Offline`, `Error(Problem)`, `Gone`; `paper` is `HtmlBody::message.report().sets_colours`. It can come more than once: a kept body before the new one, a page before its pictures |
+| `picturesBlocked`, `showPictures`, `alwaysShowPictures`, `allowedSenders`, `blockPictures` | `ShowPictures`, `AlwaysShowPictures`, `BlockPictures { account, sender }` | `HtmlBody::pictures`; `ReadMessage::pictures_allowed`, `can_always_show_pictures` (without it, "Always for …" is not offered) |
+| `attachments` | | `Attachments { files, problem }`, without the pictures shown inside the text |
+| `openAttachment`, `saveAttachment`, `saveAllAttachments`, `tryAttachmentAgain` | `OpenAttachment`, `SaveAttachment { to }`, `SaveAllAttachments { folder }`, `CancelAttachment`; trying again is the same command again | `File { file, state }`: `Downloading`, `Opened`, `Saved`, `Cancelled`, `Failed(FileProblem)`; also after the message was left. `SaveAllFailed` |
+| `invitation`, `answerInvitation`, `removeFromCalendar` | `AnswerInvitation { answer, propose, comment }`, `UndoAnswer`, `RemoveFromCalendar`, `QueryCalendar` | `Invitation`, `AnswerSent`, `RemoveFromCalendarFailed`, `Calendar` |
+| `openLink` | `OpenLink { url, confirmed }` | `LinkQuestion { claims }`, `LinkFailed` |
+| | `FetchAhead { messages }`: the rows after the open one, at each `Open` | |
+| marking as read | | `Seen { message }`: the bridge sends the action (§9.6). It comes when the setting `mark_read` says so, and never with "Only when I mark it" |
+| Settings → mail on this computer | `Command::Storage` (§9.11) | `Event::Storage` |
+
+**How the bridge decides** (2026-12-22):
+
+- **What is read** is what the user selected last. When its row goes by itself (moved or deleted elsewhere), the
+  list's selection moves on but nothing else is opened, and so marked as read, that nobody chose: the pane says
+  what became of the message. A conversation's row always opens the conversation, however many of its messages the
+  list has, so it stays the same thing when an answer comes.
+- **The old message stays until the new one's `Shown`**, so passing over messages never shows an empty pane.
+  What the user does with it meanwhile still names its own showing.
+- **Questions, failures and Undo are said in the toast** (§9.2): "This link says X but goes to Y." with "Open
+  anyway", "Couldn't open your browser." with "Copy the link", an answer with "Undo", what could not be saved. An
+  answer that failed is said wherever the user is by then. Letting the toast go does nothing: a link stays closed.
+- **Saving** asks `Command::ChooseFile { request, choice, window }`, the portal's file chooser, one at a time;
+  `Event::FileChosen { request, chosen }` brings the path, "cancelled" or "failed". The core never saves to a path
+  that did not come from there. "Try again" saves to the same place again.
+- **Zoom** goes by the browsers' steps, 50 to 200 %, holds for every message and is a setting (`body_zoom`).
+- **Long conversations**: only the folded lines within a screen of what is seen are built; the others are empty
+  places of the same height. Messages that come above what is being read do not move it. Each of `Shown::folded` is a row of its own
+  (`moreText`), known by the time of the oldest message it stands for, so it stays while the newer ones unfold.
+
+`zoom`, `pointAtLink`, `copyAddress` and `copyErrorDetails` are the bridge's own; the folder's counts and "several
+selected" come from §9.4.
+
+**Rules, with their reasons** (decided on 2026-12-22):
+
+- **Bodies.** A kept body shows at once. It is current while the message's revision (§6) is the one it was asked
+  for at; otherwise the server's follows it. A body whose attachments could not be listed is shown and not
+  kept, or it would pass for a message without any. After a failure for want of a connection it is read again
+  when the portal says there is one, and every 15 s while nobody says; after a new sign-in too.
+- **Fetching ahead** is at most 5 messages, one at a time, and only while nothing the user waits for is on its
+  way. All of an account's requests go through one client, shared with the sync, so Microsoft's limit of
+  4 at a time holds.
+- **Pictures inside the text** are recognised by their bytes. The page waits 700 ms for those that are not kept, so
+  that a logo does not make it jump, then shows without them. What is no picture is listed as a file.
+- **"Always for Priya"** holds for one exact address in one account: never a name, never a domain. It does not hold,
+  and is not offered, in Junk Email (where Exchange puts what fails DMARC), when the sender's name shows another
+  address, or when somebody else is the actual sender. A spoofed message that passes all of this can learn that it was read, and no more.
+  Tracking pixels never load. "Show once" ends with the showing.
+- **Links** open through the portal, `http`, `https` and `mailto` only. One whose words name another place, or that
+  is not among the message's links, asks first. In plain text the same sanitiser judges what looks like an address.
+- **A conversation** is read whole, whatever the list's filter: with the answers from Sent Items, without drafts,
+  junk and deleted messages unless it was opened there. From ten messages on, windows of it are told (§9.11).
+- **Attachments.** A file is written beside its place and renamed when it is whole; "Save all" replaces nothing
+  ("plan (2).pdf"). To be opened it is copied to `$XDG_CACHE_HOME/my-mail/opened/<random>/` (directories 0700, the
+  file 0400) and given to the portal as a file handle. The copies go at the next start, after 24 h, and with the
+  account. Programs are never opened: by extension, and by their first bytes (ELF, `MZ`, `#!`, desktop entries,
+  Flatpak references) whatever their name says. A download may be 3 times the size named and 16 MiB more, then it ends.
+- **Seen** is told when the body is in sight, or 3 s after that where the user chose so (`mark_read`), for an unread message, once in a
+  showing. A text that is still loading was not seen, so passing over messages quickly marks only those that were there at once.
+- **Answers to invitations** wait 10 s (DESIGN §3.8) and are kept in the database, so they survive a restart and wait
+  for a connection; quitting sends them. That one is about to be sent is written before it is. When its outcome is not known (a
+  timeout, a crash in between), the calendar is asked and it is **never just sent again**: the organiser would get
+  two mails. When the calendar does not tell either, `AnswerProgress::Unknown` says so and the user can answer again.
+- **The card** is kept with the body, so it shows offline, then without what the calendar has at that time. Only a
+  meeting the calendar still calls cancelled is taken out of it.
+
+### 9.9 The agenda and notifications: commands and events
+
+Behind `Agenda`, `AgendaDetails`, `NextMeeting` and `Notifications` (§9.10): `Command::Agenda(AgendaCommand)`,
+`Event::Agenda(AgendaEvent)`, `Command::Notify(NotifyCommand)` and `Event::Notify(NotifyEvent)`, from
+`crates/core/src/agenda/` and `notify/` (`view.rs` in each). Each is a hub, a task beside the mail hub.
+
+**The bridge's side.** It writes the words and formats the times; it compares no time with now. It keeps an
+`EventKey` for each row.
+
+| Command | Meaning |
+| --- | --- |
+| `Query` | Everything again: `Agenda`, `Card`, and `Details` when some are open. |
+| `Show{shown}` | The agenda came on the screen or left it. While it is there `Now` comes every minute. |
+| `Refresh` | "Try again", "Sync now": every calendar is read now. It is also what asks for a locked keyring again. |
+| `OpenDetails{event}`, `CloseDetails` | Answered with `Details`, again whenever they change, or `DetailsGone`. |
+| `Join{event, window}`, `OpenInBrowser{event, window}` | Opens the link through the portal; `LinkFailed` gives it back to be copied, `DetailsGone` when there is no such event. |
+| `Notify`: `WindowActive{active}` | Whether my-mail's window is the active one. |
+| `Notify`: `Unsent{count}` | How many messages wait in the Outbox because they could not be sent. |
+
+| Event | Meaning |
+| --- | --- |
+| `Agenda` | `known` (`Loading`, `Current`, `AsOf{read_at, offline}`, `Unavailable{offline}`, `NoCalendar`), today and the days that have something, how many of today's rows have begun (the line at the present time is under them), today's count and the next meeting. `troubles` says which account is not in it, and why. |
+| `Card` | `Hidden`, `Meeting`, `AllDay`, `NothingElseToday` or `NothingToday{tomorrow}`, and how old it is. |
+| `Details`, `DetailsGone`, `Now`, `LinkFailed` | As above. A person's `answer` is `None` when the calendar does not tell it, which is not "No answer yet". |
+| `Notify`: `OpenMessage`, `OpenInbox`, `ShowOutbox` | A click, with the XDG activation token that brings the window to the front. |
+| `Notify`: `Act{action, account, message}` | "Archive" or "Mark as read", to be done as if in the list (§9.6), without the window. |
+
+The settings are `Settings::next_meeting`, `notifications` and `notification_content` (§9.10's `level`: `Everything` is
+`full`, `SenderOnly` is `sender`, `NewMailOnly` is `hidden`). The two switches are on at first.
+
+**The agenda's rules, with their reasons** (decided on 2026-12-22):
+
+- **Reading.** One `calendarView` for each account every 5 minutes, through the mailbox's one client, so Microsoft's
+  limit of 4 at a time holds; at once after waking, a clock that was set, a connection that is back, `Refresh`, and
+  a few seconds after mail about a meeting. After failures 1 minute, doubling to 30; as long as Microsoft asks if that is
+  more. It spans yesterday to two weeks ahead, so a week offline still has its 8 days. What was kept and does not reach
+  today is not shown at all, as an empty day would be a lie.
+- **Age.** "As of 08:30" is said offline, and when the last reading is 15 minutes old (three were missed).
+- **An account without a calendar**, or that may not read it, is asked again after an hour and spoils nothing for the others.
+- **Time.** The hub sleeps until the next moment at which something shown says something else; a property test holds it
+  to that. The alarm is a `timerfd` on the wall clock that the kernel cancels when the clock is set or the computer
+  wakes, so sleep never leaves "in 12 min" standing. One thread waits for it: Tokio takes such a descriptor only through
+  unsafe code. The time zone is read again at each of these wakes, and when the window comes to the front; no
+  freedesktop signal tells of it inside Flatpak.
+- **Days** begin where the user is, and have 23 or 25 hours when the clocks change. What lasts all day keeps its dates in
+  every zone. A meeting over several days is on each, among those of the whole day where it fills one.
+- **Left out:** cancelled (its mail says so) and declined ones. What is shown as free or "working elsewhere" is in the list,
+  overlaps with nothing and is never on the card. Private ones are shown in full with a mark: it is the user's own screen.
+  A meeting that two accounts have is there once, in the one that organises or accepted it.
+- **The card.** A meeting stays until it ends, so that "Join" does not go away while somebody is late; of several, the
+  one that began last. The one it overlaps with is named. Minutes are counted under an hour, begun ones as whole, also across midnight.
+- **Join** is offered only for `https` addresses of Teams, Zoom, Google Meet, Webex and GoTo Meeting, without user name
+  or port (`agenda/join.rs`), looked for in Exchange's own field, the place, and the first words. An invitation comes from
+  anybody and "Join" is pressed without looking; other links are in its mail, where §9.8's rules hold.
+- **Answers.** Exchange says "none" also where it only does not tell the guests. "No answer yet" is said for the user's own
+  meeting, and where another guest's answer is known.
+- **How a series repeats** is asked for when its details open, once a day at most, and kept while it is in the agenda.
+
+**The notifications' rules** (decided on 2026-12-22):
+
+- **What is told of:** new, unread, Focused mail in an Inbox, from somebody else, received since my-mail started (5 minutes for the
+  clocks), that did not come with a first load or a pass started over (`MessageChanges::in_full_pass`), was not moved
+  there, and is not coming into the list somebody looks at in the active window.
+- **Together:** what comes within 1.5 s (5 s at most) is one notification, whatever the folder and account. It is
+  looked at again before it is shown: a rule or a phone may have been quicker.
+- **Taken away** when all of its mail is read, moved or gone, wherever that was done, and when my-mail quits, as its buttons would do nothing then.
+- **The way:** inside Flatpak the portal (`org.freedesktop.portal.Notification`), outside the desktop's server
+  (`org.freedesktop.Notifications`); the other one where the first does not exist. Neither is no error. Text is escaped only for a
+  server that says it reads markup. Signals for numbers that are not ours are ignored, and the portal's ids are different in
+  each run, so a button left from yesterday never touches a message of today.
+- **A click** raises the window with the notification's XDG activation token: on Wayland as `XDG_ACTIVATION_TOKEN` before
+  `requestActivate()`; on X11 as `_NET_ACTIVE_WINDOW` with the click's time, which such a token has in it (`_TIME<n>`,
+  `app/src/raise.rs`), because window managers refuse a request older than what the user did last. The message
+  is selected and read at once, in "All inboxes" when that is open, else in its Inbox.
+  "Archive" and "Mark as read" do not raise anything.
+- **On the tests' screen only:** `AccountsConfig::notifications` is `None` unless it is the application's own (`system()`).
+
+### 9.10 The interface of the agenda, search and notifications (D1, M6)
+
+Written on 2026-12-22 from the approved board (D1Daily; DESIGN §3.15–§3.17), before the bridge. The
+stand-ins in `app/qml/tests/mock/` have exactly this, `tests/qml.rs` (`the_daily_contract_is_kept`)
+compares these tables with them and with the views that draw the rows, and `tst_Agenda`, `tst_NextMeeting`,
+`tst_Search` and `tst_SettingsNotifications` define the behaviour the bridge keeps. `Agenda`,
+`AgendaDetails`, `NextMeeting` and `Notifications` stand on the agenda's commands and events (`agenda::view`),
+`Search` and `SearchDates` on `my-mail-search`.
+
+Every sentence, date, time and countdown is written in Rust, in the user's clock, and is changed by the core
+when the time makes it another one ("in 12 min"): one `dataChanged` or one property, once a minute at most and
+only while it is seen. The interface has no clock. Titles, places, names and descriptions are what others
+wrote: untrusted, plain text, as in §9.5. Invokables given a row that does not exist do nothing.
+
+**`Agenda`** (`QAbstractListModel`): today and the next 7 days as one flat list.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `kind` | `QString` | `day` (a heading), `all-day`, `more` ("2 more", in place of the rest of more than three all-day events), `event`, `now` or `nothing` (a day without a meeting: only today has one). |
+| `title` | `QString` | The event, "Today", "Nothing today". An event whose title is private or empty has words of its own. |
+| `start`, `end` | `QString` | "10:00". The first all-day row of a day has "All day" as `start`, the others nothing; `now` has the time. |
+| `place` | `QString` | "Room 4", "Online · not answered yet"; under `nothing`, when the next meeting is. |
+| `online` | `bool` | Its mark is a camera instead of a pin. |
+| `overlap` | `QString` | "Overlaps with Supplier call", or empty. |
+| `past`, `joinable` | `bool` | It is over; "Join" is there: from 15 minutes before the start to the end, with a link that is safe to open. |
+| `current` | `bool` | The chosen one. |
+| `groupEnd` | `bool` | The last all-day row of its day. |
+| `spokenName` | `QString` | "Weekly stand-up, 10:00 to 10:15, online", "Now, 09:48". |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString` property | `rows`, or a page instead: `loading`, `offline`, `failed` or `none` (no account has a calendar). |
+| `dateText` | `QString` property | "Tuesday 15 December". |
+| `pageTitle`, `pageNote`, `pageAction`, `tryAgain()` | `QString` properties, invokable | The words of that page and its button, empty for none. |
+| `widestTime` | `QString` property | The longest `start` this clock can show ("00:00", "10:00 AM"), for the width of the column. |
+| `currentRow`, `selectRow(row)` | `int` property, invokable | -1 for none. `AgendaDetails` shows it. |
+| `nextRow(row, step)` | invokable, `int` | The next row that can be chosen (`event`, `all-day`, `more`), up (-1) or down (1); -1 for none. |
+| `isMore(row)`, `showMore(row)` | invokables | `showMore` puts the folded all-day events in the place of the row. |
+| `join(row)` | invokable | |
+| `setShown(shown)` | invokable | Somebody sees it: the core tells the time (`AgendaCommand::Show`). |
+| `revealRequested(row)` | signal | The row goes a third from the top: the present time when the agenda opens and on "Today", the meeting when the card opened it. |
+| `announcement(text)` | signal | For screen readers. |
+
+**`AgendaDetails`** (`QObject`): the chosen event.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString` property | `none`, `event` or `gone` (it was cancelled or deleted while it was shown). |
+| `title`, `whenText`, `placeText`, `repeatsText` | `QString` properties | "Today, 10:00–10:15 · in 12 min", "Online, Microsoft Teams", "Every weekday". An empty line is not shown. |
+| `online` | `bool` property | As in `Agenda`. |
+| `joinable`, `join()`, `copyLink()` | `bool` property, invokables | There is a link that is safe to open, whatever the time. |
+| `peopleText` | `QString` property | "Mara Lindqvist invited 4 people"; empty when nobody was invited. |
+| `people` | `QAbstractListModel` property | Roles `name`, `initials`, `answer` (`organiser`, `accepted`, `tentative`, `declined`, `none`, or empty), `answerText`, `spokenName`: strings. At most 100, then a row "14 more" without the rest. |
+| `preview` | `QString` property | The first words of the description. |
+| `canMailEveryone`, `mailEveryone()` | `bool` property, invokable | A new mail to all of them but the user. |
+| `canOpenInBrowser`, `openInBrowser()` | `bool` property, invokable | |
+| `replaced()` | signal | Another event is shown: it starts at its top. |
+| `announcement(text)` | signal | For screen readers. |
+
+**`NextMeeting`** (`QObject`): the card under the folders.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString` property | `hidden` (no calendar, turned off, or nothing known), `meeting`, or `line` (only `headline`). |
+| `headline`, `title`, `detail` | `QString` properties | "Next · in 12 min", "Weekly stand-up", "10:00–10:15 · Online". |
+| `overlap`, `ageText` | `QString` properties | "Supplier call overlaps"; "As of 08:30, you're offline". |
+| `joinable`, `join()` | `bool` property, invokable | As in `Agenda`. |
+| `spokenName` | `QString` property | |
+| `open()`, `openToday()` | invokables | Show the agenda (§9.3's `show-calendar`) at the meeting, chosen, and at the present time. |
+
+**`Notifications`** (`QObject`): Settings → Notifications.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `showNotifications`, `setShowNotifications(show)` | `bool` property, invokable | `Settings::notifications`. |
+| `level`, `setLevel(level)` | `QString` property, invokable | `full`, `sender` or `hidden`; kept while there are no notifications. |
+| `showNextMeeting`, `setShowNextMeeting(show)` | `bool` property, invokable | `Settings::next_meeting`; without it `NextMeeting.state` is `hidden`. |
+
+**`Search`** (`QAbstractListModel`): the results, people first. It is a window onto what was found, as
+`Messages` is (§9.3): the count is all of them, and a row that was not read yet has `loaded` false. Its
+rows change as ranges: those of the last search stay until the next one's are there.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `loaded` | `bool` | |
+| `kind` | `QString` | `person` or `message`. |
+| `heading` | `QString` | What stands over the row ("People", "Messages", "On the server · 12"), or empty. |
+| `sender`, `senderMarks`, `initials` | `QString` | The name. Marks are what matched: `start+length` pairs in UTF-16 units, as in §9.6 (`Highlighter`). |
+| `address`, `addressMarks`, `action` | `QString` | Of a person; `action` is "Mail from Mara". |
+| `when` | `QString` | "9 Dec · Projects". |
+| `subject`, `subjectMarks`, `preview`, `previewMarks` | `QString` | `preview` is the part of the text that matched (`Highlighter::snippet`). |
+| `unread`, `draft`, `importance`, `invitation`, `attachments`, `flagged`, `conversationCount` | `bool`, `int` | As in `Messages`. |
+| `selected` | `bool` | |
+| `spokenName` | `QString` | |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `text`, `setText(text)` | `QString` property, invokable | What is searched for. The view calls it 150 ms after the last key and on Enter; empty shows the folder again. A search answers with the latest text only. |
+| `active`, `close()` | `bool` property, invokable | The results stand in the list's place. Closing brings back the folder and the message that were open. A search goes to `recents` when a result is opened or it is closed with results. |
+| `state` | `QString` property | `rows` or `empty`. The results before stay until the next are there, so nothing flickers. |
+| `title`, `countText` | `QString` properties | "Results for “budget”", "5"; without words, only filters: "Results". |
+| `emptyTitle`, `emptyNote`, `footText` | `QString` properties | What was found, and what was searched ("Searched the mail on this computer, back to 15 September."). |
+| `serverText`, `searchServer()` | `QString` property, invokable | "Search on the server" or "Try again", empty when there is nothing to do: offline, searching, done. |
+| `bestFirst`, `setBestFirst(best)` | `bool` property, invokable | Newest first otherwise. |
+| `currentRow`, `selectRow(row)` | `int` property, invokable | Choosing a message shows it in the reading pane; choosing a person does nothing else. |
+| `showRows(first, last)` | invokable | What is on screen, as in `Messages`. |
+| `mailFrom(row)` | invokable | "Mail from Mara": sets the `from` filter in place of the words. |
+| `filterIds`, `filterTexts`, `filtersSet` | `QStringList` properties | `from`, `date`, `folder`, `unread`, `flagged`, `files`; "Date" or "Last 30 days"; those that are set, also by typing (`Query::items`). |
+| `openFilter(id)`, `choiceTexts`, `choiceNotes`, `chooseFilter(id, index)` | invokable, `QStringList` properties, invokable | The choices of `from` (people in the results, at most 8), `date` and `folder`. |
+| `setFilter(id)`, `clearFilter(id)` | invokables | `setFilter` for those without choices. |
+| `recents`, `useRecent(index)`, `removeRecent(index)`, `clearRecents()` | `QStringList` property, invokables | Newest first, at most 8, kept on this computer only. |
+| `marksOf(field, text)`, `marking` | invokable, `int` property | The marks of an open message's `subject` or `body` as it is shown; `marking` changes when they are to be asked for again. Empty without a search. |
+| `revealRequested(row)` | signal | The core moved to this row; -1: another search, from the top. |
+| `announcement(text)` | signal | "5 results for budget". |
+
+**`SearchDates`** (`QObject`): "Between two dates…". It has `TimeChoices`' month (§9.6), where only today and
+the days before it can be chosen.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `monthTitle`, `weekdays`, `days`, `date`, `dateSpoken`, `canGoBack`, `canGoForward`, `stepMonth(step)`, `chooseDate(date)`, `moveDate(days)`, `moveInWeek(toEnd)`, `moveMonth(step)` | as in `TimeChoices` | |
+| `open()` | invokable | Starts with the dates that are set, or with today. |
+| `end`, `setEnd(end)` | `QString` property, invokable | `first` or `last`: the day that is being chosen. Choosing the first goes on to the last; two in the wrong order are exchanged. |
+| `firstText`, `lastText` | `QString` properties | "From", "From 3 Dec". |
+| `takeDay()` | invokable | Enter in the month: chooses `date`, and with the last day confirms. |
+| `ready`, `confirm()`, `finished()` | `bool` property, invokable, signal | Both are chosen; sets the `date` filter, then `finished`. |
+
+**Behind `Search`**: `Command::Search(SearchCommand)` and `Event::Search(SearchEvent)`, from
+`crates/core/src/search/` (`view.rs`). A hub, a task beside the mail hub, holds one search. The text is the only truth:
+filters are read from it and written into it.
+
+| Command | Meaning |
+| --- | --- |
+| `Search(SearchRequest)` | `id` (higher each time), `text`, `order` (`Newest`, `Best`), `date_order` and `week_start` (the user's locale). Stops the search before, of which nothing more is told. Answered with `Results`, again whenever they change. |
+| `RequestRows{search, first, count}` | At most 200. Answered with `Rows`, again when what one of them shows changes. It may be sent before the results are there. |
+| `SearchServer{search}` | "Search on the server" and "Try again": only the accounts that have not answered. |
+| `Open{search, result}` | Answered with `Opened{message}`, for §9.8's `Open`, or `OpenFailed`. A message only the server has is fetched and stored first. |
+| `RequestChoices{search, of}` | `From` (8) or `Folder` (20), of the results without that filter. |
+| `Close{search}` | |
+| `QueryRecents`, `ForgetRecent(text)`, `ClearRecents` | Answered with `Recents`, which also comes when a search was opened from or closed with results. |
+
+| Event | Meaning |
+| --- | --- |
+| `Results(SearchResults)` | `here` rows of this computer (`more_here`: at least so many), then `on_server` rows; `people`; `back_to` for "back to 15 September"; `waiting`: messages not in the index yet; `server`: `Ready`, `Offline`, `Searching`, `Done{cut, failed}` or `Unavailable` (only `is:unread`, which the server cannot be asked). Another `revision` means other rows. |
+| `Rows{search, revision, first, rows}` | `Stored(FoundMessage)` or `OnServer(ServerMessage)`; `ResultRow::key` is what `Open` takes. |
+| `Opened`, `OpenFailed`, `Choices`, `Recents`, `Failed` | |
+
+- **Without the hub**, on the interface's thread: `filters_set`, `set_filter`, `clear_filter`, `mail_from` for the pills,
+  `SearchMarks` for `marksOf`, `utf16_marks` for a row's `Snippet::matches`.
+- **Folders of the same name** in several accounts: `FilterValue::Folder{account}` adds `account:"…"`.
+- **`Search` changes its rows as ranges**, never by a reset. The rows of the last search stay until those of the next are
+  there, and `active` waits for the first ones too, so nothing flickers while one types. Answers with an older `SearchId` are dropped.
+- **A filter without a value** ("from:") searches for nothing yet: `searches_for_anything` says so, and the folder is shown.
+- **What is read** while results are shown is the chosen result, and actions are for it; the list keeps its own selection, which is read
+  again when the search ends (`hub::read_instead`, `give_reading_back`). A result only the server has empties the pane until it is fetched:
+  what was read before must not be taken for it.
+- **When nothing was found** the page has no foot, so what is so about the server ("You're offline, …") is its note.
+- **"Between two dates…"** is `after:` the first day and `before:` the day after the last.
+- **How far back:** the later of the oldest message in the index and the start of the months that texts are kept.
+- **A message found on both sides** stands once. One that is here but matches only by a text the server has stands with
+  the server's, as the stored message it is.
+- **A refused sign-in** is told to the account (§5), whose row then says so, besides standing in `failed`.
+
+**Marks in the subject and in plain text**: `ReadingPane.search` hands `marksOf` to `MarkBands`, under the two `TextEdit`s.
+
+**Marks in a message with HTML** (a proposal, not built; the view is `MailBodyView`, §7.2). `body.find(SearchMarks::in_page(), false)`
+once the page is shown, and `find("", false)` when the search ends: Chromium's own search (`findText`) marks every
+place. Nothing is put into the page, JavaScript stays off, and what others wrote is never touched. It takes one text, so of
+several words the longest is marked; it marks inside words too, and in the engine's colours instead of `selection`.
+Marking all words in our colour would need the sanitiser to write `<mark>` elements around them; that changes the
+code that keeps mail safe for the sake of a colour, so it waits until the owner misses it. *Not tried yet with a real page.*
+
+### 9.11 Settings, automatic replies, mail links, windows and crashes: commands and events (M7)
+
+Written on 2026-12-22 from the approved boards (M7Settings, M7OutOfOffice, M7Leftovers), before the code. As in §9.8:
+the bridge writes the words and formats the times; it judges no link and compares no time with now.
+
+**Settings.** `Command::ChangeSetting(SettingChange)`, `Event::Settings(Settings)`, kept in the settings file. New values, each
+with a `SettingChange` of the same name:
+
+| `Settings::` | Values (the first is the default) |
+| --- | --- |
+| `theme` | `ThemePreference::{System, Light, Dark}`. `--theme` and `MY_MAIL_THEME` win for that run. |
+| `accent` | `AccentPreference::{System, Colour(AccentColour)}`; `AccentColour::ALL` has the ten, each with `name()` and `base()`. |
+| `text_size` | Percent, 90 to 150 in steps of 10; 100. |
+| `motion` | `MotionPreference::{System, Reduced, Full}` |
+| `desktop_title_bar` | `false` |
+| `mark_read` | `MarkRead::{OnOpen, AfterThreeSeconds, Never}` |
+| `after_removing` | `AfterRemoving::{Next, Previous, Nothing}`: after archive, delete and move. |
+| `keep_offline` | `KeepOffline::{ThreeMonths, OneMonth, OneYear, Everything}`, for all accounts. |
+
+`Appearance` (`Event::Appearance`, `Core::appearance`) is what comes out of these and the desktop, and changes at once:
+`dark`, `high_contrast`, `reduce_motion`, and `accent: AccentTokens { accent, accent_on, accent_hover, selection }` (`Rgb`, `to_string()` is
+`#rrggbb`) by DESIGN §2.3. `SortBy::Size` is gone.
+
+**Focused and Other**: `MailCommand::QueryFocused`, `SetFocused { account, on }`; `MailEvent::Focused(Vec<(AccountId, bool)>)`, every
+account in order. Without it all of an account's mail counts as Focused: its Inbox has no tabs, and in All inboxes, which has tabs while one
+account does, its mail is under Focused.
+
+**Allowed senders**: `ReadingCommand::QueryAllowedSenders`, `BlockSender { address }` (in every account), `UndoBlockSender { address }`;
+`ReadingEvent::AllowedSenders(Vec<AllowedSender>)`: `name` (as in the message it was allowed from; may be empty), `address`, `allowed_at`; the newest first.
+
+**Mail on this computer** (`Command::Storage`, `Event::Storage`, `crates/core/src/storage/`):
+
+| Command | Event |
+| --- | --- |
+| `Query` (the page opened) | `Space { accounts: Vec<(AccountId, u64)>, free: Option<u64>, nearly_full }`, again when it changed while the page is open |
+| `Close` (the page closed) | |
+| `FreeUp` | `Freed { bytes }`, then `Space`; `FreeUpFailed` |
+
+**Automatic replies** (`Command::Replies(RepliesCommand)`, `Event::Replies(RepliesEvent)`, `crates/core/src/replies/`):
+
+| Command | Meaning |
+| --- | --- |
+| `Query` | `On` again. |
+| `Open { account }`, `Close` | The page shows this account. It is read now. Answered with `Page`, again whenever something of it changes. |
+| `Edit { account, form }` | The form as it is now, after every change. It is kept, also over a restart, until it is saved or discarded. |
+| `Discard { account }` | Back to what Microsoft has. |
+| `Save { account }` | "Turn on", "Save changes", and "Off". What cannot be sent is said in `Page::mistake` and nothing is sent. |
+| `TryAgain { account }` | Reads again, or saves again when that failed. |
+| `TurnOff { account }`, `UndoTurnOff { account }` | The reminder's button and its toast. |
+| `FindZone { text }` | `Zones`: at most 20. Without a text this computer's and the mailbox's. |
+| `OpenOutlook { account, window }` | Outlook on the web's page for it, in the browser. |
+
+| Event | Meaning |
+| --- | --- |
+| `Page(RepliesPage)` | `account`; `state`: `Loading`, `Current`, `AsOf { read_at }` (offline: shown, not changeable), `Unavailable(Problem)` (never a form), `NotAllowed`; `form: Option<RepliesForm>`; `on: RepliesOn` what is true at Microsoft now: `Off`, `On { since: Option }`, `Scheduled { from, until }`, `OnUntil { until }`; `changed` (not saved); `saving`; `revision`; `problem: Option<Problem>` of the last save; `mistake`: `EndBeforeStart`, `Over`; `one_text` (a personal account); `outside_refused`. |
+| `On(Vec<ReminderOf>)` | The accounts whose replies go out now, with `until`. It comes at start, on every change and when a time is over. Empty: no bar. |
+| `TurnedOff { account }`, `TurnOffFailed { account, problem }`, `UndoFailed { account, problem }` | The toast with Undo; the bar that stays; Undo did not reach Microsoft and they are still off. |
+| `Zones(Vec<Zone>)` | `id`, `city`, `offset_minutes` at the form's start, `is_computers`, `is_mailboxes`. |
+| `LinkFailed { url }` | Outlook on the web did not open. |
+
+`RepliesForm`: `mode` (`Off`, `On`, `Between`), `from` and `until` (`LocalMinute { year, month, day, hour, minute }`), `zone` (IANA), `outside`
+(`Anyone`, `Contacts`, `Nobody`), `organisation` and `everyone_else` (the editor's HTML: safe to load, and taken as the editor gives it).
+A form that comes back as `Page` after an `Edit` repeats what was edited: load a text into the editor only when `form` is of
+another account, or after `Discard` (`revision` is another number then).
+
+**The application** (`Command::App(AppCommand)`, `Event::App(AppEvent)`, `crates/core/src/app/`):
+
+| Command | Meaning |
+| --- | --- |
+| `Ready` | The interface can take events. Send it once, before the first window is shown. Answered with `Started`, then the links that wait. |
+| `WindowsOpen { drafts, messages }` | All drafts and messages that have a window now, whenever that changes. They come back after a crash. |
+| `TryMailLink { window }` | "Try a mail link": the desktop is asked to open one, as a browser would. When it chooses my-mail, `Write` comes; `TryMailLinkFailed` when it cannot be asked. |
+| `MailLinksAnswered` | "Show me how" or × in the bar. It never comes again. |
+| `ShortcutUsed(TaughtKey)`, `GotIt` | The five keys of the first days. |
+| `QueryDetails { qt, window_system }` | `Details(String)`: the text of "Copy details". |
+
+| Event | Meaning |
+| --- | --- |
+| `Started(Started)` | `only_writing`: my-mail was started by a mail link and only that window opens (the main one when there is no account yet). `stopped: Option<Stopped>`: the last run ended unexpectedly: `at` (without a signal, when it was last known to run), `signal` ("SIGSEGV"; none for a power cut, a kill or a session that ended without a word), and the `drafts` and `messages` that were open. `teach_keys`. |
+| `Write { link: MailLink, activation }` | Open the writing window: `to`, `cc`, `bcc` (`Recipient`), `subject`, `body` (plain text), `wanted_file`. `activation` is the XDG token to raise it with. It comes only when there is an account; until then `LinkWaits { to }`. |
+| `BadLink { activation }` | The link could not be read. The main window comes to the front; nothing else. |
+| `Raise { activation }` | my-mail was started a second time. |
+| `AskAboutMailLinks`, `KeysLearned` | The bar appears; the lesson goes. |
+
+`my_mail_core::licences()` gives `&'static [Licence]`: `name`, `version` (empty where the build does not know it), `licence` (an SPDX expression, or "Public domain"), `text`.
+my-mail itself is the first, then what is not a Rust package, then the packages by name.
+
+**Reading** (§9.8), new: `OpenWindow { pane, target }` shows a message beside the pane, as many as wanted, each with its own
+`PaneId` until `CloseWindow { pane }`. `Open` and `Close` are the pane's alone. Everything else already names its pane or message.
+From ten messages on `Shown` has only the ones that are seen, and `folded: Vec<Folded>` for the rest, usually one: `position` (the row it stands
+before, newest first), `count`, `from`, `until`, `not_here`. More than one comes when an unread message stands between read ones. `ShowMore { pane, position }`
+unfolds up to 100 of one, the newest. `total`, `unread`, `people` (up to three, without the user) and `more_people` are of the whole conversation. The order on the screen is the bridge's.
+
+**The rules, with their reasons** (decided on 2026-12-22):
+
+- **Read** is when the text is in sight, not while it loads: a message nobody saw is not read. `mark_read` changes when it is asked
+  the next time, not what is on its way.
+- **Kept text and files.** There is no other limit: a size limit nobody is told of would make "Everything" a lie. "Newer mail opens without a connection" is
+  kept by a quiet task per account: online, on a connection that is not metered, one message at a time, the newest first, after everything somebody waits for, and not while
+  less than 2 GiB are free (then `nearly_full` is set). It skips Junk and Deleted Items. A shorter time removes at once. `FreeUp` removes
+  everything; only mail that comes later is fetched ahead until a time is chosen again, or the button would undo itself. When the disk is full, mail is still shown
+  and only not kept.
+- **Automatic replies** are read at start, every 30 minutes, when the connection is back and when the page opens: Graph tells of no change.
+  Times are sent as UTC moments, computed with this computer's zone rules, because Microsoft knows zones by Windows' names; the zone that was
+  chosen is kept here and shown again. The mailbox's own zone comes through CLDR's table. Turning off asks nothing; what it had is kept, so Undo gives back
+  the same dates and texts, or without an end when the time is over meanwhile. The outside text is kept when nobody outside gets it. "Not allowed outside" is
+  what Microsoft stored after a save, compared with what was asked.
+- **Mail links** (RFC 6068) come from any web page. Taken: `to`, `cc`, `bcc`, `subject`, `body`. Refused and said: `attach` and `attachment`. Everything else is
+  ignored without a word, as the RFC asks for unsafe headers. At most 64 KiB and 100 recipients; control characters are removed, addresses that are none are left out.
+  The link chooses no account and sends nothing. The parser has property tests and a fuzz target.
+- **One my-mail.** The running one owns `io.github.dogusp.MyMail` on the session bus and serves `org.freedesktop.Application`
+  (Desktop Entry Specification, D-Bus activation). A second start hands over its link and its activation token and ends with success, before the database is opened.
+  `DBusActivatable` is not set: a start by the desktop then has its link as an argument (`Exec=my-mail %u`) before the first window, which is how `only_writing` is known. Without a bus
+  every start is its own, as before.
+- **After a crash.** While it runs, my-mail holds a lock and a note (`$XDG_STATE_HOME/my-mail/`, readable by the user alone) with the ids of what is open and
+  nothing else. A note without an end is a crash or a power cut. A signal handler writes the number and the time, and lets the signal go on, so the
+  system's own report is made as before. Nothing is sent anywhere.
+- **Starting twice** ends with `CoreError::HandedOver`, which the application takes for success; `NotAnswering` when the running one owns the name
+  and does not answer within its time: opening the same database beside it would be worse.
+- **Links in a message** that are `mailto:` open the writing window (`Write`) and not the desktop. Files that are kept open without a connection.
+- **"Copy details"** has versions, Flatpak or not, Qt, Wayland or X11, the theme and text size, the desktop's name, how many accounts of which kind,
+  and the last problem. Never an address, a name, a folder or a path.
+- **Licences** come from what was really linked: `crates/core/build.rs` asks Cargo for the packages of this build and reads the licence files they
+  ship; where a package may be used under MIT alone, that text is shown. One without a text stops the build, so none is forgotten. What Cargo does not know (Qt,
+  Qt WebEngine, SQLite, the fonts, CLDR) is listed by hand in `src/licences.rs`, its texts in `crates/core/licences/`.
+
+### 9.12 Writing and sending: commands and events (M5)
+
+`Command::Writing(WritingCommand)` and `Event::Writing(WritingEvent)`, all in `my_mail_core::writing`. The bridge of §9.7
+stands on them; every field is documented there in Rust. A mail that is open has a `ComposeId`, a number the interface takes anew for each
+opening, so that what is said late of an earlier one is ignored. What is kept of it has a `DraftId`, which stays: toasts, the
+outbox and the note for a crash (§9.11) use that one.
+
+**A mail.** `Open` with what to write (`Start`: new, filled in from a mail link, an answer, a message in Drafts, a draft of this computer)
+is answered by `Opened(Content)` with the texts for the three editors, then `State` and the pictures; or by `NotOpened`, or by `Raise` when it is open already.
+
+| Command | |
+| --- | --- |
+| `Edited`, `Content { body, signature, quote }` | `Edited` with every change of the user's. `Content` when `ContentWanted` asks for it, and before `Send`, `Save`, `Close`, `Discard` and quitting. `signature` and `quote` are `None` unless the user changed them. |
+| `SetSubject`, `SetAccount`, `SetSignature`, `RemoveQuote` | A new signature comes back as `SignatureReplaced`; it follows the account until the user chose one. |
+| `AddRecipients { field, text }`, `RemoveRecipient`, `ReplyToSenderOnly` | `split_recipients` tells what of the typed or pasted text is ended (by a separator, or by the bracket after an address) and what is still being typed. An entry as text is what `takeBack` gives. |
+| `Suggest` | Answered by `Suggestions`, with the bytes that matched. |
+| `AttachFiles`, `AttachPicture`, `PictureAsFile`, `RemoveFile`, `TryFileAgain` | Pictures for the text come back as `Picture { place: true }`. |
+| `Send { anyway }` | `Closed(Sending)`, or `Blocked` with what has to be put right, or `Asked` (a file or a subject may be missing). While files are still being copied it waits for them. |
+| `Save`, `Close { lose }`, `Discard`, `UndoDiscard` | `Closed` says what became of it; `CannotKeep` that it can be kept nowhere, and then only `lose` closes it. |
+
+`State(DraftState)` is everything but the texts, sent whole whenever some of it changed: the people, the files with their progress, and
+`SaveState`: nothing, saving, saved, on this computer only (offline), a warning (Microsoft did not take it), an error (this computer did not) or
+too long. `Mention` has the words that speak of a file.
+
+**The outbox.** `Outbox` has every message, those that need the user first (`needs_you`: unsure, failed, sign-in), sent whole when it changed.
+`TakeBack` (Undo, "Open draft"), `Look`, `SendAgain`, `WasSent`, `SendWithoutFiles`, `DeleteUnsent` are the buttons; `QueryOutboxText`
+gives the text. `Notice` is what toasts say: `Sending { left }` each second, `WaitsForFiles`, `WaitsForConnection`, `Sent`, `Failed`, `Unsure`, `TooLate`
+and `ChangedElsewhere`. The number that needs the user goes to the notifications by itself (§9.9).
+
+**Signatures.** `QuerySignatures`, then `Signatures` after each change; `Add`, `Rename`, `Change`, `Remove` (with `UndoRemoveSignature`), `Choose` and
+`AttachSignaturePicture`. The undo time is the setting `SettingChange::UndoSend`.
+
+**Pictures in the editors** are named by `picture_name` (`image://compose/part/<Content-ID>`, or `…/remote/<address>` for one from the web, which is not fetched).
+The core reads only such names back; any other picture in the editor's HTML is left out.
+
+In §9.7 only the form of these names changed; everything else there is served as it was written.
+
+### 9.13 The interface of Settings, automatic replies and what is around them (M7)
+
+Written on 2026-12-22 from the approved boards (M7Settings, M7OutOfOffice, M7Leftovers; DESIGN §3.18–§3.26), before
+the bridge. The stand-ins in `app/qml/tests/mock/` have exactly this, `tests/qml.rs` (`the_m7_contract_is_kept`) compares
+these tables with them and with the views that draw the rows, and `tst_SettingsPages`, `tst_SettingsAbout`,
+`tst_SettingsReplies`, `tst_Notices` and `tst_MessageWindow` define the behaviour the bridge keeps. The commands and events
+behind it are in §9.11.
+
+Every sentence, date, time and size is written in Rust. A setting applies at once and its property changes when the core
+has taken it; there is no Save except for automatic replies, which other people see. Lists of choices are fixed in the
+views (they are the board's words), and an index is a place in them. Names, addresses and what a link asked for are
+untrusted, plain text. Invokables given a row or a place that does not exist do nothing.
+
+**`Preferences`** (`QObject`): Settings → Appearance and Mail.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `theme`, `setTheme(index)`, `themeNote` | `int` property, invokable, `QString` property | System, Light, Dark. The note says what "System" gives now. |
+| `accentNames`, `accentColours`, `accent`, `setAccent(index)`, `accentNote` | `QStringList` properties, `int` property, invokable, `QString` property | "System" and the ten of DESIGN §2.3, each with its base colour (`#rrggbb`; empty for the desktop's). |
+| `density`, `setDensity(index)` | `int` property, invokable | Comfortable, Compact. The same setting as in Sort and view. |
+| `textSizeText`, `canTextShrink`, `canTextGrow`, `stepTextSize(step)` | `QString` and `bool` properties, invokable | "100%", in steps of 10 from 90 to 150. |
+| `motion`, `setMotion(index)` | `int` property, invokable | As the desktop, Reduced, Full. |
+| `desktopTitleBar`, `setDesktopTitleBar(on)` | `bool` property, invokable | |
+| `conversations`, `setConversations(on)`, `previews`, `setPreviews(on)` | `bool` properties, invokables | The same settings as in Sort and view. |
+| `markRead`, `setMarkRead(index)` | `int` property, invokable | When it is opened, after 3 seconds, never by itself. |
+| `afterMove`, `setAfterMove(index)` | `int` property, invokable | The next message, the one before, the list. |
+| `focusedAccounts`, `focusedAddresses`, `focusedOn`, `focusedWaiting`, `setFocused(account, on)` | lists, one entry for each account that can have it, invokable | `focusedWaiting` is why it cannot be changed now ("Needs a connection"), else empty. |
+| `sendersText` | `QString` property | "3 people or addresses". |
+| `keepFor`, `setKeepFor(index)` | `int` property, invokable | 1 month, 3 months, 1 year, everything. |
+| `spaceText`, `spaceWarning`, `canFreeSpace`, `freeSpace()` | `QString` properties, `bool` property, invokable | What each account takes and what is free; the warning when little is left. |
+
+**`PictureSenders`** (`QAbstractListModel`): the senders whose pictures are always shown.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `initials`, `address` | `QString` | The name may be empty. |
+| `whenText` | `QString` | "Allowed on 3 December". |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString` property | `none`, `rows` or `not-found`. |
+| `emptyText` | `QString` property | The words in place of the rows. |
+| `canSearch`, `search(text)` | `bool` property, invokable | There are enough of them to need it. |
+| `removeRow(row)` | invokable | At once; the toast has Undo. |
+
+**`Shortcuts`** (`QObject`): every command with its keys, for the sheet (`?`) and for Settings → Keyboard.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `groups` | list of objects | `title`, `column` (0–2, in the sheet) and `rows`: `name`, `keys`, `marks` (the letters found, "2+4", as in the palette) and `note` ("also: mark", when another word of the command was found). |
+| `search(text)`, `emptyText`, `countText` | invokable, `QString` properties | Names, other words and keys are searched. "No shortcut matches …"; "3 shortcuts", empty without a search. |
+| `paletteKeys` | `QString` property | The palette's key, for the sentence that leads to it. |
+
+**`About`** (`QObject`): Settings → About.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `versionText`, `sourceText`, `madeWithText` | `QString` properties | "Version 1.0.0 · Flatpak from Flathub"; the address without "https://"; "Qt, SQLite, Ubuntu Sans and 214 Rust libraries". |
+| `copyDetails()` | invokable | `AppCommand::QueryDetails`, onto the clipboard, and the toast. |
+| `openSource()`, `openReport()` | invokables | In the browser; the report carries nothing but the empty form. |
+
+**`Licences`** (`QAbstractListModel`): my-mail's own licence and those of what it is made with.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `licence` | `QString` | "Qt", "LGPL 3". |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `currentRow`, `selectRow(row)`, `text` | `int` property, invokable, `QString` property | The one whose text is shown. |
+| `show(own)` | invokable | Before the page opens: my-mail's own licence, or the list from its top. |
+
+**`Replies`** (`QObject`): Settings → Automatic replies, for one account at a time.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `accountTitles`, `accountsOn`, `account`, `selectAccount(index)` | lists, `int` property, invokable | The accounts that can have them; `accountsOn` draws the dot. With one there are no tabs. |
+| `open()`, `close()` | invokables | The page is seen; it is not any more. |
+| `state` | `QString` property | `form`; `fixed`, the form that cannot be changed now (offline); or a page instead, never a form that may be wrong: `loading`, `failed`, `not-allowed`. |
+| `pageTitle`, `pageNote`, `pageAction` | `QString` properties | The words of that page and its button, empty for none. |
+| `notice`, `noticeKind`, `noticeAction` | `QString` properties | The bar over the form; the kind is `info`, `offline`, `warning` or `error`. |
+| `act()` | invokable | The page's button or the bar's: whichever is there. |
+| `mode`, `setMode(index)`, `modeNote` | `int` property, invokable, `QString` property | Off, On, Between two dates. |
+| `fromDay`, `fromTime`, `untilDay`, `untilTime`, `zoneText`, `dateProblem` | `QString` properties | As written on the buttons, and what is wrong with them. |
+| `day`, `times`, `zones` | objects | `RepliesDay`, `RepliesTimes`, `RepliesZones`. |
+| `textNames`, `text`, `selectText(index)` | `QStringList` property, `int` property, invokable | Whose text is edited: one name for a personal account. |
+| `html`, `setHtml(text)`, `contentReplaced()` | `QString` property, invokable, signal | The text. The editor loads it when `contentReplaced` says so and never after its own change. |
+| `audience`, `setAudience(index)`, `unheardText` | `int` property, invokable, `QString` property | Anyone, only contacts, nobody; the sentence in place of the text when nobody gets it. |
+| `canCopyOther`, `copyOther()` | `bool` property, invokable | The organisation's text for everyone else. |
+| `saveText`, `canSave`, `save()`, `saving` | `QString` and `bool` properties, invokable | "Turn on" or "Save changes"; empty when there is nothing to save. "Off" is saved at once by `setMode(0)`, as the reminder's "Turn off" is. |
+| `canDiscard`, `discard()` | `bool` property, invokable | |
+| `footText`, `footKind` | `QString` properties | The line at the foot, with a check (`on`), an `info` mark (`note`) or none. |
+| `datesRefused()` | signal | `save` found the dates wrong: the focus goes to them. |
+| `announcement(text)` | signal | Saved, turned off, refused. |
+
+**`RepliesDay`** (`QObject`): the month under a date. It is `TimeChoices`' month (§9.6), where the days before today cannot be
+chosen.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `monthTitle`, `weekdays`, `days`, `date`, `dateSpoken`, `canGoBack`, `canGoForward`, `stepMonth(step)`, `chooseDate(date)`, `moveDate(days)`, `moveInWeek(toEnd)`, `moveMonth(step)` | as in `TimeChoices` | |
+| `open(end)` | invokable | `from` or `until`. |
+| `takeDay()`, `finished()` | invokable, signal | Enter; a day was taken. |
+
+**`RepliesTimes`** (`QAbstractListModel`): the half hours of a day, and any other time that is typed.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `time` | `QString` | "17:00", in the user's clock. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `open(end)` | invokable | `from` or `until`. |
+| `value`, `type(text)`, `problem` | `QString` property, invokable, `QString` property | What is in the field, and what is wrong with it. |
+| `markedRow`, `markedText`, `moveMark(step)` | `int` and `QString` properties, invokable | The marked one; the field keeps the focus. |
+| `choose(row)`, `take()`, `finished()` | invokables, signal | A row, or Enter in the field. |
+
+**`RepliesZones`** (`QAbstractListModel`): the time zones that match.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `heading`, `separated` | `QString`, `bool` | A heading above this row, a line above it. |
+| `city`, `marks`, `note` | `QString` | "Lisbon", the letters found, "UTC+0 · one hour earlier". |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `open()`, `search(text)`, `emptyText` | invokables, `QString` property | It starts with this computer's and the mailbox's. |
+| `markedRow`, `markedText`, `moveMark(step)` | `int` and `QString` properties, invokable | |
+| `choose(row)`, `finished()` | invokable, signal | |
+
+**`Notices`** (`QObject`): what the main window reminds of. `ListNotices` draws the bars over the list, `MailLinkDialog`
+"Show me how", `MailLinkWaiting` the line on the first start, `ReadingFirstDays` the five keys.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `repliesText`, `repliesAction`, `actOnReplies()` | `QString` properties, invokable | "Automatic replies on until Thu 08:00" and "Turn off"; with several accounts "Automatic replies are on in Work and Personal." and "Show". Empty: no bar. |
+| `showReplies()`, `repliesPageRequested()` | invokable, signal | The words, and "Show": the core chooses the account and the window opens Settings there. |
+| `askMailLinks`, `answerMailLinks()` | `bool` property, invokable | The question; "Show me how" and × both answer it for good. |
+| `linkCommand`, `copyLinkCommand()`, `tryMailLink()` | `QString` property, invokables | |
+| `waitingText` | `QString` property | "Your message to … opens when an account is added.", empty when no link waits. |
+| `teachKeys`, `taughtKeys`, `gotIt()` | `bool` property, list of `name` and `keys`, invokable | |
+
+**`DraftNotes`** (`QObject`, one for each draft): what its writing window says over the text (`ComposeRecovery`).
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `recoveredText`, `dismissRecovered()` | `QString` property, invokable | After a crash. It also goes when typing goes on. |
+| `otherVersionText`, `showOtherVersion()`, `keepThisVersion()` | `QString` property, invokables | Changed on another device too. It stays until one is chosen. |
+| `linkText`, `dismissLink()` | `QString` property, invokable | The link wanted to attach a file. |
+
+**`OpenMessages`** (`QAbstractListModel`): the messages with a window of their own (`OpenWindow`, `CloseWindow`).
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `windowId` | `QString` | Its window. Each has its own `Reading` (§9.5) and `Commands` (§9.3), given to `MessageWindows.qml` by `partsOf`. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `close(windowId)` | invokable | The user closed it. The core also removes the row after Archive, Delete and Move, and leaves it when that happened elsewhere. |
+| `raiseRequested(windowId)` | signal | The message has a window already. |
+| `windowWidth`, `windowHeight`, `keepSize(width, height)` | `int` properties, invokable | The size of the last one that was changed, kept over a restart; 0 before there is one. |
+
+**In the objects of other sections.** `Actions.folderEntries(row)` (§9.6) also answers for accounts, favourites, All inboxes and the
+empty space under the folders (-1), and an entry may have `available: false`: it is shown and cannot be used now. For a long conversation
+(`Shown::folded`, §9.11) `Reading` has the sentence of `ConversationLine`, a row for `ConversationMore` and the sentence of
+`ConversationMissing` (§9.5: `countText`, `moreText`, `missingText`). It still needs `orderText` with the call that turns the order round, and the
+date headings; `Messages` needs a row kind for `ConversationListMore`.
 
 ## 10. Packaging
 

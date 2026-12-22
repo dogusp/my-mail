@@ -136,3 +136,8 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   size**; a message counts as **read when it is opened** (a setting changes it); text and files are
   **kept 3 months** on this computer (a setting changes it); automatic replies cannot be changed offline
   and their reminder stays while they are on. Every screen of phase 1 is now approved.
+- **Two search parts approved by the owner** (2026-12-22) that the D1 board did not show: "Between two
+  dates…" in the date menu, with the pickers' calendar, and "Best match first" in the results' sort menu.
+- **Two more settings approved by the owner** (2026-12-22), on the Notifications page: "Show
+  notifications" and "Show the next meeting", both on at first (board M7Notifications, drawn after the
+  approval from the approved Settings rows).

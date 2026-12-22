@@ -19,7 +19,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
-use my_mail_graph::GraphClient;
 use my_mail_model::{
     AccountId, Classification, ConversationKey, FolderId, FolderRole, Grouping, ListFilter,
     ListScope, ListView, folder_tree,
@@ -33,16 +32,20 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::changes::Changes;
+use super::clients::Clients;
 use super::view::{
     AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
     ListChange, ListClosed, ListId, ListState, ListUpdate, MailCommand, MailEvent, WindowAnswer,
     WindowProblem,
 };
-use super::{Input, MailConfig, Mailbox};
+use super::{Input, MailConfig, Mailbox, News};
 use crate::Event;
 use crate::accounts::error_details;
 use crate::accounts::tokens::Mailboxes;
 use crate::event::EventSink;
+use crate::notify;
+
+mod acting;
 
 /// How soon a change is told when nothing was told for a while: changes that come together
 /// (folders, their counts, a list) are told together, and nobody notices the wait.
@@ -102,17 +105,28 @@ struct Stale {
     favourites: bool,
     statuses: BTreeSet<AccountId>,
     list: bool,
+    /// The failures, what waits and what can be undone.
+    steps: bool,
+    categories: BTreeSet<AccountId>,
 }
 
 impl Stale {
     fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.statuses.is_empty() && !self.favourites && !self.list
+        self.folders.is_empty()
+            && self.statuses.is_empty()
+            && self.categories.is_empty()
+            && !self.favourites
+            && !self.list
+            && !self.steps
     }
 }
 
 /// The hub's state.
 pub(super) struct Hub<M> {
     config: MailConfig,
+    clients: Clients<M>,
+    /// The other hubs.
+    news: News,
     store: Store,
     mailboxes: watch::Receiver<Mailboxes<M>>,
     network: watch::Receiver<Connectivity>,
@@ -122,6 +136,9 @@ pub(super) struct Hub<M> {
     heard: mpsc::UnboundedReceiver<(AccountId, Notice)>,
     running: BTreeMap<AccountId, Running<M>>,
     open: Option<OpenList>,
+    acting: acting::Acting,
+    /// When the snoozed messages are looked at.
+    wake_at: Instant,
     /// The favourites told last.
     favourites: Option<Favourites>,
     stale: Stale,
@@ -136,6 +153,8 @@ pub(super) struct Hub<M> {
 impl<M: Mailbox> Hub<M> {
     pub(super) fn new(
         config: MailConfig,
+        clients: Clients<M>,
+        news: News,
         store: Store,
         mailboxes: watch::Receiver<Mailboxes<M>>,
         network: watch::Receiver<Connectivity>,
@@ -144,6 +163,8 @@ impl<M: Mailbox> Hub<M> {
         let (notices, heard) = mpsc::unbounded_channel();
         Self {
             config,
+            clients,
+            news,
             store,
             mailboxes,
             network,
@@ -152,6 +173,8 @@ impl<M: Mailbox> Hub<M> {
             heard,
             running: BTreeMap::new(),
             open: None,
+            acting: acting::Acting::default(),
+            wake_at: Instant::now(),
             favourites: None,
             stale: Stale::default(),
             tell_at: None,
@@ -162,12 +185,13 @@ impl<M: Mailbox> Hub<M> {
 
     /// Runs until it is told to shut down, or nobody can tell it anything any more.
     pub(super) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
+        self.begin_acting().await;
         self.follow_accounts().await;
         // What is stored is shown at once, before anything is asked for.
         self.stale.favourites = true;
         self.tell().await;
         loop {
-            let tell_at = self.tell_at;
+            let (tell_at, wake_at) = (self.tell_at, self.wake_at);
             tokio::select! {
                 biased;
                 input = inputs.recv() => match input {
@@ -185,6 +209,7 @@ impl<M: Mailbox> Hub<M> {
                 Ok(()) = self.mailboxes.changed() => self.follow_accounts().await,
                 // Before the notices: a first sync that never stops talking is told all the same.
                 () = until(tell_at), if tell_at.is_some() => self.tell().await,
+                () = tokio::time::sleep_until(wake_at) => self.wake().await,
                 Some((account, notice)) = self.heard.recv() => self.notice(account, notice),
             }
         }
@@ -236,6 +261,7 @@ impl<M: Mailbox> Hub<M> {
             } else {
                 self.start(id, mailbox, (HashMap::new(), None));
                 self.stale.folders.insert(id);
+                self.stale.categories.insert(id);
                 self.stale.favourites = true;
                 self.whole_list_unless_folder();
             }
@@ -249,7 +275,7 @@ impl<M: Mailbox> Hub<M> {
         mailbox: M,
         (folders, told): (HashMap<FolderId, Held>, Option<AccountFolders>),
     ) {
-        let (engine, status) = match GraphClient::new(self.config.graph.clone(), mailbox.clone()) {
+        let (engine, status) = match self.clients.get(id, &mailbox) {
             Ok(graph) => {
                 let engine = Engine::start(Parts {
                     account: id,
@@ -293,6 +319,9 @@ impl<M: Mailbox> Hub<M> {
     async fn account_left(&mut self, id: AccountId) {
         self.stale.folders.remove(&id);
         self.stale.statuses.remove(&id);
+        self.stale.categories.remove(&id);
+        self.acting.account_left(id);
+        self.stale.steps = true;
         self.stale.favourites = true;
         self.whole_list_unless_folder();
         if let Some(open) = &self.open
@@ -332,7 +361,10 @@ impl<M: Mailbox> Hub<M> {
                     running.told = None;
                     self.stale.folders.insert(*id);
                     self.stale.statuses.insert(*id);
+                    self.stale.categories.insert(*id);
                 }
+                self.acting.forget_told();
+                self.stale.steps = true;
                 self.favourites = None;
                 self.stale.favourites = true;
                 self.tell().await;
@@ -385,6 +417,19 @@ impl<M: Mailbox> Hub<M> {
                 self.changed_pane(kept);
                 self.tell().await;
             }
+            MailCommand::QueryFocused => self.tell_focused().await,
+            MailCommand::SetFocused { account, on } => {
+                match self.store.set_sorts_focused(account, on).await {
+                    // Its list has other rows now.
+                    Ok(()) => self.stale.list = true,
+                    // It went a moment ago.
+                    Err(StoreError::NotFound { .. }) => {}
+                    Err(error) => tracing::warn!(%error, "Focused and Other could not be kept"),
+                }
+                self.tell_focused().await;
+                self.tell().await;
+            }
+            MailCommand::Do(command) => self.act(command).await,
             MailCommand::Refresh => {
                 for engine in self.engines() {
                     engine.refresh();
@@ -395,6 +440,16 @@ impl<M: Mailbox> Hub<M> {
 
     /// The user changed the folder pane, or it could not be kept: then what is kept is told
     /// again, so the pane shows what the next start will show.
+    async fn tell_focused(&self) {
+        match self.store.sorts_focused().await {
+            Ok(accounts) => {
+                let focused = MailEvent::Focused(accounts);
+                self.events.emit(Event::Mail(focused));
+            }
+            Err(error) => tracing::warn!(%error, "Focused and Other could not be read"),
+        }
+    }
+
     fn changed_pane(&mut self, kept: Result<(), StoreError>) {
         if let Err(error) = kept {
             match error {
@@ -422,6 +477,14 @@ impl<M: Mailbox> Hub<M> {
         let scope = self.open.as_ref().map(|open| open.view.scope);
         for engine in self.engines() {
             engine.open(scope);
+        }
+        self.tell_notify(notify::Input::List(scope));
+    }
+
+    fn tell_notify(&self, input: notify::Input) {
+        if let Some(notify) = &self.news.notify {
+            // It ends only with the core.
+            let _ = notify.send(input);
         }
     }
 
@@ -507,6 +570,7 @@ impl<M: Mailbox> Hub<M> {
         let Some(running) = self.running.get_mut(&account) else {
             return;
         };
+        let about_mail = !matches!(notice, Notice::Status(_) | Notice::SignInAgain { .. });
         match notice {
             Notice::Status(status) => {
                 running.status = Some(status);
@@ -528,9 +592,26 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             Notice::Messages(changes) => {
+                if !changes.in_full_pass && !changes.added.is_empty() {
+                    self.tell_notify(notify::Input::Came {
+                        account,
+                        messages: changes.added.clone(),
+                    });
+                }
                 self.stale.folders.insert(account);
                 self.stale.favourites = true;
+                // How many messages have each one.
+                self.stale.categories.insert(account);
+                // A page may end a change or show that it failed.
+                self.stale.steps = true;
                 self.list_messages(account, &changes);
+            }
+            // What waited is with the server, or came back: rows, counts and names may differ.
+            Notice::Sent(touched) => self.touched(&touched),
+            Notice::Categories => {
+                // Their colours are in the rows too, which the list's own event brings along.
+                self.stale.categories.insert(account);
+                self.stale.steps = true;
             }
             Notice::Addresses => {
                 let to_me = |open: &OpenList| open.view.filter == ListFilter::ToMe;
@@ -538,6 +619,9 @@ impl<M: Mailbox> Hub<M> {
                     self.whole_list();
                 }
             }
+        }
+        if about_mail {
+            self.tell_reading();
         }
         self.schedule();
     }
@@ -603,6 +687,8 @@ impl<M: Mailbox> Hub<M> {
     async fn tell(&mut self) {
         let begun = Instant::now();
         self.tell_at = None;
+        // Something about mail changed, whoever did it.
+        self.tell_notify(notify::Input::Changed);
         let mut read = self.read_folders().await;
         if std::mem::take(&mut self.stale.favourites) {
             match self.read_favourites().await {
@@ -624,6 +710,7 @@ impl<M: Mailbox> Hub<M> {
             self.stale.list = unreadable(&error);
             read = false;
         }
+        read &= self.tell_acting().await;
         for account in std::mem::take(&mut self.stale.statuses) {
             let status = self
                 .running
@@ -694,9 +781,11 @@ impl<M: Mailbox> Hub<M> {
         for account in stale {
             let read = async {
                 let folders = self.store.folders(account).await?;
-                Ok::<_, StoreError>((folders, self.store.account_counts(account).await?))
+                let counts = self.store.account_counts(account).await?;
+                let (snoozed, recent) = self.store.action_folders(account).await?;
+                Ok::<_, StoreError>((folders, counts, snoozed, recent))
             };
-            let (folders, counts) = match read.await {
+            let (folders, counts, snoozed, recent) = match read.await {
                 Ok(read) => read,
                 // Its removal is being finished.
                 Err(StoreError::NotFound { .. }) => continue,
@@ -750,6 +839,8 @@ impl<M: Mailbox> Hub<M> {
                 rows,
                 collapsed: collapsed.accounts.contains(&account),
                 collapsed_unread: counts.collapsed_unread,
+                snoozed,
+                recent,
             };
             if running.told.as_ref() != Some(&tree) {
                 running.told = Some(tree.clone());

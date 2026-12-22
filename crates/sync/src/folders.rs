@@ -48,7 +48,7 @@ impl Roles {
         }
     }
 
-    fn of(&self, folder: &ServerId) -> FolderRole {
+    pub(crate) fn of(&self, folder: &ServerId) -> FolderRole {
         self.ids.get(folder).copied().unwrap_or(FolderRole::Regular)
     }
 
@@ -243,6 +243,10 @@ pub(crate) async fn list(
     let mut listed = Vec::with_capacity(folders.len());
     for row in folder_tree(&folders) {
         let folder = &folders[row.index];
+        // One the user just made: the server does not have it yet.
+        if folder.server_id.is_provisional() {
+            continue;
+        }
         let Some(server) = my_mail_graph::FolderId::from_stored(folder.server_id.as_str()) else {
             continue;
         };

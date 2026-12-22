@@ -360,6 +360,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     fn publish(&self) {
         let summaries = self.summaries();
         let count = summaries.len();
+        self.status.set_kinds(&summaries);
         self.events.emit(Event::Accounts(summaries));
         self.status.set_accounts(count, &self.events);
     }
@@ -493,7 +494,16 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Command::QueryStatus
             | Command::QuerySettings
             | Command::ChangeSetting(_)
-            | Command::Mail(_) => {}
+            | Command::ChooseFile { .. }
+            | Command::Mail(_)
+            | Command::Reading(_)
+            | Command::Writing(_)
+            | Command::Agenda(_)
+            | Command::App(_)
+            | Command::Search(_)
+            | Command::Storage(_)
+            | Command::Replies(_)
+            | Command::Notify(_) => {}
         }
     }
 

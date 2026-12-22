@@ -363,6 +363,22 @@ async fn an_expired_round_starts_over_and_keeps_what_is_stored_meanwhile() {
         matches!(notice, Notice::Messages(changes) if changes.completed && changes.removed.len() == 1)
     });
     assert!(completed);
+    // What a pass started over finds may be old mail; what comes in after it is new.
+    let passes = |heard: &[Notice]| -> Vec<bool> {
+        heard
+            .iter()
+            .filter_map(|notice| match notice {
+                Notice::Messages(changes) => Some(changes.in_full_pass),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(passes(&bench.heard).iter().all(|full| *full));
+    bench.fake.mailbox().add_message("new", "f-inbox", 60);
+    bench.heard.clear();
+    bench.engine().refresh();
+    bench.until(is_messages).await;
+    assert_eq!(passes(&bench.heard), [false]);
 }
 
 #[tokio::test]

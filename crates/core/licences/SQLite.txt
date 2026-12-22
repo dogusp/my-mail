@@ -1,0 +1,5 @@
+SQLite is in the public domain. Its authors have dedicated all of its code to the public domain:
+anybody is free to copy, modify, publish, use, compile, sell or distribute it, for any purpose and by
+any means.
+
+https://sqlite.org/copyright.html

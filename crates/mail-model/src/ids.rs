@@ -103,6 +103,14 @@ opaque_id! {
     ServerId
 }
 
+impl ServerId {
+    /// An id my-mail made itself, of visible ASCII.
+    pub(crate) fn from_checked(id: String) -> Self {
+        debug_assert!(check_opaque(&id, MAX_SERVER_ID_LEN).is_ok());
+        Self(id)
+    }
+}
+
 opaque_id! {
     /// The id a server gives a conversation: every message of one thread carries the same one.
     ConversationId
@@ -141,6 +149,16 @@ macro_rules! local_id {
 local_id! {
     /// my-mail's own id for a folder.
     FolderId
+}
+
+local_id! {
+    /// my-mail's own id for a mail being written, from its first letter until it is sent.
+    DraftId
+}
+
+local_id! {
+    /// my-mail's own id for one step the user took: an action, or an undo.
+    StepId
 }
 
 local_id! {

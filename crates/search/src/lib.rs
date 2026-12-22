@@ -15,6 +15,7 @@
 //!
 //! What someone searches for is private, and so is what is found: `Debug` output has neither.
 
+mod check;
 mod dates;
 mod error;
 mod highlight;
@@ -24,6 +25,7 @@ mod local;
 mod query;
 mod tokens;
 
+pub use check::{Facts, admits};
 pub use dates::{Calendar, DateOrder, Unit, When};
 pub use error::SearchError;
 pub use highlight::{Field, Highlighter, Snippet};

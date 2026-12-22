@@ -54,7 +54,7 @@ impl Recipient {
     /// name in it, and an answer must not seem to go to somebody it does not go to.
     #[must_use]
     pub fn label(&self) -> &str {
-        if self.name.is_empty() || looks_like_address(self.name.as_str()) {
+        if self.name.is_empty() || self.name.looks_like_address() {
             self.address.as_str()
         } else {
             self.name.as_str()
@@ -68,11 +68,6 @@ impl Recipient {
     pub fn key(&self) -> AddressKey {
         AddressKey::of(&self.address)
     }
-}
-
-/// Whether a name can be taken for an address: it has an `@`, in any of the forms it has.
-pub(crate) fn looks_like_address(name: &str) -> bool {
-    name.contains(['@', '\u{ff20}', '\u{fe6b}'])
 }
 
 impl From<EmailAddress> for Recipient {

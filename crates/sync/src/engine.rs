@@ -15,14 +15,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use my_mail_graph::{AccessTokens, ErrorKind, GraphClient, GraphError, TokenProblem};
-use my_mail_model::{AccountId, EmailAddress, FolderId, ListScope};
-use my_mail_store::{MessagesApplied, Store, StoreError};
+use my_mail_model::{
+    AccountId, EmailAddress, FailureReason, FolderId, ListScope, ServerId, Timestamp,
+};
+use my_mail_store::{
+    Answer, FolderResult, FolderWork, MessagesApplied, Store, StoreError, Touched, Work,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::agenda::{Agenda, Fault, Job, Now, Outcome, Turn};
+use crate::changes::{self, CategorySent, FolderSent};
 use crate::config::{Backoff, SyncConfig};
 use crate::folders::{self, Roles, RoundRead};
 use crate::page::{self, PageRead, Source, StepError, Trying};
@@ -69,6 +74,7 @@ pub struct Engine {
 enum Input {
     Open(Option<ListScope>),
     Refresh,
+    Changes,
 }
 
 impl Engine {
@@ -104,6 +110,11 @@ impl Engine {
     /// still holds.
     pub fn refresh(&self) {
         self.tell(Input::Refresh);
+    }
+
+    /// The user changed something: it is in the store's queue, and to be sent.
+    pub fn changed(&self) {
+        self.tell(Input::Changes);
     }
 
     fn tell(&self, input: Input) {
@@ -152,6 +163,7 @@ async fn run<T: AccessTokens>(parts: Parts<T>, inputs: mpsc::UnboundedReceiver<I
         message_backoff: config.message_backoff,
         hasher: RandomState::new(),
         storing: Arc::default(),
+        asks: Arc::default(),
     };
     let synced_at = match worker.store.folder_sync_state(account).await {
         Ok(state) => state.synced_at,
@@ -220,6 +232,7 @@ impl Desk {
         self.agenda.started(job.clone(), Now::read());
         self.tell_status();
         let storing = Arc::clone(&worker.storing);
+        let asks = Arc::clone(&worker.asks);
         let mut doing = std::pin::pin!(worker.perform(&job));
         let outcome = loop {
             tokio::select! {
@@ -245,6 +258,9 @@ impl Desk {
             return false;
         };
         self.agenda.finished(&job, outcome, Now::read());
+        if asks.swap(false, Ordering::SeqCst) {
+            self.agenda.asks();
+        }
         true
     }
 
@@ -279,6 +295,7 @@ impl Desk {
         match heard {
             Heard::Input(Input::Open(scope)) => self.agenda.open(*scope, Now::read()),
             Heard::Input(Input::Refresh) => self.agenda.refresh(),
+            Heard::Input(Input::Changes) => self.agenda.changed(),
             Heard::Network(network) => self.agenda.network(*network, Now::read()),
             Heard::Time | Heard::Nobody => {}
         }
@@ -330,6 +347,8 @@ struct Worker<T> {
     /// Whether a page is being written: from then on the job is not given up, so that what is
     /// stored is also told.
     storing: Arc<AtomicBool>,
+    /// Whether the last job left something to ask the server for.
+    asks: Arc<AtomicBool>,
 }
 
 impl<T: AccessTokens> Worker<T> {
@@ -352,6 +371,8 @@ impl<T: AccessTokens> Worker<T> {
             Job::Folders => self.folders().await,
             Job::Messages { folder, server } => self.messages(*folder, server).await,
             Job::Addresses => self.addresses().await,
+            Job::Categories => self.categories().await,
+            Job::Changes => self.changes().await,
         };
         match result {
             Ok(outcome) => Some(outcome),
@@ -436,6 +457,7 @@ impl<T: AccessTokens> Worker<T> {
             return Ok(Outcome::Restarted);
         };
         let added = applied.added.len();
+        self.asks.fetch_or(applied.asks, Ordering::SeqCst);
         self.tell_messages(folder, applied);
         let Some(next) = next else {
             self.rounds.remove(&folder);
@@ -462,6 +484,7 @@ impl<T: AccessTokens> Worker<T> {
             changed: applied.changed,
             removed: applied.removed,
             moved_from: applied.moved_from,
+            in_full_pass: applied.in_full_pass,
             completed: applied.completed_full_pass,
         };
         if changes.completed
@@ -518,6 +541,132 @@ impl<T: AccessTokens> Worker<T> {
         Ok(Outcome::Addresses)
     }
 
+    async fn categories(&mut self) -> Result<Outcome, StepError> {
+        let list = changes::categories(&self.graph).await?;
+        self.storing.store(true, Ordering::SeqCst);
+        if self.store.set_categories(self.account, list).await? {
+            self.tell(Notice::Categories);
+        }
+        Ok(Outcome::Categories)
+    }
+
+    /// Sends one piece of what the user changed. When this ends before its report (no answer, the
+    /// network changed, my-mail stopped) the store asks before it sends that again.
+    async fn changes(&mut self) -> Result<Outcome, StepError> {
+        let account = self.account;
+        let Some(work) = self.store.next_work(account, Timestamp::now()).await? else {
+            let next = self.store.next_retry(account).await?;
+            return Ok(Outcome::NothingToSend(next));
+        };
+        let mut folders = false;
+        let (touched, stopped) = match work {
+            Work::Ask(ids) => (self.ask(ids).await?, None),
+            Work::Messages(work) => {
+                let sent = changes::send_messages(&self.graph, work).await?;
+                self.storing.store(true, Ordering::SeqCst);
+                folders = sent.folder_gone;
+                let now = Timestamp::now();
+                let mut touched = self.store.messages_sent(sent.report, now).await?;
+                for id in sent.gone {
+                    let gone = self.store.learn(account, id, Answer::Gone, now).await?;
+                    merge(&mut touched, gone);
+                }
+                (touched, sent.stopped)
+            }
+            Work::Deletions(work) => {
+                let deleted = changes::delete(&self.graph, work).await?;
+                self.storing.store(true, Ordering::SeqCst);
+                let mut touched = Touched::default();
+                for (id, result) in deleted.results {
+                    let now = Timestamp::now();
+                    let one = self.store.message_deleted(account, id, result, now).await?;
+                    merge(&mut touched, one);
+                }
+                (touched, deleted.stopped)
+            }
+            Work::Folder(work) => (self.folder_change(work).await?, None),
+            Work::Category(work) => {
+                let sent = changes::send_category(&self.graph, &work).await?;
+                self.storing.store(true, Ordering::SeqCst);
+                let now = Timestamp::now();
+                match sent {
+                    CategorySent::Result(result) => {
+                        self.store
+                            .category_sent(account, work.name, result, now)
+                            .await?;
+                    }
+                    CategorySent::List(list, refused) => {
+                        let named = list.iter().any(|one| one.name.key() == work.name.key());
+                        self.store.set_categories(account, list).await?;
+                        if let Some(refused) = refused.filter(|_| !named) {
+                            self.store
+                                .category_sent(account, work.name, refused, now)
+                                .await?;
+                        }
+                    }
+                }
+                self.tell(Notice::Categories);
+                (Touched::default(), None)
+            }
+            Work::Sender(work) => {
+                let result = changes::send_sender(&self.graph, &work).await?;
+                self.storing.store(true, Ordering::SeqCst);
+                self.store
+                    .sender_sent(account, work, result, Timestamp::now())
+                    .await?;
+                (Touched::default(), None)
+            }
+        };
+        self.tell(Notice::Sent(touched));
+        match stopped {
+            Some(error) => Err(error),
+            None => Ok(Outcome::Sent { folders }),
+        }
+    }
+
+    async fn ask(&mut self, ids: Vec<ServerId>) -> Result<Touched, StepError> {
+        let answers = changes::ask(&self.graph, ids).await?;
+        self.storing.store(true, Ordering::SeqCst);
+        let mut touched = Touched::default();
+        for (id, answer) in answers {
+            let now = Timestamp::now();
+            match answer {
+                Some(answer) => {
+                    let one = self.store.learn(self.account, id, answer, now).await?;
+                    merge(&mut touched, one);
+                }
+                None => self.store.ask_later(self.account, id, now).await?,
+            }
+        }
+        Ok(touched)
+    }
+
+    async fn folder_change(&mut self, work: FolderWork) -> Result<Touched, StepError> {
+        let roles = &self.roles;
+        let sent = changes::send_folder(&self.graph, &work, |id| roles.of(id)).await?;
+        let result = match sent {
+            FolderSent::Result(result) => result,
+            FolderSent::Taken(details) => {
+                // Made by a request whose answer was lost, or on another device: the folder list
+                // has it, and the store takes the two for one.
+                if matches!(self.folders().await?, Outcome::Restarted) {
+                    self.folders().await?;
+                }
+                match self.store.folder(work.folder).await? {
+                    Some(folder) if folder.server_id.is_provisional() => {
+                        FolderResult::Refused(FailureReason::NameTaken, details)
+                    }
+                    _ => return Ok(Touched::default()),
+                }
+            }
+        };
+        self.storing.store(true, Ordering::SeqCst);
+        Ok(self
+            .store
+            .folder_sent(work.folder, result, Timestamp::now())
+            .await?)
+    }
+
     /// Sorts a failure by what to do about it, and tells what only the owner can act on.
     fn failure(&self, job: &Job, error: &StepError) -> Option<Outcome> {
         let fault = fault(job, error)?;
@@ -531,12 +680,24 @@ impl<T: AccessTokens> Worker<T> {
             };
             self.tell(Notice::SignInAgain { claims });
         }
-        if *job == Job::Addresses && matches!(fault, Fault::Job { .. }) {
-            // The account's own address is enough until the next turn.
-            return Some(Outcome::Addresses);
+        if matches!(fault, Fault::Job { .. }) {
+            match job {
+                // The account's own address is enough until the next turn, and so is the list of
+                // categories the store has.
+                Job::Addresses => return Some(Outcome::Addresses),
+                Job::Categories => return Some(Outcome::Categories),
+                _ => {}
+            }
         }
         Some(Outcome::Failed(fault))
     }
+}
+
+fn merge(all: &mut Touched, one: Touched) {
+    all.messages.extend(one.messages);
+    all.messages.retain(|id| !one.removed.contains(id));
+    all.removed.extend(one.removed);
+    all.accounts.extend(one.accounts);
 }
 
 /// What to do about `error` in `job`; `None` when the engine is over.
@@ -560,7 +721,7 @@ fn fault(job: &Job, error: &StepError) -> Option<Fault> {
             StoreError::InvalidRow { .. } if is_messages => of_job(ProblemKind::Storage),
             _ => of_account(ProblemKind::Storage),
         },
-        StepError::Graph(error) | StepError::Item(error) => match error.kind() {
+        StepError::Graph(error) | StepError::Item(error) => match error.underlying().kind() {
             ErrorKind::SignInAgain => Fault::SignInAgain,
             ErrorKind::Offline => Fault::Offline,
             ErrorKind::Throttled => Fault::Busy {
@@ -577,7 +738,7 @@ fn fault(job: &Job, error: &StepError) -> Option<Fault> {
             ErrorKind::AccessDenied => of_job(ProblemKind::AccessDenied),
             ErrorKind::QuotaExceeded => of_account(ProblemKind::QuotaExceeded),
             ErrorKind::MailboxUnavailable => of_account(ProblemKind::MailboxUnavailable),
-            _ => match error {
+            _ => match error.underlying() {
                 GraphError::Token(token) if token.problem() == TokenProblem::KeyringLocked => {
                     Fault::Account {
                         kind: ProblemKind::KeyringLocked,

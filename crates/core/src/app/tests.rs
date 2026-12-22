@@ -1,0 +1,294 @@
+//! The hub over a real state directory, without a bus.
+
+use std::path::Path;
+use std::time::Duration;
+
+use my_mail_model::{AccountKind, DraftId, MessageId};
+use tokio::task::JoinHandle;
+
+use super::*;
+use crate::status::tests::summary;
+use crate::{Event, Events, ParentWindow};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct Bench {
+    inputs: mpsc::UnboundedSender<Input>,
+    events: Events,
+    status: StatusCell,
+    hub: JoinHandle<()>,
+}
+
+impl Bench {
+    async fn start(directory: &Path, link: Option<&str>, accounts: usize) -> Self {
+        let config = AppConfig::default()
+            .with_state_directory(directory)
+            .started_with(link.map(str::to_owned), None);
+        let application = Application::claim(config).await.unwrap();
+        let status = StatusCell::default();
+        status.set_kinds(&vec![summary(AccountKind::WorkOrSchool); accounts]);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let nowhere = Bus::Address("unix:path=/nonexistent/bus".to_owned());
+        let (inputs, run) = application
+            .open(
+                nowhere,
+                watch::Sender::new(Settings::default()).subscribe(),
+                status.clone(),
+                LateAppearance::default(),
+                EventSink::new(tx),
+            )
+            .await;
+        Self {
+            inputs,
+            events: Events::new(rx),
+            status,
+            hub: tokio::spawn(run),
+        }
+    }
+
+    fn send(&self, command: AppCommand) {
+        self.inputs.send(Input::Command(command)).unwrap();
+    }
+
+    fn arrive(&self, link: Option<&str>, token: Option<&str>) {
+        let arrived = Arrived {
+            link: link.map(str::to_owned),
+            activation: token.map(str::to_owned),
+        };
+        self.inputs.send(Input::Arrived(arrived)).unwrap();
+    }
+
+    async fn event(&mut self) -> AppEvent {
+        let event = tokio::time::timeout(PATIENCE, self.events.recv()).await;
+        match event.expect("an event in time").unwrap() {
+            Event::App(event) => event,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn ready(&mut self) -> Started {
+        self.send(AppCommand::Ready);
+        match self.event().await {
+            AppEvent::Started(started) => started,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What was sent before was handled, and nothing more was said.
+    async fn quiet(&mut self) {
+        self.send(AppCommand::QueryDetails {
+            qt: String::new(),
+            window_system: String::new(),
+        });
+        let event = self.event().await;
+        assert!(matches!(event, AppEvent::Details(_)), "{event:?}");
+    }
+
+    async fn stop(self) {
+        let (reply, done) = oneshot::channel();
+        self.inputs.send(Input::Closing).unwrap();
+        self.inputs.send(Input::Shutdown(reply)).unwrap();
+        done.await.unwrap();
+        self.hub.await.unwrap();
+    }
+
+    /// As a crash does: nothing is written any more.
+    async fn crash(self) {
+        self.hub.abort();
+        let _ = self.hub.await;
+    }
+}
+
+fn to(event: &AppEvent) -> (&str, Option<&str>) {
+    match event {
+        AppEvent::Write { link, activation } => {
+            (link.to[0].address().as_str(), activation.as_deref())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_link_starts_the_writing_window_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::start(dir.path(), Some("mailto:a@example.com"), 1).await;
+    // Another one arrives before the interface is there.
+    bench.arrive(Some("mailto:b@example.com"), Some("token"));
+    let started = bench.ready().await;
+    assert!(started.only_writing && started.teach_keys);
+    assert_eq!(to(&bench.event().await), ("a@example.com", None));
+    assert_eq!(to(&bench.event().await), ("b@example.com", Some("token")));
+    bench.arrive(None, Some("t"));
+    let activation = Some("t".to_owned());
+    assert_eq!(bench.event().await, AppEvent::Raise { activation });
+    // A second "Ready" says nothing.
+    bench.send(AppCommand::Ready);
+    bench.quiet().await;
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_link_that_cannot_be_read_opens_the_main_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::start(dir.path(), Some("mailto:nobody"), 1).await;
+    assert!(!bench.ready().await.only_writing);
+    let activation = None;
+    assert_eq!(bench.event().await, AppEvent::BadLink { activation });
+    bench.arrive(Some("https://example.com"), None);
+    let activation = None;
+    assert_eq!(bench.event().await, AppEvent::BadLink { activation });
+}
+
+#[tokio::test]
+async fn a_link_waits_for_the_first_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::start(dir.path(), Some("mailto:a@example.com"), 0).await;
+    assert!(!bench.ready().await.only_writing);
+    match bench.event().await {
+        AppEvent::LinkWaits { to } => assert_eq!(to[0].address().as_str(), "a@example.com"),
+        other => panic!("{other:?}"),
+    }
+    bench.quiet().await;
+    bench.status.set_kinds(&[summary(AccountKind::Personal)]);
+    assert_eq!(to(&bench.event().await), ("a@example.com", None));
+    bench.quiet().await;
+}
+
+#[tokio::test]
+async fn after_a_crash_the_windows_come_back_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    assert_eq!(bench.ready().await.stopped, None);
+    let draft = DraftId::from_raw(4).unwrap();
+    let message = MessageId::from_raw(9).unwrap();
+    bench.send(AppCommand::WindowsOpen {
+        drafts: vec![draft],
+        messages: vec![message],
+    });
+    bench.quiet().await;
+    // The answer comes before the note is written; one more round and it is.
+    bench.quiet().await;
+    bench.crash().await;
+    std::fs::write(crash_file(dir.path()), "6 1766000000\n").unwrap();
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    let stopped = bench.ready().await.stopped.unwrap();
+    assert_eq!(stopped.signal, Some("SIGABRT"));
+    assert_eq!(
+        (stopped.drafts, stopped.messages),
+        (vec![draft], vec![message])
+    );
+    bench.send(AppCommand::QueryDetails {
+        qt: "6.12.0".to_owned(),
+        window_system: "Wayland".to_owned(),
+    });
+    match bench.event().await {
+        AppEvent::Details(text) => {
+            assert!(
+                text.contains("Accounts: 1 work\n") && text.contains("(SIGABRT)"),
+                "{text}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    bench.stop().await;
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    assert_eq!(bench.ready().await.stopped, None);
+}
+
+/// Makes the first use of my-mail in `directory` be `hours` ago.
+fn used_since(directory: &Path, hours: i64) {
+    let since = Timestamp::now().unix_millis() - hours * 3_600_000;
+    let state = format!("{{\"first_used\": {since}}}");
+    std::fs::write(directory.join("state.json"), state).unwrap();
+}
+
+#[tokio::test]
+async fn mail_links_are_asked_about_once_after_the_first_day() {
+    let dir = tempfile::tempdir().unwrap();
+    used_since(dir.path(), 23);
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    bench.ready().await;
+    bench.quiet().await;
+    bench.stop().await;
+    for answered in [false, true] {
+        used_since(dir.path(), 25);
+        // Not over the first sign-in.
+        let mut bench = Bench::start(dir.path(), None, 0).await;
+        bench.ready().await;
+        bench.quiet().await;
+        bench.status.set_kinds(&[summary(AccountKind::Personal)]);
+        assert_eq!(bench.event().await, AppEvent::AskAboutMailLinks);
+        bench.quiet().await;
+        if answered {
+            bench.send(AppCommand::MailLinksAnswered);
+        }
+        bench.stop().await;
+    }
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    bench.ready().await;
+    bench.quiet().await;
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_links_that_arrive_already() {
+    let dir = tempfile::tempdir().unwrap();
+    used_since(dir.path(), 25);
+    let link = Some("mailto:a@example.com");
+    let mut bench = Bench::start(dir.path(), link, 1).await;
+    bench.ready().await;
+    bench.event().await;
+    bench.quiet().await;
+}
+
+#[tokio::test]
+async fn the_lesson_ends_with_three_keys_or_got_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    bench.ready().await;
+    for key in [
+        TaughtKey::Move,
+        TaughtKey::Move,
+        TaughtKey::Search,
+        TaughtKey::Palette,
+    ] {
+        bench.send(AppCommand::ShortcutUsed(key));
+    }
+    assert_eq!(bench.event().await, AppEvent::KeysLearned);
+    bench.send(AppCommand::GotIt);
+    bench.quiet().await;
+    bench.stop().await;
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    assert!(!bench.ready().await.teach_keys);
+}
+
+#[tokio::test]
+async fn a_trial_without_a_desktop_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    bench.ready().await;
+    bench.send(AppCommand::TryMailLink {
+        window: ParentWindow::none(),
+    });
+    assert_eq!(bench.event().await, AppEvent::TryMailLinkFailed);
+}
+
+#[test]
+fn nothing_of_a_link_reaches_a_log() {
+    let config = AppConfig::system().started_with(Some("mailto:secret@example.com".into()), None);
+    let link = Box::new(my_mail_compose::MailLink::parse("mailto:secret@example.com").unwrap());
+    let to = link.to.clone();
+    let texts = [
+        format!("{config:?}"),
+        format!(
+            "{:?}",
+            AppEvent::Write {
+                link,
+                activation: None
+            }
+        ),
+        format!("{:?}", AppEvent::LinkWaits { to }),
+    ];
+    for text in texts {
+        assert!(!text.contains("secret"), "{text}");
+    }
+}

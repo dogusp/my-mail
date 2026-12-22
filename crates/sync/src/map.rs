@@ -15,13 +15,16 @@
 //! A record that carries only some fields becomes a [`MessagePatch`] of exactly those, or a
 //! folder merged over the stored one: a field Graph left out never overwrites a stored value.
 
+use jiff::tz::TimeZone;
 use my_mail_graph as graph;
 use my_mail_graph::{FolderField, FolderRecord, MessageField, MessageRecord, WellKnownFolder};
 use my_mail_model::{
-    ClaimedAddress, Classification, ConversationId, DisplayName, FlagStatus, Folder, FolderName,
-    FolderRole, Importance, Mailbox, MeetingMessage, MessagePatch, Preview, RemoteFolder,
-    RemoteMessage, ServerId, Subject, Timestamp,
+    CategoryName, ClaimedAddress, Classification, ConversationId, DisplayName, FlagDates,
+    FlagStatus, Folder, FolderName, FolderRole, Importance, Mailbox, MeetingMessage, MessagePatch,
+    Preview, RemoteFolder, RemoteMessage, ServerId, Subject, Timestamp,
 };
+
+use crate::days;
 
 /// The date of a message the server gives no time at all for.
 const NO_DATE: Timestamp = Timestamp::from_unix_millis(0);
@@ -71,6 +74,21 @@ fn flag(flag: graph::FlagStatus) -> FlagStatus {
     }
 }
 
+/// The days of a flag: none for a message that is not flagged now.
+fn flag_dates(record: &MessageRecord) -> Option<FlagDates> {
+    if record.flag != graph::FlagStatus::Flagged {
+        return None;
+    }
+    days::dates(record.flag_dates.as_ref()?, &TimeZone::system())
+}
+
+fn categories(names: &[String]) -> Vec<CategoryName> {
+    names
+        .iter()
+        .filter_map(|name| CategoryName::new(name))
+        .collect()
+}
+
 fn importance(importance: graph::Importance) -> Importance {
     match importance {
         graph::Importance::Low => Importance::Low,
@@ -97,7 +115,8 @@ fn meeting(kind: graph::ItemKind) -> Option<MeetingMessage> {
 
 /// The whole message a record describes. For records that carry every field, or that were fetched
 /// whole: what such a record lacks, the message lacks.
-pub(crate) fn message(record: &MessageRecord) -> Option<RemoteMessage> {
+#[must_use]
+pub fn message(record: &MessageRecord) -> Option<RemoteMessage> {
     Some(RemoteMessage {
         server_id: message_id(&record.id)?,
         conversation: conversation(record),
@@ -116,6 +135,8 @@ pub(crate) fn message(record: &MessageRecord) -> Option<RemoteMessage> {
         read: record.is_read,
         draft: record.is_draft,
         flag: flag(record.flag),
+        flag_dates: flag_dates(record),
+        categories: categories(&record.categories),
         importance: importance(record.importance),
         has_attachments: record.has_attachments,
         meeting: meeting(record.kind),
@@ -141,6 +162,8 @@ pub(crate) fn patch(record: &MessageRecord) -> MessagePatch {
         read: has(MessageField::IsRead).then_some(record.is_read),
         draft: has(MessageField::IsDraft).then_some(record.is_draft),
         flag: has(MessageField::Flag).then(|| flag(record.flag)),
+        flag_dates: has(MessageField::Flag).then(|| flag_dates(record)),
+        categories: has(MessageField::Categories).then(|| categories(&record.categories)),
         importance: has(MessageField::Importance).then(|| importance(record.importance)),
         has_attachments: has(MessageField::HasAttachments).then_some(record.has_attachments),
         meeting: has(MessageField::Kind).then(|| meeting(record.kind)),
@@ -149,7 +172,7 @@ pub(crate) fn patch(record: &MessageRecord) -> MessagePatch {
 }
 
 /// Whether a record carries enough to be stored as a whole message: every field the store keeps.
-/// The fields it may lack are those nothing is lost without: the categories (not kept yet), the
+/// The fields it may lack are those nothing is lost without: the categories (none then), the
 /// time of the last change (only a fallback date), the time it was sent (absent means none), and
 /// the folder (the folder's own delta reported it) and the item type (absent means a message).
 pub(crate) fn is_whole(record: &MessageRecord) -> bool {

@@ -4,8 +4,17 @@ use tokio::sync::mpsc;
 
 use crate::CoreError;
 use crate::accounts::{ParentWindow, SignInTarget};
+use crate::agenda::AgendaCommand;
+use crate::app::AppCommand;
+use crate::chooser::FileChoice;
 use crate::mail::MailCommand;
+use crate::notify::NotifyCommand;
+use crate::reading::ReadingCommand;
+use crate::replies::RepliesCommand;
+use crate::search::SearchCommand;
 use crate::settings::SettingChange;
+use crate::storage::StorageCommand;
+use crate::writing::WritingCommand;
 use my_mail_model::AccountId;
 
 /// A request from the interface to the core.
@@ -99,9 +108,51 @@ pub enum Command {
     /// [`Event::Settings`](crate::Event::Settings) unless it was so already.
     ChangeSetting(SettingChange),
 
+    /// Let the user choose where files go, in the system's file chooser. Answered with
+    /// [`Event::FileChosen`](crate::Event::FileChosen).
+    ChooseFile {
+        /// Comes back with the answer.
+        request: u64,
+        /// What is to be chosen.
+        choice: FileChoice,
+        /// The window the chooser belongs to.
+        window: ParentWindow,
+    },
+
     /// Something about mail: the folder pane, the message list, the sync. Answered with
     /// [`Event::Mail`](crate::Event::Mail).
     Mail(MailCommand),
+
+    /// Something about the messages being read: the reading pane, attachments, invitations. Answered
+    /// with [`Event::Reading`](crate::Event::Reading).
+    Reading(ReadingCommand),
+
+    /// Something about the mails being written, the outbox or the signatures. Answered with
+    /// [`Event::Writing`](crate::Event::Writing).
+    Writing(WritingCommand),
+
+    /// Something about the agenda and the next-meeting card. Answered with
+    /// [`Event::Agenda`](crate::Event::Agenda).
+    Agenda(AgendaCommand),
+
+    /// About the application itself: how it starts, mail links, the first days; answered with
+    /// [`Event::App`](crate::Event::App).
+    App(AppCommand),
+
+    /// The room mail takes on this computer; answered with
+    /// [`Event::Storage`](crate::Event::Storage).
+    Storage(StorageCommand),
+
+    /// About the accounts' automatic replies; answered with
+    /// [`Event::Replies`](crate::Event::Replies).
+    Replies(RepliesCommand),
+
+    /// What the notifications have to know of the interface. What the user does with one comes as
+    /// [`Event::Notify`](crate::Event::Notify).
+    Notify(NotifyCommand),
+
+    /// Something about the search. Answered with [`Event::Search`](crate::Event::Search).
+    Search(SearchCommand),
 }
 
 /// What travels on the command channel: the interface's commands, and the core's own request to

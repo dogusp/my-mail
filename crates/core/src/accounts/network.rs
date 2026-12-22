@@ -31,6 +31,9 @@ trait NetworkMonitor {
 
     /// Whether the network is available (since version 2).
     fn get_available(&self) -> zbus::Result<bool>;
+
+    /// Whether the connection is metered (since version 2).
+    fn get_metered(&self) -> zbus::Result<bool>;
 }
 
 /// The portal's value for "full network".
@@ -47,7 +50,13 @@ fn from_portal(value: u32) -> Connectivity {
 
 /// Follows the portal on `bus` and publishes the connectivity on `state` until the portal goes
 /// away or nobody listens any more; then it is [`Connectivity::Unknown`].
-pub(crate) async fn follow(bus: Bus, state: watch::Sender<Connectivity>) {
+/// (`metered` says whether what goes over the connection costs money or counts against a limit; without
+/// an answer it does not.)
+pub(crate) async fn follow(
+    bus: Bus,
+    state: watch::Sender<Connectivity>,
+    metered: watch::Sender<bool>,
+) {
     let connection = match &bus {
         Bus::Session => zbus::Connection::session().await,
         Bus::Address(address) => {
@@ -59,7 +68,7 @@ pub(crate) async fn follow(bus: Bus, state: watch::Sender<Connectivity>) {
     let result = match connection {
         Ok(connection) => {
             tokio::select! {
-                result = follow_on(&connection, &state) => result,
+                result = follow_on(&connection, &state, &metered) => result,
                 () = state.closed() => Ok(()),
             }
         }
@@ -73,19 +82,23 @@ pub(crate) async fn follow(bus: Bus, state: watch::Sender<Connectivity>) {
         );
     }
     state.send_replace(Connectivity::Unknown);
+    metered.send_replace(false);
 }
 
 /// Reads the connectivity, publishes it, and again at each change, until the portal goes away.
 async fn follow_on(
     connection: &zbus::Connection,
     state: &watch::Sender<Connectivity>,
+    metered: &watch::Sender<bool>,
 ) -> zbus::Result<()> {
     let portal = NetworkMonitorProxy::new(connection).await?;
     // Subscribe first, so that no change between the reading and the subscription is lost. The
     // signal is taken as it comes: version 1 of the portal sent an argument, later ones none.
     let mut changes = portal.inner().receive_signal("changed").await?;
+    metered.send_replace(read_metered(&portal).await?);
     state.send_replace(read(&portal).await?);
     while changes.next().await.is_some() {
+        metered.send_replace(read_metered(&portal).await?);
         let now = read(&portal).await?;
         if state.send_replace(now) != now {
             tracing::debug!(connectivity = ?now, "the network changed");
@@ -110,6 +123,15 @@ async fn read(portal: &NetworkMonitorProxy<'_>) -> zbus::Result<Connectivity> {
     }
 }
 
+/// Whether the connection is metered; not where the portal cannot say.
+async fn read_metered(portal: &NetworkMonitorProxy<'_>) -> zbus::Result<bool> {
+    match portal.get_metered().await {
+        Ok(metered) => Ok(metered),
+        Err(zbus::Error::MethodError(..) | zbus::Error::FDO(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// A name for a D-Bus error, without its text.
 fn error_kind(error: &zbus::Error) -> &'static str {
     match error {
@@ -122,7 +144,7 @@ fn error_kind(error: &zbus::Error) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{BufRead as _, BufReader};
     use std::process::{Child, Command as Process, Stdio};
     use std::sync::Arc;
@@ -164,14 +186,14 @@ mod tests {
     }
 
     /// A private session bus: its own `dbus-daemon`, stopped when dropped.
-    struct PrivateBus {
+    pub(crate) struct PrivateBus {
         daemon: Child,
-        address: String,
+        pub(crate) address: String,
         _dir: tempfile::TempDir,
     }
 
     impl PrivateBus {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let config = dir.path().join("bus.conf");
             std::fs::write(
@@ -293,7 +315,11 @@ mod tests {
         let bus = PrivateBus::start();
         let portal = Portal::serve(&bus, 1, false).await;
         let (sender, mut state) = watch::channel(Connectivity::Unknown);
-        let follower = tokio::spawn(follow(Bus::Address(bus.address.clone()), sender));
+        let follower = tokio::spawn(follow(
+            Bus::Address(bus.address.clone()),
+            sender,
+            watch::Sender::default(),
+        ));
         becomes(&mut state, Connectivity::Offline).await;
         portal.change(3).await;
         portal.change(4).await;
@@ -315,7 +341,11 @@ mod tests {
         let bus = PrivateBus::start();
         let portal = Portal::serve(&bus, 4, true).await;
         let (sender, mut state) = watch::channel(Connectivity::Unknown);
-        let follower = tokio::spawn(follow(Bus::Address(bus.address.clone()), sender));
+        let follower = tokio::spawn(follow(
+            Bus::Address(bus.address.clone()),
+            sender,
+            watch::Sender::default(),
+        ));
         becomes(&mut state, Connectivity::Online).await;
         portal.change(1).await;
         becomes(&mut state, Connectivity::Offline).await;
@@ -327,13 +357,19 @@ mod tests {
         // A bus without the portal.
         let bus = PrivateBus::start();
         let (sender, state) = watch::channel(Connectivity::Online);
-        follow(Bus::Address(bus.address.clone()), sender).await;
+        follow(
+            Bus::Address(bus.address.clone()),
+            sender,
+            watch::Sender::default(),
+        )
+        .await;
         assert_eq!(*state.borrow(), Connectivity::Unknown);
         // No bus at all.
         let (sender, state) = watch::channel(Connectivity::Online);
         follow(
             Bus::Address("unix:path=/nonexistent/my-mail-bus".into()),
             sender,
+            watch::Sender::default(),
         )
         .await;
         assert_eq!(*state.borrow(), Connectivity::Unknown);
@@ -348,7 +384,7 @@ mod tests {
         let done = Arc::clone(&stopped);
         let address = bus.address.clone();
         let follower = tokio::spawn(async move {
-            follow(Bus::Address(address), sender).await;
+            follow(Bus::Address(address), sender, watch::Sender::default()).await;
             done.store(true, Ordering::SeqCst);
         });
         let mut watching = state.clone();

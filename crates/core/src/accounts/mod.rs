@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use my_mail_auth::{AuthConfig, AuthError, Authenticator};
+use my_mail_model::Timestamp;
 use my_mail_store::{Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
@@ -42,11 +43,20 @@ pub use view::{
 
 use self::manager::{Input, Manager};
 use self::ports::{Browser, Keyring, Portal, Records, Vault};
-use self::tokens::Shared;
-use crate::driver::Work;
+use self::tokens::{Shared, TokenService};
+use crate::Settings;
+use crate::agenda;
+use crate::driver::{Daily, Work};
 use crate::event::EventSink;
+use crate::mail::clients::Clients;
 use crate::mail::{self, MailConfig};
+use crate::notify;
+use crate::reading;
+use crate::replies;
+use crate::search;
 use crate::status::StatusCell;
+use crate::storage;
+use crate::writing;
 
 /// A D-Bus bus the core talks to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -75,6 +85,10 @@ pub struct AccountsConfig {
     pub auth: AuthConfig,
     /// How the accounts' mail is read; `None` reads none (accounts only, as some tests want it).
     pub mail: Option<MailConfig>,
+    /// Where notifications of new mail are shown: the desktop's server or, inside Flatpak, the
+    /// portal. `None` shows none, which is also the default, so that nothing but the application itself
+    /// ([`AccountsConfig::system`]) ever writes on somebody's screen.
+    pub notifications: Option<Bus>,
 }
 
 impl AccountsConfig {
@@ -84,6 +98,7 @@ impl AccountsConfig {
     pub fn system() -> Self {
         Self {
             mail: Some(MailConfig::default()),
+            notifications: Some(Bus::Session),
             ..Self::default()
         }
     }
@@ -102,10 +117,19 @@ impl AccountsConfig {
         self
     }
 
-    /// The same, with the keyring and the portal on `bus`.
+    /// The same, with notifications shown on `bus`, or not at all.
+    #[must_use]
+    pub fn with_notifications(mut self, bus: impl Into<Option<Bus>>) -> Self {
+        self.notifications = bus.into();
+        self
+    }
+
+    /// The same, with the keyring and the portal on `bus`, and the notifications too, where there
+    /// are any.
     #[must_use]
     pub fn with_bus(mut self, bus: Bus) -> Self {
         self.keyring = bus.clone();
+        self.notifications = self.notifications.map(|_| bus.clone());
         self.portal = bus;
         self
     }
@@ -142,12 +166,21 @@ pub(crate) struct Opened {
     /// Where the command loop sends mail commands (and the shutdown), if mail is read. The mail
     /// hub runs with the manager.
     pub(crate) mail: Option<mpsc::UnboundedSender<mail::Input>>,
+    /// The same for reading commands; the reading hub runs beside the mail hub.
+    pub(crate) reading: Option<mpsc::UnboundedSender<reading::Input>>,
+    /// The same for writing commands.
+    pub(crate) writing: Option<mpsc::UnboundedSender<writing::Input>>,
+    /// The same for the agenda and the notifications.
+    pub(crate) daily: Option<Daily>,
+    /// The same for the search, which also keeps its index current.
+    pub(crate) search: Option<mpsc::UnboundedSender<search::Input>>,
 }
 
 /// Opens the database and makes the manager with the real keyring and browser, and the mail hub
 /// beside it.
 pub(crate) async fn open(
     config: AccountsConfig,
+    settings: watch::Receiver<Settings>,
     events: EventSink,
     status: StatusCell,
 ) -> Result<Opened, AccountsError> {
@@ -158,6 +191,7 @@ pub(crate) async fn open(
     .map_err(AccountsError::Store)?;
     let authenticator = Authenticator::new(&config.auth).map_err(AccountsError::Auth)?;
     let (connectivity, network) = watch::channel(Connectivity::Unknown);
+    let (metered, is_metered) = watch::channel(false);
     let (needs_sign_in, needs_receiver) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(
         authenticator,
@@ -175,27 +209,184 @@ pub(crate) async fn open(
         status,
     )
     .await?;
-    let hub = config
-        .mail
-        .map(|mail| mail::open(mail, store, shared.mailboxes(), network, events));
-    let manager = opened.run;
     let portal = config.portal;
-    let (inputs, hub) = hub.map(|hub| (hub.inputs, hub.run)).unzip();
-    opened.mail = inputs;
+    let mut hubs = Vec::new();
+    if let Some(mail) = config.mail {
+        let around = Around {
+            store,
+            clients: Clients::new(mail.graph.clone()),
+            shared,
+            network,
+            metered: is_metered,
+            settings,
+            portal: portal.clone(),
+            events,
+        };
+        hubs = around.hubs(mail, config.notifications, &mut opened);
+    }
+    let manager = opened.run;
     // The network is followed while the manager runs, and no longer.
     opened.run = Box::pin(async move {
-        let follower = tokio::spawn(network::follow(portal, connectivity));
-        // A task of its own: should it ever fail, the accounts go on.
-        let hub = hub.map(tokio::spawn);
+        let follower = tokio::spawn(network::follow(portal, connectivity, metered));
+        // Tasks of their own: should one ever fail, the accounts go on.
+        let hubs: Vec<_> = hubs.into_iter().map(tokio::spawn).collect();
         manager.await;
         follower.abort();
-        if let Some(hub) = hub {
-            // The core's shutdown stopped it before the manager; this is for a manager that
+        for hub in hubs {
+            // The core's shutdown stopped them before the manager; this is for a manager that
             // ended on its own.
             hub.abort();
         }
     });
     Ok(opened)
+}
+
+/// What every hub around the accounts' mail works with.
+struct Around {
+    store: Store,
+    clients: Clients<TokenService<Keyring>>,
+    shared: Arc<Shared<Keyring>>,
+    network: watch::Receiver<Connectivity>,
+    metered: watch::Receiver<bool>,
+    settings: watch::Receiver<Settings>,
+    portal: Bus,
+    events: EventSink,
+}
+
+impl Around {
+    /// Makes the hubs, notes in `opened` where their commands go, and returns them to be run.
+    fn hubs(self, mail: MailConfig, notifications: Option<Bus>, opened: &mut Opened) -> Vec<Work> {
+        let waited_for = watch::Sender::new(false);
+        let storage = self.storage(waited_for.subscribe());
+        let replies = self.replies();
+        let reading = self.reading(mail.reading.clone(), waited_for);
+        let agenda = self.agenda();
+        let search = self.search();
+        let notify = notify::open(notify::Parts {
+            store: self.store.clone(),
+            settings: self.settings.clone(),
+            bus: notifications,
+            agenda: Some(agenda.inputs.clone()),
+            since: Timestamp::now(),
+            pace: notify::Pace::default(),
+            events: self.events.clone(),
+        });
+        let writing = writing::open(writing::Parts {
+            config: mail.writing.clone(),
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            settings: self.settings.clone(),
+            notify: Some(notify.inputs.clone()),
+            events: self.events.clone(),
+        });
+        let news = mail::News {
+            reading: Some(reading.inputs.clone()),
+            notify: Some(notify.inputs.clone()),
+            storage: Some(storage.inputs.clone()),
+        };
+        let mailboxes = self.shared.mailboxes();
+        let mail = mail::open(
+            mail,
+            self.clients,
+            news,
+            self.store,
+            mailboxes,
+            self.network,
+            self.events,
+        );
+        opened.mail = Some(mail.inputs);
+        opened.reading = Some(reading.inputs);
+        opened.writing = Some(writing.inputs);
+        opened.search = Some(search.inputs);
+        opened.daily = Some(Daily {
+            agenda: agenda.inputs,
+            notify: notify.inputs,
+            storage: storage.inputs,
+            replies: replies.inputs,
+        });
+        vec![
+            mail.run,
+            reading.run,
+            writing.run,
+            search.run,
+            agenda.run,
+            notify.run,
+            storage.run,
+            replies.run,
+        ]
+    }
+
+    fn storage(&self, waited_for: watch::Receiver<bool>) -> storage::Opened {
+        storage::open(storage::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            metered: self.metered.clone(),
+            waited_for,
+            settings: self.settings.clone(),
+            free_space: storage::free_space,
+            pace: storage::Pace::default(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn replies(&self) -> replies::Opened {
+        replies::open(replies::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            desktop: reading::DesktopPortal(self.portal.clone()),
+            pace: replies::Pace::default(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn reading(
+        &self,
+        config: reading::ReadingConfig,
+        waited_for: watch::Sender<bool>,
+    ) -> reading::Opened {
+        reading::open(reading::Parts {
+            config,
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            settings: self.settings.clone(),
+            desktop: reading::DesktopPortal(self.portal.clone()),
+            waited_for,
+            events: self.events.clone(),
+        })
+    }
+
+    fn agenda(&self) -> agenda::Opened {
+        agenda::open(agenda::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            settings: self.settings.clone(),
+            desktop: reading::DesktopPortal(self.portal.clone()),
+            clock: agenda::clock::SystemClock::new(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn search(&self) -> search::Opened {
+        search::open(search::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            settings: self.settings.clone(),
+            pace: search::Pace::default(),
+            events: self.events.clone(),
+        })
+    }
 }
 
 /// Makes the manager around shared state made in advance (the tests keep a handle on it).
@@ -232,6 +423,10 @@ pub(crate) async fn assemble<R: Records, V: Vault, B: Browser>(
         initial,
         run: Box::pin(manager.run(receiver, needs_sign_in)),
         mail: None,
+        reading: None,
+        writing: None,
+        daily: None,
+        search: None,
     })
 }
 

@@ -2,6 +2,7 @@
 //! (everything the status bar of DESIGN §3.1 shows).
 
 use my_mail_model::{FolderId, MessageId, Timestamp};
+use my_mail_store::Touched;
 
 /// Whether the computer is online, as far as the desktop says (the freedesktop `NetworkMonitor`
 /// portal, which the core follows).
@@ -25,6 +26,12 @@ pub enum Notice {
     Messages(MessageChanges),
     /// The account's own addresses were read again: the "To me" filter may match other messages.
     Addresses,
+    /// Something the user changed reached the server, or came back from it refused, and this is
+    /// what it touched here. Also sent when it touched nothing: how many changes wait, and what
+    /// failed, may be different now.
+    Sent(Touched),
+    /// The account's list of categories changed.
+    Categories,
     /// How the account's sync stands changed.
     Status(SyncStatus),
     /// Microsoft refuses the account's sign-in: the engine has stopped asking until its owner
@@ -60,6 +67,9 @@ pub struct MessageChanges {
     pub removed: Vec<MessageId>,
     /// Other folders that lost messages to it.
     pub moved_from: Vec<FolderId>,
+    /// Whether the page was of the folder's first load or of a pass started over: then what is new
+    /// here may be old mail, and nobody is told that it came in.
+    pub in_full_pass: bool,
     /// Whether the folder is now stored in full (the page ended its first pass, or a pass started
     /// over).
     pub completed: bool,

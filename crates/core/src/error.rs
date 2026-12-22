@@ -29,6 +29,15 @@ pub enum CoreError {
     #[error("could not open the accounts")]
     Accounts(#[source] AccountsError),
 
+    /// my-mail runs already; it took over what this start was asked to open. This is not a failure:
+    /// the process ends with success.
+    #[error("my-mail is running already and took over")]
+    HandedOver,
+
+    /// my-mail runs already, and does not answer.
+    #[error("my-mail is running already, and does not answer")]
+    NotAnswering,
+
     /// The core has shut down and accepts no more commands.
     #[error("the core has stopped")]
     Stopped,
@@ -72,6 +81,16 @@ mod tests {
                 CoreError::Signals(io::Error::other("no handlers")),
                 "Signals",
                 "could not listen for termination signals",
+            ),
+            (
+                CoreError::HandedOver,
+                "HandedOver",
+                "my-mail is running already and took over",
+            ),
+            (
+                CoreError::NotAnswering,
+                "NotAnswering",
+                "my-mail is running already, and does not answer",
             ),
             (CoreError::Stopped, "Stopped", "the core has stopped"),
             (

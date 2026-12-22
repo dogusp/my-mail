@@ -8,17 +8,21 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub use file::default_settings_directory;
-pub use values::{Density, SettingChange, Settings};
+pub use values::{
+    AccentPreference, AfterRemoving, Density, KeepOffline, MarkRead, MotionPreference,
+    NotificationContent, SettingChange, Settings, TEXT_SIZE_STEP, TEXT_SIZES,
+};
 
 use crate::driver::Work;
 
 /// The settings of a running core: what they are now, and the way to the task that keeps them.
 #[derive(Debug, Default)]
 pub(crate) struct Keeper {
-    current: Settings,
+    /// What they are now, for the parts of the core that follow them.
+    current: watch::Sender<Settings>,
     /// `None` when they are not kept.
     file: Option<mpsc::UnboundedSender<file::Input>>,
 }
@@ -33,23 +37,29 @@ impl Keeper {
         let file = file::SettingsFile::open(directory);
         let (inputs, receiver) = mpsc::unbounded_channel();
         let keeper = Self {
-            current: file.settings(),
+            current: watch::Sender::new(file.settings()),
             file: Some(inputs),
         };
         (keeper, Some(Box::pin(file::keep(file, receiver))))
     }
 
     pub(crate) fn current(&self) -> Settings {
-        self.current
+        *self.current.borrow()
+    }
+
+    /// Follows them.
+    pub(crate) fn follow(&self) -> watch::Receiver<Settings> {
+        self.current.subscribe()
     }
 
     /// Makes one change; the settings after it, unless they are the same.
     pub(crate) fn change(&mut self, change: SettingChange) -> Option<Settings> {
-        let after = self.current.after(change);
-        if after == self.current {
+        let before = self.current();
+        let after = before.after(change);
+        if after == before {
             return None;
         }
-        self.current = after;
+        self.current.send_replace(after);
         if let Some(file) = &self.file
             && file.send(file::Input::Save(after)).is_err()
         {

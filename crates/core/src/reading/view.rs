@@ -1,0 +1,839 @@
+//! What the interface sends to and hears from the reading hub (`docs/ARCHITECTURE.md` §9.8).
+//!
+//! Everything a message says is untrusted; `Debug` shows none of it.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use my_mail_model::{
+    AccountId, ClaimedAddress, ConversationKey, Day, FolderRole, Mailbox, MessageId,
+    MessageSummary, SafeFileName, ServerId, Timestamp,
+};
+use my_mail_pictures::Picture;
+use my_mail_sanitize::{Link, RemoteContent, Sanitized};
+use my_mail_store::{InvitationAnswer, PictureSender as AllowedSender};
+
+use crate::ParentWindow;
+
+/// One showing of a message or a conversation. The interface takes a new number each time it opens
+/// something, so what is said of an earlier showing is recognised and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PaneId(pub u64);
+
+/// What is to be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadingTarget {
+    /// One message.
+    Message(MessageId),
+    /// A conversation, whole: whatever the list's filter leaves out of it, and the user's own
+    /// answers from Sent Items too.
+    Conversation(ConversationKey),
+}
+
+/// What the interface asks for. Those with a `pane` are ignored once it is over.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadingCommand {
+    /// Show `target` in place of what was open. Answered with [`ReadingEvent::Shown`], or
+    /// [`ReadingEvent::Gone`]; then with the bodies of the messages that are open.
+    Open {
+        /// The new showing.
+        pane: PaneId,
+        /// What to show.
+        target: ReadingTarget,
+    },
+    /// Nothing is shown any more.
+    Close {
+        /// The showing that ends.
+        pane: PaneId,
+    },
+    /// Show `target` in a window of its own, beside the pane and other windows. Answered as
+    /// [`Open`](Self::Open) is.
+    OpenWindow {
+        /// The new showing.
+        pane: PaneId,
+        /// What to show.
+        target: ReadingTarget,
+    },
+    /// A window was closed.
+    CloseWindow {
+        /// The showing that ends.
+        pane: PaneId,
+    },
+    /// Unfold up to 100 messages of a long conversation, the newest of those that
+    /// [`Folded`] stands for; answered with [`ReadingEvent::Shown`].
+    ShowMore {
+        /// The showing.
+        pane: PaneId,
+        /// [`Folded::position`].
+        position: usize,
+    },
+    /// Folds or unfolds a message of a conversation; an unfolded one gets its body.
+    SetOpen {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// Whether it is unfolded.
+        open: bool,
+    },
+    /// Ask for the body again.
+    TryAgain {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+    },
+    /// The messages the user is likely to open next, the likeliest first (the rows after the open
+    /// one): the first [`MAX_AHEAD`](super::MAX_AHEAD) are fetched while nothing else is waited for.
+    /// Replaces the ones before.
+    FetchAhead {
+        /// The messages.
+        messages: Vec<MessageId>,
+    },
+    /// Load the remote pictures of the message in this showing ("Show once").
+    ShowPictures {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+    },
+    /// Always load the pictures of the message's sender, in its account ("Always for …"). Where the
+    /// sender cannot be trusted to be who it says ([`ReadMessage::can_always_show_pictures`]) they load
+    /// this once only.
+    AlwaysShowPictures {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+    },
+    /// No longer load the pictures of `sender` by themselves ("Block pictures from …").
+    BlockPictures {
+        /// The account.
+        account: AccountId,
+        /// The sender's address.
+        sender: ClaimedAddress,
+    },
+    /// Open a link of the message in the browser. When its words name another place, or it is not a
+    /// link of the message as it was given to the interface, [`ReadingEvent::LinkQuestion`] comes
+    /// instead, unless `confirmed`.
+    OpenLink {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// The link's address.
+        url: String,
+        /// The user saw the question and said yes.
+        confirmed: bool,
+        /// The window it is opened for.
+        window: ParentWindow,
+    },
+    /// Download an attachment and open it with the user's application for it. A program is
+    /// refused.
+    OpenAttachment {
+        /// The attachment.
+        file: FileId,
+        /// The window it is opened for.
+        window: ParentWindow,
+    },
+    /// Save an attachment as `to`, which the user chose in the portal's file chooser; what is there is
+    /// replaced once the whole file has arrived.
+    SaveAttachment {
+        /// The attachment.
+        file: FileId,
+        /// The file to write.
+        to: PathBuf,
+    },
+    /// Save every file of the message in `folder`, which the user chose. Nothing there is replaced:
+    /// a name that is taken gets a number.
+    SaveAllAttachments {
+        /// The message.
+        message: MessageId,
+        /// The folder.
+        folder: PathBuf,
+    },
+    /// Stop a download.
+    CancelAttachment {
+        /// The attachment.
+        file: FileId,
+    },
+    /// Answer the message's invitation. It is sent after [`ANSWER_DELAY`](super::ANSWER_DELAY), until
+    /// when [`UndoAnswer`](Self::UndoAnswer) takes it back for certain.
+    AnswerInvitation {
+        /// The message.
+        message: MessageId,
+        /// The answer.
+        answer: InvitationAnswer,
+        /// Another time, from and to; not with an acceptance.
+        propose: Option<(Timestamp, Timestamp)>,
+        /// A few words to the organiser; may be empty.
+        comment: String,
+    },
+    /// Take the answer back.
+    UndoAnswer {
+        /// The message.
+        message: MessageId,
+    },
+    /// Take a cancelled meeting out of the calendar.
+    RemoveFromCalendar {
+        /// The message.
+        message: MessageId,
+    },
+    /// What the user's calendar has between two moments, for choosing another time. Answered with
+    /// [`ReadingEvent::Calendar`].
+    QueryCalendar {
+        /// Comes back with the answer.
+        request: u64,
+        /// The message with the invitation, whose own meeting is left out.
+        message: MessageId,
+        /// From when.
+        from: Timestamp,
+        /// Until when.
+        until: Timestamp,
+    },
+    /// Report whose pictures always load; answered with [`ReadingEvent::AllowedSenders`], now and
+    /// whenever it changes.
+    QueryAllowedSenders,
+    /// No longer load the pictures of `address` by themselves, in any account.
+    BlockSender {
+        /// The sender's address.
+        address: ClaimedAddress,
+    },
+    /// Take that back.
+    UndoBlockSender {
+        /// The sender's address.
+        address: ClaimedAddress,
+    },
+}
+
+impl ReadingCommand {
+    const fn kind(&self) -> &'static str {
+        match self {
+            Self::Open { .. } => "Open",
+            Self::Close { .. } => "Close",
+            Self::OpenWindow { .. } => "OpenWindow",
+            Self::CloseWindow { .. } => "CloseWindow",
+            Self::ShowMore { .. } => "ShowMore",
+            Self::SetOpen { .. } => "SetOpen",
+            Self::TryAgain { .. } => "TryAgain",
+            Self::FetchAhead { .. } => "FetchAhead",
+            Self::ShowPictures { .. } => "ShowPictures",
+            Self::AlwaysShowPictures { .. } => "AlwaysShowPictures",
+            Self::BlockPictures { .. } => "BlockPictures",
+            Self::OpenLink { .. } => "OpenLink",
+            Self::OpenAttachment { .. } => "OpenAttachment",
+            Self::SaveAttachment { .. } => "SaveAttachment",
+            Self::SaveAllAttachments { .. } => "SaveAllAttachments",
+            Self::CancelAttachment { .. } => "CancelAttachment",
+            Self::AnswerInvitation { .. } => "AnswerInvitation",
+            Self::UndoAnswer { .. } => "UndoAnswer",
+            Self::RemoveFromCalendar { .. } => "RemoveFromCalendar",
+            Self::QueryCalendar { .. } => "QueryCalendar",
+            Self::QueryAllowedSenders => "QueryAllowedSenders",
+            Self::BlockSender { .. } => "BlockSender",
+            Self::UndoBlockSender { .. } => "UndoBlockSender",
+        }
+    }
+}
+
+impl fmt::Debug for ReadingCommand {
+    /// The command's name alone: links, paths and comments are the user's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.kind())
+    }
+}
+
+/// An attachment of a message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileId {
+    /// The message.
+    pub message: MessageId,
+    /// The server's id of the attachment.
+    pub attachment: ServerId,
+}
+
+/// What the reading hub tells.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadingEvent {
+    /// The messages shown, first and whenever one came, went or changed (read, flagged, moved).
+    Shown(Shown),
+    /// What was opened does not exist (any more): it was moved or deleted elsewhere.
+    Gone {
+        /// The showing.
+        pane: PaneId,
+    },
+    /// A message's body, or why there is none.
+    Body {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// The body.
+        body: BodyState,
+    },
+    /// A message's attachments, once they are known, and again when that changes.
+    Attachments {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// The attachments.
+        attachments: Attachments,
+    },
+    /// How a download goes, also after its message is no longer shown.
+    File {
+        /// The attachment.
+        file: FileId,
+        /// How it goes.
+        state: FileState,
+    },
+    /// Nothing of a message could be saved with "Save all": its files are not known.
+    SaveAllFailed {
+        /// The message.
+        message: MessageId,
+        /// Why.
+        problem: FileProblem,
+    },
+    /// The invitation in a message, first as it was kept and then as the calendar has it.
+    Invitation {
+        /// The message.
+        message: MessageId,
+        /// The invitation.
+        invitation: Box<Invitation>,
+    },
+    /// An answer reached the server.
+    AnswerSent {
+        /// The message with the invitation.
+        message: MessageId,
+        /// The answer.
+        answer: InvitationAnswer,
+    },
+    /// A meeting could not be taken out of the calendar.
+    RemoveFromCalendarFailed {
+        /// The message.
+        message: MessageId,
+        /// Why.
+        problem: Problem,
+    },
+    /// What the calendar has.
+    Calendar {
+        /// The request's number.
+        request: u64,
+        /// What takes the user's time, the earliest first.
+        busy: Result<Vec<BusyTime>, Problem>,
+    },
+    /// Ask before opening a link: its words name another place, or it is none of the message's.
+    LinkQuestion {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// Where it goes.
+        url: String,
+        /// The place its words name.
+        claims: Option<String>,
+    },
+    /// The browser could not be opened.
+    LinkFailed {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// The link, so that it can be copied.
+        url: String,
+    },
+    /// An unread message was in sight as long as [`Settings::mark_read`](crate::Settings::mark_read)
+    /// asks for: mark it as read. At most once for a message in a showing.
+    Seen {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+    },
+    /// Whose pictures always load, the newest first.
+    AllowedSenders(Vec<AllowedSender>),
+}
+
+impl ReadingEvent {
+    /// The event's name without its contents, for logs.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Shown(_) => "Reading.Shown",
+            Self::Gone { .. } => "Reading.Gone",
+            Self::Body { .. } => "Reading.Body",
+            Self::Attachments { .. } => "Reading.Attachments",
+            Self::File { .. } => "Reading.File",
+            Self::SaveAllFailed { .. } => "Reading.SaveAllFailed",
+            Self::Invitation { .. } => "Reading.Invitation",
+            Self::AnswerSent { .. } => "Reading.AnswerSent",
+            Self::RemoveFromCalendarFailed { .. } => "Reading.RemoveFromCalendarFailed",
+            Self::Calendar { .. } => "Reading.Calendar",
+            Self::LinkQuestion { .. } => "Reading.LinkQuestion",
+            Self::LinkFailed { .. } => "Reading.LinkFailed",
+            Self::Seen { .. } => "Reading.Seen",
+            Self::AllowedSenders(_) => "Reading.AllowedSenders",
+        }
+    }
+}
+
+impl fmt::Debug for ReadingEvent {
+    /// The state's own `Debug` where it matters, and never a word of a message.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct(self.kind());
+        match self {
+            Self::Shown(shown) => debug.field("messages", &shown.messages.len()),
+            Self::Body { message, body, .. } => debug.field("message", message).field("body", body),
+            Self::Attachments { attachments, .. } => debug.field("attachments", attachments),
+            Self::File { state, .. } => debug.field("state", state),
+            Self::Invitation { invitation, .. } => debug.field("invitation", invitation),
+            Self::SaveAllFailed { problem, .. } => debug.field("problem", problem),
+            Self::RemoveFromCalendarFailed { problem, .. } => debug.field("problem", problem),
+            _ => &mut debug,
+        };
+        debug.finish_non_exhaustive()
+    }
+}
+
+/// The messages shown, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// The showing.
+    pub pane: PaneId,
+    /// The messages in view.
+    pub messages: Vec<ReadMessage>,
+    /// The lines that stand for messages that are not, from top to bottom; usually none or one.
+    pub folded: Vec<Folded>,
+    /// How many messages there are in all.
+    pub total: u32,
+    /// How many of them are not read.
+    pub unread: u32,
+    /// Who wrote them besides the user, the latest first: up to three.
+    pub people: Vec<Mailbox>,
+    /// How many more people there are.
+    pub more_people: u32,
+}
+
+/// A line in a long conversation that stands for messages out of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Folded {
+    /// The row of [`Shown::messages`] it stands before.
+    pub position: usize,
+    /// How many messages it stands for; at least one.
+    pub count: u32,
+    /// When the oldest of them came.
+    pub from: Timestamp,
+    /// When the newest of them came.
+    pub until: Timestamp,
+    /// How many of them are not on this computer.
+    pub not_here: u32,
+}
+
+/// A message being read, without its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadMessage {
+    /// The message as the list shows it.
+    pub message: MessageSummary,
+    /// Its To recipients.
+    pub to: Vec<Mailbox>,
+    /// Its Cc recipients.
+    pub cc: Vec<Mailbox>,
+    /// The role of the folder it is in.
+    pub folder_role: FolderRole,
+    /// Whether it is unfolded.
+    pub open: bool,
+    /// The account's own addresses in comparison form ([`ClaimedAddress::key`]): "to you".
+    pub own: Vec<String>,
+    /// The address the sender's name contains, when it is not the sender's.
+    pub name_claims: Option<String>,
+    /// Whether the pictures of its sender always load.
+    pub pictures_allowed: bool,
+    /// Whether "Always for …" can be offered: the sender is somebody in particular, and nothing
+    /// about the message says that it may be somebody else.
+    pub can_always_show_pictures: bool,
+}
+
+/// A message's body, or what is there instead.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BodyState {
+    /// It is being fetched.
+    Loading,
+    /// A sanitised page.
+    Html(HtmlBody),
+    /// Plain text.
+    Text(TextBody),
+    /// It is not on this computer and there is no connection. It loads by itself when there is.
+    Offline,
+    /// It could not be loaded.
+    Error(Problem),
+    /// The message was moved or deleted elsewhere.
+    Gone,
+}
+
+impl fmt::Debug for BodyState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Loading => f.write_str("Loading"),
+            Self::Html(html) => html.fmt(f),
+            Self::Text(text) => text.fmt(f),
+            Self::Offline => f.write_str("Offline"),
+            Self::Error(problem) => f.debug_tuple("Error").field(problem).finish(),
+            Self::Gone => f.write_str("Gone"),
+        }
+    }
+}
+
+/// An HTML body, safe to show.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HtmlBody {
+    /// The message. Its report has the links and whether it sets colours of its own.
+    pub message: Arc<Sanitized>,
+    /// What it was sanitised with: whether its remote pictures may load.
+    pub remote: RemoteContent,
+    /// The pictures inside it by their Content-ID, checked. They are this message's only.
+    pub parts: Arc<HashMap<String, Picture>>,
+    /// What there is to say about remote pictures.
+    pub pictures: RemotePictures,
+}
+
+impl fmt::Debug for HtmlBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Html")
+            .field("pictures", &self.pictures)
+            .field("parts", &self.parts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The remote pictures of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemotePictures {
+    /// It has none worth a word. (Tracking pixels never load, whatever is allowed.)
+    None,
+    /// It has some, and they were not loaded.
+    Blocked,
+    /// They may load.
+    Allowed,
+}
+
+/// A plain-text body.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TextBody {
+    /// The text, without the marks (`>`) of its quotes.
+    pub text: String,
+    /// The quoted parts, whole lines, in order.
+    pub quotes: Vec<Quote>,
+    /// The links, in order, at most [`MAX_LINKS`](super::plain::MAX_LINKS).
+    pub links: Vec<TextLink>,
+}
+
+impl fmt::Debug for TextBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Text")
+            .field("quotes", &self.quotes.len())
+            .field("links", &self.links.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Quoted lines of a plain text. Positions are in UTF-16 units, as the interface counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quote {
+    /// Where it starts.
+    pub start: usize,
+    /// How long it is, without the last line's end.
+    pub length: usize,
+    /// 1 for a quote, 2 for one inside it, up to 5.
+    pub depth: u8,
+}
+
+/// A link in a plain text. Positions are in UTF-16 units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextLink {
+    /// Where it starts.
+    pub start: usize,
+    /// How long it is.
+    pub length: usize,
+    /// Where it goes.
+    pub link: Link,
+}
+
+/// The files that came with a message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Attachments {
+    /// The files, without the pictures shown inside the body.
+    pub files: Vec<AttachedFile>,
+    /// Why they are not known, when the message has some.
+    pub problem: Option<Problem>,
+}
+
+/// A file that came with a message. `Debug` does not show its name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttachedFile {
+    /// Which it is.
+    pub id: FileId,
+    /// Its name to show and to save it under.
+    pub name: SafeFileName,
+    /// About how many bytes it has.
+    pub size: u64,
+    /// What can be done with it.
+    pub kind: FileKind,
+}
+
+impl fmt::Debug for AttachedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachedFile")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What can be done with an attached file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// It can be opened and saved.
+    File,
+    /// A program: it can be saved, and is never opened.
+    Program,
+    /// A link to a file in the cloud: "open" shows the message in the browser, where the link is.
+    /// There is nothing to save.
+    CloudLink,
+}
+
+/// How a download goes.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FileState {
+    /// It is on its way.
+    Downloading {
+        /// The bytes that arrived.
+        received: u64,
+        /// About how many there are.
+        total: u64,
+    },
+    /// It was opened.
+    Opened,
+    /// It was saved here.
+    Saved(PathBuf),
+    /// It was stopped.
+    Cancelled,
+    /// It failed.
+    Failed(FileProblem),
+}
+
+impl fmt::Debug for FileState {
+    /// Without the path.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Downloading { received, total } => write!(f, "Downloading({received}/{total})"),
+            Self::Opened => f.write_str("Opened"),
+            Self::Saved(_) => f.write_str("Saved"),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Failed(problem) => f.debug_tuple("Failed").field(problem).finish(),
+        }
+    }
+}
+
+/// Why a file was not opened or saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileProblem {
+    /// It could not be fetched.
+    Fetch(Problem),
+    /// The disk is full.
+    DiskFull,
+    /// It may not be written there.
+    NotAllowed,
+    /// The folder does not exist (any more).
+    NoFolder,
+    /// It could not be written for another reason; technical words.
+    Write(String),
+    /// It is much larger than the message said.
+    TooLarge,
+    /// It is a program: my-mail does not open programs.
+    Program,
+    /// It is a link: there is nothing to save.
+    NothingToSave,
+    /// No application opened it.
+    NoApplication,
+}
+
+/// Why something could not be had from the server or from this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// The reason.
+    pub reason: ProblemReason,
+    /// Technical words for "Details", without an address, a subject or a token.
+    pub details: String,
+}
+
+/// The reasons the interface has words for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProblemReason {
+    /// There is no connection.
+    Offline,
+    /// The account has to be signed in again.
+    SignInAgain,
+    /// The keyring with the sign-in is locked.
+    KeyringLocked,
+    /// Microsoft asks to wait.
+    Busy,
+    /// Microsoft did not answer as expected. Trying again usually helps.
+    NoAnswer,
+    /// It is not there (any more).
+    NotFound,
+    /// The organisation or the mailbox does not allow it.
+    NotAllowed,
+    /// The mailbox cannot be reached.
+    MailboxUnavailable,
+    /// The mail kept on this computer could not be read.
+    Storage,
+    /// Anything else.
+    Unexpected,
+}
+
+/// An invitation as the card shows it. `Debug` shows no words of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Invitation {
+    /// What it is now.
+    pub state: InvitationState,
+    /// The meeting's title.
+    pub title: String,
+    /// When it is, if that could be read.
+    pub time: Option<InvitationTime>,
+    /// Whether it is a series; the time is its first meeting's.
+    pub repeats: bool,
+    /// Where it is; may be empty.
+    pub location: String,
+    /// Whether an answer can be given now.
+    pub can_answer: bool,
+    /// Whether the organiser takes proposals of another time.
+    pub can_propose: bool,
+    /// The answer given, or on its way.
+    pub answer: Option<InvitationAnswer>,
+    /// How the answer on its way does.
+    pub progress: AnswerProgress,
+    /// What the calendar has at that time.
+    pub availability: Availability,
+}
+
+impl fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Invitation")
+            .field("state", &self.state)
+            .field("can_answer", &self.can_answer)
+            .field("answer", &self.answer)
+            .field("progress", &self.progress)
+            .field("availability", &self.availability)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What became of an invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvitationState {
+    /// The meeting takes place.
+    Open,
+    /// The meeting was cancelled; `in_calendar` while it can be taken out of the calendar.
+    Cancelled {
+        /// Whether it is still there.
+        in_calendar: bool,
+    },
+    /// A newer invitation replaced it.
+    OutOfDate,
+    /// It is not in the calendar: it was declined, or deleted there.
+    NotInCalendar,
+    /// The user's own meeting.
+    Own,
+}
+
+/// When a meeting is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvitationTime {
+    /// From one moment to another.
+    Timed {
+        /// Its start.
+        start: Timestamp,
+        /// Its end.
+        end: Timestamp,
+    },
+    /// On whole days, the same dates everywhere.
+    AllDay {
+        /// The first day.
+        first: Day,
+        /// The last day.
+        last: Day,
+    },
+}
+
+/// How an answer on its way does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerProgress {
+    /// There is none on its way.
+    None,
+    /// It is sent at this moment, or once there is a connection; until then Undo is certain.
+    Waiting {
+        /// The moment.
+        until: Timestamp,
+        /// It would be out by now, and waits for the connection or for Microsoft.
+        delayed: bool,
+    },
+    /// It is being sent, or my-mail is finding out whether it was: too late for Undo.
+    Sending,
+    /// It is not known whether it arrived, and asking the calendar did not tell. The user can
+    /// answer again.
+    Unknown,
+    /// It was not given.
+    Failed(Problem),
+}
+
+/// What the calendar has at the time of a meeting. `Debug` shows no title.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Availability {
+    /// Not known: offline, or not asked for.
+    Unknown,
+    /// Nothing: "You are free then".
+    Free,
+    /// This, what is certain first.
+    Conflicts(Vec<BusyTime>),
+}
+
+impl fmt::Debug for Availability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("Unknown"),
+            Self::Free => f.write_str("Free"),
+            Self::Conflicts(with) => write!(f, "Conflicts({})", with.len()),
+        }
+    }
+}
+
+/// Something in the calendar.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BusyTime {
+    /// Its title.
+    pub title: String,
+    /// From when, where the user is.
+    pub start: Timestamp,
+    /// Until when.
+    pub end: Timestamp,
+    /// Whether it lasts whole days.
+    pub all_day: bool,
+    /// Whether it is not certain.
+    pub tentative: bool,
+}
+
+impl fmt::Debug for BusyTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BusyTime")
+            .field("all_day", &self.all_day)
+            .field("tentative", &self.tentative)
+            .finish_non_exhaustive()
+    }
+}

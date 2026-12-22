@@ -200,7 +200,7 @@ fn print(text: &str) -> ExitCode {
 fn run_app(options: &Options) -> Result<(), RunError> {
     let config = CoreConfig {
         handle_signals: true,
-        theme: options.theme,
+        theme: Some(options.theme),
         appearance: AppearanceSource::SessionBus,
         accounts: Some(accounts_config()?),
         settings: my_mail_core::default_settings_directory(),

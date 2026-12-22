@@ -103,6 +103,8 @@ pub(crate) fn remote_message(server_id: &str, received_at: i64) -> RemoteMessage
         read: true,
         draft: false,
         flag: FlagStatus::NotFlagged,
+        flag_dates: None,
+        categories: Vec::new(),
         importance: Importance::Normal,
         has_attachments: false,
         meeting: None,

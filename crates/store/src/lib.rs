@@ -4,7 +4,7 @@
 //! mail.db`): where the file lives, its permissions, the connection's settings, the numbered
 //! migrations of its schema, and the queries. Today that is the accounts (milestone M1), and the
 //! folders, the message list, where each sync stands and the folder pane's favourites and collapsed
-//! rows (M2); the search index joins it later.
+//! rows (M2), what the user changes until the server has it (M4), and the search index (M6).
 //! No secret is ever stored here: refresh tokens belong to the system keyring.
 //!
 //! [`Store`] is the whole interface: open it, then call its async methods from any task.
@@ -24,7 +24,14 @@
 //! ```
 
 mod accounts;
+mod actions;
+mod agenda;
+mod answers;
+mod bodies;
+mod contents;
 mod database;
+mod db;
+mod draft_files;
 mod error;
 mod files;
 mod folders;
@@ -33,12 +40,32 @@ mod messages;
 mod missing;
 mod pane;
 mod paths;
+mod replies;
 mod schema;
+mod search;
+mod space;
 mod store;
 mod sync;
 #[cfg(test)]
 mod testing;
+mod writing;
 
+pub use actions::{
+    Acted, Answer, CategoryProblem, CategoryResult, CategoryTask, CategoryWork, Chosen,
+    ChosenFacts, Deletion, DeletionResult, DeletionWork, FolderProblem, FolderResult, FolderTask,
+    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, RemoteCategory, Send,
+    SenderResult, SenderWork, Sent, StepDone, StepFailure, Touched, Undone, Work, can_try_again,
+};
+pub use agenda::{
+    CalendarAnswer, CalendarEntry, CalendarFacts, CalendarPerson, CalendarTime, KeptAgenda,
+    KeptSeries,
+};
+pub use answers::{InvitationAnswer, PendingAnswer};
+pub use bodies::{
+    AttachmentKind, AttachmentRecord, BlockedSender, BodyKind, BodyRevision, ConversationPart,
+    Keeping, KeptBody, MessageToRead, PictureSender,
+};
+pub use draft_files::{Copied, CopyError};
 pub use error::{Cause, StoreError};
 pub use folders::{FolderChange, FolderPage, FoldersApplied};
 pub use list::{
@@ -51,6 +78,16 @@ pub use pane::{Collapsed, PaneRow};
 pub use paths::{
     DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, data_directory_from, default_data_directory,
 };
+pub use replies::KeptReplies;
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
+pub use search::{
+    FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, MailQuery, SNIPPET_CHARS,
+    SearchOrder,
+};
+pub use space::ToFetch;
 pub use store::{PURGE_CHUNK, Store};
 pub use sync::SyncState;
+pub use writing::{
+    DraftFile, DraftRow, KnownPerson, NewDraft, NewDraftFile, Origin, OutboxRow, ServerCopy,
+    Signature, SignatureChoice,
+};

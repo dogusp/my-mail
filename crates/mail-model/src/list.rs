@@ -48,8 +48,6 @@ pub enum SortBy {
     /// By subject without its reply and forward markers, from A to Z; messages with the same
     /// subject newest first.
     Subject,
-    /// Largest first, then newest first; messages whose size the server did not say come last.
-    Size,
 }
 
 /// Whether the list shows one row per conversation or one per message.
@@ -85,8 +83,7 @@ pub struct ListView {
     pub focus: Option<Classification>,
     /// What it is sorted by.
     pub sort: SortBy,
-    /// Whether the natural order of [`ListView::sort`] is turned around: oldest first, Z to A,
-    /// smallest first. The reversed list is exactly the natural one read from the end.
+    /// Whether the natural order of [`ListView::sort`] is turned around: oldest first or Z to A. The reversed list is exactly the natural one read from the end.
     pub reversed: bool,
     /// One row per conversation or per message, as the user chose; see
     /// [`ListView::groups_conversations`] for when it applies.
@@ -164,7 +161,6 @@ mod tests {
             ),
             (folder, SortBy::From, Grouping::Conversations, false),
             (folder, SortBy::Subject, Grouping::Conversations, false),
-            (folder, SortBy::Size, Grouping::Conversations, false),
             (folder, SortBy::Date, Grouping::Messages, false),
             (
                 ListScope::AllInboxes,

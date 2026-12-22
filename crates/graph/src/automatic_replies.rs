@@ -82,6 +82,22 @@ impl<T: AccessTokens> GraphClient<T> {
         parse(&body.json()?).map_err(|problem| unexpected(body.status, problem))
     }
 
+    /// The name of the mailbox's time zone, as Microsoft keeps it: usually Windows' (`Turkey Standard
+    /// Time`), sometimes IANA's. `None` when there is none that can be used.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GraphError`].
+    pub async fn mailbox_time_zone(&self) -> Result<Option<String>, GraphError> {
+        let url = self.me(["mailboxSettings", "timeZone"]);
+        let body = self.get(url, Request::Plain, &[]).await?;
+        let zone = body.json()?;
+        let zone = zone.get("value").and_then(Value::as_str);
+        // Read as the zone of a time is.
+        let zone = zone.and_then(|zone| WallTime::midnight((2000, 1, 1), zone));
+        Ok(zone.map(|time| time.zone().to_owned()))
+    }
+
     /// Sets the mailbox's automatic replies, all of them; the answer is what the mailbox keeps.
     ///
     /// While they are off, or on without an end, a period the mailbox had stays stored there

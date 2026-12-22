@@ -46,7 +46,7 @@ mod tests {
         assert!(get().is_none(), "nothing is installed before main does it");
 
         let dark = CoreConfig {
-            theme: ThemePreference::Dark,
+            theme: Some(ThemePreference::Dark),
             ..CoreConfig::default()
         };
         let (core, _events) = Core::start(dark).unwrap();

@@ -17,7 +17,7 @@ use crate::fragment::{Converted, Fragment, collect_pictures};
 use crate::markup::{NodeId, ROOT, Tree};
 use crate::original::{AnswerKind, Original, OriginalBody};
 use crate::picture::{EmbeddedPicture, PictureSource, take_embedded};
-use crate::recipient::{RecipientEntry, looks_like_address};
+use crate::recipient::RecipientEntry;
 use crate::scope::{ORIGINAL_CLASS, Sheet, scope};
 use crate::sheet::{Rules, needed};
 use crate::style::{Declarations, Style};
@@ -314,19 +314,10 @@ fn line(inlines: Vec<Inline>) -> Block {
     })
 }
 
-/// The name of `mailbox`, or its address when there is none or the name looks like another one.
-fn shown_name(mailbox: &Mailbox) -> &str {
-    if looks_like_address(mailbox.name.as_str()) && !mailbox.address.as_str().is_empty() {
-        mailbox.address.as_str()
-    } else {
-        mailbox.label()
-    }
-}
-
 /// `On Mon, 14 Dec 2026 at 09:58, Mara Weber wrote:`
 fn attribution(original: &Original<'_>) -> Document {
     let author = original.from.as_ref().or(original.sender.as_ref());
-    let author = author.map(shown_name).filter(|label| !label.is_empty());
+    let author = author.map(Mailbox::label).filter(|label| !label.is_empty());
     let sent = original.sent.map(|sent| {
         let (date, time) = sent.date_and_time();
         format!("On {date} at {time}")

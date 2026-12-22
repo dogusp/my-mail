@@ -140,7 +140,7 @@ fn registration_columns(registration: AppRegistration) -> (Option<String>, Optio
 /// caller was told is on the disk before it touches the keyring. A failure to go back to
 /// `NORMAL` is ignored: the connection then stays safer than needed, and the next durable write
 /// sets it again.
-fn durably<T>(
+pub(crate) fn durably<T>(
     connection: &mut Connection,
     path: &Path,
     write: impl FnOnce(&mut Connection) -> Result<T, StoreError>,
@@ -415,6 +415,39 @@ pub(crate) fn set_removal_pending(
     })
 }
 
+/// Which accounts sort their mail into Focused and Other, every account in order.
+pub(crate) fn sorts_focused(
+    connection: &Connection,
+    path: &Path,
+) -> Result<Vec<(AccountId, bool)>, StoreError> {
+    let db = crate::db::Db::new(connection, path);
+    db.all(
+        "SELECT id, sorts_focused FROM accounts WHERE removal_pending = 0 ORDER BY position",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+    )?
+    .into_iter()
+    .map(|(id, sorts)| Ok((id.parse().map_err(|_| db.invalid("accounts", "id"))?, sorts)))
+    .collect()
+}
+
+/// Says whether the account `id` sorts its mail into Focused and Other.
+pub(crate) fn set_sorts_focused(
+    connection: &mut Connection,
+    path: &Path,
+    id: AccountId,
+    sorts: bool,
+) -> Result<(), StoreError> {
+    let changed = crate::db::Db::new(connection, path).run(
+        "UPDATE accounts SET sorts_focused = ?2 WHERE id = ?1",
+        params![id.to_string(), sorts],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::NotFound { id });
+    }
+    Ok(())
+}
+
 /// Puts the accounts in the order of `order`, which must name every account exactly once.
 pub(crate) fn reorder(
     connection: &mut Connection,
@@ -606,7 +639,7 @@ mod tests {
                 "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                  'work_or_school', '11111111-2222-4333-8444-555555555555', \
                  '11111111-2222-4333-8444-555555555556', 'user@example.com', 'User', NULL, NULL, \
-                 0, 0, 0)",
+                 0, 0, 0, 1)",
                 [],
             )
             .unwrap();

@@ -6,11 +6,18 @@
 
 use std::ops::RangeInclusive;
 
+use my_mail_compose::UndoWindow;
 use serde_json::{Map, Value};
+
+use super::ThemePreference;
+use crate::accent::AccentColour;
 
 /// The widths a pane can have, in the interface's pixels. Far wider than any the interface
 /// allows, which fits them to its window: this only keeps nonsense out.
 const PANE_WIDTHS: RangeInclusive<u32> = 1..=10_000;
+
+/// How large a message's body can be drawn, in percent (`docs/DESIGN.md` §3.1, "Body").
+const BODY_ZOOMS: RangeInclusive<u32> = 50..=200;
 
 /// How tightly the lists are drawn (`docs/DESIGN.md` §3.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -31,9 +38,182 @@ impl Density {
     }
 }
 
+/// What a notification of new mail shows (`docs/DESIGN.md` §3.6): others may see the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NotificationContent {
+    /// Who it is from, the subject and the first line.
+    #[default]
+    Everything,
+    /// Who it is from.
+    SenderOnly,
+    /// That there is new mail, and nothing else.
+    NewMailOnly,
+}
+
+impl NotificationContent {
+    const ALL: [Self; 3] = [Self::Everything, Self::SenderOnly, Self::NewMailOnly];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Everything => "everything",
+            Self::SenderOnly => "sender",
+            Self::NewMailOnly => "new_mail",
+        }
+    }
+}
+
+/// Implements what a choice of words needs: every choice, and the word the file has for it.
+macro_rules! words {
+    ($choice:ty, [$($value:expr => $word:literal),+ $(,)?]) => {
+        impl $choice {
+            /// Every choice, in the order the settings list them.
+            pub const ALL: &'static [Self] = &[$($value),+];
+
+            const fn as_str(self) -> &'static str {
+                // In the order of `ALL`.
+                const WORDS: &[&str] = &[$($word),+];
+                WORDS[self as usize]
+            }
+
+            fn from_word(word: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|choice| choice.as_str() == word)
+            }
+        }
+    };
+}
+
+/// Where the accent colour comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AccentPreference {
+    /// The desktop's accent colour, or blue when it has none.
+    #[default]
+    System,
+    /// One of ours.
+    Colour(AccentColour),
+}
+
+impl AccentPreference {
+    const SYSTEM: &'static str = "system";
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => Self::SYSTEM,
+            Self::Colour(colour) => colour.as_str(),
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        if word == Self::SYSTEM {
+            return Some(Self::System);
+        }
+        AccentColour::ALL
+            .into_iter()
+            .find(|colour| colour.as_str() == word)
+            .map(Self::Colour)
+    }
+}
+
+/// How much moves on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MotionPreference {
+    /// As the desktop says.
+    #[default]
+    System,
+    /// Little.
+    Reduced,
+    /// Everything, whatever the desktop says.
+    Full,
+}
+
+words!(MotionPreference, [
+    Self::System => "system",
+    Self::Reduced => "reduced",
+    Self::Full => "full",
+]);
+
+/// When a message that is shown counts as read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MarkRead {
+    /// At once.
+    #[default]
+    OnOpen,
+    /// After three seconds, for people who look through a list with the arrow keys.
+    AfterThreeSeconds,
+    /// Only when the user marks it.
+    Never,
+}
+
+words!(MarkRead, [
+    Self::OnOpen => "on_open",
+    Self::AfterThreeSeconds => "after_three_seconds",
+    Self::Never => "never",
+]);
+
+/// What is opened after the open message was archived, deleted or moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AfterRemoving {
+    /// The next one: the older one, below.
+    #[default]
+    Next,
+    /// The one above.
+    Previous,
+    /// Nothing.
+    Nothing,
+}
+
+words!(AfterRemoving, [
+    Self::Next => "next",
+    Self::Previous => "previous",
+    Self::Nothing => "nothing",
+]);
+
+/// How long the text and the files of mail are kept on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeepOffline {
+    /// A month.
+    OneMonth,
+    /// Three months.
+    #[default]
+    ThreeMonths,
+    /// A year.
+    OneYear,
+    /// For good.
+    Everything,
+}
+
+words!(KeepOffline, [
+    Self::OneMonth => "one_month",
+    Self::ThreeMonths => "three_months",
+    Self::OneYear => "one_year",
+    Self::Everything => "everything",
+]);
+
+impl KeepOffline {
+    /// How many months, or `None` for good.
+    #[must_use]
+    pub const fn months(self) -> Option<u32> {
+        match self {
+            Self::OneMonth => Some(1),
+            Self::ThreeMonths => Some(3),
+            Self::OneYear => Some(12),
+            Self::Everything => None,
+        }
+    }
+}
+
+/// The text sizes that can be chosen, in percent, and the step between them.
+pub const TEXT_SIZES: RangeInclusive<u32> = 90..=150;
+/// The step between two text sizes.
+pub const TEXT_SIZE_STEP: u32 = 10;
+
+fn is_text_size(percent: u32) -> bool {
+    TEXT_SIZES.contains(&percent) && percent.is_multiple_of(TEXT_SIZE_STEP)
+}
+
 /// The user's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(clippy::struct_excessive_bools, reason = "each is a switch of its own")]
 pub struct Settings {
     /// The folder pane's width as the user dragged it; `None` for the design's own.
     pub folder_pane_width: Option<u32>,
@@ -48,6 +228,32 @@ pub struct Settings {
     /// Whether the message list shows conversations
     /// ([`ListView::grouping`](my_mail_model::ListView::grouping)).
     pub conversations: bool,
+    /// Whether new mail, and mail that could not be sent, is told of with a notification.
+    pub notifications: bool,
+    /// What a notification of new mail shows.
+    pub notification_content: NotificationContent,
+    /// Whether the next meeting is shown under the folders.
+    pub next_meeting: bool,
+    /// Light or dark.
+    pub theme: ThemePreference,
+    /// The accent colour.
+    pub accent: AccentPreference,
+    /// The size of text in the whole window, in percent: one of [`TEXT_SIZES`].
+    pub text_size: u32,
+    /// How much moves.
+    pub motion: MotionPreference,
+    /// Whether the desktop draws the window's title bar.
+    pub desktop_title_bar: bool,
+    /// When a message that is shown counts as read.
+    pub mark_read: MarkRead,
+    /// What is opened after the open message left the list.
+    pub after_removing: AfterRemoving,
+    /// How long text and files are kept, in every account.
+    pub keep_offline: KeepOffline,
+    /// How large the bodies of messages are drawn, in percent: 50 to 200.
+    pub body_zoom: u32,
+    /// How long "Undo" is offered after Send.
+    pub undo_send: UndoWindow,
 }
 
 impl Default for Settings {
@@ -59,6 +265,19 @@ impl Default for Settings {
             density: Density::Comfortable,
             previews: true,
             conversations: true,
+            notifications: true,
+            notification_content: NotificationContent::Everything,
+            next_meeting: true,
+            theme: ThemePreference::default(),
+            accent: AccentPreference::default(),
+            text_size: 100,
+            motion: MotionPreference::default(),
+            desktop_title_bar: false,
+            mark_read: MarkRead::default(),
+            after_removing: AfterRemoving::default(),
+            keep_offline: KeepOffline::default(),
+            body_zoom: 100,
+            undo_send: UndoWindow::default(),
         }
     }
 }
@@ -79,6 +298,32 @@ pub enum SettingChange {
     Previews(bool),
     /// [`Settings::conversations`].
     Conversations(bool),
+    /// [`Settings::notifications`].
+    Notifications(bool),
+    /// [`Settings::notification_content`].
+    NotificationContent(NotificationContent),
+    /// [`Settings::next_meeting`].
+    NextMeeting(bool),
+    /// [`Settings::theme`].
+    Theme(ThemePreference),
+    /// [`Settings::accent`].
+    Accent(AccentPreference),
+    /// [`Settings::text_size`].
+    TextSize(u32),
+    /// [`Settings::motion`].
+    Motion(MotionPreference),
+    /// [`Settings::desktop_title_bar`].
+    DesktopTitleBar(bool),
+    /// [`Settings::mark_read`].
+    MarkRead(MarkRead),
+    /// [`Settings::after_removing`].
+    AfterRemoving(AfterRemoving),
+    /// [`Settings::keep_offline`].
+    KeepOffline(KeepOffline),
+    /// [`Settings::body_zoom`].
+    BodyZoom(u32),
+    /// [`Settings::undo_send`].
+    UndoSend(UndoWindow),
 }
 
 const FOLDER_PANE_WIDTH: &str = "folder_pane_width";
@@ -87,6 +332,19 @@ const FOLDER_PANE_SHOWN: &str = "folder_pane_shown";
 const DENSITY: &str = "density";
 const PREVIEWS: &str = "previews";
 const CONVERSATIONS: &str = "conversations";
+const NOTIFICATIONS: &str = "notifications";
+const NOTIFICATION_CONTENT: &str = "notification_content";
+const NEXT_MEETING: &str = "next_meeting";
+const THEME: &str = "theme";
+const ACCENT: &str = "accent";
+const TEXT_SIZE: &str = "text_size";
+const MOTION: &str = "motion";
+const DESKTOP_TITLE_BAR: &str = "desktop_title_bar";
+const MARK_READ: &str = "mark_read";
+const AFTER_REMOVING: &str = "after_removing";
+const KEEP_OFFLINE: &str = "keep_offline";
+const BODY_ZOOM: &str = "body_zoom";
+const UNDO_SEND: &str = "undo_send_seconds";
 
 impl Settings {
     /// The settings a file's JSON object says.
@@ -99,6 +357,7 @@ impl Settings {
                 .filter(|width| PANE_WIDTHS.contains(width))
         };
         let switch = |name, default| file.get(name).and_then(Value::as_bool).unwrap_or(default);
+        let word = |name| file.get(name).and_then(Value::as_str);
         Self {
             folder_pane_width: width(FOLDER_PANE_WIDTH),
             list_pane_width: width(LIST_PANE_WIDTH),
@@ -110,6 +369,61 @@ impl Settings {
             },
             previews: switch(PREVIEWS, default.previews),
             conversations: switch(CONVERSATIONS, default.conversations),
+            notifications: switch(NOTIFICATIONS, default.notifications),
+            notification_content: file
+                .get(NOTIFICATION_CONTENT)
+                .and_then(Value::as_str)
+                .and_then(|name| {
+                    NotificationContent::ALL
+                        .into_iter()
+                        .find(|content| content.as_str() == name)
+                })
+                .unwrap_or(default.notification_content),
+            next_meeting: switch(NEXT_MEETING, default.next_meeting),
+            theme: word(THEME)
+                .and_then(|word| {
+                    ThemePreference::ALL
+                        .into_iter()
+                        .find(|theme| theme.as_str() == word)
+                })
+                .unwrap_or(default.theme),
+            accent: word(ACCENT)
+                .and_then(AccentPreference::from_word)
+                .unwrap_or(default.accent),
+            text_size: file
+                .get(TEXT_SIZE)
+                .and_then(Value::as_u64)
+                .and_then(|percent| u32::try_from(percent).ok())
+                .filter(|percent| is_text_size(*percent))
+                .unwrap_or(default.text_size),
+            motion: word(MOTION)
+                .and_then(MotionPreference::from_word)
+                .unwrap_or(default.motion),
+            desktop_title_bar: switch(DESKTOP_TITLE_BAR, default.desktop_title_bar),
+            mark_read: word(MARK_READ)
+                .and_then(MarkRead::from_word)
+                .unwrap_or(default.mark_read),
+            after_removing: word(AFTER_REMOVING)
+                .and_then(AfterRemoving::from_word)
+                .unwrap_or(default.after_removing),
+            keep_offline: word(KEEP_OFFLINE)
+                .and_then(KeepOffline::from_word)
+                .unwrap_or(default.keep_offline),
+            body_zoom: file
+                .get(BODY_ZOOM)
+                .and_then(Value::as_u64)
+                .and_then(|zoom| u32::try_from(zoom).ok())
+                .filter(|zoom| BODY_ZOOMS.contains(zoom))
+                .unwrap_or(default.body_zoom),
+            undo_send: file
+                .get(UNDO_SEND)
+                .and_then(Value::as_u64)
+                .and_then(|seconds| {
+                    UndoWindow::ALL
+                        .into_iter()
+                        .find(|window| window.duration().as_secs() == seconds)
+                })
+                .unwrap_or(default.undo_send),
         }
     }
 
@@ -129,12 +443,28 @@ impl Settings {
             (DENSITY, self.density.as_str().into()),
             (PREVIEWS, self.previews.into()),
             (CONVERSATIONS, self.conversations.into()),
+            (NOTIFICATIONS, self.notifications.into()),
+            (
+                NOTIFICATION_CONTENT,
+                self.notification_content.as_str().into(),
+            ),
+            (NEXT_MEETING, self.next_meeting.into()),
+            (THEME, self.theme.as_str().into()),
+            (ACCENT, self.accent.as_str().into()),
+            (TEXT_SIZE, self.text_size.into()),
+            (MOTION, self.motion.as_str().into()),
+            (DESKTOP_TITLE_BAR, self.desktop_title_bar.into()),
+            (MARK_READ, self.mark_read.as_str().into()),
+            (AFTER_REMOVING, self.after_removing.as_str().into()),
+            (KEEP_OFFLINE, self.keep_offline.as_str().into()),
+            (BODY_ZOOM, self.body_zoom.into()),
+            (UNDO_SEND, self.undo_send.duration().as_secs().into()),
         ] {
             file.insert(name.to_owned(), value);
         }
     }
 
-    /// The settings after `change`. A width that makes no sense changes nothing.
+    /// The settings after `change`. A width, a zoom or a size that makes no sense changes nothing.
     pub(super) fn after(mut self, change: SettingChange) -> Self {
         let sane = |width: &Option<u32>| width.is_none_or(|width| PANE_WIDTHS.contains(&width));
         match change {
@@ -142,11 +472,28 @@ impl Settings {
                 self.folder_pane_width = width;
             }
             SettingChange::ListPaneWidth(width) if sane(&width) => self.list_pane_width = width,
-            SettingChange::FolderPaneWidth(_) | SettingChange::ListPaneWidth(_) => {}
             SettingChange::FolderPaneShown(shown) => self.folder_pane_shown = shown,
             SettingChange::Density(density) => self.density = density,
             SettingChange::Previews(shown) => self.previews = shown,
             SettingChange::Conversations(shown) => self.conversations = shown,
+            SettingChange::Notifications(on) => self.notifications = on,
+            SettingChange::NotificationContent(content) => self.notification_content = content,
+            SettingChange::NextMeeting(shown) => self.next_meeting = shown,
+            SettingChange::Theme(theme) => self.theme = theme,
+            SettingChange::Accent(accent) => self.accent = accent,
+            SettingChange::TextSize(percent) if is_text_size(percent) => self.text_size = percent,
+            SettingChange::Motion(motion) => self.motion = motion,
+            SettingChange::DesktopTitleBar(on) => self.desktop_title_bar = on,
+            SettingChange::MarkRead(when) => self.mark_read = when,
+            SettingChange::AfterRemoving(what) => self.after_removing = what,
+            SettingChange::KeepOffline(time) => self.keep_offline = time,
+            SettingChange::BodyZoom(zoom) if BODY_ZOOMS.contains(&zoom) => self.body_zoom = zoom,
+            // Out of its bounds.
+            SettingChange::FolderPaneWidth(_)
+            | SettingChange::ListPaneWidth(_)
+            | SettingChange::TextSize(_)
+            | SettingChange::BodyZoom(_) => {}
+            SettingChange::UndoSend(window) => self.undo_send = window,
         }
         self
     }
@@ -175,7 +522,11 @@ mod tests {
     fn a_value_that_makes_no_sense_is_the_default_and_spoils_no_other() {
         let file = object(json!({
             "folder_pane_width": "wide", "list_pane_width": 400, "folder_pane_shown": 1,
-            "density": "tiny", "previews": false, "conversations": null
+            "density": "tiny", "previews": false, "conversations": null,
+            "notifications": "off", "notification_content": "all of it", "next_meeting": 0,
+            "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
+            "desktop_title_bar": "yes", "mark_read": 3, "after_removing": "", "keep_offline": 12,
+            "body_zoom": 49, "undo_send_seconds": 7
         }));
         let expected = Settings {
             list_pane_width: Some(400),
@@ -205,6 +556,21 @@ mod tests {
             SettingChange::Density(Density::Compact),
             SettingChange::Previews(false),
             SettingChange::Conversations(false),
+            SettingChange::Notifications(false),
+            SettingChange::NotificationContent(NotificationContent::SenderOnly),
+            SettingChange::NotificationContent(NotificationContent::NewMailOnly),
+            SettingChange::NextMeeting(false),
+            SettingChange::Theme(ThemePreference::Dark),
+            SettingChange::Accent(AccentPreference::Colour(AccentColour::Sage)),
+            SettingChange::TextSize(130),
+            SettingChange::Motion(MotionPreference::Reduced),
+            SettingChange::DesktopTitleBar(true),
+            SettingChange::MarkRead(MarkRead::Never),
+            SettingChange::AfterRemoving(AfterRemoving::Previous),
+            SettingChange::KeepOffline(KeepOffline::Everything),
+            SettingChange::BodyZoom(125),
+            SettingChange::UndoSend(UndoWindow::Off),
+            SettingChange::UndoSend(UndoWindow::Seconds30),
         ] {
             let after = settings.after(change);
             assert_ne!(after, settings, "{change:?}");
@@ -218,6 +584,19 @@ mod tests {
             density: Density::Compact,
             previews: false,
             conversations: false,
+            notifications: false,
+            notification_content: NotificationContent::NewMailOnly,
+            next_meeting: false,
+            theme: ThemePreference::Dark,
+            accent: AccentPreference::Colour(AccentColour::Sage),
+            text_size: 130,
+            motion: MotionPreference::Reduced,
+            desktop_title_bar: true,
+            mark_read: MarkRead::Never,
+            after_removing: AfterRemoving::Previous,
+            keep_offline: KeepOffline::Everything,
+            body_zoom: 125,
+            undo_send: UndoWindow::Seconds30,
         };
         assert_eq!(settings, expected);
         for nonsense in [Some(0), Some(10_001)] {
@@ -230,24 +609,69 @@ mod tests {
                 settings
             );
         }
+        for nonsense in [0, 80, 95, 160, u32::MAX] {
+            assert_eq!(settings.after(SettingChange::TextSize(nonsense)), settings);
+        }
+        for nonsense in [0, 49, 201] {
+            assert_eq!(settings.after(SettingChange::BodyZoom(nonsense)), settings);
+        }
         let reset = settings.after(SettingChange::FolderPaneWidth(None));
         assert_eq!(reset.folder_pane_width, None);
     }
 
+    #[test]
+    fn how_long_mail_is_kept_is_what_the_words_say() {
+        assert_eq!(Settings::default().keep_offline.months(), Some(3));
+        let months: Vec<_> = KeepOffline::ALL.iter().map(|time| time.months()).collect();
+        assert_eq!(months, [Some(1), Some(3), Some(12), None]);
+    }
+
     fn settings() -> impl Strategy<Value = Settings> {
         let width = || proptest::option::of(PANE_WIDTHS);
-        (width(), width(), any::<[bool; 4]>()).prop_map(|(folders, list, on)| Settings {
-            folder_pane_width: folders,
-            list_pane_width: list,
-            folder_pane_shown: on[0],
-            density: if on[1] {
-                Density::Compact
-            } else {
-                Density::Comfortable
+        let content = proptest::sample::select(NotificationContent::ALL.as_slice());
+        let accent = proptest::option::of(proptest::sample::select(AccentColour::ALL.as_slice()));
+        let look = (
+            proptest::sample::select(ThemePreference::ALL.as_slice()),
+            accent.prop_map(|colour| {
+                colour.map_or(AccentPreference::System, AccentPreference::Colour)
+            }),
+            (9_u32..=15).prop_map(|tens| tens * 10),
+            proptest::sample::select(MotionPreference::ALL),
+        );
+        let mail = (
+            proptest::sample::select(MarkRead::ALL),
+            proptest::sample::select(AfterRemoving::ALL),
+            proptest::sample::select(KeepOffline::ALL),
+            proptest::sample::select(UndoWindow::ALL.as_slice()),
+        );
+        let widths = (width(), width());
+        (widths, any::<[bool; 7]>(), content, BODY_ZOOMS, look, mail).prop_map(
+            |(widths, on, content, zoom, look, mail)| Settings {
+                folder_pane_width: widths.0,
+                list_pane_width: widths.1,
+                folder_pane_shown: on[0],
+                density: if on[1] {
+                    Density::Compact
+                } else {
+                    Density::Comfortable
+                },
+                previews: on[2],
+                conversations: on[3],
+                notifications: on[4],
+                notification_content: content,
+                next_meeting: on[5],
+                body_zoom: zoom,
+                theme: look.0,
+                accent: look.1,
+                text_size: look.2,
+                motion: look.3,
+                desktop_title_bar: on[6],
+                mark_read: mail.0,
+                after_removing: mail.1,
+                keep_offline: mail.2,
+                undo_send: mail.3,
             },
-            previews: on[2],
-            conversations: on[3],
-        })
+        )
     }
 
     proptest! {

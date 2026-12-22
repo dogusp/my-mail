@@ -10,7 +10,8 @@ use std::fmt;
 
 use crate::text::clean_line;
 use crate::{
-    AccountId, ConversationId, DisplayName, EmailAddress, FolderId, MessageId, ServerId, Timestamp,
+    AccountId, CategoryName, ConversationId, DisplayName, EmailAddress, FlagDates, FolderId,
+    MessageId, ServerId, Timestamp,
 };
 
 /// The longest subject kept, in characters (RFC 5322's longest line); a longer one is cut.
@@ -198,10 +199,14 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
-    /// The name, or the address when there is no name.
+    /// The name; the address when there is no name, or when the name
+    /// [looks like an address](DisplayName::looks_like_address): `ceo@example.com` as the name of
+    /// somebody else's address is how a forged message pretends to be from there. A name like that
+    /// stays only when there is no address to show in its place.
     #[must_use]
     pub fn label(&self) -> &str {
-        if self.name.is_empty() {
+        let says_nothing = self.name.is_empty() || self.name.looks_like_address();
+        if says_nothing && !self.address.as_str().is_empty() {
             self.address.as_str()
         } else {
             self.name.as_str()
@@ -295,6 +300,10 @@ pub struct RemoteMessage {
     pub draft: bool,
     /// Its follow-up flag.
     pub flag: FlagStatus,
+    /// The flag's days, when it has some.
+    pub flag_dates: Option<FlagDates>,
+    /// Its categories, in the server's order.
+    pub categories: Vec<CategoryName>,
     /// Its importance.
     pub importance: Importance,
     /// Whether it has attachments that are shown as files (not pictures inside its text).
@@ -339,6 +348,10 @@ pub struct MessagePatch {
     pub draft: Option<bool>,
     /// Its follow-up flag, when sent.
     pub flag: Option<FlagStatus>,
+    /// The flag's days, when sent (with the flag: `Some(None)` is a flag without days).
+    pub flag_dates: Option<Option<FlagDates>>,
+    /// Its categories, when sent.
+    pub categories: Option<Vec<CategoryName>>,
     /// Its importance, when sent.
     pub importance: Option<Importance>,
     /// Whether it has attachments, when sent.
@@ -369,6 +382,8 @@ impl MessagePatch {
         set(&mut message.read, self.read.as_ref());
         set(&mut message.draft, self.draft.as_ref());
         set(&mut message.flag, self.flag.as_ref());
+        set(&mut message.flag_dates, self.flag_dates.as_ref());
+        set(&mut message.categories, self.categories.as_ref());
         set(&mut message.importance, self.importance.as_ref());
         set(&mut message.has_attachments, self.has_attachments.as_ref());
         set(&mut message.meeting, self.meeting.as_ref());
@@ -415,6 +430,10 @@ pub struct MessageSummary {
     pub draft: bool,
     /// Its follow-up flag.
     pub flag: FlagStatus,
+    /// The flag's days, when it has some.
+    pub flag_dates: Option<FlagDates>,
+    /// Its categories, in the server's order.
+    pub categories: Vec<CategoryName>,
     /// Its importance.
     pub importance: Importance,
     /// Whether it has attachments.
@@ -425,9 +444,30 @@ pub struct MessageSummary {
     pub classification: Classification,
     /// Its size in bytes, when the server said.
     pub size: Option<u64>,
+    /// In the Snoozed folder, when it comes back.
+    pub snoozed_until: Option<Timestamp>,
+    /// When it came back from there: it stands in the list as if it had come in then.
+    pub woken_at: Option<Timestamp>,
+}
+
+impl RemoteMessage {
+    /// As [`MessageSummary::is_invitation`].
+    #[must_use]
+    pub fn is_invitation(&self) -> bool {
+        self.meeting == Some(MeetingMessage::Request)
+    }
 }
 
 impl MessageSummary {
+    /// The time it stands at in a list sorted by date: when it comes back while it is snoozed, when
+    /// it came back after that, and when it was received otherwise.
+    #[must_use]
+    pub fn listed_at(&self) -> Timestamp {
+        self.snoozed_until
+            .or(self.woken_at)
+            .unwrap_or(self.received_at)
+    }
+
     /// Whether it is an invitation that can be answered (the list shows the calendar mark).
     #[must_use]
     pub fn is_invitation(&self) -> bool {
@@ -462,6 +502,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::Day;
 
     #[test]
     fn subjects_previews_and_addresses_are_one_clean_line() {
@@ -523,11 +564,15 @@ mod tests {
             read: false,
             draft: false,
             flag: FlagStatus::Flagged,
+            flag_dates: None,
+            categories: Vec::new(),
             importance: Importance::High,
             has_attachments: true,
             meeting: Some(MeetingMessage::Request),
             classification: Classification::Other,
             size: Some(10),
+            snoozed_until: None,
+            woken_at: None,
         };
         let shown = format!("{summary:#?}");
         assert!(!shown.contains("Private"), "{shown}");
@@ -579,12 +624,27 @@ mod tests {
             read: true,
             draft: false,
             flag: FlagStatus::default(),
+            flag_dates: None,
+            categories: Vec::new(),
             importance: Importance::default(),
             has_attachments: false,
             meeting: None,
             classification: Classification::default(),
             size: None,
+            snoozed_until: None,
+            woken_at: None,
         }
+    }
+
+    #[test]
+    fn a_snoozed_message_stands_where_it_comes_back() {
+        let at = Timestamp::from_unix_millis;
+        let mut summary = summary_stub();
+        assert_eq!(summary.listed_at(), at(0));
+        summary.woken_at = Some(at(5));
+        assert_eq!(summary.listed_at(), at(5));
+        summary.snoozed_until = Some(at(9));
+        assert_eq!(summary.listed_at(), at(9));
     }
 
     #[test]
@@ -650,6 +710,34 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_looks_like_an_address_never_stands_in_for_the_real_one() {
+        for name in [
+            "ceo@example.com",
+            "The CEO <ceo@example.com>",
+            "ceo\u{ff20}example.com",
+            "ceo\u{fe6b}example.com",
+            // Its own address too: nothing is lost.
+            "x@evil.example",
+        ] {
+            let mailbox = Mailbox {
+                name: DisplayName::new(name),
+                address: ClaimedAddress::new("X@evil.example"),
+            };
+            assert!(mailbox.name.looks_like_address(), "{name}");
+            assert_eq!(mailbox.label(), "X@evil.example", "{name}");
+            assert_eq!(mailbox.sort_key(), "x@evil.example", "{name}");
+        }
+        // Without an address it is all there is.
+        let nameless = Mailbox {
+            name: DisplayName::new("ceo@example.com"),
+            address: ClaimedAddress::default(),
+        };
+        assert_eq!(nameless.label(), "ceo@example.com");
+        assert!(!DisplayName::new("Mara at Work").looks_like_address());
+        assert!(!DisplayName::default().looks_like_address());
+    }
+
+    #[test]
     fn claimed_addresses_parse_when_deliverable() {
         assert!(
             ClaimedAddress::new("someone@example.com")
@@ -682,6 +770,8 @@ mod tests {
             read: false,
             draft: false,
             flag: FlagStatus::NotFlagged,
+            flag_dates: None,
+            categories: Vec::new(),
             importance: Importance::Normal,
             has_attachments: false,
             meeting: None,
@@ -713,6 +803,11 @@ mod tests {
         assert_eq!(message.subject, original.subject);
         assert_eq!(message.conversation, original.conversation);
         assert_eq!(message.size, original.size, "a patch never carries a size");
+        let day = Day::new(2026, 12, 22).unwrap();
+        let dates = FlagDates {
+            start: day,
+            due: day,
+        };
         let full = MessagePatch {
             conversation: Some(None),
             from: Some(original.from.clone()),
@@ -726,6 +821,8 @@ mod tests {
             read: Some(false),
             draft: Some(true),
             flag: Some(FlagStatus::Complete),
+            flag_dates: Some(Some(dates)),
+            categories: Some(vec![CategoryName::new("Travel").unwrap()]),
             importance: Some(Importance::High),
             has_attachments: Some(true),
             meeting: Some(None),
@@ -740,6 +837,8 @@ mod tests {
         assert_eq!(message.received_at, crate::Timestamp::from_unix_millis(9));
         assert_eq!(message.sent_at, None);
         assert!(!message.read && message.draft && message.has_attachments);
+        assert_eq!(message.flag_dates, Some(dates));
+        assert_eq!(message.categories[0].as_str(), "Travel");
         assert_eq!(message.importance, Importance::High);
         assert_eq!(message.meeting, None);
         assert_eq!(message.classification, Classification::Other);

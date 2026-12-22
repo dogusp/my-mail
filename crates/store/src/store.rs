@@ -13,18 +13,29 @@ use std::sync::Arc;
 use std::thread;
 
 use my_mail_model::{
-    Account, AccountId, ConversationKey, DisplayName, EmailAddress, Folder, FolderId, ListView,
-    MessageId, MessageSummary, NewAccount, ServerId, Timestamp,
+    Account, AccountId, CategoryColour, CategoryName, ConversationKey, DisplayName, EmailAddress,
+    Folder, FolderId, ListScope, ListView, MailAction, MessageId, MessageSummary, NewAccount,
+    ServerId, StepId, Timestamp,
 };
 use rusqlite::Connection;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::error;
 
+use crate::actions::organise::Rearranged;
+use crate::actions::{
+    self, Acted, Answer, CategoryProblem, CategoryResult, Chosen, ChosenFacts, Deletion,
+    DeletionResult, FolderProblem, FolderResult, HistoryStep, ListedCategory, MessageWork,
+    RemoteCategory, SenderResult, SenderWork, Sent, StepFailure, Touched, Undone, Work, organise,
+    queue, snooze, steps,
+};
+use crate::contents::Contents;
+use crate::db::Db;
 use crate::folders::{FolderPage, FoldersApplied};
 use crate::list::{AccountCounts, ConversationWindow, FavouriteCounts, Window, WindowStart};
 use crate::messages::{MessagePage, MessagesApplied};
 use crate::missing::{self, MissingMessage};
 use crate::pane::{Collapsed, PaneRow};
+use crate::search::reader::Reader;
 use crate::sync::SyncState;
 use crate::{StoreError, accounts, database, folders, list, messages, pane, paths, schema};
 
@@ -66,6 +77,11 @@ enum Message {
 pub struct Store {
     sender: mpsc::Sender<Message>,
     path: Arc<Path>,
+    contents: Arc<Contents>,
+    /// Where searches run, beside the store's thread.
+    reader: Arc<Reader>,
+    /// How many rows the store's thread has written; see [`Store::written`].
+    written: watch::Receiver<u64>,
 }
 
 impl Store {
@@ -105,17 +121,40 @@ impl Store {
         if !directory.is_absolute() {
             return Err(StoreError::RelativeDirectory { path: directory });
         }
+        let contents = Arc::new(Contents::new(&directory));
         let (sender, receiver) = mpsc::channel(QUEUE_LENGTH);
         let (opened, opening) = oneshot::channel();
+        let (wrote, written) = watch::channel(0);
         thread::Builder::new()
             .name(THREAD_NAME.to_owned())
-            .spawn(move || run(&directory, migrations, receiver, opened))
+            .spawn(move || run(&directory, migrations, receiver, opened, &wrote))
             .map_err(StoreError::Thread)?;
-        let path = opening.await.map_err(|_| StoreError::Interrupted)??;
+        let path: Arc<Path> = Arc::from(opening.await.map_err(|_| StoreError::Interrupted)??);
         Ok(Self {
             sender,
-            path: Arc::from(path),
+            reader: Arc::new(Reader::new(Arc::clone(&path))),
+            path,
+            contents,
+            written,
         })
+    }
+
+    /// The connection for searching.
+    pub(crate) fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// Changes whenever something was written to the database, whoever asked for it: for what follows
+    /// the stored mail without being told of each change (the search index, open results). It ends
+    /// with the store.
+    #[must_use]
+    pub fn written(&self) -> watch::Receiver<u64> {
+        self.written.clone()
+    }
+
+    /// The files beside the database.
+    pub(crate) fn contents(&self) -> &Arc<Contents> {
+        &self.contents
     }
 
     /// The database file.
@@ -257,8 +296,15 @@ impl Store {
             .await?
             == PURGE_CHUNK
         {}
-        self.call(move |connection, path| accounts::remove(connection, path, id))
-            .await
+        let removed = self
+            .call(move |connection, path| accounts::remove(connection, path, id))
+            .await?;
+        // The files of its messages. It is removed whatever becomes of them: those that stay are
+        // found by the clean-up at the next start.
+        if let Err(error) = self.drop_loose_contents().await {
+            tracing::warn!(%error, "the files of a removed account are left for the clean-up");
+        }
+        Ok(removed)
     }
 
     /// Makes the addresses the account `id` receives mail at its own address and `aliases`
@@ -432,6 +478,28 @@ impl Store {
             .await
     }
 
+    /// Which accounts sort their mail into Focused and Other, every account in order. All mail of
+    /// one that does not is Focused in every list.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn sorts_focused(&self) -> Result<Vec<(AccountId, bool)>, StoreError> {
+        self.call(|connection, path| accounts::sorts_focused(connection, path))
+            .await
+    }
+
+    /// Says whether the account `id` sorts its mail into Focused and Other.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account, and the write errors of
+    /// [`Store::add_account`].
+    pub async fn set_sorts_focused(&self, id: AccountId, sorts: bool) -> Result<(), StoreError> {
+        self.call(move |connection, path| accounts::set_sorts_focused(connection, path, id, sorts))
+            .await
+    }
+
     /// How many rows the list `view` has: conversations or messages, as it shows them.
     ///
     /// # Errors
@@ -559,6 +627,452 @@ impl Store {
         self.call(list::favourite_counts).await
     }
 
+    // ----- What the user does (`actions/`) -----
+
+    /// What is known about the messages of `chosen`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::list_count`].
+    pub async fn describe(&self, chosen: Chosen) -> Result<ChosenFacts, StoreError> {
+        self.step(move |db| actions::describe(db, &chosen)).await
+    }
+
+    /// Does `action` to the messages of `chosen`: at once here, and kept for the server until it
+    /// has it ([`Store::next_work`]). Deleting for good is not done but answered with the
+    /// [`Acted::ask`] to confirm.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::list_count`] and [`Store::add_account`]; nothing is changed then.
+    pub async fn act(&self, chosen: Chosen, action: MailAction) -> Result<Acted, StoreError> {
+        self.step(move |db| actions::act(db, &chosen, &action, Timestamp::now()))
+            .await
+    }
+
+    /// Deletes for good what the user confirmed: exactly the messages the question was about, as
+    /// far as they are still where they were.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn delete_forever(&self, deletion: Deletion) -> Result<Acted, StoreError> {
+        self.step(move |db| actions::delete_forever(db, &deletion))
+            .await
+    }
+
+    /// Marks everything in `scope` as read, what is still being read included.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn mark_all_read(&self, scope: ListScope) -> Result<Acted, StoreError> {
+        self.step(move |db| actions::mark_all_read(db, scope, Timestamp::now()))
+            .await
+    }
+
+    /// Moves everything in `folder` to Deleted Items; in Deleted Items and Junk Email, asks to
+    /// delete it for good.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::FolderNotFound`], and as [`Store::act`].
+    pub async fn empty_folder(&self, folder: FolderId) -> Result<Acted, StoreError> {
+        self.step(move |db| actions::empty(db, folder, Timestamp::now()))
+            .await
+    }
+
+    /// Creates a folder in `parent` (`None`: at the top) and moves `then_move` into it, in one
+    /// step. It can be used at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`]. What is wrong with the folder is in the answer.
+    pub async fn create_folder(
+        &self,
+        account: AccountId,
+        parent: Option<FolderId>,
+        name: String,
+        then_move: Option<Chosen>,
+    ) -> Result<Result<(FolderId, Acted), FolderProblem>, StoreError> {
+        self.step(move |db| {
+            let now = Timestamp::now();
+            actions::create_folder(db, account, parent, &name, then_move.as_ref(), now)
+        })
+        .await
+    }
+
+    /// Renames `folder`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::create_folder`].
+    pub async fn rename_folder(
+        &self,
+        folder: FolderId,
+        name: String,
+    ) -> Result<Result<Acted, FolderProblem>, StoreError> {
+        self.step(move |db| actions::change_folder(db, folder, Rearranged::Named(&name)))
+            .await
+    }
+
+    /// Moves `folder` into `parent` (`None`: to the top).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::create_folder`].
+    pub async fn move_folder(
+        &self,
+        folder: FolderId,
+        parent: Option<FolderId>,
+    ) -> Result<Result<Acted, FolderProblem>, StoreError> {
+        self.step(move |db| actions::change_folder(db, folder, Rearranged::Into(parent)))
+            .await
+    }
+
+    /// Moves `folder` to Deleted Items; inside it, asks to delete it for good.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::create_folder`].
+    pub async fn delete_folder(
+        &self,
+        folder: FolderId,
+    ) -> Result<Result<Acted, FolderProblem>, StoreError> {
+        self.step(move |db| actions::delete_folder(db, folder))
+            .await
+    }
+
+    /// The categories of `account`'s list, by name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::folders`].
+    pub async fn categories(&self, account: AccountId) -> Result<Vec<ListedCategory>, StoreError> {
+        self.step(move |db| organise::categories(db, &account.to_string()))
+            .await
+    }
+
+    /// Adds a category to `account`'s list and gives it to `add_to`, in one step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`]. What is wrong with the category is in the answer.
+    pub async fn create_category(
+        &self,
+        account: AccountId,
+        name: String,
+        colour: CategoryColour,
+        add_to: Option<Chosen>,
+    ) -> Result<Result<Acted, CategoryProblem>, StoreError> {
+        self.step(move |db| {
+            let now = Timestamp::now();
+            actions::create_category(db, account, &name, colour, add_to.as_ref(), now)
+        })
+        .await
+    }
+
+    /// Gives a category another colour, or takes it off the list (`None`). Messages keep its
+    /// name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::create_category`].
+    pub async fn change_category(
+        &self,
+        account: AccountId,
+        name: CategoryName,
+        colour: Option<CategoryColour>,
+    ) -> Result<Result<Acted, CategoryProblem>, StoreError> {
+        self.step(move |db| actions::change_category(db, account, &name, colour))
+            .await
+    }
+
+    /// Sends future mail from the senders of `step`'s messages where the step put those, as a
+    /// part of the step. Answers how many senders.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn always_for_sender(&self, step: StepId) -> Result<u32, StoreError> {
+        self.step(move |db| actions::always_for_sender(db, step))
+            .await
+    }
+
+    /// Takes back `step`, or the newest one. `None` when it is not in the history (any more).
+    /// Only what still is as the step left it is taken back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn undo(&self, step: Option<StepId>) -> Result<Option<Undone>, StoreError> {
+        self.step(move |db| actions::undo(db, step)).await
+    }
+
+    /// Does again what failed of `step`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn try_again(&self, step: StepId) -> Result<Acted, StoreError> {
+        self.step(move |db| actions::try_again(db, step, Timestamp::now()))
+            .await
+    }
+
+    /// The newest step that can be undone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn undoable(&self) -> Result<Option<HistoryStep>, StoreError> {
+        self.step(steps::newest).await
+    }
+
+    /// Forgets the undo history: it is of one run.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn clear_history(&self) -> Result<(), StoreError> {
+        self.step(steps::new_run).await
+    }
+
+    /// What failed for good since this was last asked, one failure for each step, once nothing of the
+    /// step is on its way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn take_failures(&self) -> Result<Vec<StepFailure>, StoreError> {
+        self.step(steps::failures).await
+    }
+
+    /// How many steps have something the server does not have yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn waiting_steps(&self) -> Result<u32, StoreError> {
+        self.step(steps::waiting).await
+    }
+
+    /// The folder the snoozed messages of `account` wait in, and the folders last moved to.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::folders`].
+    pub async fn action_folders(
+        &self,
+        account: AccountId,
+    ) -> Result<(Option<FolderId>, Vec<FolderId>), StoreError> {
+        self.step(move |db| {
+            let account = account.to_string();
+            let snoozed = organise::snoozed_folder(db, &account)?;
+            Ok((
+                snoozed.and_then(FolderId::from_raw),
+                actions::recent_folders(db, &account)?,
+            ))
+        })
+        .await
+    }
+
+    /// Brings the snoozed messages back whose time has come at `now`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn wake(&self, now: Timestamp) -> Result<Touched, StoreError> {
+        self.step(move |db| snooze::wake(db, now)).await
+    }
+
+    /// When the next snoozed message comes back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn next_wake(&self) -> Result<Option<Timestamp>, StoreError> {
+        self.step(snooze::next).await
+    }
+
+    // ----- What goes to the server (`actions/queue.rs`) -----
+
+    /// The next thing to do on the server for `account`, noted as under way: when nothing is
+    /// reported about it, it is asked for before anything is sent again. One at a time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn next_work(
+        &self,
+        account: AccountId,
+        now: Timestamp,
+    ) -> Result<Option<Work>, StoreError> {
+        self.step(move |db| queue::next(db, &account.to_string(), now))
+            .await
+    }
+
+    /// When something of `account` that was put off is to be tried again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn next_retry(&self, account: AccountId) -> Result<Option<Timestamp>, StoreError> {
+        self.step(move |db| queue::next_retry(db, &account.to_string()))
+            .await
+    }
+
+    /// Reports on [`Work::Messages`]: one [`Sent`] for each [`Send`](crate::Send).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn messages_sent(
+        &self,
+        report: Vec<(MessageWork, Vec<Sent>)>,
+        now: Timestamp,
+    ) -> Result<Touched, StoreError> {
+        self.touching(move |db, touched| queue::sent(db, &report, now, touched))
+            .await
+    }
+
+    /// Reports on [`Work::Ask`]: how the server has a message.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn learn(
+        &self,
+        account: AccountId,
+        server_id: ServerId,
+        answer: Answer,
+        now: Timestamp,
+    ) -> Result<Touched, StoreError> {
+        self.touching(move |db, touched| {
+            queue::learn(db, account, &server_id, &answer, now, touched)
+        })
+        .await
+    }
+
+    /// Reports on [`Work::Ask`]: the server failed to say, and is asked again in a while.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn ask_later(
+        &self,
+        account: AccountId,
+        server_id: ServerId,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.step(move |db| queue::ask_later(db, account, &server_id, now))
+            .await
+    }
+
+    /// Reports on one of [`Work::Deletions`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn message_deleted(
+        &self,
+        account: AccountId,
+        server_id: ServerId,
+        result: DeletionResult,
+        now: Timestamp,
+    ) -> Result<Touched, StoreError> {
+        self.touching(move |db, touched| {
+            queue::deleted(db, account, &server_id, &result, now, touched)
+        })
+        .await
+    }
+
+    /// Reports on [`Work::Folder`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn folder_sent(
+        &self,
+        folder: FolderId,
+        result: FolderResult,
+        now: Timestamp,
+    ) -> Result<Touched, StoreError> {
+        self.touching(move |db, touched| organise::folder_done(db, folder, result, now, touched))
+            .await
+    }
+
+    /// Reports on [`Work::Category`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn category_sent(
+        &self,
+        account: AccountId,
+        name: CategoryName,
+        result: CategoryResult,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.step(move |db| organise::category_done(db, &account.to_string(), &name, result, now))
+            .await
+    }
+
+    /// Takes the server's whole list of categories. Answers whether what is shown changed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`], and as [`Store::act`].
+    pub async fn set_categories(
+        &self,
+        account: AccountId,
+        list: Vec<RemoteCategory>,
+    ) -> Result<bool, StoreError> {
+        self.step(move |db| {
+            folders::require_account(db.connection, db.path, account)?;
+            organise::heard_categories(db, &account.to_string(), &list)
+        })
+        .await
+    }
+
+    /// Reports on [`Work::Sender`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn sender_sent(
+        &self,
+        account: AccountId,
+        work: SenderWork,
+        result: SenderResult,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.step(move |db| organise::sender_done(db, &account.to_string(), &work, result, now))
+            .await
+    }
+
+    /// Runs `work` in one transaction on the store's thread.
+    async fn step<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: std::marker::Send + 'static,
+        F: FnOnce(Db<'_>) -> Result<T, StoreError> + std::marker::Send + 'static,
+    {
+        self.call(move |connection, path| actions::transaction(connection, path, work))
+            .await
+    }
+
+    /// As [`Store::step`], with what it touched.
+    async fn touching<F>(&self, work: F) -> Result<Touched, StoreError>
+    where
+        F: FnOnce(Db<'_>, &mut Touched) -> Result<(), StoreError> + std::marker::Send + 'static,
+    {
+        self.step(move |db| {
+            let mut touched = Touched::default();
+            work(db, &mut touched)?;
+            Ok(touched)
+        })
+        .await
+    }
+
     /// Closes the database after the requests already sent, for every handle. Requests sent after
     /// this, through any handle, fail with [`StoreError::Closed`]. Closing a closed store does
     /// nothing.
@@ -567,6 +1081,8 @@ impl Store {
     ///
     /// The error SQLite gave when closing the connection.
     pub async fn close(self) -> Result<(), StoreError> {
+        // First: the last connection to close is the one that tidies up the write-ahead log.
+        self.reader.close().await;
         let (reply, answer) = oneshot::channel();
         if self.sender.send(Message::Close(reply)).await.is_err() {
             return Ok(());
@@ -603,6 +1119,7 @@ fn run(
     migrations: &[&str],
     receiver: mpsc::Receiver<Message>,
     opened: oneshot::Sender<Result<PathBuf, StoreError>>,
+    wrote: &watch::Sender<u64>,
 ) {
     let (connection, path) =
         match panic::catch_unwind(AssertUnwindSafe(|| database::open(directory, migrations))) {
@@ -621,14 +1138,22 @@ fn run(
         // Whoever opened the store stopped waiting; there is nobody to serve.
         return;
     }
-    serve(Database { connection, path }, receiver);
+    serve(Database { connection, path }, receiver, wrote);
 }
 
 /// Handles requests until the store is closed or every handle is dropped.
-fn serve(mut database: Database, mut receiver: mpsc::Receiver<Message>) {
+fn serve(
+    mut database: Database,
+    mut receiver: mpsc::Receiver<Message>,
+    wrote: &watch::Sender<u64>,
+) {
     while let Some(message) = receiver.blocking_recv() {
         match message {
-            Message::Job(job) => handle(&mut database, job),
+            Message::Job(job) => {
+                handle(&mut database, job);
+                let rows = database.connection.total_changes();
+                wrote.send_if_modified(|known| std::mem::replace(known, rows) != rows);
+            }
             Message::Close(reply) => {
                 close(database, receiver, reply);
                 return;

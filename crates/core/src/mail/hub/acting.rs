@@ -1,0 +1,511 @@
+//! What the user does to mail, in the hub: the commands of `docs/ARCHITECTURE.md` §9.6, what is told
+//! after them and after the server answered, and the snoozed messages whose time has come.
+//!
+//! The store applies an action at once and keeps it for the server; the engines send it. The hub
+//! only passes on: it names the lists, keeps the one open question, and tells what changed right
+//! away, without the pause that gathers what the sync finds.
+
+use std::time::Duration;
+
+use my_mail_model::{AccountId, MailAction, StepId, Timestamp};
+use my_mail_store::{Acted, Chosen, Deletion, StoreError, Touched};
+use tokio::time::Instant;
+
+use super::super::Mailbox;
+use super::super::actions::{
+    AccountCategories, ActionCommand, ActionEvent, ActionUndone, CategoryProblem, FolderProblem,
+    Question, QuestionId, Selection, SelectionFacts, UndoHistory, WaitingChanges,
+};
+use super::super::view::MailEvent;
+use super::{Hub, unreadable};
+use crate::accounts::error_details;
+use crate::{notify, reading, storage};
+
+/// The longest wait before the snoozed messages are looked at again: the computer may have slept
+/// meanwhile, or its clock been set, which no timer notices.
+const LOOK_AGAIN: Duration = Duration::from_mins(1);
+
+/// The state of the actions.
+#[derive(Debug, Default)]
+pub(super) struct Acting {
+    /// The question asked last, until it is answered.
+    question: Option<(QuestionId, Deletion)>,
+    questions: u64,
+    /// What was told last.
+    waiting: Option<WaitingChanges>,
+    history: Option<UndoHistory>,
+    categories: std::collections::BTreeMap<AccountId, AccountCategories>,
+}
+
+impl Acting {
+    /// Tell everything again.
+    pub(super) fn forget_told(&mut self) {
+        self.waiting = None;
+        self.history = None;
+        self.categories.clear();
+    }
+
+    /// `account` is not shown any more.
+    pub(super) fn account_left(&mut self, account: AccountId) {
+        self.categories.remove(&account);
+    }
+}
+
+impl<M: Mailbox> Hub<M> {
+    /// The first thing in a run: the history is of the run before.
+    pub(super) async fn begin_acting(&mut self) {
+        if let Err(error) = self.store.clear_history().await {
+            tracing::warn!(%error, "the undo history of the last run could not be cleared");
+        }
+        self.stale.steps = true;
+        self.wake().await;
+    }
+
+    fn did(&self, event: ActionEvent) {
+        self.emit(MailEvent::Did(event));
+    }
+
+    /// The messages a selection names; `None` when its list is not the open one.
+    fn chosen(&self, selection: Selection) -> Option<Chosen> {
+        let view = |list| {
+            self.open
+                .as_ref()
+                .filter(|open| open.list == list)
+                .map(|open| open.view)
+        };
+        Some(match selection {
+            Selection::Messages(ids) => Chosen::Messages(ids),
+            Selection::Rows {
+                list,
+                rows,
+                messages,
+                up_to,
+            } => Chosen::Rows {
+                view: view(list)?,
+                rows,
+                messages,
+                up_to,
+            },
+            Selection::AllBut {
+                list,
+                rows,
+                messages,
+                up_to,
+            } => Chosen::AllBut {
+                view: view(list)?,
+                rows,
+                messages,
+                up_to,
+            },
+        })
+    }
+
+    pub(super) async fn act(&mut self, command: ActionCommand) {
+        match command {
+            ActionCommand::DescribeSelection { request, selection } => {
+                let facts = self.describe(selection).await;
+                self.did(ActionEvent::Selection { request, facts });
+            }
+            ActionCommand::Act { selection, action } => {
+                if let Some(chosen) = self.chosen(selection) {
+                    self.act_on(chosen, action).await;
+                }
+            }
+            ActionCommand::Undo { step } => self.undo(step).await,
+            ActionCommand::TryAgain { failure } => {
+                let acted = self.store.try_again(failure).await;
+                self.acted(acted);
+            }
+            ActionCommand::Answer { question, yes } => self.answer(question, yes).await,
+            ActionCommand::AlwaysForSender { step } => {
+                match self.store.always_for_sender(step).await {
+                    Ok(0) => {}
+                    Ok(_) => self.after(&Touched::default()),
+                    Err(error) => self.not_done(&error),
+                }
+            }
+            ActionCommand::MarkAllRead { scope } => {
+                let acted = self.store.mark_all_read(scope).await;
+                self.acted(acted);
+            }
+            ActionCommand::EmptyFolder { folder } => {
+                let acted = self.store.empty_folder(folder).await;
+                self.acted(acted);
+            }
+            organising => self.organise(organising).await,
+        }
+    }
+
+    /// The commands about folders and categories themselves.
+    async fn organise(&mut self, command: ActionCommand) {
+        match command {
+            ActionCommand::DeleteFolder { folder } => {
+                match self.store.delete_folder(folder).await {
+                    Ok(Ok(acted)) => self.acted(Ok(acted)),
+                    // The menus offer it for no such folder: it went, or got its role, a moment ago,
+                    // and the pane says so.
+                    Ok(Err(problem)) => {
+                        tracing::debug!(%problem, "a folder was not deleted");
+                        self.after(&Touched::default());
+                    }
+                    Err(error) => self.not_done(&error),
+                }
+            }
+            ActionCommand::CreateFolder {
+                request,
+                account,
+                parent,
+                name,
+                then_move,
+            } => {
+                let then_move = then_move.and_then(|selection| self.chosen(selection));
+                let created = self
+                    .store
+                    .create_folder(account, parent, name, then_move)
+                    .await;
+                let created = created.map(|made| made.map(|(folder, acted)| (Some(folder), acted)));
+                self.folder_answer(request, None, created);
+            }
+            ActionCommand::RenameFolder {
+                request,
+                folder,
+                name,
+            } => {
+                let renamed = self.store.rename_folder(folder, name).await;
+                let renamed = renamed.map(|done| done.map(|acted| (None, acted)));
+                self.folder_answer(request, Some(folder), renamed);
+            }
+            ActionCommand::MoveFolder {
+                request,
+                folder,
+                parent,
+            } => {
+                let moved = self.store.move_folder(folder, parent).await;
+                let moved = moved.map(|done| done.map(|acted| (None, acted)));
+                self.folder_answer(request, Some(folder), moved);
+            }
+            ActionCommand::CreateCategory {
+                request,
+                account,
+                name,
+                colour,
+                add_to,
+            } => {
+                let add_to = add_to.and_then(|selection| self.chosen(selection));
+                let created = self
+                    .store
+                    .create_category(account, name, colour, add_to)
+                    .await;
+                let result = match created {
+                    Ok(Ok(acted)) => {
+                        self.stale.categories.insert(account);
+                        self.acted(Ok(acted));
+                        Ok(())
+                    }
+                    Ok(Err(problem)) => Err(problem.into()),
+                    Err(error) => {
+                        tracing::warn!(%error, "a category could not be created");
+                        Err(CategoryProblem::from(&error))
+                    }
+                };
+                self.did(ActionEvent::CategoryAnswer { request, result });
+            }
+            ActionCommand::RecolourCategory {
+                account,
+                name,
+                colour,
+            } => {
+                let changed = self
+                    .store
+                    .change_category(account, name, Some(colour))
+                    .await;
+                self.category_changed(account, changed);
+            }
+            ActionCommand::DeleteCategory { account, name } => {
+                let changed = self.store.change_category(account, name, None).await;
+                self.category_changed(account, changed);
+            }
+            // `act` did these.
+            ActionCommand::DescribeSelection { .. }
+            | ActionCommand::Act { .. }
+            | ActionCommand::Undo { .. }
+            | ActionCommand::TryAgain { .. }
+            | ActionCommand::Answer { .. }
+            | ActionCommand::AlwaysForSender { .. }
+            | ActionCommand::MarkAllRead { .. }
+            | ActionCommand::EmptyFolder { .. } => {}
+        }
+    }
+
+    async fn describe(&self, selection: Selection) -> SelectionFacts {
+        let Some(chosen) = self.chosen(selection) else {
+            return SelectionFacts::default();
+        };
+        match self.store.describe(chosen).await {
+            Ok(facts) => facts,
+            Err(error) => {
+                unreadable(&error);
+                SelectionFacts::default()
+            }
+        }
+    }
+
+    async fn act_on(&mut self, chosen: Chosen, action: MailAction) {
+        let categories = matches!(action, MailAction::Categories { .. });
+        let acted = self.store.act(chosen, action).await;
+        if categories && let Ok(acted) = &acted {
+            self.stale.categories.extend(&acted.touched.accounts);
+        }
+        self.acted(acted);
+    }
+
+    async fn undo(&mut self, step: Option<StepId>) {
+        match self.store.undo(step).await {
+            Ok(Some(undone)) => {
+                // Categories may have been part of it.
+                self.stale.categories.extend(self.running.keys());
+                self.did(ActionEvent::Undone(ActionUndone {
+                    kind: undone.kind,
+                    messages: undone.messages,
+                    back_in: undone.back_in,
+                }));
+                self.after(&undone.touched);
+            }
+            // Its toast outlived it: what can be undone is told again.
+            Ok(None) => {
+                self.acting.history = None;
+                self.after(&Touched::default());
+            }
+            Err(error) => self.not_done(&error),
+        }
+    }
+
+    async fn answer(&mut self, question: QuestionId, yes: bool) {
+        // An answer to an older question must not delete what the newer one is about.
+        if self
+            .acting
+            .question
+            .as_ref()
+            .is_none_or(|(asked, _)| *asked != question)
+        {
+            return;
+        }
+        let Some((_, deletion)) = self.acting.question.take() else {
+            return;
+        };
+        if yes {
+            let acted = self.store.delete_forever(deletion).await;
+            self.acted(acted);
+        }
+    }
+
+    /// Tells what came of an action.
+    fn acted(&mut self, acted: Result<Acted, StoreError>) {
+        match acted {
+            Ok(acted) => {
+                if let Some(done) = acted.done {
+                    self.did(ActionEvent::Done(done.into()));
+                }
+                if let Some(deletion) = acted.ask {
+                    self.acting.questions += 1;
+                    let question = QuestionId(self.acting.questions);
+                    self.did(ActionEvent::Ask(Question::about(question, &deletion)));
+                    self.acting.question = Some((question, deletion));
+                }
+                self.after(&acted.touched);
+            }
+            Err(error) => self.not_done(&error),
+        }
+    }
+
+    fn not_done(&mut self, error: &StoreError) {
+        tracing::warn!(%error, "what the user did could not be kept; nothing was changed");
+        self.did(ActionEvent::NotDone {
+            details: error_details(error),
+        });
+        self.after(&Touched::default());
+    }
+
+    fn folder_answer(
+        &mut self,
+        request: u64,
+        folder: Option<my_mail_model::FolderId>,
+        done: Result<
+            Result<(Option<my_mail_model::FolderId>, Acted), my_mail_store::FolderProblem>,
+            StoreError,
+        >,
+    ) {
+        let result = match done {
+            Ok(Ok((created, acted))) => {
+                self.acted(Ok(acted));
+                // A created folder is always named; the others are the ones asked about.
+                created.or(folder).ok_or(FolderProblem::Gone)
+            }
+            Ok(Err(problem)) => Err(problem.into()),
+            Err(error) => {
+                tracing::warn!(%error, "a folder could not be created or changed");
+                Err(FolderProblem::from(&error))
+            }
+        };
+        self.did(ActionEvent::FolderAnswer { request, result });
+    }
+
+    fn category_changed(
+        &mut self,
+        account: AccountId,
+        changed: Result<Result<Acted, my_mail_store::CategoryProblem>, StoreError>,
+    ) {
+        // The list is told again whatever came of it: what the user sees is then what there is.
+        self.acting.categories.remove(&account);
+        self.stale.categories.insert(account);
+        match changed {
+            Ok(Ok(acted)) => self.acted(Ok(acted)),
+            Ok(Err(problem)) => {
+                tracing::debug!(%problem, "a category was not changed");
+                self.after(&Touched::default());
+            }
+            Err(error) => self.not_done(&error),
+        }
+    }
+
+    /// Something was done here: it is told at once and sent.
+    fn after(&mut self, touched: &Touched) {
+        self.touched(touched);
+        for engine in self.engines() {
+            engine.changed();
+        }
+        // Commands that wait already come first, so a held key is told once for several.
+        self.tell_at = Some(Instant::now());
+    }
+
+    /// Notes what is no longer as it was told.
+    pub(super) fn touched(&mut self, touched: &Touched) {
+        self.stale.steps = true;
+        if touched.is_empty() {
+            return;
+        }
+        self.stale.folders.extend(&touched.accounts);
+        self.stale.favourites = true;
+        if let Some(open) = &mut self.open {
+            let changed: Vec<_> = touched.messages.iter().copied().collect();
+            open.changes.changed(&changed);
+            open.changes.removed(&touched.removed);
+            self.stale.list = true;
+        }
+        self.tell_reading();
+    }
+
+    /// The open message follows.
+    pub(super) fn tell_reading(&self) {
+        if let Some(reading) = &self.news.reading {
+            // It ends only with the core.
+            let _ = reading.send(reading::Input::Changed);
+        }
+        if let Some(storage) = &self.news.storage {
+            let _ = storage.send(storage::Input::Changed);
+        }
+    }
+
+    // ----- Snoozed messages -----
+
+    /// Brings back what is due, and plans the next look.
+    pub(super) async fn wake(&mut self) {
+        match self.store.wake(Timestamp::now()).await {
+            Ok(woken) if woken.is_empty() => {}
+            Ok(woken) => {
+                // What came back is told of like mail that came in; once, whosever it is.
+                if let Some(account) = woken.accounts.first() {
+                    self.tell_notify(notify::Input::Came {
+                        account: *account,
+                        messages: woken.messages.iter().copied().collect(),
+                    });
+                }
+                self.after(&woken);
+            }
+            Err(error) => {
+                unreadable(&error);
+            }
+        }
+        self.plan_wake().await;
+    }
+
+    pub(super) async fn plan_wake(&mut self) {
+        let next = match self.store.next_wake().await {
+            Ok(next) => next,
+            Err(error) => {
+                unreadable(&error);
+                None
+            }
+        };
+        let left = next
+            .map(|next| {
+                next.unix_millis()
+                    .saturating_sub(Timestamp::now().unix_millis())
+            })
+            .and_then(|millis| u64::try_from(millis).ok())
+            .map_or(LOOK_AGAIN, Duration::from_millis);
+        self.wake_at = Instant::now() + left.min(LOOK_AGAIN);
+    }
+
+    // ----- Telling -----
+
+    /// Tells the failures, what waits, what can be undone and the categories, as far as they
+    /// changed. `false` when some could not be read: they stay stale.
+    pub(super) async fn tell_acting(&mut self) -> bool {
+        let mut read = true;
+        if std::mem::take(&mut self.stale.steps)
+            && let Err(error) = self.tell_steps().await
+        {
+            self.stale.steps = unreadable(&error);
+            read = false;
+        }
+        for account in std::mem::take(&mut self.stale.categories) {
+            if !self.running.contains_key(&account) {
+                continue;
+            }
+            match self.store.categories(account).await {
+                Ok(categories) => {
+                    let now = AccountCategories {
+                        account,
+                        categories,
+                    };
+                    if self.acting.categories.get(&account) != Some(&now) {
+                        self.acting.categories.insert(account, now.clone());
+                        self.did(ActionEvent::Categories(now));
+                    }
+                }
+                // Its removal is being finished.
+                Err(StoreError::NotFound { .. }) => {}
+                Err(error) => {
+                    if unreadable(&error) {
+                        self.stale.categories.insert(account);
+                    }
+                    read = false;
+                }
+            }
+        }
+        read
+    }
+
+    async fn tell_steps(&mut self) -> Result<(), StoreError> {
+        for failure in self.store.take_failures().await? {
+            self.did(ActionEvent::Failed(failure.into()));
+        }
+        let waiting = WaitingChanges {
+            changes: self.store.waiting_steps().await?,
+        };
+        if self.acting.waiting != Some(waiting) {
+            self.acting.waiting = Some(waiting);
+            self.did(ActionEvent::Waiting(waiting));
+        }
+        let history = UndoHistory {
+            newest: self.store.undoable().await?,
+        };
+        if self.acting.history.as_ref() != Some(&history) {
+            self.acting.history = Some(history.clone());
+            self.did(ActionEvent::History(history));
+        }
+        self.plan_wake().await;
+        Ok(())
+    }
+}

@@ -45,3 +45,10 @@ path = "fuzz_targets/quote.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mail_link"
+path = "fuzz_targets/mail_link.rs"
+test = false
+doc = false
+bench = false

@@ -4,19 +4,21 @@
 //! The desktop's preferences come from the freedesktop Settings portal
 //! (`org.freedesktop.portal.Settings`, namespace `org.freedesktop.appearance`), which every
 //! desktop that follows the freedesktop standards offers: `color-scheme`, `contrast` and, where
-//! the portal has it, `reduced-motion`. Nothing desktop-specific is read. Without a session bus
-//! or a portal the interface is light, with normal contrast and motion on.
+//! the portal has them, `reduced-motion` and `accent-color`. Nothing desktop-specific is read.
+//! Without a session bus or a portal the interface is light and blue, with normal contrast and
+//! motion on, unless the settings say otherwise.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::StreamExt as _;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use zbus::{OwnedVariant, Variant};
 
-use crate::Event;
-use crate::ThemePreference;
+use crate::accent::{AccentColour, AccentTokens, Rgb};
 use crate::event::EventSink;
+use crate::settings::{AccentPreference, MotionPreference};
+use crate::{Event, ThemePreference};
 
 /// The portal's namespace for appearance settings.
 pub(crate) const NAMESPACE: &str = "org.freedesktop.appearance";
@@ -29,17 +31,41 @@ pub struct Appearance {
     pub dark: bool,
     /// Use stronger borders and secondary text (the desktop asks for higher contrast).
     pub high_contrast: bool,
-    /// Make movement instant and keep fades short (the desktop asks for reduced motion).
+    /// Make movement instant and keep fades short.
     pub reduce_motion: bool,
+    /// The colours of what is in the accent.
+    pub accent: AccentTokens,
+}
+
+/// The user's choices about how it looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Look {
+    /// Light or dark.
+    pub theme: ThemePreference,
+    /// The accent colour.
+    pub accent: AccentPreference,
+    /// How much moves.
+    pub motion: MotionPreference,
+}
+
+impl Look {
+    /// The choices of `settings`, but with `theme` when this run has one of its own.
+    pub(crate) fn of(theme: Option<ThemePreference>, settings: &crate::Settings) -> Self {
+        Self {
+            theme: theme.unwrap_or(settings.theme),
+            accent: settings.accent,
+            motion: settings.motion,
+        }
+    }
 }
 
 impl Appearance {
-    /// Resolves the user's `theme` choice against the desktop's preferences: an explicit light or
-    /// dark choice wins; `System` follows the desktop, and a desktop without a preference is
-    /// light. Contrast and motion always follow the desktop.
+    /// Resolves the user's choices against the desktop's preferences: a choice of ours wins;
+    /// `System` follows the desktop, and a desktop without a preference is light, blue and moves.
+    /// Contrast always follows the desktop.
     #[must_use]
-    pub fn resolve(theme: ThemePreference, system: SystemAppearance) -> Self {
-        let dark = match theme {
+    pub fn resolve(look: Look, system: SystemAppearance) -> Self {
+        let dark = match look.theme {
             ThemePreference::Light => false,
             ThemePreference::Dark => true,
             ThemePreference::System => system.color_scheme == ColorScheme::PreferDark,
@@ -47,7 +73,20 @@ impl Appearance {
         Self {
             dark,
             high_contrast: system.contrast == Contrast::High,
-            reduce_motion: system.motion == Motion::Reduced,
+            reduce_motion: match look.motion {
+                MotionPreference::System => system.motion == Motion::Reduced,
+                MotionPreference::Reduced => true,
+                MotionPreference::Full => false,
+            },
+            accent: AccentTokens::of(
+                match look.accent {
+                    AccentPreference::System => {
+                        system.accent.unwrap_or(AccentColour::default().base())
+                    }
+                    AccentPreference::Colour(colour) => colour.base(),
+                },
+                dark,
+            ),
         }
     }
 }
@@ -93,6 +132,8 @@ pub struct SystemAppearance {
     pub contrast: Contrast,
     /// Normal or reduced motion.
     pub motion: Motion,
+    /// The accent colour, where the desktop has one (the portal's `accent-color`).
+    pub accent: Option<Rgb>,
 }
 
 impl SystemAppearance {
@@ -124,9 +165,22 @@ impl SystemAppearance {
                     _ => Motion::Normal,
                 };
             }
+            "accent-color" => {
+                self.accent = <(f64, f64, f64)>::try_from(unwrapped(value))
+                    .ok()
+                    .and_then(|(red, green, blue)| Rgb::from_portal(red, green, blue));
+            }
             _ => return false,
         }
         true
+    }
+}
+
+/// The value inside `value`, which some portals wrap once more.
+fn unwrapped<'v>(value: &'v Variant<'v>) -> &'v Variant<'v> {
+    match value {
+        Variant::Variant(inner) => inner,
+        value => value,
     }
 }
 
@@ -180,7 +234,10 @@ trait Settings {
 /// Publishes resolved appearances: to the [`AppearanceReader`]s, and as [`Event::Appearance`]
 /// once the interface may already have read an earlier value.
 pub(crate) struct Publisher {
-    theme: ThemePreference,
+    /// The theme of this run (`--theme`), which wins over the settings.
+    theme: Option<ThemePreference>,
+    settings: watch::Receiver<crate::Settings>,
+    system: SystemAppearance,
     current: Arc<watch::Sender<Appearance>>,
     events: EventSink,
     /// Told when the first reading is in; dropped after that. While it exists, nobody has read
@@ -190,13 +247,16 @@ pub(crate) struct Publisher {
 
 impl Publisher {
     pub(crate) fn new(
-        theme: ThemePreference,
+        theme: Option<ThemePreference>,
+        settings: watch::Receiver<crate::Settings>,
         current: Arc<watch::Sender<Appearance>>,
         events: EventSink,
         first: oneshot::Sender<()>,
     ) -> Self {
         Self {
             theme,
+            settings,
+            system: SystemAppearance::default(),
             current,
             events,
             first: Some(first),
@@ -205,36 +265,85 @@ impl Publisher {
 
     /// Publishes what `system` resolves to.
     pub(crate) fn publish(&mut self, system: SystemAppearance) {
-        let resolved = Appearance::resolve(self.theme, system);
-        let changed = self.current.send_if_modified(|current| {
-            let changed = *current != resolved;
-            *current = resolved;
-            changed
-        });
+        self.system = system;
         // The first reading is announced only if `Core::start` stopped waiting for it.
+        let resolved = self.resolved();
+        let changed = self.replace(resolved);
         let announced_by_start = self
             .first
             .take()
             .is_some_and(|first| first.send(()).is_ok());
         if changed && !announced_by_start {
-            tracing::debug!(
-                dark = resolved.dark,
-                high_contrast = resolved.high_contrast,
-                reduce_motion = resolved.reduce_motion,
-                "appearance changed"
-            );
-            self.events.emit(Event::Appearance(resolved));
+            self.announce(resolved);
+        }
+    }
+
+    /// Publishes what the settings resolve to now.
+    fn publish_settings(&mut self) {
+        let resolved = self.resolved();
+        if self.replace(resolved) {
+            self.announce(resolved);
+        }
+    }
+
+    fn resolved(&mut self) -> Appearance {
+        let look = Look::of(self.theme, &self.settings.borrow_and_update());
+        Appearance::resolve(look, self.system)
+    }
+
+    fn replace(&self, resolved: Appearance) -> bool {
+        self.current.send_if_modified(|current| {
+            let changed = *current != resolved;
+            *current = resolved;
+            changed
+        })
+    }
+
+    fn announce(&self, resolved: Appearance) {
+        tracing::debug!(
+            dark = resolved.dark,
+            high_contrast = resolved.high_contrast,
+            reduce_motion = resolved.reduce_motion,
+            accent = %resolved.accent.accent,
+            "appearance changed"
+        );
+        self.events.emit(Event::Appearance(resolved));
+    }
+}
+
+/// Reads the desktop's preferences from `source`, follows their changes until the portal goes
+/// away, and follows the settings until the core stops. Nothing here is an error for the user:
+/// without a bus or a portal the defaults stay, and a debug line says why.
+pub(crate) async fn watch(source: AppearanceSource, mut publisher: Publisher) {
+    let (told, mut desktop) = mpsc::unbounded_channel();
+    let mut settings = publisher.settings.clone();
+    let reading = read(source, told);
+    tokio::pin!(reading);
+    let (mut desktop_ended, mut settings_ended) = (false, false);
+    while !(desktop_ended && settings_ended) {
+        tokio::select! {
+            () = &mut reading, if !desktop_ended => {
+                desktop_ended = true;
+                while let Ok(system) = desktop.try_recv() {
+                    publisher.publish(system);
+                }
+            }
+            Some(system) = desktop.recv(), if !desktop_ended => publisher.publish(system),
+            changed = settings.changed(), if !settings_ended => match changed {
+                Ok(()) => publisher.publish_settings(),
+                Err(_) => settings_ended = true,
+            },
         }
     }
 }
 
-/// Reads the desktop's preferences from `source` and follows their changes until the portal goes
-/// away or the core stops. Nothing here is an error for the user: without a bus or a portal the
-/// defaults stay, and a debug line says why.
-pub(crate) async fn watch(source: AppearanceSource, mut publisher: Publisher) {
+/// Tells the desktop's preferences to `told`, at least once, until the portal goes away.
+async fn read(source: AppearanceSource, told: mpsc::UnboundedSender<SystemAppearance>) {
+    let mut system = SystemAppearance::default();
+    // The receiver is gone only when the core stops.
     let connection = match source {
         AppearanceSource::None => {
-            publisher.publish(SystemAppearance::default());
+            let _ = told.send(system);
             return;
         }
         AppearanceSource::SessionBus => zbus::Connection::session().await,
@@ -247,25 +356,22 @@ pub(crate) async fn watch(source: AppearanceSource, mut publisher: Publisher) {
     let connection = match connection {
         Ok(connection) => connection,
         Err(error) => {
-            tracing::debug!(%error, "no D-Bus session bus; light, normal contrast, motion on");
-            publisher.publish(SystemAppearance::default());
+            tracing::debug!(%error, "no D-Bus session bus; the desktop has no preferences");
+            let _ = told.send(system);
             return;
         }
     };
-
-    let mut system = SystemAppearance::default();
-    let followed = follow(&connection, &mut system, &mut publisher).await;
-    if let Err(error) = followed {
-        tracing::debug!(%error, "no settings portal; light, normal contrast, motion on");
-        publisher.publish(system);
+    if let Err(error) = follow(&connection, &mut system, &told).await {
+        tracing::debug!(%error, "no settings portal; the desktop has no preferences");
+        let _ = told.send(system);
     }
 }
 
-/// Reads the settings, publishes them and follows `SettingChanged` until the stream ends.
+/// Reads the settings, tells them and follows `SettingChanged` until the stream ends.
 async fn follow(
     connection: &zbus::Connection,
     system: &mut SystemAppearance,
-    publisher: &mut Publisher,
+    told: &mpsc::UnboundedSender<SystemAppearance>,
 ) -> zbus::Result<()> {
     let portal = SettingsProxy::new(connection).await?;
     // Subscribe first, so that no change between the reading and the subscription is lost.
@@ -277,14 +383,14 @@ async fn follow(
         }
     }
     tracing::debug!(?system, "settings portal read");
-    publisher.publish(*system);
+    let _ = told.send(*system);
 
     while let Some(change) = changes.next().await {
         let Ok(args) = change.args() else {
             continue;
         };
         if system.apply(args.namespace(), args.key(), args.value()) {
-            publisher.publish(*system);
+            let _ = told.send(*system);
         }
     }
     tracing::debug!("the settings portal went away; the last appearance stays");
@@ -303,6 +409,14 @@ mod tests {
             color_scheme,
             contrast,
             motion,
+            accent: None,
+        }
+    }
+
+    fn theme(theme: ThemePreference) -> Look {
+        Look {
+            theme,
+            ..Look::default()
         }
     }
 
@@ -355,7 +469,6 @@ mod tests {
     fn other_namespaces_and_keys_are_ignored() {
         let mut appearance = SystemAppearance::default();
         assert!(!appearance.apply("org.kde.kdeglobals", "color-scheme", &Variant::U32(1)));
-        assert!(!appearance.apply(NAMESPACE, "accent-color", &Variant::U32(1)));
         assert!(!appearance.apply(NAMESPACE, "Color-Scheme", &Variant::U32(1)));
         assert_eq!(appearance, SystemAppearance::default());
     }
@@ -364,15 +477,16 @@ mod tests {
     fn the_theme_choice_wins_over_the_desktop_for_light_and_dark_only() {
         let desktop = system(ColorScheme::PreferDark, Contrast::High, Motion::Reduced);
         assert_eq!(
-            Appearance::resolve(ThemePreference::Light, desktop),
+            Appearance::resolve(theme(ThemePreference::Light), desktop),
             Appearance {
                 dark: false,
                 high_contrast: true,
-                reduce_motion: true
+                reduce_motion: true,
+                ..Appearance::default()
             }
         );
         let light_desktop = system(ColorScheme::PreferLight, Contrast::Normal, Motion::Normal);
-        assert!(Appearance::resolve(ThemePreference::Dark, light_desktop).dark);
+        assert!(Appearance::resolve(theme(ThemePreference::Dark), light_desktop).dark);
     }
 
     #[test]
@@ -383,25 +497,117 @@ mod tests {
             (ColorScheme::PreferDark, true),
         ] {
             let resolved = Appearance::resolve(
-                ThemePreference::System,
+                Look::default(),
                 system(scheme, Contrast::Normal, Motion::Normal),
             );
             assert_eq!(resolved.dark, dark, "{scheme:?}");
         }
         assert_eq!(
-            Appearance::resolve(ThemePreference::System, SystemAppearance::default()),
+            Appearance::resolve(Look::default(), SystemAppearance::default()),
             Appearance::default()
         );
+    }
+
+    fn accent(red: f64, green: f64, blue: f64) -> Variant<'static> {
+        Variant::from((red, green, blue))
+    }
+
+    #[test]
+    fn the_desktops_accent_is_taken_when_it_has_one() {
+        let mut appearance = SystemAppearance::default();
+        assert!(appearance.apply(NAMESPACE, "accent-color", &accent(0.0, 0.5, 1.0)));
+        assert_eq!(appearance.accent, Some(Rgb(0, 128, 255)));
+        let wrapped = Variant::new(accent(1.0, 0.0, 0.0));
+        assert!(appearance.apply(NAMESPACE, "accent-color", &wrapped));
+        assert_eq!(appearance.accent, Some(Rgb(255, 0, 0)));
+        for none in [
+            accent(-1.0, -1.0, -1.0),
+            Variant::U32(1),
+            Variant::from("red"),
+        ] {
+            appearance.accent = Some(Rgb(1, 2, 3));
+            assert!(appearance.apply(NAMESPACE, "accent-color", &none));
+            assert_eq!(appearance.accent, None);
+        }
+    }
+
+    #[test]
+    fn our_choices_of_accent_and_motion_win_over_the_desktops() {
+        let desktop = SystemAppearance {
+            motion: Motion::Reduced,
+            accent: Some(Rgb(1, 2, 3)),
+            ..SystemAppearance::default()
+        };
+        let resolved = Appearance::resolve(Look::default(), desktop);
+        assert_eq!(resolved.accent, AccentTokens::of(Rgb(1, 2, 3), false));
+        assert!(resolved.reduce_motion);
+        let look = Look {
+            theme: ThemePreference::Dark,
+            accent: AccentPreference::Colour(AccentColour::Olive),
+            motion: MotionPreference::Full,
+        };
+        let resolved = Appearance::resolve(look, desktop);
+        let olive = AccentTokens::of(AccentColour::Olive.base(), true);
+        assert_eq!(resolved.accent, olive);
+        assert!(!resolved.reduce_motion);
+        let look = Look {
+            motion: MotionPreference::Reduced,
+            ..Look::default()
+        };
+        assert!(Appearance::resolve(look, SystemAppearance::default()).reduce_motion);
+    }
+
+    /// A setting changes the look at once, with and without a desktop that tells its own; the
+    /// theme of this run stays.
+    #[tokio::test]
+    async fn the_settings_are_followed() {
+        let settings = watch::Sender::new(crate::Settings::default());
+        let (current, reader) = watch::channel(Appearance::default());
+        let (first, _started) = oneshot::channel();
+        let (sink, events) = mpsc::unbounded_channel();
+        let mut events = Events::new(events);
+        let publisher = Publisher::new(
+            None,
+            settings.subscribe(),
+            Arc::new(current),
+            EventSink::new(sink),
+            first,
+        );
+        let watching = tokio::spawn(watch(AppearanceSource::None, publisher));
+        settings.send_modify(|settings| settings.theme = ThemePreference::Dark);
+        let Some(Event::Appearance(now)) = events.recv().await else {
+            panic!("no appearance");
+        };
+        assert!(now.dark);
+        assert_eq!(reader.borrow().accent, now.accent);
+        // Another setting is no news.
+        settings.send_modify(|settings| settings.previews = false);
+        settings.send_modify(|settings| {
+            settings.accent = AccentPreference::Colour(AccentColour::Red);
+        });
+        let Some(Event::Appearance(now)) = events.recv().await else {
+            panic!("no appearance");
+        };
+        assert_eq!(now.accent, AccentTokens::of(AccentColour::Red.base(), true));
+        drop(settings);
+        watching.await.unwrap();
+        assert_eq!(events.recv().await, None);
     }
 
     fn publisher(
         theme: ThemePreference,
     ) -> (Publisher, oneshot::Receiver<()>, Events, AppearanceReader) {
+        let settings = watch::Sender::new(crate::Settings::default()).subscribe();
         let (current, reader) = watch::channel(Appearance::default());
         let (first_tx, first_rx) = oneshot::channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let publisher =
-            Publisher::new(theme, Arc::new(current), EventSink::new(event_tx), first_tx);
+        let publisher = Publisher::new(
+            Some(theme),
+            settings,
+            Arc::new(current),
+            EventSink::new(event_tx),
+            first_tx,
+        );
         (
             publisher,
             first_rx,
@@ -436,14 +642,10 @@ mod tests {
         drop(first);
         let dark = system(ColorScheme::PreferDark, Contrast::Normal, Motion::Normal);
         publisher.publish(dark);
-        assert!(reader.current().dark);
-        assert_eq!(
-            events.try_recv(),
-            Some(Event::Appearance(Appearance {
-                dark: true,
-                ..Appearance::default()
-            }))
-        );
+        let now = reader.current();
+        assert!(now.dark);
+        assert_ne!(now.accent, Appearance::default().accent, "the dark one");
+        assert_eq!(events.try_recv(), Some(Event::Appearance(now)));
     }
 
     #[test]
@@ -470,7 +672,7 @@ mod tests {
             Some(Event::Appearance(Appearance {
                 dark: false,
                 high_contrast: true,
-                reduce_motion: false
+                ..Appearance::default()
             }))
         );
         assert!(reader.current().high_contrast);

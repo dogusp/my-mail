@@ -9,36 +9,63 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Pictures inside the HTML of a stored signature. In the tree already through auth and graph.
+base64.workspace = true
 futures-util.workspace = true
 # Sign-in, token refresh and the keyring.
 my-mail-auth.workspace = true
+# Mail being written: drafts, recipients, quotes, signatures, and what may be sent.
+my-mail-compose.workspace = true
 # The plain types: accounts, identities, addresses.
 my-mail-model.workspace = true
+# The pictures inside a message, recognised by their bytes before the interface gets them.
+my-mail-pictures.workspace = true
+# Message bodies made safe to show.
+my-mail-sanitize.workspace = true
+# What is typed in the search box, and the same for the server's search.
+my-mail-search.workspace = true
 # The local database: the accounts, and a removal waiting for its undo window.
 my-mail-store.workspace = true
 # Microsoft Graph's client, which the accounts' token services give access tokens.
 my-mail-graph.workspace = true
 # One sync engine per account.
 my-mail-sync.workspace = true
+# When a day starts where the user is, for meetings of whole days: the system's time zone and its
+# database, in pure Rust (Unlicense or MIT; the same version and features as my-mail-search).
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat"] }
 # Only to report a keyring bus that cannot be reached in auth's own error type (the same features
 # as auth, so nothing more is built).
 oo7 = { workspace = true, features = ["tokio", "native_crypto"] }
-# The settings file.
+# What is kept of an invitation.
+serde = { workspace = true, features = ["derive"] }
+# The settings file, and what is kept of an invitation.
 serde_json.workspace = true
+# Whether a draft was changed on another device since it was last read: the hash of what it said.
+sha2.workspace = true
 signal-hook.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal", "fs", "io-util"] }
 tracing.workspace = true
+# How much room there is on the disk (`fs`), and the agenda's alarm, a timer that follows the wall
+# clock through sleep and changes, without unsafe code here (Apache-2.0, Apache-2.0 with LLVM exception or MIT; already built for tempfile and others).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "event", "fs", "time"] }
 # The freedesktop Settings portal (light/dark, contrast, reduced motion). Pure Rust, runs on the
-# core's Tokio runtime, no C library.
-zbus = { workspace = true, features = ["tokio", "proxy"] }
+# core's Tokio runtime, no C library. `service`: `org.freedesktop.Application`, by which a second
+# start of my-mail reaches the running one.
+zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
+# Checking links before they are opened.
+url.workspace = true
+# The random keys drafts are found by on the server. In the tree already through mail-model.
+uuid = { workspace = true, features = ["std", "v4"] }
+
+[build-dependencies]
+# Reads what Cargo says of the packages in this build, for the list of licences.
+serde_json.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-# The tests' fake identity platform answers with Microsoft's ID tokens and form posts.
-base64.workspace = true
 # The tests' identity platform is a fake one on this computer, which auth accepts only with this.
 my-mail-auth = { workspace = true, features = ["test-endpoints"] }
 # The same for the tests' Microsoft Graph.
@@ -50,7 +77,6 @@ rusqlite.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
-url.workspace = true
 # The fake identity platform.
 wiremock.workspace = true
 # The tests serve a fake portal on a private bus.

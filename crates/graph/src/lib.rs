@@ -91,6 +91,7 @@ mod pages;
 mod profile;
 mod recurrence;
 mod retry;
+mod search;
 mod text;
 mod tokens;
 mod uploads;
@@ -136,6 +137,7 @@ pub use recurrence::{
     CalendarDate, Recurrence, RecurrenceEnd, RecurrencePattern, WeekOfMonth, Weekday,
 };
 pub use retry::RetryPolicy;
+pub use search::{MAX_SEARCH_RESULTS, ServerFound};
 pub use tokens::{AccessTokens, TokenProblem, TokenUnavailable};
 pub use uploads::{AttachmentUpload, MAX_ATTACHMENT_BYTES, NewAttachment};
 pub use wall_time::WallTime;

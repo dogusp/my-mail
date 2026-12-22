@@ -8,6 +8,9 @@
 //! applied after its upserts, so a subfolder the page moves out of a removed folder stays. Each
 //! role but `regular` belongs to one folder per account: a folder given a role another folder
 //! holds takes it over, and the other becomes a regular folder.
+//!
+//! What the user changed about a folder stays shown over what the server says until the server has it,
+//! and a folder the server removes gives back first what only the user put into it (`actions/organise.rs`).
 
 use std::path::Path;
 
@@ -19,6 +22,8 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
 
 use crate::StoreError;
+use crate::actions::{Touched, organise};
+use crate::db::Db;
 use crate::sync::{self, Scope, SyncState};
 
 const TABLE: &str = "folders";
@@ -57,6 +62,9 @@ pub struct FoldersApplied {
     pub removed: Vec<FolderId>,
     /// Whether the page ended a full pass (see [`SyncState::full_pass`]).
     pub completed_full_pass: bool,
+    /// Messages that went back to where the server has them, because the folder the user moved
+    /// them to is gone.
+    pub touched: Touched,
 }
 
 /// A role's name in the `role` column.
@@ -72,7 +80,15 @@ pub(crate) fn role_to_column(role: FolderRole) -> &'static str {
     }
 }
 
-fn role_from_column(text: &str) -> Option<FolderRole> {
+/// Whether the rows of a folder with this `role` column show whom a message is to.
+pub(crate) fn shows_recipients(role: &str) -> bool {
+    matches!(
+        role_from_column(role),
+        Some(FolderRole::SentItems | FolderRole::Drafts)
+    )
+}
+
+pub(crate) fn role_from_column(text: &str) -> Option<FolderRole> {
     Some(match text {
         "inbox" => FolderRole::Inbox,
         "drafts" => FolderRole::Drafts,
@@ -260,28 +276,11 @@ pub(crate) fn apply(
             FolderChange::Remove(server_id) => removals.push(server_id),
         }
     }
+    let db = Db::new(&transaction, path);
     for server_id in removals {
-        // The folder and every folder under it, by the parents stored now. A cycle of parents
-        // ends because UNION drops rows already found.
-        let mut statement = transaction
-            .prepare_cached(
-                "WITH RECURSIVE gone(server_id) AS ( \
-                     SELECT server_id FROM folders WHERE account_id = ?1 AND server_id = ?2 \
-                     UNION \
-                     SELECT f.server_id FROM folders AS f JOIN gone \
-                     ON f.account_id = ?1 AND f.parent_server_id = gone.server_id) \
-                 DELETE FROM folders WHERE account_id = ?1 \
-                 AND server_id IN (SELECT server_id FROM gone) RETURNING id",
-            )
-            .map_err(sqlite)?;
-        let removed = statement
-            .query_map(params![key, server_id.as_str()], |row| row.get::<_, i64>(0))
-            .map_err(sqlite)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite)?;
-        applied
-            .removed
-            .extend(removed.into_iter().filter_map(FolderId::from_raw));
+        // The folder and every folder under it, by the parents stored now.
+        let gone = organise::going_with(db, &key, server_id.as_str(), now, &mut applied.touched)?;
+        remove(db, &gone, now, &mut applied)?;
     }
     let pass = state.pass;
     applied.completed_full_pass = sync::end_page(
@@ -294,20 +293,28 @@ pub(crate) fn apply(
         now,
     )?;
     if applied.completed_full_pass {
-        let mut statement = transaction
-            .prepare_cached(
-                "DELETE FROM folders WHERE account_id = ?1 AND sync_mark < ?2 RETURNING id",
-            )
-            .map_err(sqlite)?;
-        let unseen = statement
-            .query_map(params![key, pass], |row| row.get::<_, i64>(0))
-            .map_err(sqlite)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite)?;
-        drop(statement);
-        applied
-            .removed
-            .extend(unseen.into_iter().filter_map(FolderId::from_raw));
+        // A folder made here that the server has not named yet is not one it no longer has.
+        let unseen = db.all(
+            "SELECT server_id FROM folders WHERE account_id = ?1 AND sync_mark < ?2 \
+             AND id NOT IN (SELECT folder_id FROM folder_changes WHERE created = 1)",
+            params![key, pass],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut gone = Vec::new();
+        for server_id in unseen {
+            // One that was seen under another parent stays, whatever becomes of the old one.
+            for id in organise::going_with(db, &key, &server_id, now, &mut applied.touched)? {
+                if !gone.contains(&id)
+                    && db.exists(
+                        "SELECT 1 FROM folders WHERE id = ?1 AND sync_mark < ?2",
+                        params![id, pass],
+                    )?
+                {
+                    gone.push(id);
+                }
+            }
+        }
+        remove(db, &gone, now, &mut applied)?;
     }
     transaction.commit().map_err(sqlite)?;
     debug!(
@@ -318,6 +325,22 @@ pub(crate) fn apply(
         "folder changes applied"
     );
     Ok(applied)
+}
+
+/// Deletes the folders `gone`, which the server no longer has, with their messages.
+fn remove(
+    db: Db<'_>,
+    gone: &[i64],
+    now: Timestamp,
+    applied: &mut FoldersApplied,
+) -> Result<(), StoreError> {
+    organise::before_removal(db, gone, now, &mut applied.touched)?;
+    for id in gone {
+        if db.run("DELETE FROM folders WHERE id = ?1", [id])? > 0 {
+            applied.removed.extend(FolderId::from_raw(*id));
+        }
+    }
+    Ok(())
 }
 
 /// Writes `folder` into the account keyed `account`, and returns its id and whether it is new.
@@ -348,15 +371,31 @@ fn upsert(
         })
         .optional()
         .map_err(sqlite)?;
+    let db = Db::new(connection, path);
+    // New to us, or the folder made here that the server has now.
+    let (existing, adopted) = if existing.is_some() {
+        (existing, false)
+    } else {
+        let id = organise::adopt(db, account, folder)?;
+        (id, id.is_some())
+    };
+    let (name, parent, hidden) = match existing {
+        Some(id) => organise::heard(db, id, folder)?,
+        None => (
+            folder.name.as_str().to_owned(),
+            folder.parent.as_ref().map(|id| id.as_str().to_owned()),
+            folder.hidden,
+        ),
+    };
     let values = params![
         account,
         folder.server_id.as_str(),
-        folder.parent.as_ref().map(ServerId::as_str),
-        folder.name.as_str(),
+        parent,
+        name,
         role,
         folder.unread,
         folder.total,
-        i64::from(folder.hidden),
+        i64::from(hidden),
         pass
     ];
     let invalid_id = || StoreError::InvalidRow {
@@ -374,7 +413,8 @@ fn upsert(
             .map_err(sqlite)?
             .execute(values)
             .map_err(sqlite)?;
-        Ok((FolderId::from_raw(id).ok_or_else(invalid_id)?, false))
+        organise::heard_written(db, id)?;
+        Ok((FolderId::from_raw(id).ok_or_else(invalid_id)?, adopted))
     } else {
         let id: i64 = connection
             .prepare_cached(

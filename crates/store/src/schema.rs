@@ -187,10 +187,401 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         retry_at  INTEGER NOT NULL,
         PRIMARY KEY (folder_id, server_id)
     ) STRICT, WITHOUT ROWID;",
+    // 5 (M4): what the user changes, on its way to the server (`actions/`). A message with changes
+    // has its server's side in `message_shadows`, and `messages` holds what is shown: the shadow
+    // with the changes over it. `step_changes` is what each step did to each message, for Undo,
+    // "Try again" and the count of what failed. `message_deletions` are messages deleted for good:
+    // gone from `messages` at once, and never sent before the server says they are still where
+    // the user saw them. Folders, categories and senders are kept the same way, wanted beside known.
+    //
+    // The messages stored before have neither their categories nor the days of their flags, which
+    // nothing asked for: every folder is read again from the start (the rows stay meanwhile).
+    "ALTER TABLE messages ADD COLUMN flag_start INTEGER;
+    ALTER TABLE messages ADD COLUMN flag_due INTEGER;
+    ALTER TABLE messages ADD COLUMN stands_at INTEGER;
+    ALTER TABLE messages ADD COLUMN arrived_at INTEGER;
+    UPDATE sync_passes SET last = last + 1 WHERE EXISTS (SELECT 1 FROM message_sync);
+    UPDATE message_sync SET cursor_kind = NULL, cursor = NULL, pass_open = 1,
+        pass = (SELECT last FROM sync_passes);
+
+    CREATE TABLE message_categories (
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        position   INTEGER NOT NULL CHECK (position >= 0),
+        name       TEXT    NOT NULL,
+        name_key   TEXT    NOT NULL,
+        PRIMARY KEY (message_id, position)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX message_categories_by_name ON message_categories (name_key, message_id);
+
+    CREATE TABLE action_steps (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind       TEXT    NOT NULL,
+        messages   INTEGER NOT NULL DEFAULT 0 CHECK (messages >= 0),
+        subject    TEXT,
+        others     TEXT    NOT NULL DEFAULT '[]',
+        undoable   INTEGER NOT NULL DEFAULT 0 CHECK (undoable IN (0, 1)),
+        failed     TEXT,
+        details    TEXT,
+        told       INTEGER NOT NULL DEFAULT 0 CHECK (told IN (0, 1))
+    ) STRICT;
+
+    CREATE TABLE step_changes (
+        step_id    INTEGER NOT NULL REFERENCES action_steps(id) ON DELETE CASCADE,
+        message_id INTEGER NOT NULL,
+        field      INTEGER NOT NULL CHECK (field BETWEEN 0 AND 6),
+        account_id TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        server_id  TEXT    NOT NULL,
+        was        TEXT    NOT NULL,
+        became     TEXT    NOT NULL,
+        failed     TEXT,
+        details    TEXT,
+        PRIMARY KEY (step_id, message_id, field)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX step_changes_by_account ON step_changes (account_id);
+
+    CREATE TABLE message_shadows (
+        message_id     INTEGER NOT NULL PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        folder_id      INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+        is_read        INTEGER NOT NULL CHECK (is_read IN (0, 1)),
+        flag           INTEGER NOT NULL CHECK (flag IN (0, 1, 2)),
+        flag_start     INTEGER,
+        flag_due       INTEGER,
+        classification INTEGER NOT NULL CHECK (classification IN (0, 1)),
+        categories     TEXT    NOT NULL,
+        unsure         INTEGER NOT NULL DEFAULT 0 CHECK (unsure IN (0, 1)),
+        asked_at       INTEGER,
+        tries          INTEGER NOT NULL DEFAULT 0,
+        retry_at       INTEGER
+    ) STRICT;
+    CREATE INDEX message_shadows_by_folder ON message_shadows (folder_id);
+    CREATE INDEX message_shadows_unsure ON message_shadows (message_id) WHERE unsure = 1;
+    CREATE INDEX message_shadows_put_off ON message_shadows (retry_at) WHERE retry_at IS NOT NULL;
+
+    CREATE TABLE message_changes (
+        message_id INTEGER NOT NULL REFERENCES message_shadows(message_id) ON DELETE CASCADE,
+        field      INTEGER NOT NULL CHECK (field BETWEEN 0 AND 4),
+        step_id    INTEGER NOT NULL,
+        value      TEXT    NOT NULL,
+        PRIMARY KEY (message_id, field)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX message_changes_by_step ON message_changes (step_id);
+    CREATE INDEX message_changes_of_categories ON message_changes (message_id) WHERE field = 3;
+
+    -- Messages the user moved, and the server too, that no page of their new folder has named yet.
+    CREATE TABLE message_arrivals (
+        message_id INTEGER NOT NULL PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        folder_id  INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        rounds     INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE INDEX message_arrivals_by_folder ON message_arrivals (folder_id);
+
+    CREATE TABLE message_deletions (
+        account_id TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        server_id  TEXT    NOT NULL,
+        was_in     INTEGER,
+        shown_in   INTEGER NOT NULL,
+        step_id    INTEGER NOT NULL,
+        tries      INTEGER NOT NULL DEFAULT 0,
+        retry_at   INTEGER,
+        PRIMARY KEY (account_id, server_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX message_deletions_by_step ON message_deletions (step_id);
+
+    CREATE TABLE read_marks (
+        folder_id INTEGER NOT NULL PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+        until     INTEGER NOT NULL,
+        step_id   INTEGER NOT NULL
+    ) STRICT;
+
+    CREATE TABLE folder_changes (
+        folder_id     INTEGER NOT NULL PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+        step_id       INTEGER NOT NULL,
+        created       INTEGER NOT NULL DEFAULT 0 CHECK (created IN (0, 1)),
+        renamed       INTEGER NOT NULL DEFAULT 0 CHECK (renamed IN (0, 1)),
+        moved         INTEGER NOT NULL DEFAULT 0 CHECK (moved IN (0, 1)),
+        forever       INTEGER NOT NULL DEFAULT 0 CHECK (forever IN (0, 1)),
+        server_name   TEXT    NOT NULL,
+        server_parent TEXT,
+        server_hidden INTEGER NOT NULL CHECK (server_hidden IN (0, 1)),
+        unsure        INTEGER NOT NULL DEFAULT 0 CHECK (unsure IN (0, 1)),
+        sent_at       INTEGER,
+        tries         INTEGER NOT NULL DEFAULT 0,
+        retry_at      INTEGER
+    ) STRICT;
+    CREATE TABLE snoozed_folders (
+        account_id TEXT    NOT NULL PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        folder_id  INTEGER NOT NULL UNIQUE REFERENCES folders(id) ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE snoozes (
+        account_id TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        server_id  TEXT    NOT NULL,
+        until      INTEGER NOT NULL,
+        PRIMARY KEY (account_id, server_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX snoozes_by_time ON snoozes (until);
+    CREATE TABLE recent_folders (
+        folder_id INTEGER NOT NULL PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+        used_at   INTEGER NOT NULL
+    ) STRICT;
+
+    CREATE TABLE categories (
+        account_id    TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        name_key      TEXT    NOT NULL,
+        name          TEXT    NOT NULL,
+        wanted        INTEGER NOT NULL CHECK (wanted IN (0, 1)),
+        colour        INTEGER CHECK (colour BETWEEN 0 AND 24),
+        server_id     TEXT,
+        server_colour INTEGER CHECK (server_colour BETWEEN 0 AND 24),
+        step_id       INTEGER,
+        unsure        INTEGER NOT NULL DEFAULT 0 CHECK (unsure IN (0, 1)),
+        tries         INTEGER NOT NULL DEFAULT 0,
+        retry_at      INTEGER,
+        PRIMARY KEY (account_id, name_key)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE sender_rules (
+        account_id  TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        address_key TEXT    NOT NULL,
+        address     TEXT    NOT NULL,
+        name        TEXT    NOT NULL,
+        wanted      INTEGER CHECK (wanted IN (0, 1)),
+        known       INTEGER NOT NULL DEFAULT 0 CHECK (known IN (0, 1)),
+        original    INTEGER CHECK (original IN (0, 1)),
+        step_id     INTEGER,
+        tries       INTEGER NOT NULL DEFAULT 0,
+        retry_at    INTEGER,
+        PRIMARY KEY (account_id, address_key)
+    ) STRICT, WITHOUT ROWID;",
+    // 6 (M3): what was read of messages (`bodies.rs`). A body and an inline picture are files named
+    // by their SHA-256 (`contents.rs`); `contents` is every file there should be, and a file is
+    // removed only after its row. Whatever stops using one (also a cascade, when a message, a folder or an
+    // account goes) notes it in `loose_contents` by trigger, so nobody has to remember to.
+    //
+    // `messages.body_revision` counts what the server says about a message that can mean another
+    // body: any news of a draft, and another subject, preview or attachment of the rest. A body is current
+    // while its `revision`, read before it was asked for, is still the message's.
+    //
+    // `picture_senders`: whose remote pictures always load. `offline_months`: how long an account's
+    // mail is kept offline (0: for good; no row: the default). `meeting_answers`: answers to
+    // invitations on their way, kept with the account and not the message, which may be deleted
+    // before its answer is out; `asked_at` is set while it is not known whether one arrived.
+    "ALTER TABLE messages ADD COLUMN body_revision INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER messages_body_changed
+        AFTER UPDATE OF subject, preview, has_attachments, is_draft ON messages
+        WHEN new.is_draft = 1 OR old.is_draft = 1 OR new.subject <> old.subject
+            OR new.preview <> old.preview OR new.has_attachments <> old.has_attachments
+        BEGIN
+            UPDATE messages SET body_revision = body_revision + 1 WHERE id = new.id;
+        END;
+
+    CREATE TABLE contents (
+        hash BLOB    NOT NULL PRIMARY KEY CHECK (length(hash) = 32),
+        size INTEGER NOT NULL CHECK (size >= 0)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE loose_contents (
+        hash BLOB NOT NULL PRIMARY KEY
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE message_bodies (
+        message_id INTEGER NOT NULL PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        revision   INTEGER NOT NULL,
+        kind       INTEGER NOT NULL CHECK (kind IN (0, 1)),
+        content    BLOB    NOT NULL REFERENCES contents(hash),
+        reply_to   TEXT    NOT NULL,
+        bcc        TEXT    NOT NULL,
+        web_link   TEXT,
+        meeting    TEXT,
+        used_at    INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX message_bodies_by_content ON message_bodies (content);
+    CREATE INDEX message_bodies_by_use ON message_bodies (used_at);
+
+    CREATE TABLE message_attachments (
+        message_id INTEGER NOT NULL REFERENCES message_bodies(message_id) ON DELETE CASCADE,
+        position   INTEGER NOT NULL CHECK (position >= 0),
+        server_id  TEXT    NOT NULL,
+        kind       INTEGER NOT NULL CHECK (kind IN (0, 1, 2, 3)),
+        name       TEXT    NOT NULL,
+        file_name  TEXT    NOT NULL,
+        media_type TEXT    NOT NULL,
+        size       INTEGER NOT NULL CHECK (size >= 0),
+        is_inline  INTEGER NOT NULL CHECK (is_inline IN (0, 1)),
+        content_id TEXT,
+        content    BLOB    REFERENCES contents(hash),
+        PRIMARY KEY (message_id, position)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX message_attachments_by_content ON message_attachments (content)
+        WHERE content IS NOT NULL;
+
+    CREATE TRIGGER message_bodies_gone AFTER DELETE ON message_bodies
+        BEGIN
+            INSERT OR IGNORE INTO loose_contents (hash) VALUES (old.content);
+        END;
+    CREATE TRIGGER message_attachments_gone AFTER DELETE ON message_attachments
+        WHEN old.content IS NOT NULL
+        BEGIN
+            INSERT OR IGNORE INTO loose_contents (hash) VALUES (old.content);
+        END;
+
+    CREATE TABLE picture_senders (
+        account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        address_key TEXT NOT NULL CHECK (address_key <> ''),
+        PRIMARY KEY (account_id, address_key)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE offline_months (
+        account_id TEXT    NOT NULL PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        months     INTEGER NOT NULL CHECK (months BETWEEN 0 AND 1200)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE meeting_answers (
+        account_id    TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        event_id      TEXT    NOT NULL,
+        message_id    INTEGER NOT NULL,
+        answer        INTEGER NOT NULL CHECK (answer IN (0, 1, 2)),
+        before        INTEGER CHECK (before IN (0, 1, 2)),
+        propose_start INTEGER,
+        propose_end   INTEGER,
+        comment       TEXT    NOT NULL,
+        due_at        INTEGER NOT NULL,
+        asked_at      INTEGER,
+        PRIMARY KEY (account_id, event_id),
+        CHECK ((propose_start IS NULL) = (propose_end IS NULL))
+    ) STRICT, WITHOUT ROWID;",
+    // 7 (D1): the coming days of each account's calendar as they were read last (`agenda.rs`). `starts`
+    // and `ends` are milliseconds, or days since 1970 for what lasts all day. `agenda_series` is
+    // how a series repeats, which the server tells of the series and not of its meetings.
+    "CREATE TABLE agendas (
+        account_id TEXT    NOT NULL PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        starts     INTEGER NOT NULL,
+        ends       INTEGER NOT NULL,
+        read_at    INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE agenda_events (
+        account_id TEXT    NOT NULL REFERENCES agendas(account_id) ON DELETE CASCADE,
+        server_id  TEXT    NOT NULL,
+        series_id  TEXT,
+        uid        TEXT,
+        title      TEXT    NOT NULL,
+        all_day    INTEGER NOT NULL CHECK (all_day IN (0, 1)),
+        starts     INTEGER NOT NULL,
+        ends       INTEGER NOT NULL CHECK (ends >= starts),
+        location   TEXT    NOT NULL,
+        join_link  TEXT,
+        web_link   TEXT,
+        preview    TEXT    NOT NULL,
+        organiser  TEXT,
+        people     TEXT    NOT NULL,
+        answer     INTEGER NOT NULL CHECK (answer BETWEEN 0 AND 4),
+        cancelled  INTEGER NOT NULL CHECK (cancelled IN (0, 1)),
+        busy       INTEGER NOT NULL CHECK (busy IN (0, 1)),
+        private    INTEGER NOT NULL CHECK (private IN (0, 1)),
+        repeats    INTEGER NOT NULL CHECK (repeats IN (0, 1)),
+        PRIMARY KEY (account_id, server_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE agenda_series (
+        account_id TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        server_id  TEXT    NOT NULL,
+        pattern    TEXT,
+        read_at    INTEGER NOT NULL,
+        PRIMARY KEY (account_id, server_id)
+    ) STRICT, WITHOUT ROWID;",
+    // 8 (M7): no list is sorted by size; which accounts sort their mail into Focused and Other; the
+    // name and the day a sender's pictures were allowed; how long mail is kept is a setting, for
+    // all accounts. `space_freed`: when "Free up space" was pressed; older mail is not fetched ahead
+    // again. `automatic_replies` (`replies.rs`): what an account's were when they were read last,
+    // the zone the user chose, what was changed and not saved, and what "Turn off" turned off.
+    "DROP INDEX messages_by_size;
+    ALTER TABLE accounts ADD COLUMN sorts_focused INTEGER NOT NULL DEFAULT 1
+        CHECK (sorts_focused IN (0, 1));
+    ALTER TABLE picture_senders ADD COLUMN name TEXT NOT NULL DEFAULT '';
+    ALTER TABLE picture_senders ADD COLUMN allowed_at INTEGER NOT NULL DEFAULT 0;
+    DROP TABLE offline_months;
+    CREATE TABLE space_freed (
+        id       INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+        freed_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE automatic_replies (
+        account_id TEXT    NOT NULL PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        known      TEXT,
+        read_at    INTEGER,
+        unsaved    TEXT,
+        turned_off TEXT,
+        CHECK ((known IS NULL) = (read_at IS NULL))
+    ) STRICT, WITHOUT ROWID;",
+    // 9 (M5): writing (`writing.rs`). `drafts` is what is being written, and the first copy of it: the text is
+    // here before the server has it. `fields` (JSON) and `body` (HTML) belong to the core.
+    // `revision` counts the changes made here and `saved_revision` is the one the server has. `server_key`
+    // finds a draft whose creation got no answer; `asked` is set before the server is asked to
+    // create it, or to take a file. `seen_at` and `seen` are how the server's copy was when it was
+    // last read, to notice a change made on another device. `dropped` marks one thrown away
+    // (hidden, for Undo and until the server's copy is gone too). A file's `stored` is its name
+    // below `drafts/`; `origin_*` is the attachment of another message it is a copy of.
+    //
+    // `outbox` has a row for each draft that is to be sent. It is written before the request is
+    // made, so that after a crash a message that may have gone out is never taken for one that has not.
+    //
+    // `signatures` belong to the user and not to an account; only the choices do.
+    "CREATE TABLE drafts (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id     TEXT    NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        server_key     TEXT    NOT NULL UNIQUE,
+        fields         TEXT    NOT NULL,
+        body           TEXT    NOT NULL,
+        revision       INTEGER NOT NULL CHECK (revision > 0),
+        saved_revision INTEGER NOT NULL DEFAULT 0 CHECK (saved_revision BETWEEN 0 AND revision),
+        server_id      TEXT,
+        asked          INTEGER NOT NULL DEFAULT 0 CHECK (asked IN (0, 1)),
+        seen_at        INTEGER,
+        seen           BLOB,
+        changed_at     INTEGER NOT NULL,
+        saved_at       INTEGER,
+        dropped        INTEGER NOT NULL DEFAULT 0 CHECK (dropped IN (0, 1))
+    ) STRICT;
+    CREATE UNIQUE INDEX drafts_by_server_id ON drafts (account_id, server_id)
+        WHERE server_id IS NOT NULL;
+    CREATE TABLE draft_files (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        draft_id          INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+        name              TEXT    NOT NULL,
+        media_type        TEXT    NOT NULL,
+        size              INTEGER NOT NULL CHECK (size >= 0),
+        content_id        TEXT,
+        stored            TEXT,
+        server_id         TEXT,
+        asked             INTEGER NOT NULL DEFAULT 0 CHECK (asked IN (0, 1)),
+        origin_account    TEXT,
+        origin_message    TEXT,
+        origin_attachment TEXT,
+        dropped           INTEGER NOT NULL DEFAULT 0 CHECK (dropped IN (0, 1)),
+        CHECK ((origin_message IS NULL) = (origin_attachment IS NULL)),
+        CHECK ((origin_message IS NULL) = (origin_account IS NULL))
+    ) STRICT;
+    CREATE INDEX draft_files_of_draft ON draft_files (draft_id);
+    CREATE TABLE outbox (
+        draft_id  INTEGER NOT NULL PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE,
+        state     TEXT    NOT NULL,
+        attempts  INTEGER NOT NULL CHECK (attempts >= 0),
+        counted   INTEGER NOT NULL CHECK (counted >= 0),
+        uploads   INTEGER NOT NULL CHECK (uploads IN (0, 1)),
+        queued_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE signatures (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        name     TEXT    NOT NULL CHECK (name <> ''),
+        html     TEXT    NOT NULL,
+        position INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE signature_choices (
+        account_id TEXT    NOT NULL PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        for_new     INTEGER REFERENCES signatures(id) ON DELETE SET NULL,
+        for_answers INTEGER REFERENCES signatures(id) ON DELETE SET NULL
+    ) STRICT, WITHOUT ROWID;",
+    // 10 (M6): the full-text index (`my-mail-search`, which owns these tables and has their text).
+    my_mail_search::SCHEMA,
+    // 11 (M6): what keeps the index true to the messages, and the last searches (`search/`).
+    crate::search::KEEPING,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 11;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -450,16 +841,56 @@ mod tests {
             [
                 "account_addresses",
                 "accounts",
+                "action_steps",
+                "agenda_events",
+                "agenda_series",
+                "agendas",
+                "automatic_replies",
+                "categories",
                 "collapsed_accounts",
                 "collapsed_folders",
+                "contents",
+                "draft_files",
+                "drafts",
                 "favourite_folders",
+                "folder_changes",
                 "folder_list_sync",
                 "folders",
+                "loose_contents",
+                "meeting_answers",
+                "message_arrivals",
+                "message_attachments",
+                "message_bodies",
+                "message_categories",
+                "message_changes",
+                "message_deletions",
+                "message_shadows",
                 "message_sync",
                 "messages",
                 "missing_messages",
+                "outbox",
+                "picture_senders",
+                "read_marks",
+                "recent_folders",
+                "recent_searches",
                 "recipients",
+                "search_categories",
+                "search_documents",
+                "search_index",
+                "search_index_config",
+                "search_index_data",
+                "search_index_docsize",
+                "search_index_idx",
+                "search_prints",
+                "search_queue",
+                "sender_rules",
+                "signature_choices",
+                "signatures",
+                "snoozed_folders",
+                "snoozes",
+                "space_freed",
                 "sqlite_sequence",
+                "step_changes",
                 "sync_passes"
             ]
         );
@@ -502,10 +933,8 @@ mod tests {
         assert_eq!(pass, 0);
     }
 
-    /// A database an earlier my-mail left, with something in every table it had, keeps all of it.
-    #[test]
-    fn every_version_is_brought_up_to_date_with_its_data() {
-        const ROWS: [&str; 4] = [
+    /// Something for every table, by the migration that brought it.
+    const ROWS: [&str; 11] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -525,6 +954,69 @@ mod tests {
              INSERT INTO collapsed_accounts SELECT id FROM accounts;
              INSERT INTO collapsed_folders VALUES (5);",
             "INSERT INTO missing_messages VALUES (5, 'x', 1, 0);",
+            "INSERT INTO message_categories VALUES (9, 0, 'Trips', 'trips');
+             INSERT INTO action_steps (id, kind) VALUES (3, 'read');
+             INSERT INTO step_changes SELECT 3, 9, 0, id, 'm', '0', '1', NULL, NULL FROM accounts;
+             INSERT INTO message_shadows (message_id, folder_id, is_read, flag, classification, \
+                categories) VALUES (9, 5, 0, 0, 0, '[]');
+             INSERT INTO message_changes VALUES (9, 0, 3, '1');
+             INSERT INTO message_arrivals VALUES (9, 5, 0);
+             INSERT INTO message_deletions (account_id, server_id, was_in, shown_in, step_id) \
+                SELECT id, 'gone', 5, 5, 3 FROM accounts;
+             INSERT INTO read_marks VALUES (5, 1, 3);
+             INSERT INTO folder_changes (folder_id, step_id, server_name, server_hidden) \
+                VALUES (5, 3, 'Folder', 0);
+             INSERT INTO snoozed_folders SELECT id, 5 FROM accounts;
+             INSERT INTO snoozes SELECT id, 'm', 9 FROM accounts;
+             INSERT INTO recent_folders VALUES (5, 1);
+             INSERT INTO categories (account_id, name_key, name, wanted) \
+                SELECT id, 'trips', 'Trips', 1 FROM accounts;
+             INSERT INTO sender_rules (account_id, address_key, address, name) \
+                SELECT id, 'you@example.com', 'you@example.com', 'You' FROM accounts;",
+            "INSERT INTO contents VALUES (zeroblob(32), 4);
+             INSERT INTO loose_contents VALUES (zeroblob(31));
+             INSERT INTO message_bodies VALUES (9, 0, 1, zeroblob(32), '[]', '[]', NULL, NULL, 1);
+             INSERT INTO message_attachments VALUES (9, 0, 'a', 0, 'a', 'a', '', 4, 1, 'a', \
+                zeroblob(32));
+             INSERT INTO picture_senders (account_id, address_key) \
+                SELECT id, 'you@example.com' FROM accounts;
+             INSERT INTO offline_months SELECT id, 0 FROM accounts;
+             INSERT INTO meeting_answers SELECT id, 'e', 9, 0, NULL, NULL, NULL, '', 1, NULL \
+                FROM accounts;",
+            "INSERT INTO agendas SELECT id, 1, 2, 3 FROM accounts;
+             INSERT INTO agenda_events SELECT id, 'e', 's', NULL, 'Title', 0, 1, 2, '', NULL, NULL, \
+                '', NULL, '[]', 0, 0, 1, 0, 1 FROM accounts;
+             INSERT INTO agenda_series SELECT id, 's', NULL, 3 FROM accounts;",
+            "INSERT INTO space_freed VALUES (1, 5);
+             INSERT INTO automatic_replies SELECT id, '{}', 3, NULL, NULL FROM accounts;",
+            "INSERT INTO drafts (id, account_id, server_key, fields, body, revision, changed_at) \
+                SELECT 4, id, 'k', '{}', '', 1, 1 FROM accounts;
+             INSERT INTO draft_files (draft_id, name, media_type, size) VALUES (4, 'a', '', 1);
+             INSERT INTO outbox VALUES (4, 'queued', 0, 0, 0, 1);
+             INSERT INTO signatures VALUES (1, 'Work', '', 0);
+             INSERT INTO signature_choices SELECT id, 1, NULL FROM accounts;",
+            "INSERT INTO search_documents VALUES (24, 9, 3, 0);
+             INSERT INTO search_index (rowid, subject) VALUES (24, 'subject ');
+             INSERT INTO search_categories VALUES (9, 'trips ');",
+            "INSERT INTO search_queue VALUES (9, 3, 1) ON CONFLICT DO NOTHING;
+             INSERT INTO search_prints VALUES (9, zeroblob(32));
+             INSERT INTO recent_searches VALUES ('budget', 1);",
+    ];
+
+    /// A database an earlier my-mail left, with something in every table it had, keeps all of it.
+    #[test]
+    fn every_version_is_brought_up_to_date_with_its_data() {
+        // What does not hang off an account: the counters, the steps of Undo, which can span
+        // accounts, the user's signatures and last searches, and the files, which the store sweeps when the rows that use them are gone.
+        const SHARED: [&str; 8] = [
+            "recent_searches",
+            "space_freed",
+            "signatures",
+            "sqlite_sequence",
+            "sync_passes",
+            "action_steps",
+            "contents",
+            "loose_contents",
         ];
         let rows = |connection: &Connection| -> Vec<(String, i64)> {
             let count = |table: String| {
@@ -548,7 +1040,8 @@ mod tests {
             assert!(before.iter().all(|(_, count)| *count > 0), "{before:?}");
             migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap();
             let after = rows(&connection);
-            for table in &before {
+            // How long mail is kept is a setting since 8, for every account.
+            for table in before.iter().filter(|(table, _)| table != "offline_months") {
                 assert!(
                     after.contains(table),
                     "from {version}: {table:?} in {after:?}"
@@ -556,7 +1049,10 @@ mod tests {
             }
             // What came later takes its rows, and the message is the one it was.
             for data in &ROWS[version..] {
-                connection.execute_batch(data).unwrap();
+                // The table that is gone by then.
+                let now =
+                    data.replace("INSERT INTO offline_months SELECT id, 0 FROM accounts;", "");
+                connection.execute_batch(&now).unwrap();
             }
             let subject: String = connection
                 .query_row("SELECT subject FROM messages WHERE id = 9", [], |row| {
@@ -568,7 +1064,12 @@ mod tests {
             connection.execute("DELETE FROM accounts", []).unwrap();
             let left: Vec<_> = rows(&connection)
                 .into_iter()
-                .filter(|(table, count)| *count > 0 && !table.starts_with('s'))
+                .filter(|(table, count)| {
+                    // FTS5's own tables (`search_index_data`) are never empty.
+                    *count > 0
+                        && !SHARED.contains(&table.as_str())
+                        && !table.starts_with("search_index_")
+                })
                 .collect();
             assert_eq!(left, []);
         }
@@ -579,14 +1080,15 @@ mod tests {
         let mut connection = memory();
         migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap();
         let mut statement = connection
-            .prepare("SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite_%'")
+            .prepare("SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite_%' \
+                 AND name NOT LIKE 'search_index%'")
             .unwrap();
         let tables: Vec<(String, i64)> = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 12);
+        assert_eq!(tables.len(), 47);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

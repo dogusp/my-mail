@@ -15,13 +15,9 @@
 //! end of a pass deletes the folder's rows marked with an older pass. The pass number survives a
 //! crash with the cursor, so an interrupted full pass also resumes.
 //!
-//! **Local changes not yet sent (M4).** A full pass only overwrites what the server says and
-//! deletes what it no longer has. When the interface can change messages (read, flag, move;
-//! milestone M4), those changes are applied to the rows at once and queued for the server; a
-//! row with a change still queued must neither be overwritten by an older server state nor
-//! deleted by the end of a pass. The place for that is the two writes marked `M4:` in
-//! `messages.rs`: the upsert and the end-of-pass delete. Nothing is queued before M4, so they
-//! have nothing to skip.
+//! **What the user changed** and the server does not have yet is safe from both: a page writes the
+//! server's side of such a message beside what is shown, and the end of a pass has it asked for
+//! instead of deleting it (`actions/overlay.rs`).
 
 use std::path::Path;
 
@@ -277,7 +273,7 @@ mod tests {
                 "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                  'work_or_school', '11111111-2222-4333-8444-555555555555', \
                  '11111111-2222-4333-8444-555555555556', 'user@example.com', 'User', NULL, NULL, \
-                 0, 0, 0); \
+                 0, 0, 0, 1); \
                  INSERT INTO folders (id, account_id, server_id, name, role, unread_count, \
                  total_count, is_hidden) VALUES (1, '00000000-0000-4000-8000-000000000001', 'f', \
                  'F', 'regular', 0, 0, 0);",

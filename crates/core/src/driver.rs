@@ -5,16 +5,25 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 
-use crate::accounts::AccountSummary;
 use crate::accounts::manager::Input;
+use crate::accounts::{AccountSummary, Bus};
+use crate::agenda;
+use crate::app;
+use crate::chooser;
 use crate::command::Message;
 use crate::event::EventSink;
 use crate::mail;
+use crate::notify;
+use crate::reading;
+use crate::replies;
+use crate::search;
 use crate::settings::Keeper;
 use crate::status::StatusCell;
+use crate::storage;
+use crate::writing;
 use crate::{Command, Event, Phase};
 
 /// The slow part of a command: it runs concurrently with the loop and with other work.
@@ -56,6 +65,54 @@ pub(crate) struct AccountsLink {
     pub(crate) run: Option<Work>,
     /// Where mail commands go, when mail is read.
     pub(crate) mail: Option<mpsc::UnboundedSender<mail::Input>>,
+    /// Where reading commands go, when mail is read.
+    pub(crate) reading: Option<mpsc::UnboundedSender<reading::Input>>,
+    /// Where writing commands go, when mail is read.
+    pub(crate) writing: Option<mpsc::UnboundedSender<writing::Input>>,
+    /// Where the agenda's and the notifications' commands go, when mail is read.
+    pub(crate) daily: Option<Daily>,
+    /// Where search commands go, when mail is read.
+    pub(crate) search: Option<mpsc::UnboundedSender<search::Input>>,
+}
+
+/// The hubs of the agenda, of the notifications, of what is kept here and of automatic replies.
+#[derive(Debug, Clone)]
+pub(crate) struct Daily {
+    pub(crate) agenda: mpsc::UnboundedSender<agenda::Input>,
+    pub(crate) notify: mpsc::UnboundedSender<notify::Input>,
+    pub(crate) storage: mpsc::UnboundedSender<storage::Input>,
+    pub(crate) replies: mpsc::UnboundedSender<replies::Input>,
+}
+
+impl Daily {
+    fn agenda(&self, command: agenda::AgendaCommand) {
+        if let agenda::AgendaCommand::Show { shown } = &command {
+            // Mail that comes into the list under it is not seen.
+            let _ = self.notify.send(notify::Input::AgendaShown(*shown));
+        }
+        if self.agenda.send(agenda::Input::Command(command)).is_err() {
+            tracing::error!("the agenda has stopped; the command is dropped");
+        }
+    }
+
+    fn notify(&self, command: notify::NotifyCommand) {
+        if self.notify.send(notify::Input::Command(command)).is_err() {
+            tracing::error!("the notifications have stopped; the command is dropped");
+        }
+    }
+
+    /// Stops all; one that is gone has stopped.
+    async fn stop(self) {
+        let (reply, agenda) = oneshot::channel();
+        let _ = self.agenda.send(agenda::Input::Shutdown(reply));
+        let (reply, notify) = oneshot::channel();
+        let _ = self.notify.send(notify::Input::Shutdown(reply));
+        let (reply, storage) = oneshot::channel();
+        let _ = self.storage.send(storage::Input::Shutdown(reply));
+        let (reply, replies) = oneshot::channel();
+        let _ = self.replies.send(replies::Input::Shutdown(reply));
+        let _ = tokio::join!(agenda, notify, storage, replies);
+    }
 }
 
 /// The core's real behaviour.
@@ -64,6 +121,12 @@ pub(crate) struct MailCore {
     status: StatusCell,
     accounts: Option<AccountsLink>,
     settings: Keeper,
+    /// Where commands about the application go, and its hub until it is started.
+    app: Option<(mpsc::UnboundedSender<app::Input>, Option<Work>)>,
+    /// Where the file chooser is asked for.
+    portal: Bus,
+    /// True once the core stops: nobody waits for a file chooser then.
+    stopping: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for MailCore {
@@ -72,7 +135,7 @@ impl std::fmt::Debug for MailCore {
             .field("status", &self.status.get())
             .field("settings", &self.settings)
             .field("accounts", &self.accounts.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -80,17 +143,63 @@ impl MailCore {
     /// A core that manages accounts through the manager behind `accounts`.
     pub(crate) fn with_accounts(status: StatusCell, accounts: AccountsLink) -> Self {
         status.init_accounts(accounts.initial.len());
+        status.set_kinds(&accounts.initial);
         Self {
             status,
             accounts: Some(accounts),
             settings: Keeper::default(),
+            app: None,
+            portal: Bus::default(),
+            stopping: watch::Sender::default(),
         }
+    }
+
+    /// A core without accounts that shares its status.
+    pub(crate) fn with_status(status: StatusCell) -> Self {
+        Self {
+            status,
+            ..Self::default()
+        }
+    }
+
+    /// The same, with the portals on this bus.
+    pub(crate) fn with_portal(mut self, portal: Bus) -> Self {
+        self.portal = portal;
+        self
+    }
+
+    fn daily(&self) -> Option<&Daily> {
+        self.accounts.as_ref()?.daily.as_ref()
+    }
+
+    /// The same, with the application's hub.
+    pub(crate) fn with_app(mut self, inputs: mpsc::UnboundedSender<app::Input>, hub: Work) -> Self {
+        self.app = Some((inputs, Some(hub)));
+        self
     }
 
     /// The same, with these settings.
     pub(crate) fn with_settings(mut self, settings: Keeper) -> Self {
         self.settings = settings;
         self
+    }
+}
+
+/// Gives `command` to its hub, as `input` wraps it; without one, `alone` answers it.
+fn route<C, I>(
+    hub: Option<&mpsc::UnboundedSender<I>>,
+    command: C,
+    input: fn(C) -> I,
+    alone: impl FnOnce(&C),
+) {
+    match hub {
+        Some(hub) => {
+            if hub.send(input(command)).is_err() {
+                let hub = std::any::type_name::<I>();
+                tracing::error!(hub, "a hub has stopped; the command is dropped");
+            }
+        }
+        None => alone(&command),
     }
 }
 
@@ -103,9 +212,18 @@ impl Handler for MailCore {
     }
 
     fn background(&mut self) -> Option<Work> {
-        self.accounts
-            .as_mut()
-            .and_then(|accounts| accounts.run.take())
+        let accounts = self.accounts.as_mut();
+        let accounts = accounts.and_then(|accounts| accounts.run.take());
+        let app = self.app.as_mut().and_then(|(_, hub)| hub.take());
+        match (accounts, app) {
+            (Some(accounts), Some(app)) => Some(Box::pin(async move {
+                // A task of its own: should it ever fail, the mail goes on.
+                let app = tokio::spawn(app);
+                accounts.await;
+                let _ = app.await;
+            })),
+            (one, other) => one.or(other),
+        }
     }
 
     fn handle(&mut self, command: Command, events: &EventSink) -> Option<Work> {
@@ -120,14 +238,75 @@ impl Handler for MailCore {
                     events.emit(Event::Settings(settings));
                 }
             }
-            Command::Mail(command) => {
-                match self.accounts.as_ref().and_then(|link| link.mail.as_ref()) {
-                    Some(hub) => {
-                        if hub.send(mail::Input::Command(command)).is_err() {
-                            tracing::error!("the mail hub has stopped; the command is dropped");
+            Command::ChooseFile {
+                request,
+                choice,
+                window,
+            } => {
+                let (bus, events) = (self.portal.clone(), events.clone());
+                let mut stopping = self.stopping.subscribe();
+                return Some(Box::pin(async move {
+                    tokio::select! {
+                        chosen = chooser::choose(&bus, &choice, &window) => {
+                            events.emit(Event::FileChosen { request, chosen });
                         }
+                        // An open chooser does not keep the application from quitting.
+                        _ = stopping.wait_for(|stopping| *stopping) => {}
                     }
-                    None => mail::answer_without_mail(&command, events),
+                }));
+            }
+            Command::Mail(command) => {
+                let hub = self.accounts.as_ref().and_then(|link| link.mail.as_ref());
+                route(hub, command, mail::Input::Command, |command| {
+                    mail::answer_without_mail(command, events);
+                });
+            }
+            Command::Reading(command) => {
+                let hub = self.accounts.as_ref();
+                let hub = hub.and_then(|link| link.reading.as_ref());
+                route(hub, command, reading::Input::Command, |command| {
+                    reading::answer_without_mail(command, events);
+                });
+            }
+            Command::Writing(command) => {
+                let hub = self.accounts.as_ref();
+                let hub = hub.and_then(|link| link.writing.as_ref());
+                route(hub, command, writing::Input::Command, |command| {
+                    writing::answer_without_mail(command, events);
+                });
+            }
+            Command::Agenda(command) => match self.daily() {
+                Some(daily) => daily.agenda(command),
+                None => agenda::answer_without_mail(&command, events),
+            },
+            Command::App(command) => {
+                let hub = self.app.as_ref().map(|(hub, _)| hub);
+                route(hub, command, app::Input::Command, |_| {
+                    tracing::debug!("the core has no application here; the command is ignored");
+                });
+            }
+            Command::Search(command) => {
+                let hub = self.accounts.as_ref().and_then(|link| link.search.as_ref());
+                route(hub, command, search::Input::Command, |command| {
+                    search::answer_without_mail(command, events);
+                });
+            }
+            Command::Storage(command) => {
+                let hub = self.daily().map(|daily| &daily.storage);
+                route(hub, command, storage::Input::Command, |command| {
+                    storage::answer_without_mail(*command, events);
+                });
+            }
+            Command::Replies(command) => {
+                let hub = self.daily().map(|daily| &daily.replies);
+                route(hub, command, replies::Input::Command, |command| {
+                    replies::answer_without_mail(command, events);
+                });
+            }
+            // Without mail there is nothing to be told of.
+            Command::Notify(command) => {
+                if let Some(daily) = self.daily() {
+                    daily.notify(command);
                 }
             }
             command => match &self.accounts {
@@ -145,12 +324,65 @@ impl Handler for MailCore {
     }
 
     fn shutdown(&mut self) -> Option<Work> {
+        self.stopping.send_replace(true);
+        let app = self.app.take().map(|(hub, _)| hub);
+        if let Some(hub) = &app {
+            let _ = hub.send(app::Input::Closing);
+        }
+        let app = async move {
+            if let Some(hub) = app {
+                let (reply, done) = oneshot::channel();
+                if hub.send(app::Input::Shutdown(reply)).is_ok() {
+                    let _ = done.await;
+                }
+            }
+        };
         let settings = self.settings.stop();
+        let settings = async move {
+            if let Some(settings) = settings {
+                settings.await;
+            }
+        };
         let Some(accounts) = &self.accounts else {
-            return settings;
+            return Some(Box::pin(async move {
+                tokio::join!(settings, app);
+            }));
         };
         let (mail, inputs) = (accounts.mail.clone(), accounts.inputs.clone());
+        let (reading, daily) = (accounts.reading.clone(), accounts.daily.clone());
+        let search = accounts.search.clone();
+        let writing = accounts.writing.clone();
         let accounts = async move {
+            // What the user wrote is told first and has the time of the others too: it is kept at once, and
+            // what is on its way out gets a moment more.
+            let written = writing.and_then(|writing| {
+                let (reply, done) = oneshot::channel();
+                writing
+                    .send(writing::Input::Shutdown(reply))
+                    .is_ok()
+                    .then_some(done)
+            });
+            // The agenda and the notifications, what is read and answered, then the sync engines, then the manager, which closes the
+            // database they all use.
+            if let Some(daily) = daily {
+                daily.stop().await;
+            }
+            // Nothing is searched or indexed any more.
+            if let Some(search) = search {
+                let (reply, done) = oneshot::channel();
+                if search.send(search::Input::Shutdown(reply)).is_ok() {
+                    let _ = done.await;
+                }
+            }
+            if let Some(reading) = reading {
+                let (reply, done) = oneshot::channel();
+                if reading.send(reading::Input::Shutdown(reply)).is_ok() {
+                    let _ = done.await;
+                }
+            }
+            if let Some(written) = written {
+                let _ = written.await;
+            }
             // The sync engines first: the manager closes the database they write to. An error
             // anywhere here means that part is gone already; either way it has stopped.
             if let Some(mail) = mail {
@@ -165,13 +397,10 @@ impl Handler for MailCore {
             }
         };
         Some(Box::pin(async move {
-            // Side by side: neither waits for the other's disk.
-            match settings {
-                Some(settings) => {
-                    tokio::join!(settings, accounts);
-                }
-                None => accounts.await,
-            }
+            // Side by side: neither waits for the other's disk. The note of a clean end comes last: the
+            // next start waits for it before it opens the database.
+            tokio::join!(settings, accounts);
+            app.await;
         }))
     }
 
@@ -448,6 +677,10 @@ mod tests {
             initial: Vec::new(),
             run: Some(Box::pin(async {})),
             mail: None,
+            reading: None,
+            writing: None,
+            daily: None,
+            search: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         assert!(core.background().is_some());
@@ -490,6 +723,10 @@ mod tests {
             initial: Vec::new(),
             run: None,
             mail: None,
+            reading: None,
+            writing: None,
+            daily: None,
+            search: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -510,6 +747,10 @@ mod tests {
             initial: Vec::new(),
             run: None,
             mail: Some(mail),
+            reading: None,
+            writing: None,
+            daily: None,
+            search: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         let (event_tx, _events) = mpsc::unbounded_channel();
@@ -545,6 +786,104 @@ mod tests {
             );
             core.shutdown().unwrap().await;
         });
+    }
+
+    #[test]
+    fn the_agenda_and_the_notifications_get_their_commands_and_stop_first() {
+        use crate::{AgendaCommand, NotifyCommand, RepliesCommand, StorageCommand};
+        let (inputs, mut manager) = mpsc::unbounded_channel();
+        let (agenda, mut agenda_hub) = mpsc::unbounded_channel();
+        let (notify, mut notify_hub) = mpsc::unbounded_channel();
+        let (storage, mut storage_hub) = mpsc::unbounded_channel();
+        let (replies, mut replies_hub) = mpsc::unbounded_channel();
+        let link = AccountsLink {
+            inputs,
+            initial: Vec::new(),
+            run: None,
+            mail: None,
+            reading: None,
+            writing: None,
+            daily: Some(Daily {
+                agenda,
+                notify,
+                storage,
+                replies,
+            }),
+            search: None,
+        };
+        let mut core = MailCore::with_accounts(StatusCell::default(), link);
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let events = EventSink::new(event_tx);
+        let show = AgendaCommand::Show { shown: true };
+        let active = NotifyCommand::WindowActive { active: true };
+        for command in [
+            Command::Agenda(show.clone()),
+            Command::Notify(active.clone()),
+            Command::Storage(StorageCommand::FreeUp),
+            Command::Replies(RepliesCommand::Close),
+        ] {
+            assert!(core.handle(command, &events).is_none());
+        }
+        let stop = core.shutdown().unwrap();
+        block_on(async {
+            let stopping = tokio::spawn(stop);
+            assert!(matches!(
+                agenda_hub.recv().await,
+                Some(agenda::Input::Command(command)) if command == show
+            ));
+            // The notifications know what is on the screen.
+            assert!(matches!(
+                notify_hub.recv().await,
+                Some(notify::Input::AgendaShown(true))
+            ));
+            assert!(matches!(
+                notify_hub.recv().await,
+                Some(notify::Input::Command(command)) if command == active
+            ));
+            let Some(agenda::Input::Shutdown(reply)) = agenda_hub.recv().await else {
+                panic!("the agenda is told to stop");
+            };
+            reply.send(()).unwrap();
+            assert!(matches!(
+                storage_hub.recv().await,
+                Some(storage::Input::Command(StorageCommand::FreeUp))
+            ));
+            assert!(matches!(
+                replies_hub.recv().await,
+                Some(replies::Input::Command(RepliesCommand::Close))
+            ));
+            let Some(storage::Input::Shutdown(reply)) = storage_hub.recv().await else {
+                panic!("the storage hub is told to stop");
+            };
+            reply.send(()).unwrap();
+            let Some(replies::Input::Shutdown(reply)) = replies_hub.recv().await else {
+                panic!("the automatic replies are told to stop");
+            };
+            reply.send(()).unwrap();
+            // The other one is gone: that holds nothing up.
+            assert!(manager.is_empty());
+            drop(notify_hub);
+            let Some(Input::Shutdown(reply)) = manager.recv().await else {
+                panic!("the manager is told to stop");
+            };
+            reply.send(()).unwrap();
+            stopping.await.unwrap();
+        });
+        drop(agenda_hub);
+        for command in [
+            Command::Agenda(show.clone()),
+            Command::Notify(active.clone()),
+        ] {
+            assert!(
+                core.handle(command, &events).is_none(),
+                "logged, not a failure"
+            );
+        }
+        // Without mail, commands are answered or ignored.
+        let mut alone = MailCore::default();
+        for command in [Command::Agenda(show), Command::Notify(active)] {
+            assert!(alone.handle(command, &events).is_none());
+        }
     }
 
     #[test]

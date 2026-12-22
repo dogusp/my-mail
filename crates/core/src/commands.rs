@@ -1,0 +1,1060 @@
+//! The commands: what each is called, which keys it has, whether it can run now and why not, and the
+//! menus made of them (`docs/ARCHITECTURE.md` §9.6, `docs/DESIGN.md` §3.12, §3.14 and §4.1). The palette,
+//! the menus, the toolbar and the shortcut list all read this one list, so they never disagree.
+//!
+//! Plain data and rules, without a task: the interface calls it on its own thread.
+
+use std::fmt;
+
+use my_mail_model::{Classification, FolderId, FolderName, FolderRole, ListScope};
+
+use crate::mail::SelectionFacts;
+
+/// Where a command is listed among the shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Group {
+    /// What is done to messages.
+    Messages,
+    /// New messages and answers.
+    Writing,
+    /// Other places.
+    GoTo,
+    /// What is done to folders.
+    Folders,
+    /// Which messages.
+    Selecting,
+    /// The window.
+    Window,
+}
+
+impl Group {
+    /// Its title as drawn.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Messages => "Messages",
+            Self::Writing => "Writing",
+            Self::GoTo => "Go to",
+            Self::Folders => "Folders",
+            Self::Selecting => "Selecting",
+            Self::Window => "Window",
+        }
+    }
+
+    /// Its column in the shortcut list.
+    #[must_use]
+    pub const fn column(self) -> usize {
+        match self {
+            Self::Messages | Self::Writing => 0,
+            Self::GoTo | Self::Folders => 1,
+            Self::Selecting | Self::Window => 2,
+        }
+    }
+}
+
+/// What a command acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    /// The selected messages.
+    Messages,
+    /// The folder in focus, or the open one.
+    Folder,
+    /// Neither.
+    Window,
+}
+
+/// A command.
+#[derive(Debug, Clone, Copy)]
+pub struct Command {
+    /// Which.
+    pub id: CommandId,
+    /// Its name; [`label`] is what it is called in a situation.
+    pub name: &'static str,
+    /// Its keys, the one shown first.
+    pub keys: &'static [&'static str],
+    /// Its group.
+    pub group: Group,
+    /// What it acts on.
+    pub on: On,
+    /// Its icon's name; empty without one.
+    pub icon: &'static str,
+    /// Other words that find it.
+    pub words: &'static [&'static str],
+}
+
+macro_rules! commands {
+    ($($id:ident $text:literal $name:literal $group:ident $on:ident $icon:literal
+        [$($key:literal),*] [$($word:literal),*];)*) => {
+        /// Names a command.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[non_exhaustive]
+        pub enum CommandId {
+            $(#[doc = $name] $id,)*
+        }
+
+        impl CommandId {
+            /// Its id in the interface.
+            #[must_use]
+            pub const fn id(self) -> &'static str {
+                match self { $(Self::$id => $text,)* }
+            }
+        }
+
+        /// Every command.
+        pub const COMMANDS: &[Command] = &[$(Command {
+            id: CommandId::$id,
+            name: $name,
+            keys: &[$($key),*],
+            group: Group::$group,
+            on: On::$on,
+            icon: $icon,
+            words: &[$($word),*],
+        },)*];
+    };
+}
+
+commands! {
+    Archive "archive" "Archive" Messages Messages "archive" ["Backspace"] ["done", "keep"];
+    Delete "delete" "Delete" Messages Messages "delete" ["Delete"] ["trash", "remove", "bin"];
+    DeleteForever "delete-forever" "Delete permanently…" Messages Messages "delete" ["Shift+Delete"]
+        ["erase", "destroy", "forever"];
+    Move "move" "Move to…" Messages Messages "move" ["Ctrl+Shift+V"] ["file", "folder"];
+    MoveToInbox "move-to-inbox" "Move to Inbox" Messages Messages "inbox" [] ["restore", "recover", "unarchive"];
+    Snooze "snooze" "Snooze…" Messages Messages "snooze" ["Ctrl+H"] ["later", "remind", "hold", "postpone"];
+    Unsnooze "unsnooze" "Unsnooze" Messages Messages "snooze" [] ["wake"];
+    ToggleFlag "toggle-flag" "Flag" Messages Messages "flag" ["Insert"] ["star", "follow up", "important", "unflag"];
+    FlagDate "flag-date" "Flag with a date…" Messages Messages "flag" [] ["due", "deadline", "task", "follow up"];
+    MarkRead "mark-read" "Mark as read" Messages Messages "mail" ["Ctrl+Q"] ["seen"];
+    MarkUnread "mark-unread" "Mark as unread" Messages Messages "mail" ["Ctrl+U"] ["new", "unseen"];
+    Categories "categories" "Categories…" Messages Messages "tag" [] ["label", "tag", "colour", "color"];
+    MoveToOther "move-to-other" "Move to Other" Messages Messages "move" [] ["focused", "unimportant"];
+    MoveToFocused "move-to-focused" "Move to Focused" Messages Messages "move" [] ["other", "important"];
+    Junk "junk" "Mark as junk" Messages Messages "block" [] ["spam", "phishing"];
+    NotJunk "not-junk" "Not junk" Messages Messages "inbox" [] ["spam", "restore"];
+    Undo "undo" "Undo" Messages Window "undo" ["Ctrl+Z"] ["back", "revert"];
+    AcceptInvitation "accept-invitation" "Accept the invitation" Messages Messages "calendar" [] ["yes", "meeting", "rsvp"];
+    TentativeInvitation "tentative-invitation" "Accept as tentative" Messages Messages "calendar" [] ["maybe", "meeting", "rsvp"];
+    DeclineInvitation "decline-invitation" "Decline the invitation" Messages Messages "calendar" [] ["no", "meeting", "rsvp"];
+    BlockPictures "block-pictures" "Block pictures from this sender" Messages Messages "block" [] ["images", "remote"];
+    SaveAs "save-as" "Save as file…" Messages Messages "download" [] ["export", "eml", "download"];
+    ViewSource "view-source" "View source" Messages Messages "code" [] ["headers", "raw", "original"];
+
+    NewMail "new-mail" "New mail" Writing Window "pencil" ["Ctrl+N", "Ctrl+Shift+M"] ["compose", "write", "message"];
+    Reply "reply" "Reply" Writing Messages "reply" ["Ctrl+R"] ["answer", "respond"];
+    ReplyAll "reply-all" "Reply all" Writing Messages "reply-all" ["Ctrl+Shift+R"] ["answer", "respond"];
+    Forward "forward" "Forward" Writing Messages "forward" ["Ctrl+F"] ["send on"];
+
+    Search "search" "Search" GoTo Window "search" ["Ctrl+E", "F3"] ["find", "look for"];
+    GoToInbox "go-to-inbox" "Go to Inbox" GoTo Window "inbox" ["Ctrl+Shift+I"] ["home"];
+    GoToFolder "go-to-folder" "Go to folder…" GoTo Window "folder" ["Ctrl+Y"] ["open"];
+    NextMessage "next-message" "Next message" GoTo Window "" ["Ctrl+."] ["down", "older"];
+    PreviousMessage "previous-message" "Previous message" GoTo Window "" ["Ctrl+Shift+."] ["up", "newer"];
+    NextTab "next-tab" "Focused or Other" GoTo Window "" ["Ctrl+Tab"] ["switch", "tab"];
+    PreviousTab "previous-tab" "Other or Focused" GoTo Window "" ["Ctrl+Shift+Tab"] [];
+    NextPane "next-pane" "Next pane" GoTo Window "" ["F6"] ["focus"];
+    PreviousPane "previous-pane" "Previous pane" GoTo Window "" ["Shift+F6"] ["focus"];
+    ShowMail "show-mail" "Mail" GoTo Window "mail" ["Ctrl+1"] ["messages"];
+    ShowCalendar "show-calendar" "Calendar" GoTo Window "calendar" ["Ctrl+2"] ["agenda", "meetings", "events"];
+
+    NewFolder "new-folder" "New folder" Folders Window "folder" ["Ctrl+Shift+E"] ["create", "add"];
+    NewFolderInside "new-folder-inside" "New folder inside" Folders Folder "folder" [] ["create", "subfolder", "add"];
+    RenameFolder "rename-folder" "Rename folder" Folders Folder "pencil" ["F2"] ["name"];
+    DeleteFolder "delete-folder" "Delete folder" Folders Folder "delete" [] ["remove", "trash"];
+    MarkAllRead "mark-all-read" "Mark all as read" Folders Folder "mail" [] ["clear", "seen", "catch up"];
+    EmptyFolder "empty-folder" "Empty folder" Folders Folder "delete" [] ["clear", "purge", "delete all", "trash"];
+    AddFavourite "add-favourite" "Add to Favourites" Folders Folder "star" [] ["favorite", "pin", "star"];
+    RemoveFavourite "remove-favourite" "Remove from Favourites" Folders Folder "star" [] ["favorite", "unpin", "star"];
+    ManageCategories "manage-categories" "Manage categories…" Folders Window "tag" [] ["label", "tag", "colour", "color"];
+
+    CommandPalette "command-palette" "Command palette" Window Window "" ["Ctrl+K", "Ctrl+Shift+P"] [];
+    ToggleFolders "toggle-folders" "Folder list" Window Window "" ["Ctrl+B"] ["sidebar", "hide", "show"];
+    SyncNow "sync-now" "Sync now" Window Window "retry" ["F9", "F5"] ["refresh", "check mail", "send and receive", "update"];
+    ZoomIn "zoom-in" "Zoom in" Window Window "" ["Ctrl++", "Ctrl+="] ["larger", "bigger"];
+    ZoomOut "zoom-out" "Zoom out" Window Window "" ["Ctrl+-"] ["smaller"];
+    ZoomReset "zoom-reset" "Actual size" Window Window "" ["Ctrl+0"] ["zoom", "reset", "100%"];
+    OpenSettings "open-settings" "Settings" Window Window "settings" ["Ctrl+,"] ["preferences", "options"];
+    Shortcuts "shortcuts" "Keyboard shortcuts" Window Window "" ["?", "Ctrl+?", "F1"] ["keys", "help", "hotkeys"];
+    AddAccount "add-account" "Add an account" Window Window "person" [] ["sign in", "log in"];
+    DarkTheme "dark-theme" "Use the dark theme" Window Window "appearance" [] ["night", "black", "appearance"];
+    LightTheme "light-theme" "Use the light theme" Window Window "appearance" [] ["day", "white", "dark", "appearance"];
+    SystemTheme "system-theme" "Use the system's theme" Window Window "appearance" [] ["auto", "dark", "light", "appearance"];
+    Quit "quit" "Quit" Window Window "" [] ["exit", "close"];
+}
+
+/// The command `id` names.
+#[must_use]
+pub fn command(id: CommandId) -> &'static Command {
+    // The enum and the list are made of the same lines, in the same order.
+    &COMMANDS[id as usize]
+}
+
+/// The command with this id in the interface.
+#[must_use]
+pub fn find(id: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|command| command.id.id() == id)
+}
+
+/// A folder a command is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderFacts {
+    /// The folder.
+    pub id: FolderId,
+    /// Its name.
+    pub name: FolderName,
+    /// Its role.
+    pub role: FolderRole,
+    /// Whether it is Deleted Items or inside it.
+    pub in_trash: bool,
+    /// Whether it is among the favourites.
+    pub favourite: bool,
+    /// Its unread messages.
+    pub unread: u32,
+    /// All its messages.
+    pub total: u32,
+}
+
+/// What is so when a command is to run: the interface fills it from the events.
+#[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
+pub struct Situation {
+    /// The selection, as it was last described; the default without one.
+    pub selection: SelectionFacts,
+    /// The role of the folder all selected messages are in; `None` when they are in several.
+    pub selected_in: Option<FolderRole>,
+    /// Whether that folder is Deleted Items or inside it.
+    pub selected_in_trash: bool,
+    /// The folder in focus, or the open one; `None` for All inboxes, Flagged and Drafts.
+    pub folder: Option<FolderFacts>,
+    /// The open list.
+    pub list: Option<ListScope>,
+    /// How many of its messages are unread.
+    pub list_unread: u32,
+    /// Whether it has Focused and Other.
+    pub tabs: bool,
+    /// Whether the message shown is an invitation that can be answered.
+    pub invitation: bool,
+    /// Whether pictures of its sender are always shown.
+    pub pictures_allowed: bool,
+    /// Whether there is something to undo.
+    pub can_undo: bool,
+}
+
+/// Why a command cannot run now. `Display` is the reason as drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// Nothing is selected.
+    NothingSelected,
+    /// It is for one message.
+    OneMessage,
+    /// No folder is open or in focus.
+    NoFolder,
+    /// A folder every mailbox has.
+    KeepsName(FolderName),
+    /// The same.
+    CannotBeDeleted(FolderName),
+    /// Everything is read, or unread.
+    Already(&'static str),
+    /// There is nothing in the folder.
+    FolderEmpty,
+    /// The messages are there already.
+    InInbox,
+    /// They are not in Junk Email.
+    NotInJunk,
+    /// They are not snoozed.
+    NotSnoozed,
+    /// The mail there cannot be snoozed, archived, or marked as junk.
+    NotFrom(&'static str),
+    /// The list has no Focused and Other.
+    NoTabs,
+    /// The message is no invitation.
+    NoInvitation,
+    /// The sender's pictures are blocked as it is.
+    PicturesBlocked,
+    /// The history is empty.
+    NothingToUndo,
+}
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NothingSelected => f.write_str("Select a message first"),
+            Self::OneMessage => f.write_str("Select only one message"),
+            Self::NoFolder => f.write_str("Open a folder first"),
+            Self::KeepsName(name) => write!(f, "{} keeps its name", name.as_str()),
+            Self::CannotBeDeleted(name) => write!(f, "{} cannot be deleted", name.as_str()),
+            Self::Already(state) => write!(f, "Already {state}"),
+            Self::FolderEmpty => f.write_str("The folder is empty"),
+            Self::InInbox => f.write_str("Already in Inbox"),
+            Self::NotInJunk => f.write_str("Not in Junk Email"),
+            Self::NotSnoozed => f.write_str("Not snoozed"),
+            Self::NotFrom(place) => write!(f, "Not from {place}"),
+            Self::NoTabs => f.write_str("Only in the Inbox"),
+            Self::NoInvitation => f.write_str("Not an invitation"),
+            Self::PicturesBlocked => f.write_str("Pictures are blocked already"),
+            Self::NothingToUndo => f.write_str("Nothing to undo yet"),
+        }
+    }
+}
+
+fn unless(problem: bool, why: Unavailable) -> Result<(), Unavailable> {
+    if problem { Err(why) } else { Ok(()) }
+}
+
+/// Whether `id` can run now.
+///
+/// # Errors
+///
+/// Why it cannot.
+pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
+    let facts = &now.selection;
+    if command(id).on == On::Messages {
+        unless(facts.messages == 0, Unavailable::NothingSelected)?;
+    }
+    let role = now.selected_in;
+    let place = |wanted: FolderRole, name| unless(role == Some(wanted), Unavailable::NotFrom(name));
+    match id {
+        CommandId::Archive => unless(
+            role == Some(FolderRole::Archive),
+            Unavailable::Already("in Archive"),
+        ),
+        CommandId::MoveToInbox => unless(role == Some(FolderRole::Inbox), Unavailable::InInbox),
+        CommandId::Snooze => {
+            unless(now.selected_in_trash, Unavailable::NotFrom("Deleted Items"))?;
+            place(FolderRole::JunkEmail, "Junk Email")?;
+            place(FolderRole::Drafts, "Drafts")
+        }
+        CommandId::Unsnooze => unless(facts.snoozed == 0, Unavailable::NotSnoozed),
+        CommandId::MarkRead => unless(facts.unread == 0, Unavailable::Already("read")),
+        CommandId::MarkUnread => unless(
+            facts.unread == facts.messages,
+            Unavailable::Already("unread"),
+        ),
+        CommandId::MoveToOther => {
+            unless(!now.tabs, Unavailable::NoTabs)?;
+            unless(facts.focused == 0, Unavailable::Already("in Other"))
+        }
+        CommandId::MoveToFocused => {
+            unless(!now.tabs, Unavailable::NoTabs)?;
+            unless(facts.other == 0, Unavailable::Already("in Focused"))
+        }
+        CommandId::Junk => {
+            place(FolderRole::JunkEmail, "Junk Email")?;
+            place(FolderRole::Drafts, "Drafts")?;
+            place(FolderRole::SentItems, "Sent Items")
+        }
+        CommandId::NotJunk => unless(role != Some(FolderRole::JunkEmail), Unavailable::NotInJunk),
+        CommandId::Undo => unless(!now.can_undo, Unavailable::NothingToUndo),
+        CommandId::Reply
+        | CommandId::ReplyAll
+        | CommandId::Forward
+        | CommandId::SaveAs
+        | CommandId::ViewSource => unless(facts.messages > 1, Unavailable::OneMessage),
+        CommandId::BlockPictures => {
+            unless(facts.messages > 1, Unavailable::OneMessage)?;
+            unless(!now.pictures_allowed, Unavailable::PicturesBlocked)
+        }
+        CommandId::AcceptInvitation
+        | CommandId::TentativeInvitation
+        | CommandId::DeclineInvitation => {
+            unless(facts.messages > 1, Unavailable::OneMessage)?;
+            unless(!now.invitation, Unavailable::NoInvitation)
+        }
+        CommandId::NextTab | CommandId::PreviousTab => unless(!now.tabs, Unavailable::NoTabs),
+        CommandId::MarkAllRead => {
+            let unread = match &now.folder {
+                Some(folder) => folder.unread,
+                None if now.list.is_some() => now.list_unread,
+                None => return Err(Unavailable::NoFolder),
+            };
+            unless(unread == 0, Unavailable::Already("read"))
+        }
+        CommandId::NewFolderInside
+        | CommandId::RenameFolder
+        | CommandId::DeleteFolder
+        | CommandId::EmptyFolder
+        | CommandId::AddFavourite
+        | CommandId::RemoveFavourite => {
+            let Some(folder) = &now.folder else {
+                return Err(Unavailable::NoFolder);
+            };
+            let standard = folder.role != FolderRole::Regular;
+            match id {
+                CommandId::RenameFolder => {
+                    unless(standard, Unavailable::KeepsName(folder.name.clone()))
+                }
+                CommandId::DeleteFolder => {
+                    unless(standard, Unavailable::CannotBeDeleted(folder.name.clone()))
+                }
+                CommandId::EmptyFolder => unless(folder.total == 0, Unavailable::FolderEmpty),
+                CommandId::AddFavourite => {
+                    unless(folder.favourite, Unavailable::Already("in Favourites"))
+                }
+                CommandId::RemoveFavourite => {
+                    unless(!folder.favourite, Unavailable::Already("not in Favourites"))
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What `Insert` does to the selection: flags it, unless all of it is flagged.
+#[must_use]
+pub fn flags(now: &Situation) -> bool {
+    now.selection.messages == 0 || now.selection.flagged < now.selection.messages
+}
+
+/// What a command is called in `now`: it says what it does to what is selected.
+#[must_use]
+pub fn label(id: CommandId, now: &Situation) -> String {
+    let messages = now.selection.messages;
+    match id {
+        CommandId::Archive if messages > 1 => format!("Archive {messages} messages"),
+        CommandId::Delete if now.selected_in_trash => {
+            command(CommandId::DeleteForever).name.to_owned()
+        }
+        CommandId::Delete if messages > 1 => format!("Delete {messages} messages"),
+        CommandId::ToggleFlag if !flags(now) => "Clear flag".to_owned(),
+        CommandId::Snooze if now.selection.snoozed > 0 => "Change the time…".to_owned(),
+        CommandId::EmptyFolder => match &now.folder {
+            // It asks: nothing of this can be undone.
+            Some(folder) if asks_to_empty(folder) => {
+                format!("Empty {}…", folder.name.as_str())
+            }
+            _ => command(id).name.to_owned(),
+        },
+        CommandId::DeleteFolder if now.folder.as_ref().is_some_and(|folder| folder.in_trash) => {
+            "Delete folder permanently…".to_owned()
+        }
+        id => command(id).name.to_owned(),
+    }
+}
+
+/// Whether emptying `folder` deletes for good.
+#[must_use]
+pub fn asks_to_empty(folder: &FolderFacts) -> bool {
+    folder.in_trash || folder.role == FolderRole::JunkEmail
+}
+
+/// A line of a menu. A line is drawn between two groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuLine {
+    /// Its group.
+    pub group: usize,
+    /// The command.
+    pub command: CommandId,
+    /// What it is called now.
+    pub text: String,
+    /// Its keys, or none.
+    pub keys: &'static str,
+    /// Its icon.
+    pub icon: &'static str,
+    /// Whether it cannot be taken back: it is drawn in `negative`.
+    pub destructive: bool,
+}
+
+/// The lines of `groups` that can run now, and that the interface has (`offered`).
+fn lines(
+    groups: &[&[CommandId]],
+    now: &Situation,
+    offered: impl Fn(CommandId) -> bool,
+) -> Vec<MenuLine> {
+    let mut lines: Vec<MenuLine> = Vec::new();
+    let mut group = 0;
+    for commands in groups {
+        let before = lines.len();
+        for &id in *commands {
+            if !offered(id) || availability(id, now).is_err() {
+                continue;
+            }
+            let command = command(id);
+            let destructive = match id {
+                CommandId::DeleteForever => true,
+                CommandId::Delete => now.selected_in_trash,
+                CommandId::EmptyFolder => now.folder.as_ref().is_some_and(asks_to_empty),
+                CommandId::DeleteFolder => now.folder.as_ref().is_some_and(|one| one.in_trash),
+                _ => false,
+            };
+            lines.push(MenuLine {
+                group,
+                command: id,
+                text: match id {
+                    // In its own menu nobody needs to be told that it is a folder.
+                    CommandId::RenameFolder => "Rename".to_owned(),
+                    id => label(id, now),
+                },
+                keys: match id {
+                    CommandId::DeleteFolder => "Delete",
+                    _ => command.keys.first().copied().unwrap_or(""),
+                },
+                icon: command.icon,
+                destructive,
+            });
+        }
+        if lines.len() > before {
+            group += 1;
+        }
+    }
+    lines
+}
+
+const FOCUS: &[CommandId] = &[
+    CommandId::MoveToOther,
+    CommandId::MoveToFocused,
+    CommandId::Junk,
+];
+
+/// The menu of the selected messages. `offered` says which commands the interface has.
+#[must_use]
+pub fn message_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<MenuLine> {
+    use CommandId as C;
+    const MARKS: &[CommandId] = &[
+        C::MarkRead,
+        C::MarkUnread,
+        C::ToggleFlag,
+        C::FlagDate,
+        C::Categories,
+    ];
+    if now.selected_in_trash {
+        return lines(
+            &[&[C::MoveToInbox, C::Move], MARKS, &[C::Delete]],
+            now,
+            offered,
+        );
+    }
+    match now.selected_in {
+        Some(FolderRole::JunkEmail) => lines(
+            &[
+                &[C::NotJunk, C::Delete, C::Move],
+                MARKS,
+                &[C::DeleteForever],
+            ],
+            now,
+            offered,
+        ),
+        Some(FolderRole::Archive) => lines(
+            &[
+                &[C::MoveToInbox, C::Delete, C::Move, C::Snooze],
+                &[C::Reply, C::ReplyAll, C::Forward],
+                MARKS,
+                &[C::Junk],
+            ],
+            now,
+            offered,
+        ),
+        _ => lines(
+            &[
+                &[C::Reply, C::ReplyAll, C::Forward],
+                &[C::Archive, C::Delete, C::Move, C::Snooze, C::Unsnooze],
+                MARKS,
+                FOCUS,
+            ],
+            now,
+            offered,
+        ),
+    }
+}
+
+/// The reading toolbar's More menu.
+#[must_use]
+pub fn more_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<MenuLine> {
+    use CommandId as C;
+    lines(
+        &[
+            &[C::Categories, C::FlagDate],
+            FOCUS,
+            &[C::BlockPictures, C::SaveAs, C::ViewSource],
+        ],
+        now,
+        offered,
+    )
+}
+
+/// What the reading pane offers for several selected messages.
+#[must_use]
+pub fn several_actions(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<MenuLine> {
+    use CommandId as C;
+    let mut lines = lines(
+        &[&[
+            C::NotJunk,
+            C::Archive,
+            C::Delete,
+            C::Move,
+            C::MarkRead,
+            C::ToggleFlag,
+            C::Snooze,
+            C::Categories,
+            C::Junk,
+        ]],
+        now,
+        offered,
+    );
+    // The number is in the headline over them.
+    for line in &mut lines {
+        if matches!(line.command, C::Archive | C::Delete) && !line.destructive {
+            command(line.command).name.clone_into(&mut line.text);
+        }
+    }
+    lines
+}
+
+/// The menu of the folder in `now`. "Open" is the interface's own first line.
+#[must_use]
+pub fn folder_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<MenuLine> {
+    use CommandId as C;
+    lines(
+        &[
+            &[C::NewFolderInside, C::RenameFolder, C::DeleteFolder],
+            &[C::MarkAllRead, C::EmptyFolder],
+            &[C::AddFavourite, C::RemoveFavourite],
+        ],
+        now,
+        offered,
+    )
+}
+
+/// Which way "always for this sender" and the menu's Focused or Other line go.
+#[must_use]
+pub fn focus_of(id: CommandId) -> Option<Classification> {
+    match id {
+        CommandId::MoveToOther => Some(Classification::Other),
+        CommandId::MoveToFocused => Some(Classification::Focused),
+        _ => None,
+    }
+}
+
+/// A line of the shortcut list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortcut {
+    /// What it does.
+    pub name: &'static str,
+    /// The keys.
+    pub keys: &'static str,
+}
+
+/// The keys of the shortcut list, in its order. What has no key of its own, or shares its line, is
+/// not in it.
+#[must_use]
+pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
+    use CommandId as C;
+    let named = |id: CommandId, name: &'static str| Shortcut {
+        name,
+        keys: command(id).keys.first().copied().unwrap_or(""),
+    };
+    let own = |ids: &[CommandId]| -> Vec<Shortcut> {
+        ids.iter()
+            .map(|&id| named(id, command(id).name.trim_start_matches("Go to ")))
+            .collect()
+    };
+    let keys = |name, keys| Shortcut { name, keys };
+    vec![
+        (Group::Messages, {
+            let mut lines = own(&[C::Archive, C::Delete, C::DeleteForever, C::Move, C::Snooze]);
+            lines.push(named(C::ToggleFlag, "Flag or clear the flag"));
+            lines.extend(own(&[C::MarkRead, C::MarkUnread, C::Undo]));
+            lines
+        }),
+        (
+            Group::Writing,
+            own(&[C::NewMail, C::Reply, C::ReplyAll, C::Forward]),
+        ),
+        (Group::GoTo, {
+            let mut lines = own(&[C::Search, C::GoToInbox]);
+            lines.push(named(C::GoToFolder, "Folder…"));
+            lines.extend(own(&[
+                C::NextMessage,
+                C::PreviousMessage,
+                C::NextTab,
+                C::NextPane,
+                C::ShowMail,
+                C::ShowCalendar,
+            ]));
+            lines
+        }),
+        (
+            Group::Folders,
+            vec![
+                named(C::NewFolder, "New folder"),
+                named(C::RenameFolder, "Rename"),
+                keys("Delete", "Delete"),
+            ],
+        ),
+        (
+            Group::Selecting,
+            vec![
+                keys("Add the next one", "Shift+Down"),
+                keys("This one on or off", "Ctrl+Space"),
+                keys("All", "Ctrl+A"),
+                keys("Open a conversation", "Right"),
+                keys("Menu", "Shift+F10"),
+            ],
+        ),
+        (Group::Window, {
+            let mut lines = own(&[C::CommandPalette, C::ToggleFolders, C::SyncNow]);
+            lines.push(keys("Zoom in or out", "Ctrl++ / Ctrl+-"));
+            lines.push(named(C::OpenSettings, "Settings"));
+            lines.push(named(C::Shortcuts, "This list"));
+            lines
+        }),
+    ]
+}
+
+/// The shortcuts whose name, keys, or other words have `text`; groups without any are left out.
+#[must_use]
+pub fn find_shortcuts(text: &str) -> Vec<(Group, Vec<Shortcut>)> {
+    let wanted = text.trim().to_lowercase();
+    let has = |text: &str| text.to_lowercase().contains(&wanted);
+    let found = |line: &Shortcut| {
+        has(line.name)
+            || has(line.keys)
+            || COMMANDS.iter().any(|command| {
+                command.keys.first() == Some(&line.keys)
+                    && command.words.iter().any(|word| has(word))
+            })
+    };
+    shortcuts()
+        .into_iter()
+        .filter_map(|(group, mut lines)| {
+            lines.retain(found);
+            (!lines.is_empty()).then_some((group, lines))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn folder(role: FolderRole, name: &str) -> FolderFacts {
+        FolderFacts {
+            id: FolderId::from_raw(1).unwrap(),
+            name: FolderName::new(name),
+            role,
+            in_trash: role == FolderRole::DeletedItems,
+            favourite: false,
+            unread: 1,
+            total: 2,
+        }
+    }
+
+    fn selected(messages: u32, role: FolderRole) -> Situation {
+        Situation {
+            selection: SelectionFacts {
+                messages,
+                unread: 0,
+                focused: messages,
+                ..SelectionFacts::default()
+            },
+            selected_in: Some(role),
+            selected_in_trash: role == FolderRole::DeletedItems,
+            tabs: role == FolderRole::Inbox,
+            ..Situation::default()
+        }
+    }
+
+    fn ids(lines: &[MenuLine]) -> Vec<(usize, &'static str)> {
+        lines
+            .iter()
+            .map(|line| (line.group, line.command.id()))
+            .collect()
+    }
+
+    fn why(id: CommandId, now: &Situation) -> String {
+        availability(id, now).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn every_command_is_named_once_and_every_key_belongs_to_one() {
+        let (mut ids, mut keys) = (HashSet::new(), HashSet::new());
+        for (index, one) in COMMANDS.iter().enumerate() {
+            assert_eq!(one.id as usize, index);
+            assert_eq!(command(one.id).id, one.id);
+            assert!(ids.insert(one.id.id()), "{}", one.id.id());
+            for key in one.keys {
+                assert!(keys.insert(key), "{key}");
+            }
+            assert_eq!(find(one.id.id()).map(|found| found.id), Some(one.id));
+        }
+        assert!(find("nonsense").is_none());
+    }
+
+    #[test]
+    fn the_keys_are_the_designs() {
+        let design = include_str!("../../../docs/DESIGN.md");
+        let start = design.find("### 4.1").unwrap();
+        let end = start + design[start..].find("### 4.2").unwrap();
+        for command in COMMANDS {
+            for key in command.keys {
+                assert!(
+                    design[start..end].contains(&format!("`{key}`")),
+                    "{}: {key}",
+                    command.id.id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_selection_a_message_command_says_so() {
+        let now = Situation::default();
+        for command in COMMANDS.iter().filter(|command| command.on == On::Messages) {
+            assert_eq!(why(command.id, &now), "Select a message first");
+        }
+        assert_eq!(why(CommandId::Undo, &now), "Nothing to undo yet");
+        assert_eq!(why(CommandId::RenameFolder, &now), "Open a folder first");
+        assert_eq!(why(CommandId::MarkAllRead, &now), "Open a folder first");
+        assert_eq!(why(CommandId::NextTab, &now), "Only in the Inbox");
+        assert_eq!(availability(CommandId::SyncNow, &now), Ok(()));
+    }
+
+    #[test]
+    fn what_does_not_apply_says_why() {
+        let mut now = selected(2, FolderRole::Inbox);
+        assert_eq!(why(CommandId::Reply, &now), "Select only one message");
+        assert_eq!(
+            why(CommandId::BlockPictures, &now),
+            "Select only one message"
+        );
+        assert_eq!(
+            why(CommandId::AcceptInvitation, &now),
+            "Select only one message"
+        );
+        assert_eq!(why(CommandId::MarkRead, &now), "Already read");
+        assert_eq!(availability(CommandId::MarkUnread, &now), Ok(()));
+        assert_eq!(why(CommandId::MoveToFocused, &now), "Already in Focused");
+        assert_eq!(availability(CommandId::MoveToOther, &now), Ok(()));
+        assert_eq!(why(CommandId::MoveToInbox, &now), "Already in Inbox");
+        assert_eq!(why(CommandId::NotJunk, &now), "Not in Junk Email");
+        assert_eq!(why(CommandId::Unsnooze, &now), "Not snoozed");
+        now.selection.unread = 2;
+        assert_eq!(why(CommandId::MarkUnread, &now), "Already unread");
+        now.selection.messages = 1;
+        assert_eq!(
+            why(CommandId::BlockPictures, &now),
+            "Pictures are blocked already"
+        );
+        assert_eq!(why(CommandId::DeclineInvitation, &now), "Not an invitation");
+        now.invitation = true;
+        now.pictures_allowed = true;
+        now.can_undo = true;
+        for id in [
+            CommandId::AcceptInvitation,
+            CommandId::BlockPictures,
+            CommandId::Undo,
+            CommandId::Reply,
+        ] {
+            assert_eq!(availability(id, &now), Ok(()));
+        }
+        assert_eq!(
+            why(CommandId::Snooze, &selected(1, FolderRole::DeletedItems)),
+            "Not from Deleted Items"
+        );
+        assert_eq!(
+            why(CommandId::Junk, &selected(1, FolderRole::SentItems)),
+            "Not from Sent Items"
+        );
+        assert_eq!(
+            why(CommandId::Archive, &selected(1, FolderRole::Archive)),
+            "Already in Archive"
+        );
+    }
+
+    #[test]
+    fn a_folder_every_mailbox_has_stays() {
+        let mut now = Situation {
+            folder: Some(folder(FolderRole::Inbox, "Inbox")),
+            list: Some(ListScope::AllInboxes),
+            ..Situation::default()
+        };
+        assert_eq!(why(CommandId::RenameFolder, &now), "Inbox keeps its name");
+        assert_eq!(
+            why(CommandId::DeleteFolder, &now),
+            "Inbox cannot be deleted"
+        );
+        assert_eq!(
+            why(CommandId::RemoveFavourite, &now),
+            "Already not in Favourites"
+        );
+        assert_eq!(availability(CommandId::MarkAllRead, &now), Ok(()));
+        let mut own = folder(FolderRole::Regular, "Projects");
+        own.favourite = true;
+        own.total = 0;
+        own.unread = 0;
+        now.folder = Some(own);
+        assert_eq!(availability(CommandId::RenameFolder, &now), Ok(()));
+        assert_eq!(why(CommandId::EmptyFolder, &now), "The folder is empty");
+        assert_eq!(why(CommandId::MarkAllRead, &now), "Already read");
+        assert_eq!(why(CommandId::AddFavourite, &now), "Already in Favourites");
+        // A favourite like All inboxes.
+        now.folder = None;
+        assert_eq!(why(CommandId::MarkAllRead, &now), "Already read");
+        now.list_unread = 3;
+        assert_eq!(availability(CommandId::MarkAllRead, &now), Ok(()));
+    }
+
+    #[test]
+    fn the_menus_are_the_boards() {
+        let all = |_| true;
+        let one = message_menu(&selected(1, FolderRole::Inbox), all);
+        assert_eq!(
+            ids(&one),
+            [
+                (0, "reply"),
+                (0, "reply-all"),
+                (0, "forward"),
+                (1, "archive"),
+                (1, "delete"),
+                (1, "move"),
+                (1, "snooze"),
+                (2, "mark-unread"),
+                (2, "toggle-flag"),
+                (2, "flag-date"),
+                (2, "categories"),
+                (3, "move-to-other"),
+                (3, "junk"),
+            ]
+        );
+        assert_eq!(
+            (one[3].text.as_str(), one[3].keys),
+            ("Archive", "Backspace")
+        );
+        // What the interface does not have leaves no hole in the groups.
+        let without = message_menu(&selected(1, FolderRole::Inbox), |id| {
+            command(id).group != Group::Writing
+        });
+        assert_eq!(ids(&without)[0], (0, "archive"));
+
+        let several = message_menu(&selected(12, FolderRole::Inbox), all);
+        assert_eq!(several[0].text, "Archive 12 messages");
+        assert_eq!(several[1].text, "Delete 12 messages");
+        let buttons = several_actions(&selected(12, FolderRole::Inbox), all);
+        assert_eq!(buttons[0].text, "Archive");
+        assert_eq!(buttons.last().unwrap().command, CommandId::Junk);
+
+        let deleted = message_menu(&selected(1, FolderRole::DeletedItems), all);
+        assert_eq!(ids(&deleted)[0], (0, "move-to-inbox"));
+        let last = deleted.last().unwrap();
+        assert_eq!(
+            (last.text.as_str(), last.destructive),
+            ("Delete permanently…", true)
+        );
+        let junk = message_menu(&selected(1, FolderRole::JunkEmail), all);
+        assert_eq!(ids(&junk)[..2], [(0, "not-junk"), (0, "delete")]);
+        assert!(!junk[1].destructive && junk.last().unwrap().destructive);
+        let archive = message_menu(&selected(1, FolderRole::Archive), all);
+        assert_eq!(ids(&archive)[0], (0, "move-to-inbox"));
+
+        let more = more_menu(&selected(1, FolderRole::Inbox), all);
+        assert_eq!(
+            ids(&more),
+            [
+                (0, "categories"),
+                (0, "flag-date"),
+                (1, "move-to-other"),
+                (1, "junk"),
+                (2, "save-as"),
+                (2, "view-source")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folders_menu_has_what_applies_to_it() {
+        let menu = |folder| {
+            folder_menu(
+                &Situation {
+                    folder: Some(folder),
+                    ..Situation::default()
+                },
+                |_| true,
+            )
+        };
+        let own = menu(folder(FolderRole::Regular, "Projects"));
+        assert_eq!(
+            ids(&own),
+            [
+                (0, "new-folder-inside"),
+                (0, "rename-folder"),
+                (0, "delete-folder"),
+                (1, "mark-all-read"),
+                (1, "empty-folder"),
+                (2, "add-favourite")
+            ]
+        );
+        assert_eq!((own[1].text.as_str(), own[1].keys), ("Rename", "F2"));
+        assert_eq!(
+            (own[4].text.as_str(), own[4].destructive),
+            ("Empty folder", false)
+        );
+        let junk = menu(folder(FolderRole::JunkEmail, "Junk Email"));
+        assert_eq!(
+            (junk[2].text.as_str(), junk[2].destructive),
+            ("Empty Junk Email…", true)
+        );
+        let mut inside = folder(FolderRole::Regular, "Old");
+        inside.in_trash = true;
+        assert_eq!(menu(inside)[2].text, "Delete folder permanently…");
+    }
+
+    #[test]
+    fn labels_say_what_happens() {
+        let mut now = selected(2, FolderRole::Inbox);
+        now.selection.flagged = 1;
+        assert!(flags(&now));
+        assert_eq!(label(CommandId::ToggleFlag, &now), "Flag");
+        now.selection.flagged = 2;
+        assert_eq!(label(CommandId::ToggleFlag, &now), "Clear flag");
+        now.selection.snoozed = 1;
+        assert_eq!(label(CommandId::Snooze, &now), "Change the time…");
+        assert_eq!(
+            focus_of(CommandId::MoveToOther),
+            Some(Classification::Other)
+        );
+        assert_eq!(
+            focus_of(CommandId::MoveToFocused),
+            Some(Classification::Focused)
+        );
+        assert_eq!(focus_of(CommandId::Move), None);
+    }
+
+    #[test]
+    fn the_shortcut_list_is_the_boards_and_can_be_searched() {
+        let all = shortcuts();
+        let titles: Vec<_> = all
+            .iter()
+            .map(|(group, _)| (group.title(), group.column()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Messages", 0),
+                ("Writing", 0),
+                ("Go to", 1),
+                ("Folders", 1),
+                ("Selecting", 2),
+                ("Window", 2)
+            ]
+        );
+        assert!(
+            all.iter()
+                .flat_map(|(_, lines)| lines)
+                .all(|line| !line.keys.is_empty())
+        );
+        let names = |text: &str| -> Vec<&str> {
+            find_shortcuts(text)
+                .iter()
+                .flat_map(|(_, lines)| lines.iter().map(|line| line.name))
+                .collect()
+        };
+        assert_eq!(names("backsp"), ["Archive"]);
+        assert_eq!(names(" REPLY"), ["Reply", "Reply all"]);
+        assert!(names("spam").is_empty(), "junk has no keys");
+        assert!(names("trash").contains(&"Delete"));
+        assert_eq!(find_shortcuts("").len(), 6);
+        assert_eq!(find_shortcuts("xyz"), []);
+    }
+}

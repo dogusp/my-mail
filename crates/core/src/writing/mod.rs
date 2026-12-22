@@ -1,0 +1,184 @@
+//! Writing mail in the core: everything between the writing window and Microsoft Graph
+//! (`docs/ARCHITECTURE.md` §5 "Writing and sending in the core", §9.12, for the interface's contract in
+//! §9.7).
+//!
+//! - **the hub** ([`hub`]), one task that holds the mails that are open and writes what the user
+//!   types into the store;
+//! - **the parcels** ([`parcels`]), its other half: what is stored on its way to the server, the
+//!   outbox, Undo, and what waits for what;
+//! - **the courier** ([`courier`]): one step on the server for one draft, from the store and back
+//!   into it;
+//! - **opening** ([`open`]): answers, drafts of the server's and of this computer;
+//! - **people** ([`people`]): whom to write to;
+//! - **signatures** ([`signatures`]): the user's, with their pictures;
+//! - **how it is written down** ([`record`]) and **the values** the interface sends and receives
+//!   ([`view`]).
+//!
+//! Two promises hold whatever fails and whenever my-mail ends: **what was written is never lost** (it is
+//! on this computer before anything else happens to it), and **a message is never sent twice by
+//! itself** (an attempt is written down before it is made, and one without an answer is only looked for).
+
+mod courier;
+mod hub;
+mod open;
+mod parcels;
+mod people;
+mod record;
+mod signatures;
+mod view;
+
+use std::time::Duration;
+
+use my_mail_compose::PictureSource;
+use my_mail_store::Store;
+use my_mail_sync::Connectivity;
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub use my_mail_compose::{
+    AnswerKind, FailureReason, Field, InvalidRecipient, MailLink, MailLinkError, Recipient,
+    RecipientEntry, RecipientList, RecipientProblem, SignatureId, UndoWindow,
+};
+pub use my_mail_model::DraftId;
+pub use view::{
+    AccountSignatures, Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress,
+    FileRow, Notice, OutboxMessage, OutboxState, PictureFrom, Question, SaveState, SendBlocker,
+    ShownSignature, SignatureRow, Signatures, Start, Suggestion, WritingCommand, WritingEvent,
+};
+
+use crate::Settings;
+use crate::accounts::tokens::Mailboxes;
+use crate::driver::Work;
+use crate::event::EventSink;
+use crate::mail::Mailbox;
+use crate::mail::clients::Clients;
+use crate::notify;
+use crate::reading::Problem;
+
+/// How the writing hub works.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct WritingConfig {
+    /// How long after the last change a mail is saved.
+    pub save_after: Duration,
+    /// How long a mail that changes all the time stays unsaved at most.
+    pub save_at_least: Duration,
+    /// How long after a failure for want of a connection it is tried again, when the system does not say
+    /// that the connection is back.
+    pub retry_after: Duration,
+    /// The pauses between attempts after other failures that pass, when the server does not say how
+    /// long; the last one again and again.
+    pub pauses: [Duration; 4],
+    /// How long a draft that was thrown away can be brought back: longer than its toast is shown.
+    pub undo_discard: Duration,
+    /// How long is looked for a message whose sending got no answer before the user is asked.
+    pub send_patience: Duration,
+    /// How long quitting waits for messages on their way.
+    pub quit_patience: Duration,
+}
+
+impl Default for WritingConfig {
+    fn default() -> Self {
+        Self {
+            save_after: Duration::from_secs(2),
+            save_at_least: Duration::from_secs(10),
+            retry_after: Duration::from_secs(15),
+            pauses: [
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+                Duration::from_mins(1),
+                Duration::from_mins(5),
+            ],
+            undo_discard: Duration::from_secs(30),
+            send_patience: my_mail_graph::SEND_PATIENCE,
+            // The core's whole shutdown has five.
+            quit_patience: Duration::from_millis(2_500),
+        }
+    }
+}
+
+/// What the hub is told.
+#[derive(Debug)]
+pub(crate) enum Input {
+    /// A command from the interface.
+    Command(WritingCommand),
+    /// Keep everything, send what can be sent at once, stop, then answer. The store may be closed after
+    /// that.
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// The hub, before it runs.
+pub(crate) struct Opened {
+    /// Where the command loop sends writing commands (and the shutdown).
+    pub(crate) inputs: mpsc::UnboundedSender<Input>,
+    /// The hub, to be run.
+    pub(crate) run: Work,
+}
+
+/// What the hub works with.
+pub(crate) struct Parts<M> {
+    pub(crate) config: WritingConfig,
+    pub(crate) store: Store,
+    pub(crate) clients: Clients<M>,
+    pub(crate) mailboxes: watch::Receiver<Mailboxes<M>>,
+    pub(crate) network: watch::Receiver<Connectivity>,
+    pub(crate) settings: watch::Receiver<Settings>,
+    /// The notifications, which hear how many messages need the user.
+    pub(crate) notify: Option<mpsc::UnboundedSender<notify::Input>>,
+    pub(crate) events: EventSink,
+}
+
+/// Makes the hub.
+pub(crate) fn open<M: Mailbox>(parts: Parts<M>) -> Opened {
+    let (inputs, receiver) = mpsc::unbounded_channel();
+    Opened {
+        inputs,
+        run: Box::pin(hub::Hub::new(parts).run(receiver)),
+    }
+}
+
+/// Answers `command` in a core that has no mail: nothing can be written.
+pub(crate) fn answer_without_mail(command: &WritingCommand, events: &EventSink) {
+    let answer = match command {
+        WritingCommand::Open { compose, .. } | WritingCommand::TakeBack { compose, .. } => {
+            WritingEvent::NotOpened {
+                compose: *compose,
+                problem: Problem::no_account(),
+            }
+        }
+        WritingCommand::QueryOutbox => WritingEvent::Outbox(Vec::new()),
+        WritingCommand::QuerySignatures => WritingEvent::Signatures(Signatures::default()),
+        _ => return,
+    };
+    events.emit(crate::Event::Writing(answer));
+}
+
+/// The name the editors know a picture by (`image://compose/…`). The interface gives the picture under
+/// it; [`WritingEvent::Picture`] brings those that belong to the mail (`part/`), and one from the web
+/// (`remote/`) is shown as a placeholder: nothing in an editor is fetched.
+#[must_use]
+pub fn picture_name(source: &PictureSource) -> String {
+    record::picture_name(source)
+}
+
+/// Splits what was typed or pasted into a recipient field: the entries that are ended, for
+/// [`WritingCommand::AddRecipients`], and what is still being typed. A separator ends an entry, and so
+/// does the bracket after an address (`Weber, Mara <mara@example.com>` is one entry, and whole). A
+/// separator inside quotes, a comment or brackets ends nothing.
+#[must_use]
+pub fn split_recipients(text: &str) -> (String, String) {
+    if text.trim_end().ends_with('>') && my_mail_compose::is_complete(text) {
+        return (text.to_owned(), String::new());
+    }
+    text.char_indices()
+        .rev()
+        .filter(|(_, c)| matches!(c, ',' | ';' | '\n' | '\r'))
+        .find(|(at, _)| my_mail_compose::is_complete(&text[..*at]))
+        .map(|(at, c)| text.split_at(at + c.len_utf8()))
+        .map_or_else(
+            || (String::new(), text.to_owned()),
+            |(start, rest)| (start.to_owned(), rest.trim_start().to_owned()),
+        )
+}
+
+#[cfg(test)]
+mod tests;

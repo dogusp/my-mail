@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use my_mail_core::{
-    Appearance, AppearanceSource, Core, CoreConfig, Event, Events, Phase, QuitReason,
-    ThemePreference,
+    AccentColour, AccentTokens, Appearance, AppearanceSource, Core, CoreConfig, Event, Events,
+    Phase, QuitReason, ThemePreference,
 };
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedVariant, Variant};
@@ -223,7 +223,7 @@ fn start(bus: &PrivateBus, theme: ThemePreference) -> (Core, Events) {
 
 fn start_waiting(bus: &PrivateBus, theme: ThemePreference, wait: Duration) -> (Core, Events) {
     Core::start(CoreConfig {
-        theme,
+        theme: Some(theme),
         appearance: AppearanceSource::Address(bus.address.clone()),
         appearance_wait: wait,
         ..CoreConfig::default()
@@ -254,11 +254,12 @@ fn no_appearance_event(events: &mut Events) {
     }
 }
 
-const fn appearance(dark: bool, high_contrast: bool, reduce_motion: bool) -> Appearance {
+fn appearance(dark: bool, high_contrast: bool, reduce_motion: bool) -> Appearance {
     Appearance {
         dark,
         high_contrast,
         reduce_motion,
+        accent: AccentTokens::of(AccentColour::Blue.base(), dark),
     }
 }
 

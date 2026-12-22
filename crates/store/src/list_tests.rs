@@ -150,6 +150,8 @@ struct World {
     accounts: Vec<AccountId>,
     /// Each account's addresses in comparison form.
     addresses: Vec<Vec<String>>,
+    /// The account that does not sort its mail into Focused and Other.
+    unsorted: Option<usize>,
     held: Vec<Held>,
 }
 
@@ -169,6 +171,11 @@ fn world(specs: &[Spec]) -> World {
         vec!["user2@example.com".to_owned()],
         vec!["user3@example.com".to_owned()],
     ];
+    // Every second world has one.
+    let unsorted = (specs.len() % 2 == 1).then_some(1);
+    if let Some(account) = unsorted {
+        accounts::set_sorts_focused(&mut connection, path(), accounts[account], false).unwrap();
+    }
     let mut folders = Vec::new();
     for (account, server_id, role) in FOLDERS {
         let ids = add_folders(
@@ -194,6 +201,7 @@ fn world(specs: &[Spec]) -> World {
         folders,
         accounts,
         addresses,
+        unsorted,
         held,
     }
 }
@@ -225,10 +233,15 @@ fn in_scope(world: &World, held: &Held, scope: ListScope) -> bool {
 
 fn selected(world: &World, held: &Held, view: &ListView) -> bool {
     let message = &held.message;
-    if view
-        .focus
-        .is_some_and(|focus| message.classification != focus)
-    {
+    // The Flagged favourite has no tabs, so nothing is looked up for it.
+    let unsorted =
+        view.scope != ListScope::Flagged && world.unsorted == Some(account_of(held.folder));
+    let classification = if unsorted {
+        Classification::Focused
+    } else {
+        message.classification
+    };
+    if view.focus.is_some_and(|focus| classification != focus) {
         return false;
     }
     match view.filter {
@@ -266,14 +279,6 @@ fn natural(left: &Held, right: &Held, sort: SortBy) -> Ordering {
             .sort_key()
             .cmp(&right.message.subject.sort_key())
             .then(newest),
-        SortBy::Size => {
-            let size = |held: &Held| {
-                held.message
-                    .size
-                    .map_or(-1, |size| i64::try_from(size).unwrap())
-            };
-            size(right).cmp(&size(left)).then(newest)
-        }
     }
 }
 
@@ -359,7 +364,7 @@ fn view_strategy() -> impl Strategy<Value = (usize, u8, u8, Option<bool>, u8, bo
         0_u8..5,
         0_u8..4,
         proptest::option::of(any::<bool>()),
-        0_u8..4,
+        0_u8..3,
         any::<bool>(),
         any::<bool>(),
     )
@@ -389,7 +394,7 @@ fn make_view(world: &World, choice: (usize, u8, u8, Option<bool>, u8, bool, bool
                 Classification::Focused
             }
         }),
-        sort: [SortBy::Date, SortBy::From, SortBy::Subject, SortBy::Size][usize::from(sort)],
+        sort: [SortBy::Date, SortBy::From, SortBy::Subject][usize::from(sort)],
         reversed,
         grouping: if grouped {
             Grouping::Conversations
@@ -614,7 +619,7 @@ fn a_conversation_window_is_checked_like_a_list_window() {
         matches!(error, StoreError::WindowTooLarge { .. }),
         "{error:?}"
     );
-    let other = WindowStart::After(plans::key(SortBy::Size, "", 1, 1, 1));
+    let other = WindowStart::After(plans::key(SortBy::Subject, "", 1, 1));
     let error = open(&view, &other, 1).unwrap_err();
     assert!(
         matches!(error, StoreError::RowKeyMismatch { .. }),

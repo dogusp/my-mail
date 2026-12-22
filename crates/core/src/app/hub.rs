@@ -1,0 +1,278 @@
+//! The application hub: one task that knows how this run started, takes links, and remembers.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use jiff::tz::TimeZone;
+use my_mail_compose::MailLink;
+use my_mail_model::Timestamp;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+use super::instance::{Arrived, Instance};
+use super::note::Note;
+use super::view::{AppCommand, AppEvent, Started, Stopped};
+use super::{Input, LateAppearance, Parts, details};
+use crate::accounts::{Bus, ParentWindow, portal};
+use crate::appearance::AppearanceReader;
+use crate::event::EventSink;
+use crate::status::AccountKinds;
+use crate::{Event, Settings};
+
+/// How long my-mail is used before it asks about mail links.
+const FIRST_DAY: Duration = Duration::from_hours(24);
+
+/// The longest one timer runs: the clock can be set meanwhile, and the computer sleeps.
+const LOOK_AGAIN: Duration = Duration::from_mins(30);
+
+/// The link of "Try a mail link": the domain is reserved for examples, so it can go to nobody.
+const TRIAL: &str = "mailto:someone@example.com?subject=A%20mail%20link";
+
+/// The most links that wait for an account.
+const MOST_WAITING: usize = 10;
+
+pub(super) struct Hub {
+    instance: Option<Instance>,
+    note: Note,
+    stopped: Option<Stopped>,
+    portal: Bus,
+    settings: watch::Receiver<Settings>,
+    kinds: watch::Receiver<AccountKinds>,
+    appearance: LateAppearance,
+    events: EventSink,
+    /// The interface takes events.
+    ready: bool,
+    /// The link my-mail was started with, until the interface is ready.
+    started_with: Option<String>,
+    /// What came before the interface was ready.
+    early: VecDeque<Arrived>,
+    /// Links that wait for an account.
+    waiting: Vec<(MailLink, Option<String>)>,
+    asked: bool,
+}
+
+impl Hub {
+    pub(super) fn new(parts: Parts) -> Self {
+        Self {
+            instance: parts.instance,
+            note: parts.note,
+            stopped: parts.stopped,
+            portal: parts.portal,
+            settings: parts.settings,
+            kinds: parts.status.kinds(),
+            appearance: parts.appearance,
+            events: parts.events,
+            ready: false,
+            started_with: parts.link,
+            early: VecDeque::new(),
+            waiting: Vec::new(),
+            asked: false,
+        }
+    }
+
+    /// Runs until it is told to shut down, or nobody can tell it anything any more.
+    pub(super) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
+        loop {
+            let ask_at = self.ask_at();
+            tokio::select! {
+                biased;
+                input = inputs.recv() => match input {
+                    Some(Input::Command(command)) => self.command(command),
+                    Some(Input::Arrived(arrived)) if self.ready => self.arrived(arrived),
+                    Some(Input::Arrived(arrived)) => self.early.push_back(arrived),
+                    Some(Input::Closing) => self.release().await,
+                    Some(Input::Shutdown(reply)) => {
+                        self.end().await;
+                        let _ = reply.send(());
+                        return;
+                    }
+                    None => {
+                        self.end().await;
+                        return;
+                    }
+                },
+                Ok(()) = self.kinds.changed() => self.accounts_changed(),
+                () = tokio::time::sleep_until(ask_at.unwrap_or_else(Instant::now)),
+                    if ask_at.is_some() => self.ask(),
+            }
+            self.save().await;
+        }
+    }
+
+    fn emit(&self, event: AppEvent) {
+        self.events.emit(Event::App(event));
+    }
+
+    async fn save(&mut self) {
+        // The note is a small file; it goes to another thread and comes back.
+        let nothing = Note::none();
+        let mut note = std::mem::replace(&mut self.note, nothing);
+        let saved = tokio::task::spawn_blocking(move || {
+            note.save();
+            note
+        });
+        if let Ok(note) = saved.await {
+            self.note = note;
+        } else {
+            tracing::error!("what my-mail remembers of its runs is lost");
+        }
+    }
+
+    async fn release(&mut self) {
+        if let Some(instance) = self.instance.take() {
+            instance.release().await;
+        }
+    }
+
+    async fn end(&mut self) {
+        self.release().await;
+        self.note.end();
+        self.save().await;
+    }
+
+    fn command(&mut self, command: AppCommand) {
+        match command {
+            AppCommand::Ready => self.start(),
+            AppCommand::WindowsOpen { drafts, messages } => self.note.windows(&drafts, &messages),
+            AppCommand::TryMailLink { window } => self.try_link(window),
+            AppCommand::MailLinksAnswered => self.note.settle_mail_links(),
+            AppCommand::ShortcutUsed(key) => {
+                if self.note.used(key) {
+                    self.emit(AppEvent::KeysLearned);
+                }
+            }
+            AppCommand::GotIt => {
+                if self.note.keys_learned() {
+                    self.emit(AppEvent::KeysLearned);
+                }
+            }
+            AppCommand::QueryDetails { qt, window_system } => {
+                let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+                let look = self.appearance.get().map(AppearanceReader::current);
+                let facts = details::Facts {
+                    flatpak: std::path::Path::new("/.flatpak-info").exists(),
+                    qt: &qt,
+                    window_system: &window_system,
+                    dark: look.is_some_and(|look| look.dark),
+                    text_size: self.settings.borrow().text_size,
+                    desktop: desktop.as_deref(),
+                    accounts: *self.kinds.borrow(),
+                    last_problem: self.note.last_problem(),
+                };
+                let text = details::text(&facts, Timestamp::now(), &TimeZone::system());
+                self.emit(AppEvent::Details(text));
+            }
+        }
+    }
+
+    fn start(&mut self) {
+        if std::mem::replace(&mut self.ready, true) {
+            return;
+        }
+        let link = self.started_with.take();
+        let readable = link
+            .as_deref()
+            .is_some_and(|link| MailLink::parse(link).is_ok());
+        let started = Started {
+            only_writing: readable && self.has_accounts(),
+            stopped: self.stopped.take(),
+            teach_keys: self.note.teaches_keys(),
+        };
+        self.emit(AppEvent::Started(started));
+        if link.is_some() {
+            // Qt has the token of this start.
+            self.arrived(Arrived {
+                link,
+                activation: None,
+            });
+        }
+        for arrived in std::mem::take(&mut self.early) {
+            self.arrived(arrived);
+        }
+    }
+
+    fn has_accounts(&self) -> bool {
+        self.kinds.borrow().any()
+    }
+
+    fn arrived(&mut self, Arrived { link, activation }: Arrived) {
+        let Some(link) = link else {
+            self.emit(AppEvent::Raise { activation });
+            return;
+        };
+        match MailLink::parse(&link) {
+            Ok(link) => {
+                self.note.settle_mail_links();
+                if self.has_accounts() {
+                    self.write(link, activation);
+                } else {
+                    self.emit(AppEvent::LinkWaits {
+                        to: link.to.clone(),
+                    });
+                    if self.waiting.len() == MOST_WAITING {
+                        self.waiting.remove(0);
+                    }
+                    // Its token is for now, not for when there is an account.
+                    self.waiting.push((link, None));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a link that was to be opened could not be read");
+                self.emit(AppEvent::BadLink { activation });
+            }
+        }
+    }
+
+    fn write(&self, link: MailLink, activation: Option<String>) {
+        self.emit(AppEvent::Write {
+            link: Box::new(link),
+            activation,
+        });
+    }
+
+    fn accounts_changed(&mut self) {
+        if self.ready && self.has_accounts() {
+            for (link, activation) in std::mem::take(&mut self.waiting) {
+                self.write(link, activation);
+            }
+        }
+    }
+
+    /// When to look whether it is time to ask about mail links; `None` when it never is.
+    fn ask_at(&self) -> Option<Instant> {
+        if !self.ready || self.asked || self.note.mail_links_settled() || !self.has_accounts() {
+            return None;
+        }
+        Some(Instant::now() + self.until_asking()?.min(LOOK_AGAIN))
+    }
+
+    fn until_asking(&self) -> Option<Duration> {
+        let used = Timestamp::now()
+            .unix_millis()
+            .saturating_sub(self.note.first_used()?.unix_millis());
+        // A clock that was set back starts the day again.
+        let used = Duration::from_millis(u64::try_from(used).unwrap_or(0));
+        Some(FIRST_DAY.saturating_sub(used))
+    }
+
+    fn ask(&mut self) {
+        if self.until_asking().is_some_and(|left| left.is_zero()) {
+            self.asked = true;
+            self.emit(AppEvent::AskAboutMailLinks);
+        }
+    }
+
+    fn try_link(&self, window: ParentWindow) {
+        let (bus, events) = (self.portal.clone(), self.events.clone());
+        tokio::spawn(async move {
+            match portal::open_uri(&bus, TRIAL, &window).await {
+                // The user was asked which application, and thought better of it.
+                Ok(()) | Err(portal::BrowserError::Refused(1)) => {}
+                Err(error) => {
+                    tracing::warn!(kind = error.kind(), "a mail link could not be tried");
+                    events.emit(Event::App(AppEvent::TryMailLinkFailed));
+                }
+            }
+        });
+    }
+}

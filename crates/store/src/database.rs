@@ -94,6 +94,24 @@ pub(crate) fn open(
     Ok((connection, path))
 }
 
+/// Opens the database at `path`, which [`open`] has made ready, a second time and only for reading:
+/// searches run beside everything else on it.
+pub(crate) fn open_to_read(path: &Path) -> Result<Connection, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(path, flags).map_err(sqlite)?;
+    connection.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(sqlite)?;
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(sqlite)?;
+    Ok(connection)
+}
+
 /// How long to wait before asking again for the lock the switch to WAL needs.
 const WAL_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 

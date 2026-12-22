@@ -21,6 +21,11 @@ use my_mail_graph::{
 use serde_json::{Value, json};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
+#[path = "fake_writes.rs"]
+mod writes;
+#[allow(unused_imports, reason = "each test file uses a different part")]
+pub(crate) use writes::Trouble;
+
 pub(crate) const ROOT: &str = "root";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +41,19 @@ pub(crate) struct Message {
     pub(crate) folder: String,
     pub(crate) subject: String,
     pub(crate) read: bool,
-    pub(crate) flagged: bool,
+    /// Its flag, in Graph's words: `notFlagged`, `flagged`, `complete`.
+    pub(crate) flag: String,
+    /// The flag's `startDateTime` and `dueDateTime`.
+    pub(crate) days: Option<(Value, Value)>,
+    pub(crate) categories: Vec<String>,
     /// Seconds after 2026-01-01.
     pub(crate) received: u32,
     pub(crate) to: String,
     pub(crate) focused: bool,
     pub(crate) conversation: String,
+    /// Properties it has instead of, or besides, the usual ones: who it is from, that it has
+    /// attachments, its body.
+    pub(crate) properties: serde_json::Map<String, Value>,
 }
 
 /// Something that happened to a message, as the folder it concerns reports it.
@@ -85,6 +97,8 @@ pub(crate) struct State {
     rounds: Vec<Round>,
     expired: HashMap<Option<String>, u64>,
     faults: Vec<Fault>,
+    /// What it answers besides, by "METHOD /path" after `/me`: attachments, events.
+    served: HashMap<String, ResponseTemplate>,
     /// Every request: its path and query.
     pub(crate) requests: Vec<(Instant, String)>,
     pub(crate) page: usize,
@@ -98,6 +112,16 @@ pub(crate) struct State {
     pub(crate) endless: bool,
     pub(crate) delay: Duration,
     pub(crate) addresses: Value,
+    /// The list of categories: id, name, colour.
+    pub(crate) categories: Vec<(String, String, String)>,
+    /// Where mail of these senders always goes.
+    pub(crate) overrides: BTreeMap<String, String>,
+    /// Every change that was asked for: its method and path.
+    pub(crate) writes: Vec<String>,
+    write_faults: Vec<writes::WriteFault>,
+    /// The messages deleted for good.
+    pub(crate) destroyed: Vec<String>,
+    created: u32,
     base: String,
 }
 
@@ -136,6 +160,7 @@ impl State {
             rounds: Vec::new(),
             expired: HashMap::new(),
             faults: Vec::new(),
+            served: HashMap::new(),
             requests: Vec::new(),
             page: 3,
             partial: false,
@@ -144,6 +169,12 @@ impl State {
             endless: false,
             delay: Duration::ZERO,
             addresses: json!({"mail": "me@example.com", "proxyAddresses": []}),
+            categories: Vec::new(),
+            overrides: BTreeMap::new(),
+            writes: Vec::new(),
+            write_faults: Vec::new(),
+            destroyed: Vec::new(),
+            created: 0,
             base,
         }
     }
@@ -225,11 +256,14 @@ impl State {
                 folder: folder.to_owned(),
                 subject: format!("Subject {id}"),
                 read: false,
-                flagged: false,
+                flag: "notFlagged".to_owned(),
+                days: None,
+                categories: Vec::new(),
                 received,
                 to: "me@example.com".to_owned(),
                 focused: true,
                 conversation: format!("c-{id}"),
+                properties: serde_json::Map::new(),
             },
         );
         self.touch(folder, id, None);
@@ -254,7 +288,8 @@ impl State {
     }
 
     pub(crate) fn flag(&mut self, id: &str, flagged: bool) {
-        self.change(id, "flag", |message| message.flagged = flagged);
+        let flag = if flagged { "flagged" } else { "notFlagged" };
+        self.change(id, "flag", |message| flag.clone_into(&mut message.flag));
     }
 
     pub(crate) fn rename(&mut self, id: &str, subject: &str) {
@@ -297,8 +332,14 @@ impl State {
         });
     }
 
+    /// Answers `call` ("GET /events/e") with this from now on.
+    pub(crate) fn serve(&mut self, call: &str, answer: ResponseTemplate) {
+        self.served.insert(call.to_owned(), answer);
+    }
+
     pub(crate) fn heal(&mut self) {
         self.faults.clear();
+        self.write_faults.clear();
     }
 
     /// How many requests had `part` in their path or query.
@@ -313,7 +354,13 @@ impl State {
 
     fn message_json(&self, id: &str, only: Option<&BTreeSet<&'static str>>) -> Value {
         let message = &self.messages[id];
-        let whole = json!({
+        let status = &message.flag;
+        let mut flag = json!({"flagStatus": status});
+        if let Some((start, due)) = &message.days {
+            flag["startDateTime"] = start.clone();
+            flag["dueDateTime"] = due.clone();
+        }
+        let mut whole = json!({
             "@odata.type": "#microsoft.graph.message",
             "id": id,
             "subject": message.subject,
@@ -328,13 +375,20 @@ impl State {
             "isRead": message.read,
             "isDraft": message.folder == "f-drafts",
             "hasAttachments": false,
-            "flag": {"flagStatus": if message.flagged { "flagged" } else { "notFlagged" }},
+            "flag": flag,
             "importance": "normal",
             "inferenceClassification": if message.focused { "focused" } else { "other" },
             "conversationId": message.conversation,
-            "categories": [],
+            "categories": message.categories,
             "parentFolderId": message.folder,
+            "body": {"contentType": "text", "content": format!("Body of {id}")},
+            "bccRecipients": [],
+            "replyTo": [],
+            "internetMessageHeaders": [],
         });
+        for (name, value) in &message.properties {
+            whole[name] = value.clone();
+        }
         match only {
             None => whole,
             Some(properties) => {
@@ -519,6 +573,14 @@ impl State {
             fault.times -= 1;
             return fault.answer.clone();
         }
+        let call = path.replace("%24", "$");
+        let call = format!("{} {}", request.method, call.trim_start_matches("/v1.0/me"));
+        if let Some(answer) = self.served.get(&call) {
+            return answer.clone().set_delay(self.delay);
+        }
+        if request.method != wiremock::http::Method::GET {
+            return self.answer_write(request).set_delay(self.delay);
+        }
         let me = path.strip_prefix("/v1.0/me").unwrap();
         let parts: Vec<&str> = me.split('/').skip(1).collect();
         let answer = match parts.as_slice() {
@@ -538,8 +600,27 @@ impl State {
                     error(404, "ErrorItemNotFound")
                 }
             }
+            ["outlook", "masterCategories"] => {
+                let list: Vec<Value> = self
+                    .categories
+                    .iter()
+                    .map(|(id, ..)| self.category_json(id))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({ "value": list }))
+            }
+            ["inferenceClassification", "overrides"] => {
+                let list: Vec<Value> = self
+                    .overrides
+                    .keys()
+                    .map(|address| self.override_json(address))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({ "value": list }))
+            }
             ["messages", id] if self.messages.contains_key(*id) => {
                 ResponseTemplate::new(200).set_body_json(self.message_json(id, None))
+            }
+            ["messages", id, "attachments"] if self.messages.contains_key(*id) => {
+                ResponseTemplate::new(200).set_body_json(json!({"value": []}))
             }
             _ => error(404, "ErrorItemNotFound"),
         };
@@ -590,11 +671,16 @@ impl FakeGraph {
     pub(crate) async fn start() -> Self {
         let server = MockServer::start().await;
         let state = Arc::new(Mutex::new(State::new(format!("{}/v1.0", server.uri()))));
-        Mock::given(matchers::method("GET"))
+        Mock::given(matchers::path_regex("^/v1\\.0/"))
             .respond_with(Answers(Arc::clone(&state)))
             .mount(&server)
             .await;
         Self { server, state }
+    }
+
+    /// The server, for whoever fakes more than Graph on it.
+    pub(crate) fn server(&self) -> &MockServer {
+        &self.server
     }
 
     /// The mailbox, to change it or to look at what was asked. Not across an `await`.

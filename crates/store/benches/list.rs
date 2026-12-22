@@ -104,6 +104,8 @@ fn message(random: &mut Random, prefix: &str, number: u64, me: &Mailbox) -> Remo
         sent_at: None,
         read: !random.chance(10),
         draft: false,
+        flag_dates: None,
+        categories: Vec::new(),
         flag: if random.chance(2) {
             FlagStatus::Flagged
         } else {
@@ -353,13 +355,6 @@ async fn measure_windows(store: &Store, inbox: FolderId) {
             "top window: Inbox by subject",
             ListView {
                 sort: SortBy::Subject,
-                ..view(inbox_scope)
-            },
-        ),
-        (
-            "top window: Inbox by size",
-            ListView {
-                sort: SortBy::Size,
                 ..view(inbox_scope)
             },
         ),

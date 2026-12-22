@@ -36,6 +36,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::StoreError;
+use crate::db::Db;
 use crate::messages::{self, classification_to_column};
 use crate::{folders, sync};
 
@@ -64,7 +65,6 @@ pub enum WindowStart {
 enum SortValue {
     None,
     Text(String),
-    Integer(i64),
 }
 
 /// A row's place in its list: what the list is sorted by, its date and its id. Rows are read on
@@ -87,7 +87,7 @@ impl RowKey {
         Self {
             sort: SortBy::Date,
             value: SortValue::None,
-            received_at: message.received_at.unix_millis(),
+            received_at: message.listed_at().unix_millis(),
             id: message.id.raw(),
         }
     }
@@ -222,10 +222,6 @@ impl Order {
                 primary: Some(("subject_key", false)),
                 date_descending: true,
             },
-            SortBy::Size => Self {
-                primary: Some(("size", true)),
-                date_descending: true,
-            },
         };
         if reversed {
             natural.reversed()
@@ -262,28 +258,20 @@ impl Order {
         let value = match &key.value {
             SortValue::None => None,
             SortValue::Text(text) => Some(Value::Text(text.clone())),
-            SortValue::Integer(number) => Some(Value::Integer(*number)),
         };
-        match (self.primary, value) {
-            (Some((column, descending)), Some(value)) if descending == self.date_descending => {
-                values.extend([value, key.received_at.into(), key.id.into()]);
-                format!("(m.{column}, m.received_at, m.id) {later} (?, ?, ?)")
-            }
-            (Some((column, descending)), Some(value)) => {
-                // The sort column and the date run in opposite directions, which one row value
-                // cannot say. The first term is the range the index seeks to; the second skips
-                // the rows of the key's own value that come before it.
-                let beyond = if descending { "<" } else { ">" };
-                values.extend([value.clone(), value, key.received_at.into(), key.id.into()]);
-                format!(
-                    "m.{column} {beyond}= ? AND (m.{column} {beyond} ? OR \
-                     (m.received_at, m.id) {later} (?, ?))"
-                )
-            }
-            _ => {
-                values.extend([key.received_at.into(), key.id.into()]);
-                format!("(m.received_at, m.id) {later} (?, ?)")
-            }
+        if let (Some((column, descending)), Some(value)) = (self.primary, value) {
+            // The sort column and the date run in opposite directions, which one row value cannot
+            // say. The first term is the range the index seeks to; the second skips the rows of
+            // the key's own value that come before it.
+            let beyond = if descending { "<" } else { ">" };
+            values.extend([value.clone(), value, key.received_at.into(), key.id.into()]);
+            format!(
+                "m.{column} {beyond}= ? AND (m.{column} {beyond} ? OR \
+                 (m.received_at, m.id) {later} (?, ?))"
+            )
+        } else {
+            values.extend([key.received_at.into(), key.id.into()]);
+            format!("(m.received_at, m.id) {later} (?, ?)")
         }
     }
 }
@@ -292,11 +280,38 @@ impl Order {
 #[derive(Debug, Clone, Copy)]
 enum Arm<'a> {
     /// One folder.
-    Folder(FolderId),
+    Folder(FolderId, Sorted),
     /// One conversation in a folder.
-    Conversation(FolderId, &'a ConversationId),
+    Conversation(FolderId, Sorted, &'a ConversationId),
     /// Every flagged message (the Flagged favourite).
     Flagged,
+}
+
+/// Whether a folder's account sorts its mail into Focused and Other. All mail of one that does not
+/// is Focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sorted {
+    Yes,
+    No,
+}
+
+impl Sorted {
+    fn of(sorts: bool) -> Self {
+        if sorts { Self::Yes } else { Self::No }
+    }
+
+    /// `view` as it is read in such a folder.
+    fn view(self, view: &ListView) -> ListView {
+        ListView {
+            focus: view.focus.filter(|_| self == Self::Yes),
+            ..*view
+        }
+    }
+
+    /// Whether such a folder can hold anything of `view`.
+    fn has(self, view: &ListView) -> bool {
+        self == Self::Yes || view.focus != Some(my_mail_model::Classification::Other)
+    }
 }
 
 /// The folders of `role` of every account that is not being removed, in the accounts' order.
@@ -304,42 +319,69 @@ fn folders_with_role(
     connection: &Connection,
     path: &Path,
     role: FolderRole,
-) -> Result<Vec<FolderId>, StoreError> {
+) -> Result<Vec<(FolderId, Sorted)>, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let mut statement = connection
         .prepare_cached(
-            "SELECT f.id FROM folders AS f JOIN accounts AS a ON a.id = f.account_id \
-             WHERE a.removal_pending = 0 AND f.role = ?1 ORDER BY a.position, f.id",
+            "SELECT f.id, a.sorts_focused FROM folders AS f \
+             JOIN accounts AS a ON a.id = f.account_id WHERE a.removal_pending = 0 AND f.role = ?1 ORDER BY a.position, f.id",
         )
         .map_err(sqlite)?;
     let ids = statement
-        .query_map([folders::role_to_column(role)], |row| row.get::<_, i64>(0))
+        .query_map([folders::role_to_column(role)], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+        })
         .map_err(sqlite)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite)?;
-    Ok(ids.into_iter().filter_map(FolderId::from_raw).collect())
+    Ok(ids
+        .into_iter()
+        .filter_map(|(id, sorts)| Some((FolderId::from_raw(id)?, Sorted::of(sorts))))
+        .collect())
 }
 
+/// Whether the account of `folder` sorts its mail.
+fn sorted(connection: &Connection, path: &Path, folder: FolderId) -> Result<Sorted, StoreError> {
+    let sorts = Db::new(connection, path).first(
+        "SELECT a.sorts_focused FROM folders AS f JOIN accounts AS a ON a.id = f.account_id \
+         WHERE f.id = ?1",
+        [folder.raw()],
+        |row| row.get(0),
+    )?;
+    Ok(Sorted::of(sorts.unwrap_or(true)))
+}
+
+/// What `view` reads.
 fn arms(
     connection: &Connection,
     path: &Path,
-    scope: ListScope,
+    view: &ListView,
 ) -> Result<Vec<Arm<'static>>, StoreError> {
-    Ok(match scope {
+    let mut arms = match view.scope {
         ListScope::Folder(folder) => {
             folders::require(connection, path, folder)?;
-            vec![Arm::Folder(folder)]
+            // Where it makes no difference it is not looked up.
+            let sorted = match view.focus {
+                Some(_) => sorted(connection, path, folder)?,
+                None => Sorted::Yes,
+            };
+            vec![Arm::Folder(folder, sorted)]
         }
         ListScope::AllInboxes => folders_with_role(connection, path, FolderRole::Inbox)?
             .into_iter()
-            .map(Arm::Folder)
+            .map(|(folder, sorted)| Arm::Folder(folder, sorted))
             .collect(),
         ListScope::Drafts => folders_with_role(connection, path, FolderRole::Drafts)?
             .into_iter()
-            .map(Arm::Folder)
+            .map(|(folder, sorted)| Arm::Folder(folder, sorted))
             .collect(),
         ListScope::Flagged => vec![Arm::Flagged],
-    })
+    };
+    arms.retain(|arm| match arm {
+        Arm::Folder(_, sorted) | Arm::Conversation(_, sorted, _) => sorted.has(view),
+        Arm::Flagged => true,
+    });
+    Ok(arms)
 }
 
 /// The conditions of the filter and of Focused/Other on the message `alias`. They are written as
@@ -373,12 +415,17 @@ fn selection(view: &ListView, alias: &str) -> String {
 /// The conditions of one arm on `m`, with its values: where it reads from, the selection, and
 /// for a list of conversations that `m` is its conversation's newest message there.
 fn arm_conditions(arm: Arm<'_>, view: &ListView, grouped: bool, values: &mut Vec<Value>) -> String {
+    let sorted = match arm {
+        Arm::Folder(_, sorted) | Arm::Conversation(_, sorted, _) => sorted,
+        Arm::Flagged => Sorted::Yes,
+    };
+    let view = &sorted.view(view);
     let source = match arm {
-        Arm::Folder(folder) => {
+        Arm::Folder(folder, _) => {
             values.push(folder.raw().into());
             "m.folder_id = ?".to_owned()
         }
-        Arm::Conversation(folder, conversation) => {
+        Arm::Conversation(folder, _, conversation) => {
             values.extend([
                 folder.raw().into(),
                 Value::Text(conversation.as_str().to_owned()),
@@ -475,13 +522,89 @@ fn count_query(arms: &[Arm<'_>], view: &ListView) -> (String, Vec<Value>) {
     (format!("SELECT {}", parts.join(" + ")), values)
 }
 
+/// Puts the messages `view` holds, up to the id `up_to`, into the table `chosen`.
+pub(crate) fn choose_all(db: Db<'_>, view: &ListView, up_to: i64) -> Result<(), StoreError> {
+    for arm in arms(db.connection, db.path, view)? {
+        let mut values = Vec::new();
+        let conditions = arm_conditions(arm, view, false, &mut values);
+        values.push(up_to.into());
+        db.run(
+            &format!(
+                "INSERT OR IGNORE INTO chosen SELECT m.id FROM messages AS m \
+                 WHERE {conditions} AND m.id <= ?"
+            ),
+            params_from_iter(values),
+        )?;
+    }
+    Ok(())
+}
+
+/// The messages the row of `view` stands for whose message is `row`, up to the id `up_to`: in a
+/// list of conversations, those of its conversation in its folder that the list holds. None when
+/// the message has left the list's folders.
+pub(crate) fn behind_row(
+    db: Db<'_>,
+    view: &ListView,
+    row: MessageId,
+    up_to: i64,
+) -> Result<Vec<i64>, StoreError> {
+    let place: Option<(i64, Option<String>)> = db.first(
+        "SELECT folder_id, conversation_id FROM messages WHERE id = ?1",
+        [row.raw()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some((folder, conversation)) = place else {
+        return Ok(Vec::new());
+    };
+    let folder = FolderId::from_raw(folder).ok_or_else(|| db.invalid("messages", "folder_id"))?;
+    let listed = arms(db.connection, db.path, view)?
+        .iter()
+        .find_map(|arm| match arm {
+            Arm::Folder(id, sorted) => (*id == folder).then_some(*sorted),
+            Arm::Flagged => Some(Sorted::Yes),
+            Arm::Conversation(..) => None,
+        });
+    let Some(sorted) = listed else {
+        return Ok(Vec::new());
+    };
+    // The row itself, even when it no longer matches the filter: it is what the user picked.
+    let mut ids = vec![row.raw()];
+    if let Some(conversation) = conversation.filter(|_| view.groups_conversations()) {
+        let conversation = conversation
+            .parse()
+            .map_err(|_| db.invalid("messages", "conversation_id"))?;
+        let mut values = Vec::new();
+        let arm = Arm::Conversation(folder, sorted, &conversation);
+        let conditions = arm_conditions(arm, view, false, &mut values);
+        values.push(up_to.into());
+        let others = db.all(
+            &format!("SELECT m.id FROM messages AS m WHERE {conditions} AND m.id <= ?"),
+            params_from_iter(values),
+            |row| row.get::<_, i64>(0),
+        )?;
+        ids.extend(others.into_iter().filter(|id| *id != row.raw()));
+    }
+    Ok(ids)
+}
+
+/// The folders the messages of `scope` are in.
+pub(crate) fn folders_of(db: Db<'_>, scope: ListScope) -> Result<Vec<i64>, StoreError> {
+    Ok(arms(db.connection, db.path, &ListView::new(scope))?
+        .iter()
+        .filter_map(|arm| match arm {
+            Arm::Folder(id, _) => Some(id.raw()),
+            _ => None,
+        })
+        .collect())
+}
+
 /// How many rows `view` has.
 pub(crate) fn count(
     connection: &Connection,
     path: &Path,
     view: &ListView,
 ) -> Result<u32, StoreError> {
-    let arms = arms(connection, path, view.scope)?;
+    let arms = arms(connection, path, view)?;
     if arms.is_empty() {
         return Ok(0);
     }
@@ -537,25 +660,29 @@ fn places(
         WindowStart::After(key) => (natural, Some(key), 0, false),
         WindowStart::Before(key) => (natural.reversed(), Some(key), 0, true),
     };
-    let (sql, values) = window_query(arms, view, order, key, limit + 1, offset);
-    let mut statement = connection.prepare_cached(&sql).map_err(sqlite)?;
-    let mut keys = statement
-        .query_map(params_from_iter(values), |row| {
-            let value = match order.primary {
-                None => SortValue::None,
-                Some(("size", _)) => SortValue::Integer(row.get(2)?),
-                Some(_) => SortValue::Text(row.get(2)?),
-            };
-            Ok(RowKey {
-                sort: view.sort,
-                value,
-                received_at: row.get(1)?,
-                id: row.get(0)?,
+    let mut keys = if arms.is_empty() {
+        // Nothing sorts its mail, or there is no account.
+        Vec::new()
+    } else {
+        let (sql, values) = window_query(arms, view, order, key, limit + 1, offset);
+        let mut statement = connection.prepare_cached(&sql).map_err(sqlite)?;
+        statement
+            .query_map(params_from_iter(values), |row| {
+                let value = match order.primary {
+                    None => SortValue::None,
+                    Some(_) => SortValue::Text(row.get(2)?),
+                };
+                Ok(RowKey {
+                    sort: view.sort,
+                    value,
+                    received_at: row.get(1)?,
+                    id: row.get(0)?,
+                })
             })
-        })
-        .map_err(sqlite)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sqlite)?;
+            .map_err(sqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite)?
+    };
     let more = keys.len() > limit;
     keys.truncate(limit);
     if backwards {
@@ -600,10 +727,7 @@ pub(crate) fn window(
     let sqlite = |error| StoreError::from_sqlite(path, error);
     // One read transaction, so the window and the rows it loads see the same database.
     let transaction = connection.transaction().map_err(sqlite)?;
-    let arms = arms(&transaction, path, view.scope)?;
-    if arms.is_empty() {
-        return Ok(Window::default());
-    }
+    let arms = arms(&transaction, path, view)?;
     let places = places(&transaction, path, &arms, view, start, limit)?;
     let grouped = view.groups_conversations();
     let mut rows = Vec::with_capacity(places.keys.len());
@@ -612,7 +736,11 @@ pub(crate) fn window(
             continue;
         };
         let conversation = if grouped {
-            Some(conversation(&transaction, path, view, &message)?)
+            let unsorted = arms
+                .iter()
+                .any(|arm| matches!(arm, Arm::Folder(id, Sorted::No) if *id == message.folder));
+            let view = Sorted::of(!unsorted).view(view);
+            Some(conversation(&transaction, path, &view, &message)?)
         } else {
             None
         };
@@ -644,13 +772,17 @@ pub(crate) fn conversation_window(
     check_window(view.sort, start, limit)?;
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let transaction = connection.transaction().map_err(sqlite)?;
-    let listed = arms(&transaction, path, view.scope)?
+    let listed = arms(&transaction, path, view)?
         .iter()
-        .any(|arm| matches!(arm, Arm::Folder(folder) if *folder == conversation.folder));
-    if !listed || !view.groups_conversations() {
+        .find_map(|arm| match arm {
+            Arm::Folder(folder, sorted) => (*folder == conversation.folder).then_some(*sorted),
+            _ => None,
+        })
+        .filter(|_| view.groups_conversations());
+    let Some(sorted) = listed else {
         return Ok(ConversationWindow::default());
-    }
-    let arm = Arm::Conversation(conversation.folder, &conversation.conversation);
+    };
+    let arm = Arm::Conversation(conversation.folder, sorted, &conversation.conversation);
     let messages = ListView {
         grouping: Grouping::Messages,
         ..*view
@@ -877,12 +1009,12 @@ pub(crate) fn favourite_counts(
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let transaction = connection.transaction().map_err(sqlite)?;
     let mut counts = FavouriteCounts::default();
-    for inbox in folders_with_role(&transaction, path, FolderRole::Inbox)? {
+    for (inbox, _) in folders_with_role(&transaction, path, FolderRole::Inbox)? {
         let folder = folders::require(&transaction, path, inbox)?;
         let unread = folder_counts(&transaction, path, &folder)?.unread;
         counts.all_inboxes_unread = counts.all_inboxes_unread.saturating_add(unread);
     }
-    for drafts in folders_with_role(&transaction, path, FolderRole::Drafts)? {
+    for (drafts, _) in folders_with_role(&transaction, path, FolderRole::Drafts)? {
         let folder = folders::require(&transaction, path, drafts)?;
         let total = folder_counts(&transaction, path, &folder)?.total;
         counts.drafts = counts.drafts.saturating_add(total);
@@ -913,7 +1045,7 @@ pub(crate) mod plans {
         start: &WindowStart,
     ) -> Vec<String> {
         let path = Path::new("/plan");
-        let arms = arms(connection, path, view.scope).unwrap();
+        let arms = arms(connection, path, view).unwrap();
         let natural = Order::of(view.sort, view.reversed);
         let (order, key) = match start {
             WindowStart::Offset(_) => (natural, None),
@@ -931,7 +1063,7 @@ pub(crate) mod plans {
         view: &ListView,
         conversation: &ConversationKey,
     ) -> Vec<String> {
-        let arm = Arm::Conversation(conversation.folder, &conversation.conversation);
+        let arm = Arm::Conversation(conversation.folder, Sorted::Yes, &conversation.conversation);
         let order = Order::of(view.sort, view.reversed);
         let view = ListView {
             grouping: Grouping::Messages,
@@ -943,7 +1075,7 @@ pub(crate) mod plans {
 
     /// The `EXPLAIN QUERY PLAN` lines of the count query of `view`.
     pub(crate) fn count_plan(connection: &Connection, view: &ListView) -> Vec<String> {
-        let arms = arms(connection, Path::new("/plan"), view.scope).unwrap();
+        let arms = arms(connection, Path::new("/plan"), view).unwrap();
         let (sql, values) = count_query(&arms, view);
         explain(connection, &sql, values)
     }
@@ -960,12 +1092,11 @@ pub(crate) mod plans {
     }
 
     /// A key for a row with these values, as a window would have read it.
-    pub(crate) fn key(sort: SortBy, text: &str, number: i64, received_at: i64, id: i64) -> RowKey {
+    pub(crate) fn key(sort: SortBy, text: &str, received_at: i64, id: i64) -> RowKey {
         RowKey {
             sort,
             value: match sort {
                 SortBy::Date => SortValue::None,
-                SortBy::Size => SortValue::Integer(number),
                 SortBy::From | SortBy::Subject => SortValue::Text(text.to_owned()),
             },
             received_at,
@@ -1038,7 +1169,7 @@ mod tests {
                     Some(Classification::Focused),
                     Some(Classification::Other),
                 ] {
-                    for sort in [SortBy::Date, SortBy::From, SortBy::Subject, SortBy::Size] {
+                    for sort in [SortBy::Date, SortBy::From, SortBy::Subject] {
                         for reversed in [false, true] {
                             for grouping in [Grouping::Conversations, Grouping::Messages] {
                                 views.push(ListView {
@@ -1062,8 +1193,8 @@ mod tests {
         [
             WindowStart::Offset(10),
             WindowStart::OffsetFromEnd(10),
-            WindowStart::After(plans::key(sort, "sender", 1000, 5, 5)),
-            WindowStart::Before(plans::key(sort, "sender", 1000, 5, 5)),
+            WindowStart::After(plans::key(sort, "sender", 5, 5)),
+            WindowStart::Before(plans::key(sort, "sender", 5, 5)),
         ]
     }
 
@@ -1086,7 +1217,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, (3 * 5 * 3 * 4 * 2 * 2 + 5 * 3 * 2 * 2) * 4);
+        assert_eq!(checked, (3 * 5 * 3 * 3 * 2 * 2 + 5 * 3 * 2 * 2) * 4);
     }
 
     #[test]
@@ -1122,7 +1253,7 @@ mod tests {
                 );
             }
         };
-        let after = |sort| WindowStart::After(plans::key(sort, "sender", 1000, 5, 5));
+        let after = |sort| WindowStart::After(plans::key(sort, "sender", 5, 5));
         expect(
             ListView {
                 grouping: Grouping::Messages,
@@ -1168,14 +1299,6 @@ mod tests {
             },
             after(SortBy::Subject),
             &["USING COVERING INDEX messages_by_subject (folder_id=? AND subject_key>?)"],
-        );
-        expect(
-            ListView {
-                sort: SortBy::Size,
-                ..folder
-            },
-            after(SortBy::Size),
-            &["USING COVERING INDEX messages_by_size (folder_id=? AND (size,received_at)<(?,?))"],
         );
         expect(
             ListView::new(ListScope::AllInboxes),
@@ -1245,11 +1368,7 @@ mod tests {
             Order::of(SortBy::Subject, true).order_by(),
             "sort_value DESC, received_at ASC, id ASC"
         );
-        assert_eq!(
-            Order::of(SortBy::Size, false).order_by(),
-            "sort_value DESC, received_at DESC, id DESC"
-        );
-        for sort in [SortBy::Date, SortBy::From, SortBy::Subject, SortBy::Size] {
+        for sort in [SortBy::Date, SortBy::From, SortBy::Subject] {
             assert_eq!(Order::of(sort, true), Order::of(sort, false).reversed());
             assert_eq!(
                 Order::of(sort, false).reversed().reversed(),
@@ -1261,7 +1380,7 @@ mod tests {
     #[test]
     fn keys_turn_into_seeks() {
         let mut values = Vec::new();
-        let date = plans::key(SortBy::Date, "", 0, 5, 9);
+        let date = plans::key(SortBy::Date, "", 5, 9);
         assert_eq!(
             Order::of(SortBy::Date, false).after(&date, &mut values),
             "(m.received_at, m.id) < (?, ?)"
@@ -1273,17 +1392,7 @@ mod tests {
             "(m.received_at, m.id) > (?, ?)"
         );
         values.clear();
-        let size = plans::key(SortBy::Size, "", 300, 5, 9);
-        assert_eq!(
-            Order::of(SortBy::Size, false).after(&size, &mut values),
-            "(m.size, m.received_at, m.id) < (?, ?, ?)"
-        );
-        assert_eq!(
-            values,
-            [Value::Integer(300), Value::Integer(5), Value::Integer(9)]
-        );
-        values.clear();
-        let from = plans::key(SortBy::From, "mara", 0, 5, 9);
+        let from = plans::key(SortBy::From, "mara", 5, 9);
         assert_eq!(
             Order::of(SortBy::From, false).after(&from, &mut values),
             "m.correspondent_key >= ? AND (m.correspondent_key > ? OR (m.received_at, m.id) < (?, ?))"
@@ -1298,7 +1407,7 @@ mod tests {
 
     #[test]
     fn row_keys_do_not_show_what_they_sort_by() {
-        let key = plans::key(SortBy::From, "private person", 0, 5, 9);
+        let key = plans::key(SortBy::From, "private person", 5, 9);
         let shown = format!("{key:?}");
         assert!(!shown.contains("private"), "{shown}");
         assert!(shown.contains("From"));

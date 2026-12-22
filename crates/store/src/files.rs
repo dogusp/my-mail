@@ -121,7 +121,7 @@ fn create_directory(directory: &Path) -> Result<bool, StoreError> {
 }
 
 /// Fails unless `metadata` (of `path`) belongs to the user this process runs as.
-fn require_owner(path: &Path, metadata: &fs::Metadata) -> Result<(), StoreError> {
+pub(crate) fn require_owner(path: &Path, metadata: &fs::Metadata) -> Result<(), StoreError> {
     if metadata.uid() == rustix::process::geteuid().as_raw() {
         Ok(())
     } else {
@@ -132,7 +132,7 @@ fn require_owner(path: &Path, metadata: &fs::Metadata) -> Result<(), StoreError>
 }
 
 /// `ELOOP` from an `O_NOFOLLOW` open means the path is a symbolic link.
-fn refuse_link(path: &Path, error: io::Error) -> StoreError {
+pub(crate) fn refuse_link(path: &Path, error: io::Error) -> StoreError {
     if error.raw_os_error() == Some(libc::ELOOP) {
         StoreError::SymbolicLink {
             path: path.to_path_buf(),
@@ -151,7 +151,7 @@ pub(crate) fn side_file(database: &Path, suffix: &str) -> PathBuf {
 
 /// Removes the group's and others' access to the open `file`, whose current mode is `mode`, if
 /// it has any (`fchmod`).
-fn tighten(file: &fs::File, mode: u32) -> io::Result<()> {
+pub(crate) fn tighten(file: &fs::File, mode: u32) -> io::Result<()> {
     match private_mode(mode) {
         Some(private) => file.set_permissions(Permissions::from_mode(private)),
         None => Ok(()),

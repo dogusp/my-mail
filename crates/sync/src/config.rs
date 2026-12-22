@@ -16,6 +16,8 @@ pub struct SyncConfig {
     pub others_every: Duration,
     /// How often the account's own addresses are asked for.
     pub addresses_every: Duration,
+    /// How often the mailbox's list of categories is asked for.
+    pub categories_every: Duration,
     /// Opening a folder checks it at once unless it was checked this recently.
     pub fresh_for: Duration,
     /// How long the server has to be slow (throttling, or failing for a moment) before the status
@@ -31,7 +33,7 @@ pub struct SyncConfig {
 
 impl Default for SyncConfig {
     /// The open folder and the Inbox every 30 seconds, the folder list every minute, every other
-    /// folder every 15 minutes, the addresses once a day; "slow" after two minutes (DESIGN §3.1);
+    /// folder every 15 minutes, the addresses once a day, the categories once an hour; "slow" after two minutes (DESIGN §3.1);
     /// after a failure 30 seconds to 15 minutes, for a single message 5 minutes to a day, offline 5 seconds to 5 minutes.
     fn default() -> Self {
         Self {
@@ -39,6 +41,7 @@ impl Default for SyncConfig {
             folders_every: Duration::from_mins(1),
             others_every: Duration::from_mins(15),
             addresses_every: Duration::from_hours(24),
+            categories_every: Duration::from_hours(1),
             fresh_for: Duration::from_secs(10),
             slow_after: Duration::from_mins(2),
             backoff: Backoff {

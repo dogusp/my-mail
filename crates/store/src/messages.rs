@@ -11,20 +11,31 @@
 //! `flag` 0 not flagged, 1 flagged, 2 complete; `importance` 0 low, 1 normal, 2 high;
 //! `classification` 0 Focused, 1 Other; `meeting` NULL for none, 0 request, 1 response,
 //! 2 another notice; `size` -1 when unknown;
-//! `recipients.kind` 0 To, 1 Cc.
+//! `recipients.kind` 0 To, 1 Cc. `flag_start` and `flag_due` are days since 1970-01-01.
+//!
+//! `received_at` is where a message stands in a list by date: when it was received, or `stands_at`
+//! for one that is or was snoozed, whose `arrived_at` then has the time it was received.
+//!
+//! A message the user is changing is written through its overlay (`actions/overlay.rs`): the server's
+//! word goes to its shadow, and what is shown under a change stays.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use my_mail_model::{
-    AccountId, ClaimedAddress, Classification, DeltaCursor, DisplayName, FlagStatus, FolderId,
-    FolderRole, Importance, MAX_RECIPIENTS, Mailbox, MeetingMessage, MessageId, MessagePatch,
-    MessageSummary, Preview, RemoteMessage, SUMMARY_RECIPIENTS, ServerId, Subject, Timestamp,
+    AccountId, CategoryName, ClaimedAddress, Classification, DeltaCursor, DisplayName, FlagStatus,
+    FolderId, FolderRole, Importance, MAX_RECIPIENTS, Mailbox, MeetingMessage, MessageId,
+    MessagePatch, MessageSummary, Preview, RemoteMessage, SUMMARY_RECIPIENTS, ServerId, Subject,
+    Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
 
 use crate::StoreError;
+use crate::actions::value::{Flag, State, Value};
+use crate::actions::{self, overlay};
+use crate::actions::{deletions, snooze};
+use crate::db::Db;
 use crate::folders;
 use crate::missing;
 use crate::sync::{self, Scope, SyncState};
@@ -35,7 +46,8 @@ const TABLE: &str = "messages";
 pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.account_id, m.folder_id, m.server_id, \
      m.conversation_id, m.from_name, m.from_address, m.sender_name, m.sender_address, m.subject, \
      m.preview, m.received_at, m.sent_at, m.is_read, m.is_draft, m.flag, m.importance, \
-     m.has_attachments, m.meeting, m.classification, m.size";
+     m.has_attachments, m.meeting, m.classification, m.size, m.flag_start, m.flag_due, \
+     m.stands_at, m.arrived_at";
 
 /// One change in a page of a folder's message delta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,11 +101,17 @@ pub struct MessagesApplied {
     pub moved_from: Vec<FolderId>,
     /// Updates of messages the account does not hold, which were skipped.
     pub skipped: usize,
+    /// Whether the page was of a full pass, the first load among them: then what is new here may be
+    /// old mail (see [`SyncState::full_pass`]).
+    pub in_full_pass: bool,
     /// Whether the page ended a full pass (see [`SyncState::full_pass`]).
     pub completed_full_pass: bool,
+    /// Whether the page left messages the server has to be asked for
+    /// ([`Work::Ask`](crate::Work::Ask)).
+    pub asks: bool,
 }
 
-fn flag_to_column(flag: FlagStatus) -> i64 {
+pub(crate) fn flag_to_column(flag: FlagStatus) -> i64 {
     match flag {
         FlagStatus::NotFlagged => 0,
         FlagStatus::Flagged => 1,
@@ -101,7 +119,7 @@ fn flag_to_column(flag: FlagStatus) -> i64 {
     }
 }
 
-fn flag_from_column(value: i64) -> Option<FlagStatus> {
+pub(crate) fn flag_from_column(value: i64) -> Option<FlagStatus> {
     Some(match value {
         0 => FlagStatus::NotFlagged,
         1 => FlagStatus::Flagged,
@@ -134,7 +152,7 @@ pub(crate) fn classification_to_column(classification: Classification) -> i64 {
     }
 }
 
-fn classification_from_column(value: i64) -> Option<Classification> {
+pub(crate) fn classification_from_column(value: i64) -> Option<Classification> {
     Some(match value {
         0 => Classification::Focused,
         1 => Classification::Other,
@@ -201,6 +219,10 @@ pub(crate) struct RawRow {
     meeting: Option<i64>,
     classification: i64,
     size: i64,
+    flag_start: Option<i64>,
+    flag_due: Option<i64>,
+    stands_at: Option<i64>,
+    arrived_at: Option<i64>,
 }
 
 impl RawRow {
@@ -228,6 +250,10 @@ impl RawRow {
             meeting: row.get(18)?,
             classification: row.get(19)?,
             size: row.get(20)?,
+            flag_start: row.get(21)?,
+            flag_due: row.get(22)?,
+            stands_at: row.get(23)?,
+            arrived_at: row.get(24)?,
         })
     }
 
@@ -236,6 +262,7 @@ impl RawRow {
         path: &Path,
         to: Vec<Mailbox>,
         to_count: u32,
+        categories: Vec<CategoryName>,
     ) -> Result<MessageSummary, StoreError> {
         let invalid = |column| StoreError::InvalidRow {
             path: path.to_path_buf(),
@@ -270,11 +297,18 @@ impl RawRow {
             to_count,
             subject: Subject::new(&self.subject),
             preview: Preview::new(&self.preview),
-            received_at: Timestamp::from_unix_millis(self.received_at),
+            received_at: Timestamp::from_unix_millis(self.arrived_at.unwrap_or(self.received_at)),
             sent_at: self.sent_at.map(Timestamp::from_unix_millis),
             read: bool_from_column(self.is_read).ok_or_else(|| invalid("is_read"))?,
             draft: bool_from_column(self.is_draft).ok_or_else(|| invalid("is_draft"))?,
             flag: flag_from_column(self.flag).ok_or_else(|| invalid("flag"))?,
+            flag_dates: Flag {
+                status: self.flag,
+                start: self.flag_start,
+                due: self.flag_due,
+            }
+            .dates(),
+            categories,
             importance: importance_from_column(self.importance)
                 .ok_or_else(|| invalid("importance"))?,
             has_attachments: bool_from_column(self.has_attachments)
@@ -289,6 +323,8 @@ impl RawRow {
                 -1 => None,
                 size => Some(u64::try_from(size).map_err(|_| invalid("size"))?),
             },
+            snoozed_until: None,
+            woken_at: self.stands_at.map(Timestamp::from_unix_millis),
         })
     }
 }
@@ -340,7 +376,24 @@ pub(crate) fn summary(
     // A count of rows in one table always fits: SQLite cannot hold 2^32 recipients of a message
     // the store writes at most MAX_RECIPIENTS of; saturating keeps it total anyway.
     let to_count = u32::try_from(to_count).unwrap_or(u32::MAX);
-    raw.into_summary(path, to, to_count).map(Some)
+    let db = Db::new(connection, path);
+    let mut summary = raw.into_summary(path, to, to_count, category_names(db, id.raw())?)?;
+    if summary.woken_at.is_some()
+        && let Some(until) = snooze::time_of(db, id.raw())?
+    {
+        summary.snoozed_until = Some(until);
+        summary.woken_at = None;
+    }
+    Ok(Some(summary))
+}
+
+/// The categories of message `id`.
+fn category_names(db: Db<'_>, id: i64) -> Result<Vec<CategoryName>, StoreError> {
+    let names = overlay::categories(db, id)?;
+    Ok(names
+        .iter()
+        .filter_map(|name| CategoryName::new(name))
+        .collect())
 }
 
 /// The message `server_id` of the account keyed `account` as the server last described it,
@@ -356,7 +409,8 @@ fn stored_remote(
     let raw = connection
         .prepare_cached(&format!(
             "SELECT {SUMMARY_COLUMNS} FROM messages m \
-             WHERE m.account_id = ?1 AND m.server_id = ?2 AND m.folder_id = ?3"
+             WHERE m.account_id = ?1 AND m.server_id = ?2 AND {} = ?3",
+            overlay::SERVER_FOLDER
         ))
         .map_err(sqlite)?
         .query_row(
@@ -368,7 +422,30 @@ fn stored_remote(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let stored = raw.into_summary(path, Vec::new(), 0)?;
+    let db = Db::new(connection, path);
+    let categories = category_names(db, raw.id)?;
+    let shadow = overlay::shadow(db, raw.id)?;
+    let mut stored = raw.into_summary(path, Vec::new(), 0, categories)?;
+    if let Some(shadow) = shadow {
+        // Its last word, without what the user changed since.
+        let State {
+            read,
+            flag,
+            focus,
+            categories,
+            folder: _,
+        } = shadow.state;
+        let invalid = |column| db.invalid("message_shadows", column);
+        stored.read = read;
+        stored.flag = flag.status().ok_or_else(|| invalid("flag"))?;
+        stored.flag_dates = flag.dates();
+        stored.classification =
+            Value::classification(focus).ok_or_else(|| invalid("classification"))?;
+        stored.categories = categories
+            .iter()
+            .filter_map(|name| CategoryName::new(name))
+            .collect();
+    }
     let mut to = Vec::new();
     let mut cc = Vec::new();
     let mut statement = connection
@@ -418,6 +495,8 @@ fn stored_remote(
         read: stored.read,
         draft: stored.draft,
         flag: stored.flag,
+        flag_dates: stored.flag_dates,
+        categories: stored.categories,
         importance: stored.importance,
         has_attachments: stored.has_attachments,
         meeting: stored.meeting,
@@ -435,11 +514,12 @@ pub(crate) fn known(
 ) -> Result<Vec<ServerId>, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let mut statement = connection
-        .prepare_cached(
-            "SELECT 1 FROM messages \
-             WHERE account_id = (SELECT account_id FROM folders WHERE id = ?1) \
-               AND server_id = ?2 AND folder_id = ?1",
-        )
+        .prepare_cached(&format!(
+            "SELECT 1 FROM messages AS m \
+             WHERE m.account_id = (SELECT account_id FROM folders WHERE id = ?1) \
+               AND m.server_id = ?2 AND {} = ?1",
+            overlay::SERVER_FOLDER
+        ))
         .map_err(sqlite)?;
     let mut found = Vec::new();
     for server_id in server_ids {
@@ -453,21 +533,36 @@ pub(crate) fn known(
     Ok(found)
 }
 
-/// Takes `server_id` out of `folder`, if it is there.
+/// The server says that `server_id` left `folder`. Its row goes, unless the user is changing it: then
+/// it stays until the server has said where it is now.
 fn remove(
-    connection: &Connection,
-    path: &Path,
+    db: Db<'_>,
+    account: &str,
     folder: FolderId,
     server_id: &ServerId,
 ) -> Result<Option<MessageId>, StoreError> {
-    let sqlite = |error| StoreError::from_sqlite(path, error);
-    let removed: Option<i64> = connection
-        .prepare_cached("DELETE FROM messages WHERE folder_id = ?1 AND server_id = ?2 RETURNING id")
-        .map_err(sqlite)?
-        .query_row(params![folder.raw(), server_id.as_str()], |row| row.get(0))
-        .optional()
-        .map_err(sqlite)?;
-    Ok(removed.and_then(MessageId::from_raw))
+    let id: Option<i64> = db.first(
+        &format!(
+            "SELECT m.id FROM messages AS m \
+             WHERE m.account_id = ?1 AND m.server_id = ?2 AND {} = ?3",
+            overlay::SERVER_FOLDER
+        ),
+        params![account, server_id.as_str(), folder.raw()],
+        |row| row.get(0),
+    )?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    if overlay::left_its_folder(db, id)? {
+        return Ok(None);
+    }
+    delete(db, id)
+}
+
+/// Deletes the row of message `id`.
+pub(crate) fn delete(db: Db<'_>, id: i64) -> Result<Option<MessageId>, StoreError> {
+    let deleted = db.run("DELETE FROM messages WHERE id = ?1", [id])?;
+    Ok((deleted > 0).then(|| MessageId::from_raw(id)).flatten())
 }
 
 /// Where the message sync of `folder` stands.
@@ -513,7 +608,10 @@ pub(crate) fn apply(
     let folder = folders::require(&transaction, path, folder_id)?;
     let state = sync::begin_page(&transaction, path, Scope::Messages, &folder_id.raw())?;
     let pass = state.pass;
-    let mut applied = MessagesApplied::default();
+    let mut applied = MessagesApplied {
+        in_full_pass: state.state.full_pass,
+        ..MessagesApplied::default()
+    };
     let mut moved_from = BTreeSet::new();
     let account = folder.account.to_string();
     for change in page.changes {
@@ -529,6 +627,7 @@ pub(crate) fn apply(
                             moved_from.insert(from);
                         }
                     }
+                    Written::Deleted => {}
                 }
             }
             MessageChange::Update { server_id, patch } => {
@@ -539,21 +638,31 @@ pub(crate) fn apply(
                 };
                 patch.apply_to(&mut message);
                 let written = upsert(&transaction, path, &account, &folder, &message, pass)?;
-                let (Written::Added(id) | Written::Changed(id, _)) = written;
-                applied.changed.push(id);
+                if let Written::Added(id) | Written::Changed(id, _) = written {
+                    applied.changed.push(id);
+                }
             }
             MessageChange::Missing {
                 server_id,
                 retry_at,
-            } => missing::note(&transaction, path, folder_id, &server_id, retry_at)?,
+            } => {
+                let db = Db::new(&transaction, path);
+                if !deletions::covers(db, &account, server_id.as_str(), folder_id.raw())? {
+                    missing::note(&transaction, path, folder_id, &server_id, retry_at)?;
+                }
+            }
             MessageChange::Remove(server_id) => {
                 missing::forget(&transaction, path, folder_id, &server_id)?;
-                applied
-                    .removed
-                    .extend(remove(&transaction, path, folder_id, &server_id)?);
+                applied.removed.extend(remove(
+                    Db::new(&transaction, path),
+                    &account,
+                    folder_id,
+                    &server_id,
+                )?);
             }
         }
     }
+    let ends_round = page.cursor.is_done();
     applied.completed_full_pass = sync::end_page(
         &transaction,
         path,
@@ -563,24 +672,18 @@ pub(crate) fn apply(
         page.cursor,
         now,
     )?;
-    if applied.completed_full_pass {
-        // M4: a message with a local change still queued for the server is kept here (see
-        // `sync.rs`); before M4 nothing is ever queued.
-        let mut statement = transaction
-            .prepare_cached(
-                "DELETE FROM messages WHERE folder_id = ?1 AND sync_mark < ?2 RETURNING id",
-            )
-            .map_err(sqlite)?;
-        let unseen = statement
-            .query_map(params![folder_id.raw(), pass], |row| row.get::<_, i64>(0))
-            .map_err(sqlite)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite)?;
-        drop(statement);
-        applied
-            .removed
-            .extend(unseen.into_iter().filter_map(MessageId::from_raw));
+    let db = Db::new(&transaction, path);
+    if ends_round {
+        overlay::round_ended(db, folder_id.raw())?;
     }
+    if applied.completed_full_pass {
+        applied.removed.extend(end_full_pass(db, folder_id, pass)?);
+    }
+    applied.asks = db.exists(
+        "SELECT 1 FROM message_shadows INDEXED BY message_shadows_unsure \
+         WHERE unsure = 1 AND retry_at IS NULL",
+        [],
+    )?;
     moved_from.remove(&folder_id);
     applied.moved_from = moved_from.into_iter().collect();
     transaction.commit().map_err(sqlite)?;
@@ -596,15 +699,117 @@ pub(crate) fn apply(
     Ok(applied)
 }
 
+/// A full pass of `folder` ended: what it did not see is not there any more. A message the user is
+/// changing is asked for; the others go, and are answered.
+fn end_full_pass(db: Db<'_>, folder: FolderId, pass: i64) -> Result<Vec<MessageId>, StoreError> {
+    db.run(
+        "UPDATE message_shadows SET folder_id = NULL, unsure = 1 WHERE folder_id = ?1 \
+         AND message_id IN (SELECT id FROM messages WHERE sync_mark < ?2)",
+        params![folder.raw(), pass],
+    )?;
+    let unseen = db.all(
+        "DELETE FROM messages WHERE folder_id = ?1 AND sync_mark < ?2 \
+         AND id NOT IN (SELECT message_id FROM message_shadows) RETURNING id",
+        params![folder.raw(), pass],
+        |row| row.get::<_, i64>(0),
+    )?;
+    // What came in while the folder was read is read; from here on, new mail is new.
+    db.run(
+        "DELETE FROM read_marks WHERE folder_id = ?1",
+        [folder.raw()],
+    )?;
+    Ok(unseen.into_iter().filter_map(MessageId::from_raw).collect())
+}
+
 /// What an upsert did.
-enum Written {
+pub(crate) enum Written {
     Added(MessageId),
     /// Written over an existing row, which was in the given other folder before.
     Changed(MessageId, Option<FolderId>),
+    /// Not written: the user deleted the message for good, and the server will hear of it.
+    Deleted,
 }
 
-/// Writes `message` into `folder` of the account keyed `account`, as of full pass `pass`.
-fn upsert(
+/// What of `message`, which the server has in `folder`, the user can change.
+pub(crate) fn state_of(message: &RemoteMessage, folder: Option<FolderId>) -> State {
+    State {
+        folder: folder.map(FolderId::raw),
+        read: message.read,
+        flag: Flag::new(message.flag, message.flag_dates),
+        focus: classification_to_column(message.classification),
+        categories: message
+            .categories
+            .iter()
+            .map(|name| name.as_str().to_owned())
+            .collect(),
+    }
+}
+
+/// Brings the key message `id` has in "From" order up to date after it moved to another folder.
+pub(crate) fn write_correspondent(db: Db<'_>, id: i64) -> Result<(), StoreError> {
+    let row = db.first(
+        "SELECT f.role, m.from_name, m.from_address, m.sender_name, m.sender_address \
+         FROM messages AS m JOIN folders AS f ON f.id = m.folder_id WHERE m.id = ?1",
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?),
+            ))
+        },
+    )?;
+    let Some((role, from, sender)) = row else {
+        return Ok(());
+    };
+    let mailbox = |(name, address): (Option<String>, Option<String>)| {
+        Some(Mailbox {
+            name: DisplayName::new(&name?),
+            address: ClaimedAddress::new(&address?),
+        })
+    };
+    let shown = if folders::shows_recipients(&role) {
+        let first = db.first(
+            "SELECT name, address FROM recipients WHERE message_id = ?1 AND kind = 0 \
+             ORDER BY position LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        first.and_then(mailbox)
+    } else {
+        mailbox(from).or_else(|| mailbox(sender))
+    };
+    db.run(
+        "UPDATE messages SET correspondent_key = ?2 WHERE id = ?1",
+        params![
+            id,
+            shown.as_ref().map(Mailbox::sort_key).unwrap_or_default()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Writes a message over its row; the values of [`INSERT_ROW`] in the same order.
+const UPDATE_ROW: &str = "UPDATE messages SET folder_id = ?2, conversation_id = ?4, from_name = ?5, \
+     from_address = ?6, sender_name = ?7, sender_address = ?8, subject = ?9, \
+     preview = ?10, correspondent_key = ?11, subject_key = ?12, \
+     received_at = coalesce(stands_at, ?13), \
+     arrived_at = CASE WHEN stands_at IS NULL THEN NULL ELSE ?13 END, \
+     sent_at = ?14, is_read = ?15, is_draft = ?16, flag = ?17, importance = ?18, \
+     has_attachments = ?19, meeting = ?20, classification = ?21, size = ?22, \
+     sync_mark = ?23, flag_start = ?24, flag_due = ?25 WHERE account_id = ?1 AND server_id = ?3";
+
+const INSERT_ROW: &str = "INSERT INTO messages (account_id, folder_id, server_id, conversation_id, \
+     from_name, from_address, sender_name, sender_address, subject, preview, \
+     correspondent_key, subject_key, received_at, sent_at, is_read, is_draft, flag, \
+     importance, has_attachments, meeting, classification, size, sync_mark, \
+     flag_start, flag_due) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) RETURNING id";
+
+/// Writes `message` into `folder` of the account keyed `account`, as of full pass `pass`: the
+/// server has it there.
+pub(crate) fn upsert(
     connection: &Connection,
     path: &Path,
     account: &str,
@@ -618,16 +823,27 @@ fn upsert(
         table: TABLE,
         column: "id",
     };
-    let existing: Option<(i64, i64)> = connection
-        .prepare_cached(
-            "SELECT id, folder_id FROM messages WHERE account_id = ?1 AND server_id = ?2",
-        )
-        .map_err(sqlite)?
-        .query_row(params![account, message.server_id.as_str()], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()
-        .map_err(sqlite)?;
+    let db = Db::new(connection, path);
+    let existing: Option<(i64, i64)> = db.first(
+        "SELECT id, folder_id FROM messages WHERE account_id = ?1 AND server_id = ?2",
+        params![account, message.server_id.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let state = state_of(message, Some(folder.id));
+    let shown = match existing {
+        Some((id, _)) => overlay::heard(db, id, &state)?,
+        None if deletions::covers_or_ends(
+            db,
+            account,
+            message.server_id.as_str(),
+            folder.id.raw(),
+        )? =>
+        {
+            return Ok(Written::Deleted);
+        }
+        None => state,
+    };
+    let shown_in = shown.folder.unwrap_or(folder.id.raw());
     let (from_name, from_address) = mailbox_columns(message.from.as_ref());
     let (sender_name, sender_address) = mailbox_columns(message.sender.as_ref());
     // Sizes beyond i64::MAX bytes do not exist; clamping keeps the column's range.
@@ -636,7 +852,7 @@ fn upsert(
         .map_or(-1, |size| i64::try_from(size).unwrap_or(i64::MAX));
     let values = params![
         account,
-        folder.id.raw(),
+        shown_in,
         message.server_id.as_str(),
         message
             .conversation
@@ -652,28 +868,21 @@ fn upsert(
         message.subject.sort_key(),
         message.received_at.unix_millis(),
         message.sent_at.map(Timestamp::unix_millis),
-        i64::from(message.read),
+        i64::from(shown.read),
         i64::from(message.draft),
-        flag_to_column(message.flag),
+        shown.flag.status,
         importance_to_column(message.importance),
         i64::from(message.has_attachments),
         message.meeting.map(meeting_to_column),
-        classification_to_column(message.classification),
+        shown.focus,
         size,
         pass,
+        shown.flag.start,
+        shown.flag.due,
     ];
     let written = if let Some((id, old_folder)) = existing {
-        // M4: a field with a local change still queued for the server keeps the local value
-        // here (see `sync.rs`); before M4 nothing is ever queued.
         connection
-            .prepare_cached(
-                "UPDATE messages SET folder_id = ?2, conversation_id = ?4, from_name = ?5, \
-                 from_address = ?6, sender_name = ?7, sender_address = ?8, subject = ?9, \
-                 preview = ?10, correspondent_key = ?11, subject_key = ?12, received_at = ?13, \
-                 sent_at = ?14, is_read = ?15, is_draft = ?16, flag = ?17, importance = ?18, \
-                 has_attachments = ?19, meeting = ?20, classification = ?21, size = ?22, \
-                 sync_mark = ?23 WHERE account_id = ?1 AND server_id = ?3",
-            )
+            .prepare_cached(UPDATE_ROW)
             .map_err(sqlite)?
             .execute(values)
             .map_err(sqlite)?;
@@ -683,30 +892,57 @@ fn upsert(
             .execute([id])
             .map_err(sqlite)?;
         let id = MessageId::from_raw(id).ok_or_else(invalid_id)?;
-        let moved = (old_folder != folder.id.raw())
+        let moved = (old_folder != shown_in)
             .then(|| FolderId::from_raw(old_folder))
             .flatten();
         Written::Changed(id, moved)
     } else {
         let id: i64 = connection
-            .prepare_cached(
-                "INSERT INTO messages (account_id, folder_id, server_id, conversation_id, \
-                 from_name, from_address, sender_name, sender_address, subject, preview, \
-                 correspondent_key, subject_key, received_at, sent_at, is_read, is_draft, flag, \
-                 importance, has_attachments, meeting, classification, size, sync_mark) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                 ?17, ?18, ?19, ?20, ?21, ?22, ?23) RETURNING id",
-            )
+            .prepare_cached(INSERT_ROW)
             .map_err(sqlite)?
             .query_row(values, |row| row.get(0))
             .map_err(sqlite)?;
         Written::Added(MessageId::from_raw(id).ok_or_else(invalid_id)?)
     };
-    let id = match written {
-        Written::Added(id) | Written::Changed(id, _) => id,
+    let (id, new) = match written {
+        Written::Added(id) => (id, true),
+        Written::Changed(id, _) => (id, false),
+        Written::Deleted => return Ok(written),
     };
     write_recipients(connection, path, id, message)?;
+    write_around(db, account, folder, message, (id, new), &shown)?;
     Ok(written)
+}
+
+/// The rest of what goes with message `id`, which has just been written (`new`: for the first time) and is
+/// shown as `shown`.
+fn write_around(
+    db: Db<'_>,
+    account: &str,
+    folder: &my_mail_model::Folder,
+    message: &RemoteMessage,
+    (id, new): (MessageId, bool),
+    shown: &State,
+) -> Result<(), StoreError> {
+    if (new && !shown.categories.is_empty())
+        || (!new && overlay::categories(db, id.raw())? != shown.categories)
+    {
+        overlay::write_categories(db, id.raw(), &shown.categories)?;
+    }
+    if shown
+        .folder
+        .is_some_and(|shown_in| shown_in != folder.id.raw())
+    {
+        write_correspondent(db, id.raw())?;
+    }
+    if new {
+        snooze::came_in(db, account, message.server_id.as_str(), id.raw())?;
+        actions::mark_read_if_asked(db, id.raw(), folder.id.raw(), message)?;
+    } else {
+        overlay::placed(db, id.raw())?;
+        overlay::settle(db, id.raw())?;
+    }
+    Ok(())
 }
 
 /// Writes the To and Cc lines of `message` as the recipients of `id` (at most
@@ -808,7 +1044,8 @@ mod tests {
                         RawRow::read,
                     )
                     .unwrap();
-                raw.into_summary(path(), Vec::new(), 0).map(|_| ())
+                raw.into_summary(path(), Vec::new(), 0, Vec::new())
+                    .map(|_| ())
             } else {
                 summary(&connection, path(), id).map(|_| ())
             };

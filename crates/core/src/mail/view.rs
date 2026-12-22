@@ -11,6 +11,8 @@ use my_mail_model::{
 use my_mail_store::{ConversationWindow, FavouriteCounts, PaneRow, Window, WindowStart};
 use my_mail_sync::SyncStatus;
 
+use super::actions::{ActionCommand, ActionEvent};
+
 /// The interface's name for a list it opened. It picks a new number for every
 /// [`MailCommand::OpenList`], so an answer for a list it has left is told apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -84,6 +86,19 @@ pub enum MailCommand {
         /// In the favourites, or not.
         favourite: bool,
     },
+    /// Which accounts sort their mail into Focused and Other. Answered with
+    /// [`MailEvent::Focused`].
+    QueryFocused,
+    /// Sort an account's mail into Focused and Other, or show it together. Kept between runs.
+    /// Answered with [`MailEvent::Focused`]; ignored when the account is gone.
+    SetFocused {
+        /// The account.
+        account: AccountId,
+        /// Sort it.
+        on: bool,
+    },
+    /// Something the user does to mail.
+    Do(ActionCommand),
     /// Check every account for new mail now.
     Refresh,
 }
@@ -116,8 +131,12 @@ pub enum MailEvent {
     Window(WindowAnswer),
     /// The messages of a conversation that were asked for.
     Conversation(ConversationAnswer),
+    /// What came of what the user did.
+    Did(ActionEvent),
     /// How an account's sync stands changed.
     Sync(AccountSync),
+    /// Which accounts sort their mail into Focused and Other, in the accounts' order.
+    Focused(Vec<(AccountId, bool)>),
 }
 
 impl MailEvent {
@@ -131,7 +150,9 @@ impl MailEvent {
             Self::ListClosed { .. } => "Mail::ListClosed",
             Self::Window(_) => "Mail::Window",
             Self::Conversation(_) => "Mail::Conversation",
+            Self::Did(event) => event.kind(),
             Self::Sync(_) => "Mail::Sync",
+            Self::Focused(_) => "Mail::Focused",
         }
     }
 }
@@ -149,6 +170,10 @@ pub struct AccountFolders {
     pub collapsed: bool,
     /// What the account's row shows when it is collapsed: the unread messages of its Inbox.
     pub collapsed_unread: u32,
+    /// The folder its snoozed messages wait in, once there is one.
+    pub snoozed: Option<FolderId>,
+    /// The folders messages were last moved to, the latest first.
+    pub recent: Vec<FolderId>,
 }
 
 /// One folder of the folder pane.

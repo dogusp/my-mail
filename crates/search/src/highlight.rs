@@ -158,6 +158,12 @@ impl Highlighter {
         found
     }
 
+    /// Whether anything is looked for in this part of a message: without it, its text need not be read.
+    #[must_use]
+    pub fn looks_in(&self, field: Field) -> bool {
+        !self.anywhere.is_empty() || self.fields.iter().any(|(of, _)| *of == field)
+    }
+
     /// Where the query matches in a text of a message, in bytes, in order; matches that touch or
     /// overlap are one.
     #[must_use]
@@ -316,6 +322,14 @@ mod tests {
             out.insert(found.start, '[');
         }
         out
+    }
+
+    #[test]
+    fn a_query_says_where_it_looks() {
+        assert!(highlighter("budget").looks_in(Field::Body));
+        assert!(!highlighter("from:nadia is:unread -budget").looks_in(Field::Body));
+        assert!(highlighter("from:nadia").looks_in(Field::From));
+        assert!(!highlighter("").looks_in(Field::Subject));
     }
 
     #[test]

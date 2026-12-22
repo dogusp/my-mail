@@ -10,6 +10,10 @@ publish.workspace = true
 
 [dependencies]
 my-mail-model.workspace = true
+# The text of a body, for the index and for the part of it a result shows.
+my-mail-sanitize.workspace = true
+# The full-text index in the same database, and the queries on it.
+my-mail-search.workspace = true
 # SQLite, built from the bundled amalgamation so every Linux gets the same, current version (STRICT
 # tables, FTS5 later) whatever the distribution ships. `cache` keeps prepared statements.
 rusqlite = { workspace = true, features = ["bundled", "cache"] }
@@ -18,9 +22,15 @@ libc.workspace = true
 # The effective user id, to check who owns the database's directory: a safe wrapper over the
 # system call (the workspace forbids `unsafe`). Already in the dependency tree through tempfile.
 rustix = { workspace = true, features = ["process"] }
+# How a change to a message, and what a step was, are written in their columns.
+serde.workspace = true
+serde_json.workspace = true
+# The names of the files that hold bodies and inline pictures: the hash of what is in them.
+sha2.workspace = true
 thiserror.workspace = true
-# Only the channels between async callers and the store's own thread; the store runs no tasks.
-tokio = { workspace = true, features = ["sync"] }
+# The channels between async callers and the store's own thread, and the blocking pool that reads and
+# writes the files of bodies; the store runs no tasks.
+tokio = { workspace = true, features = ["sync", "rt"] }
 tracing.workspace = true
 
 [lints]
@@ -35,4 +45,12 @@ tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros
 # timed with the standard library, so it needs no benchmark framework.
 [[bench]]
 name = "list"
+harness = false
+
+[[bench]]
+name = "actions"
+harness = false
+
+[[bench]]
+name = "search"
 harness = false

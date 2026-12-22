@@ -11,7 +11,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::accounts::{self, AccountsConfig};
-use crate::appearance::{self, Appearance, AppearanceReader, AppearanceSource, Publisher};
+use crate::app::{self, AppConfig, Application};
+use crate::appearance::{self, Appearance, AppearanceReader, AppearanceSource, Look, Publisher};
 use crate::command::CommandSender;
 use crate::driver::{self, AccountsLink, Handler, MailCore};
 use crate::event::{EventSink, Events};
@@ -39,8 +40,8 @@ pub struct CoreConfig {
     /// How long after the first termination signal the application may take to start shutting
     /// the core down before the process is ended. Longer than zero.
     pub quit_grace: Duration,
-    /// The user's theme choice; it overrides the desktop's light/dark preference.
-    pub theme: ThemePreference,
+    /// The theme of this run (`--theme`); it overrides the setting. `None` follows the setting.
+    pub theme: Option<ThemePreference>,
     /// Where the desktop's appearance preferences are read.
     pub appearance: AppearanceSource,
     /// How long [`Core::start`] waits for the desktop's appearance before going on with the
@@ -51,6 +52,9 @@ pub struct CoreConfig {
     /// list is empty and account commands are ignored), as the tests of other parts do. The
     /// application uses [`AccountsConfig::system`].
     pub accounts: Option<AccountsConfig>,
+    /// How the application was started and where it remembers its runs; the application passes
+    /// [`AppConfig::system`](crate::AppConfig::system).
+    pub application: AppConfig,
     /// The directory the settings are kept in; the application passes
     /// [`default_settings_directory`](crate::default_settings_directory). `None` keeps them only
     /// until the core stops.
@@ -67,12 +71,13 @@ impl Default for CoreConfig {
             // `shutdown_timeout`; ten seconds is far more than a working application needs and
             // far less than the 90 seconds a session waits before it kills.
             quit_grace: Duration::from_secs(10),
-            theme: ThemePreference::System,
+            theme: None,
             appearance: AppearanceSource::None,
             // A running portal answers in a few milliseconds; this only bounds a hung one, and
             // keeps the window's first frame from waiting for it noticeably.
             appearance_wait: Duration::from_millis(300),
             accounts: None,
+            application: AppConfig::default(),
             settings: None,
         }
     }
@@ -136,6 +141,8 @@ impl Core {
     ///   left);
     /// - [`CoreError::Signals`] when `handle_signals` is set and the handlers cannot be installed
     ///   (or another core of the process has them);
+    /// - [`CoreError::HandedOver`] when my-mail runs already and took over what this start was asked to
+    ///   open, and [`CoreError::NotAnswering`] when that one does not answer;
     /// - [`CoreError::Accounts`] when `accounts` is set and the mail database cannot be opened.
     ///
     /// With `accounts`, the second event is the [`Event::Accounts`](crate::Event::Accounts) list,
@@ -144,32 +151,64 @@ impl Core {
     pub fn start(mut config: CoreConfig) -> Result<(Self, Events), CoreError> {
         let (settings, keep) = Keeper::open(config.settings.take().as_deref());
         let current = settings.current();
-        let (mut core, events) = Self::start_inner(config, |runtime, accounts, events| {
-            let handler = match accounts {
-                None => MailCore::default(),
-                Some(accounts) => {
-                    let status = StatusCell::default();
-                    let opened = on_runtime(
-                        runtime,
-                        accounts::open(accounts, events.clone(), status.clone()),
-                    )
-                    .map_err(CoreError::Accounts)?;
-                    MailCore::with_accounts(
-                        status,
-                        AccountsLink {
-                            inputs: opened.inputs,
-                            initial: opened.initial,
-                            run: Some(opened.run),
-                            mail: opened.mail,
-                        },
-                    )
+        let followed = settings.follow();
+        let application = std::mem::take(&mut config.application);
+        let appearance = app::LateAppearance::default();
+        let late = Arc::clone(&appearance);
+        let (mut core, events) =
+            Self::start_inner(config, followed, |runtime, accounts, events| {
+                // Before anything of the user's is opened: another my-mail may have it.
+                let application = on_runtime(runtime, Application::claim(application))?;
+                let status = StatusCell::default();
+                let portal = accounts.as_ref().map(|accounts| accounts.portal.clone());
+                // This waits for a run that is just ending, and so for its database.
+                let (app, hub) = on_runtime(
+                    runtime,
+                    application.open(
+                        portal.unwrap_or_default(),
+                        settings.follow(),
+                        status.clone(),
+                        late,
+                        events.clone(),
+                    ),
+                );
+                let handler = match accounts {
+                    None => MailCore::with_status(status),
+                    Some(accounts) => {
+                        let portal = accounts.portal.clone();
+                        let opened = on_runtime(
+                            runtime,
+                            accounts::open(
+                                accounts,
+                                settings.follow(),
+                                events.clone(),
+                                status.clone(),
+                            ),
+                        )
+                        .map_err(CoreError::Accounts)?;
+                        MailCore::with_accounts(
+                            status,
+                            AccountsLink {
+                                inputs: opened.inputs,
+                                initial: opened.initial,
+                                run: Some(opened.run),
+                                mail: opened.mail,
+                                reading: opened.reading,
+                                writing: opened.writing,
+                                daily: opened.daily,
+                                search: opened.search,
+                            },
+                        )
+                        .with_portal(portal)
+                    }
+                };
+                if let Some(keep) = keep {
+                    runtime.spawn(keep);
                 }
-            };
-            if let Some(keep) = keep {
-                runtime.spawn(keep);
-            }
-            Ok(handler.with_settings(settings))
-        })?;
+                Ok(handler.with_settings(settings).with_app(app, hub))
+            })?;
+        // The only one that sets it.
+        let _ = appearance.set(core.appearance());
         core.settings = current;
         Ok((core, events))
     }
@@ -187,12 +226,13 @@ impl Core {
         config: CoreConfig,
         handler: H,
     ) -> Result<(Self, Events), CoreError> {
-        Self::start_inner(config, |_, _, _| Ok(handler))
+        Self::start_inner(config, Keeper::default().follow(), |_, _, _| Ok(handler))
     }
 
     /// Starts a core whose handler `make` builds on the core's runtime, with its event sink.
     pub(crate) fn start_inner<H: Handler>(
         mut config: CoreConfig,
+        settings: watch::Receiver<Settings>,
         make: impl FnOnce(&Runtime, Option<AccountsConfig>, &EventSink) -> Result<H, CoreError>,
     ) -> Result<(Self, Events), CoreError> {
         config.validate()?;
@@ -229,7 +269,7 @@ impl Core {
 
         let reader = start_appearance(
             &runtime,
-            config.theme,
+            (config.theme, settings),
             config.appearance,
             config.appearance_wait,
             &events,
@@ -360,16 +400,19 @@ fn discard(runtime: Runtime) {
 /// Starts reading the desktop's appearance and waits briefly for the first reading.
 fn start_appearance(
     runtime: &Runtime,
-    theme: ThemePreference,
+    (theme, settings): (Option<ThemePreference>, watch::Receiver<Settings>),
     source: AppearanceSource,
     wait: Duration,
     events: &EventSink,
 ) -> AppearanceReader {
-    let initial = Appearance::resolve(theme, appearance::SystemAppearance::default());
+    let initial = Appearance::resolve(
+        Look::of(theme, &settings.borrow()),
+        appearance::SystemAppearance::default(),
+    );
     let (current, reader) = watch::channel(initial);
     let (first_tx, first_rx) = oneshot::channel();
     let waits = source != AppearanceSource::None;
-    let publisher = Publisher::new(theme, Arc::new(current), events.clone(), first_tx);
+    let publisher = Publisher::new(theme, settings, Arc::new(current), events.clone(), first_tx);
     runtime.spawn(appearance::watch(source, publisher));
     // Blocking is impossible inside another runtime; the first reading then arrives as an event.
     if waits && !wait.is_zero() && Handle::try_current().is_err() {

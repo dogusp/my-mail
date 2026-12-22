@@ -614,6 +614,7 @@ async fn an_update_neither_moves_a_message_nor_makes_one() {
     let applied = store.apply_message_page(inbox, page).await.unwrap();
     let nothing = my_mail_store::MessagesApplied {
         skipped: 2,
+        in_full_pass: true,
         completed_full_pass: true,
         ..Default::default()
     };

@@ -1,0 +1,599 @@
+use my_mail_model::{DeltaCursor, FolderRole, NewAccount, RemoteMessage};
+use tempfile::TempDir;
+
+use super::*;
+use crate::testing::{person, remote_folder, remote_message};
+use crate::{FolderChange, FolderPage, MessageChange, MessagePage};
+
+async fn store() -> (TempDir, Store) {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("data")).await.unwrap();
+    (root, store)
+}
+
+async fn account(store: &Store, number: u8) -> AccountId {
+    let new = NewAccount {
+        identity: my_mail_model::IdentityKey {
+            tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
+            object_id: my_mail_model::ObjectId::from_bytes([number; 16]).unwrap(),
+        },
+        address: format!("user{number}@example.com").parse().unwrap(),
+        display_name: DisplayName::new("User"),
+        registration: my_mail_model::AppRegistration::MyMail,
+    };
+    store.add_account(new).await.unwrap().id
+}
+
+fn new(account: AccountId, key: &str) -> NewDraft {
+    NewDraft {
+        account,
+        key: key.to_owned(),
+        fields: "{}".to_owned(),
+        body: "<p>Hello</p>".to_owned(),
+        server: None,
+    }
+}
+
+fn server(id: &str) -> ServerCopy {
+    ServerCopy {
+        id: id.parse().unwrap(),
+        seen_at: Some(Timestamp::from_unix_millis(5)),
+        seen: Some([7; 32]),
+    }
+}
+
+fn file(name: &str) -> NewDraftFile {
+    NewDraftFile {
+        name: SafeFileName::new(name),
+        media_type: "text/plain".to_owned(),
+        size: 4,
+        content_id: None,
+        copy: None,
+        server_id: None,
+        origin: None,
+    }
+}
+
+fn copied(store: &Store, text: &str) -> Copied {
+    store
+        .copy_for_draft(&mut text.as_bytes(), 100, &|| true)
+        .unwrap()
+}
+
+fn copies_on_disk(store: &Store) -> usize {
+    let directory = store.path().parent().unwrap().join("drafts");
+    std::fs::read_dir(directory).map_or(0, Iterator::count)
+}
+
+fn queued(state: &str) -> OutboxRow {
+    OutboxRow {
+        state: state.to_owned(),
+        attempts: 2,
+        counted: 1,
+        uploads_pending: true,
+        queued_at: Timestamp::from_unix_millis(9),
+    }
+}
+
+#[tokio::test]
+async fn a_draft_counts_its_changes_and_what_the_server_has() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let (row, body) = store.whole_draft(id).await.unwrap().unwrap();
+    assert_eq!((row.revision, row.saved_revision), (1, 0));
+    assert_eq!(
+        (body.as_str(), row.server, row.asked),
+        ("<p>Hello</p>", None, false)
+    );
+
+    let written = store.write_draft(id, "{\"a\":1}".into(), Some("<p>Two</p>".into()));
+    assert_eq!(written.await.unwrap(), Some(2));
+    // Only the fields: the text stays.
+    let written = store.write_draft(id, "{\"a\":2}".into(), None);
+    assert_eq!(written.await.unwrap(), Some(3));
+    store.draft_asked(id).await.unwrap();
+    // The server has the second; the third was written meanwhile.
+    store.draft_saved(id, server("s"), Some(2)).await.unwrap();
+    let (row, body) = store.whole_draft(id).await.unwrap().unwrap();
+    assert_eq!(
+        (row.fields.as_str(), body.as_str()),
+        ("{\"a\":2}", "<p>Two</p>")
+    );
+    assert_eq!((row.revision, row.saved_revision), (3, 2));
+    assert_eq!(row.server, Some(server("s")));
+    assert!(row.asked && row.saved_at.is_some());
+    // Looking at the server's copy saves nothing.
+    store.draft_saved(id, server("s"), None).await.unwrap();
+    assert_eq!(store.draft(id).await.unwrap().unwrap().saved_revision, 2);
+    assert!(store.renew_draft(id).await.unwrap());
+    assert_eq!(store.draft(id).await.unwrap().unwrap().revision, 4);
+
+    let found = store.draft_of_message(account, "s".parse().unwrap()).await;
+    assert_eq!(found.unwrap(), Some(id));
+    store.delete_draft(id).await.unwrap();
+    assert_eq!(store.whole_draft(id).await.unwrap(), None);
+    assert_eq!(
+        store.write_draft(id, String::new(), None).await.unwrap(),
+        None
+    );
+    assert!(!store.renew_draft(id).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_draft_from_the_server_is_saved_already() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let mut from_server = new(account, "k");
+    from_server.server = Some(server("s"));
+    let id = store.add_draft(from_server).await.unwrap();
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!((row.revision, row.saved_revision), (1, 1));
+    assert_eq!(row.server, Some(server("s")));
+}
+
+#[tokio::test]
+async fn nothing_is_kept_for_an_account_that_is_not_there() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    store.add_draft_file(id, file("a")).await.unwrap().unwrap();
+    store.write_outbox(id, queued("queued")).await.unwrap();
+    store.remove_account(account).await.unwrap();
+    assert_eq!(store.drafts().await.unwrap(), []);
+    assert!(matches!(
+        store.add_draft(new(account, "k")).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.part_draft(id, account, "l".into()).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(!store.write_outbox(id, queued("queued")).await.unwrap());
+    let choice = SignatureChoice {
+        account,
+        for_new: None,
+        for_answers: None,
+    };
+    assert!(matches!(
+        store.choose_signatures(choice).await,
+        Err(StoreError::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_file_is_kept_until_neither_side_needs_it() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let mut plan = file("plan.txt");
+    plan.copy = Some(copied(&store, "plan"));
+    let plan = store.add_draft_file(id, plan).await.unwrap().unwrap();
+    let row = store.draft(id).await.unwrap().unwrap();
+    let stored = row.files[0].stored.clone().unwrap();
+    let mut text = String::new();
+    store
+        .open_draft_file(&stored)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "plan");
+
+    // Sent, and then taken out: the server's has to go first.
+    store.draft_file_asked(plan).await.unwrap();
+    store.drop_draft_file(plan).await.unwrap();
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert!(row.files[0].dropped && row.files[0].asked);
+    assert_eq!((&row.files[0].stored, copies_on_disk(&store)), (&None, 0));
+    store.delete_draft_file(plan).await.unwrap();
+    assert_eq!(store.draft(id).await.unwrap().unwrap().files, []);
+
+    // Never sent: gone at once.
+    let mut other = file("b");
+    other.copy = Some(copied(&store, "b"));
+    let other = store.add_draft_file(id, other).await.unwrap().unwrap();
+    store.drop_draft_file(other).await.unwrap();
+    assert_eq!(store.draft(id).await.unwrap().unwrap().files, []);
+    assert_eq!(copies_on_disk(&store), 0);
+
+    // With its draft.
+    let mut third = file("c");
+    third.copy = Some(copied(&store, "c"));
+    store.add_draft_file(id, third).await.unwrap().unwrap();
+    store.delete_draft(id).await.unwrap();
+    assert_eq!(copies_on_disk(&store), 0);
+    // A copy for a draft that is gone goes too.
+    let mut late = file("d");
+    late.copy = Some(copied(&store, "d"));
+    assert_eq!(store.add_draft_file(id, late).await.unwrap(), None);
+    assert_eq!(copies_on_disk(&store), 0);
+}
+
+#[tokio::test]
+async fn a_file_is_filled_once() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let mut logo = file("logo.png");
+    logo.origin = Some(Origin {
+        account,
+        message: "m".parse().unwrap(),
+        attachment: "a".parse().unwrap(),
+    });
+    let logo = store.add_draft_file(id, logo).await.unwrap().unwrap();
+    assert!(
+        store
+            .fill_draft_file(logo, copied(&store, "logo!"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .fill_draft_file(logo, copied(&store, "again"))
+            .await
+            .unwrap()
+    );
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!((row.files[0].size, copies_on_disk(&store)), (5, 1));
+    assert_eq!(
+        row.files[0].origin.as_ref().unwrap().attachment.as_str(),
+        "a"
+    );
+}
+
+#[tokio::test]
+async fn parting_from_the_server_keeps_the_way_to_its_files() {
+    let (_root, store) = store().await;
+    let first = account(&store, 1).await;
+    let second = account(&store, 2).await;
+    let id = store.add_draft(new(first, "k")).await.unwrap();
+    store.draft_saved(id, server("old"), Some(1)).await.unwrap();
+    let mut here = file("here");
+    here.copy = Some(copied(&store, "here"));
+    here.server_id = Some("h".parse().unwrap());
+    store.add_draft_file(id, here).await.unwrap();
+    let mut there = file("there");
+    there.server_id = Some("t".parse().unwrap());
+    store.add_draft_file(id, there).await.unwrap();
+    let mut gone = file("gone");
+    gone.server_id = Some("g".parse().unwrap());
+    let gone = store.add_draft_file(id, gone).await.unwrap().unwrap();
+    store.drop_draft_file(gone).await.unwrap();
+
+    store.part_draft(id, second, "new".into()).await.unwrap();
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!((row.account, row.key.as_str()), (second, "new"));
+    assert_eq!(
+        (row.server, row.saved_revision, row.asked),
+        (None, 0, false)
+    );
+    assert_eq!(row.files.len(), 2, "what was taken out stays out");
+    assert!(
+        row.files
+            .iter()
+            .all(|file| file.server_id.is_none() && !file.asked)
+    );
+    assert_eq!(row.files[0].origin, None);
+    let origin = row.files[1].origin.as_ref().unwrap();
+    assert_eq!(
+        (origin.message.as_str(), origin.attachment.as_str()),
+        ("old", "t")
+    );
+    assert_eq!(origin.account, first, "the draft is another account's now");
+    // Again, before it was fetched: the way stays.
+    store.part_draft(id, second, "newer".into()).await.unwrap();
+    let again = store.draft(id).await.unwrap().unwrap();
+    assert_eq!(again.files[1].origin, row.files[1].origin);
+}
+
+#[tokio::test]
+async fn a_draft_that_moves_leaves_its_old_copy_to_be_thrown_away() {
+    let (_root, store) = store().await;
+    let first = account(&store, 1).await;
+    let second = account(&store, 2).await;
+    let id = store.add_draft(new(first, "k")).await.unwrap();
+    assert_eq!(
+        store.move_draft(id, second, "k2".into()).await.unwrap(),
+        None
+    );
+    store.draft_saved(id, server("old"), Some(1)).await.unwrap();
+    let left = store
+        .move_draft(id, first, "k3".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let moved = store.draft(id).await.unwrap().unwrap();
+    assert_eq!(
+        (moved.account, moved.key.as_str(), moved.server),
+        (first, "k3", None)
+    );
+    let left = store.draft(left).await.unwrap().unwrap();
+    assert_eq!(
+        (left.account, left.key.as_str(), left.dropped),
+        (second, "k2", true)
+    );
+    assert_eq!(left.server.unwrap().id.as_str(), "old");
+    // A creation without an answer is looked for by its key.
+    store.draft_asked(id).await.unwrap();
+    let left = store
+        .move_draft(id, second, "k4".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.draft(left).await.unwrap().unwrap().asked);
+    // To an account that is gone it does not go.
+    assert!(
+        store
+            .move_draft(id, AccountId::random(), "k5".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(store.draft(id).await.unwrap().unwrap().account, second);
+}
+
+#[tokio::test]
+async fn an_upload_to_a_parted_draft_is_not_taken_for_one_to_the_new() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let there = store.add_draft_file(id, file("a")).await.unwrap().unwrap();
+    let (old, attachment) = ("old".parse().unwrap(), "x".parse::<ServerId>().unwrap());
+    let server_id = async || {
+        store.draft(id).await.unwrap().unwrap().files[0]
+            .server_id
+            .clone()
+    };
+    // Not written down yet: found while the draft is made.
+    store
+        .draft_file_saved(there, Some(attachment.clone()), None)
+        .await
+        .unwrap();
+    assert_eq!(server_id().await.as_ref(), Some(&attachment));
+    store.draft_saved(id, server("old"), None).await.unwrap();
+    store
+        .draft_file_saved(there, None, Some(old))
+        .await
+        .unwrap();
+    assert_eq!(server_id().await, None);
+    store.part_draft(id, account, "new".into()).await.unwrap();
+    let old = "old".parse().unwrap();
+    store
+        .draft_file_saved(there, Some(attachment.clone()), Some(old))
+        .await
+        .unwrap();
+    store.draft_saved(id, server("new"), None).await.unwrap();
+    store
+        .draft_file_saved(there, Some(attachment), None)
+        .await
+        .unwrap();
+    assert_eq!(server_id().await, None);
+}
+
+#[tokio::test]
+async fn the_outbox_holds_what_it_was_told() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    assert!(store.write_outbox(id, queued("held")).await.unwrap());
+    assert!(store.write_outbox(id, queued("sending:2")).await.unwrap());
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!(row.outbox, Some(queued("sending:2")));
+    assert_eq!(rowcount(&store).await, 1);
+    store.leave_outbox(id).await.unwrap();
+    assert_eq!(store.draft(id).await.unwrap().unwrap().outbox, None);
+    store.drop_draft(id, true).await.unwrap();
+    assert!(store.draft(id).await.unwrap().unwrap().dropped);
+    store.drop_draft(id, false).await.unwrap();
+    assert!(!store.draft(id).await.unwrap().unwrap().dropped);
+}
+
+async fn rowcount(store: &Store) -> u32 {
+    store
+        .call(|connection, path| Db::new(connection, path).count("SELECT count(*) FROM outbox", []))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_what_the_server_has_whole_is_tidied_away() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let later = Timestamp::from_unix_millis(Timestamp::now().unix_millis() + 60_000);
+    let mut kept = Vec::new();
+    for key in ["unsaved", "sending", "dropped", "uploading"] {
+        kept.push(store.add_draft(new(account, key)).await.unwrap());
+    }
+    let whole = store.add_draft(new(account, "whole")).await.unwrap();
+    for (number, id) in kept.iter().skip(1).chain([&whole]).enumerate() {
+        let copy = server(&format!("s{number}"));
+        store.draft_saved(*id, copy, Some(1)).await.unwrap();
+    }
+    store.write_outbox(kept[1], queued("queued")).await.unwrap();
+    store.drop_draft(kept[2], true).await.unwrap();
+    let mut waiting = file("w");
+    waiting.copy = Some(copied(&store, "w"));
+    store.add_draft_file(kept[3], waiting).await.unwrap();
+    // What a crash left.
+    let mut left = copied(&store, "left");
+    left.keep();
+    drop(left);
+    assert_eq!(copies_on_disk(&store), 2);
+
+    store
+        .tidy_drafts(Timestamp::from_unix_millis(0))
+        .await
+        .unwrap();
+    assert_eq!(store.drafts().await.unwrap().len(), 5, "it is too young");
+    assert_eq!(copies_on_disk(&store), 1);
+    store.tidy_drafts(later).await.unwrap();
+    let left: Vec<_> = store
+        .drafts()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(left, kept);
+    assert_eq!(copies_on_disk(&store), 1);
+}
+
+#[tokio::test]
+async fn a_row_nobody_can_read_does_not_hide_the_others() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let bad = store.add_draft(new(account, "bad")).await.unwrap();
+    let good = store.add_draft(new(account, "good")).await.unwrap();
+    store
+        .call(move |connection, path| {
+            Db::new(connection, path).run(
+                "UPDATE drafts SET server_id = 'a b' WHERE id = ?1",
+                [bad.raw()],
+            )
+        })
+        .await
+        .unwrap();
+    let rows = store.drafts().await.unwrap();
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [good]);
+    assert!(matches!(
+        store.draft(bad).await,
+        Err(StoreError::InvalidRow { .. })
+    ));
+}
+
+#[tokio::test]
+async fn what_must_last_is_flushed() {
+    let mut connection = crate::testing::database();
+    let level = lasting(&mut connection, crate::testing::path(), |db| {
+        db.count("PRAGMA synchronous", [])
+    });
+    assert_eq!(level.unwrap(), 2, "FULL");
+}
+
+#[tokio::test]
+async fn signatures_and_who_starts_with_which() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let work = store.add_signature("Work".into()).await.unwrap();
+    let mut short = store.add_signature("Short".into()).await.unwrap();
+    assert_eq!((work.position, short.position), (0, 1));
+    short.html = "<p>A.</p>".into();
+    store.write_signature(short.clone()).await.unwrap();
+    let choice = SignatureChoice {
+        account,
+        for_new: Some(work.id),
+        for_answers: Some(short.id),
+    };
+    store.choose_signatures(choice).await.unwrap();
+    let (all, choices) = store.signatures().await.unwrap();
+    assert_eq!(
+        (all, choices),
+        (vec![work.clone(), short.clone()], vec![choice])
+    );
+
+    store.remove_signature(work.id).await.unwrap();
+    let (all, choices) = store.signatures().await.unwrap();
+    assert_eq!((all.len(), choices[0].for_new), (1, None));
+    // Undo.
+    store.write_signature(work.clone()).await.unwrap();
+    store.choose_signatures(choice).await.unwrap();
+    let (all, choices) = store.signatures().await.unwrap();
+    assert_eq!((all, choices), (vec![work, short], vec![choice]));
+    let nobodys = SignatureChoice {
+        for_new: Some(99),
+        ..choice
+    };
+    store.choose_signatures(nobodys).await.unwrap();
+    assert_eq!(store.signatures().await.unwrap().1[0].for_new, None);
+}
+
+async fn folder(store: &Store, account: AccountId, role: FolderRole, mail: Vec<RemoteMessage>) {
+    let page = FolderPage {
+        changes: vec![FolderChange::Upsert(remote_folder(
+            &format!("{role:?}"),
+            role,
+        ))],
+        cursor: DeltaCursor::Done("f".parse().unwrap()),
+    };
+    let id = store.apply_folder_page(account, page).await.unwrap().added[0];
+    let page = MessagePage {
+        changes: mail.into_iter().map(MessageChange::Upsert).collect(),
+        cursor: DeltaCursor::Done("m".parse().unwrap()),
+    };
+    store.apply_message_page(id, page).await.unwrap();
+}
+
+#[tokio::test]
+async fn people_come_from_the_mail_with_those_written_to_first() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let from = |id: &str, name: &str, at| {
+        let mut message = remote_message(id, at);
+        message.from = Some(person(name));
+        message
+    };
+    let to = |id: &str, names: &[&str], at| {
+        let mut message = remote_message(id, at);
+        message.to = names.iter().map(|name| person(name)).collect();
+        message.cc = vec![my_mail_model::Mailbox::default()];
+        message
+    };
+    let mut renamed = from("r", "Mara", 50);
+    renamed.from.as_mut().unwrap().name = DisplayName::new("Mara Weber");
+    let mut forged = from("x", "Mara", 60);
+    forged.from.as_mut().unwrap().name = DisplayName::new("ceo@example.com");
+    let own = from("o", "User1", 70);
+    let inbox = vec![
+        from("a", "Often", 1),
+        from("b", "Often", 2),
+        renamed,
+        forged,
+        own,
+    ];
+    folder(&store, account, FolderRole::Inbox, inbox).await;
+    let sent = vec![to("c", &["Sam", "Mara"], 3), to("d", &["Sam"], 4)];
+    folder(&store, account, FolderRole::SentItems, sent).await;
+    folder(
+        &store,
+        account,
+        FolderRole::JunkEmail,
+        vec![from("j", "Spam", 5)],
+    )
+    .await;
+
+    let people = store.known_people(10).await.unwrap();
+    let seen: Vec<_> = people
+        .iter()
+        .map(|who| {
+            (
+                who.address.as_str(),
+                who.name.as_str(),
+                who.written,
+                who.received,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("sam@example.com", "Sam", 2, 0),
+            ("mara@example.com", "Mara Weber", 1, 2),
+            ("often@example.com", "Often", 0, 2),
+        ]
+    );
+    assert_eq!(store.known_people(1).await.unwrap().len(), 1);
+    // Nothing of an account that is being removed.
+    store.set_removal_pending(account, true).await.unwrap();
+    assert_eq!(store.known_people(10).await.unwrap(), []);
+    let own = store.account_addresses(account).await.unwrap();
+    assert_eq!(own, ["user1@example.com"]);
+}
+
+#[test]
+fn debug_says_nothing_of_what_was_written() {
+    let shown = format!(
+        "{:?} {:?}",
+        new("00000000-0000-4000-8000-000000000001".parse().unwrap(), "k"),
+        file("plan.txt").copy
+    );
+    assert!(!shown.contains("Hello"), "{shown}");
+}

@@ -3,7 +3,16 @@
 use tokio::sync::mpsc;
 
 use crate::accounts::{AccountSummary, AccountsProblem, SignInState};
+use crate::agenda::AgendaEvent;
+use crate::app::AppEvent;
+use crate::chooser::Chosen;
 use crate::mail::MailEvent;
+use crate::notify::NotifyEvent;
+use crate::reading::ReadingEvent;
+use crate::replies::RepliesEvent;
+use crate::search::SearchEvent;
+use crate::storage::StorageEvent;
+use crate::writing::WritingEvent;
 use crate::{Appearance, Settings, Status};
 
 /// A notice from the core to the interface.
@@ -49,8 +58,32 @@ pub enum Event {
     /// ([`Command::QuerySettings`](crate::Command::QuerySettings)). Those at start are
     /// [`Core::settings`](crate::Core::settings), before the first event.
     Settings(Settings),
+    /// What the user did in the system's file chooser
+    /// ([`Command::ChooseFile`](crate::Command::ChooseFile)).
+    FileChosen {
+        /// The request's number.
+        request: u64,
+        /// The answer.
+        chosen: Chosen,
+    },
     /// Something about mail: folders, the open message list, how the sync stands.
     Mail(MailEvent),
+    /// Something about the messages being read: bodies, attachments, invitations.
+    Reading(ReadingEvent),
+    /// Something about the agenda, the next-meeting card or a meeting's details.
+    Agenda(AgendaEvent),
+    /// The application itself: how it starts, mail links, the first days.
+    App(AppEvent),
+    /// The room mail takes on this computer.
+    Storage(StorageEvent),
+    /// The accounts' automatic replies.
+    Replies(RepliesEvent),
+    /// Something about the mails being written, the outbox or the signatures.
+    Writing(WritingEvent),
+    /// The user did something with a notification.
+    Notify(NotifyEvent),
+    /// Something about the search.
+    Search(SearchEvent),
 }
 
 impl Event {
@@ -68,7 +101,16 @@ impl Event {
             Self::AccountMoved { .. } => "AccountMoved",
             Self::AccountsProblem(_) => "AccountsProblem",
             Self::Settings(_) => "Settings",
+            Self::FileChosen { .. } => "FileChosen",
             Self::Mail(event) => event.kind(),
+            Self::Reading(event) => event.kind(),
+            Self::Agenda(event) => event.kind(),
+            Self::App(event) => event.kind(),
+            Self::Storage(event) => event.kind(),
+            Self::Replies(event) => event.kind(),
+            Self::Writing(event) => event.kind(),
+            Self::Notify(event) => event.kind(),
+            Self::Search(event) => event.kind(),
         }
     }
 }

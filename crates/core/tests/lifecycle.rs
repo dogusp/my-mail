@@ -7,8 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use my_mail_core::{
-    Appearance, AppearanceSource, Command, Core, CoreConfig, CoreError, Event, Events,
-    MAX_WORKER_THREADS, Phase, Status, ThemePreference,
+    AccentColour, AccentTokens, Appearance, AppearanceSource, Command, Core, CoreConfig, CoreError,
+    Event, Events, MAX_WORKER_THREADS, Phase, Status, ThemePreference,
 };
 
 fn start() -> (Core, Events) {
@@ -312,7 +312,7 @@ fn without_an_appearance_source_the_theme_choice_decides_alone() {
         (ThemePreference::Dark, true),
     ] {
         let config = CoreConfig {
-            theme,
+            theme: Some(theme),
             ..CoreConfig::default()
         };
         let (core, mut events) = Core::start(config).unwrap();
@@ -321,8 +321,8 @@ fn without_an_appearance_source_the_theme_choice_decides_alone() {
             appearance.current(),
             Appearance {
                 dark,
-                high_contrast: false,
-                reduce_motion: false
+                accent: AccentTokens::of(AccentColour::Blue.base(), dark),
+                ..Appearance::default()
             },
             "{theme}"
         );
@@ -384,7 +384,7 @@ fn the_default_configuration() {
     assert_eq!(config.worker_threads, 2);
     assert_eq!(config.shutdown_timeout, Duration::from_secs(5));
     assert_eq!(config.quit_grace, Duration::from_secs(10));
-    assert_eq!(config.theme, ThemePreference::System);
+    assert_eq!(config.theme, None);
     assert_eq!(config.appearance, AppearanceSource::None);
     assert_eq!(config.appearance_wait, Duration::from_millis(300));
     assert!(

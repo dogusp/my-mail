@@ -5,10 +5,14 @@
 //! - **the hub** ([`hub`]), one task that starts, replaces and stops the engines as accounts come
 //!   and go, holds the open list, and turns the engines' notices into events, a few per second at
 //!   most however fast a first sync goes;
+//! - **the clients** ([`clients`]), one for each account, shared with the reading hub;
 //! - **the open list's changes** ([`changes`]), gathered between two events;
+//! - **what the user does** to mail and what comes of it ([`actions`], `hub/acting.rs`);
 //! - **the values** the interface sends and receives ([`view`]).
 
+pub(crate) mod actions;
 mod changes;
+pub(crate) mod clients;
 mod hub;
 mod view;
 
@@ -17,6 +21,11 @@ use my_mail_store::Store;
 use my_mail_sync::{Connectivity, SyncConfig};
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub use actions::{
+    AccountCategories, ActionCommand, ActionDone, ActionEvent, ActionFailed, ActionUndone,
+    Category, CategoryProblem, FolderProblem, Question, QuestionId, QuestionKind, Selection,
+    SelectionFacts, UndoHistory, WaitingChanges,
+};
 pub use view::{
     AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
     ListChange, ListClosed, ListId, ListState, ListUpdate, MailCommand, MailEvent, WindowAnswer,
@@ -27,6 +36,10 @@ use crate::Event;
 use crate::accounts::tokens::Mailboxes;
 use crate::driver::Work;
 use crate::event::EventSink;
+use crate::notify;
+use crate::reading::{self, ReadingConfig};
+use crate::storage;
+use crate::writing::WritingConfig;
 
 /// How the core reads mail.
 #[derive(Debug, Clone, Default)]
@@ -36,6 +49,10 @@ pub struct MailConfig {
     pub graph: GraphConfig,
     /// How often the mail is checked and how long the engines wait after a failure.
     pub sync: SyncConfig,
+    /// How messages are read and answered.
+    pub reading: ReadingConfig,
+    /// How mail is written and sent.
+    pub writing: WritingConfig,
 }
 
 impl MailConfig {
@@ -50,6 +67,20 @@ impl MailConfig {
     #[must_use]
     pub fn with_sync(mut self, sync: SyncConfig) -> Self {
         self.sync = sync;
+        self
+    }
+
+    /// The same, with mail written this way.
+    #[must_use]
+    pub fn with_writing(mut self, writing: WritingConfig) -> Self {
+        self.writing = writing;
+        self
+    }
+
+    /// The same, with messages read this way.
+    #[must_use]
+    pub fn with_reading(mut self, reading: ReadingConfig) -> Self {
+        self.reading = reading;
         self
     }
 }
@@ -80,9 +111,22 @@ pub(crate) struct Opened {
     pub(crate) run: Work,
 }
 
-/// Makes the hub over `store`, for the accounts in `mailboxes`.
+/// The other hubs, which hear what the sync finds.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct News {
+    /// Hears when stored messages changed.
+    pub(crate) reading: Option<mpsc::UnboundedSender<reading::Input>>,
+    /// Hears that too, what mail came in, and which list is open.
+    pub(crate) notify: Option<mpsc::UnboundedSender<notify::Input>>,
+    /// Hears when stored messages changed.
+    pub(crate) storage: Option<mpsc::UnboundedSender<storage::Input>>,
+}
+
+/// Makes the hub over `store`, for the accounts in `mailboxes`. `news` hear what it finds.
 pub(crate) fn open<M: Mailbox>(
     config: MailConfig,
+    clients: clients::Clients<M>,
+    news: News,
     store: Store,
     mailboxes: watch::Receiver<Mailboxes<M>>,
     network: watch::Receiver<Connectivity>,
@@ -91,7 +135,9 @@ pub(crate) fn open<M: Mailbox>(
     let (inputs, receiver) = mpsc::unbounded_channel();
     Opened {
         inputs,
-        run: Box::pin(hub::Hub::new(config, store, mailboxes, network, events).run(receiver)),
+        run: Box::pin(
+            hub::Hub::new(config, clients, news, store, mailboxes, network, events).run(receiver),
+        ),
     }
 }
 
@@ -125,12 +171,42 @@ pub(crate) fn answer_without_mail(command: &MailCommand, events: &EventSink) {
                 result: Err(WindowProblem::ListClosed),
             })));
         }
+        MailCommand::Do(command) => {
+            if let Some(event) = without_mail(command) {
+                events.emit(Event::Mail(MailEvent::Did(event)));
+            }
+        }
+        MailCommand::QueryFocused => {
+            events.emit(Event::Mail(MailEvent::Focused(Vec::new())));
+        }
         MailCommand::Query
         | MailCommand::CloseList { .. }
         | MailCommand::SetCollapsed { .. }
         | MailCommand::SetFavourite { .. }
+        | MailCommand::SetFocused { .. }
         | MailCommand::Refresh => {}
     }
+}
+
+/// The answer to a command that always gets one.
+fn without_mail(command: &ActionCommand) -> Option<ActionEvent> {
+    Some(match command {
+        ActionCommand::DescribeSelection { request, .. } => ActionEvent::Selection {
+            request: *request,
+            facts: SelectionFacts::default(),
+        },
+        ActionCommand::CreateFolder { request, .. }
+        | ActionCommand::RenameFolder { request, .. }
+        | ActionCommand::MoveFolder { request, .. } => ActionEvent::FolderAnswer {
+            request: *request,
+            result: Err(FolderProblem::Gone),
+        },
+        ActionCommand::CreateCategory { request, .. } => ActionEvent::CategoryAnswer {
+            request: *request,
+            result: Err(CategoryProblem::Gone),
+        },
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
