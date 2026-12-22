@@ -124,3 +124,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **M2 and M3 screens approved by the owner** (2026-12-22): the message list's states (Focused/Other,
   compact, an open conversation, first load, empty folders and filters with "Show all", an account
   that needs sign-in), the folder pane's, the status bar's, and the reading pane's twelve states.
+- **M4, M5 and D1 screens approved by the owner** (2026-12-22): actions on messages and folders with
+  their menus, pickers and undo toasts, the command palette and the shortcuts sheet; the writing
+  window, undo send, Outbox and signatures; the agenda, the next-meeting card, search and
+  notifications. With them: a **reply opens in the reading pane**, above the message, and can be moved
+  to its own window (new mail and forward open their own window); an **empty subject** is asked about
+  once, in a bar with "Send anyway"; snooze works while my-mail runs, or at its next start.
