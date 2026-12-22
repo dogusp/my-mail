@@ -41,6 +41,8 @@ struct Source {
     token: String,
     problem: Mutex<Option<TokenProblem>>,
     refused: Mutex<Vec<Option<String>>>,
+    /// No token is given while this is so.
+    held: watch::Sender<bool>,
 }
 
 impl Tokens {
@@ -49,18 +51,30 @@ impl Tokens {
             token: token.to_owned(),
             problem: Mutex::new(None),
             refused: Mutex::default(),
+            held: watch::Sender::new(false),
         }))
+    }
+
+    /// Waits until somebody wants a token that is held back.
+    async fn wanted(&self) {
+        let waiting = async {
+            while self.0.held.receiver_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, waiting).await.unwrap();
     }
 }
 
 impl AccessTokens for Tokens {
-    fn access_token(&self) -> impl Future<Output = Result<AccessToken, TokenUnavailable>> + Send {
+    async fn access_token(&self) -> Result<AccessToken, TokenUnavailable> {
+        let _ = self.0.held.subscribe().wait_for(|held| !held).await;
         let hour = std::time::SystemTime::now() + Duration::from_secs(3600);
         let problem = *self.0.problem.lock().unwrap();
-        std::future::ready(match problem {
+        match problem {
             Some(problem) => Err(TokenUnavailable::bare(problem)),
             None => Ok(AccessToken::new(self.0.token.clone(), hour)),
-        })
+        }
     }
 
     async fn reject(&self, _refused: &AccessToken) {}
@@ -728,6 +742,21 @@ async fn an_account_that_leaves_takes_its_meetings_along() {
     bench.mailboxes.send_replace(Vec::new());
     let agenda = bench.agenda(|agenda| agenda.days.is_empty()).await;
     assert_eq!(agenda.known, Known::NoCalendar);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn an_account_that_leaves_is_not_read_to_the_end() {
+    let mut bench = Bench::new(1, morning()).await;
+    bench.asked(1).await;
+    let tokens = bench.mailboxes.borrow()[0].1.clone();
+    tokens.0.held.send_replace(true);
+    bench.send(AgendaCommand::Refresh);
+    tokens.wanted().await;
+    bench.mailboxes.send_replace(Vec::new());
+    bench.agenda(|agenda| agenda.days.is_empty()).await;
+    tokens.0.held.send_replace(false);
+    bench.asked(1).await;
     bench.stop().await;
 }
 

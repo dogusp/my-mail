@@ -966,8 +966,14 @@ fn stored_mail_is_there_offline_and_goes_with_its_account() {
     desk.graph.mailbox().requests.clear();
     desk.desk.network(4);
     std::thread::sleep(Duration::from_millis(300));
-    let asked = desk.graph.mailbox().requests.len();
-    assert_eq!(asked, 0, "a removed account is not read");
+    let asked: Vec<String> = desk
+        .graph
+        .mailbox()
+        .requests
+        .iter()
+        .map(|(_, path)| path.clone())
+        .collect();
+    assert!(asked.is_empty(), "a removed account is read: {asked:?}");
     let undo = Command::UndoRemoveAccount {
         account: account.id,
     };

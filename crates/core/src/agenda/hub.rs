@@ -22,7 +22,7 @@ use my_mail_model::{AccountId, EmailAddress, ServerId, Timestamp};
 use my_mail_store::{CalendarEntry, KeptAgenda, KeptSeries, Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use url::Url;
 
 use super::card::card;
@@ -78,9 +78,27 @@ struct Calendar<M> {
     due: i64,
     failures: u32,
     /// The reading that is going on.
-    reading: Option<u64>,
+    reading: Option<Reading>,
+    /// The question how a series repeats, for the details that were opened last.
+    asking: Option<Asking>,
     /// Something changed while it was read: read it again.
     again: bool,
+}
+
+/// A request that is going on. It ends with this: nothing is asked for an account that left, or with
+/// a sign-in that was replaced.
+struct Asking(AbortHandle);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A reading of the calendar.
+struct Reading {
+    number: u64,
+    _asking: Asking,
 }
 
 /// Work that ran beside the hub.
@@ -233,6 +251,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                     // Signed in again.
                     known.mailbox = mailbox;
                     known.reading = None;
+                    known.asking = None;
                     known.trouble = None;
                     known.failures = 0;
                     known.due = steady;
@@ -250,6 +269,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                     due: steady,
                     failures: 0,
                     reading: None,
+                    asking: None,
                     again: false,
                 },
             );
@@ -362,16 +382,19 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 continue;
             };
             self.readings += 1;
-            calendar.reading = Some(self.readings);
             calendar.again = false;
             let (account, number) = (*id, self.readings);
-            self.work.spawn(async move {
+            let work = self.work.spawn(async move {
                 Done::Read {
                     account,
                     number,
                     span: (from, until),
                     result: graph.agenda(span).await,
                 }
+            });
+            calendar.reading = Some(Reading {
+                number,
+                _asking: Asking(work),
             });
         }
     }
@@ -385,11 +408,10 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 result,
             } => {
                 let now = self.clock.now();
-                let Some(calendar) = self
-                    .calendars
-                    .get_mut(&account)
-                    .filter(|calendar| calendar.reading == Some(number))
-                else {
+                let Some(calendar) = self.calendars.get_mut(&account).filter(|calendar| {
+                    let reading = calendar.reading.as_ref();
+                    reading.is_some_and(|reading| reading.number == number)
+                }) else {
                     // Of an account that left, or was signed in again since.
                     return;
                 };
@@ -574,7 +596,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         let fresh = self.series.get(&key).is_some_and(|known| {
             now.saturating_sub(known.read_at.unix_millis()).abs() < SERIES_FRESH
         });
-        let Some(calendar) = self.calendars.get(&account).filter(|_| !fresh) else {
+        let Some(calendar) = self.calendars.get_mut(&account).filter(|_| !fresh) else {
             return;
         };
         let (Ok(graph), Some(id)) = (
@@ -583,7 +605,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         ) else {
             return;
         };
-        self.work.spawn(async move {
+        let work = self.work.spawn(async move {
             let event = graph.event(&id).await;
             Done::Series {
                 account,
@@ -594,6 +616,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 }),
             }
         });
+        calendar.asking = Some(Asking(work));
     }
 
     // ----- Telling -----
