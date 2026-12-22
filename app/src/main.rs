@@ -7,6 +7,7 @@ fn main() -> ExitCode {
     // user's own value back (ARCHITECTURE.md §7).
     let launch = my_mail::LaunchEnvironment::capture();
     use_generic_platform_theme();
+    lock_web_engine_environment();
     my_mail::run(&launch)
 }
 
@@ -17,4 +18,19 @@ fn use_generic_platform_theme() {
     // SAFETY: this runs first thing in `main`, while the process has a single thread, so nothing
     // reads or writes the environment at the same time.
     unsafe { std::env::set_var(my_mail::PLATFORM_THEME_VAR, my_mail::PLATFORM_THEME) };
+}
+
+/// Gives the engine that shows HTML messages the environment it is safe in, whatever the user's says
+/// ([`my_mail::WEB_ENGINE_ENVIRONMENT`]). It reads it when it starts.
+#[allow(unsafe_code)]
+fn lock_web_engine_environment() {
+    for (name, value) in my_mail::WEB_ENGINE_ENVIRONMENT {
+        // SAFETY: as above.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
 }

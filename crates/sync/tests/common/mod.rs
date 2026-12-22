@@ -13,9 +13,9 @@ use fake::{FakeGraph, FakeTokens};
 use my_mail_graph::GraphClient;
 use my_mail_model::{
     AccountId, AppRegistration, DisplayName, FlagStatus, Folder, FolderId, FolderRole, Grouping,
-    IdentityKey, ListScope, ListView, MessageSummary, NewAccount,
+    IdentityKey, ListScope, ListView, MailAction, MessageSummary, NewAccount,
 };
-use my_mail_store::{Store, StoreError, WindowStart};
+use my_mail_store::{Acted, Chosen, StepFailure, Store, StoreError, WindowStart};
 use my_mail_sync::{
     Activity, Backoff, Connectivity, Engine, Notice, Parts, SyncConfig, SyncStatus,
 };
@@ -129,6 +129,60 @@ impl Bench {
         while let Ok((_, notice)) = self.notices.try_recv() {
             self.heard.push(notice);
         }
+    }
+
+    /// A mailbox with four messages in the Inbox and one in the folder Work, all of it here.
+    pub(crate) async fn ready() -> Self {
+        let mut bench = Self::new().await;
+        {
+            let mut mailbox = bench.fake.mailbox();
+            mailbox.fill("f-inbox", 4);
+            mailbox.add_folder("work", "root");
+            mailbox.fill("work", 1);
+        }
+        bench.start();
+        bench.up_to_date().await;
+        bench
+    }
+
+    pub(crate) async fn chosen(&self, servers: &[&str]) -> Chosen {
+        let mut ids = Vec::new();
+        for folder in self.folders().await.into_values() {
+            for message in messages(&self.store, folder.id).await {
+                if servers.contains(&message.server_id.as_str()) {
+                    ids.push(message.id);
+                }
+            }
+        }
+        assert_eq!(ids.len(), servers.len());
+        Chosen::Messages(ids)
+    }
+
+    /// Does it here and tells the engine.
+    pub(crate) async fn act(&self, servers: &[&str], action: MailAction) -> Acted {
+        let chosen = self.chosen(servers).await;
+        let acted = self.store.act(chosen, action).await.unwrap();
+        self.engine().changed();
+        acted
+    }
+
+    pub(crate) async fn failures(&self) -> Vec<StepFailure> {
+        self.store.take_failures().await.unwrap()
+    }
+
+    /// The program is killed and started again: the engine is dropped in the middle of whatever it does, the
+    /// store is never closed, and a new one opens what lies on the disk at that moment.
+    pub(crate) async fn kill(&mut self) {
+        self.stop().await;
+        let left = tempfile::tempdir().unwrap();
+        for file in std::fs::read_dir(self.dir.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), left.path().join(file.file_name())).unwrap();
+            }
+        }
+        self.store = Store::open(left.path()).await.unwrap();
+        self.dir = left;
     }
 
     /// The next notice.

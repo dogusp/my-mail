@@ -48,6 +48,8 @@ pub(super) struct Waiting {
     print: [u8; 32],
     /// Its text, once it was read.
     text: Option<String>,
+    /// The beginning of it, which the list shows, for while the text is not here.
+    preview: String,
 }
 
 impl Waiting {
@@ -76,7 +78,7 @@ impl Waiting {
                 add(&content.0);
                 add(&[u8::from(*is_html)]);
             }
-            None => add(&[]),
+            None => add(self.preview.as_bytes()),
         }
         for name in &self.attachments {
             add(name.as_bytes());
@@ -85,7 +87,7 @@ impl Waiting {
     }
 
     /// Reads its text. A file that is broken or cannot be read is as good as none: the message is found
-    /// by the rest, and by its text when that was fetched again.
+    /// by its beginning and the rest, and by its text when that was fetched again.
     fn read_text(&mut self, contents: &Contents) {
         let Some((hash, is_html, _)) = self.body else {
             return;
@@ -222,7 +224,7 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
     let db = Db::new(connection, path);
     let rows = db.all(
         "SELECT q.message_id, q.news, coalesce(m.arrived_at, m.received_at), m.subject, m.from_name, \
-         m.from_address, m.sender_name, m.sender_address, b.content, b.kind, c.size, p.print \
+         m.from_address, m.sender_name, m.sender_address, b.content, b.kind, c.size, p.print, m.preview \
          FROM search_queue q JOIN messages m ON m.id = q.message_id \
          LEFT JOIN message_bodies b ON b.message_id = q.message_id \
          LEFT JOIN contents c ON c.hash = b.content \
@@ -253,6 +255,7 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
                 before: row.get(11)?,
                 print: [0; 32],
                 text: None,
+                preview: row.get(12)?,
             }))
         },
     )?;
@@ -332,7 +335,10 @@ pub(super) fn write(
             from: &message.from,
             to: &message.to,
             cc: &message.cc,
-            body: message.text.as_deref().map_or(Body::Missing, Body::Text),
+            body: message
+                .text
+                .as_deref()
+                .map_or(Body::Preview(&message.preview), Body::Text),
             attachments: &attachments,
         };
         match my_mail_search::index(&transaction, &[document]) {

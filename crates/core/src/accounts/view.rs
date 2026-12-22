@@ -12,6 +12,27 @@ use std::fmt;
 use my_mail_auth::Tenant;
 use my_mail_model::{Account, AccountId, AccountKind, AppRegistration, ClientId};
 
+/// What removing an account would lose for good: what only this computer has of it. The rest is on the
+/// server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalFacts {
+    /// The account.
+    pub account: AccountSummary,
+    /// How many changes the server does not have yet, counted like
+    /// [`WaitingChanges`](crate::WaitingChanges).
+    pub changes: u32,
+    /// How many mails are in the Outbox, those that need the user included.
+    pub unsent: u32,
+}
+
+impl RemovalFacts {
+    /// Whether nothing would be lost: then the account is removed without a question.
+    #[must_use]
+    pub const fn loses_nothing(&self) -> bool {
+        self.changes == 0 && self.unsent == 0
+    }
+}
+
 /// One account as the interface lists it (Settings → Accounts, the folder pane).
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountSummary {

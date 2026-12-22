@@ -1,0 +1,306 @@
+use my_mail_core::writing::RecipientList;
+use my_mail_core::{AccountId, Timestamp};
+
+use super::super::when::tests::calendar;
+use super::*;
+
+const NOW: i64 = 1_797_325_200_000;
+
+fn at() -> Timestamp {
+    Timestamp::from_unix_millis(NOW)
+}
+
+fn draft() -> my_mail_core::writing::DraftId {
+    my_mail_core::writing::DraftId::from_raw(1).expect("a draft's id")
+}
+
+#[test]
+fn how_a_draft_is_kept() {
+    let problem = Problem {
+        reason: ProblemReason::Storage,
+        details: String::new(),
+    };
+    let saved_with = |uploading| SaveState::Saved {
+        at: at(),
+        uploading,
+    };
+    let cases = [
+        (SaveState::Nothing, "", ""),
+        (SaveState::Saving, "saving", "Saving…"),
+        (
+            saved_with(0),
+            "saved",
+            "Draft saved 09:00 · also in Outlook on your phone",
+        ),
+        (
+            saved_with(1),
+            "saved",
+            "Draft saved 09:00 · 1 file still uploading",
+        ),
+        (
+            saved_with(3),
+            "saved",
+            "Draft saved 09:00 · 3 files still uploading",
+        ),
+        (
+            SaveState::Local { at: at() },
+            "local",
+            "Saved on this computer · syncs when you're back online",
+        ),
+        (
+            SaveState::Warning(problem.clone()),
+            "warning",
+            "Couldn't save the draft online · kept on this computer",
+        ),
+        (SaveState::Error(problem), "error", "Couldn't save"),
+        (
+            SaveState::TooLong,
+            "error",
+            "Couldn't save · the text is too long for a message",
+        ),
+    ];
+    for (save, state, text) in cases {
+        let saved = saved(&save, &calendar(NOW));
+        assert_eq!((saved.state, &*saved.text), (state, text));
+        assert_eq!(saved.short.is_empty(), text.is_empty());
+    }
+}
+
+#[test]
+fn fields_have_names() {
+    for own in [Field::To, Field::Cc, Field::Bcc] {
+        assert_eq!(field(field_name(own)), Some(own));
+    }
+    assert_eq!(field("from"), None);
+}
+
+#[test]
+fn what_stops_a_message_names_it() {
+    let nothing = |_: Field, _: usize| None;
+    let invalid = SendBlocker::InvalidRecipient {
+        field: Field::Cc,
+        index: 0,
+    };
+    assert_eq!(
+        stop(&invalid, |_, _| Some("a\u{202e}b".to_owned()), &[]),
+        Stop::Field(
+            Field::Cc,
+            "Fix or remove “ab”. It isn't a full address.".to_owned()
+        )
+    );
+    assert!(matches!(
+        stop(&invalid, nothing, &[]),
+        Stop::Field(Field::Cc, _)
+    ));
+    let many = SendBlocker::TooManyRecipients { count: 501 };
+    assert_eq!(
+        stop(&many, nothing, &[]),
+        Stop::Field(
+            Field::To,
+            "501 people are too many for one message. Send it in parts.".to_owned()
+        )
+    );
+    assert_eq!(
+        stop(&SendBlocker::File { file: 4 }, nothing, &[]),
+        Stop::File(
+            4,
+            "A file isn't in the message. Try it again, or send without it.".to_owned()
+        )
+    );
+    let not_kept = SendBlocker::NotKept(Problem {
+        reason: ProblemReason::Storage,
+        details: String::new(),
+    });
+    assert!(matches!(stop(&not_kept, nothing, &[]), Stop::Said(_)));
+}
+
+#[test]
+fn cards_say_how_a_file_does() {
+    let with = |progress| {
+        card(&FileRow {
+            id: 1,
+            name: SafeFileName::new("plan.pdf"),
+            size: 4 << 20,
+            progress,
+        })
+    };
+    let ready = with(FileProgress::Ready);
+    assert_eq!((ready.status, &*ready.note), ("ready", "4 MB"));
+    let half = with(FileProgress::Uploading { sent: 2 << 20 });
+    assert_eq!(half.note, "4 MB · uploading, 50%");
+    assert!((half.progress - 0.5).abs() < 1e-9);
+    assert_eq!(with(FileProgress::Waiting).status, "uploading");
+    let refused = with(FileProgress::Refused { limit: 3 << 20 });
+    assert_eq!(
+        (refused.status, &*refused.note),
+        ("refused", "4 MB · the limit is 3 MB")
+    );
+    for (fault, status) in [
+        (FileFault::Unreadable, "failed"),
+        (FileFault::DiskFull, "failed"),
+        (FileFault::Gone, "failed"),
+        (FileFault::Refused, "failed"),
+        (FileFault::CutOff, "failed"),
+        // Trying again would not help.
+        (FileFault::TooLarge, "refused"),
+    ] {
+        assert_eq!(with(FileProgress::Failed(fault)).status, status);
+    }
+    assert_eq!(
+        (percent(0, 0), percent(10, 10), percent(999, 1000)),
+        (0, 99, 99)
+    );
+    assert!(part(1, 0).abs() < 1e-9);
+}
+
+#[test]
+fn people_are_counted_and_spoken() {
+    let mut list = RecipientList::new();
+    assert_eq!(people(list.entries()).0, "(No recipients)");
+    list.add_text("Sam Lee <sam@example.com>; aiko@example.com; nobody");
+    let entries = list.entries();
+    assert_eq!(
+        people(entries),
+        ("Sam Lee, 2 more".to_owned(), "SL".to_owned())
+    );
+    assert_eq!(spoken_entry(&entries[0]), "Sam Lee, sam@example.com");
+    assert_eq!(spoken_entry(&entries[1]), "aiko@example.com");
+    assert_eq!(
+        spoken_entry(&entries[2]),
+        "nobody. This isn't a valid address"
+    );
+    assert_eq!(entry_text(&entries[2]), "nobody");
+    assert_eq!(only_to(None), "Reply only to the sender");
+}
+
+#[test]
+fn long_subjects_are_cut_at_a_word() {
+    assert_eq!(named(""), "your message");
+    assert_eq!(named("Plan"), "“Plan”");
+    assert_eq!(
+        named("Re: Deploy window moved to Thursday night"),
+        "“Re: Deploy window moved to…”"
+    );
+    let word = "x".repeat(60);
+    assert_eq!(named(&word), format!("“{}…”", "x".repeat(30)));
+}
+
+#[test]
+fn marks_are_in_order_and_apart() {
+    assert_eq!(in_order(&[(6, 2), (0, 3), (2, 2), (8, 1)]), [0..4, 6..9]);
+    assert!(in_order(&[]).is_empty());
+}
+
+#[test]
+fn quotes_are_introduced_with_what_is_known() {
+    let calendar = calendar(NOW);
+    assert_eq!(quote_intro("Tom", None, &calendar), "Tom wrote:");
+    assert_eq!(quote_intro("", None, &calendar), "");
+    assert!(quote_intro("", Some(at()), &calendar).ends_with("09:00:"));
+}
+
+#[test]
+fn every_reason_has_words_on_all_three_places() {
+    for reason in [
+        FailureReason::RecipientRefused,
+        FailureReason::TooLarge,
+        FailureReason::SendingNotAllowed,
+        FailureReason::FromRefused,
+        FailureReason::AttachmentFailed,
+        FailureReason::Refused,
+        FailureReason::TriedTooOften,
+    ] {
+        let failed = Notice::Failed {
+            draft: draft(),
+            subject: String::new(),
+            account: AccountId::random(),
+            reason,
+        };
+        assert!(notice(&failed, "Work").starts_with("Couldn't send your message: "));
+        let state = OutboxState::Failed {
+            reason,
+            files: vec![SafeFileName::new("plan.pdf")],
+        };
+        let (kind, _) = outbox_state(&state, "Work", &calendar(NOW));
+        assert_eq!(kind, "failed");
+        let card = explained(&state, "Work", &calendar(NOW));
+        assert!(card.text.contains("Nobody has received it yet."));
+        assert_eq!(card.actions[1].0, "again");
+    }
+    let file = OutboxState::Failed {
+        reason: FailureReason::AttachmentFailed,
+        files: vec![SafeFileName::new("plan.pdf"), SafeFileName::new("b.pdf")],
+    };
+    assert!(
+        explained(&file, "Work", &calendar(NOW))
+            .text
+            .starts_with("2 files couldn't be uploaded.")
+    );
+}
+
+#[test]
+fn what_another_device_did_is_said_and_nothing_goes_twice() {
+    let of = |state| {
+        let (kind, row) = outbox_state(&state, "Work", &calendar(NOW));
+        assert_eq!(kind, "unsure");
+        let card = explained(&state, "Work", &calendar(NOW));
+        assert_eq!(card.title, row);
+        let actions: Vec<_> = card.actions.iter().map(|(action, _)| *action).collect();
+        (row, actions)
+    };
+    assert_eq!(
+        of(OutboxState::AlreadySent),
+        (
+            "Already sent from another device".to_owned(),
+            vec!["sent", "edit"]
+        ),
+        "sending it again is not offered"
+    );
+    assert_eq!(
+        of(OutboxState::DeletedElsewhere),
+        (
+            "Deleted on another device, not sent".to_owned(),
+            vec!["again", "edit"]
+        )
+    );
+    for (reason, state) in [
+        (FailureReason::SentElsewhere, OutboxState::AlreadySent),
+        (
+            FailureReason::DeletedElsewhere,
+            OutboxState::DeletedElsewhere,
+        ),
+    ] {
+        let failed = OutboxState::Failed {
+            reason,
+            files: Vec::new(),
+        };
+        assert_eq!(of(failed), of(state));
+    }
+}
+
+#[test]
+fn nothing_that_waits_by_itself_offers_to_send_again() {
+    for state in [
+        OutboxState::Held,
+        OutboxState::Offline,
+        OutboxState::Waiting,
+        OutboxState::Later { at: at() },
+        OutboxState::Sending,
+        OutboxState::Checking,
+        OutboxState::SignIn,
+        OutboxState::Files { sent: 1, total: 2 },
+    ] {
+        let card = explained(&state, "Work", &calendar(NOW));
+        assert!(!card.title.is_empty() && !card.text.is_empty());
+        assert!(card.actions.iter().all(|(action, _)| *action != "again"));
+        assert!(!outbox_state(&state, "Work", &calendar(NOW)).1.is_empty());
+    }
+}
+
+#[test]
+fn the_status_bar_counts_both_kinds() {
+    assert_eq!(waiting(0, 0), "");
+    assert_eq!(waiting(1, 0), "1 message waiting to send");
+    assert_eq!(waiting(1, 1), "1 needs you");
+    assert_eq!(waiting(4, 2), "2 messages waiting to send · 2 need you");
+}

@@ -45,6 +45,7 @@ pub(super) struct Attached {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub(super) struct Mail {
     pub(super) id: String,
     pub(super) subject: String,
@@ -53,12 +54,21 @@ pub(super) struct Mail {
     pub(super) cc: Vec<String>,
     pub(super) is_draft: bool,
     pub(super) is_deleted: bool,
+    /// Another folder than Drafts or Deleted Items.
+    pub(super) folder: Option<&'static str>,
+    /// Another device changed something else than the text; [`Graph::elsewhere`] gives it a new date.
+    pub(super) touched: bool,
+    /// Deleted for good: the server knows nothing of it.
+    pub(super) is_gone: bool,
     /// What it answers.
     pub(super) answers: Option<String>,
     key: Option<String>,
     modified: u64,
     pub(super) files: Vec<Attached>,
 }
+
+/// What another device does to a message.
+pub(super) type Change = fn(&mut Mail);
 
 /// How a request goes wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +95,18 @@ struct Served {
     asked: Vec<String>,
     /// The next request with this in it goes wrong this way.
     faults: Vec<(String, Fault)>,
+    /// What happens elsewhere just before the next request with this in it is answered.
+    meanwhile: Option<(String, Change)>,
+    /// The same just after one was answered, however it went.
+    afterwards: Option<(String, Change)>,
+    /// Once a request with the first in it was answered, the next one with the second goes wrong.
+    faults_after: Option<(String, String, Fault)>,
+    /// Uploads in ranges name the attachment by another id than the list does.
+    strange_ids: bool,
+    /// Requests with this in them are answered this much later, with how it was when they came.
+    slow: Option<(String, Duration)>,
+    /// The requests that got no answer and that no test has waited for yet.
+    struck: Vec<String>,
     /// The request with this number does.
     fault_at: Option<(usize, Fault)>,
 }
@@ -92,7 +114,6 @@ struct Served {
 #[derive(Clone, Default)]
 pub(super) struct Graph {
     served: Arc<Mutex<Served>>,
-    struck: Arc<Notify>,
     address: Arc<Mutex<String>>,
 }
 
@@ -121,6 +142,9 @@ impl Mail {
             "id": self.id, "subject": self.subject, "isDraft": self.is_draft, "isRead": true,
             "hasAttachments": self.files.iter().any(|file| file.content_id.is_none()),
             "toRecipients": people(&self.to), "ccRecipients": people(&self.cc),
+            "parentFolderId": self.folder.unwrap_or(
+                if self.is_deleted { "deleted-items" } else { "drafts" }
+            ),
             "bccRecipients": [], "replyTo": [], "importance": "normal",
             "lastModifiedDateTime": format!("2026-01-01T00:{:02}:{:02}Z",
                 self.modified / 60, self.modified % 60),
@@ -214,9 +238,26 @@ impl Served {
                 .flat_map(|part| BASE64_STANDARD.decode(part).unwrap())
                 .collect();
             let name = item["name"].as_str().unwrap().to_owned();
-            let id = self.attach(&mail, &name, item["contentId"].as_str(), bytes);
+            let mut id = self.attach(&mail, &name, item["contentId"].as_str(), bytes);
+            if self.strange_ids {
+                id.insert_str(0, "other-form-");
+            }
             let location = format!("{address}/v1.0/me/messages('{mail}')/attachments('{id}')");
             return ResponseTemplate::new(201).insert_header("Location", location);
+        }
+        if let ("GET", ["mailFolders", id]) = (method, parts.as_slice()) {
+            // By name, and as a tree below "root", which is no folder of the list.
+            let (id, parent) = match *id {
+                "deleteditems" | "deleted-items" => ("deleted-items", "root"),
+                "recoverableitemsdeletions" => ("recoverable", "hidden"),
+                "drafts" => ("drafts", "root"),
+                "old-drafts" => ("old-drafts", "deleted-items"),
+                _ => return error(404, "ErrorItemNotFound"),
+            };
+            return ok(json!({
+                "id": id, "displayName": "Synthetic", "parentFolderId": parent,
+                "childFolderCount": 0, "unreadItemCount": 0, "totalItemCount": 0, "isHidden": false,
+            }));
         }
         let ["messages", rest @ ..] = parts.as_slice() else {
             return error(404, "ErrorItemNotFound");
@@ -250,7 +291,7 @@ impl Served {
             }
             (_, [id, rest @ ..]) => {
                 let id = (*id).to_owned();
-                if !self.mails.contains_key(&id) {
+                if self.mails.get(&id).is_none_or(|mail| mail.is_gone) {
                     return error(404, "ErrorItemNotFound");
                 }
                 self.about(method, &id, rest, &body, address)
@@ -376,6 +417,9 @@ impl Respond for Graph {
         let line = format!("{method} {path}");
         let number = served.asked.len();
         served.asked.push(line.clone());
+        if let Some((_, change)) = served.meanwhile.take_if(|(what, _)| line.contains(&*what)) {
+            served.mails.values_mut().for_each(change);
+        }
         let at_number = served
             .fault_at
             .filter(|(at, _)| *at == number)
@@ -386,8 +430,14 @@ impl Respond for Graph {
             .position(|(what, _)| line.contains(what));
         let fault = at_number.or_else(|| by_name.map(|at| served.faults.remove(at).1));
         let never = || ResponseTemplate::new(200).set_delay(Duration::from_secs(600));
-        match fault {
-            None => served.answer(&method, &path, request, &address),
+        let answer = match fault {
+            None => {
+                let answer = served.answer(&method, &path, request, &address);
+                match &served.slow {
+                    Some((what, wait)) if line.contains(what) => answer.set_delay(*wait),
+                    _ => answer,
+                }
+            }
             Some(Fault::Lost) => {
                 served.answer(&method, &path, request, &address);
                 error(503, "ServiceUnavailable")
@@ -396,14 +446,25 @@ impl Respond for Graph {
             Some(Fault::Refused(status, code)) => error(status, code),
             Some(Fault::DoneAndSilent) => {
                 served.answer(&method, &path, request, &address);
-                self.struck.notify_one();
+                served.struck.push(line.clone());
                 never()
             }
             Some(Fault::Silent) => {
-                self.struck.notify_one();
+                served.struck.push(line.clone());
                 never()
             }
+        };
+        if let Some((_, change)) = served.afterwards.take_if(|(what, _)| line.contains(&*what)) {
+            served.mails.values_mut().for_each(change);
         }
+        let after = served
+            .faults_after
+            .take_if(|(first, ..)| line.contains(&*first));
+        if let Some((_, what, fault)) = after {
+            // The client asks a second time by itself.
+            served.faults.extend([(what.clone(), fault), (what, fault)]);
+        }
+        answer
     }
 }
 
@@ -416,14 +477,57 @@ impl Graph {
             .push((what.to_owned(), fault));
     }
 
+    /// Another device changes every message just before the next request with `what` in it is answered.
+    pub(super) fn before(&self, what: &str, change: Change) {
+        self.served.lock().unwrap().meanwhile = Some((what.to_owned(), change));
+    }
+
+    /// Another device changes every message just after the next request with `what` in it was answered.
+    pub(super) fn after(&self, what: &str, change: Change) {
+        self.served.lock().unwrap().afterwards = Some((what.to_owned(), change));
+    }
+
+    /// Once a request with `first` in it was answered, the next one with `what` in it goes wrong, and so does
+    /// the client's own repetition.
+    pub(super) fn fail_after(&self, first: &str, what: &str, fault: Fault) {
+        self.served.lock().unwrap().faults_after = Some((first.to_owned(), what.to_owned(), fault));
+    }
+
+    pub(super) fn strange_ids(&self) {
+        self.served.lock().unwrap().strange_ids = true;
+    }
+
+    pub(super) fn slow(&self, what: &str, wait: Duration) {
+        self.served.lock().unwrap().slow = Some((what.to_owned(), wait));
+    }
+
+    /// Nothing that has not gone wrong yet does.
+    pub(super) fn forgive(&self) {
+        self.served.lock().unwrap().faults.clear();
+    }
+
     /// The request with this number, from 0, goes wrong.
     pub(super) fn fail_at(&self, number: Option<usize>, fault: Fault) {
         self.served.lock().unwrap().fault_at = number.map(|number| (number, fault));
     }
 
-    /// Waits until a request got no answer.
-    pub(super) async fn struck(&self) {
-        self.struck.notified().await;
+    /// Waits until a request with `what` in it got no answer. It is named, so that one which was struck
+    /// earlier is not taken for it.
+    pub(super) async fn struck(&self, what: &str) {
+        let end = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            {
+                let mut served = self.served.lock().unwrap();
+                if let Some(at) = served.struck.iter().position(|line| line.contains(what)) {
+                    served.struck.remove(at);
+                    return;
+                }
+                let asked = &served.asked;
+                let now = tokio::time::Instant::now();
+                assert!(now < end, "{what} was not asked for: {asked:#?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     pub(super) fn sent(&self) -> Vec<Mail> {
@@ -444,7 +548,7 @@ impl Graph {
     /// The drafts in Drafts.
     pub(super) fn drafts(&self) -> Vec<Mail> {
         let mut mails = self.mails();
-        mails.retain(|mail| mail.is_draft && !mail.is_deleted);
+        mails.retain(|mail| mail.is_draft && !mail.is_deleted && !mail.is_gone);
         mails
     }
 
@@ -472,8 +576,9 @@ impl Graph {
         change(&mut served.mails);
         for (id, html) in before {
             if let Some(mail) = served.mails.get_mut(&id)
-                && mail.html != html
+                && (mail.html != html || mail.touched)
             {
+                mail.touched = false;
                 mail.modified = last;
             }
         }
@@ -503,24 +608,56 @@ impl Graph {
 pub(super) struct Tokens {
     pub(super) problem: Arc<Mutex<Option<TokenProblem>>>,
     pub(super) refused: Arc<Mutex<u32>>,
+    gate: Arc<Mutex<Option<Arc<Gate>>>>,
+}
+
+/// Holds the next request that asks for a token until it is opened.
+#[derive(Default)]
+pub(super) struct Gate {
+    reached: Notify,
+    opened: Notify,
+}
+
+impl Gate {
+    pub(super) async fn reached(&self) {
+        let reached = tokio::time::timeout(PATIENCE, self.reached.notified());
+        reached.await.expect("something is asked for");
+    }
+
+    pub(super) fn open(&self) {
+        self.opened.notify_one();
+    }
 }
 
 impl Tokens {
     pub(super) fn problem(&self, problem: Option<TokenProblem>) {
         *self.problem.lock().unwrap() = problem;
     }
+
+    pub(super) fn hold_next(&self) -> Arc<Gate> {
+        let gate = Arc::<Gate>::default();
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
 }
 
 impl AccessTokens for Tokens {
     fn access_token(&self) -> impl Future<Output = Result<AccessToken, TokenUnavailable>> + Send {
         let problem = *self.problem.lock().unwrap();
-        std::future::ready(match problem {
-            Some(problem) => Err(TokenUnavailable::bare(problem)),
-            None => Ok(AccessToken::new(
-                "fake-token".to_owned(),
-                SystemTime::now() + Duration::from_secs(3600),
-            )),
-        })
+        let gate = self.gate.lock().unwrap().take();
+        async move {
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.opened.notified().await;
+            }
+            match problem {
+                Some(problem) => Err(TokenUnavailable::bare(problem)),
+                None => Ok(AccessToken::new(
+                    "fake-token".to_owned(),
+                    SystemTime::now() + Duration::from_secs(3600),
+                )),
+            }
+        }
     }
 
     fn reject(&self, _refused: &AccessToken) -> impl Future<Output = ()> + Send {
@@ -566,6 +703,30 @@ async fn add_folder(store: &Store, account: AccountId) -> FolderId {
         cursor: DeltaCursor::Next("folders".parse().unwrap()),
     };
     store.apply_folder_page(account, page).await.unwrap().added[0]
+}
+
+/// The folders of an account around Drafts and Deleted Items, as [`Graph`] has them.
+async fn add_folders(store: &Store, account: AccountId) {
+    let folder = |id: &str, parent: &str, role| {
+        FolderChange::Upsert(RemoteFolder {
+            server_id: id.parse().unwrap(),
+            parent: Some(parent.parse().unwrap()),
+            name: FolderName::new(id),
+            role,
+            unread: 0,
+            total: 0,
+            hidden: false,
+        })
+    };
+    let page = FolderPage {
+        changes: vec![
+            folder("drafts", "root", FolderRole::Drafts),
+            folder("deleted-items", "root", FolderRole::DeletedItems),
+            folder("old-drafts", "deleted-items", FolderRole::Regular),
+        ],
+        cursor: DeltaCursor::Next("folders".parse().unwrap()),
+    };
+    store.apply_folder_page(account, page).await.unwrap();
 }
 
 pub(super) fn person(name: &str, address: &str) -> Person {
@@ -652,10 +813,12 @@ impl Bench {
         (self.inputs, self.events, self.hub) = (inputs, events, hub);
     }
 
+    /// Ends the hub as quitting does. Requests without an answer end after a minute, so this also says
+    /// that they are not waited for.
     pub(super) async fn stop(&mut self) {
         let (reply, done) = oneshot::channel();
         self.inputs.send(Input::Shutdown(reply)).unwrap();
-        tokio::time::timeout(Duration::from_secs(4), done)
+        tokio::time::timeout(PATIENCE, done)
             .await
             .expect("the hub stops in time")
             .unwrap();
@@ -894,6 +1057,19 @@ impl Bench {
     ) -> MessageId {
         self.graph.put(id, html, false, files);
         self.known(id, !files.is_empty(), change).await
+    }
+
+    /// The folders are known on this computer.
+    pub(super) async fn folders(&self) {
+        add_folders(&self.store, self.account()).await;
+    }
+
+    /// Renames a column of the database, so that what needs it fails.
+    pub(super) fn rename(&self, table: &str, from: &str, to: &str) {
+        rusqlite::Connection::open(self.dir.path().join("data").join("mail.db"))
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {table} RENAME COLUMN {from} TO {to}"))
+            .unwrap();
     }
 
     /// Puts a message here that the server has.

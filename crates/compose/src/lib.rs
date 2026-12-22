@@ -45,7 +45,9 @@ pub use draft::{
     Answering, Attachment, AttachmentId, Changes, Draft, DraftSignature, Envelope, Parts, Save,
     SavedState, Sender, SignatureId,
 };
-pub use fragment::{Converted, Fragment, MAX_EDITOR_BYTES, MAX_PICTURE_WIDTH, TextTooLong};
+pub use fragment::{
+    Converted, Fragment, MAX_EDITOR_BYTES, MAX_KEPT_BYTES, MAX_PICTURE_WIDTH, TextTooLong,
+};
 pub use link::link_target;
 pub use mail_link::{MAX_MAIL_LINK_BYTES, MAX_MAIL_LINK_RECIPIENTS, MailLink, MailLinkError};
 pub use original::{AnswerKind, AnswerRecipients, Original, OriginalBody, OwnAddresses};

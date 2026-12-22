@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use my_mail_model::{Classification, FolderId, FolderName, FolderRole, ListScope};
+use my_mail_model::{AccountId, Classification, FolderId, FolderName, FolderRole, ListScope};
 
 use crate::mail::SelectionFacts;
 
@@ -140,6 +140,7 @@ commands! {
     ViewSource "view-source" "View source" Messages Messages "code" [] ["headers", "raw", "original"];
 
     NewMail "new-mail" "New mail" Writing Window "pencil" ["Ctrl+N", "Ctrl+Shift+M"] ["compose", "write", "message"];
+    OpenWindow "open-window" "Open in its own window" Messages Messages "" ["Ctrl+O"] ["separate", "pop out", "double click"];
     Reply "reply" "Reply" Writing Messages "reply" ["Ctrl+R"] ["answer", "respond"];
     ReplyAll "reply-all" "Reply all" Writing Messages "reply-all" ["Ctrl+Shift+R"] ["answer", "respond"];
     Forward "forward" "Forward" Writing Messages "forward" ["Ctrl+F"] ["send on"];
@@ -237,6 +238,8 @@ pub struct Situation {
     pub pictures_allowed: bool,
     /// Whether there is something to undo.
     pub can_undo: bool,
+    /// Whether what is read has one message to answer, though all of its conversation is selected.
+    pub one_to_answer: bool,
 }
 
 /// Why a command cannot run now. `Display` is the reason as drawn.
@@ -345,11 +348,16 @@ pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
         }
         CommandId::NotJunk => unless(role != Some(FolderRole::JunkEmail), Unavailable::NotInJunk),
         CommandId::Undo => unless(!now.can_undo, Unavailable::NothingToUndo),
-        CommandId::Reply
-        | CommandId::ReplyAll
-        | CommandId::Forward
-        | CommandId::SaveAs
-        | CommandId::ViewSource => unless(facts.messages > 1, Unavailable::OneMessage),
+        CommandId::Reply | CommandId::ReplyAll | CommandId::Forward => {
+            place(FolderRole::Drafts, "Drafts")?;
+            unless(
+                facts.messages > 1 && !now.one_to_answer,
+                Unavailable::OneMessage,
+            )
+        }
+        CommandId::SaveAs | CommandId::ViewSource => {
+            unless(facts.messages > 1, Unavailable::OneMessage)
+        }
         CommandId::BlockPictures => {
             unless(facts.messages > 1, Unavailable::OneMessage)?;
             unless(!now.pictures_allowed, Unavailable::PicturesBlocked)
@@ -615,6 +623,166 @@ pub fn folder_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<
     )
 }
 
+/// Lines of the folder pane's menus that are the pane's own, not commands.
+pub mod pane {
+    /// Opens the row.
+    pub const OPEN: &str = "open";
+    /// Closes an account.
+    pub const COLLAPSE: &str = "collapse";
+    /// Opens an account.
+    pub const EXPAND: &str = "expand";
+    /// Opens an account's automatic replies.
+    pub const AUTOMATIC_REPLIES: &str = "automatic-replies";
+    /// Signs an account in again.
+    pub const SIGN_IN_AGAIN: &str = "sign-in-again";
+    /// Moves an account up.
+    pub const MOVE_UP: &str = "move-up";
+    /// Moves an account down.
+    pub const MOVE_DOWN: &str = "move-down";
+    /// Opens a favourite where it is.
+    pub const SHOW_IN_ACCOUNT: &str = "show-in-account";
+    /// Opens an account's settings.
+    pub const ACCOUNT_SETTINGS: &str = "account-settings";
+    /// Adds an account.
+    pub const ADD_ACCOUNT: &str = "add-account";
+}
+
+/// A line of a folder pane menu. A line is drawn between two groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneLine {
+    /// Its group.
+    pub group: usize,
+    /// A command's id, or one of [`pane`].
+    pub id: &'static str,
+    /// What it is called now.
+    pub text: String,
+    /// Its keys, or none.
+    pub keys: &'static str,
+    /// Whether it cannot be taken back.
+    pub destructive: bool,
+    /// Whether it can be done now: what cannot is shown and rests.
+    pub available: bool,
+}
+
+impl PaneLine {
+    fn new(group: usize, id: &'static str, text: impl Into<String>, keys: &'static str) -> Self {
+        Self {
+            group,
+            id,
+            text: text.into(),
+            keys,
+            destructive: false,
+            available: true,
+        }
+    }
+
+    fn of(group: usize, id: CommandId) -> Self {
+        let command = command(id);
+        let keys = command.keys.first().copied().unwrap_or("");
+        Self::new(group, command.id.id(), command.name, keys)
+    }
+
+    fn when(self, available: bool) -> Self {
+        Self { available, ..self }
+    }
+}
+
+/// A row of the folder pane, for its menu.
+#[derive(Debug)]
+pub enum PaneRow<'a> {
+    /// All inboxes, with their unread messages.
+    AllInboxes(u32),
+    /// Flagged or Drafts: they only open.
+    Gathered,
+    /// A folder among the favourites, with its unread messages.
+    Favourite(u32),
+    /// A folder in its account.
+    Folder(&'a Situation),
+    /// An account.
+    Account(AccountRow),
+    /// The space under the rows, with the account a new folder would be in.
+    Space(Option<&'a str>),
+}
+
+/// An account in the folder pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountRow {
+    /// Its folders are shown.
+    pub expanded: bool,
+    /// Its folders are known, so one can be added.
+    pub has_folders: bool,
+    /// It has to sign in again.
+    pub needs_sign_in: bool,
+    /// It is the first one.
+    pub first: bool,
+    /// It is the last one.
+    pub last: bool,
+}
+
+/// The menu of a row of the folder pane (`docs/DESIGN.md` §3.12 and §3.24). `offered` says which
+/// commands the interface has.
+#[must_use]
+pub fn pane_menu(row: &PaneRow<'_>, offered: impl Fn(CommandId) -> bool) -> Vec<PaneLine> {
+    use CommandId as C;
+    let open = || PaneLine::new(0, pane::OPEN, "Open", "Enter");
+    let new_folder = |text: String| PaneLine {
+        text,
+        ..PaneLine::of(0, C::NewFolder)
+    };
+    match *row {
+        PaneRow::AllInboxes(unread) => {
+            vec![open(), PaneLine::of(0, C::MarkAllRead).when(unread > 0)]
+        }
+        PaneRow::Gathered => vec![open()],
+        PaneRow::Favourite(unread) => vec![
+            open(),
+            PaneLine::of(0, C::MarkAllRead).when(unread > 0),
+            PaneLine::new(1, pane::SHOW_IN_ACCOUNT, "Show in its account", ""),
+            PaneLine::of(1, C::RemoveFavourite),
+        ],
+        PaneRow::Folder(now) => {
+            let lines = folder_menu(now, offered).into_iter().map(|line| PaneLine {
+                destructive: line.destructive,
+                ..PaneLine::new(line.group, line.command.id(), line.text, line.keys)
+            });
+            std::iter::once(open()).chain(lines).collect()
+        }
+        PaneRow::Account(account) => vec![
+            if account.expanded {
+                PaneLine::new(0, pane::COLLAPSE, "Collapse", "Left")
+            } else {
+                PaneLine::new(0, pane::EXPAND, "Expand", "Right")
+            },
+            new_folder("New folder…".to_owned()).when(account.has_folders),
+            PaneLine::new(1, pane::AUTOMATIC_REPLIES, "Automatic replies…", ""),
+            PaneLine::new(1, pane::SIGN_IN_AGAIN, "Sign in again", "").when(account.needs_sign_in),
+            PaneLine::new(2, pane::MOVE_UP, "Move up", "Alt+Up").when(!account.first),
+            PaneLine::new(2, pane::MOVE_DOWN, "Move down", "Alt+Down").when(!account.last),
+            PaneLine::new(3, pane::ACCOUNT_SETTINGS, "Account settings…", ""),
+        ],
+        PaneRow::Space(account) => account
+            .map(|name| new_folder(format!("New folder in {name}…")))
+            .into_iter()
+            .chain([PaneLine::new(0, pane::ADD_ACCOUNT, "Add an account", "")])
+            .collect(),
+    }
+}
+
+/// Whether what is selected can be dropped on a folder: one of its own account that it is not all in
+/// already. Nothing is put in Snoozed (`snoozed`) by hand.
+#[must_use]
+pub fn takes_drop(
+    selected: &SelectionFacts,
+    folder: FolderId,
+    account: AccountId,
+    snoozed: Option<FolderId>,
+) -> bool {
+    selected.messages > 0
+        && selected.account == Some(account)
+        && selected.folder != Some(folder)
+        && snoozed != Some(folder)
+}
+
 /// Which way "always for this sender" and the menu's Focused or Other line go.
 #[must_use]
 pub fn focus_of(id: CommandId) -> Option<Classification> {
@@ -815,6 +983,15 @@ mod tests {
     fn what_does_not_apply_says_why() {
         let mut now = selected(2, FolderRole::Inbox);
         assert_eq!(why(CommandId::Reply, &now), "Select only one message");
+        // A conversation is answered at its newest message.
+        now.one_to_answer = true;
+        assert_eq!(availability(CommandId::Reply, &now), Ok(()));
+        assert_eq!(why(CommandId::SaveAs, &now), "Select only one message");
+        now.one_to_answer = false;
+        assert_eq!(
+            why(CommandId::Forward, &selected(1, FolderRole::Drafts)),
+            "Not from Drafts"
+        );
         assert_eq!(
             why(CommandId::BlockPictures, &now),
             "Select only one message"
@@ -960,6 +1137,104 @@ mod tests {
                 (2, "view-source")
             ]
         );
+    }
+
+    #[test]
+    fn every_row_of_the_folder_pane_has_its_menu() {
+        let menu = |row: PaneRow<'_>| pane_menu(&row, |_| true);
+        let ids = |lines: &[PaneLine]| -> Vec<(usize, &'static str, bool)> {
+            let line = |line: &PaneLine| (line.group, line.id, line.available);
+            lines.iter().map(line).collect()
+        };
+        assert_eq!(
+            ids(&menu(PaneRow::AllInboxes(3))),
+            [(0, "open", true), (0, "mark-all-read", true)]
+        );
+        assert_eq!(ids(&menu(PaneRow::Gathered)), [(0, "open", true)]);
+        assert_eq!(
+            ids(&menu(PaneRow::Favourite(0))),
+            [
+                (0, "open", true),
+                (0, "mark-all-read", false),
+                (1, "show-in-account", true),
+                (1, "remove-favourite", true)
+            ]
+        );
+        let now = Situation {
+            folder: Some(folder(FolderRole::JunkEmail, "Junk Email")),
+            ..Situation::default()
+        };
+        let junk = menu(PaneRow::Folder(&now));
+        assert_eq!(junk[0].id, "open");
+        let empty = junk.iter().find(|line| line.id == "empty-folder").unwrap();
+        assert!(empty.destructive);
+        let account = AccountRow {
+            has_folders: true,
+            first: true,
+            ..AccountRow::default()
+        };
+        assert_eq!(
+            ids(&menu(PaneRow::Account(account))),
+            [
+                (0, "expand", true),
+                (0, "new-folder", true),
+                (1, "automatic-replies", true),
+                (1, "sign-in-again", false),
+                (2, "move-up", false),
+                (2, "move-down", true),
+                (3, "account-settings", true)
+            ]
+        );
+        let open = AccountRow {
+            expanded: true,
+            needs_sign_in: true,
+            last: true,
+            ..AccountRow::default()
+        };
+        assert_eq!(
+            ids(&menu(PaneRow::Account(open))),
+            [
+                (0, "collapse", true),
+                (0, "new-folder", false),
+                (1, "automatic-replies", true),
+                (1, "sign-in-again", true),
+                (2, "move-up", true),
+                (2, "move-down", false),
+                (3, "account-settings", true)
+            ]
+        );
+        let space = menu(PaneRow::Space(Some("Work")));
+        assert_eq!(space[0].text, "New folder in Work…");
+        assert_eq!(space[0].keys, "Ctrl+Shift+E");
+        assert_eq!(ids(&menu(PaneRow::Space(None))), [(0, "add-account", true)]);
+    }
+
+    #[test]
+    fn a_folder_takes_only_what_can_go_there() {
+        let (account, other) = (AccountId::random(), AccountId::random());
+        let (inbox, target) = (
+            FolderId::from_raw(1).unwrap(),
+            FolderId::from_raw(2).unwrap(),
+        );
+        let selected = SelectionFacts {
+            messages: 2,
+            account: Some(account),
+            folder: Some(inbox),
+            ..SelectionFacts::default()
+        };
+        assert!(takes_drop(&selected, target, account, None));
+        assert!(
+            !takes_drop(&selected, inbox, account, None),
+            "they are there"
+        );
+        assert!(!takes_drop(&selected, target, other, None));
+        assert!(!takes_drop(&selected, target, account, Some(target)));
+        assert!(!takes_drop(
+            &SelectionFacts::default(),
+            target,
+            account,
+            None
+        ));
     }
 
     #[test]

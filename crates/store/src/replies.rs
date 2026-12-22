@@ -9,6 +9,7 @@ use std::fmt;
 use my_mail_model::{AccountId, Timestamp};
 use rusqlite::params;
 
+use crate::accounts::durably;
 use crate::db::Db;
 use crate::{Store, StoreError};
 
@@ -82,25 +83,27 @@ impl Store {
         kept: KeptReplies,
     ) -> Result<(), StoreError> {
         self.call(move |connection, path| {
-            let (known, read_at) = kept.known.unzip();
-            let written = Db::new(connection, path).run(
-                "INSERT INTO automatic_replies (account_id, known, read_at, unsaved, turned_off) \
-                 SELECT id, ?2, ?3, ?4, ?5 FROM accounts WHERE id = ?1 \
-                 ON CONFLICT (account_id) DO UPDATE SET known = excluded.known, \
-                 read_at = excluded.read_at, unsaved = excluded.unsaved, \
-                 turned_off = excluded.turned_off",
-                params![
-                    account.to_string(),
-                    known,
-                    read_at.map(Timestamp::unix_millis),
-                    kept.unsaved,
-                    kept.turned_off
-                ],
-            )?;
-            if written == 0 {
-                return Err(StoreError::NotFound { id: account });
-            }
-            Ok(())
+            durably(connection, path, |connection| {
+                let (known, read_at) = kept.known.unzip();
+                let written = Db::new(connection, path).run(
+                    "INSERT INTO automatic_replies (account_id, known, read_at, unsaved, turned_off) \
+                     SELECT id, ?2, ?3, ?4, ?5 FROM accounts WHERE id = ?1 \
+                     ON CONFLICT (account_id) DO UPDATE SET known = excluded.known, \
+                     read_at = excluded.read_at, unsaved = excluded.unsaved, \
+                     turned_off = excluded.turned_off",
+                    params![
+                        account.to_string(),
+                        known,
+                        read_at.map(Timestamp::unix_millis),
+                        kept.unsaved,
+                        kept.turned_off
+                    ],
+                )?;
+                if written == 0 {
+                    return Err(StoreError::NotFound { id: account });
+                }
+                Ok(())
+            })
         })
         .await
     }

@@ -270,6 +270,33 @@ async fn a_trial_without_a_desktop_says_so() {
         window: ParentWindow::none(),
     });
     assert_eq!(bench.event().await, AppEvent::TryMailLinkFailed);
+    for page in [AppPage::Source, AppPage::Report] {
+        assert!(page.url().starts_with("https://"), "{page:?}");
+        bench.send(AppCommand::OpenPage {
+            page,
+            window: ParentWindow::none(),
+        });
+        assert_eq!(bench.event().await, AppEvent::PageFailed(page));
+    }
+    // No link in a mail that is written opens anything but a page or a mail.
+    for url in [
+        "https://example.com/a",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "mailto:",
+        "",
+    ] {
+        bench.send(AppCommand::OpenLink {
+            url: url.to_owned(),
+            window: ParentWindow::none(),
+        });
+        assert_eq!(bench.event().await, AppEvent::LinkFailed, "{url}");
+    }
+    bench.send(AppCommand::OpenLink {
+        url: "mailto:sam@example.com".to_owned(),
+        window: ParentWindow::none(),
+    });
+    assert!(matches!(bench.event().await, AppEvent::Write { .. }));
 }
 
 #[test]

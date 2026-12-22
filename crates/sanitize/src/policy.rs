@@ -35,6 +35,10 @@ pub struct Limits {
     pub max_css_bytes: usize,
     /// The largest picture a message may carry inside its HTML (a `data:` URL), in bytes.
     pub max_data_image_bytes: usize,
+    /// How much work the markup may take, in steps of the tree builder; after that only the text is kept
+    /// ([`LimitsReached::markup`](crate::LimitsReached::markup)). No limit ([`u64::MAX`]) is for
+    /// HTML of the app's own.
+    pub max_work: u64,
 }
 
 impl Default for Limits {
@@ -45,6 +49,8 @@ impl Default for Limits {
     ///   the page around the message.
     /// - 512 KiB of style sheets: Gmail reads 16 KiB, large newsletters carry about 100.
     /// - 2 MiB for one picture inside the HTML; larger ones belong in an attached part (`cid:`).
+    /// - 40 million steps: a thread of 1500 replies needs a twentieth of it, and messages made to be
+    ///   slow reach it within a second.
     fn default() -> Self {
         Self {
             max_input_bytes: 8 * 1024 * 1024,
@@ -53,6 +59,7 @@ impl Default for Limits {
             max_depth: 256,
             max_css_bytes: 512 * 1024,
             max_data_image_bytes: 2 * 1024 * 1024,
+            max_work: crate::parse::MAX_WORK,
         }
     }
 }

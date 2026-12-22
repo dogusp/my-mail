@@ -1,0 +1,243 @@
+//! What the main window's objects know of the accounts and their folders: the core's events put
+//! together. Each object keeps its own, so none has to wait for another.
+
+use std::collections::HashMap;
+
+use my_mail_core::{
+    AccountFolders, AccountId, AccountKind, AccountSummary, Activity, Event, Favourites, FolderId,
+    FolderRole, FolderRow, MailEvent, SyncStatus,
+};
+
+/// The accounts, their folders and how their sync stands.
+#[derive(Debug, Default)]
+pub(crate) struct MailData {
+    accounts: Vec<AccountSummary>,
+    trees: HashMap<AccountId, AccountFolders>,
+    favourites: Option<Favourites>,
+    syncs: HashMap<AccountId, SyncStatus>,
+}
+
+impl MailData {
+    /// Takes in `event`; false when it says nothing of this.
+    pub(crate) fn apply(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Accounts(accounts) => {
+                self.accounts.clone_from(accounts);
+                // An account that left has no event of its own.
+                let here = |id: &AccountId| accounts.iter().any(|account| account.id == *id);
+                self.trees.retain(|id, _| here(id));
+                self.syncs.retain(|id, _| here(id));
+            }
+            Event::Mail(MailEvent::Folders(tree)) => {
+                self.trees.insert(tree.account, tree.clone());
+            }
+            Event::Mail(MailEvent::Favourites(favourites)) => {
+                self.favourites = Some(favourites.clone());
+            }
+            Event::Mail(MailEvent::Sync(sync)) => {
+                self.syncs.insert(sync.account, sync.status.clone());
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The accounts, in the user's order.
+    pub(crate) fn accounts(&self) -> &[AccountSummary] {
+        &self.accounts
+    }
+
+    pub(crate) fn account(&self, id: AccountId) -> Option<&AccountSummary> {
+        self.accounts.iter().find(|account| account.id == id)
+    }
+
+    /// An account's folders; `None` before the core has told them.
+    pub(crate) fn tree(&self, id: AccountId) -> Option<&AccountFolders> {
+        self.trees.get(&id)
+    }
+
+    pub(crate) fn favourites(&self) -> Option<&Favourites> {
+        self.favourites.as_ref()
+    }
+
+    pub(crate) fn sync(&self, id: AccountId) -> Option<&SyncStatus> {
+        self.syncs.get(&id)
+    }
+
+    /// A folder with its account.
+    pub(crate) fn folder(&self, id: FolderId) -> Option<(AccountId, &FolderRow)> {
+        self.trees
+            .values()
+            .find_map(|tree| Some((tree.account, tree.rows.iter().find(|row| row.id == id)?)))
+    }
+
+    /// An account's Inbox.
+    pub(crate) fn inbox(&self, account: AccountId) -> Option<&FolderRow> {
+        self.trees
+            .get(&account)?
+            .rows
+            .iter()
+            .find(|row| row.role == FolderRole::Inbox)
+    }
+
+    /// Whether the account has to sign in again. The accounts' list and the sync say it at slightly
+    /// different times; either is enough.
+    pub(crate) fn needs_sign_in(&self, id: AccountId) -> bool {
+        self.account(id)
+            .is_some_and(|account| account.needs_sign_in)
+            || self
+                .sync(id)
+                .is_some_and(|sync| sync.activity == Activity::NeedsSignIn)
+    }
+
+    /// What an account is called in the main window: "Work" or "Personal", or its address when
+    /// there is more than one of its kind.
+    pub(crate) fn name(&self, id: AccountId) -> &str {
+        let Some(account) = self.account(id) else {
+            return "";
+        };
+        let same = |other: &&AccountSummary| other.kind == account.kind;
+        if self.accounts.iter().filter(same).count() > 1 {
+            &account.address
+        } else {
+            kind_word(account.kind)
+        }
+    }
+}
+
+fn kind_word(kind: AccountKind) -> &'static str {
+    match kind {
+        AccountKind::Personal => "Personal",
+        AccountKind::WorkOrSchool => "Work",
+    }
+}
+
+/// "Microsoft 365" or "Outlook.com".
+pub(crate) fn provider(kind: AccountKind) -> &'static str {
+    match kind {
+        AccountKind::Personal => "Outlook.com",
+        AccountKind::WorkOrSchool => "Microsoft 365",
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use my_mail_core::{AccountSync, FavouriteCounts, FolderName};
+
+    use super::*;
+
+    pub(crate) fn account(kind: AccountKind, address: &str) -> AccountSummary {
+        AccountSummary {
+            id: AccountId::random(),
+            display_name: "Alex Morgan".to_owned(),
+            address: address.to_owned(),
+            initials: "AM".to_owned(),
+            kind,
+            own_registration: false,
+            needs_sign_in: false,
+        }
+    }
+
+    pub(crate) fn folder_id(id: i64) -> FolderId {
+        FolderId::from_raw(id).expect("a folder's id")
+    }
+
+    pub(crate) fn folder(id: i64, name: &str, role: FolderRole, unread: u32) -> FolderRow {
+        FolderRow {
+            id: folder_id(id),
+            name: FolderName::new(name),
+            role,
+            depth: 0,
+            has_children: false,
+            collapsed: false,
+            unread,
+            total: unread + 2,
+            loaded: true,
+        }
+    }
+
+    pub(crate) fn tree(account: &AccountSummary, rows: Vec<FolderRow>) -> Event {
+        Event::Mail(MailEvent::Folders(AccountFolders {
+            account: account.id,
+            collapsed_unread: rows.iter().map(|row| row.unread).max().unwrap_or(0),
+            rows,
+            collapsed: false,
+            snoozed: None,
+            recent: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn favourites(folders: Vec<my_mail_core::FavouriteFolder>) -> Event {
+        Event::Mail(MailEvent::Favourites(Favourites {
+            counts: FavouriteCounts {
+                all_inboxes_unread: 10,
+                flagged: 4,
+                drafts: 2,
+            },
+            folders,
+        }))
+    }
+
+    pub(crate) fn sync(account: &AccountSummary, status: SyncStatus) -> Event {
+        Event::Mail(MailEvent::Sync(AccountSync {
+            account: account.id,
+            status,
+        }))
+    }
+
+    pub(crate) fn activity(activity: Activity) -> SyncStatus {
+        SyncStatus {
+            activity,
+            ..SyncStatus::default()
+        }
+    }
+
+    #[test]
+    fn an_account_is_named_by_its_kind_while_that_is_enough() {
+        let mut data = MailData::default();
+        let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        let home = account(AccountKind::Personal, "alex@example.org");
+        data.apply(&Event::Accounts(vec![work.clone(), home.clone()]));
+        assert_eq!(data.name(work.id), "Work");
+        assert_eq!(data.name(home.id), "Personal");
+        let second = account(AccountKind::WorkOrSchool, "a.morgan@example.net");
+        data.apply(&Event::Accounts(vec![
+            work.clone(),
+            home.clone(),
+            second.clone(),
+        ]));
+        assert_eq!(data.name(work.id), "alex.morgan@example.com");
+        assert_eq!(data.name(second.id), "a.morgan@example.net");
+        assert_eq!(data.name(home.id), "Personal");
+        assert_eq!(data.name(AccountId::random()), "");
+    }
+
+    #[test]
+    fn what_belongs_to_an_account_goes_with_it() {
+        let mut data = MailData::default();
+        let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        data.apply(&Event::Accounts(vec![work.clone()]));
+        data.apply(&tree(&work, vec![folder(1, "Inbox", FolderRole::Inbox, 7)]));
+        data.apply(&sync(&work, activity(Activity::NeedsSignIn)));
+        assert_eq!(
+            data.folder(folder_id(1)).map(|found| found.0),
+            Some(work.id)
+        );
+        assert_eq!(data.inbox(work.id).map(|row| row.unread), Some(7));
+        assert!(data.needs_sign_in(work.id));
+        assert!(!data.apply(&Event::Accounts(Vec::new())) || data.accounts().is_empty());
+        assert!(data.tree(work.id).is_none());
+        assert!(data.sync(work.id).is_none());
+        assert!(data.folder(folder_id(1)).is_none());
+        assert!(!data.needs_sign_in(work.id));
+    }
+
+    #[test]
+    fn the_accounts_list_can_say_it_needs_signing_in_too() {
+        let mut data = MailData::default();
+        let mut work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        work.needs_sign_in = true;
+        data.apply(&Event::Accounts(vec![work.clone()]));
+        assert!(data.needs_sign_in(work.id));
+    }
+}

@@ -18,7 +18,7 @@ use my_mail_store::{
     Store, StoreError,
 };
 
-use super::courier::{Trouble, is_changed, new_key};
+use super::courier::{Now, Trouble, compare, is_in_bin, new_key};
 use super::record::{
     Answered, Fields, Revived, graph_id, importance_number, revive, revive_text, seen, written,
 };
@@ -77,6 +77,30 @@ pub(super) struct Opening {
     /// What is stored of it.
     pub(super) row: Option<DraftRow>,
     pub(super) is_copy: bool,
+    /// Whether the server has it in Deleted Items: the user who opens it from there knows that.
+    pub(super) is_deleted: bool,
+}
+
+/// What was found to be opened.
+pub(super) enum Found {
+    Ready(Box<Opening>),
+    /// The server has a newer version than this computer: it takes the place of the draft that was
+    /// compared with it, if nothing happened to that meanwhile.
+    Newer {
+        old: Box<DraftRow>,
+        fetched: Box<Fetched>,
+    },
+}
+
+/// A draft of the server's that is not in the store.
+pub(super) struct Fetched {
+    account: AccountId,
+    fields: Fields,
+    html: String,
+    copy: ServerCopy,
+    parts: Vec<Part>,
+    read: Revived,
+    is_deleted: bool,
 }
 
 /// What a draft carries beside the compose crate's.
@@ -118,6 +142,17 @@ fn embedded(pictures: Vec<EmbeddedPicture>, fresh: &mut Vec<Fresh>) {
     }
 }
 
+/// The Content-IDs of the pictures a text shows.
+fn inline(pictures: &[PictureSource]) -> Vec<String> {
+    pictures
+        .iter()
+        .filter_map(|picture| match picture {
+            PictureSource::Inline(id) => Some(id.clone()),
+            PictureSource::Remote(_) => None,
+        })
+        .collect()
+}
+
 fn next_id(fresh: &[Fresh]) -> i64 {
     fresh.iter().map(|file| file.id).min().unwrap_or(0).min(0) - 1
 }
@@ -139,7 +174,6 @@ struct Part {
     name: SafeFileName,
     media_type: String,
     size: u64,
-    is_inline: bool,
     content_id: Option<String>,
 }
 
@@ -157,7 +191,6 @@ async fn parts<M: Mailbox>(
                 name: attachment.file_name(),
                 media_type: attachment.media_type,
                 size: attachment.size,
-                is_inline: attachment.is_inline,
                 content_id: attachment.content_id,
             })
         })
@@ -196,7 +229,6 @@ impl Text {
                     name: file.file_name,
                     media_type: file.media_type,
                     size: file.size,
-                    is_inline: file.is_inline,
                     content_id: file.content_id,
                 })
                 .collect(),
@@ -208,6 +240,7 @@ async fn text_of<M: Mailbox>(
     store: &Store,
     client: Option<&GraphClient<M>>,
     message: &MessageToRead,
+    kind: AnswerKind,
 ) -> Result<Text, Trouble> {
     let kept = store
         .body(message.message.id)
@@ -218,11 +251,26 @@ async fn text_of<M: Mailbox>(
             None
         });
     let kept = match kept {
-        Some((body, true)) => return Ok(Text::kept(body)),
+        // A forward takes every file along, so "no files" is asked about once more: it may have been kept
+        // before the list was asked for each time (`reading/load.rs`).
+        Some((body, true)) if kind != AnswerKind::Forward || !body.attachments.is_empty() => {
+            return Ok(Text::kept(body));
+        }
+        Some((body, true)) => {
+            let mut text = Text::kept(body);
+            let id = graph_id(&message.message.server_id);
+            if let Some((client, id)) = client.zip(id) {
+                match parts(client, &id).await {
+                    Ok(parts) => text.parts = parts,
+                    Err(error) => tracing::debug!(%error, "the files of a forward are as kept"),
+                }
+            }
+            return Ok(text);
+        }
         Some((body, false)) => Some(Text::kept(body)),
         None => None,
     };
-    match (fetched(client, message).await, kept) {
+    match (fetched(client, message, kind).await, kept) {
         // An older text is better than none, and it is the one the user has read.
         (Err(error), Some(kept)) => {
             tracing::debug!(%error, "an answer quotes the text that is here");
@@ -236,6 +284,7 @@ async fn text_of<M: Mailbox>(
 async fn fetched<M: Mailbox>(
     client: Option<&GraphClient<M>>,
     message: &MessageToRead,
+    answer: AnswerKind,
 ) -> Result<Text, Trouble> {
     let gone = || GraphError::InvalidInput("the message's id is none");
     let client = client.ok_or_else(gone)?;
@@ -247,7 +296,9 @@ async fn fetched<M: Mailbox>(
         BodyContent::Html(html) => (BodyKind::Html, html),
         BodyContent::Text(text) => (BodyKind::Text, text),
     };
-    let has_parts = body.has_attachments
+    // Microsoft does not count those of the text; a forward takes them along.
+    let has_parts = answer == AnswerKind::Forward
+        || body.has_attachments
         || message.message.has_attachments
         || content.to_ascii_lowercase().contains("cid:");
     Ok(Text {
@@ -275,7 +326,7 @@ pub(super) async fn answer<M: Mailbox>(
     aliases: Vec<String>,
     signature: DraftSignature,
 ) -> Result<Opening, Trouble> {
-    let text = text_of(&store, client.as_ref(), &message).await?;
+    let text = text_of(&store, client.as_ref(), &message, kind).await?;
     tokio::task::spawn_blocking(move || {
         build_answer(message, text, kind, &from, &aliases, signature)
     })
@@ -323,20 +374,14 @@ fn build_answer(
     let mut quote = Quote::new(&original, kind);
     let mut fresh = Vec::new();
     let pictures = quote.take_embedded();
-    let shown: Vec<&str> = quote
-        .pictures()
-        .iter()
-        .filter_map(|picture| match picture {
-            PictureSource::Inline(id) => Some(id.as_str()),
-            PictureSource::Remote(_) => None,
-        })
-        .collect();
+    let shown = inline(quote.pictures());
     for part in text.parts {
         let is_shown = part
             .content_id
             .as_ref()
-            .is_some_and(|id| shown.contains(&id.as_str()));
-        if is_shown || (kind == AnswerKind::Forward && !part.is_inline) {
+            .is_some_and(|id| shown.contains(id));
+        // One that is not in the text is a file to see and to take out, whatever its sender called it.
+        if is_shown || kind == AnswerKind::Forward {
             fresh.push(Fresh {
                 id: next_id(&fresh),
                 name: part.name,
@@ -377,12 +422,14 @@ fn build_answer(
         fresh,
         row: None,
         is_copy: false,
+        is_deleted: false,
     }
 }
 
 /// Opens a message in Drafts. When it is `here` already, that one is opened if it has something the
 /// server does not, or is as the server has it, or the server cannot be asked; otherwise it was changed
-/// on another device and is read anew.
+/// on another device and is read anew. While the server is asked the user may open and change the one
+/// that is here, so whether it makes room is decided by the hub ([`Found::Newer`]).
 pub(super) async fn message<M: Mailbox>(
     store: Store,
     client: GraphClient<M>,
@@ -390,34 +437,50 @@ pub(super) async fn message<M: Mailbox>(
     here: Option<my_mail_model::DraftId>,
     from: Sender,
     known: Known,
-) -> Result<Option<Opening>, Trouble> {
+) -> Result<Option<Found>, Trouble> {
     let row = match here {
         Some(draft) => store.draft(draft).await?,
         None => None,
     };
-    if let Some(row) = row {
-        let is_ahead = row.saved_revision < row.revision
-            || row.dropped
-            || row.outbox.is_some()
-            || row
-                .files
-                .iter()
-                .any(|file| file.dropped || file.server_id.is_none());
-        let is_newer_there = !is_ahead
-            && match &row.server {
-                Some(copy) => is_changed(&client, copy).await.unwrap_or_else(|error| {
-                    tracing::debug!(%error, "a draft is opened as it is here");
-                    false
-                }),
-                None => false,
-            };
-        if !is_newer_there {
-            let sender = |account| (account == from.account).then_some(from);
-            return stored(store, row.id, sender, known).await;
+    let Some(row) = row else {
+        let Some(fetched) = fetch(&store, &client, server_id, from, known).await? else {
+            return Ok(None);
+        };
+        return Ok(Some(Found::Ready(Box::new(keep(&store, fetched).await?))));
+    };
+    let is_ahead = row.saved_revision < row.revision
+        || row.dropped
+        || row.outbox.is_some()
+        || row
+            .files
+            .iter()
+            .any(|file| file.dropped || file.server_id.is_none());
+    let mut is_deleted = false;
+    if !is_ahead {
+        match compare(&store, &client, &row, true).await {
+            Ok(Now::Draft {
+                is_same: true,
+                is_deleted: in_bin,
+                ..
+            }) => is_deleted = in_bin,
+            Ok(Now::Draft { is_same: false, .. } | Now::Sent | Now::Gone) => {
+                let fetched = fetch(&store, &client, server_id, from, known).await?;
+                return Ok(fetched.map(|fetched| Found::Newer {
+                    old: Box::new(row),
+                    fetched: Box::new(fetched),
+                }));
+            }
+            Err(error) => tracing::debug!(%error, "a draft is opened as it is here"),
         }
-        store.delete_draft(row.id).await?;
     }
-    from_server(store, client, server_id, from, known).await
+    let sender = |account| (account == from.account).then_some(from);
+    let opening = stored(store, row.id, sender, known).await?;
+    Ok(opening.map(|opening| {
+        Found::Ready(Box::new(Opening {
+            is_deleted,
+            ..opening
+        }))
+    }))
 }
 
 /// The text of a draft of the server's, as HTML.
@@ -458,60 +521,110 @@ fn fields_of(record: &MessageRecord, body: &MessageBody) -> Fields {
     }
 }
 
-/// Opens a draft from the server and keeps it here. One that is too long to be written back whole is
-/// opened as a copy, which is a new draft.
-pub(super) async fn from_server<M: Mailbox>(
-    store: Store,
-    client: GraphClient<M>,
+/// Reads a draft from the server; `None` when there is none, or it was sent.
+async fn fetch<M: Mailbox>(
+    store: &Store,
+    client: &GraphClient<M>,
     server_id: ServerId,
     from: Sender,
     known: Known,
-) -> Result<Option<Opening>, Trouble> {
+) -> Result<Option<Fetched>, Trouble> {
     let Some(id) = graph_id(&server_id) else {
         return Ok(None);
     };
-    let (record, body) = tokio::try_join!(client.fetch_message(&id), client.message_body(&id))?;
-    let Some((record, body)) = record.zip(body) else {
-        return Ok(None);
+    // The files are asked for whatever the message says: Microsoft counts only some of them.
+    let answers = tokio::try_join!(
+        client.fetch_message(&id),
+        client.message_body(&id),
+        parts(client, &id)
+    );
+    let (record, body, parts) = match answers {
+        Ok((Some(record), Some(body), parts)) => (record, body, parts),
+        Ok(_) | Err(GraphError::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
     if !record.is_draft {
-        // It was sent meanwhile.
         return Ok(None);
     }
+    let account = from.account;
+    let is_deleted = match &record.folder_id {
+        Some(folder) => is_in_bin(store, client, account, folder).await?,
+        None => false,
+    };
     let html = html_of(&body);
-    let has_parts = body.has_attachments
-        || record.has_attachments
-        || html.to_ascii_lowercase().contains("cid:");
-    let parts = if has_parts {
-        parts(&client, &id).await?
-    } else {
-        Vec::new()
-    };
     let fields = fields_of(&record, &body);
-    let read = {
-        let (fields, html, from) = (fields.clone(), html.clone(), from.clone());
-        tokio::task::spawn_blocking(move || revive_text(&fields, &html, from, &known, Vec::new()))
-            .await
-            .map_err(|_| stopped())?
+    let (read, shown) = {
+        let (fields, html) = (fields.clone(), html.clone());
+        tokio::task::spawn_blocking(move || {
+            let read = revive_text(&fields, &html, from, &known);
+            let shown = read.draft.body().inline_parts;
+            (read, shown)
+        })
+        .await
+        .map_err(|_| stopped())?
     };
+    // One that the text does not show is a file to see: as a picture of the text it would be hidden,
+    // and left out when the mail is sent.
+    let parts = parts
+        .into_iter()
+        .map(|part| Part {
+            content_id: part.content_id.filter(|id| shown.contains(id)),
+            ..part
+        })
+        .collect();
+    Ok(Some(Fetched {
+        account,
+        fields,
+        html,
+        copy: ServerCopy {
+            id: server_id,
+            seen_at: body.modified_at,
+            seen: Some(seen(&record, &body)),
+        },
+        parts,
+        read,
+        is_deleted,
+    }))
+}
+
+impl Fetched {
+    /// Whether it is opened as a copy, which is a new draft: it is too long to be written back whole.
+    pub(super) const fn is_cut(&self) -> bool {
+        self.read.is_cut
+    }
+}
+
+/// Keeps a draft of the server's here, unless it is opened as a copy.
+pub(super) async fn keep(store: &Store, fetched: Fetched) -> Result<Opening, Trouble> {
+    let is_cut = fetched.is_cut();
+    let Fetched {
+        account,
+        fields,
+        html,
+        copy,
+        parts,
+        read,
+        is_deleted,
+    } = fetched;
     let mut opening = Opening {
         draft: read.draft,
         extra: Extra::default(),
         fresh: Vec::new(),
         row: None,
-        is_copy: read.is_cut,
+        is_copy: is_cut,
+        is_deleted,
     };
-    if read.is_cut {
+    if is_cut {
         for part in parts {
             opening.fresh.push(Fresh {
                 id: next_id(&opening.fresh),
                 name: part.name,
                 media_type: part.media_type,
                 size: part.size,
-                content_id: part.content_id.filter(|_| part.is_inline),
+                content_id: part.content_id,
                 origin: Some(Origin {
-                    account: from.account,
-                    message: server_id.clone(),
+                    account,
+                    message: copy.id.clone(),
                     attachment: part.id,
                 }),
                 bytes: None,
@@ -519,16 +632,11 @@ pub(super) async fn from_server<M: Mailbox>(
         }
         embedded(read.embedded, &mut opening.fresh);
         opening.draft.attachments = opening.fresh.iter().map(Fresh::attachment).collect();
-        return Ok(Some(opening));
+        return Ok(opening);
     }
-    let copy = ServerCopy {
-        id: server_id,
-        seen_at: body.modified_at,
-        seen: Some(seen(&record, &body)),
-    };
     let draft = store
         .add_draft(NewDraft {
-            account: from.account,
+            account,
             key: new_key(),
             fields: Fields {
                 signature: super::record::mark(&opening.draft.signature),
@@ -544,7 +652,7 @@ pub(super) async fn from_server<M: Mailbox>(
             name: part.name,
             media_type: part.media_type,
             size: part.size,
-            content_id: part.content_id.filter(|_| part.is_inline),
+            content_id: part.content_id,
             copy: None,
             server_id: Some(part.id),
             origin: None,
@@ -562,7 +670,7 @@ pub(super) async fn from_server<M: Mailbox>(
         .flat_map(|row| row.files.iter().map(super::record::attachment))
         .chain(opening.fresh.iter().map(Fresh::attachment))
         .collect();
-    Ok(Some(opening))
+    Ok(opening)
 }
 
 /// Opens a draft of this computer.
@@ -592,8 +700,10 @@ pub(super) async fn stored(
         is_cut,
     } = read;
     if is_cut {
-        // We wrote it, within the limits of what is read.
-        tracing::error!("a stored draft cannot be read whole");
+        // Nothing we keep is ([`my_mail_compose::SavedBody::read_own`]). Should it happen all the same, it
+        // is not opened: the next saving would write what is left over what is there.
+        tracing::error!("a stored draft cannot be read whole; it stays as it is");
+        return Err(Trouble::Unreadable);
     }
     let mut fresh = Vec::new();
     embedded(pictures, &mut fresh);
@@ -603,6 +713,7 @@ pub(super) async fn stored(
         fresh,
         row: Some(row),
         is_copy: false,
+        is_deleted: false,
     }))
 }
 

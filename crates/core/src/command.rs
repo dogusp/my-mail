@@ -79,6 +79,16 @@ pub enum Command {
         position: usize,
     },
 
+    /// Find out what removing an account would lose, to ask the user before it
+    /// ([`Command::RemoveAccount`] asks nothing). Nothing is changed. Answered with
+    /// [`Event::Removal`](crate::Event::Removal), or with
+    /// [`Event::AccountsProblem`](crate::Event::AccountsProblem) when the database cannot say; for an
+    /// account that is not in the list, with [`Event::Accounts`](crate::Event::Accounts).
+    DescribeRemoval {
+        /// The account.
+        account: AccountId,
+    },
+
     /// Remove an account. It disappears from the list at once and
     /// [`Event::AccountRemoved`](crate::Event::AccountRemoved) asks for the Undo toast; it is
     /// deleted (its keyring entry and its data) when the interface sends

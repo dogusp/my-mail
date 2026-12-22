@@ -1,0 +1,379 @@
+import QtQuick
+import QtTest
+import MyMail
+
+// Run by mail_view.rs in the application's engine, with messages it published; the numbers below are
+// their order there. Every check that fails is printed, and the exit code is how many did. "KILL"
+// and a process id asks the parent to check and to end that process.
+Window {
+    id: root
+
+    readonly property var pages: @PAGES@
+    readonly property int harmless: @HARMLESS@
+    readonly property var names: ["plain", "tall", "long", "red", "green", "foreign", "blocked", "allowed",
+                                  "links", "busy", "wide", "mixed", "empty", "letter"]
+    property int failed: 0
+    property var activated: []
+    property var pointed: []
+    property var menus: []
+    property var finds: []
+    property var keys: []
+
+    width: 600
+    height: 500
+    visible: true
+    color: "#ff00ff"
+
+    function page(name: string): string {
+        return pages[names.indexOf(name)]
+    }
+
+    function check(name: string, holds: bool, more: var) {
+        if (!holds) {
+            console.info("FAILED " + name + (more === undefined ? "" : ": " + more))
+            failed += 1
+        }
+    }
+
+    function until(name: string, holds: var): bool {
+        for (let waited = 0; waited < 20000; waited += 10) {
+            if (holds())
+                return true
+            test.wait(10)
+        }
+        check(name, false, "waited for in vain; the view is " + view.bodyState)
+        return false
+    }
+
+    function show(name: string) {
+        view.page = page(name)
+        test.wait(0)
+        until("the page " + name, () => view.shown)
+    }
+
+    function pixel(x: int, y: int): string {
+        return test.grabImage(root.contentItem).pixel(x, y).toString()
+    }
+
+    // The engine draws in its own time.
+    function untilPixel(name: string, x: int, y: int, wanted: color) {
+        for (let waited = 0; waited < 5000; waited += 50) {
+            if (pixel(x, y) === wanted.toString())
+                return
+            test.wait(50)
+        }
+        check(name, false, pixel(x, y) + " is not " + wanted)
+    }
+
+    function key(key: int, modifiers: int) {
+        test.keyClick(key, modifiers ?? Qt.NoModifier)
+        test.wait(150)
+    }
+
+    TestCase {
+        id: test
+
+        name: "MailBodyView"
+        when: false
+    }
+
+    Flickable {
+        id: scroller
+
+        anchors.fill: parent
+        contentHeight: view.height + 900
+        interactive: true
+        Keys.onPressed: (event) => root.keys.push(event.key)
+
+        MailBodyView {
+            id: view
+
+            width: 400
+            height: implicitHeight
+            onLinkActivated: (url) => root.activated.push(url)
+            onLinkPointed: (url) => root.pointed.push(url)
+            onContextMenuRequested: (position, url, selection) => root.menus.push([position, url, selection])
+            onFound: (matches, current) => root.finds.push([matches, current])
+        }
+    }
+
+    TextEdit {
+        id: clipboard
+
+        // The stop of Tab after the message.
+        activeFocusOnTab: true
+        width: 1
+        height: 1
+        textFormat: Text.PlainText
+    }
+
+    // The hostile messages, eight at a time.
+    Grid {
+        columns: 4
+
+        Repeater {
+            id: parked
+
+            delegate: MailBodyView {
+                width: 150
+                height: 150
+                onLinkActivated: root.check("no link acts by itself", false)
+            }
+        }
+    }
+
+    function showHostile() {
+        const count = pages.length - harmless
+        parked.model = count > 0 ? 16 : 0
+        for (let first = 0; first < count; first += parked.count) {
+            const used = Math.min(parked.count, count - first)
+            for (let at = 0; at < used; ++at)
+                (parked.itemAt(at) as MailBodyView).page = pages[harmless + first + at]
+            test.wait(0)
+            for (let at = 0; at < used; ++at) {
+                const one = parked.itemAt(at) as MailBodyView
+                until("hostile message " + (first + at), () => one.shown)
+                check("the title of " + (first + at), one.engine.title !== "script ran")
+            }
+            // Time for what comes after the page: a refresh, a script, an autoplay.
+            test.wait(60)
+            for (let at = 0; at < used; ++at) {
+                const one = parked.itemAt(at) as MailBodyView
+                check("message " + (first + at) + " stays", one.shown
+                      && one.engine.url.toString().startsWith("my-mail-message://"))
+            }
+        }
+        parked.model = 0
+    }
+
+    function showColours() {
+        check("nothing at first", view.bodyState === "empty" && view.implicitHeight === 0 && !view.engine)
+        show("plain")
+        untilPixel("the theme's ground", 390, 5, Theme.window)
+        view.paper = true
+        test.wait(0)
+        until("on paper", () => view.shown)
+        untilPixel("white paper", 390, 5, "#ffffff")
+        view.paper = false
+        test.wait(0)
+        until("off paper", () => view.shown)
+    }
+
+    function showSettings() {
+        const settings = view.engine.settings
+        check("no other program without a click", settings.unknownUrlSchemePolicy === 2)
+        for (const name of ["javascriptEnabled", "pluginsEnabled", "localStorageEnabled", "webGLEnabled",
+                            "localContentCanAccessFileUrls", "localContentCanAccessRemoteUrls",
+                            "pdfViewerEnabled", "dnsPrefetchEnabled", "errorPageEnabled", "navigateOnDropEnabled",
+                            "autoLoadIconsForPage", "fullScreenSupportEnabled", "hyperlinkAuditingEnabled"])
+            check(name + " is off", settings[name] === false)
+        const profile = view.engine.profile
+        check("nothing is kept", profile.offTheRecord && !profile.spellCheckEnabled)
+        view.engine.url = "http://example.com/"
+        view.engine.reload()
+        test.wait(200)
+        check("no other address", view.shown && !view.engine.url.toString().startsWith("http"))
+        view.engine.url = Qt.binding(() => view.engine.body.address)
+        show("tall")
+    }
+
+    function showHeights() {
+        show("tall")
+        check("as high as the message", view.contentHeight === 700, view.contentHeight)
+        check("but no higher than the window", view.implicitHeight === 500, view.implicitHeight)
+        view.maximumHeight = 2000
+        check("or as it may be", view.implicitHeight === 700)
+        view.zoom = 2
+        until("zoomed in", () => Math.abs(view.contentHeight - 1400) < 2)
+        view.zoom = 2.5
+        until("and further", () => Math.abs(view.contentHeight - 1750) < 2)
+        view.zoom = 1
+        until("zoomed out again", () => Math.abs(view.contentHeight - 700) < 2)
+        show("long")
+        const narrow = view.contentHeight
+        view.width = 100
+        until("narrower is higher", () => view.contentHeight > narrow)
+        view.width = 400
+        until("wider is lower again", () => Math.abs(view.contentHeight - narrow) < 2)
+        check("as low as before", Math.abs(view.contentHeight - narrow) < 2, view.contentHeight + " and not " + narrow)
+        show("empty")
+        check("an empty message is low", view.contentHeight < 60, view.contentHeight)
+        view.maximumHeight = 400
+    }
+
+    function showParts() {
+        show("red")
+        untilPixel("its own part", 20, 20, "#c80000")
+        view.page = page("green")
+        test.wait(0)
+        for (let look = 0; look < 12 && !view.shown; ++look)
+            check("never the page before", pixel(20, 20) !== "#c80000")
+        until("the next page", () => view.shown)
+        check("not the part before", pixel(20, 20) !== "#c80000", pixel(20, 20))
+        untilPixel("the same name, its own part", 20, 20, "#009600")
+        show("foreign")
+        test.wait(300)
+        check("no part of another message", pixel(20, 20) !== "#c80000" && pixel(20, 20) !== "#009600", pixel(20, 20))
+        show("blocked")
+        test.wait(300)
+        check("no picture unasked", pixel(20, 20) !== "#0000c8")
+        show("allowed")
+        untilPixel("an allowed picture", 20, 20, "#0000c8")
+        const before = view.contentHeight
+        until("a picture that comes later makes it higher", () => view.contentHeight > before + 10)
+        show("mixed")
+        test.wait(300)
+    }
+
+    function showLinks() {
+        show("links")
+        activated = []
+        pointed = []
+        test.mouseMove(view, 200, 200)
+        test.mouseMove(view, 10, 27)
+        until("the link pointed at", () => pointed[pointed.length - 1] === "https://example.com/one?a=b#c")
+        test.mouseClick(view, 10, 27)
+        until("the link clicked", () => activated.length === 1)
+        check("its address", activated[0] === "https://example.com/one?a=b#c")
+        test.mouseClick(view, 10, 27, Qt.MiddleButton)
+        until("with the middle button", () => activated.length === 2)
+        check("its address again", activated[1] === "https://example.com/one?a=b#c")
+        test.mouseMove(view, 390, 200)
+        until("pointed at nothing", () => pointed[pointed.length - 1] === "")
+        check("a click is no focus by keyboard", view.activeFocus && !view.byKeyboard)
+        test.mouseClick(view, 10, 27, Qt.RightButton)
+        until("the menu", () => menus.length === 1)
+        check("its link", menus[0][1] === "https://example.com/one?a=b#c")
+
+        scroller.forceActiveFocus()
+        activated = []
+        view.forceActiveFocus(Qt.TabFocusReason)
+        check("focus by keyboard", view.byKeyboard)
+        key(Qt.Key_Return)
+        until("Enter on a link", () => activated.length === 1)
+        check("the first one", activated[0] === "https://example.com/one?a=b#c", activated[0])
+        key(Qt.Key_Tab)
+        key(Qt.Key_Return)
+        until("Enter on the next", () => activated.length === 2)
+        check("which is not a web page", activated[1] === "mailto:a@example.com", activated[1])
+        key(Qt.Key_Tab)
+        key(Qt.Key_Return)
+        until("a place in the message", () => view.engine.scrollPosition.y > 1000)
+        check("is told to nobody", activated.length === 2 && view.shown)
+        keys = []
+        key(Qt.Key_Escape)
+        until("Esc goes on", () => keys.includes(Qt.Key_Escape))
+        key(Qt.Key_F5)
+        until("and what the page has no use for", () => keys.includes(Qt.Key_F5))
+        // The engine goes on from the first link after the jump.
+        for (let link = 0; link < 4 && view.activeFocus; ++link)
+            key(Qt.Key_Tab)
+        until("Tab leaves", () => !view.activeFocus)
+    }
+
+    function showScrolling() {
+        show("long")
+        scroller.contentY = 0
+        check("it scrolls in here", view.scrolls && view.height === 400)
+        check("a step", view.scrollPage(100))
+        until("the step", () => Math.abs(view.engine.scrollPosition.y - 100) < 2)
+        check("back", view.scrollPage(-500))
+        until("at the top", () => view.engine.scrollPosition.y === 0)
+        check("not above it", !view.scrollPage(-10))
+        view.scrollPage(1e6)
+        until("at the end", () => !view.scrollPage(10))
+        check("the message's scroll bar", Math.abs(test.findChild(view, "mailScrollBar").position
+                                                   + test.findChild(view, "mailScrollBar").size - 1) < 0.01)
+        check("what is around it stays", scroller.contentY === 0)
+        test.mouseWheel(view, 200, 200, 0, -240)
+        until("the wheel goes on at the end", () => scroller.contentY > 0)
+        scroller.cancelFlick()
+        scroller.contentY = 0
+        test.mouseWheel(view, 200, 200, 0, 120)
+        until("and back in the message", () => !view.scrolls || view.engine.scrollPosition.y < view.contentHeight - 410)
+        check("which has it alone", scroller.contentY === 0)
+        show("plain")
+        test.mouseWheel(view, 20, 20, 0, -240)
+        until("a message that fits scrolls what is around it", () => scroller.contentY > 0)
+        scroller.cancelFlick()
+        scroller.contentY = 0
+        show("wide")
+        check("a wide message scrolls sideways", test.findChild(view, "mailWideScrollBar").size < 0.5)
+    }
+
+    function showText() {
+        show("plain")
+        view.forceActiveFocus(Qt.TabFocusReason)
+        view.selectAll()
+        test.wait(200)
+        view.copy()
+        test.wait(300)
+        clipboard.text = ""
+        clipboard.paste()
+        check("copied", clipboard.text.trim() === "Hello", clipboard.text.length)
+        show("long")
+        finds = []
+        view.find("needle", false)
+        until("found", () => finds.length > 0 && finds[finds.length - 1][0] > 300)
+        view.find("needle", false)
+        until("the next one", () => finds[finds.length - 1][1] === 2)
+        view.find("needle", true)
+        until("the one before", () => finds[finds.length - 1][1] === 1)
+        view.find("", false)
+        show("letter")
+        let size = -1
+        view.printToPdf((bytes) => size = bytes.byteLength)
+        until("a PDF", () => size > 1000)
+    }
+
+    function showBusy() {
+        activated = []
+        show("busy")
+        test.wait(500)
+        check("it stays as it came", view.shown && view.engine.title === "quiet", view.engine.title)
+        check("and asks for nothing", activated.length === 0)
+    }
+
+    function showCrash() {
+        view.zoom = 1.5
+        show("tall")
+        until("zoomed", () => Math.abs(view.contentHeight - 1050) < 2)
+        console.info("KILL " + view.engine.renderProcessPid)
+        until("the crash is told", () => view.bodyState === "failed")
+        const retry = test.findChild(view, "mailRetry")
+        check("with a way on", retry.visible && view.implicitHeight > 0)
+        check("and its reason", test.findChild(view, "mailReason").text.length > 0)
+        retry.clicked()
+        until("it is back", () => view.shown)
+        check("as large as before", Math.abs(view.contentHeight - 1050) < 2, view.contentHeight)
+        view.zoom = 1
+
+        view.page = "page-that-never-was"
+        until("a page that is gone", () => view.bodyState === "failed")
+        view.page = ""
+        until("nothing", () => view.bodyState === "empty")
+        until("the engine forgets", () => view.engine.url.toString() === "about:blank")
+        show("plain")
+    }
+
+    Timer {
+        interval: 0
+        running: true
+        onTriggered: {
+            test.waitForRendering(root.contentItem)
+            for (const part of [root.showColours, root.showSettings, root.showHeights, root.showParts,
+                                root.showLinks, root.showScrolling, root.showText, root.showBusy, root.showCrash,
+                                root.showHostile]) {
+                const start = Date.now()
+                try {
+                    part()
+                } catch (error) {
+                    root.check(part.name, false, error)
+                }
+                console.info("done: " + part.name + " in " + (Date.now() - start) + " ms")
+            }
+            console.info("DONE")
+            Qt.exit(root.failed)
+        }
+    }
+}

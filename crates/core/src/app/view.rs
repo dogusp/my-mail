@@ -44,6 +44,26 @@ impl TaughtKey {
     }
 }
 
+/// A page about my-mail itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppPage {
+    /// The source code.
+    Source,
+    /// Where a problem is reported: an empty form.
+    Report,
+}
+
+impl AppPage {
+    /// Its address.
+    #[must_use]
+    pub const fn url(self) -> &'static str {
+        match self {
+            Self::Source => crate::REPOSITORY,
+            Self::Report => concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"),
+        }
+    }
+}
+
 /// What the interface tells the application hub.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AppCommand {
@@ -77,6 +97,21 @@ pub enum AppCommand {
         /// `Wayland` or `X11`.
         window_system: String,
     },
+    /// Open a page about my-mail in the browser.
+    OpenPage {
+        /// Which.
+        page: AppPage,
+        /// The window it is opened for.
+        window: ParentWindow,
+    },
+    /// Open a link of a mail being written: a web page in the browser, a mail address in a new
+    /// mail. Anything else is refused with [`AppEvent::LinkFailed`].
+    OpenLink {
+        /// Its address.
+        url: String,
+        /// The window it is opened for.
+        window: ParentWindow,
+    },
 }
 
 impl fmt::Debug for AppCommand {
@@ -89,6 +124,8 @@ impl fmt::Debug for AppCommand {
             Self::ShortcutUsed(_) => "ShortcutUsed",
             Self::GotIt => "GotIt",
             Self::QueryDetails { .. } => "QueryDetails",
+            Self::OpenPage { .. } => "OpenPage",
+            Self::OpenLink { .. } => "OpenLink",
         })
     }
 }
@@ -153,6 +190,10 @@ pub enum AppEvent {
     KeysLearned,
     /// The text of "Copy details".
     Details(String),
+    /// The browser could not be opened for this page.
+    PageFailed(AppPage),
+    /// A link of a mail being written could not be opened.
+    LinkFailed,
 }
 
 impl AppEvent {
@@ -169,6 +210,8 @@ impl AppEvent {
             Self::TryMailLinkFailed => "App.TryMailLinkFailed",
             Self::KeysLearned => "App.KeysLearned",
             Self::Details(_) => "App.Details",
+            Self::PageFailed(_) => "App.PageFailed",
+            Self::LinkFailed => "App.LinkFailed",
         }
     }
 }

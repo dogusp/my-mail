@@ -34,7 +34,8 @@ T.Label {
         Muted,
         AccentOn,
         Negative,
-        Warning
+        Warning,
+        Positive
     }
 
     property int textStyle: Label.Md
@@ -98,6 +99,7 @@ T.Label {
         case Label.AccentOn: return Theme.accentOn
         case Label.Negative: return Theme.negative
         case Label.Warning: return Theme.warning
+        case Label.Positive: return Theme.positive
         default: return Theme.text
         }
     }

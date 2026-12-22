@@ -134,7 +134,13 @@ impl Hub {
         match command {
             AppCommand::Ready => self.start(),
             AppCommand::WindowsOpen { drafts, messages } => self.note.windows(&drafts, &messages),
-            AppCommand::TryMailLink { window } => self.try_link(window),
+            AppCommand::TryMailLink { window } => {
+                self.open(TRIAL.to_owned(), window, AppEvent::TryMailLinkFailed);
+            }
+            AppCommand::OpenPage { page, window } => {
+                self.open(page.url().to_owned(), window, AppEvent::PageFailed(page));
+            }
+            AppCommand::OpenLink { url, window } => self.open_link(&url, window),
             AppCommand::MailLinksAnswered => self.note.settle_mail_links(),
             AppCommand::ShortcutUsed(key) => {
                 if self.note.used(key) {
@@ -262,15 +268,37 @@ impl Hub {
         }
     }
 
-    fn try_link(&self, window: ParentWindow) {
+    /// Opens a link of a mail being written. It may have come with a quote, so only what a link in
+    /// a mail may be is opened.
+    fn open_link(&self, url: &str, window: ParentWindow) {
+        match my_mail_compose::link_target(url) {
+            Some(address) if address.starts_with("mailto:") => {
+                match my_mail_compose::MailLink::parse(&address) {
+                    Ok(link) => self.write(link, None),
+                    Err(_) => self.emit(AppEvent::LinkFailed),
+                }
+            }
+            Some(address) => self.open(address, window, AppEvent::LinkFailed),
+            None => {
+                tracing::warn!("a link that is no web page and no mail address was not opened");
+                self.emit(AppEvent::LinkFailed);
+            }
+        }
+    }
+
+    /// Has the desktop open `address`; `failed` says that it could not be asked.
+    fn open(&self, address: String, window: ParentWindow, failed: AppEvent) {
         let (bus, events) = (self.portal.clone(), self.events.clone());
         tokio::spawn(async move {
-            match portal::open_uri(&bus, TRIAL, &window).await {
+            match portal::open_uri(&bus, &address, &window).await {
                 // The user was asked which application, and thought better of it.
                 Ok(()) | Err(portal::BrowserError::Refused(1)) => {}
                 Err(error) => {
-                    tracing::warn!(kind = error.kind(), "a mail link could not be tried");
-                    events.emit(Event::App(AppEvent::TryMailLinkFailed));
+                    tracing::warn!(
+                        kind = error.kind(),
+                        "the desktop could not be asked to open something"
+                    );
+                    events.emit(Event::App(failed));
                 }
             }
         });

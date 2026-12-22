@@ -193,12 +193,8 @@ async fn what_is_gone_already_counts_as_deleted() {
     let server = MockServer::start().await;
     let missing = json(404, fixture("error-item-not-found.json", &server));
     for (verb, at) in [
-        ("POST", format!("{FOLDER}/permanentDelete")),
-        ("DELETE", "/v1.0/me/outlook/masterCategories/c-1".into()),
-        (
-            "DELETE",
-            "/v1.0/me/inferenceClassification/overrides/o-1".into(),
-        ),
+        ("DELETE", "/v1.0/me/outlook/masterCategories/c-1"),
+        ("DELETE", "/v1.0/me/inferenceClassification/overrides/o-1"),
     ] {
         Mock::given(method(verb))
             .and(path(at))
@@ -208,7 +204,6 @@ async fn what_is_gone_already_counts_as_deleted() {
             .await;
     }
     let graph = client(&server);
-    graph.delete_folder_forever(&folder()).await.unwrap();
     graph
         .delete_category(&CategoryId::from_stored("c-1").unwrap())
         .await

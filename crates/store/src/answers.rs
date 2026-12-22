@@ -4,6 +4,7 @@
 use my_mail_model::{AccountId, MessageId, ServerId, Timestamp};
 use rusqlite::{Row, params};
 
+use crate::accounts::durably;
 use crate::db::Db;
 use crate::{Store, StoreError};
 
@@ -131,29 +132,31 @@ impl Store {
     /// [`Store::add_account`].
     pub async fn put_answer(&self, answer: PendingAnswer) -> Result<(), StoreError> {
         self.call(move |connection, path| {
-            let db = Db::new(connection, path);
-            let account = answer.account.to_string();
-            if !db.exists("SELECT 1 FROM accounts WHERE id = ?1", [&account])? {
-                return Err(StoreError::NotFound { id: answer.account });
-            }
-            db.run(
-                "INSERT OR REPLACE INTO meeting_answers (account_id, event_id, message_id, \
-                 answer, before, propose_start, propose_end, comment, due_at, asked_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    account,
-                    answer.event.as_str(),
-                    answer.message.raw(),
-                    column(answer.answer),
-                    answer.before.map(column),
-                    answer.propose.map(|(start, _)| start.unix_millis()),
-                    answer.propose.map(|(_, end)| end.unix_millis()),
-                    answer.comment,
-                    answer.due_at.unix_millis(),
-                    answer.asked_at.map(Timestamp::unix_millis)
-                ],
-            )?;
-            Ok(())
+            durably(connection, path, |connection| {
+                let db = Db::new(connection, path);
+                let account = answer.account.to_string();
+                if !db.exists("SELECT 1 FROM accounts WHERE id = ?1", [&account])? {
+                    return Err(StoreError::NotFound { id: answer.account });
+                }
+                db.run(
+                    "INSERT OR REPLACE INTO meeting_answers (account_id, event_id, message_id, \
+                     answer, before, propose_start, propose_end, comment, due_at, asked_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        account,
+                        answer.event.as_str(),
+                        answer.message.raw(),
+                        column(answer.answer),
+                        answer.before.map(column),
+                        answer.propose.map(|(start, _)| start.unix_millis()),
+                        answer.propose.map(|(_, end)| end.unix_millis()),
+                        answer.comment,
+                        answer.due_at.unix_millis(),
+                        answer.asked_at.map(Timestamp::unix_millis)
+                    ],
+                )?;
+                Ok(())
+            })
         })
         .await
     }

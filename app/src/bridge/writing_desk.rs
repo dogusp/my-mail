@@ -1,0 +1,1718 @@
+//! The mails being written (ARCHITECTURE §9.7, §9.12): what the core said of each, what the user did
+//! that the core has not answered yet, and where each is shown: in a window of its own, or in the
+//! reading pane above the message it answers.
+//!
+//! Every object of a draft (`Draft`, `Recipients`, `DraftFiles`, `Suggestions`) and the list of the
+//! windows (`Compose`) read this one value, so they never disagree. It is plain Rust, tested without
+//! Qt; the objects all live on Qt's thread and share the one of that thread ([`with`]).
+//!
+//! Two rules keep what is written. The texts are the editors' and are handed over before anything
+//! depends on them: a mail that is about to leave the screen is asked for them first ([`Effect::Settle`]),
+//! and what depends on them comes after ([`Effect::Then`]). And what the user changed here counts at
+//! once: what the core says of an older state does not undo it ([`Echo`]).
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use my_mail_compose::PictureSource;
+use my_mail_core::writing::{
+    AnswerKind, Closed, ComposeId, Content, DraftId, DraftKind, DraftState, Field, FileRow, Notice,
+    Question, RecipientEntry, RecipientList, SaveState, SendBlocker, ShownSignature, SignatureId,
+    Signatures, Start, Suggestion, WritingCommand, WritingEvent, picture_name, split_recipients,
+};
+use my_mail_core::{
+    AccountId, AppEvent, Chosen, Command, Event, FileChoice, MailLink, MessageId, ParentWindow,
+    Problem, ProblemReason, ReadingTarget, Recipient, Subject, Timestamp,
+};
+
+use super::draft_notes_view::Notes;
+use super::mail_data::{MailData, provider};
+use super::paste;
+use super::reading_text::{clean, reason};
+use super::when::Calendar;
+use super::writing_text::{self as words, Saved, Stop};
+
+/// The most suggestions shown.
+const SUGGESTIONS: usize = 6;
+
+/// Requests to the file chooser are numbered from here: the answers go to every object that asks for
+/// files (`Reading` counts from 1).
+const FIRST_REQUEST: u64 = 1 << 32;
+
+/// One of the three texts of a mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Body,
+    Signature,
+    Quote,
+}
+
+impl Part {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Signature => "signature",
+            Self::Quote => "quote",
+        }
+    }
+
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        [Self::Body, Self::Signature, Self::Quote]
+            .into_iter()
+            .find(|part| part.name() == name)
+    }
+}
+
+/// Where a mail is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    Window,
+    /// Above what is read, while that is read.
+    Inline(ReadingTarget),
+    /// Above the message that has a window of its own, while it has (DESIGN §3.26).
+    Over(MessageId),
+}
+
+/// A value the user changes here and the core keeps: what was chosen last is shown, whatever the core
+/// still says of the time before.
+#[derive(Debug, Clone)]
+struct Echo<T> {
+    shown: T,
+    /// What the core said last.
+    told: T,
+    /// What was sent and not heard back yet, the oldest first.
+    sent: VecDeque<T>,
+}
+
+impl<T: Clone + PartialEq> Echo<T> {
+    fn new(value: T) -> Self {
+        Self {
+            shown: value.clone(),
+            told: value,
+            sent: VecDeque::new(),
+        }
+    }
+
+    fn change(&mut self, value: T) {
+        self.sent.push_back(value.clone());
+        self.shown = value;
+    }
+
+    /// The core says this is so; true when that is news.
+    fn hear(&mut self, value: &T) -> bool {
+        if *value == self.told {
+            return false;
+        }
+        self.told = value.clone();
+        if let Some(at) = self.sent.iter().position(|sent| sent == value) {
+            self.sent.drain(..=at);
+            return false;
+        }
+        // It changed there: that counts for everything before it.
+        self.sent.clear();
+        self.shown = value.clone();
+        true
+    }
+}
+
+/// A text of an editor.
+#[derive(Debug, Clone, Default)]
+struct Text {
+    html: String,
+    /// It is as Qt wrote it, not as `my-mail-compose` does.
+    raw: bool,
+    /// The user changed it since it was given to the editor.
+    edited: bool,
+}
+
+impl Text {
+    fn given(html: &str) -> Self {
+        Self {
+            html: html.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// What an editor starts with.
+    fn for_editor(&self) -> String {
+        if !self.raw {
+            return self.html.clone();
+        }
+        // Longer than a message can be, it stays as our own editor wrote it: made of what went
+        // through `my-mail-compose` when it came in, and better than losing it.
+        paste::editor_html(&self.html).unwrap_or_else(|| self.html.clone())
+    }
+}
+
+/// A picture of a mail.
+#[derive(Clone)]
+struct OwnPicture {
+    content_id: String,
+    /// What the texts call it.
+    name: String,
+    bytes: Arc<[u8]>,
+}
+
+struct Mail {
+    id: ComposeId,
+    /// Its number once something of it is kept.
+    draft: Option<DraftId>,
+    kind: DraftKind,
+    place: Place,
+    texts: [Text; 3],
+    /// The user changed something of it.
+    used: bool,
+    /// The texts changed since the core got them, or it asked for them.
+    owed: bool,
+    subject: Echo<String>,
+    /// The subject as it is typed: the core keeps it without what no subject has.
+    typed_subject: String,
+    lists: [Echo<RecipientList>; 3],
+    shown_fields: [bool; 3],
+    account: AccountId,
+    signature: ShownSignature,
+    /// The signature that was changed in this mail.
+    changed_from: Option<SignatureId>,
+    has_quote: bool,
+    quote_shown: bool,
+    quote_from: String,
+    quote_at: Option<my_mail_core::Timestamp>,
+    files: Vec<FileRow>,
+    save: SaveState,
+    audience: Option<usize>,
+    /// Who is answered, for "Reply only to Priya".
+    sender: Option<Recipient>,
+    audience_seen: bool,
+    stop: Option<Stop>,
+    question: Option<Question>,
+    mention: String,
+    lost: Option<String>,
+    pictures: Vec<OwnPicture>,
+    asked_for: Option<(Field, String)>,
+    suggestions: Vec<Suggestion>,
+}
+
+fn at(field: Field) -> usize {
+    match field {
+        Field::To => 0,
+        Field::Cc => 1,
+        Field::Bcc => 2,
+    }
+}
+
+impl Mail {
+    fn new(content: Content, state: &DraftState, place: Place) -> Self {
+        let lists = [&state.to, &state.cc, &state.bcc];
+        Self {
+            id: state.compose,
+            draft: state.draft,
+            kind: state.kind,
+            place,
+            texts: [
+                Text::given(&content.body),
+                Text::given(&content.signature),
+                Text::given(&content.quote),
+            ],
+            used: false,
+            owed: false,
+            subject: Echo::new(state.subject.clone()),
+            typed_subject: state.subject.clone(),
+            lists: lists.map(|list| Echo::new(list.clone())),
+            shown_fields: lists.map(|list| !list.is_empty()),
+            account: state.account,
+            signature: state.signature,
+            changed_from: None,
+            has_quote: state.has_quote,
+            quote_shown: false,
+            quote_from: content.quote_from,
+            quote_at: content.quote_at,
+            files: state.files.clone(),
+            save: state.save.clone(),
+            audience: state.audience,
+            sender: state.to.recipients().next().cloned(),
+            audience_seen: false,
+            stop: None,
+            question: None,
+            mention: String::new(),
+            lost: None,
+            pictures: Vec::new(),
+            asked_for: None,
+            suggestions: Vec::new(),
+        }
+    }
+
+    fn hear(&mut self, state: &DraftState) {
+        self.kind = state.kind;
+        self.draft = state.draft;
+        if self.subject.hear(&state.subject) {
+            self.typed_subject.clone_from(&state.subject);
+        }
+        for (own, told) in self
+            .lists
+            .iter_mut()
+            .zip([&state.to, &state.cc, &state.bcc])
+        {
+            own.hear(told);
+        }
+        for (shown, list) in self.shown_fields.iter_mut().zip(&self.lists) {
+            *shown |= !list.shown.is_empty();
+        }
+        self.account = state.account;
+        if state.signature == ShownSignature::Changed
+            && let ShownSignature::Kept(id) = self.signature
+        {
+            self.changed_from = Some(id);
+        }
+        self.signature = state.signature;
+        self.has_quote = state.has_quote;
+        self.files.clone_from(&state.files);
+        self.save = state.save.clone();
+        self.audience = state.audience;
+    }
+
+    /// What stopped the sending may be put right now.
+    fn changed(&mut self) {
+        self.used = true;
+        if !matches!(self.stop, Some(Stop::File(..))) {
+            self.stop = None;
+        }
+    }
+}
+
+/// Something for the objects of one draft.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Signal {
+    /// This text is to be read again.
+    Replaced(Part),
+    /// The texts are wanted.
+    Wanted,
+    /// The words that speak of a file.
+    Mention(String),
+    /// A picture of the texts, by name; it is put at the cursor or not.
+    Picture(String, Arc<[u8]>, bool),
+}
+
+/// A toast about writing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Told {
+    pub(crate) text: String,
+    /// What screen readers hear in its place.
+    pub(crate) spoken: String,
+    pub(crate) kind: &'static str,
+    /// Its button.
+    pub(crate) offer: Option<(&'static str, Offered)>,
+    pub(crate) error: bool,
+    /// The button is an undo.
+    pub(crate) undo: bool,
+    /// It stays until it is taken away.
+    pub(crate) held: bool,
+    /// The message it follows from second to second.
+    pub(crate) follows: Option<DraftId>,
+    /// It is the first about that.
+    pub(crate) starts: bool,
+    /// It is the last about that.
+    pub(crate) ends: bool,
+}
+
+/// What the button of such a toast does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Offered {
+    Write(WritingCommand),
+    /// Shows this message in the outbox.
+    Outbox(DraftId),
+}
+
+/// What the objects do after a call.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Effect {
+    Send(Command),
+    /// The mail is about to leave the screen: its view hands over everything first.
+    Settle(ComposeId),
+    /// After that, this.
+    Then(Later, ComposeId),
+    Signal(ComposeId, Signal),
+    /// Its window, or its place in the reading pane, gets the keyboard.
+    Raise(ComposeId),
+    Tell(Told),
+    /// This message is not being sent any more; its toast goes.
+    SendingOver(DraftId),
+    /// Nothing is written in the reading pane any more, as the main window asked before it closes.
+    Left,
+}
+
+/// What waits until a mail was settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Later {
+    /// It left the screen: one in which nothing was written is closed.
+    Left,
+    Close,
+}
+
+/// The properties of `Draft`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Face {
+    pub(crate) kind: &'static str,
+    pub(crate) subject: String,
+    pub(crate) account_names: Vec<String>,
+    pub(crate) account_addresses: Vec<String>,
+    pub(crate) account: i32,
+    pub(crate) signature_names: Vec<String>,
+    pub(crate) signature: i32,
+    pub(crate) cc_shown: bool,
+    pub(crate) bcc_shown: bool,
+    pub(crate) has_signature: bool,
+    pub(crate) has_quote: bool,
+    pub(crate) quote_shown: bool,
+    pub(crate) quote_intro: String,
+    pub(crate) save_state: &'static str,
+    pub(crate) save_text: String,
+    pub(crate) save_short: String,
+    pub(crate) problem_field: &'static str,
+    pub(crate) problem_text: String,
+    pub(crate) ask_kind: &'static str,
+    pub(crate) ask_text: String,
+    pub(crate) ask_action: String,
+    pub(crate) close_question: String,
+}
+
+/// A mail that is being opened.
+struct Coming {
+    /// `None` when it is not wanted any more.
+    place: Option<Place>,
+    failed: &'static str,
+}
+
+/// Everything being written.
+#[derive(Default)]
+pub(crate) struct Desk {
+    data: MailData,
+    signatures: Signatures,
+    /// The number of the last opening.
+    last: u64,
+    coming: HashMap<ComposeId, Coming>,
+    /// What the buttons of toasts open, one for each draft: it may never be asked for.
+    offered: HashMap<DraftId, (ComposeId, Coming)>,
+    /// The texts of a mail whose state is not here yet.
+    arriving: HashMap<ComposeId, Content>,
+    mails: Vec<Mail>,
+    /// What is read, where an answer can be written above it.
+    reading: Option<ReadingTarget>,
+    /// The messages with a window of their own.
+    message_windows: Vec<MessageId>,
+    /// Where the answers were written that are sent or put away now, for bringing them back there.
+    homes: HashMap<DraftId, Place>,
+    /// The messages whose sending the toast has told of.
+    followed: HashSet<DraftId>,
+    /// The main window closes, and waits for the answers in the reading pane.
+    leaving: bool,
+    /// A message could not be taken back, and that was said.
+    too_late: bool,
+    requests: u64,
+    /// What is said over the texts.
+    notes: HashMap<ComposeId, Notes>,
+    choosing: HashMap<u64, (ComposeId, bool)>,
+    effects: Vec<Effect>,
+}
+
+thread_local! {
+    static DESK: RefCell<Desk> = RefCell::new(Desk::default());
+}
+
+/// Reads or changes the desk. `f` must not call back into the bridge.
+pub(crate) fn with<R>(f: impl FnOnce(&mut Desk) -> R) -> R {
+    DESK.with(|desk| f(&mut desk.borrow_mut()))
+}
+
+fn command(command: WritingCommand) -> Effect {
+    Effect::Send(Command::Writing(command))
+}
+
+impl Desk {
+    pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    fn send(&mut self, what: WritingCommand) {
+        self.effects.push(command(what));
+    }
+
+    fn next(&mut self) -> ComposeId {
+        self.last += 1;
+        ComposeId(self.last)
+    }
+
+    fn mail(&self, id: ComposeId) -> Option<&Mail> {
+        self.mails.iter().find(|mail| mail.id == id)
+    }
+
+    fn mail_mut(&mut self, id: ComposeId) -> Option<&mut Mail> {
+        self.mails.iter_mut().find(|mail| mail.id == id)
+    }
+
+    // ----- Where the mails are -----
+
+    /// The mails with a window of their own, in the order they were opened.
+    pub(crate) fn windows(&self) -> Vec<ComposeId> {
+        self.mails
+            .iter()
+            .filter(|mail| mail.place == Place::Window)
+            .map(|mail| mail.id)
+            .collect()
+    }
+
+    /// The answer shown above what is read.
+    pub(crate) fn inline(&self) -> Option<ComposeId> {
+        self.at(&Place::Inline(self.reading.clone()?))
+    }
+
+    /// The answer shown in the window of a message.
+    pub(crate) fn over(&self, message: MessageId) -> Option<ComposeId> {
+        self.at(&Place::Over(message))
+    }
+
+    fn at(&self, place: &Place) -> Option<ComposeId> {
+        self.mails
+            .iter()
+            .find(|mail| mail.place == *place)
+            .map(|mail| mail.id)
+    }
+
+    /// Whether what is written in this place is on screen.
+    fn on_screen(&self, place: &Place) -> bool {
+        match place {
+            Place::Window => true,
+            Place::Inline(target) => self.reading.as_ref() == Some(target),
+            Place::Over(message) => self.message_windows.contains(message),
+        }
+    }
+
+    /// These messages have a window of their own now.
+    pub(crate) fn message_windows(&mut self, messages: Vec<MessageId>) {
+        let gone: Vec<Place> = std::mem::replace(&mut self.message_windows, messages)
+            .into_iter()
+            .filter(|message| !self.message_windows.contains(message))
+            .map(Place::Over)
+            .collect();
+        for place in gone {
+            self.leaves(&place);
+        }
+    }
+
+    /// What this place is above goes from the screen, and what is written there with it.
+    fn leaves(&mut self, place: &Place) {
+        if let Some(id) = self.at(place) {
+            self.effects.push(Effect::Settle(id));
+            self.effects.push(Effect::Then(Later::Left, id));
+        }
+        // An answer that is still being opened was meant for there.
+        let mut unwanted = Vec::new();
+        for (id, coming) in &mut self.coming {
+            if coming.place.as_ref() == Some(place) {
+                coming.place = None;
+                unwanted.push(*id);
+            }
+        }
+        for compose in unwanted {
+            self.send(WritingCommand::Close {
+                compose,
+                lose: false,
+            });
+        }
+    }
+
+    /// Something else is read, or nothing.
+    pub(crate) fn read(&mut self, target: Option<ReadingTarget>) {
+        if self.reading == target {
+            return;
+        }
+        if let Some(before) = std::mem::replace(&mut self.reading, target) {
+            self.leaves(&Place::Inline(before));
+        }
+    }
+
+    /// Does what had to wait for the texts.
+    pub(crate) fn then(&mut self, later: Later, id: ComposeId) {
+        let Some(mail) = self.mail(id) else {
+            return;
+        };
+        let close = match later {
+            Later::Left => !self.on_screen(&mail.place) && !mail.used,
+            Later::Close => true,
+        };
+        if close {
+            self.send(WritingCommand::Close {
+                compose: id,
+                lose: false,
+            });
+        }
+    }
+
+    /// The main window is to close: true when nothing is written in it. Otherwise that is kept and
+    /// closed first, and [`Effect::Left`] says when it is.
+    pub(crate) fn leave(&mut self) -> bool {
+        let inline: Vec<ComposeId> = self
+            .mails
+            .iter()
+            .filter(|mail| matches!(mail.place, Place::Inline(_)))
+            .map(|mail| mail.id)
+            .collect();
+        for coming in self.coming.values_mut() {
+            if matches!(coming.place, Some(Place::Inline(_))) {
+                coming.place = None;
+            }
+        }
+        if inline.is_empty() {
+            return true;
+        }
+        self.leaving = true;
+        for id in inline {
+            self.effects.push(Effect::Settle(id));
+            self.effects.push(Effect::Then(Later::Close, id));
+        }
+        false
+    }
+
+    fn left(&mut self) {
+        let inline = |mail: &Mail| matches!(mail.place, Place::Inline(_));
+        if self.leaving && !self.mails.iter().any(inline) {
+            self.leaving = false;
+            self.effects.push(Effect::Left);
+        }
+    }
+
+    /// Gives a mail a window of its own.
+    pub(crate) fn pop_out(&mut self, id: ComposeId) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.place = Place::Window;
+            mail.used = true;
+        }
+    }
+
+    // ----- Opening -----
+
+    fn open(&mut self, start: Start, place: Place, failed: &'static str) {
+        let compose = self.next();
+        self.coming.insert(
+            compose,
+            Coming {
+                place: Some(place),
+                failed,
+            },
+        );
+        self.send(WritingCommand::Open { compose, start });
+    }
+
+    /// A new mail to the people of a meeting, from the account it is in.
+    pub(crate) fn write_to_people(
+        &mut self,
+        account: AccountId,
+        to: Vec<Recipient>,
+        subject: &Subject,
+    ) {
+        self.open(
+            Start::Filled {
+                account: Some(account),
+                to,
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: subject.as_str().to_owned(),
+                text: String::new(),
+            },
+            Place::Window,
+            "Couldn't start a new mail.",
+        );
+    }
+
+    /// What a mail link asks for.
+    pub(crate) fn write_to(&mut self, link: MailLink) {
+        let compose = ComposeId(self.last + 1);
+        self.open(
+            Start::Filled {
+                account: None,
+                to: link.to,
+                cc: link.cc,
+                bcc: link.bcc,
+                subject: link.subject,
+                text: link.body,
+            },
+            Place::Window,
+            "Couldn't start a new mail.",
+        );
+        if link.wanted_file {
+            self.notes.entry(compose).or_default().link = true;
+        }
+    }
+
+    /// Opens drafts again that were open when my-mail stopped, at `at`.
+    pub(crate) fn open_again(&mut self, drafts: Vec<DraftId>, at: Timestamp) {
+        for draft in drafts {
+            let compose = ComposeId(self.last + 1);
+            self.open(
+                Start::Draft(draft),
+                Place::Window,
+                "Couldn't open the draft.",
+            );
+            self.notes.entry(compose).or_default().recovered = Some(at);
+        }
+    }
+
+    /// Opens what another device made of a mail. The user looks at both, and closes the one he does not
+    /// want: nothing asks any more.
+    pub(crate) fn show_other_version(&mut self, id: ComposeId) {
+        let draft = self.mail(id).and_then(|mail| mail.draft);
+        if let Some(draft) = draft.filter(|_| self.notes(id).other.is_some()) {
+            self.change_notes(id, |notes| notes.other = None);
+            self.open(
+                Start::OtherVersion(draft),
+                Place::Window,
+                "Couldn't open the other version.",
+            );
+        }
+    }
+
+    /// Keeps a mail as it is here and deletes what another device made of it.
+    pub(crate) fn keep_this_version(&mut self, id: ComposeId) {
+        let draft = self.mail(id).and_then(|mail| mail.draft);
+        if let Some(draft) = draft.filter(|_| self.notes(id).other.is_some()) {
+            self.change_notes(id, |notes| notes.other = None);
+            self.send(WritingCommand::DropOtherVersion { draft });
+        }
+    }
+
+    /// What is said over the text of a mail.
+    pub(crate) fn notes(&self, id: ComposeId) -> Notes {
+        self.notes.get(&id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn change_notes(&mut self, id: ComposeId, change: impl FnOnce(&mut Notes)) {
+        if let Some(notes) = self.notes.get_mut(&id) {
+            change(notes);
+        }
+    }
+
+    /// The drafts on screen that something is kept of.
+    pub(crate) fn drafts(&self) -> Vec<DraftId> {
+        self.mails.iter().filter_map(|mail| mail.draft).collect()
+    }
+
+    /// New mail, from this account or from the first one.
+    pub(crate) fn write(&mut self, account: Option<AccountId>) {
+        self.open(
+            Start::New { account },
+            Place::Window,
+            "Couldn't start a new mail.",
+        );
+    }
+
+    /// Answers or forwards what is read, in the window of a message (`window`) or in the reading pane.
+    /// An answer is written above it, one at a time.
+    pub(crate) fn answer(
+        &mut self,
+        message: MessageId,
+        kind: AnswerKind,
+        window: Option<MessageId>,
+    ) {
+        let start = Start::Answer { message, kind };
+        if kind == AnswerKind::Forward {
+            return self.open(start, Place::Window, "Couldn't forward this message.");
+        }
+        let failed = "Couldn't start the reply.";
+        let read = || self.reading.clone().map(Place::Inline);
+        let place = window.map(Place::Over).or_else(read);
+        let Some(place) = place.filter(|place| self.on_screen(place)) else {
+            return self.open(start, Place::Window, failed);
+        };
+        // The key pressed twice.
+        if self
+            .coming
+            .values()
+            .any(|coming| coming.place.as_ref() == Some(&place))
+        {
+            return;
+        }
+        if let Some(open) = self.at(&place).and_then(|id| self.mail(id)) {
+            let wanted = match kind {
+                AnswerKind::ReplyAll => DraftKind::ReplyAll,
+                _ => DraftKind::Reply,
+            };
+            let (id, used) = (open.id, open.used);
+            if open.kind == wanted {
+                self.effects.push(Effect::Raise(id));
+                return;
+            }
+            if used {
+                return self.open(start, Place::Window, failed);
+            }
+            self.send(WritingCommand::Close {
+                compose: id,
+                lose: false,
+            });
+        }
+        self.open(start, place, failed);
+    }
+
+    /// Goes on writing a message in Drafts.
+    pub(crate) fn go_on(&mut self, message: MessageId) {
+        self.open(
+            Start::Message(message),
+            Place::Window,
+            "Couldn't open the draft.",
+        );
+    }
+
+    /// A number for opening a draft again, where it was written before, should the user want it.
+    fn again(&mut self, draft: DraftId, failed: &'static str) -> ComposeId {
+        if let Some((compose, _)) = self.offered.get(&draft) {
+            return *compose;
+        }
+        let compose = self.next();
+        let place = self.homes.get(&draft).cloned().unwrap_or(Place::Window);
+        let coming = Coming {
+            place: Some(place),
+            failed,
+        };
+        self.offered.insert(draft, (compose, coming));
+        compose
+    }
+
+    /// What was known of a mail before it opened.
+    fn came(&mut self, compose: ComposeId) -> Option<Coming> {
+        if let Some(coming) = self.coming.remove(&compose) {
+            return Some(coming);
+        }
+        let (draft, _) = self.offered.iter().find(|(_, (id, _))| *id == compose)?;
+        let draft = *draft;
+        self.offered.remove(&draft).map(|(_, coming)| coming)
+    }
+
+    /// Takes a message out of the outbox to be edited.
+    pub(crate) fn take_back(&mut self, draft: DraftId) {
+        let compose = self.next();
+        self.coming.insert(
+            compose,
+            Coming {
+                place: Some(Place::Window),
+                failed: "Couldn't open the message.",
+            },
+        );
+        self.send(WritingCommand::TakeBack { draft, compose });
+        self.effects.push(Effect::SendingOver(draft));
+    }
+
+    /// Deletes a message of the outbox; the toast brings it back there.
+    pub(crate) fn delete_unsent(&mut self, draft: DraftId) {
+        self.send(WritingCommand::DeleteUnsent { draft });
+        self.effects.push(Effect::SendingOver(draft));
+        self.effects.push(Effect::Tell(Told {
+            offer: Some((
+                "Undo",
+                Offered::Write(WritingCommand::UndoDiscard {
+                    draft,
+                    compose: None,
+                }),
+            )),
+            undo: true,
+            ..Told::new("Message deleted".to_owned())
+        }));
+    }
+
+    // ----- What the core says -----
+
+    pub(crate) fn apply(&mut self, event: &Event) {
+        match event {
+            Event::Accounts(_) => {
+                self.data.apply(event);
+            }
+            Event::Writing(event) => self.hear(event),
+            Event::FileChosen { request, chosen } => self.chosen(*request, chosen),
+            // A link in the text of a mail, the only ones that are asked for this way.
+            Event::App(AppEvent::LinkFailed) => self.fail("Couldn't open the link.".to_owned()),
+            _ => {}
+        }
+    }
+
+    fn hear(&mut self, event: &WritingEvent) {
+        match event {
+            WritingEvent::Opened(content) => {
+                self.arriving.insert(content.compose, (**content).clone());
+            }
+            WritingEvent::State(state) => self.state(state),
+            WritingEvent::NotOpened { compose, problem } => self.not_opened(*compose, problem),
+            WritingEvent::Raise { compose, open } => {
+                self.notes.remove(compose);
+                self.came(*compose);
+                let shown = self.mail(*open).map(|mail| self.on_screen(&mail.place));
+                if let Some(mail) = self.mail_mut(*open) {
+                    if shown == Some(false) {
+                        mail.place = Place::Window;
+                    }
+                    self.effects.push(Effect::Raise(*open));
+                }
+            }
+            WritingEvent::Outbox(_) | WritingEvent::OutboxText { .. } => {}
+            WritingEvent::Notice(notice) => self.notice(notice),
+            WritingEvent::Signatures(signatures) => self.signatures.clone_from(signatures),
+            event => self.hear_of_one(event),
+        }
+    }
+
+    fn state(&mut self, state: &DraftState) {
+        let id = state.compose;
+        if let Some(mail) = self.mail_mut(id) {
+            mail.hear(state);
+            return;
+        }
+        let Some(content) = self.arriving.remove(&id) else {
+            return;
+        };
+        let place = match self.came(id) {
+            Some(Coming { place: None, .. }) => return,
+            Some(Coming {
+                place: Some(place), ..
+            }) => place,
+            None => Place::Window,
+        };
+        // What it was written above is not read any more: it was brought back from a toast.
+        let place = match place {
+            place if !self.on_screen(&place) || self.at(&place).is_some() => Place::Window,
+            place => place,
+        };
+        tracing::debug!(
+            window = place == Place::Window,
+            recipients = state.to.entries().len(),
+            "writing opened"
+        );
+        // A window comes with the keyboard; the reading pane is told to.
+        if place != Place::Window {
+            self.effects.push(Effect::Raise(id));
+        }
+        self.mails.push(Mail::new(content, state, place));
+    }
+
+    fn not_opened(&mut self, compose: ComposeId, problem: &Problem) {
+        self.notes.remove(&compose);
+        self.arriving.remove(&compose);
+        let coming = self.came(compose);
+        let said = std::mem::take(&mut self.too_late) && problem.reason == ProblemReason::NotFound;
+        if let Some(Coming { failed, .. }) = coming.filter(|coming| coming.place.is_some() && !said)
+        {
+            tracing::debug!("writing not opened");
+            self.fail(format!("{failed} {}", reason(problem.reason)));
+        }
+    }
+
+    fn fail(&mut self, text: String) {
+        self.effects.push(Effect::Tell(Told {
+            error: true,
+            ..Told::new(text)
+        }));
+    }
+
+    /// What is about one open mail.
+    fn hear_of_one(&mut self, event: &WritingEvent) {
+        match event {
+            WritingEvent::SignatureReplaced { compose, html } => {
+                let Some(mail) = self.mail_mut(*compose) else {
+                    return;
+                };
+                mail.texts[1] = Text::given(html);
+                self.effects
+                    .push(Effect::Signal(*compose, Signal::Replaced(Part::Signature)));
+                self.show_pictures(*compose);
+            }
+            WritingEvent::ContentWanted { compose } => {
+                if let Some(mail) = self.mail_mut(*compose) {
+                    mail.owed = true;
+                    self.effects.push(Effect::Signal(*compose, Signal::Wanted));
+                }
+            }
+            WritingEvent::Mention { compose, words } => {
+                if let Some(mail) = self.mail_mut(*compose) {
+                    mail.mention = words.clone().unwrap_or_default();
+                    let words = mail.mention.clone();
+                    self.effects
+                        .push(Effect::Signal(*compose, Signal::Mention(words)));
+                }
+            }
+            WritingEvent::Picture {
+                compose,
+                content_id,
+                picture,
+                place,
+            } => {
+                let name = picture_name(&PictureSource::Inline(content_id.clone()));
+                let bytes: Arc<[u8]> = picture.bytes().into();
+                if let Some(mail) = self.mail_mut(*compose) {
+                    mail.pictures.retain(|known| known.name != name);
+                    mail.pictures.push(OwnPicture {
+                        content_id: content_id.clone(),
+                        name: name.clone(),
+                        bytes: Arc::clone(&bytes),
+                    });
+                    self.effects.push(Effect::Signal(
+                        *compose,
+                        Signal::Picture(name, bytes, *place),
+                    ));
+                }
+            }
+            WritingEvent::PictureRefused { compose } => {
+                if let Some(mail) = self.mail_mut(*compose) {
+                    mail.stop = Some(Stop::Said(
+                        "This picture can't be shown in a message.".to_owned(),
+                    ));
+                }
+            }
+            WritingEvent::Blocked { compose, blocker } => self.blocked(*compose, blocker),
+            WritingEvent::Asked { compose, question } => {
+                if let Some(mail) = self.mail_mut(*compose) {
+                    mail.question = Some(*question);
+                }
+            }
+            WritingEvent::CannotKeep { compose, problem } => {
+                let hidden_or_inline = self
+                    .mail(*compose)
+                    .is_some_and(|mail| mail.place != Place::Window);
+                if hidden_or_inline {
+                    // The question needs a window that stays.
+                    self.effects.push(Effect::Settle(*compose));
+                }
+                if let Some(mail) = self.mail_mut(*compose) {
+                    mail.lost = Some(words::lost(problem));
+                    mail.place = Place::Window;
+                }
+                self.left();
+            }
+            WritingEvent::Closed { compose, how } => self.closed(*compose, *how),
+            WritingEvent::Suggestions {
+                compose,
+                field,
+                text,
+                people,
+            } => {
+                if let Some(mail) = self.mail_mut(*compose)
+                    && mail
+                        .asked_for
+                        .as_ref()
+                        .is_some_and(|(at, of)| at == field && of == text)
+                {
+                    mail.suggestions = people.iter().take(SUGGESTIONS).cloned().collect();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn blocked(&mut self, compose: ComposeId, blocker: &SendBlocker) {
+        let Some(mail) = self.mail_mut(compose) else {
+            return;
+        };
+        let entry = |field, index: usize| {
+            let entry = mail.lists[at(field)].shown.entries().get(index);
+            entry.map(|entry| entry.label().to_owned())
+        };
+        let stop = words::stop(blocker, entry, &mail.files);
+        if let Stop::Field(field, _) = &stop {
+            mail.shown_fields[at(*field)] = true;
+        }
+        mail.stop = Some(stop);
+        tracing::debug!("sending stopped");
+    }
+
+    fn closed(&mut self, compose: ComposeId, how: Closed) {
+        self.notes.remove(&compose);
+        self.arriving.remove(&compose);
+        self.came(compose);
+        let Some(place) = self.mails.iter().position(|mail| mail.id == compose) else {
+            return;
+        };
+        let mail = self.mails.remove(place);
+        tracing::debug!(open = self.mails.len(), "writing closed");
+        let was_leaving = self.leaving;
+        self.left();
+        let (draft, text, undo) = match how {
+            Closed::Sending(draft) => {
+                self.followed.remove(&draft);
+                self.remember(draft, mail.place);
+                return;
+            }
+            Closed::Kept {
+                draft: Some(draft),
+                online,
+            } => {
+                let text = if online {
+                    "Draft kept in Drafts"
+                } else {
+                    "Draft kept on this computer"
+                };
+                (draft, text, false)
+            }
+            Closed::Discarded(draft) => (draft, "Draft discarded", true),
+            // Nothing was written, its text was given up, or the account's own toast is there.
+            Closed::Nothing
+            | Closed::Kept { draft: None, .. }
+            | Closed::Lost
+            | Closed::NoAccount => return,
+        };
+        if was_leaving {
+            // The window its toast would be in is closing.
+            return;
+        }
+        self.remember(draft, mail.place);
+        let compose = self.again(draft, "Couldn't open the draft.");
+        let write = if undo {
+            WritingCommand::UndoDiscard {
+                draft,
+                compose: Some(compose),
+            }
+        } else {
+            WritingCommand::Open {
+                compose,
+                start: Start::Draft(draft),
+            }
+        };
+        self.effects.push(Effect::Tell(Told {
+            offer: Some((if undo { "Undo" } else { "Open" }, Offered::Write(write))),
+            undo,
+            ..Told::new(text.to_owned())
+        }));
+    }
+
+    fn remember(&mut self, draft: DraftId, place: Place) {
+        if place != Place::Window {
+            self.homes.insert(draft, place);
+        }
+    }
+
+    /// What becomes of a message that was sent.
+    fn notice(&mut self, notice: &Notice) {
+        // Where the mail is open and there is something to choose, a bar over its text asks.
+        if let Notice::ChangedElsewhere {
+            draft,
+            still_draft: true,
+            changed_at,
+            ..
+        } = notice
+            && let Some(id) = self
+                .mails
+                .iter()
+                .find(|mail| mail.draft == Some(*draft))
+                .map(|mail| mail.id)
+        {
+            self.notes.entry(id).or_default().other = Some(*changed_at);
+            return;
+        }
+        let account = match notice {
+            Notice::Failed { account, .. } => self.data.name(*account).to_owned(),
+            _ => String::new(),
+        };
+        let told = Told::new(words::notice(notice, &account));
+        let told = match notice {
+            Notice::Sending { draft, left: 0, .. } => Told {
+                held: true,
+                follows: Some(*draft),
+                ..told
+            },
+            Notice::Sending { draft, subject, .. } => Told {
+                spoken: format!("Sending {}. Undo with Control Z.", words::named(subject)),
+                held: true,
+                follows: Some(*draft),
+                ..self.undoable(told, *draft)
+            },
+            Notice::WaitsForFiles { draft, .. } => self.undoable(
+                Told {
+                    kind: "clock",
+                    follows: Some(*draft),
+                    ..told
+                },
+                *draft,
+            ),
+            Notice::WaitsForConnection { draft } => self.undoable(
+                Told {
+                    kind: "offline",
+                    follows: Some(*draft),
+                    ..told
+                },
+                *draft,
+            ),
+            Notice::Sent { draft } => {
+                self.homes.remove(draft);
+                Told {
+                    kind: "success",
+                    follows: Some(*draft),
+                    ends: true,
+                    ..told
+                }
+            }
+            Notice::Failed { draft, .. } => Told {
+                offer: Some(("Open draft", self.taking_back(*draft))),
+                error: true,
+                ..told
+            },
+            Notice::Unsure { draft, .. }
+            | Notice::AlreadySent { draft, .. }
+            | Notice::DeletedElsewhere { draft, .. } => Told {
+                kind: "warning",
+                offer: Some(("Show", Offered::Outbox(*draft))),
+                // It needs an answer; it does not go by itself.
+                held: true,
+                ..told
+            },
+            Notice::TooLate { .. } => {
+                self.too_late = true;
+                Told {
+                    kind: "info",
+                    ..told
+                }
+            }
+            Notice::ChangedElsewhere { .. } => Told {
+                kind: "info",
+                ..told
+            },
+            Notice::OtherNotDeleted { .. } => Told {
+                error: true,
+                ..told
+            },
+            _ => {
+                tracing::warn!("a notice about a message that has no words");
+                return;
+            }
+        };
+        let starts = match told.follows {
+            Some(draft) if told.ends => {
+                self.followed.remove(&draft);
+                false
+            }
+            Some(draft) => self.followed.insert(draft),
+            None => false,
+        };
+        self.effects.push(Effect::Tell(Told { starts, ..told }));
+    }
+
+    fn taking_back(&mut self, draft: DraftId) -> Offered {
+        let compose = self.again(draft, "Couldn't open the message.");
+        Offered::Write(WritingCommand::TakeBack { draft, compose })
+    }
+
+    fn undoable(&mut self, told: Told, draft: DraftId) -> Told {
+        Told {
+            offer: Some(("Undo", self.taking_back(draft))),
+            undo: true,
+            ..told
+        }
+    }
+
+    // ----- What the user does -----
+
+    /// The user changed something of the mail: whatever he does to it goes through here.
+    fn change(&mut self, id: ComposeId, f: impl FnOnce(&mut Mail) -> Option<WritingCommand>) {
+        if let Some(mail) = self.mail_mut(id)
+            && let Some(what) = f(mail)
+        {
+            mail.changed();
+            self.send(what);
+        }
+    }
+
+    /// The user changed a text.
+    pub(crate) fn edited(&mut self, id: ComposeId, part: Part) {
+        // Writing goes on: that the text came back is not news any more.
+        self.change_notes(id, |notes| notes.recovered = None);
+        self.change(id, |mail| {
+            mail.texts[part as usize].edited = true;
+            mail.owed = true;
+            Some(WritingCommand::Edited { compose: mail.id })
+        });
+    }
+
+    /// The three texts as the editors have them.
+    pub(crate) fn content(&mut self, id: ComposeId, texts: [String; 3]) {
+        let Some(mail) = self.mail_mut(id) else {
+            return;
+        };
+        if !std::mem::take(&mut mail.owed) {
+            return;
+        }
+        for (own, html) in mail.texts.iter_mut().zip(&texts) {
+            if own.edited {
+                own.html.clone_from(html);
+                own.raw = true;
+            }
+        }
+        let [body, signature, quote] = texts;
+        let what = WritingCommand::Content {
+            compose: id,
+            body,
+            signature: mail.texts[1].edited.then_some(signature),
+            quote: mail.texts[2].edited.then_some(quote),
+        };
+        self.send(what);
+    }
+
+    pub(crate) fn set_subject(&mut self, id: ComposeId, text: String) {
+        self.change(id, |mail| {
+            let kept = Subject::new(&text).as_str().to_owned();
+            mail.typed_subject = text;
+            if mail.question == Some(Question::Subject) {
+                mail.question = None;
+            }
+            if kept == mail.subject.shown {
+                return None;
+            }
+            mail.subject.change(kept.clone());
+            Some(WritingCommand::SetSubject {
+                compose: id,
+                subject: kept,
+            })
+        });
+    }
+
+    pub(crate) fn set_account(&mut self, id: ComposeId, index: usize) {
+        let Some(account) = self.data.accounts().get(index).map(|account| account.id) else {
+            return;
+        };
+        self.change(id, |mail| {
+            (mail.account != account).then_some(WritingCommand::SetAccount {
+                compose: id,
+                account,
+            })
+        });
+    }
+
+    /// The signature at `index`, or none.
+    pub(crate) fn set_signature(&mut self, id: ComposeId, index: Option<usize>) {
+        let signature = match index {
+            None => None,
+            Some(index) => match self.signatures.all.get(index) {
+                Some(row) => Some(row.id),
+                None => return,
+            },
+        };
+        self.change(id, |_| {
+            Some(WritingCommand::SetSignature {
+                compose: id,
+                signature,
+            })
+        });
+    }
+
+    pub(crate) fn show_field(&mut self, id: ComposeId, field: Field) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.shown_fields[at(field)] = true;
+        }
+    }
+
+    pub(crate) fn show_quote(&mut self, id: ComposeId, shown: bool) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.quote_shown = shown;
+        }
+    }
+
+    /// What was typed: its whole entries are taken, the rest is given back.
+    pub(crate) fn typed(&mut self, id: ComposeId, field: Field, text: &str) -> String {
+        let (ended, rest) = split_recipients(text);
+        if ended.is_empty() {
+            return text.to_owned();
+        }
+        self.add(id, field, &ended);
+        rest
+    }
+
+    pub(crate) fn add(&mut self, id: ComposeId, field: Field, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.change(id, |mail| {
+            // The core does the same with the same text.
+            let mut list = mail.lists[at(field)].shown.clone();
+            list.add_text(text);
+            mail.lists[at(field)].change(list);
+            mail.shown_fields[at(field)] = true;
+            Some(WritingCommand::AddRecipients {
+                compose: id,
+                field,
+                text: text.to_owned(),
+            })
+        });
+    }
+
+    /// Takes a recipient out; what it was, as text.
+    pub(crate) fn remove(&mut self, id: ComposeId, field: Field, index: usize) -> String {
+        let mut text = String::new();
+        self.change(id, |mail| {
+            let mut list = mail.lists[at(field)].shown.clone();
+            text = words::entry_text(&list.remove(index)?);
+            mail.lists[at(field)].change(list);
+            Some(WritingCommand::RemoveRecipient {
+                compose: id,
+                field,
+                index,
+            })
+        });
+        text
+    }
+
+    pub(crate) fn suggest(&mut self, id: ComposeId, field: Field, text: &str) {
+        let Some(mail) = self.mail_mut(id) else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return self.no_suggestions(id);
+        }
+        mail.asked_for = Some((field, text.to_owned()));
+        self.send(WritingCommand::Suggest {
+            compose: id,
+            field,
+            text: text.to_owned(),
+        });
+    }
+
+    pub(crate) fn no_suggestions(&mut self, id: ComposeId) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.asked_for = None;
+            mail.suggestions.clear();
+        }
+    }
+
+    pub(crate) fn accept(&mut self, id: ComposeId, row: usize) {
+        let Some(mail) = self.mail(id) else {
+            return;
+        };
+        let person = mail.suggestions.get(row).map(|row| row.person.to_string());
+        let field = mail.asked_for.as_ref().map(|(field, _)| *field);
+        if let (Some(person), Some(field)) = (person, field) {
+            self.add(id, field, &person);
+            self.no_suggestions(id);
+        }
+    }
+
+    /// Lets the user choose files, or pictures for the text.
+    pub(crate) fn choose(&mut self, id: ComposeId, in_text: bool, window: ParentWindow) {
+        if self.mail(id).is_none() {
+            return;
+        }
+        self.requests += 1;
+        let request = FIRST_REQUEST + self.requests;
+        self.choosing.insert(request, (id, in_text));
+        self.effects.push(Effect::Send(Command::ChooseFile {
+            request,
+            choice: FileChoice::Open { pictures: in_text },
+            window,
+        }));
+    }
+
+    fn chosen(&mut self, request: u64, chosen: &Chosen) {
+        let Some((id, in_text)) = self.choosing.remove(&request) else {
+            return;
+        };
+        match chosen {
+            Chosen::Files(files) => self.attach(id, files.clone(), in_text),
+            Chosen::Path(file) => self.attach(id, vec![file.clone()], in_text),
+            Chosen::Cancelled => {}
+            Chosen::Failed => {
+                if let Some(mail) = self.mail_mut(id) {
+                    mail.stop = Some(Stop::Said(
+                        "Couldn't open the file chooser. Drop the files here instead.".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn attach(&mut self, id: ComposeId, files: Vec<PathBuf>, in_text: bool) {
+        if files.is_empty() {
+            return;
+        }
+        self.change(id, |mail| {
+            if mail.question == Some(Question::Files) {
+                mail.question = None;
+            }
+            Some(WritingCommand::AttachFiles {
+                compose: id,
+                files,
+                in_text,
+            })
+        });
+    }
+
+    pub(crate) fn attach_bytes(&mut self, id: ComposeId, bytes: Vec<u8>) {
+        self.change(id, |_| {
+            Some(WritingCommand::AttachPicture { compose: id, bytes })
+        });
+    }
+
+    /// A picture taken out of the text goes as a file.
+    pub(crate) fn picture_as_file(&mut self, id: ComposeId, name: &str) {
+        let known = self
+            .mail(id)
+            .and_then(|mail| mail.pictures.iter().find(|picture| picture.name == name));
+        let Some(content_id) = known.map(|picture| picture.content_id.clone()) else {
+            tracing::warn!("a picture that is not of this mail was to be attached");
+            return;
+        };
+        self.change(id, |_| {
+            Some(WritingCommand::PictureAsFile {
+                compose: id,
+                content_id,
+            })
+        });
+    }
+
+    pub(crate) fn remove_file(&mut self, id: ComposeId, row: usize) {
+        self.change(id, |mail| {
+            let file = mail.files.get(row)?.id;
+            if matches!(mail.stop, Some(Stop::File(stopping, _)) if stopping == file) {
+                mail.stop = None;
+            }
+            Some(WritingCommand::RemoveFile { compose: id, file })
+        });
+    }
+
+    pub(crate) fn try_file_again(&mut self, id: ComposeId, row: usize) {
+        self.change(id, |mail| {
+            let file = mail.files.get(row)?.id;
+            mail.stop = None;
+            Some(WritingCommand::TryFileAgain { compose: id, file })
+        });
+    }
+
+    fn clear(&mut self, id: ComposeId) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.stop = None;
+            mail.question = None;
+            mail.lost = None;
+        }
+    }
+
+    /// Sends the mail; `anyway` without asking about a file or a subject again.
+    pub(crate) fn send_mail(&mut self, id: ComposeId, anyway: bool) {
+        self.clear(id);
+        if self.mail(id).is_some() {
+            self.send(WritingCommand::Send {
+                compose: id,
+                anyway,
+            });
+        }
+    }
+
+    pub(crate) fn save(&mut self, id: ComposeId) {
+        if self.mail(id).is_some() {
+            self.send(WritingCommand::Save { compose: id });
+        }
+    }
+
+    pub(crate) fn discard(&mut self, id: ComposeId) {
+        self.clear(id);
+        if self.mail(id).is_some() {
+            self.send(WritingCommand::Discard { compose: id });
+        }
+    }
+
+    pub(crate) fn close(&mut self, id: ComposeId, lose: bool) {
+        self.clear(id);
+        if self.mail(id).is_some() {
+            self.send(WritingCommand::Close { compose: id, lose });
+        }
+    }
+
+    /// "Keep writing".
+    pub(crate) fn keep_writing(&mut self, id: ComposeId) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.lost = None;
+        }
+    }
+
+    /// Answers the bar above the text; true when the user is to choose a file now.
+    pub(crate) fn answer_ask(&mut self, id: ComposeId, anyway: bool) -> bool {
+        let Some(mail) = self.mail_mut(id) else {
+            return false;
+        };
+        if let Some(question) = mail.question.take() {
+            if anyway {
+                self.send_mail(id, true);
+                return false;
+            }
+            return question != Question::Subject;
+        }
+        if let Some(stop) = mail.stop.clone()
+            && !matches!(stop, Stop::Field(..))
+        {
+            mail.stop = None;
+            if let Stop::File(file, _) = stop
+                && let Some(row) = mail.files.iter().position(|row| row.id == file)
+            {
+                self.remove_file(id, row);
+            }
+            return false;
+        }
+        if mail.audience.is_some() && !mail.audience_seen {
+            mail.audience_seen = true;
+            if !anyway {
+                self.change(id, |_| {
+                    Some(WritingCommand::ReplyToSenderOnly { compose: id })
+                });
+            }
+        }
+        false
+    }
+
+    // ----- What the objects show -----
+
+    /// The pictures of a mail and the words that are marked, for a view that was just made.
+    pub(crate) fn greet(&mut self, id: ComposeId) {
+        self.show_pictures(id);
+        if let Some(mail) = self.mail(id)
+            && !mail.mention.is_empty()
+        {
+            let words = mail.mention.clone();
+            self.effects
+                .push(Effect::Signal(id, Signal::Mention(words)));
+        }
+    }
+
+    fn show_pictures(&mut self, id: ComposeId) {
+        let pictures = self
+            .mail(id)
+            .map_or_else(Vec::new, |mail| mail.pictures.clone());
+        for OwnPicture { name, bytes, .. } in pictures {
+            self.effects
+                .push(Effect::Signal(id, Signal::Picture(name, bytes, false)));
+        }
+    }
+
+    pub(crate) fn html(&self, id: ComposeId, part: Part) -> String {
+        self.mail(id)
+            .map_or_else(String::new, |mail| mail.texts[part as usize].for_editor())
+    }
+
+    /// `None` for a mail that is closed: what is still shown of it stays as it is.
+    pub(crate) fn face(&self, id: ComposeId, calendar: &Calendar) -> Option<Face> {
+        let mail = self.mail(id)?;
+        let accounts = self.data.accounts();
+        let name = |account: &my_mail_core::AccountSummary| {
+            format!(
+                "{} · {}",
+                self.data.name(account.id),
+                provider(account.kind)
+            )
+        };
+        let saved: Saved = words::saved(&mail.save, calendar);
+        let mut face = Face {
+            save_state: saved.state,
+            save_text: saved.text,
+            save_short: saved.short,
+            kind: match mail.kind {
+                DraftKind::New => "new",
+                DraftKind::Reply | DraftKind::ReplyAll => "reply",
+                DraftKind::Forward => "forward",
+            },
+            subject: mail.typed_subject.clone(),
+            account_names: accounts.iter().map(name).collect(),
+            account_addresses: accounts.iter().map(|own| own.address.clone()).collect(),
+            account: index(accounts.iter().position(|own| own.id == mail.account)),
+            signature_names: self
+                .signatures
+                .all
+                .iter()
+                .map(|row| clean(&row.name))
+                .collect(),
+            signature: index(self.signature_of(mail)),
+            cc_shown: mail.shown_fields[1],
+            bcc_shown: mail.shown_fields[2],
+            has_signature: mail.signature != ShownSignature::None,
+            has_quote: mail.has_quote,
+            quote_shown: mail.quote_shown,
+            quote_intro: words::quote_intro(&mail.quote_from, mail.quote_at, calendar),
+            close_question: mail.lost.clone().unwrap_or_default(),
+            ..Face::default()
+        };
+        if let Some(Stop::Field(field, text)) = &mail.stop {
+            face.problem_field = words::field_name(*field);
+            face.problem_text.clone_from(text);
+        }
+        (face.ask_kind, face.ask_text, face.ask_action) = Self::ask(mail);
+        Some(face)
+    }
+
+    fn ask(mail: &Mail) -> (&'static str, String, String) {
+        if let Some(question) = mail.question {
+            let (kind, text, action) = words::question(question);
+            return (kind, text.to_owned(), action.to_owned());
+        }
+        match &mail.stop {
+            Some(Stop::File(_, text)) => {
+                return ("file", text.clone(), "Remove the file".to_owned());
+            }
+            Some(Stop::Said(text)) => return ("stopped", text.clone(), String::new()),
+            _ => {}
+        }
+        match mail.audience {
+            Some(count) if !mail.audience_seen => (
+                "people",
+                format!("This goes to {count} people."),
+                words::only_to(mail.sender.as_ref()),
+            ),
+            _ => Default::default(),
+        }
+    }
+
+    fn signature_of(&self, mail: &Mail) -> Option<usize> {
+        let id = match mail.signature {
+            ShownSignature::None => None,
+            ShownSignature::Kept(id) => Some(id),
+            // Changed for this mail: it is called what it was before.
+            ShownSignature::Changed => mail.changed_from.or_else(|| {
+                let own = self
+                    .signatures
+                    .choices
+                    .iter()
+                    .find(|choice| choice.account == mail.account)?;
+                match mail.kind {
+                    DraftKind::New => own.for_new,
+                    _ => own.for_replies,
+                }
+            }),
+        }?;
+        self.signatures.all.iter().position(|row| row.id == id)
+    }
+
+    pub(crate) fn entries(&self, id: ComposeId, field: Field) -> Option<Vec<RecipientEntry>> {
+        let mail = self.mail(id)?;
+        Some(mail.lists[at(field)].shown.entries().to_vec())
+    }
+
+    pub(crate) fn files(&self, id: ComposeId) -> Option<&[FileRow]> {
+        self.mail(id).map(|mail| &*mail.files)
+    }
+
+    pub(crate) fn suggestions(&self, id: ComposeId) -> Option<&[Suggestion]> {
+        self.mail(id).map(|mail| &*mail.suggestions)
+    }
+}
+
+impl Told {
+    pub(crate) fn new(text: String) -> Self {
+        Self {
+            text,
+            spoken: String::new(),
+            kind: "",
+            offer: None,
+            error: false,
+            undo: false,
+            held: false,
+            follows: None,
+            starts: false,
+            ends: false,
+        }
+    }
+}
+
+/// A place as QML counts them: -1 for none.
+fn index(at: Option<usize>) -> i32 {
+    at.and_then(|at| i32::try_from(at).ok()).unwrap_or(-1)
+}
+
+#[cfg(test)]
+#[path = "writing_desk_tests.rs"]
+mod tests;

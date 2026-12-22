@@ -72,6 +72,31 @@ TestCase {
         }
     }
 
+    Component {
+        id: notificationsObject
+
+        Core.Notifications {}
+    }
+
+    // The page has the dialog's whole height: nothing is cut off while there is room under it.
+    function test_the_notifications_page_has_the_whole_height() {
+        const root = make()
+        root.dialog.notifications = createTemporaryObject(notificationsObject, testCase)
+        root.settings.sections = ["Accounts", "Notifications"]
+        root.settings.section = 1
+        root.dialog.openFromPointer()
+        tryCompare(root.dialog, "opened", true)
+        const control = findChild(root.dialog.contentItem, "showNextMeeting")
+        verify(control)
+        let page = control
+        while (page && page.title !== "Notifications")
+            page = page.parent
+        verify(page)
+        const bottom = page.mapToItem(root.dialog.contentItem, 0, page.height).y
+        verify(Math.abs(bottom - root.dialog.contentItem.height) <= 1, bottom)
+        root.dialog.notifications = null
+    }
+
     function make() {
         const h = createTemporaryObject(harness, testCase)
         verify(h)
@@ -191,18 +216,18 @@ TestCase {
         keyClick(Qt.Key_Down)
         compare(h.settings.section, 1)
         compare(title.text, "Appearance")
-        verify(!h.dialog.accountsPage, "only Accounts is built")
+        verify(!h.dialog.accountsPage, "a section without its object has no page")
         keyClick(Qt.Key_End)
-        compare(h.settings.section, 5)
+        compare(h.settings.section, 7)
         keyClick(Qt.Key_Down)
-        compare(h.settings.section, 5, "the last stays the last")
+        compare(h.settings.section, 7, "the last stays the last")
         keyClick(Qt.Key_Up)
-        compare(h.settings.section, 4)
+        compare(h.settings.section, 6)
         keyClick(Qt.Key_Home)
         compare(h.settings.section, 0)
         keyClick(Qt.Key_Up)
         compare(h.settings.section, 0)
-        compare(h.settings.calls, ["showSection 1", "showSection 5", "showSection 4", "showSection 0"])
+        compare(h.settings.calls, ["showSection 1", "showSection 7", "showSection 6", "showSection 0"])
         verify(h.dialog.navigation.activeFocus, "the navigation keeps the focus")
     }
 

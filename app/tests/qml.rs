@@ -92,7 +92,54 @@ fn test_import_tree() -> PathBuf {
 
 /// The core's objects besides `Session` that Main.qml takes as `MyMail` singletons; the tests
 /// register their stand-ins (`qml/tests/mock/singletons/`) under the same names.
-const STAND_IN_SINGLETONS: [&str; 4] = ["SignIn", "Accounts", "Toasts", "Settings"];
+const STAND_IN_SINGLETONS: [&str; 34] = [
+    "Preferences",
+    "PictureSenders",
+    "About",
+    "Licences",
+    "Replies",
+    "Notices",
+    "OpenMessages",
+    "Compose",
+    "Outbox",
+    "Writing",
+    "Search",
+    "SearchDates",
+    "Actions",
+    "FolderPicker",
+    "CategoryPicker",
+    "TimeChoices",
+    "CommandPalette",
+    "Shortcuts",
+    "Editor",
+    "BodyText",
+    "SignIn",
+    "Accounts",
+    "Toasts",
+    "Settings",
+    "Folders",
+    "Messages",
+    "Reading",
+    "MailStatus",
+    "Commands",
+    "MainView",
+    "Agenda",
+    "AgendaDetails",
+    "NextMeeting",
+    "Notifications",
+];
+
+/// The module has one type for each name: a view named like one of the core's objects would keep the
+/// whole module from loading.
+#[test]
+fn no_view_has_the_name_of_an_object() {
+    let objects: BTreeSet<&str> = STAND_IN_SINGLETONS.into_iter().collect();
+    let views = QML_FILES
+        .iter()
+        .filter_map(|(path, _)| Path::new(path).file_stem()?.to_str());
+    let both: Vec<&str> = views.filter(|view| objects.contains(view)).collect();
+    assert!(both.is_empty(), "views and objects: {both:?}");
+}
 
 /// Builds the import tree the QML tests load `MyMail` from: the module's own files (linked,
 /// at the same relative paths as in the application's resources) and a qmldir generated from
@@ -115,6 +162,19 @@ fn build_test_import_tree() -> io::Result<PathBuf> {
             "singleton {name} 1.0 qml/tests/mock/singletons/{name}.qml"
         )
         .expect("writing to a String cannot fail");
+    }
+    // The page's part of `MailBodyView`, which the application's window makes.
+    qmldir.push_str("MailBody 1.0 qml/tests/mock/MailBody.qml\n");
+    // The objects of a mail that is written, which `Main` makes for each.
+    for name in [
+        "Draft",
+        "Recipients",
+        "Suggestions",
+        "DraftFiles",
+        "DraftNotes",
+    ] {
+        writeln!(qmldir, "{name} 1.0 qml/tests/mock/{name}.qml")
+            .expect("writing to a String cannot fail");
     }
     for &(path, singleton) in QML_FILES {
         let name = Path::new(path)
@@ -363,6 +423,13 @@ fn qml_type(cpp: &str) -> &'static str {
         "int" => "int",
         "double" | "real" => "real",
         "QStringList" | "list<string>" => "list<string>",
+        "QList_i32" | "list<int>" => "list<int>",
+        "QList_bool" | "list<bool>" => "list<bool>",
+        "QColor" | "color" => "color",
+        "QQuickTextDocument" | "TextDocument" => "TextDocument",
+        // JavaScript's ArrayBuffer; an array or an object; a model inside an object, and an item or a
+        // profile handed on.
+        "QByteArray" | "QVariant" | "QAbstractListModel" | "QObject" | "var" => "var",
         other => panic!("no QML type known for {other}; add it here"),
     }
 }
@@ -435,6 +502,73 @@ fn stand_in_members(source: &str, helpers: &[&str]) -> BTreeSet<Member> {
     members
 }
 
+/// An object of the main window: its name, what its stand-in adds for the tests, and for a model
+/// the view that takes its roles and the bridge file that names them.
+type MainWindowObject = (
+    &'static str,
+    &'static [&'static str],
+    Option<(&'static str, &'static str)>,
+);
+
+/// The main window's objects (ARCHITECTURE §9.3).
+const MAIN_WINDOW: [MainWindowObject; 5] = [
+    (
+        "Folders",
+        &[
+            "calls",
+            "tree",
+            "favourites",
+            "openKey",
+            "record",
+            "goTo",
+            "entry",
+            "visibleRows",
+            "rebuild",
+            "findCurrent",
+            "fill",
+        ],
+        Some(("qml/Views/FolderRow.qml", "src/bridge/folders.rs")),
+    ),
+    (
+        "Messages",
+        &[
+            "calls",
+            "margin",
+            "held",
+            "asked",
+            "record",
+            "message",
+            "fill",
+            "grow",
+            "answer",
+            "arrive",
+            "showEmpty",
+        ],
+        Some(("qml/Views/MessageRow.qml", "src/bridge/messages.rs")),
+    ),
+    ("MailStatus", &["show"], None),
+    (
+        "Commands",
+        &["calls", "windowCommands", "fill"],
+        Some(("qml/Views/CommandShortcuts.qml", "src/bridge/commands.rs")),
+    ),
+    ("MainView", &["calls", "record"], None),
+];
+
+/// What the stand-in `Reading` adds for the tests.
+const READING_HELPERS: [&str; 10] = [
+    "answersMore",
+    "calls",
+    "notes",
+    "record",
+    "message",
+    "show",
+    "meeting",
+    "invited",
+    "file",
+    "fill",
+];
+
 /// Every stand-in in `qml/tests/mock/` has exactly the real object's properties (with their
 /// types), signals and invokables (with their parameters' types): the views' tests run against
 /// what the application runs.
@@ -444,7 +578,28 @@ fn the_stand_ins_match_the_real_objects() {
         .expect("the built module has plugin.qmltypes");
     // What each stand-in adds for the tests, and what its base type brings (a ListModel has
     // `count`).
-    let cases: [(&str, &[&str], &[Member]); 5] = [
+    let cases: [(&str, &[&str], &[Member]); 9] = [
+        (
+            "Editor",
+            &[
+                "calls",
+                "texts",
+                "on",
+                "ink",
+                "target",
+                "targetRange",
+                "pictureOn",
+                "pictureCalled",
+                "pictureWords",
+                "pictureSizes",
+                "held",
+                "address",
+                "emptyLine",
+                "record",
+            ],
+            &[],
+        ),
+        ("BodyText", &["calls", "titles"], &[]),
         ("Session", &["reset", "focusReports"], &[]),
         (
             "SignIn",
@@ -471,19 +626,545 @@ fn the_stand_ins_match_the_real_objects() {
         ),
         ("Toasts", &["calls", "onAct", "record", "show"], &[]),
         ("Settings", &["calls"], &[]),
+        ("Reading", &READING_HELPERS, &[]),
+        ("MailBody", &[], &[]),
     ];
-    for (name, helpers, inherited) in cases {
+    let mut problems = Vec::new();
+    let main_window = MAIN_WINDOW.map(|(name, helpers, _)| (name, helpers, &[] as &[Member]));
+    let daily = DAILY
+        .iter()
+        .map(|&(name, helpers, ..)| (name, helpers, &[] as &[Member]));
+    for (name, helpers, inherited) in cases
+        .into_iter()
+        .chain(main_window)
+        .chain(daily)
+        .chain(WRITING.map(|(name, helpers, ..)| (name, helpers, &[] as &[Member])))
+        .chain(ACTING.map(|(name, helpers)| (name, helpers, &[] as &[Member])))
+        .chain(SETTINGS.map(|(name, helpers, ..)| (name, helpers, &[] as &[Member])))
+    {
         let real = qmltypes_members(&qmltypes, name);
         assert!(!real.is_empty(), "no members found for {name}");
-        let source = fs::read_to_string(app_dir().join(format!("qml/tests/mock/{name}.qml")))
-            .unwrap_or_else(|_| panic!("the stand-in {name} exists"));
+        let source = fs::read_to_string(app_dir().join(match name {
+            // They hold nothing, so they are no more than the singleton.
+            "BodyText" | "Editor" => format!("qml/tests/mock/singletons/{name}.qml"),
+            _ => format!("qml/tests/mock/{name}.qml"),
+        }))
+        .unwrap_or_else(|_| panic!("the stand-in {name} exists"));
         let mut stand_in = stand_in_members(&source, helpers);
         stand_in.extend(inherited.iter().cloned());
+        if name == "Suggestions" {
+            // A `ListModel` has it.
+            stand_in.insert(Member {
+                kind: "Method",
+                name: "clear".into(),
+                type_name: String::new(),
+                parameters: Vec::new(),
+            });
+        }
         let missing: Vec<_> = real.difference(&stand_in).collect();
         let extra: Vec<_> = stand_in.difference(&real).collect();
-        assert!(
-            missing.is_empty() && extra.is_empty(),
-            "{name}: the stand-in lacks {missing:#?}\nand has what the real one does not: {extra:#?}"
+        if !(missing.is_empty() && extra.is_empty()) {
+            problems.push(format!(
+                "{name}: the stand-in lacks {missing:?}\nand has what the real one does not: {extra:?}"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+}
+
+/// The objects of §9.6, and what their stand-ins have for the tests.
+const ACTING: [(&str, &[&str]); 6] = [
+    (
+        "Actions",
+        &[
+            "calls",
+            "total",
+            "place",
+            "withReply",
+            "takers",
+            "record",
+            "entry",
+            "forGood",
+            "select",
+            "ask",
+        ],
+    ),
+    (
+        "FolderPicker",
+        &[
+            "calls", "purpose", "query", "tree", "recent", "record", "row", "fill", "mark", "many",
+        ],
+    ),
+    (
+        "CategoryPicker",
+        &[
+            "calls", "query", "all", "selected", "record", "fill", "mark", "several",
+        ],
+    ),
+    (
+        "CommandPalette",
+        &[
+            "calls", "selected", "record", "line", "later", "headed", "show", "mark", "answer",
+            "fill",
+        ],
+    ),
+    ("Shortcuts", &["calls", "all", "group"]),
+    (
+        "TimeChoices",
+        &[
+            "calls",
+            "today",
+            "month",
+            "monthNames",
+            "dayNames",
+            "record",
+            "iso",
+            "parse",
+            "plus",
+            "spokenDay",
+            "build",
+            "pick",
+            "sum",
+        ],
+    ),
+];
+
+/// The members and roles one object's tables of ARCHITECTURE §9.3 name: `(members, roles)`. A
+/// member is written `name` for a property and `name(parameter, …)` for a signal or an invokable.
+fn contract_of(section: &str, object: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let start = section
+        .find(&format!("\n**`{object}`** ("))
+        .unwrap_or_else(|| panic!("§9.3 describes {object}"));
+    let text = &section[start + 1..];
+    // To the next object, or to what is told of the core behind this one.
+    let end = ["\n**`", "\n**Behind "]
+        .iter()
+        .filter_map(|next| text.find(next))
+        .min();
+    let text = &text[..end.unwrap_or(text.len())];
+    let (mut members, mut roles) = (BTreeSet::new(), BTreeSet::new());
+    let mut in_roles = false;
+    for line in text.lines().filter(|line| line.starts_with("| ")) {
+        let cell = line.split('|').nth(1).unwrap_or_default().trim();
+        match cell {
+            "Role" => in_roles = true,
+            "Member" => in_roles = false,
+            "---" => {}
+            _ => {
+                let into = if in_roles { &mut roles } else { &mut members };
+                into.extend(cell.split('`').skip(1).step_by(2).map(str::to_owned));
+            }
+        }
+    }
+    (members, roles)
+}
+
+/// The names of a view's `required property` declarations at its top level.
+fn required_properties(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| line.strip_prefix("    required property "))
+        .filter_map(|rest| rest.split_whitespace().nth(1))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The roles a bridge model names (`const ROLES`): Qt's exported types do not list them.
+fn bridge_roles(file: &str) -> BTreeSet<String> {
+    let source = fs::read_to_string(app_dir().join(file)).expect("the bridge file is readable");
+    let list = source
+        .split("const ROLES: ")
+        .nth(1)
+        .and_then(|rest| rest.split(" = [").nth(1))
+        .and_then(|rest| rest.split("];").next())
+        .expect("the model has a list of roles");
+    list.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The main window's objects, written down in ARCHITECTURE §9.3: the contract's tables name what
+/// the stand-ins have (and so what the real objects have,
+/// [`the_stand_ins_match_the_real_objects`]), and the roles are those the bridge gives and the
+/// views' rows take.
+#[test]
+fn the_main_window_s_contract_is_kept() {
+    let architecture = fs::read_to_string(app_dir().join("../docs/ARCHITECTURE.md"))
+        .expect("docs/ARCHITECTURE.md is readable");
+    let section = architecture
+        .split("\n### 9.3 ")
+        .nth(1)
+        // Up to the next heading, a chapter or a section.
+        .and_then(|tail| tail.split("\n##").next())
+        .expect("ARCHITECTURE has §9.3");
+    for (name, helpers, model) in MAIN_WINDOW {
+        let (members, roles) = contract_of(section, name);
+        let source = fs::read_to_string(app_dir().join(format!("qml/tests/mock/{name}.qml")))
+            .unwrap_or_else(|_| panic!("the stand-in {name} exists"));
+        let written = written_members(&members);
+        let stand_in: BTreeSet<(String, usize)> = stand_in_members(&source, helpers)
+            .into_iter()
+            .map(|member| match member.kind {
+                "Property" => (member.name, 0),
+                _ => (member.name, 1 + member.parameters.len()),
+            })
+            .collect();
+        assert!(!written.is_empty(), "§9.3 names no member of {name}");
+        assert_eq!(
+            written, stand_in,
+            "{name}: §9.3 (left), the stand-in (right)"
+        );
+        if let Some((view, bridge)) = model {
+            assert_eq!(
+                roles,
+                bridge_roles(bridge),
+                "{name}: §9.3's roles, {bridge}"
+            );
+            let source = fs::read_to_string(app_dir().join(view)).expect("the view exists");
+            let source = if name == "Commands" {
+                // Its row is the Shortcut inside the file.
+                source
+                    .split("delegate: Shortcut {")
+                    .nth(1)
+                    .map(|s| s.replace("        required", "    required"))
+                    .expect("CommandShortcuts makes a Shortcut for each row")
+            } else {
+                source
+            };
+            let mut taken = required_properties(&source);
+            taken.remove("index");
+            assert_eq!(roles, taken, "{name}: §9.3's roles (left), {view} (right)");
+        }
+    }
+}
+
+/// Property and signal names of a contract's `Member` cells, with how many parameters each takes
+/// (one more than that for what is called, 0 for a property).
+fn written_members(members: &BTreeSet<String>) -> BTreeSet<(String, usize)> {
+    members
+        .iter()
+        .map(|member| match member.split_once('(') {
+            Some((name, rest)) => (
+                name.to_owned(),
+                1 + rest
+                    .split(',')
+                    .filter(|p| !p.trim_matches(')').is_empty())
+                    .count(),
+            ),
+            None => (member.clone(), 0),
+        })
+        .collect()
+}
+
+#[test]
+fn the_reading_pane_s_contract_is_kept() {
+    let architecture = fs::read_to_string(app_dir().join("../docs/ARCHITECTURE.md"))
+        .expect("docs/ARCHITECTURE.md is readable");
+    let section = architecture
+        .split("\n### 9.5 ")
+        .nth(1)
+        .and_then(|tail| tail.split("\n##").next())
+        .expect("ARCHITECTURE has §9.5");
+    let read = |path: &str| fs::read_to_string(app_dir().join(path)).expect("the file exists");
+
+    let (members, roles) = contract_of(section, "Reading");
+    let stand_in: BTreeSet<(String, usize)> =
+        stand_in_members(&read("qml/tests/mock/Reading.qml"), &READING_HELPERS)
+            .into_iter()
+            .map(|member| match member.kind {
+                "Property" => (member.name, 0),
+                _ => (member.name, 1 + member.parameters.len()),
+            })
+            .collect();
+    assert!(!members.is_empty(), "§9.5 names no member of Reading");
+    assert_eq!(
+        written_members(&members),
+        stand_in,
+        "Reading: §9.5 (left), the stand-in (right)"
+    );
+    let mut taken = required_properties(&read("qml/Views/ReadingMessage.qml"));
+    taken.remove("index");
+    assert_eq!(roles, taken, "§9.5's roles (left), ReadingMessage (right)");
+    assert_eq!(
+        roles,
+        bridge_roles("src/bridge/reading.rs"),
+        "§9.5's roles (left), the bridge (right)"
+    );
+    let parts = read("src/bridge/reading_view.rs");
+
+    // The lists inside a message, and the part of a view each row of theirs is.
+    for (list, view, part) in [
+        ("people", "ReadingDetails", "model: details.people"),
+        ("attachments", "ReadingAttachment", ""),
+        ("invitation", "ReadingInvitation", ""),
+        ("quotes", "ReadingText", "component QuoteBar:"),
+        ("links", "ReadingText", "component TextLink:"),
+    ] {
+        let (_, roles) = contract_of(section, list);
+        let given: BTreeSet<String> = parts
+            .split(&format!("const {}: &[&str] = &[", list.to_uppercase()))
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .unwrap_or_else(|| panic!("the bridge names the roles of {list}"))
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(roles, given, "{list}: §9.5 (left), the bridge (right)");
+        let source = read(&format!("qml/Views/{view}.qml"));
+        let from = source
+            .find(part)
+            .unwrap_or_else(|| panic!("{view} has {part}"));
+        // The first properties required after that, up to the first line that is something else.
+        let mut taken: BTreeSet<String> = source[from..]
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| !line.starts_with("required property "))
+            .map_while(|line| line.strip_prefix("required property "))
+            .filter_map(|rest| rest.split_whitespace().nth(1))
+            .map(str::to_owned)
+            .collect();
+        taken.remove("index");
+        assert_eq!(roles, taken, "{list}: §9.5's roles (left), {view} (right)");
+    }
+}
+
+/// Writing and sending, ARCHITECTURE §9.7: each object's stand-in, the test's own members in it, and
+/// the file and the part of it that takes its rows.
+const WRITING: [(&str, &[&str], &str, &str); 7] = [
+    (
+        "Compose",
+        &["calls", "empty"],
+        "Views/ComposeWindows.qml",
+        "delegate: ComposeWindow {",
+    ),
+    ("Draft", &["calls", "record", "closable"], "", ""),
+    (
+        "Recipients",
+        &["calls", "record", "put", "fill"],
+        "Controls/RecipientChip.qml",
+        "T.Control {",
+    ),
+    (
+        "Suggestions",
+        &["calls", "record", "into", "people", "marks"],
+        "Controls/RecipientField.qml",
+        "id: person\n",
+    ),
+    (
+        "DraftFiles",
+        &["calls", "record", "file", "fill"],
+        "Controls/AttachmentCard.qml",
+        "Item {",
+    ),
+    (
+        "Outbox",
+        &["calls", "record", "item", "fill"],
+        "Views/OutboxRow.qml",
+        "Item {",
+    ),
+    ("Writing", &["calls", "record"], "", ""),
+];
+
+#[test]
+fn the_writing_contract_is_kept() {
+    check_contract("9.7", &WRITING);
+}
+
+/// The parts of §9.10, as in [`WRITING`].
+const DAILY: [(&str, &[&str], &str, &str); 6] = [
+    (
+        "Agenda",
+        &["calls", "record", "item", "fill", "fillNothing", "page"],
+        "Views/AgendaRow.qml",
+        "Item {",
+    ),
+    (
+        "AgendaDetails",
+        &["calls", "record", "person", "fill"],
+        "",
+        "",
+    ),
+    (
+        "NextMeeting",
+        &["calls", "record", "examples", "show"],
+        "",
+        "",
+    ),
+    ("Notifications", &["calls", "record"], "", ""),
+    (
+        "Search",
+        &[
+            "calls",
+            "record",
+            "names",
+            "choices",
+            "put",
+            "item",
+            "fill",
+            "fillPeople",
+            "fillServer",
+            "finish",
+            "fillNothing",
+        ],
+        "Views/SearchRow.qml",
+        "Item {",
+    ),
+    (
+        "SearchDates",
+        &[
+            "calls",
+            "record",
+            "first",
+            "last",
+            "today",
+            "month",
+            "monthNames",
+            "dayNames",
+            "iso",
+            "parse",
+            "plus",
+            "spokenDay",
+            "build",
+            "pick",
+            "short",
+        ],
+        "",
+        "",
+    ),
+];
+
+#[test]
+fn the_daily_contract_is_kept() {
+    check_contract("9.10", &DAILY);
+}
+
+/// The parts of §9.13, as in [`WRITING`].
+const SETTINGS: [(&str, &[&str], &str, &str); 12] = [
+    ("Preferences", &["calls", "record", "seen"], "", ""),
+    (
+        "PictureSenders",
+        &["calls", "record", "all", "query", "fill", "many"],
+        "Views/SettingsSenders.qml",
+        "delegate: Item {",
+    ),
+    ("Shortcuts", &["calls", "all", "group"], "", ""),
+    ("About", &["calls"], "", ""),
+    (
+        "Licences",
+        &["calls"],
+        "Views/SettingsLicences.qml",
+        "delegate: Rectangle {",
+    ),
+    (
+        "Replies",
+        &["calls", "record", "notes", "texts", "show", "hear"],
+        "",
+        "",
+    ),
+    (
+        "RepliesDay",
+        &[
+            "calls",
+            "record",
+            "end",
+            "chosen",
+            "today",
+            "month",
+            "monthNames",
+            "dayNames",
+            "iso",
+            "parse",
+            "plus",
+            "spokenDay",
+            "build",
+            "pick",
+        ],
+        "",
+        "",
+    ),
+    (
+        "RepliesTimes",
+        &["calls", "record", "mark"],
+        "Views/RepliesDates.qml",
+        "delegate: PickerRow {",
+    ),
+    (
+        "RepliesZones",
+        &["calls", "record", "cities", "fill"],
+        "Views/RepliesZonePicker.qml",
+        "delegate: Column {",
+    ),
+    ("Notices", &["calls", "record"], "", ""),
+    ("DraftNotes", &["calls"], "", ""),
+    (
+        "OpenMessages",
+        &["calls", "record"],
+        "Views/MessageWindows.qml",
+        "delegate: MessageWindow {",
+    ),
+];
+
+#[test]
+fn the_m7_contract_is_kept() {
+    check_contract("9.13", &SETTINGS);
+}
+
+/// Compares the tables of a section with the stand-ins and with the views that draw the rows.
+fn check_contract(number: &str, parts: &[(&str, &[&str], &str, &str)]) {
+    let architecture = fs::read_to_string(app_dir().join("../docs/ARCHITECTURE.md"))
+        .expect("docs/ARCHITECTURE.md is readable");
+    let section = architecture
+        .split(&format!("\n### {number} "))
+        .nth(1)
+        .and_then(|tail| tail.split("\n##").next())
+        .unwrap_or_else(|| panic!("ARCHITECTURE has §{number}"));
+    let read = |path: String| fs::read_to_string(app_dir().join(path)).expect("the file exists");
+    for (name, helpers, view, part) in parts {
+        let (members, roles) = contract_of(section, name);
+        let mut stand_in: BTreeSet<(String, usize)> =
+            stand_in_members(&read(format!("qml/tests/mock/{name}.qml")), helpers)
+                .into_iter()
+                .map(|member| match member.kind {
+                    "Property" => (member.name, 0),
+                    _ => (member.name, 1 + member.parameters.len()),
+                })
+                .collect();
+        if *name == "Suggestions" {
+            // The stand-in is a ListModel, which has it already.
+            stand_in.insert(("clear".to_owned(), 1));
+        }
+        assert!(!members.is_empty(), "§{number} names no member of {name}");
+        assert_eq!(
+            written_members(&members),
+            stand_in,
+            "{name}: §{number} (left), the stand-in (right)"
+        );
+        if view.is_empty() {
+            assert!(roles.is_empty(), "{name} has no rows");
+            continue;
+        }
+        let source = read(format!("qml/{view}"));
+        let from = source
+            .find(part)
+            .unwrap_or_else(|| panic!("{view} has {part}"));
+        // The first properties required after that, up to the first line that is something else.
+        let mut taken: BTreeSet<String> = source[from..]
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| !line.starts_with("required property "))
+            .take_while(|line| line.starts_with("required property ") || line.starts_with("//"))
+            .filter_map(|line| line.strip_prefix("required property "))
+            .filter_map(|rest| rest.split_whitespace().nth(1))
+            .map(str::to_owned)
+            .collect();
+        taken.remove("index");
+        assert_eq!(
+            roles, taken,
+            "{name}: §{number}'s roles (left), {view} (right)"
         );
     }
 }
@@ -577,10 +1258,36 @@ fn declarations(source: &str, name: &str) -> Vec<usize> {
     found
 }
 
+/// The file of the mail editor and the line that makes its text formatted.
+const EDITOR_FILE: &str = "qml/Controls/RichTextArea.qml";
+const EDITOR_FORMAT: &str = "textFormat: TextEdit.RichText";
+
 /// The problems of one QML file under the plain-text rule.
 fn plain_text_problems(path: &str, source: &str) -> Vec<String> {
     let mut problems = Vec::new();
+    // The one place where text is not plain (ARCHITECTURE §9.7): what is written in a mail. What it
+    // shows comes from `Editor`, which gives it only HTML that Rust made, never from a binding; in
+    // that file this one line is taken out and everything else is held to the rule.
+    let edited;
+    let source = if path == EDITOR_FILE {
+        if source
+            .lines()
+            .any(|line| line.trim_start().starts_with("text:"))
+        {
+            problems.push(format!("{path} binds the text of the editor"));
+        }
+        edited = source.replacen(EDITOR_FORMAT, "textFormat: Text.PlainText", 1);
+        edited.as_str()
+    } else {
+        source
+    };
     for format in [
+        "TextEdit.RichText",
+        "TextEdit.AutoText",
+        "TextEdit.MarkdownText",
+        "TextArea.RichText",
+        "TextArea.AutoText",
+        "TextArea.MarkdownText",
         "Text.RichText",
         "Text.AutoText",
         "Text.MarkdownText",
@@ -644,6 +1351,17 @@ fn the_plain_text_rule_finds_what_it_should() {
         plain_text_problems("Controls/Label.qml", "T.Label {\n    id: control\n}\n").len(),
         1
     );
+    // The mail editor may, once, in its own file, and its text is never bound.
+    let editor = "T.TextArea {\n    textFormat: TextEdit.RichText\n}\n";
+    assert_eq!(
+        plain_text_problems(EDITOR_FILE, editor),
+        Vec::<String>::new()
+    );
+    assert_eq!(plain_text_problems("qml/Views/X.qml", editor).len(), 2);
+    let twice = format!("{editor}{editor}");
+    assert_eq!(plain_text_problems(EDITOR_FILE, &twice).len(), 2);
+    let bound = "T.TextArea {\n    textFormat: TextEdit.RichText\n    text: draft.html\n}\n";
+    assert_eq!(plain_text_problems(EDITOR_FILE, bound).len(), 1);
     // Names that only contain an element's name are not that element.
     assert_eq!(
         plain_text_problems("x.qml", "MyText {\n}\nT.TextAreaX {\n}\n"),
@@ -1163,14 +1881,17 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
 /// How many values each §2 subsection's tables define. The parser fails on anything it does not
 /// understand; this catches a table it never reached. A table that grows changes its count here.
 const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
-    ("2.1", 50),
+    ("2.1", 56),
     ("2.4", 26),
     ("2.5", 17),
     ("2.6", 9),
-    ("2.7", 88),
+    ("2.7", 112),
     ("2.8", 5),
     ("2.9", 16),
-    ("2.12", 57),
+    ("2.12", 109),
+    ("2.13", 83),
+    ("2.14", 14),
+    ("2.15", 54),
 ];
 
 #[test]

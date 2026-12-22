@@ -54,6 +54,7 @@ async fn writing_child() {
         state: "sending:1".into(),
         attempts: 1,
         counted: 0,
+        unanswered: true,
         uploads_pending: false,
         queued_at: Timestamp::from_unix_millis(7),
     };

@@ -574,7 +574,7 @@ impl<T: AccessTokens> Worker<T> {
                 (touched, sent.stopped)
             }
             Work::Deletions(work) => {
-                let deleted = changes::delete(&self.graph, work).await?;
+                let deleted = changes::delete(&self.graph, work).await;
                 self.storing.store(true, Ordering::SeqCst);
                 let mut touched = Touched::default();
                 for (id, result) in deleted.results {

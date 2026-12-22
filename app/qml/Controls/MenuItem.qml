@@ -5,12 +5,19 @@ import MyMail
 // A menu row (DESIGN §3.10): 32 tall, padding 0 10, radius 6, 14 `text`, with the keys as a `kbd`
 // on the right. A `destructive` item ("Remove from my-mail") is `negative`, `negativeHover` under
 // the pointer. Highlighted (pointer or keyboard) it gets the `hover` overlay; keyboard focus adds
-// the ring inside the row. Disabled, its name and keys are `faint` and it has no overlay.
+// the ring inside the row. `markable` items (one of several, or on and off) keep a column for a
+// check mark at the leading edge, drawn when `marked`. Disabled, its name and keys are `faint` and
+// it has no overlay.
 T.MenuItem {
     id: control
 
     property string shortcut
+    // Words at the far edge that say more ("Wed 08:00" beside "Tomorrow"): 12 `muted`.
+    property string note
     property bool destructive: false
+    // The owner of the state sets `marked`; triggering the item only reports it.
+    property bool markable: false
+    property bool marked: false
 
     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
                             implicitContentWidth + leftPadding + rightPadding)
@@ -32,15 +39,18 @@ T.MenuItem {
                                       : Theme.text
 
     contentItem: Item {
-        implicitWidth: label.implicitWidth + (keys.visible ? control.spacing + keys.implicitWidth : 0)
+        implicitWidth: label.anchors.leftMargin + label.implicitWidth
+                       + (keys.visible ? control.spacing + keys.implicitWidth : 0)
+                       + (noteText.visible ? control.spacing + noteText.implicitWidth : 0)
         implicitHeight: Theme.menuRowHeight
 
         Text {
             id: label
 
             anchors.left: parent.left
-            anchors.right: keys.visible ? keys.left : parent.right
-            anchors.rightMargin: keys.visible ? control.spacing : 0
+            anchors.leftMargin: control.markable ? Theme.icon + Theme.space8 : 0
+            anchors.right: noteText.visible ? noteText.left : keys.visible ? keys.left : parent.right
+            anchors.rightMargin: noteText.visible || keys.visible ? control.spacing : 0
             anchors.verticalCenter: parent.verticalCenter
             text: control.text
             textFormat: Text.PlainText
@@ -56,6 +66,29 @@ T.MenuItem {
             anchors.verticalCenter: parent.verticalCenter
             keys: control.shortcut
             enabled: control.enabled
+        }
+
+        Text {
+            id: noteText
+
+            objectName: "itemNote"
+            visible: text.length > 0
+            anchors.right: keys.visible ? keys.left : parent.right
+            anchors.rightMargin: keys.visible ? control.spacing : 0
+            anchors.verticalCenter: parent.verticalCenter
+            text: control.note
+            textFormat: Text.PlainText
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.textSm
+            color: control.enabled ? Theme.muted : Theme.faint
+        }
+
+        Icon {
+            objectName: "mark"
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            glyph: control.markable && control.marked ? "check" : ""
+            color: control.labelColor
         }
     }
 
@@ -83,6 +116,8 @@ T.MenuItem {
     }
 
     Accessible.role: Accessible.MenuItem
-    Accessible.name: text
+    Accessible.name: note.length > 0 ? text + ", " + note : text
+    Accessible.checkable: markable
+    Accessible.checked: marked
     Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
 }

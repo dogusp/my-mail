@@ -1,0 +1,439 @@
+//! The reading pane end to end, on a desk of its own ([`desk`]) with a mailbox on the fake Microsoft
+//! Graph, with the keyboard only: every kind of message, its files, links and invitation, a
+//! conversation, no connection, an account that goes while its message loads, and a hundred messages passed
+//! over quickly.
+//!
+//! What the pane shows is read in the debug log (`message shown state=… body=…`): states, never words.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+mod desk;
+
+use std::time::Duration;
+
+use desk::{App, Desk, Visit, fake, first_sign_in, keysym, open_accounts};
+use fake::Message;
+use serde_json::{Value, json};
+use wiremock::ResponseTemplate;
+
+/// The rows of the Inbox, the newest first; under them are [`OLDER`] plain messages.
+const TALK: usize = 0;
+const PLAIN: usize = 1;
+const HTML: usize = 2;
+const SHOP: usize = 3;
+const FILES: usize = 4;
+const MEETING: usize = 5;
+const OLDER: u32 = 120;
+/// How many of those are years old, at the end of the list.
+const OLD: u32 = 3;
+const ROWS: usize = 6 + OLDER as usize;
+
+const PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0,
+    8, 0, 0, 0, 8, 8, 6, 0, 0, 0, 0, 0, 0, 0,
+];
+
+fn body(message: &mut Message, kind: &str, content: &str) {
+    message.properties.insert(
+        "body".to_owned(),
+        json!({"contentType": kind, "content": content}),
+    );
+}
+
+fn file(id: &str, name: &str, size: usize, content_id: Option<&str>) -> Value {
+    json!({
+        "@odata.type": "#microsoft.graph.fileAttachment", "id": id, "name": name,
+        "contentType": "application/octet-stream", "size": size,
+        "isInline": content_id.is_some(), "contentId": content_id,
+    })
+}
+
+fn event() -> Value {
+    json!({
+        "id": "e", "subject": "Q1 planning", "isAllDay": false, "isCancelled": false,
+        "isOrganizer": false, "responseRequested": true, "allowNewTimeProposals": true,
+        "seriesMasterId": null, "showAs": "tentative", "type": "singleInstance",
+        "responseStatus": {"response": "notResponded", "time": "0001-01-01T00:00:00Z"},
+        "start": {"dateTime": "2099-12-17T13:00:00.0000000", "timeZone": "UTC"},
+        "end": {"dateTime": "2099-12-17T14:00:00.0000000", "timeZone": "UTC"},
+        "location": {"displayName": "Room 4"},
+        "organizer": {"emailAddress": {"name": "Priya", "address": "priya@example.com"}},
+    })
+}
+
+fn json_answer(value: &Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(value)
+}
+
+fn bytes(content: &[u8]) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(content.to_vec(), "application/octet-stream")
+}
+
+/// Everything is read already, so that nothing is marked while a test looks.
+fn fill(desk: &Desk) {
+    let mut mailbox = desk.graph.mailbox();
+    mailbox.fill("f-inbox", OLDER);
+    let newest = 1_000_000;
+    for (id, back) in [
+        ("talk-3", 0),
+        ("plain", 1),
+        ("html", 2),
+        ("shop", 3),
+        ("files", 4),
+        ("meeting", 5),
+        ("talk-2", 6),
+        ("talk-1", 7),
+    ] {
+        mailbox.add_message(id, "f-inbox", newest - back);
+    }
+    for (id, message) in &mut mailbox.messages {
+        message.read = true;
+        if id.starts_with("talk") {
+            "c-talk".clone_into(&mut message.conversation);
+        }
+    }
+    let mut change = |id: &str, call: &dyn Fn(&mut Message)| {
+        call(mailbox.messages.get_mut(id).unwrap());
+    };
+    change("plain", &|message| {
+        body(
+            message,
+            "text",
+            "Read https://example.com/plan first.\n> Is it done?\n\nYes.",
+        );
+    });
+    change("html", &|message| {
+        let html = "<p style=\"color: #333\">Hello</p><img src=\"cid:logo@example.com\">";
+        body(message, "html", html);
+    });
+    change("shop", &|message| {
+        // A name that no server can ever have (RFC 6761): nothing is fetched from anywhere.
+        let html = "<p>Winter sale</p><img src=\"https://shop.invalid/sale.png\" width=\"80\">";
+        body(message, "html", html);
+    });
+    change("files", &|message| {
+        message
+            .properties
+            .insert("hasAttachments".to_owned(), json!(true));
+    });
+    change("meeting", &|message| {
+        for (name, value) in [
+            ("@odata.type", json!("#microsoft.graph.eventMessageRequest")),
+            ("meetingMessageType", json!("meetingRequest")),
+            ("event", event()),
+        ] {
+            message.properties.insert(name.to_owned(), value);
+        }
+    });
+    // Older than what is kept for reading without a connection: only what was opened is here.
+    for id in 1..=OLD {
+        change(&format!("f-inbox-{id:04}"), &|message| {
+            let old = format!("2020-01-0{id}T08:00:00Z");
+            message
+                .properties
+                .insert("receivedDateTime".to_owned(), json!(old));
+        });
+    }
+    let logo = json!({"value": [file("logo", "logo.png", PNG.len(), Some("logo@example.com"))]});
+    mailbox.serve("GET /messages/html/attachments", json_answer(&logo));
+    mailbox.serve("GET /messages/html/attachments/logo/$value", bytes(PNG));
+    let files = json!({"value": [
+        file("plan", "plan.txt", 8, None), file("run", "install.sh", 10, None),
+    ]});
+    mailbox.serve("GET /messages/files/attachments", json_answer(&files));
+    mailbox.serve(
+        "GET /messages/files/attachments/plan/$value",
+        bytes(b"The plan"),
+    );
+    mailbox.serve(
+        "GET /messages/files/attachments/run/$value",
+        bytes(b"#!/bin/sh\n"),
+    );
+    mailbox.serve("GET /events/e", json_answer(&event()));
+    mailbox.serve("GET /calendarView", json_answer(&json!({"value": []})));
+    mailbox.serve("POST /events/e/accept", ResponseTemplate::new(202));
+}
+
+/// The app with the whole Inbox in its list.
+fn start(desk: &Desk) -> App {
+    fill(desk);
+    let mut app = desk.app();
+    first_sign_in(desk, &mut app);
+    // It is synced by then; that may be said before or after.
+    app.expect(&format!("list shown state=\"rows\" rows={ROWS}"));
+    app
+}
+
+/// Selects `row` from the top of the list and waits until its body is in this state.
+fn read(app: &mut App, row: usize, body: &str) -> String {
+    app.press(&[keysym::HOME]);
+    let mut opening = app.expect("message opening pane=");
+    for _ in 0..row {
+        app.press(&[keysym::DOWN]);
+        opening = app.expect("message opening pane=");
+    }
+    shows_pane(app, &opening, body)
+}
+
+/// Waits for the showing that the row selected last asks for. What was shown before stays until then,
+/// and its own body may still come.
+fn opens(app: &mut App, body: &str) -> String {
+    let opening = app.expect("message opening pane=");
+    shows_pane(app, &opening, body)
+}
+
+fn shows_pane(app: &mut App, opening: &str, body: &str) -> String {
+    let pane = opening.rsplit("pane=").next().unwrap().trim();
+    app.expect_all(&[
+        "message shown",
+        &format!("pane={pane} "),
+        &format!("body=\"{body}\""),
+    ])
+}
+
+fn shows(app: &mut App, body: &str) -> String {
+    app.expect_all(&["message shown", &format!("body=\"{body}\"")])
+}
+
+/// The network goes: the portal says so, and every answer breaks off, as it does without one.
+fn cut(desk: &Desk) {
+    let broken = ResponseTemplate::new(200)
+        .insert_header("content-length", "100000")
+        .set_body_string("{");
+    desk.graph.mailbox().fail("/", u32::MAX, broken);
+    desk.network(false);
+}
+
+/// From the list into the message, then on with Tab to `items` in this order.
+fn tab_to(app: &mut App, items: &[&str]) {
+    app.press(&[keysym::RETURN]);
+    app.focus("readingScroller");
+    tab_on(app, items);
+}
+
+fn tab_on(app: &mut App, items: &[&str]) {
+    for item in items {
+        app.press(&[keysym::TAB]);
+        app.focus(item);
+    }
+}
+
+fn back_to_the_list(app: &mut App) {
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+}
+
+#[test]
+fn text_pictures_links_and_a_conversation() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = start(&desk);
+
+    // Plain text: its link is a Tab stop and opens in the browser.
+    let shown = read(&mut app, PLAIN, "text");
+    assert!(shown.contains("state=\"conversation\"") || shown.contains("state=\"message\""));
+    desk.visits.lock().unwrap().push(Visit::Stay);
+    tab_to(&mut app, &["senderRow", "textLink"]);
+    app.press(&[keysym::RETURN]);
+    desk.wait_until("the link is opened", |desk| {
+        desk.opened()
+            .last()
+            .is_some_and(|(_, url)| url == "https://example.com/plan")
+    });
+    back_to_the_list(&mut app);
+
+    // HTML with a picture of its own message: nothing to be asked about.
+    let shown = read(&mut app, HTML, "html");
+    assert!(shown.contains("pictures_blocked=false"), "{shown}");
+    desk.wait_until("the picture was fetched", |desk| {
+        desk.graph.mailbox().asked("/attachments/logo/") == 1
+    });
+
+    // HTML with a picture from elsewhere: blocked, then let in this once, and again blocked the next time.
+    let shown = read(&mut app, SHOP, "html");
+    assert!(shown.contains("pictures_blocked=true"), "{shown}");
+    tab_to(&mut app, &["senderRow", "picturesOnce"]);
+    app.press(&[keysym::SPACE]);
+    app.expect("pictures_blocked=false");
+    back_to_the_list(&mut app);
+    read(&mut app, HTML, "html");
+    let shown = read(&mut app, SHOP, "html");
+    assert!(shown.contains("pictures_blocked=true"), "{shown}");
+
+    // Always from this sender: no more bar, for any message of theirs.
+    tab_to(&mut app, &["senderRow", "picturesOnce", "picturesAlways"]);
+    app.press(&[keysym::SPACE]);
+    app.expect("pictures_blocked=false");
+    back_to_the_list(&mut app);
+    read(&mut app, HTML, "html");
+    let shown = read(&mut app, SHOP, "html");
+    assert!(shown.contains("pictures_blocked=false"), "{shown}");
+
+    // The conversation: the newest open, an older one opens with Enter.
+    let shown = read(&mut app, TALK, "text");
+    assert!(
+        shown.contains("state=\"conversation\"") && shown.contains("messages=3 open=1"),
+        "{shown}"
+    );
+    tab_to(&mut app, &["senderRow", "foldedMessage"]);
+    app.press(&[keysym::RETURN]);
+    app.expect("messages=3 open=2");
+    app.quit();
+}
+
+#[test]
+fn files_are_opened_and_saved_and_an_invitation_answered() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = start(&desk);
+    read(&mut app, FILES, "text");
+    app.expect("files=\"ready,program\"");
+    tab_to(&mut app, &["senderRow", "attachmentCard"]);
+    app.press(&[keysym::RETURN]);
+    desk.wait_until("the file is given to the portal", |desk| {
+        *desk.files.lock().unwrap() == [b"The plan"]
+    });
+
+    // Saved where the user chooses; first nothing is chosen, then a folder that is not there.
+    let saved = desk.folder.join("home/My plan.txt");
+    let nowhere = desk.folder.join("home/gone/plan.txt");
+    desk.choices.lock().unwrap().push(nowhere);
+    tab_on(&mut app, &["attachmentAction"]);
+    app.press(&[keysym::SPACE]);
+    app.expect("files=\"failed,program\"");
+    desk.choices.lock().unwrap().push(saved.clone());
+    // Trying again saves to the same place, where the folder is now.
+    std::fs::create_dir(desk.folder.join("home/gone")).unwrap();
+    app.press(&[keysym::SPACE]);
+    app.expect("files=\"ready,program\"");
+    assert_eq!(
+        std::fs::read(desk.folder.join("home/gone/plan.txt")).unwrap(),
+        b"The plan"
+    );
+    app.press(&[keysym::SPACE]);
+    desk.wait_until("the file is saved", |_| {
+        std::fs::read(&saved).is_ok_and(|content| content == b"The plan")
+    });
+    // Nothing is chosen: nothing happens.
+    app.press(&[keysym::SPACE]);
+    // The program can only be saved.
+    let program = desk.folder.join("home/install.sh");
+    desk.wait_until("the chooser was closed", |desk| {
+        desk.choices.lock().unwrap().is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    desk.choices.lock().unwrap().push(program.clone());
+    tab_on(&mut app, &["attachmentAction"]);
+    app.press(&[keysym::SPACE]);
+    desk.wait_until("the program is saved", |_| program.exists());
+    assert_eq!(desk.files.lock().unwrap().len(), 1, "and was not opened");
+    back_to_the_list(&mut app);
+
+    // The invitation: accepted, taken back, and accepted for good.
+    read(&mut app, MEETING, "text");
+    tab_to(&mut app, &["senderRow", "acceptButton"]);
+    app.press(&[keysym::SPACE]);
+    app.expect("answer=\"accepted\"");
+    app.expect("toast shown");
+    app.press(&[keysym::CONTROL, keysym::Z]);
+    app.expect("answer=\"\"");
+    assert_eq!(desk.graph.mailbox().asked("/events/e/accept"), 0);
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    tab_to(&mut app, &["senderRow", "acceptButton"]);
+    app.press(&[keysym::SPACE]);
+    app.expect("answer=\"accepted\"");
+    // Quitting sends it.
+    app.quit();
+    assert_eq!(desk.graph.mailbox().asked("/events/e/accept"), 1);
+}
+
+#[test]
+fn without_a_connection_and_without_the_account() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = start(&desk);
+    read(&mut app, PLAIN, "text");
+
+    // What was read is there; what was not says so, and comes with the connection.
+    cut(&desk);
+    app.expect("sync state shown state=\"offline\"");
+    read(&mut app, HTML, "html");
+    app.press(&[keysym::END]);
+    app.expect(&format!("message selected row={}", ROWS - 1));
+    opens(&mut app, "offline");
+    desk.graph.mailbox().heal();
+    desk.network(true);
+    shows(&mut app, "text");
+
+    // The server fails: said, and trying again helps.
+    desk.graph.mailbox().fail(
+        "/messages/f-inbox-0002",
+        20,
+        fake::error(400, "ErrorInvalidRequest"),
+    );
+    app.press(&[keysym::UP]);
+    app.expect(&format!("message selected row={}", ROWS - 2));
+    opens(&mut app, "error");
+    desk.graph.mailbox().heal();
+    tab_to(&mut app, &["senderRow", "bodyRetry"]);
+    app.press(&[keysym::SPACE]);
+    shows(&mut app, "text");
+    back_to_the_list(&mut app);
+
+    // The account is removed while its message loads: nothing of it stays, and nothing comes.
+    desk.graph.mailbox().delay = Duration::from_secs(4);
+    app.press(&[keysym::UP]);
+    app.expect(&format!("message selected row={}", ROWS - 3));
+    opens(&mut app, "loading");
+    open_accounts(&mut app);
+    app.press(&[keysym::DELETE]);
+    app.expect_all(&["message shown", "state=\"none\"", "messages=0"]);
+    std::thread::sleep(Duration::from_secs(5));
+    let late = app.drain();
+    assert!(
+        !late.iter().any(|line| line.contains("message shown")),
+        "{late:#?}"
+    );
+    app.quit();
+}
+
+#[test]
+fn a_hundred_messages_are_passed_over_quickly() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = start(&desk);
+    read(&mut app, MEETING, "text");
+    app.drain();
+    desk.graph.mailbox().requests.clear();
+    for _ in 0..100 {
+        app.press(&[keysym::DOWN]);
+    }
+    for _ in 0..100 {
+        app.press(&[keysym::UP]);
+    }
+    for _ in 0..90 {
+        app.press(&[keysym::DOWN]);
+    }
+    let last = MEETING + 90;
+    app.expect(&format!("message selected row={last}"));
+    // Its own body, however many were on their way; and the list was not held up by them.
+    let id = format!("/messages/f-inbox-{:04}?", 120 - 90);
+    desk.wait_until("the last one is asked for", |desk| {
+        desk.graph.mailbox().asked(&id) > 0
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let shown = app.drain();
+    let shown = shown
+        .iter()
+        .rfind(|line| line.contains("message shown"))
+        .expect("a message is shown");
+    assert!(shown.contains("body=\"text\""), "{shown}");
+    let asked = desk.graph.mailbox().asked("/messages/f-inbox-");
+    println!("290 rows passed over: {asked} requests for bodies");
+    app.quit();
+}

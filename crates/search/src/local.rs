@@ -121,22 +121,33 @@ impl std::fmt::Debug for LocalQuery {
 }
 
 impl Condition {
-    /// Appends its SQL, on the tables `m` (`messages`) and `d` (`search_documents`), and what is
-    /// bound to its `?`.
+    /// Appends its SQL, on the tables `d` (`search_documents`) and, for accounts and sizes, `m`
+    /// (`messages`), and what is bound to its `?`.
+    ///
+    /// What `messages` says of a message is asked of its indexes, once for all the messages it is true
+    /// of. A row of `messages` is large and the matches are scattered over it: looking each of them up
+    /// for a common word and a rare condition reads the whole table from the disk, which takes ten
+    /// seconds for 100 000 messages when it is not in memory. No index has the sizes, and
+    /// none with the accounts is small, so those are looked up all the same.
     pub(crate) fn write(&self, sql: &mut String, values: &mut Vec<Value>) {
         if self.excluded {
             sql.push_str("NOT ");
         }
         match &self.test {
-            Test::Read => sql.push_str("(m.is_read = 1)"),
-            Test::Flagged => sql.push_str("(m.flag = 1)"),
-            Test::HasAttachments => sql.push_str("(m.has_attachments = 1)"),
+            Test::Read => {
+                // Few are not read, and they have an index of their own.
+                sql.push_str("(+d.message_id NOT IN (SELECT id FROM messages WHERE is_read = 0))");
+            }
+            Test::Flagged => write_those("flag = 1", sql),
+            Test::HasAttachments => write_those("has_attachments = 1", sql),
             Test::InFolders(folders) => {
-                write_in("m.folder_id", folders.len(), sql);
+                write_those(&any_of("folder_id", folders.len()), sql);
                 values.extend(folders.iter().map(|folder| Value::Integer(folder.raw())));
             }
             Test::InAccounts(accounts) => {
-                write_in("m.account_id", accounts.len(), sql);
+                sql.push('(');
+                sql.push_str(&any_of("m.account_id", accounts.len()));
+                sql.push(')');
                 values.extend(accounts.iter().map(|id| Value::Text(id.to_string())));
             }
             Test::Received(ranges) => {
@@ -170,18 +181,27 @@ impl Condition {
         }
     }
 
-    /// Whether it reads the `messages` table.
+    /// Whether it looks each message up in the `messages` table.
     pub(crate) const fn reads_message(&self) -> bool {
-        !matches!(self.test, Test::Received(_) | Test::Category(_))
+        matches!(
+            self.test,
+            Test::InAccounts(_) | Test::Larger(_) | Test::Smaller(_)
+        )
     }
 }
 
-fn write_in(column: &str, count: usize, sql: &mut String) {
-    sql.push('(');
-    sql.push_str(column);
-    sql.push_str(" IN (");
-    sql.push_str(&vec!["?"; count].join(", "));
+/// Appends that it is one of the messages `condition` is true of.
+///
+/// The unary plus keeps SQLite from starting with those and sorting what it finds: the search goes
+/// through the documents, the newest first, and stops when it has enough.
+fn write_those(condition: &str, sql: &mut String) {
+    sql.push_str("(+d.message_id IN (SELECT id FROM messages WHERE ");
+    sql.push_str(condition);
     sql.push_str("))");
+}
+
+fn any_of(column: &str, count: usize) -> String {
+    format!("{column} IN ({})", vec!["?"; count].join(", "))
 }
 
 fn size(bytes: u64) -> Value {

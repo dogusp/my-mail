@@ -1,0 +1,186 @@
+//! What the shortcut sheet lists (DESIGN §3.14): the keys of the core's commands that the interface
+//! has, and what a search finds among them. Plain Rust, tested without Qt.
+
+use my_mail_core::commands::{COMMANDS, find_shortcuts, shortcuts};
+use my_mail_core::utf16_marks;
+
+use super::acting::Acting;
+
+/// A line of the sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Line {
+    pub(crate) name: &'static str,
+    pub(crate) keys: &'static str,
+    /// Where the name has what was typed.
+    pub(crate) marks: String,
+    /// "also: mark", when another word of the command was found.
+    pub(crate) note: String,
+}
+
+/// A group of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Section {
+    pub(crate) title: &'static str,
+    pub(crate) column: i32,
+    pub(crate) lines: Vec<Line>,
+}
+
+/// The sheet.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Sheet {
+    pub(crate) sections: Vec<Section>,
+    /// What is said when nothing was found.
+    pub(crate) empty_text: String,
+    /// "3 shortcuts" while something is searched for.
+    pub(crate) count_text: String,
+}
+
+/// The bytes of `name` where it has `wanted`, whatever the case; `None` when it has not.
+pub(crate) fn found(name: &str, wanted: &str) -> Option<std::ops::Range<usize>> {
+    let wanted: Vec<char> = wanted.trim().chars().flat_map(char::to_lowercase).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    // Each lower-case letter with the bytes of the letter it comes from.
+    let letters: Vec<(char, usize, usize)> = name
+        .char_indices()
+        .flat_map(|(at, letter)| {
+            let end = at + letter.len_utf8();
+            letter.to_lowercase().map(move |lower| (lower, at, end))
+        })
+        .collect();
+    let at = letters.windows(wanted.len()).position(|window| {
+        window
+            .iter()
+            .map(|letter| letter.0)
+            .eq(wanted.iter().copied())
+    })?;
+    Some(letters[at].1..letters[at + wanted.len() - 1].2)
+}
+
+/// The same as marks for QML; empty when it was not found.
+pub(crate) fn marks(name: &str, wanted: &str) -> String {
+    found(name, wanted).map_or_else(String::new, |range| utf16_marks(name, &[range]))
+}
+
+/// The sheet for what was typed.
+pub(crate) fn sheet(text: &str) -> Sheet {
+    let wanted = text.trim();
+    let groups = if wanted.is_empty() {
+        shortcuts()
+    } else {
+        find_shortcuts(wanted)
+    };
+    let nothing = Acting::default();
+    // Keys of what is not built yet would do nothing.
+    let works = |keys: &str| {
+        let mut owners = COMMANDS
+            .iter()
+            .filter(|command| command.keys.first() == Some(&keys));
+        owners.clone().next().is_none() || owners.any(|command| nothing.offered(command.id))
+    };
+    let mut sections = Vec::new();
+    for (group, lines) in groups {
+        let lines: Vec<Line> = lines
+            .into_iter()
+            .filter(|line| works(line.keys))
+            .map(|line| {
+                let marks = marks(line.name, wanted);
+                let by_name = !marks.is_empty() || found(line.keys, wanted).is_some();
+                let note = if wanted.is_empty() || by_name {
+                    String::new()
+                } else {
+                    other_word(line.keys, wanted)
+                };
+                Line {
+                    name: line.name,
+                    keys: line.keys,
+                    marks,
+                    note,
+                }
+            })
+            .collect();
+        if !lines.is_empty() {
+            sections.push(Section {
+                title: group.title(),
+                column: i32::try_from(group.column()).unwrap_or(0),
+                lines,
+            });
+        }
+    }
+    let count: usize = sections.iter().map(|section| section.lines.len()).sum();
+    Sheet {
+        empty_text: if count == 0 {
+            format!("No shortcut matches “{wanted}”.")
+        } else {
+            String::new()
+        },
+        count_text: match count {
+            _ if wanted.is_empty() => String::new(),
+            0 => String::new(),
+            1 => "1 shortcut".to_owned(),
+            count => format!("{count} shortcuts"),
+        },
+        sections,
+    }
+}
+
+/// The other word of the command that was found.
+fn other_word(keys: &str, wanted: &str) -> String {
+    COMMANDS
+        .iter()
+        .filter(|command| command.keys.first() == Some(&keys))
+        .flat_map(|command| command.words)
+        .find(|word| found(word, wanted).is_some())
+        .map_or_else(String::new, |word| format!("also: {word}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(sheet: &Sheet) -> Vec<&'static str> {
+        let lines = sheet.sections.iter().flat_map(|section| &section.lines);
+        lines.map(|line| line.name).collect()
+    }
+
+    #[test]
+    fn everything_that_works_is_listed_in_groups() {
+        let all = sheet("");
+        assert_eq!(all.sections[0].title, "Messages");
+        assert_eq!((all.empty_text.as_str(), all.count_text.as_str()), ("", ""));
+        let names = names(&all);
+        assert!(names.contains(&"Archive") && names.contains(&"Undo"));
+        assert!(names.contains(&"Reply") && names.contains(&"New mail"));
+        assert!(all.sections.iter().all(|section| section.column < 3));
+    }
+
+    #[test]
+    fn a_search_marks_what_it_found() {
+        let found = sheet("archi");
+        assert_eq!(names(&found), ["Archive"]);
+        assert_eq!(found.sections[0].lines[0].marks, "0+5");
+        assert_eq!(found.count_text, "1 shortcut");
+        let other = sheet("trash");
+        assert_eq!(names(&other)[0], "Delete");
+        assert_eq!(other.sections[0].lines[0].note, "also: trash");
+        let keys = sheet("backspace");
+        assert_eq!(names(&keys), ["Archive"]);
+        assert_eq!(keys.sections[0].lines[0].note, "");
+        let none = sheet("xyz");
+        assert!(none.sections.is_empty());
+        assert_eq!(none.empty_text, "No shortcut matches “xyz”.");
+        assert_eq!(none.count_text, "");
+    }
+
+    #[test]
+    fn letters_are_found_whatever_their_case_and_length() {
+        assert_eq!(found("Çeşme", "çeş"), Some(0..5));
+        assert_eq!(found("Reports", "PORT"), Some(2..6));
+        assert_eq!(found("Reports", " "), None);
+        assert_eq!(found("", "a"), None);
+        // "İ" becomes two letters in lower case; the mark is the whole letter.
+        assert_eq!(found("İstanbul", "i"), Some(0..2));
+        assert_eq!(marks("👍 Travel", "travel"), "3+6");
+    }
+}

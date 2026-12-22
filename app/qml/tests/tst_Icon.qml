@@ -117,7 +117,7 @@ TestCase {
 
     function test_every_shipped_icon_is_known() {
         const icon = makeIcon()
-        compare(icon.shipped.length, 16)
+        compare(icon.shipped.length, 71)
         for (const name of icon.shipped) {
             icon.glyph = name
             verify(icon.known, name)

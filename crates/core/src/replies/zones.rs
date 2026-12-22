@@ -136,6 +136,14 @@ pub(super) fn find(
 }
 
 /// The city in a zone's name.
+/// The city of the zone `name`, and how far it is ahead of UTC when its clocks show `minute`.
+pub(super) fn clock(name: &str, minute: LocalMinute) -> Option<(String, i32)> {
+    let (id, zone) = known(name)?;
+    let at = of_clock(minute, &zone)?;
+    let at = jiff::Timestamp::from_millisecond(at.unix_millis()).ok()?;
+    Some((city(&id), zone.to_offset(at).seconds() / 60))
+}
+
 fn city(id: &str) -> String {
     let last = id.rsplit('/').next().unwrap_or(id);
     last.replace('_', " ")
@@ -194,6 +202,22 @@ mod tests {
         assert_eq!((winter.offset_minutes, winter.city.as_str()), (0, "London"));
         assert!(winter.is_mailboxes && !winter.is_computers);
         assert_eq!(of("2026-07-01T12:00:00Z").offset_minutes, 60);
+    }
+
+    #[test]
+    fn a_clock_has_its_city_and_the_offset_of_that_day() {
+        let at = |month| LocalMinute {
+            year: 2027,
+            month,
+            day: 4,
+            hour: 8,
+            minute: 0,
+        };
+        let berlin = |month| clock("Europe/Berlin", at(month));
+        assert_eq!(berlin(1), Some(("Berlin".to_owned(), 60)));
+        assert_eq!(berlin(7), Some(("Berlin".to_owned(), 120)));
+        assert_eq!(clock("Nowhere/Atall", at(1)), None);
+        assert_eq!(berlin(13), None);
     }
 
     #[test]

@@ -17,26 +17,39 @@ T.Popup {
 
     property string message
     property string actionText
+    // Another action before it ("Always for this sender"), in the text button's own weight; only
+    // beside `actionText`.
+    property string secondActionText
     property bool error: false
+    // What it is about, as an icon before the words: "success", "offline", "warning", "info", "clock"; empty for none.
+    // An error has its own.
+    property string kind
+    // What screen readers hear instead of the words, once: a countdown changes its words each second.
+    property string spoken
+    // The core takes it away itself (a countdown): it has no time of its own.
+    property bool held: false
     // Its action is an undo: the button shows the Ctrl+Z hint.
     property bool undoable: false
     // Bump to restart the timer for a new toast with the same words.
     property int serial: 0
 
     readonly property bool hasAction: actionText.length > 0
+    readonly property bool hasSecondAction: hasAction && secondActionText.length > 0
     readonly property int duration: Math.round((hasAction ? Theme.toastDuration : Theme.toastInfoDuration)
                                                * Math.max(1, Theme.textScale))
     readonly property bool hovered: hover.hovered
-    readonly property bool holdsFocus: action.activeFocus || dismiss.activeFocus
+    readonly property bool holdsFocus: action.activeFocus || secondAction.activeFocus || dismiss.activeFocus
     readonly property bool windowActive: parent && parent.Window.window ? parent.Window.window.active : false
     readonly property bool paused: hovered || holdsFocus || !windowActive
     readonly property bool counting: timer.running
     // When the time last started from the full duration (ms since the epoch), 0 before.
     property real countingSince: 0
     readonly property alias actionButton: action
+    readonly property alias secondActionButton: secondAction
     readonly property alias dismissButton: dismiss
 
     signal actionTriggered()
+    signal secondActionTriggered()
     signal dismissed()
     signal expired()
     // The toast's words went to screen readers.
@@ -69,6 +82,7 @@ T.Popup {
             announce()
     }
     onPausedChanged: restart()
+    onHeldChanged: restart()
     onOpened: {
         restart()
         announce()
@@ -76,13 +90,14 @@ T.Popup {
     onClosed: timer.stop()
 
     function announce() {
-        contentItem.Accessible.announce(message, error ? Accessible.Assertive : Accessible.Polite)
-        announced(message)
+        const words = spoken.length > 0 ? spoken : message
+        contentItem.Accessible.announce(words, error ? Accessible.Assertive : Accessible.Polite)
+        announced(words)
     }
 
     function restart() {
         timer.stop()
-        if (opened && !error && !paused) {
+        if (opened && !error && !held && !paused) {
             timer.start()
             countingSince = Date.now()
         }
@@ -101,7 +116,7 @@ T.Popup {
 
         // A status region (polite); an error is an alert (assertive).
         Accessible.role: control.error ? Accessible.AlertMessage : Accessible.StatusBar
-        Accessible.name: control.message
+        Accessible.name: control.spoken.length > 0 ? control.spoken : control.message
 
         HoverHandler {
             id: hover
@@ -118,8 +133,12 @@ T.Popup {
             Icon {
                 objectName: "errorIcon"
                 anchors.verticalCenter: parent.verticalCenter
-                glyph: control.error ? "error" : ""
-                color: Theme.negative
+                glyph: control.error ? "error"
+                     : ({ "success": "check", "offline": "offline", "warning": "warning",
+                              "info": "info", "clock": "clock" })[control.kind] ?? ""
+                color: control.error ? Theme.negative
+                     : control.kind === "success" ? Theme.positive
+                     : control.kind === "warning" ? Theme.warning : Theme.muted
             }
 
             Label {
@@ -130,23 +149,45 @@ T.Popup {
                 textStyle: Label.Base
                 text: control.message
                 wrapMode: Text.Wrap
-                // One line while it fits, otherwise it wraps: it never truncates.
-                width: Math.min(implicitWidth, Theme.toastMaxWidth - control.leftPadding - control.rightPadding
-                                - (control.error ? Theme.icon + row.spacing : 0)
-                                - (control.hasAction ? action.implicitWidth + row.spacing : 0)
-                                - dismiss.implicitWidth - row.spacing)
+                // Digits of one width, so a countdown does not move what is after it.
+                font.features: { "tnum": 1 }
+                // The room the icon, the actions and Dismiss leave it.
+                readonly property real others: control.leftPadding + control.rightPadding
+                                + (control.error || control.kind.length > 0 ? Theme.icon + row.spacing : 0)
+                                + (control.hasAction ? action.implicitWidth + row.spacing : 0)
+                                + (control.hasSecondAction ? secondAction.implicitWidth + Theme.space4 : 0)
+                                + dismiss.implicitWidth + row.spacing
+                // One line while it fits, otherwise it wraps: it never truncates. In the narrowest toast
+                // it takes what is left over, which keeps the actions at the far edge.
+                width: Math.max(Theme.toastMinWidth - others,
+                                Math.min(implicitWidth, Theme.toastMaxWidth - others))
             }
 
-            TextButton {
-                id: action
-
-                objectName: "toastAction"
+            // The two actions belong together: closer to each other than to the words.
+            Row {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: control.hasAction
-                text: control.actionText
-                strong: true
-                shortcut: control.undoable ? "Ctrl+Z" : ""
-                onClicked: control.actionTriggered()
+                spacing: Theme.space4
+
+                TextButton {
+                    id: secondAction
+
+                    objectName: "toastSecondAction"
+                    visible: control.hasSecondAction
+                    text: control.secondActionText
+                    onClicked: control.secondActionTriggered()
+                }
+
+                TextButton {
+                    id: action
+
+                    objectName: "toastAction"
+                    visible: control.hasAction
+                    text: control.actionText
+                    strong: true
+                    shortcut: control.undoable ? "Ctrl+Z" : ""
+                    onClicked: control.actionTriggered()
+                }
             }
 
             IconButton {

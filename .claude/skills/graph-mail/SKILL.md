@@ -68,7 +68,8 @@ ARCHITECTURE §5 "How the Graph client writes" has the reasons.
   `attachments`) before doing it again.
 - Changes: `PATCH /me/messages/{id}` (isRead, flag, categories, importance,
   inferenceClassification); a due date needs a start date too. Delete = `POST .../move` to
-  `deleteditems`; for good = `POST .../permanentDelete`. Junk and not
+  `deleteditems`; for good = `delete_message_forever` and `delete_folder_forever`, one at a time, only right
+  after a look, through the folders it was seen in (`deletion.rs`). Junk and not
   junk are moves to `junkemail` and `inbox`: never `reportMessage`, which tells Microsoft.
 - Many messages: `act`, 20 per `POST /$batch`. The outer `200` says nothing: every part has its own
   status and `Retry-After`. There is no "mark all as read" call: list the unread and `PATCH`.

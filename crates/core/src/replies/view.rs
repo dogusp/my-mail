@@ -6,6 +6,7 @@ use std::fmt;
 use my_mail_model::{AccountId, Day, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use super::zones;
 use crate::ParentWindow;
 use crate::reading::Problem;
 
@@ -73,6 +74,15 @@ pub struct RepliesForm {
     pub organisation: String,
     /// The answer to everyone else.
     pub everyone_else: String,
+}
+
+impl RepliesForm {
+    /// The city of its zone, and how far that is ahead of UTC at the start, in minutes. `None` when
+    /// this computer does not know the zone, or the start is no time.
+    #[must_use]
+    pub fn clock(&self) -> Option<(String, i32)> {
+        zones::clock(&self.zone, self.from)
+    }
 }
 
 impl fmt::Debug for RepliesForm {

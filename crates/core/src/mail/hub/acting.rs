@@ -264,11 +264,14 @@ impl<M: Mailbox> Hub<M> {
             Ok(Some(undone)) => {
                 // Categories may have been part of it.
                 self.stale.categories.extend(self.running.keys());
-                self.did(ActionEvent::Undone(ActionUndone {
-                    kind: undone.kind,
-                    messages: undone.messages,
-                    back_in: undone.back_in,
-                }));
+                // A folder that stays, and nothing that came back: that is a failure, told as one.
+                if undone.messages > 0 || !undone.folder_stays {
+                    self.did(ActionEvent::Undone(ActionUndone {
+                        kind: undone.kind,
+                        messages: undone.messages,
+                        back_in: undone.back_in,
+                    }));
+                }
                 self.after(&undone.touched);
             }
             // Its toast outlived it: what can be undone is told again.
@@ -426,10 +429,13 @@ impl<M: Mailbox> Hub<M> {
                 unreadable(&error);
             }
         }
-        self.plan_wake().await;
+        // What is due and did not come back cannot yet: its folder list or its row is not here.
+        self.plan_wake(LOOK_AGAIN).await;
     }
 
-    pub(super) async fn plan_wake(&mut self) {
+    /// Plans when to look for snoozed messages next: at the earliest time there is, or after `overdue`
+    /// when that has passed.
+    async fn plan_wake(&mut self, overdue: Duration) {
         let next = match self.store.next_wake().await {
             Ok(next) => next,
             Err(error) => {
@@ -437,13 +443,12 @@ impl<M: Mailbox> Hub<M> {
                 None
             }
         };
-        let left = next
-            .map(|next| {
-                next.unix_millis()
-                    .saturating_sub(Timestamp::now().unix_millis())
-            })
-            .and_then(|millis| u64::try_from(millis).ok())
-            .map_or(LOOK_AGAIN, Duration::from_millis);
+        let left = next.map_or(LOOK_AGAIN, |next| {
+            let millis = next
+                .unix_millis()
+                .saturating_sub(Timestamp::now().unix_millis());
+            u64::try_from(millis).map_or(overdue, Duration::from_millis)
+        });
         self.wake_at = Instant::now() + left.min(LOOK_AGAIN);
     }
 
@@ -505,7 +510,8 @@ impl<M: Mailbox> Hub<M> {
             self.acting.history = Some(history.clone());
             self.did(ActionEvent::History(history));
         }
-        self.plan_wake().await;
+        // Its time may have passed while this was told: then it comes back right after.
+        self.plan_wake(Duration::ZERO).await;
         Ok(())
     }
 }

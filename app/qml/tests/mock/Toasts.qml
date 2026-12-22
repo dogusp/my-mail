@@ -5,8 +5,12 @@ import QtQml
 QtObject {
     property string message
     property string actionText
+    property string secondActionText
     property bool error: false
     property bool undoable: false
+    property string kind
+    property string spoken
+    property bool held: false
     property bool showing: false
     property int serial: 0
     property var calls: []
@@ -19,6 +23,7 @@ QtObject {
     function show(text: string, action: string, isError: bool, isUndo: bool, act: var) {
         message = text
         actionText = action
+        secondActionText = ""
         error = isError
         undoable = isUndo
         onAct = act === undefined ? null : act
@@ -33,6 +38,11 @@ QtObject {
         onAct = null
         if (run)
             run()
+    }
+    function actSecond() {
+        record("actSecond")
+        showing = false
+        onAct = null
     }
     function dismiss() {
         record("dismiss")

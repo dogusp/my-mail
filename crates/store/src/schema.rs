@@ -578,10 +578,34 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     my_mail_search::SCHEMA,
     // 11 (M6): what keeps the index true to the messages, and the last searches (`search/`).
     crate::search::KEEPING,
+    // 12 (M4): what a deletion for good rests on. `bin` is the folder (Deleted Items or Junk Email) the
+    // message or folder lay under when the user was asked, and has to lie under still on the server;
+    // NULL: under neither, and 0, which is no folder: it is not to be deleted any more. `was_bin` is
+    // the same of `was_in`. `seen_in` and `seen_bin` keep both with the step, for "Try again".
+    // `made_here`: the server said that our request made the folder, so Undo may take it away.
+    // Of deletions from before, nobody noted it: they are called off, and the mail stays.
+    "ALTER TABLE message_deletions ADD COLUMN bin INTEGER;
+    ALTER TABLE message_deletions ADD COLUMN was_bin INTEGER;
+    UPDATE message_deletions SET was_in = NULL, bin = 0;
+    ALTER TABLE folder_changes ADD COLUMN bin INTEGER;
+    UPDATE folder_changes SET bin = 0 WHERE forever = 1;
+    ALTER TABLE step_changes ADD COLUMN seen_in INTEGER;
+    ALTER TABLE step_changes ADD COLUMN seen_bin INTEGER;
+    ALTER TABLE folders ADD COLUMN made_here INTEGER NOT NULL DEFAULT 0
+        CHECK (made_here IN (0, 1));",
+    // 13 (M5): what is known of requests that got no answer. `written` has the hashes (32 bytes each) of
+    // the words the server was asked to write into a draft and did not confirm: a draft that has
+    // them is ours. `unanswered`: an attempt to send ended without an answer, so a message that turns
+    // out to be sent may have been sent by us; of one that waits from before, only its state
+    // says so.
+    "ALTER TABLE drafts ADD COLUMN written BLOB NOT NULL DEFAULT x'';
+    ALTER TABLE outbox ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0
+        CHECK (unanswered IN (0, 1));
+    UPDATE outbox SET unanswered = 1 WHERE state LIKE 'sending%' OR state LIKE 'unknown%';",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 13;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -934,7 +958,7 @@ mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    const ROWS: [&str; 11] = [
+    const ROWS: [&str; 13] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -956,7 +980,8 @@ mod tests {
             "INSERT INTO missing_messages VALUES (5, 'x', 1, 0);",
             "INSERT INTO message_categories VALUES (9, 0, 'Trips', 'trips');
              INSERT INTO action_steps (id, kind) VALUES (3, 'read');
-             INSERT INTO step_changes SELECT 3, 9, 0, id, 'm', '0', '1', NULL, NULL FROM accounts;
+             INSERT INTO step_changes (step_id, message_id, field, account_id, server_id, was, \
+                became) SELECT 3, 9, 0, id, 'm', '0', '1' FROM accounts;
              INSERT INTO message_shadows (message_id, folder_id, is_read, flag, classification, \
                 categories) VALUES (9, 5, 0, 0, 0, '[]');
              INSERT INTO message_changes VALUES (9, 0, 3, '1');
@@ -1001,7 +1026,39 @@ mod tests {
             "INSERT INTO search_queue VALUES (9, 3, 1) ON CONFLICT DO NOTHING;
              INSERT INTO search_prints VALUES (9, zeroblob(32));
              INSERT INTO recent_searches VALUES ('budget', 1);",
+            "UPDATE message_deletions SET bin = 5, was_bin = 5;
+             UPDATE folder_changes SET bin = 5;
+             UPDATE step_changes SET seen_in = 5, seen_bin = 5;
+             UPDATE folders SET made_here = 1;",
+            "UPDATE drafts SET written = zeroblob(32);
+             UPDATE outbox SET unanswered = 1;",
     ];
+
+    /// Nobody noted where the user had seen what waits to be deleted for good: it is called off.
+    #[test]
+    fn migration_12_calls_off_the_deletions_from_before() {
+        let mut connection = memory();
+        for (step, data) in ROWS[..11].iter().enumerate() {
+            migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..=step]).unwrap();
+            connection.execute_batch(data).unwrap();
+        }
+        connection
+            .execute("UPDATE folder_changes SET forever = 1", [])
+            .unwrap();
+        migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..12]).unwrap();
+        let deletion: (Option<i64>, i64, i64) = connection
+            .query_row(
+                "SELECT d.was_in, d.bin, c.bin FROM message_deletions AS d, folder_changes AS c",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(deletion, (None, 0, 0));
+        let ours: i64 = connection
+            .query_row("SELECT made_here FROM folders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ours, 0);
+    }
 
     /// A database an earlier my-mail left, with something in every table it had, keeps all of it.
     #[test]

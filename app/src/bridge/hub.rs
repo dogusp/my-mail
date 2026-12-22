@@ -1,19 +1,62 @@
-//! What the bridge objects share on Qt's thread: how the last sign-in was started (for "Try
-//! again"), whether the window must keep showing the accounts although the core's list may be
-//! empty (a removal waiting for its toast, DESIGN §3.10; a sign-in started over the accounts),
-//! and the `Session` objects to tell when that changes.
+//! What the bridge objects share on Qt's thread, and how they reach each other.
 //!
-//! The state is [`Shared`], plain Rust and tested without Qt. Every bridge object lives on Qt's
-//! thread and so does the one `Shared` value: it is thread-local, and `Session` is told through
-//! its `qt_thread()` handle, which queues the change after the current call (and so after every
-//! event already queued, ARCHITECTURE §9.1).
+//! Shared are: how the last sign-in was started (for "Try again"); whether the window must keep
+//! showing the accounts although the core's list may be empty (a removal waiting for its toast,
+//! DESIGN §3.10; a sign-in started over the accounts); and the user's settings.
+//!
+//! The state is [`Shared`] and [`Kept`], plain Rust and tested without Qt. Every bridge object
+//! lives on Qt's thread and so does the one value of each: it is thread-local. An object calls
+//! another through its `qt_thread()` handle, which queues the call after the current one (and so
+//! after every event already queued, ARCHITECTURE §9.1).
 
+use core::pin::Pin;
 use std::cell::RefCell;
 
-use cxx_qt::CxxQtThread;
+use cxx_qt::{CxxQtThread, Threading};
+use cxx_qt_lib::QString;
+use my_mail_core::commands::CommandId;
+use my_mail_core::writing::DraftId;
+use my_mail_core::{
+    AccountId, ActionCommand, AppCommand, Command, Day, FolderId, ListScope, MessageId,
+    ReadingTarget, SearchCommand, SettingChange, Settings,
+};
 
+use super::acting::{self, Read};
+use super::actions::qobject::Actions;
+use super::actions_text::act;
+use super::agenda::qobject::Agenda;
+use super::agenda_details::qobject::AgendaDetails;
+use super::category_picker::qobject::CategoryPicker;
+use super::command_palette::qobject::CommandPalette;
+use super::commands::qobject::Commands;
+use super::commands_view::Naming;
+use super::compose::{qobject::Compose, run};
+use super::draft::qobject::Draft;
+use super::draft_files::qobject::DraftFiles;
+use super::draft_notes::qobject::DraftNotes;
+use super::folder_picker::qobject::FolderPicker;
+use super::folders::qobject::Folders;
+use super::mail_status::qobject::MailStatus;
+use super::main_view::qobject::MainView;
+use super::messages::qobject::Messages;
+use super::next_meeting::qobject::NextMeeting;
+use super::notifications::qobject::Notifications;
+use super::open_messages::qobject::OpenMessages;
+use super::outbox::qobject::Outbox;
+use super::preferences::qobject::Preferences;
+use super::reading::qobject::Reading;
+use super::reading_view::{Notice, Offer, Selection};
+use super::recipients::qobject::Recipients;
+use super::replies::qobject::Replies;
+use super::search::qobject::Search;
 use super::session::qobject::Session;
+use super::sign_in::send;
 use super::sign_in_view::Start;
+use super::suggestions::qobject::Suggestions;
+use super::toasts::qobject::Toasts;
+use super::writing::qobject::Writing;
+use super::writing_desk::{self as desk, Told};
+use crate::context;
 
 /// The state the bridge objects share.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -65,10 +108,95 @@ impl Shared {
     }
 }
 
+/// The user's settings as the interface has them.
+///
+/// Nobody but the interface changes them, so what it chose counts at once, and what the core
+/// answers while more choices are on their way (a pane being dragged) is older than them.
+#[derive(Debug)]
+struct Kept {
+    settings: Settings,
+    /// Changes the core has not answered yet.
+    sent: u32,
+}
+
+impl Kept {
+    fn new(settings: Settings) -> Self {
+        Self { settings, sent: 0 }
+    }
+
+    /// Makes one change; false when it changes nothing.
+    fn change(&mut self, change: SettingChange) -> bool {
+        let next = self.settings.after(change);
+        if next == self.settings {
+            return false;
+        }
+        self.settings = next;
+        self.sent += 1;
+        true
+    }
+
+    /// The core says what the settings are; true when that is news.
+    fn told(&mut self, settings: Settings) -> bool {
+        self.sent = self.sent.saturating_sub(1);
+        self.sent == 0 && std::mem::replace(&mut self.settings, settings) != settings
+    }
+}
+
 #[derive(Default)]
 struct Hub {
     shared: Shared,
+    kept: Option<Kept>,
+    /// The list the folder pane opened last, for a `Messages` that comes later.
+    opened: Option<ListScope>,
+    /// What the list has selected, for a `Reading` that comes later.
+    selection: Selection,
+    /// What is read in place of that: a result, while a search is shown over the list.
+    instead: Option<Selection>,
+    /// The number of the last search, for a `Search` that comes later.
+    last_search: u64,
+    /// The results stand in the list's place.
+    searching: bool,
+    /// The agenda does.
+    agenda_shown: bool,
+    /// The outbox does.
+    outbox_shown: bool,
+    /// The two days the search is between, for `SearchDates`.
+    search_dates: Option<(Day, Day)>,
     sessions: Vec<CxxQtThread<Session>>,
+    folders: Vec<CxxQtThread<Folders>>,
+    messages: Vec<CxxQtThread<Messages>>,
+    statuses: Vec<CxxQtThread<MailStatus>>,
+    commands: Vec<CxxQtThread<Commands>>,
+    main_views: Vec<CxxQtThread<MainView>>,
+    readings: Vec<CxxQtThread<Reading>>,
+    /// Those of the windows of single messages.
+    window_readings: Vec<CxxQtThread<Reading>>,
+    open_messages: Vec<CxxQtThread<OpenMessages>>,
+    draft_notes: Vec<CxxQtThread<DraftNotes>>,
+    /// The message of the window in front, when that is one of those.
+    front: Option<MessageId>,
+    /// The messages that have a window, and what the core was told last of the open windows.
+    windowed: Vec<MessageId>,
+    windows_told: (Vec<DraftId>, Vec<MessageId>),
+    toasts: Vec<CxxQtThread<Toasts>>,
+    agendas: Vec<CxxQtThread<Agenda>>,
+    agenda_details: Vec<CxxQtThread<AgendaDetails>>,
+    next_meetings: Vec<CxxQtThread<NextMeeting>>,
+    notifications: Vec<CxxQtThread<Notifications>>,
+    preferences: Vec<CxxQtThread<Preferences>>,
+    replies: Vec<CxxQtThread<Replies>>,
+    searches: Vec<CxxQtThread<Search>>,
+    actions: Vec<CxxQtThread<Actions>>,
+    folder_pickers: Vec<CxxQtThread<FolderPicker>>,
+    category_pickers: Vec<CxxQtThread<CategoryPicker>>,
+    command_palettes: Vec<CxxQtThread<CommandPalette>>,
+    composes: Vec<CxxQtThread<Compose>>,
+    drafts: Vec<CxxQtThread<Draft>>,
+    recipients: Vec<CxxQtThread<Recipients>>,
+    suggestions: Vec<CxxQtThread<Suggestions>>,
+    draft_files: Vec<CxxQtThread<DraftFiles>>,
+    outboxes: Vec<CxxQtThread<Outbox>>,
+    writings: Vec<CxxQtThread<Writing>>,
 }
 
 thread_local! {
@@ -79,9 +207,592 @@ fn with<R>(f: impl FnOnce(&mut Hub) -> R) -> R {
     HUB.with(|hub| f(&mut hub.borrow_mut()))
 }
 
-/// `Session` wants to hear when what the window keeps on screen changes.
+/// Queues `call` to every object behind `door`, and forgets those that are gone.
+fn post<T: Threading>(
+    door: impl Fn(&mut Hub) -> &mut Vec<CxxQtThread<T>>,
+    call: impl FnOnce(Pin<&mut T>) + Clone + Send + 'static,
+) {
+    let objects = with(|hub| std::mem::take(door(hub)));
+    let alive: Vec<_> = objects
+        .into_iter()
+        .filter(|thread| thread.queue(call.clone()).is_ok())
+        .collect();
+    with(|hub| door(hub).extend(alive));
+}
+
+/// `Session` wants to hear when what the window keeps on screen or a setting changes.
 pub(crate) fn attach_session(thread: CxxQtThread<Session>) {
     with(|hub| hub.sessions.push(thread));
+}
+
+pub(crate) fn attach_folders(thread: CxxQtThread<Folders>) {
+    with(|hub| hub.folders.push(thread));
+}
+
+pub(crate) fn attach_messages(thread: CxxQtThread<Messages>) {
+    with(|hub| hub.messages.push(thread));
+}
+
+pub(crate) fn attach_status(thread: CxxQtThread<MailStatus>) {
+    with(|hub| hub.statuses.push(thread));
+}
+
+pub(crate) fn attach_commands(thread: CxxQtThread<Commands>) {
+    with(|hub| hub.commands.push(thread));
+}
+
+pub(crate) fn attach_main_view(thread: CxxQtThread<MainView>) {
+    with(|hub| hub.main_views.push(thread));
+}
+
+pub(crate) fn attach_reading(thread: CxxQtThread<Reading>) {
+    with(|hub| hub.readings.push(thread));
+}
+
+pub(crate) fn attach_window_reading(thread: CxxQtThread<Reading>) {
+    with(|hub| hub.window_readings.push(thread));
+}
+
+pub(crate) fn attach_open_messages(thread: CxxQtThread<OpenMessages>) {
+    with(|hub| hub.open_messages.push(thread));
+}
+
+/// Calls `OpenMessages` after the current call.
+pub(crate) fn open_messages(call: impl FnOnce(Pin<&mut OpenMessages>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.open_messages, call);
+}
+
+/// Calls the `Reading` commands act on: that of the window in front.
+pub(crate) fn reading_in_front(call: impl FnOnce(Pin<&mut Reading>) + Clone + Send + 'static) {
+    let call = move |reading: Pin<&mut Reading>| {
+        if reading.is_front() {
+            call(reading);
+        }
+    };
+    reading(call.clone());
+    post(|hub| &mut hub.window_readings, call);
+}
+
+/// Calls the `Reading`s of the windows of single messages after the current call.
+pub(crate) fn window_readings(call: impl FnOnce(Pin<&mut Reading>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.window_readings, call);
+}
+
+/// The message of the window in front; none when that is the main window.
+pub(crate) fn front() -> Option<MessageId> {
+    with(|hub| hub.front)
+}
+
+/// Commands act on the message of this window now, or on what the main window has.
+pub(crate) fn set_front(front: Option<MessageId>) {
+    if with(|hub| std::mem::replace(&mut hub.front, front)) == front {
+        return;
+    }
+    acting::with(|acting| acting.in_window = front.is_some());
+    act_on_what_is_read();
+    reading(Reading::front_changed);
+    post(|hub| &mut hub.window_readings, Reading::front_changed);
+}
+
+/// These messages have a window now.
+pub(crate) fn set_open_messages(messages: Vec<MessageId>) {
+    with(|hub| hub.windowed = messages);
+    tell_windows();
+}
+
+/// Tells the core what has a window, for after a crash.
+pub(crate) fn tell_windows() {
+    let drafts = desk::with(|desk| desk.drafts());
+    let open = with(|hub| {
+        let open = (drafts, hub.windowed.clone());
+        (hub.windows_told != open).then(|| {
+            hub.windows_told.clone_from(&open);
+            open
+        })
+    });
+    if let Some((drafts, messages)) = open {
+        send(Command::App(AppCommand::WindowsOpen { drafts, messages }));
+    }
+}
+
+pub(crate) fn attach_toasts(thread: CxxQtThread<Toasts>) {
+    with(|hub| hub.toasts.push(thread));
+}
+
+pub(crate) fn attach_agenda(thread: CxxQtThread<Agenda>) {
+    with(|hub| hub.agendas.push(thread));
+}
+
+pub(crate) fn attach_agenda_details(thread: CxxQtThread<AgendaDetails>) {
+    with(|hub| hub.agenda_details.push(thread));
+}
+
+pub(crate) fn attach_next_meeting(thread: CxxQtThread<NextMeeting>) {
+    with(|hub| hub.next_meetings.push(thread));
+}
+
+pub(crate) fn attach_notifications(thread: CxxQtThread<Notifications>) {
+    with(|hub| hub.notifications.push(thread));
+}
+
+pub(crate) fn attach_preferences(thread: CxxQtThread<Preferences>) {
+    with(|hub| hub.preferences.push(thread));
+}
+
+pub(crate) fn attach_replies(thread: CxxQtThread<Replies>) {
+    with(|hub| hub.replies.push(thread));
+}
+
+/// Queues `call` to `Replies`.
+pub(crate) fn replies(call: impl FnOnce(Pin<&mut Replies>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.replies, call);
+}
+
+pub(crate) fn attach_search(thread: CxxQtThread<Search>) {
+    with(|hub| hub.searches.push(thread));
+}
+
+/// Calls `Search` after the current call.
+pub(crate) fn search(call: impl FnOnce(Pin<&mut Search>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.searches, call);
+}
+
+pub(crate) fn attach_actions(thread: CxxQtThread<Actions>) {
+    with(|hub| hub.actions.push(thread));
+}
+
+pub(crate) fn attach_folder_picker(thread: CxxQtThread<FolderPicker>) {
+    with(|hub| hub.folder_pickers.push(thread));
+}
+
+pub(crate) fn attach_category_picker(thread: CxxQtThread<CategoryPicker>) {
+    with(|hub| hub.category_pickers.push(thread));
+}
+
+pub(crate) fn attach_command_palette(thread: CxxQtThread<CommandPalette>) {
+    with(|hub| hub.command_palettes.push(thread));
+}
+
+pub(crate) fn attach_compose(thread: CxxQtThread<Compose>) {
+    with(|hub| hub.composes.push(thread));
+}
+
+pub(crate) fn attach_draft(thread: CxxQtThread<Draft>) {
+    with(|hub| hub.drafts.push(thread));
+}
+
+pub(crate) fn attach_recipients(thread: CxxQtThread<Recipients>) {
+    with(|hub| hub.recipients.push(thread));
+}
+
+pub(crate) fn attach_suggestions(thread: CxxQtThread<Suggestions>) {
+    with(|hub| hub.suggestions.push(thread));
+}
+
+pub(crate) fn attach_draft_files(thread: CxxQtThread<DraftFiles>) {
+    with(|hub| hub.draft_files.push(thread));
+}
+
+pub(crate) fn attach_outbox(thread: CxxQtThread<Outbox>) {
+    with(|hub| hub.outboxes.push(thread));
+}
+
+pub(crate) fn attach_writing(thread: CxxQtThread<Writing>) {
+    with(|hub| hub.writings.push(thread));
+}
+
+/// Calls `Compose` after the current call.
+pub(crate) fn compose(call: impl FnOnce(Pin<&mut Compose>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.composes, call);
+}
+
+/// Calls every `Draft` after the current call.
+pub(crate) fn drafts(call: impl FnOnce(Pin<&mut Draft>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.drafts, call);
+}
+
+pub(crate) fn attach_draft_notes(thread: CxxQtThread<DraftNotes>) {
+    with(|hub| hub.draft_notes.push(thread));
+}
+
+/// What is written changed (`writing_desk`): the objects of the drafts show it.
+pub(crate) fn writing_changed() {
+    drafts(Draft::refresh);
+    post(|hub| &mut hub.draft_notes, DraftNotes::refresh);
+    post(|hub| &mut hub.recipients, Recipients::refresh);
+    post(|hub| &mut hub.suggestions, Suggestions::refresh);
+    post(|hub| &mut hub.draft_files, DraftFiles::refresh);
+}
+
+/// The toast says something about a mail that was written.
+pub(crate) fn tell_writing(told: Told) {
+    post(
+        |hub| &mut hub.toasts,
+        move |toasts| toasts.tell_writing(told),
+    );
+}
+
+/// A message is not being sent any more: the toast that followed it goes.
+pub(crate) fn sending_over(draft: DraftId) {
+    post(
+        |hub| &mut hub.toasts,
+        move |toasts| toasts.sending_over(draft),
+    );
+}
+
+/// The outbox comes to stand in the list's place, with this message chosen or the first; the mail is
+/// shown for it when the agenda is.
+pub(crate) fn open_outbox(draft: Option<DraftId>) {
+    search(|search| search.close());
+    set_outbox_shown(true);
+    post(
+        |hub| &mut hub.outboxes,
+        move |outbox| outbox.set_shown(true, draft),
+    );
+    request(CommandId::ShowMail.id());
+}
+
+/// The outbox leaves the list's place: another list is opened, or nothing waits any more.
+pub(crate) fn close_outbox() {
+    if outbox_shown() {
+        set_outbox_shown(false);
+        post(
+            |hub| &mut hub.outboxes,
+            |outbox| outbox.set_shown(false, None),
+        );
+    }
+}
+
+fn set_outbox_shown(shown: bool) {
+    with(|hub| hub.outbox_shown = shown);
+    acting::with(|acting| acting.outbox = shown);
+    folders(move |folders| folders.set_outbox_shown(shown));
+    status(move |status| status.set_outbox_shown(shown));
+    acting_changed();
+}
+
+pub(crate) fn outbox_shown() -> bool {
+    with(|hub| hub.outbox_shown)
+}
+
+/// How many messages wait to go out, and how many of them need the user.
+pub(crate) fn outbox_counts(all: usize, needing: usize) {
+    folders(move |folders| folders.set_outbox(all, needing));
+    status(move |status| status.set_outbox(all, needing));
+}
+
+/// An account of the outbox signs in again: as from its row in the folder pane.
+pub(crate) fn sign_in_again(account: AccountId) {
+    actions(move |actions| actions.sign_in_again(account));
+}
+
+/// Opens a link of a mail that is written.
+pub(crate) fn open_web_link(url: String) {
+    let window = super::desktop::parent_window();
+    send(Command::App(AppCommand::OpenLink { url, window }));
+}
+
+/// Calls `Actions` after the current call.
+pub(crate) fn actions(call: impl FnOnce(Pin<&mut Actions>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.actions, call);
+}
+
+/// Calls `FolderPicker` after the current call.
+pub(crate) fn folder_picker(call: impl FnOnce(Pin<&mut FolderPicker>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.folder_pickers, call);
+}
+
+/// Calls `CategoryPicker` after the current call.
+pub(crate) fn category_picker(
+    call: impl FnOnce(Pin<&mut CategoryPicker>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.category_pickers, call);
+}
+
+/// What the actions go by changed (`acting`): what shows it is written again.
+pub(crate) fn acting_changed() {
+    commands(Commands::refresh);
+    actions(Actions::refresh);
+    category_picker(CategoryPicker::refresh);
+}
+
+/// A folder's name is typed, in its row of the folder pane.
+pub(crate) fn name_folder(naming: Naming) {
+    actions(move |actions| actions.name_folder(naming));
+}
+
+/// Opens a folder from the picker, the palette or a menu, and the mail when the agenda is shown.
+pub(crate) fn go_to_folder(folder: FolderId) {
+    folders(move |folders| folders.show_folder(folder));
+    request(CommandId::ShowMail.id());
+}
+
+/// Opens an account's Inbox.
+pub(crate) fn go_to_account(account: AccountId) {
+    folders(move |folders| folders.go_to_account(account));
+    request(CommandId::ShowMail.id());
+}
+
+/// The window does this command.
+pub(crate) fn request(id: &'static str) {
+    commands(move |commands| commands.request(id));
+}
+
+/// Presses the button of the toast.
+pub(crate) fn undo_toast() {
+    post(|hub| &mut hub.toasts, Toasts::act);
+}
+
+/// The toast says something, and has a second button before its first.
+pub(crate) fn tell_with(notice: Notice, second: Option<(&'static str, Offer)>) {
+    post(
+        |hub| &mut hub.toasts,
+        move |toasts| toasts.tell_with(notice, second),
+    );
+}
+
+/// Calls `Agenda` after the current call.
+pub(crate) fn agenda(call: impl FnOnce(Pin<&mut Agenda>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.agendas, call);
+}
+
+/// Calls `AgendaDetails` after the current call.
+pub(crate) fn agenda_details(call: impl FnOnce(Pin<&mut AgendaDetails>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.agenda_details, call);
+}
+
+/// Calls `Notifications` after the current call.
+pub(crate) fn notifications(call: impl FnOnce(Pin<&mut Notifications>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.notifications, call);
+}
+
+/// The next minute: the agenda, its details and the card write their times again.
+pub(crate) fn agenda_minute() {
+    agenda(Agenda::minute);
+    agenda_details(AgendaDetails::minute);
+    post(|hub| &mut hub.next_meetings, NextMeeting::minute);
+}
+
+/// Runs a command as its key does, after the current call.
+pub(crate) fn run_command(id: &'static str) {
+    commands(move |commands| commands.run(&QString::from(id)));
+}
+
+/// Calls `Folders` after the current call.
+pub(crate) fn folders(call: impl FnOnce(Pin<&mut Folders>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.folders, call);
+}
+
+/// Calls `Messages` after the current call.
+pub(crate) fn messages(call: impl FnOnce(Pin<&mut Messages>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.messages, call);
+}
+
+/// Calls `MailStatus` after the current call.
+pub(crate) fn status(call: impl FnOnce(Pin<&mut MailStatus>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.statuses, call);
+}
+
+/// Calls `Commands` after the current call.
+pub(crate) fn commands(call: impl FnOnce(Pin<&mut Commands>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.commands, call);
+}
+
+/// Calls `Reading` after the current call.
+pub(crate) fn reading(call: impl FnOnce(Pin<&mut Reading>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.readings, call);
+}
+
+/// The toast says something.
+pub(crate) fn tell(notice: Notice) {
+    post(|hub| &mut hub.toasts, move |toasts| toasts.tell(notice));
+}
+
+/// The list has something else selected. It is not shown while a result is read in its place.
+pub(crate) fn select(selection: Selection) {
+    let shown = with(|hub| {
+        hub.selection.clone_from(&selection);
+        hub.instead.is_none()
+    });
+    if shown {
+        read_now(selection);
+    }
+}
+
+/// The reading pane shows this. A reply that is written there belongs to what was read, and leaves
+/// with it.
+fn read_now(selection: Selection) {
+    let target = selection.target.clone();
+    if front().is_none() {
+        acting::with(|acting| acting.reading.clone_from(&target));
+    }
+    run(|desk| desk.read(target));
+    reading(move |reading| reading.select(selection));
+}
+
+/// A result is read, in place of what the list has selected.
+pub(crate) fn read_instead(selection: Selection) {
+    with(|hub| hub.instead = Some(selection.clone()));
+    act_on_what_is_read();
+    read_now(selection);
+}
+
+/// Commands act on the message of the window in front, else on the result that is read, else on what
+/// the list has selected.
+fn act_on_what_is_read() {
+    let (another, read) = with(|hub| {
+        let shown = hub.instead.as_ref().unwrap_or(&hub.selection);
+        let read = match hub.front {
+            Some(message) => Some(ReadingTarget::Message(message)),
+            None => shown.target.clone(),
+        };
+        let result = |selection: &Selection| match selection.target {
+            Some(ReadingTarget::Message(message)) => Read::Message(message),
+            _ => Read::Nothing,
+        };
+        let another = match hub.front {
+            Some(message) => Read::Message(message),
+            None => hub.instead.as_ref().map_or(Read::Selected, result),
+        };
+        (another, read)
+    });
+    acting::with(|acting| acting.reading = read);
+    act_on_another(another);
+}
+
+/// Has commands act on another message than the list's selection, or on that again.
+fn act_on_another(read: Read) {
+    let asked = acting::with(|acting| {
+        let request = acting.choose_instead(read)?;
+        Some((request, acting.selection()?))
+    });
+    if let Some((request, selection)) = asked {
+        send(act(ActionCommand::DescribeSelection { request, selection }));
+    }
+    acting_changed();
+}
+
+/// The search is over: what the list has selected is read again.
+pub(crate) fn give_reading_back() {
+    let back = with(|hub| hub.instead.take().map(|_| hub.selection.clone()));
+    if let Some(selection) = back {
+        act_on_what_is_read();
+        read_now(selection);
+    }
+}
+
+/// What is read: a result, or what the list has selected.
+pub(crate) fn selection() -> Selection {
+    with(|hub| {
+        let shown = hub.instead.as_ref().unwrap_or(&hub.selection);
+        shown.clone()
+    })
+}
+
+/// The folder pane opens a list; a search that stands over it is over.
+pub(crate) fn open_list(scope: ListScope) {
+    with(|hub| hub.opened = Some(scope));
+    close_outbox();
+    search(move |search| search.list_opened(scope));
+    messages(move |messages| messages.open(scope));
+}
+
+/// Shows a message from outside the list, over which no search stands then.
+pub(crate) fn open_message(message: MessageId) {
+    search(|search| search.close());
+    close_outbox();
+    messages(move |messages| messages.open_message(message));
+}
+
+/// The next message of what stands in the list's place, or the one before.
+pub(crate) fn step(step: isize) {
+    if with(|hub| hub.searching) {
+        search(move |search| search.step(step));
+    } else if outbox_shown() {
+        post(|hub| &mut hub.outboxes, move |outbox| outbox.step(step));
+    } else {
+        messages(move |messages| messages.step(step));
+    }
+}
+
+/// The number of the last search.
+pub(crate) fn last_search() -> u64 {
+    with(|hub| hub.last_search)
+}
+
+/// `Search` asks the core this: its numbers go on rising with the next object.
+pub(crate) fn searched(command: &SearchCommand) {
+    if let SearchCommand::Search(request) = command {
+        with(|hub| hub.last_search = request.id.0);
+    }
+}
+
+/// The results came to stand in the list's place, or left it.
+pub(crate) fn set_searching(searching: bool) {
+    with(|hub| hub.searching = searching);
+    acting::with(|acting| acting.searching = searching);
+    acting_changed();
+}
+
+/// The agenda came to stand in the list's place, or left it.
+pub(crate) fn set_agenda_shown(shown: bool) {
+    with(|hub| hub.agenda_shown = shown);
+}
+
+pub(crate) fn agenda_shown() -> bool {
+    with(|hub| hub.agenda_shown)
+}
+
+/// The days the search is between, for "Between two dates…".
+pub(crate) fn set_search_dates(dates: Option<(Day, Day)>) {
+    with(|hub| hub.search_dates = dates);
+}
+
+pub(crate) fn search_dates() -> Option<(Day, Day)> {
+    with(|hub| hub.search_dates)
+}
+
+/// The list opened last.
+pub(crate) fn opened_list() -> Option<ListScope> {
+    with(|hub| hub.opened)
+}
+
+/// The user's settings as they are now.
+pub(crate) fn settings() -> Settings {
+    with(|hub| kept(hub).settings)
+}
+
+fn kept(hub: &mut Hub) -> &mut Kept {
+    hub.kept.get_or_insert_with(|| {
+        let settings = context::get().map(|context| context.settings);
+        Kept::new(settings.unwrap_or_default())
+    })
+}
+
+/// The user changes a setting: it counts at once, and the core keeps it.
+pub(crate) fn change_setting(change: SettingChange) {
+    if with(|hub| kept(hub).change(change)) {
+        send(Command::ChangeSetting(change));
+        tell_settings();
+    }
+}
+
+/// The core says what the settings are.
+pub(crate) fn settings_told(settings: Settings) {
+    if with(|hub| kept(hub).told(settings)) {
+        tell_settings();
+    }
+}
+
+fn tell_settings() {
+    post(|hub| &mut hub.sessions, Session::refresh_settings);
+    post(|hub| &mut hub.main_views, MainView::refresh);
+    messages(Messages::refresh_settings);
+    reading(Reading::refresh_settings);
+    post(|hub| &mut hub.window_readings, Reading::refresh_settings);
+    notifications(Notifications::refresh_settings);
+    post(|hub| &mut hub.preferences, Preferences::refresh_settings);
+    post(|hub| &mut hub.writings, Writing::refresh_settings);
 }
 
 /// Reads the shared state.
@@ -92,26 +803,14 @@ pub(crate) fn read<R>(f: impl FnOnce(&Shared) -> R) -> R {
 /// Changes the shared state; when `f` says that changed what the window shows, `Session` works
 /// it out again after the current call.
 pub(crate) fn change(f: impl FnOnce(&mut Shared) -> bool) {
-    let sessions = with(|hub| {
-        if f(&mut hub.shared) {
-            hub.sessions.clone()
-        } else {
-            Vec::new()
-        }
-    });
-    if sessions.is_empty() {
-        return;
+    if with(|hub| f(&mut hub.shared)) {
+        post(|hub| &mut hub.sessions, Session::refresh_screen);
     }
-    let alive: Vec<_> = sessions
-        .into_iter()
-        .filter(|thread| thread.queue(Session::refresh_screen).is_ok())
-        .collect();
-    with(|hub| hub.sessions = alive);
 }
 
 #[cfg(test)]
 mod tests {
-    use my_mail_core::{AccountId, AccountKind, AccountSummary, Command, ParentWindow};
+    use my_mail_core::{AccountKind, AccountSummary, Command, ParentWindow};
 
     use super::*;
     use crate::bridge::sign_in_view::{Start, organisation};
@@ -126,6 +825,49 @@ mod tests {
             own_registration: false,
             needs_sign_in: true,
         }
+    }
+
+    #[test]
+    fn a_choice_counts_at_once_and_older_answers_do_not() {
+        let mut kept = Kept::new(Settings::default());
+        assert!(!kept.change(SettingChange::Previews(true)), "it is so");
+        assert!(kept.change(SettingChange::FolderPaneWidth(Some(250))));
+        let first = kept.settings;
+        assert!(kept.change(SettingChange::FolderPaneWidth(Some(260))));
+        // The answer to the first comes while the second is on its way.
+        assert!(!kept.told(first));
+        assert_eq!(kept.settings.folder_pane_width, Some(260));
+        assert!(!kept.told(kept.settings), "no news");
+        // Every setting reaches its place.
+        for change in [
+            SettingChange::ListPaneWidth(Some(400)),
+            SettingChange::FolderPaneShown(false),
+            SettingChange::Density(my_mail_core::Density::Compact),
+            SettingChange::Previews(false),
+            SettingChange::Conversations(false),
+            SettingChange::Theme(my_mail_core::ThemePreference::Dark),
+            SettingChange::BodyZoom(125),
+            SettingChange::Notifications(false),
+            SettingChange::NextMeeting(false),
+            SettingChange::NotificationContent(my_mail_core::NotificationContent::SenderOnly),
+            SettingChange::Accent(my_mail_core::AccentPreference::Colour(
+                my_mail_core::AccentColour::Sage,
+            )),
+            SettingChange::TextSize(120),
+            SettingChange::Motion(my_mail_core::MotionPreference::Reduced),
+            SettingChange::DesktopTitleBar(true),
+            SettingChange::MarkRead(my_mail_core::MarkRead::Never),
+            SettingChange::AfterRemoving(my_mail_core::AfterRemoving::Previous),
+            SettingChange::KeepOffline(my_mail_core::KeepOffline::OneYear),
+            SettingChange::UndoSend(my_mail_core::writing::UndoWindow::Off),
+        ] {
+            assert!(kept.change(change), "{change:?}");
+            assert!(!kept.change(change), "{change:?}");
+            kept.told(kept.settings);
+        }
+        // What the core says by itself counts.
+        assert!(kept.told(Settings::default()));
+        assert_eq!(kept.settings, Settings::default());
     }
 
     fn command(start: &Start) -> Command {

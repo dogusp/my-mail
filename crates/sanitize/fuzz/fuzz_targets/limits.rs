@@ -14,6 +14,7 @@ fuzz_target!(|input: ([u8; 6], &str)| {
         max_depth: usize::from(depth % 16),
         max_css_bytes: usize::from(css),
         max_data_image_bytes: usize::from(data),
+        ..Limits::default()
     };
     let policy = Policy {
         remote_content: RemoteContent::Allow,

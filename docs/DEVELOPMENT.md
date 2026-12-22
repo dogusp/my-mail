@@ -5,10 +5,10 @@
 | Tool | Version | Where from |
 | --- | --- | --- |
 | Rust | latest stable, edition 2024 (pinned by `rust-toolchain.toml`); at least 1.95 (`rust-version`) | `rustup` (https://rustup.rs) |
-| Qt | 6.12 or newer: Qt Quick, Qt Quick Controls, Qt Quick Test, Qt SVG, Qt Network (Qt WebEngine from M3) | the distribution's packages (below) |
+| Qt | 6.12 or newer: Qt Quick, Qt Quick Controls, Qt Quick Test, Qt SVG, Qt Network, Qt WebEngine | the distribution's packages (below) |
 | D-Bus daemon | any | the distribution's packages; the tests start a private bus with `dbus-daemon` |
 | GNOME Keyring | any | the distribution's packages; the keyring tests start `gnome-keyring-daemon` on that private bus (the app itself works with any Secret Service) |
-| An X server for tests | `Xvfb`, or `kwin_wayland` and `Xwayland` | the distribution's packages; the end-to-end accounts test (`app/tests/accounts.rs`) starts its own, never the desktop's display; without either it is skipped (and fails in CI) |
+| An X server for tests | `Xvfb`, or `kwin_wayland` and `Xwayland` | the distribution's packages; the app's end-to-end tests (`app/tests/desk`) start their own, never the desktop's display; without either they are skipped (and fail in CI) |
 | C++ compiler | GCC or Clang | the distribution's packages |
 | Flatpak tooling | `flatpak-builder` | for packaging |
 
@@ -22,7 +22,7 @@ with its bundled `rust-lld` (below).
 Fedora packages:
 
 ```bash
-sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg gcc-c++ dbus-daemon gnome-keyring
+sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ dbus-daemon gnome-keyring
 ```
 
 `qt6-qtdeclarative-devel` also gives `qmltestrunner` and `qmllint`, which the tests run;
@@ -134,9 +134,14 @@ push. `cargo test --workspace` runs everything, headless (no display is needed):
 | `crates/sanitize` unit tests | the sanitiser's parts: the tree, the attribute bound and the token filter, CSS values, selectors, media queries and sheets, addresses (links, remote pictures, `cid:`, `data:`), what a link's text claims, the page and its policy |
 | `crates/sanitize/tests/hostile.rs`, `mail.rs`, `limits.rs`, `properties.rs` | whole messages: the hostile corpus (`tests/corpus/hostile`, every line alone and inside eleven other contexts), mail as Outlook, Gmail and a newsletter write it, every limit and the shapes built to be expensive, random markup. An independent checker (`tests/common`), which shares nothing with the sanitiser but the parsers, reads every result, and sanitising it again must change nothing |
 | `crates/sanitize/tests/rendering.rs` | the page in a real browser: the message's rules win, nothing around it is reached, nothing unseen lies over a link. It needs Chrome or Chromium in `PATH`; without one it prints `SKIPPED` and checks nothing (CI's container has none) |
+| `crates/pictures` unit tests, `tests/fetch.rs` | the pictures of a message that its reader allowed: the formats and their sizes read from the bytes, everything else refused; the fetcher against a fake web server with TLS: what it says about the reader, redirects checked each time, private addresses, sizes, time-outs, and a fetch given up |
+| `app` unit tests in `src/bridge/mail_page.rs`, `mail_body.rs` | the message view's rules without an engine: one address for each load, answered once; parts and pictures only for the page that may have them; when a page counts as shown, crashes, trying again, which links are reported |
+| `app/tests/mail_view.rs` | the message view in the real Qt WebEngine, in its sandbox, without a display: the hostile messages of `crates/sanitize` and `mail_view_hostile.txt`, sanitised and as they are, against a server that must see no connection and a file nobody may open; allowed pictures; links, keys, the wheel, find, copy, PDF; the page's process killed. Needs unprivileged user namespaces: in a container, one whose seccomp and AppArmor rules allow them |
+| `crates/search` | the search box's language (any text reads, and reads the same when written again), dates, folding of letters in many scripts, highlighting; `tests/searching.rs`: the index on a real SQLite with the store's safety settings, every filter, and that what is found is what is marked; `tests/kql.rs`: the server's query, and that nothing typed becomes syntax |
 | `app` unit tests | the command line, the event dispatcher, the bridge's view of the core's status |
 | `app/tests/qml.rs` | `qmltestrunner` on `app/qml/tests/` with `QT_QPA_PLATFORM=offscreen`, and `qmllint` on the module. **Any QML warning fails it.** The main window's views run against stand-ins of objects the bridge does not have yet; `the_main_window_s_contract_is_kept` keeps those the same as ARCHITECTURE §9.3. `tst_MessageList` scrolls and jumps in 100 000 rows, with a bound on the time and on the rows alive |
-| `app/tests/accounts.rs` | the built binary (with the `test-endpoints` feature) end to end, typed on with the keyboard only (XTEST) on an X server of its own (`Xvfb`, or a rootful `Xwayland` inside `kwin_wayland --virtual`): `gnome-keyring-daemon` and a fake `OpenURI` portal (it plays the browser) on a private `dbus-daemon`, a fake identity platform, `XDG_DATA_HOME` and `HOME` in the test's folder. A full sign-in from first start (the portal gets `x11:<window>`), adding the same account again, Cancel (the loopback listener closes), a locked keyring then Continue, Delete then Undo, Delete then the toast's time running out (the row and the keyring item are deleted), and a restart keeping the list and its order. It follows the app's debug log (`sign-in shown`, `accounts shown`, `focus moved`, …) and reads the keyring and the database directly |
+| `app/tests/accounts.rs`, `app/tests/mail.rs` | the built binary (with the `test-endpoints` feature) end to end, typed on with the keyboard only (XTEST) on an X server of its own (`Xvfb`, or a rootful `Xwayland` inside `kwin_wayland --virtual`): `gnome-keyring-daemon` and fake `OpenURI` (it plays the browser) and `NetworkMonitor` portals on a private `dbus-daemon`, a fake identity platform and Microsoft Graph with a mailbox, `XDG_DATA_HOME` and `HOME` in the test's folder. **Accounts:** a full sign-in from first start (the portal gets `x11:<window>`), adding the same account again, Cancel (the loopback listener closes), a locked keyring then Continue, Delete then Undo, Delete then the toast's time running out (the row and the keyring item are deleted), and a restart keeping the list and its order. **Mail:** the first load, a conversation opened and closed, the end of the list, a change on the server, the filter, Focused and Other, another folder; offline and back, a refused sign-in signed in again from the list, removal and Undo, a restart without a network that shows the stored mail at once; an account added from the folder pane. Both follow the app's debug log (`sign-in shown`, `accounts shown`, `list shown`, `focus moved`, …) and read the keyring and the database directly |
+| `app/tests/daily.rs` | the same way, with a calendar on the fake Graph and a fake `org.freedesktop.Notifications` on the private bus: the next-meeting card, the agenda with the keyboard, "Join" through the portal and when it fails, a notification clicked (the window is raised, the message opened), its "Archive" and "Mark as read", none for a list that is looked at, and both switches of Settings → Notifications |
 | `app/tests/app.rs` | the built binary, offscreen: it opens without a single Qt or QML warning, shows the core's status, and exits 0 on `SIGTERM` and `SIGINT` (also during start-up and twice); `--help`, `--version`, bad `--theme`, Qt's own options, output to a full device, a core that cannot start |
 
 Property tests (`proptest`) run inside these with 256 cases each (32 whole mailboxes in
@@ -153,18 +158,28 @@ when a crate's tests are built without it or a file sends requests around it. A 
 left by `cargo test` therefore refuses to sign in to Microsoft; `cargo run -p my-mail` builds the one
 that does.
 
-`app/tests/accounts.rs` uses fixed folders under `target/tmp`, so do not run the app's tests twice at
-the same time in one checkout.
+The end-to-end tests of the app (`app/tests/desk/mod.rs`) make a new folder for every test
+(`mm-<process>-<number>` in Cargo's `tmp`), so runs side by side never meet. Whatever they start (the
+bus, the keyring, the compositor, the app) ends with the test process, also when that is killed
+(`setpriv --pdeathsig`), and writes no core dump. The folder of a failed test is kept until the next run.
 
 Fuzz targets are not part of `cargo test`: they need the nightly toolchain and live in their own
 crates outside the workspace. `crates/graph/fuzz` has `delta_page`, `delta_item`,
 `service_error`, `retry_after` and `timestamp` (Graph's answers as any bytes never panic and keep
-every promise of the records; `delta_item` also reads an item as the profile's addresses); `crates/mail-model/fuzz` has `guid`, `email_address`, `display_name`,
+every promise of the records; `delta_item` also reads an item as the profile's addresses) and `reading` (any JSON as a message's body, an attachment, an attached item, a meeting message or an event) and `written` (the answers to what the app changed: a batch, a draft, a category, automatic replies, an upload); `crates/mail-model/fuzz` has `guid`, `email_address`, `display_name`,
 `server_id` (ids and delta links), `message_text` (subjects, previews, folder names, claimed
 addresses and their sort keys) and `folder_tree` (any parent graph, cycles included);
 `crates/sanitize/fuzz` has `html` (any message is safe and stable), `style` (any style sheet and
-`style` attribute) and `limits` (small limits hold); `fuzz/seed.sh` there fills the corpus. Run one
+`style` attribute) and `limits` (small limits hold); `fuzz/seed.sh` there fills the corpus;
+`crates/search/fuzz` has `query` (any text in the search box) and `search` (any query against any
+message, on SQLite);
+`crates/compose/fuzz` has `address_list` (any text in a recipient field), `editor` (any HTML from the
+editor, the clipboard or a draft) and `quote` (any original, quoted and saved), with a `seed.sh` too. Run one
 from its crate with `cargo +nightly fuzz run <target> -- -max_total_time=120`.
+
+The fixtures of `crates/compose/tests/corpus` come from a real `QTextDocument`:
+`crates/compose/tests/corpus/qtextdocument.py` (needs PySide6, `python3-pyside6` on Fedora) writes them
+and says how to renew them when Qt changes. The tests only read them.
 
 The message list's benchmark is not part of `cargo test` either: `cargo bench -p my-mail-store
 --bench list` writes 170 050 synthetic messages (an Inbox of 100 000) and prints the median, 95th
@@ -223,7 +238,9 @@ asks for it, run `live-sign-in` again. To remove one, delete its item in your pa
 MY_MAIL_LIVE=1 cargo test --workspace -- --ignored
 MY_MAIL_LIVE=1 cargo test -p my-mail-auth --test live -- --ignored    # sign-in only
 MY_MAIL_LIVE=1 cargo test -p my-mail-core --lib live -- --ignored      # the core's accounts only
-MY_MAIL_LIVE=1 cargo test -p my-mail-graph --test live -- --ignored    # Microsoft Graph only
+MY_MAIL_LIVE=1 cargo test -p my-mail-graph --test live -- --ignored    # Microsoft Graph: folders and lists
+MY_MAIL_LIVE=1 cargo test -p my-mail-graph --test live_reading -- --ignored    # bodies, attachments, meetings
+MY_MAIL_LIVE=1 cargo test -p my-mail-graph --test live_search -- --ignored     # the server's search
 MY_MAIL_LIVE=1 cargo test -p my-mail-sync --test live -- --ignored     # the sync engine only
 ```
 
@@ -236,6 +253,10 @@ MY_MAIL_LIVE=1 cargo test -p my-mail-sync --test live -- --ignored     # the syn
 | `live_core_a_refused_refresh_token_needs_a_new_sign_in` | the internet | Microsoft's real refusal of an unknown refresh token marks the account "needs sign-in again" and the list says so |
 | `live_folders_work`, `live_folders_personal` | `live-sign-in work` / `personal` | every documented well-known folder asked for (the ones a mail client needs must exist; the others are reported); a whole folder round whose every folder's parent is the root or another folder of the round; a folder the test makes two levels under the Inbox (and a hidden one) reaching the next rounds with the right parents, its deletion reaching them too; a made-up delta token read as "delta expired". Leftovers of a crashed run (folders named `my-mail live test …` under the Inbox) are deleted first |
 | `live_messages_work`, `live_messages_personal` | `live-sign-in work` / `personal` | the Inbox's first page (every field present, newest first); a draft the test makes read through a whole round of Drafts (subject, draft, recipient, no sent time), a flag set elsewhere arriving in the next round, the draft's deletion arriving as a removal, then the draft deleted for good; a made-up delta token read as "delta expired". Leftover test drafts are deleted first |
+| `live_reading_work`, `live_reading_personal` | `live-sign-in work` / `personal` | a draft the test makes, with a file, an inline picture and an attached message: its body, Reply-To and Bcc, the list with the picture's content id, the attached message read in place, the file's exact bytes, the limit, the whole message as MIME; then the draft deleted for good and read as gone |
+| `live_search_work`, `live_search_personal` | `live-sign-in work` / `personal` | a draft the test makes is found by a word of its text, the start of it, in its folder, by its recipient, by size and by having no file, in the KQL my-mail writes; then it is deleted for good. Leftover test drafts are deleted first. Not run yet |
+| `live_calendar_work`, `live_calendar_personal` | `live-sign-in work` / `personal` | a meeting, a whole day and a daily series the test makes 40 days ahead, seen through the calendar view with the right times, dates and kinds, checked for conflicts, and removed. Leftover test events are deleted first |
+| `live_invitation_from_work_to_personal` | both sign-ins | the work account invites the personal one: the invitation opens with its event, does not conflict with itself, is answered "maybe" with another time, which reaches the organiser; the cancellation arrives and the meeting is removed. The test's mail and events are deleted on both sides |
 | `a_work_mailbox_is_synced`, `a_personal_mailbox_is_synced` | `live-sign-in work` / `personal` | the sync engine reads the whole test mailbox into a temporary store (every well-known role once, every shown folder complete), then a folder with a subfolder and a draft that the test makes, flags, moves and deletes for good reach the store. Leftovers of a crashed run are deleted first |
 
 A test whose credential is missing fails with "no work live-test credential: run `cargo run -p

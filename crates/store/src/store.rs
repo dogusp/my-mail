@@ -30,6 +30,7 @@ use crate::actions::{
 };
 use crate::contents::Contents;
 use crate::db::Db;
+use crate::files::DataDirectory;
 use crate::folders::{FolderPage, FoldersApplied};
 use crate::list::{AccountCounts, ConversationWindow, FavouriteCounts, Window, WindowStart};
 use crate::messages::{MessagePage, MessagesApplied};
@@ -77,11 +78,22 @@ enum Message {
 pub struct Store {
     sender: mpsc::Sender<Message>,
     path: Arc<Path>,
+    data: DataDirectory,
     contents: Arc<Contents>,
     /// Where searches run, beside the store's thread.
     reader: Arc<Reader>,
     /// How many rows the store's thread has written; see [`Store::written`].
     written: watch::Receiver<u64>,
+}
+
+/// What of an account is on this computer only: it goes with the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NotOnServer {
+    /// How many things the user did are not on the server yet: steps, counted as in
+    /// [`Store::waiting_steps`].
+    pub changes: u32,
+    /// How many mails are in the outbox, those that failed or may have been sent included.
+    pub unsent: u32,
 }
 
 impl Store {
@@ -121,7 +133,6 @@ impl Store {
         if !directory.is_absolute() {
             return Err(StoreError::RelativeDirectory { path: directory });
         }
-        let contents = Arc::new(Contents::new(&directory));
         let (sender, receiver) = mpsc::channel(QUEUE_LENGTH);
         let (opened, opening) = oneshot::channel();
         let (wrote, written) = watch::channel(0);
@@ -129,12 +140,14 @@ impl Store {
             .name(THREAD_NAME.to_owned())
             .spawn(move || run(&directory, migrations, receiver, opened, &wrote))
             .map_err(StoreError::Thread)?;
-        let path: Arc<Path> = Arc::from(opening.await.map_err(|_| StoreError::Interrupted)??);
+        let data = opening.await.map_err(|_| StoreError::Interrupted)??;
+        let path: Arc<Path> = Arc::from(data.given_database());
         Ok(Self {
             sender,
-            reader: Arc::new(Reader::new(Arc::clone(&path))),
+            reader: Arc::new(Reader::new(data.clone())),
             path,
-            contents,
+            contents: Arc::new(Contents::new(data.clone())),
+            data,
             written,
         })
     }
@@ -157,7 +170,12 @@ impl Store {
         &self.contents
     }
 
-    /// The database file.
+    /// Where its files are.
+    pub(crate) fn data(&self) -> &DataDirectory {
+        &self.data
+    }
+
+    /// The database file, in the directory the store was given.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -646,7 +664,7 @@ impl Store {
     ///
     /// As [`Store::list_count`] and [`Store::add_account`]; nothing is changed then.
     pub async fn act(&self, chosen: Chosen, action: MailAction) -> Result<Acted, StoreError> {
-        self.step(move |db| actions::act(db, &chosen, &action, Timestamp::now()))
+        self.durable_step(move |db| actions::act(db, &chosen, &action, Timestamp::now()))
             .await
     }
 
@@ -657,7 +675,7 @@ impl Store {
     ///
     /// As [`Store::act`].
     pub async fn delete_forever(&self, deletion: Deletion) -> Result<Acted, StoreError> {
-        self.step(move |db| actions::delete_forever(db, &deletion))
+        self.durable_step(move |db| actions::delete_forever(db, &deletion))
             .await
     }
 
@@ -667,7 +685,7 @@ impl Store {
     ///
     /// As [`Store::act`].
     pub async fn mark_all_read(&self, scope: ListScope) -> Result<Acted, StoreError> {
-        self.step(move |db| actions::mark_all_read(db, scope, Timestamp::now()))
+        self.durable_step(move |db| actions::mark_all_read(db, scope, Timestamp::now()))
             .await
     }
 
@@ -678,7 +696,7 @@ impl Store {
     ///
     /// [`StoreError::FolderNotFound`], and as [`Store::act`].
     pub async fn empty_folder(&self, folder: FolderId) -> Result<Acted, StoreError> {
-        self.step(move |db| actions::empty(db, folder, Timestamp::now()))
+        self.durable_step(move |db| actions::empty(db, folder, Timestamp::now()))
             .await
     }
 
@@ -695,7 +713,7 @@ impl Store {
         name: String,
         then_move: Option<Chosen>,
     ) -> Result<Result<(FolderId, Acted), FolderProblem>, StoreError> {
-        self.step(move |db| {
+        self.durable_step(move |db| {
             let now = Timestamp::now();
             actions::create_folder(db, account, parent, &name, then_move.as_ref(), now)
         })
@@ -712,7 +730,7 @@ impl Store {
         folder: FolderId,
         name: String,
     ) -> Result<Result<Acted, FolderProblem>, StoreError> {
-        self.step(move |db| actions::change_folder(db, folder, Rearranged::Named(&name)))
+        self.durable_step(move |db| actions::change_folder(db, folder, Rearranged::Named(&name)))
             .await
     }
 
@@ -726,7 +744,7 @@ impl Store {
         folder: FolderId,
         parent: Option<FolderId>,
     ) -> Result<Result<Acted, FolderProblem>, StoreError> {
-        self.step(move |db| actions::change_folder(db, folder, Rearranged::Into(parent)))
+        self.durable_step(move |db| actions::change_folder(db, folder, Rearranged::Into(parent)))
             .await
     }
 
@@ -739,7 +757,7 @@ impl Store {
         &self,
         folder: FolderId,
     ) -> Result<Result<Acted, FolderProblem>, StoreError> {
-        self.step(move |db| actions::delete_folder(db, folder))
+        self.durable_step(move |db| actions::delete_folder(db, folder))
             .await
     }
 
@@ -765,7 +783,7 @@ impl Store {
         colour: CategoryColour,
         add_to: Option<Chosen>,
     ) -> Result<Result<Acted, CategoryProblem>, StoreError> {
-        self.step(move |db| {
+        self.durable_step(move |db| {
             let now = Timestamp::now();
             actions::create_category(db, account, &name, colour, add_to.as_ref(), now)
         })
@@ -784,7 +802,7 @@ impl Store {
         name: CategoryName,
         colour: Option<CategoryColour>,
     ) -> Result<Result<Acted, CategoryProblem>, StoreError> {
-        self.step(move |db| actions::change_category(db, account, &name, colour))
+        self.durable_step(move |db| actions::change_category(db, account, &name, colour))
             .await
     }
 
@@ -795,7 +813,7 @@ impl Store {
     ///
     /// As [`Store::act`].
     pub async fn always_for_sender(&self, step: StepId) -> Result<u32, StoreError> {
-        self.step(move |db| actions::always_for_sender(db, step))
+        self.durable_step(move |db| actions::always_for_sender(db, step))
             .await
     }
 
@@ -806,7 +824,7 @@ impl Store {
     ///
     /// As [`Store::act`].
     pub async fn undo(&self, step: Option<StepId>) -> Result<Option<Undone>, StoreError> {
-        self.step(move |db| actions::undo(db, step)).await
+        self.durable_step(move |db| actions::undo(db, step)).await
     }
 
     /// Does again what failed of `step`.
@@ -815,7 +833,7 @@ impl Store {
     ///
     /// As [`Store::act`].
     pub async fn try_again(&self, step: StepId) -> Result<Acted, StoreError> {
-        self.step(move |db| actions::try_again(db, step, Timestamp::now()))
+        self.durable_step(move |db| actions::try_again(db, step, Timestamp::now()))
             .await
     }
 
@@ -847,13 +865,34 @@ impl Store {
         self.step(steps::failures).await
     }
 
-    /// How many steps have something the server does not have yet.
+    /// How many steps have something the server does not have yet; without those of an account that is
+    /// being removed.
     ///
     /// # Errors
     ///
     /// As [`Store::accounts`].
     pub async fn waiting_steps(&self) -> Result<u32, StoreError> {
         self.step(steps::waiting).await
+    }
+
+    /// What only this computer has of `account`, and what would be lost with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn not_on_server(&self, account: AccountId) -> Result<NotOnServer, StoreError> {
+        self.step(move |db| {
+            let account = account.to_string();
+            Ok(NotOnServer {
+                changes: steps::waiting_of(db, &account)?,
+                unsent: db.count(
+                    "SELECT count(*) FROM outbox AS o JOIN drafts AS d ON d.id = o.draft_id \
+                     WHERE d.account_id = ?1",
+                    [&account],
+                )?,
+            })
+        })
+        .await
     }
 
     /// The folder the snoozed messages of `account` wait in, and the folders last moved to.
@@ -882,7 +921,7 @@ impl Store {
     ///
     /// As [`Store::act`].
     pub async fn wake(&self, now: Timestamp) -> Result<Touched, StoreError> {
-        self.step(move |db| snooze::wake(db, now)).await
+        self.durable_step(move |db| snooze::wake(db, now)).await
     }
 
     /// When the next snoozed message comes back.
@@ -907,7 +946,7 @@ impl Store {
         account: AccountId,
         now: Timestamp,
     ) -> Result<Option<Work>, StoreError> {
-        self.step(move |db| queue::next(db, &account.to_string(), now))
+        self.durable_step(move |db| queue::next(db, &account.to_string(), now))
             .await
     }
 
@@ -1060,6 +1099,22 @@ impl Store {
             .await
     }
 
+    /// As [`Store::step`], and on the disk when it is answered: what only this computer knows (what the
+    /// user did, a time to come back at) and what the server is about to be asked, which decides what is
+    /// known about it after a power cut. What the server said can be asked for again.
+    async fn durable_step<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: std::marker::Send + 'static,
+        F: FnOnce(Db<'_>) -> Result<T, StoreError> + std::marker::Send + 'static,
+    {
+        self.call(move |connection, path| {
+            accounts::durably(connection, path, |connection| {
+                actions::transaction(connection, path, work)
+            })
+        })
+        .await
+    }
+
     /// As [`Store::step`], with what it touched.
     async fn touching<F>(&self, work: F) -> Result<Touched, StoreError>
     where
@@ -1118,10 +1173,10 @@ fn run(
     directory: &Path,
     migrations: &[&str],
     receiver: mpsc::Receiver<Message>,
-    opened: oneshot::Sender<Result<PathBuf, StoreError>>,
+    opened: oneshot::Sender<Result<DataDirectory, StoreError>>,
     wrote: &watch::Sender<u64>,
 ) {
-    let (connection, path) =
+    let (connection, data) =
         match panic::catch_unwind(AssertUnwindSafe(|| database::open(directory, migrations))) {
             Ok(Ok(open)) => open,
             Ok(Err(failure)) => {
@@ -1134,7 +1189,8 @@ fn run(
                 return;
             }
         };
-    if opened.send(Ok(path.clone())).is_err() {
+    let path = data.given_database();
+    if opened.send(Ok(data)).is_err() {
         // Whoever opened the store stopped waiting; there is nobody to serve.
         return;
     }
@@ -1219,6 +1275,80 @@ mod tests {
             display_name: DisplayName::new("User"),
             registration: AppRegistration::MyMail,
         }
+    }
+
+    /// The setting `synchronous` the last write ran with, when it was a durable one, and the one the
+    /// connection has now. FULL is 2, NORMAL 1.
+    async fn durability(store: &Store) -> (Option<i64>, i64) {
+        store
+            .call(|connection, path| {
+                let now = connection
+                    .pragma_query_value(None, "synchronous", |row| row.get(0))
+                    .map_err(|error| StoreError::from_sqlite(path, error))?;
+                Ok((accounts::SYNCHRONOUS.with(std::cell::Cell::take), now))
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_the_user_did_is_on_the_disk_when_it_is_answered() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let account = store.add_account(new_account(1)).await.unwrap().id;
+        durability(&store).await;
+        let nothing = || Chosen::Messages(Vec::new());
+        let folder = FolderId::from_raw(1).unwrap();
+        let step = StepId::from_raw(1).unwrap();
+        let now = Timestamp::from_unix_millis(0);
+        let name = || "Trips".to_owned();
+        let colour = CategoryColour::NONE;
+        // Whether each finds anything to do is no matter here.
+        macro_rules! durable {
+            ($($call:expr),+ $(,)?) => {$(
+                let _ = $call.await;
+                assert_eq!(durability(&store).await, (Some(2), 1), stringify!($call));
+            )+};
+        }
+        durable!(
+            store.act(nothing(), MailAction::Snooze(now)),
+            store.delete_forever(Deletion::default()),
+            store.mark_all_read(ListScope::AllInboxes),
+            store.empty_folder(folder),
+            store.create_folder(account, None, name(), None),
+            store.rename_folder(folder, name()),
+            store.move_folder(folder, None),
+            store.delete_folder(folder),
+            store.create_category(account, name(), colour, None),
+            store.change_category(account, CategoryName::new("Trips").unwrap(), None),
+            store.always_for_sender(step),
+            store.undo(None),
+            store.try_again(step),
+            store.wake(now),
+            store.next_work(account, now),
+        );
+        let answer = crate::PendingAnswer {
+            account,
+            event: "e".parse().unwrap(),
+            message: MessageId::from_raw(1).unwrap(),
+            answer: crate::InvitationAnswer::Accepted,
+            before: None,
+            propose: None,
+            comment: String::new(),
+            due_at: now,
+            asked_at: None,
+        };
+        durable!(
+            store.put_answer(answer),
+            store.keep_replies(account, crate::KeptReplies::default()),
+        );
+        // What the server said can be asked for again.
+        store.waiting_steps().await.unwrap();
+        store
+            .ask_later(account, "m".parse().unwrap(), now)
+            .await
+            .unwrap();
+        assert_eq!(durability(&store).await, (None, 1));
     }
 
     #[tokio::test]

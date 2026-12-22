@@ -13,6 +13,11 @@
 //! Items"). Microsoft adds that this "might take time", so a message that is still a draft counts
 //! as unsent only when it stays one for a while ([`SEND_PATIENCE`]).
 //!
+//! **Only what was just looked at.** `send` sends whatever the server has at that moment, and moving a
+//! draft to Deleted Items would move a message that was sent meanwhile. So both rest on the
+//! caller's look, and the client never repeats them, not even after an answer that says "not
+//! done": the caller looks again first.
+//!
 //! **Creating** a draft twice leaves an extra one in Drafts. So a new draft carries a key the app
 //! chose ([`DraftKey`], a named property of the item that Outlook does not show): when the answer
 //! is lost, the draft is looked up by it. An answer or a forward is made by the server from the
@@ -23,6 +28,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use reqwest::StatusCode;
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -165,6 +171,9 @@ pub struct SavedDraft {
     pub body: MessageBody,
     /// Its `Message-ID`.
     pub internet_message_id: Option<String>,
+    /// Whether it was looked up ([`GraphClient::find_draft`]) rather than told by the request that wrote
+    /// it: then it says how the draft is now, which somebody may have changed since.
+    pub is_looked_up: bool,
 }
 
 /// How a message is answered.
@@ -251,6 +260,12 @@ impl<T: AccessTokens> GraphClient<T> {
             .first()
             .map(|item| parse_saved(item).map_err(|problem| unexpected(body.status, problem)))
             .transpose()
+            .map(|found| {
+                found.map(|found| SavedDraft {
+                    is_looked_up: true,
+                    ..found
+                })
+            })
     }
 
     /// Creates the draft of an answer to a message, or of forwarding it: with the recipients, the
@@ -279,33 +294,57 @@ impl<T: AccessTokens> GraphClient<T> {
     /// Writes everything of a draft over what the server has. The last writer wins: Graph
     /// documents no way to say "only if nobody changed it".
     ///
+    /// Returns the draft as this request left it, which a look afterwards does not tell: somebody may
+    /// have changed it in between. `None` when it was written and the answer does not say how it
+    /// is.
+    ///
     /// # Errors
     ///
-    /// Any [`GraphError`]; [`GraphError::NotFound`] when the draft was deleted elsewhere.
-    pub async fn update_draft(&self, id: &MessageId, draft: &Draft) -> Result<(), GraphError> {
+    /// Any [`GraphError`]; [`GraphError::NotFound`] when the draft was deleted elsewhere. After an
+    /// error that is no refusal it may have been written.
+    pub async fn update_draft(
+        &self,
+        id: &MessageId,
+        draft: &Draft,
+    ) -> Result<Option<SavedDraft>, GraphError> {
         let call = Call::patch(self.me(["messages", id.as_str()]))
             .prefer(IMMUTABLE_IDS)
-            .prefer(MINIMAL)
+            .prefer(HTML_BODY)
             .json(&draft.to_json()?);
-        self.done(&call).await
+        match self.answer(&call, parse_saved).await {
+            Ok(saved) => Ok(Some(saved)),
+            // Only an answer that says "done" is read at all.
+            Err(GraphError::UnexpectedResponse { status, problem }) => {
+                tracing::debug!(
+                    status,
+                    problem,
+                    "a draft was written, and not told how it is"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Throws a draft away: it goes to Deleted Items, from where it can be taken back. One that
-    /// is gone already is no error.
+    /// is gone already is no error. Ask [`GraphClient::send_state`] right before: one that was sent
+    /// would be taken out of Sent Items.
     ///
     /// # Errors
     ///
-    /// Any [`GraphError`] but "not found".
+    /// Any [`GraphError`] but "not found". It is asked for once; look again before asking again.
     pub async fn discard_draft(&self, id: &MessageId) -> Result<(), GraphError> {
-        let call = Call::post(self.me(["messages", id.as_str(), "move"]), Repeat::Harmless)
+        let call = Call::post(self.me(["messages", id.as_str(), "move"]), Repeat::Checked)
             .prefer(IMMUTABLE_IDS)
             .prefer(MINIMAL)
             .json(&json!({ "destinationId": WellKnownFolder::DeletedItems.graph_name() }));
         self.gone(&call).await
     }
 
-    /// Sends a draft. It is sent once or not at all: this never repeats a request that may have
-    /// been done.
+    /// Sends a draft, with whatever the server has of it at that moment. It is sent once or not at all:
+    /// this never repeats the request. After an answer that it was turned away (throttled, a refused
+    /// token) the caller compares the draft again before it asks again, since the wait may have been
+    /// long.
     ///
     /// Success means Microsoft took it ("202 Accepted"); a message that cannot be delivered comes
     /// back to the Inbox as a report. Dropping the future while it runs leaves the outcome as
@@ -316,9 +355,15 @@ impl<T: AccessTokens> GraphClient<T> {
     /// Any [`GraphError`]. After [`GraphError::OutcomeUnknown`], ask
     /// [`GraphClient::settle_send`] before anything else. Every other error means it was not sent.
     pub async fn send_draft(&self, id: &MessageId) -> Result<(), GraphError> {
-        let call = Call::post(self.me(["messages", id.as_str(), "send"]), Repeat::Never)
+        let call = Call::post(self.me(["messages", id.as_str(), "send"]), Repeat::Checked)
             .prefer(IMMUTABLE_IDS);
-        self.done(&call).await
+        self.done(&call).await.map_err(|error| {
+            if may_be_done(&error) {
+                GraphError::unknown(error)
+            } else {
+                error
+            }
+        })
     }
 
     /// Where a message that was sent is at this moment.
@@ -370,6 +415,23 @@ impl<T: AccessTokens> GraphClient<T> {
     }
 }
 
+/// Whether a request that ended with `error` may have been done all the same: it reached the server, and
+/// no answer says that it was turned away.
+fn may_be_done(error: &GraphError) -> bool {
+    if let Some(answer) = error.service_error() {
+        return StatusCode::from_u16(answer.status()).map_or(true, retry::leaves_open);
+    }
+    // No connection was made, or nothing was sent at all, in every other case.
+    matches!(
+        error,
+        GraphError::Network(_)
+            | GraphError::Timeout(_)
+            | GraphError::Stalled
+            | GraphError::Decode(_)
+            | GraphError::UnexpectedResponse { .. }
+    )
+}
+
 /// `$select` of a [`SavedDraft`].
 fn saved_select() -> String {
     format!("{MESSAGE_SELECT},body,bccRecipients,replyTo,webLink,internetMessageId")
@@ -387,6 +449,7 @@ pub(crate) fn parse_saved(message: &Value) -> Result<SavedDraft, &'static str> {
             .get("internetMessageId")
             .and_then(Value::as_str)
             .and_then(|id| text::identifier(id.trim(), MAX_INTERNET_ID_LEN)),
+        is_looked_up: false,
     })
 }
 

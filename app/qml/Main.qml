@@ -5,19 +5,23 @@ import QtQuick.Templates as T
 import MyMail
 
 // The main window. It draws its own title bar on every desktop (client-side decorations,
-// docs/DESIGN.md §3.1): the header ("my-mail" and the window buttons, §3.3's first-start header)
-// on the `window` surface. Under it, what `Session.screen` says (ARCHITECTURE §9.2):
-// - "first-start": the sign-in card (§3.3), centred;
-// - "accounts": until the main window's panes exist (M2), the empty surface with Settings →
-//   Accounts open over it (Ctrl+, opens it again);
-// - "" while the core starts: nothing.
+// docs/DESIGN.md §3.1) on the `window` surface and shows what `Session.screen` says
+// (ARCHITECTURE §9.2):
+// - "accounts": the main screen, with its own header (`MainScreen`); Settings and the sign-in
+//   card open over it;
+// - "first-start": the sign-in card (§3.3), centred under the plain header;
+// - "" while the core starts: the plain header alone ("my-mail" and the window buttons).
 // The toast (§3.8) floats over all of it.
 T.ApplicationWindow {
     id: window
 
+    // The bridge finds the main window by it (app/shims/desktop.cpp).
+    objectName: "mainWindow"
+
     // Floating windows have a frame line, and rounded corners where a compositor can draw them
     // (DESIGN §3.1); maximised and full-screen ones touch the screen edges and have neither.
-    readonly property bool floating: visibility !== Window.Maximized
+    // With the desktop's title bar the desktop draws all of that.
+    readonly property bool floating: Session.ownTitleBar && visibility !== Window.Maximized
                                      && visibility !== Window.FullScreen
     readonly property bool rounded: floating && Session.compositing
     readonly property int frameWidth: floating ? Theme.borderWidth : 0
@@ -29,20 +33,16 @@ T.ApplicationWindow {
                            item ? item.toString().replace(/[_(].*$/, "") : "")
     }
 
-    function toggleMaximized() {
-        if (visibility === Window.Maximized)
-            showNormal()
-        else
-            showMaximized()
-    }
-
     width: Theme.windowWidth
     height: Theme.windowHeight
     minimumWidth: Theme.windowMinWidth
-    minimumHeight: Theme.windowMinHeight
-    visible: true
+    // A link that waits stands under the card of the first start; both have to be in the window.
+    minimumHeight: Math.max(Theme.windowMinHeight, firstStartPage.visible && waitingLine.visible
+        ? firstStartPage.y + frameWidth + firstStartCard.height + waitingLine.height + 3 * Theme.space16 : 0)
+    // Not when a link to an address started my-mail: only the writing window is wanted then.
+    visible: window.notices.mainWindow
     title: Session.appName
-    flags: Qt.Window | Qt.FramelessWindowHint
+    flags: Session.ownTitleBar ? Qt.Window | Qt.FramelessWindowHint : Qt.Window
     // The window always has an alpha channel (a window cannot gain one after it was created, and
     // an X11 compositor may start at any time); the frame below fills it and draws its shape.
     // With a compositor the corners outside the frame are see-through. Without one (X11) they
@@ -57,56 +57,174 @@ T.ApplicationWindow {
     property var accounts: Accounts
     property var toasts: Toasts
     property var settings: Settings
+    property var folders: Folders
+    property var messages: Messages
+    property var reading: Reading
+    property var mailStatus: MailStatus
+    property var commands: Commands
+    property var mainView: MainView
+    property var agenda: Agenda
+    property var agendaDetails: AgendaDetails
+    property var nextMeeting: NextMeeting
+    property var search: Search
+    property var searchDates: SearchDates
+    property var actions: Actions
+    property var folderPicker: FolderPicker
+    property var categoryPicker: CategoryPicker
+    property var timeChoices: TimeChoices
+    property var commandPalette: CommandPalette
+    property var shortcuts: Shortcuts
+    // Also what a click on a notification is told to, so it is there from the start.
+    property var notifications: Notifications
+    property var compose: Compose
+    property var outbox: Outbox
+    property var writing: Writing
+    property var preferences: Preferences
+    property var pictureSenders: PictureSenders
+    property var replies: Replies
+    property var about: About
+    property var licences: Licences
+    property var notices: Notices
+    property var messageWindows: OpenMessages
+    // What is written in it is kept, or my-mail quits: it closes without waiting.
+    property bool released: false
 
     readonly property string shownScreen: Session.screen
+    readonly property MainScreen mainScreen: mainScreenLoader.item as MainScreen
     readonly property alias settingsDialog: settingsPopup
+    readonly property alias signInDialog: signInPopup
     readonly property alias signInCard: firstStartCard
+    readonly property alias mailLinkHelp: mailLinkDialog
+    readonly property alias writingWindows: writingWindows
+    // The main screen's keys, F6 round the toast included, are off under a dialog.
+    readonly property bool mainScreenListens: window.shownScreen === "accounts"
+                                              && !settingsPopup.visible && !signInPopup.visible
+                                              && !mailLinkDialog.visible
 
     function openSettings() {
-        if (window.shownScreen === "accounts" && !settingsPopup.visible)
+        if (window.mainScreenListens)
             settingsPopup.openFromKeyboard()
     }
 
+    // At a setting ("Mail/keep") or a section ("Writing"). It may be asked for in another window, and this
+    // one may be closed by then.
+    function openSetting(settingId: string) {
+        const [section, setting] = settingId.split("/")
+        window.show()
+        window.raise()
+        window.requestActivate()
+        window.openSettings()
+        settingsPopup.showSetting(section, setting ?? "")
+    }
+
+    // The core's objects of a draft, which live as long as `owner`.
+    function partsOf(draftId: string, owner: QtObject): ComposeParts {
+        return draftParts.createObject(owner, { draftId: draftId }) as ComposeParts
+    }
+
+    // A reply written in the reading pane is kept first; then the core says that this may close.
+    onClosing: (close) => {
+        if (!window.released && !window.compose.leave())
+            close.accepted = false
+    }
+
     onShownScreenChanged: {
-        if (window.shownScreen === "accounts") {
-            openSettings()
-        } else {
+        if (window.shownScreen !== "accounts") {
             settingsPopup.close()
-            if (window.shownScreen === "first-start")
-                Qt.callLater(firstStartCard.focusFirstAction)
+            signInPopup.close()
         }
+        if (window.shownScreen === "first-start")
+            Qt.callLater(firstStartCard.focusFirstAction)
     }
     Component.onCompleted: {
-        if (window.shownScreen === "accounts")
-            Qt.callLater(openSettings)
-        else if (window.shownScreen === "first-start")
+        if (window.shownScreen === "first-start")
             Qt.callLater(firstStartCard.focusFirstAction)
     }
 
     Connections {
         target: Session
 
+        // Everything that is written is kept as it is now, and nothing is asked.
         function onQuitRequested() {
+            writingWindows.closeForQuit()
+            messageWindows.settleReplies()
+            if (window.mainScreen)
+                window.mainScreen.settleReply()
+            window.released = true
             window.close()
         }
     }
 
-    // A sign-in that ended with an account shows it: in Settings → Accounts until M2.
+    Connections {
+        target: window.compose
+
+        function onLeft() {
+            window.released = true
+            window.close()
+        }
+    }
+
+    Component {
+        id: draftParts
+
+        ComposeParts {
+            id: set
+
+            required property string draftId
+
+            draft: Draft { draftId: set.draftId }
+            to: Recipients { draftId: set.draftId; field: "to" }
+            cc: Recipients { draftId: set.draftId; field: "cc" }
+            bcc: Recipients { draftId: set.draftId; field: "bcc" }
+            suggestions: Suggestions { draftId: set.draftId }
+            files: DraftFiles { draftId: set.draftId }
+            notes: DraftNotes { draftId: set.draftId }
+        }
+    }
+
+    ComposeWindows {
+        id: writingWindows
+
+        compose: window.compose
+        partsOf: window.partsOf
+        onSignaturesRequested: window.openSetting("Writing")
+    }
+
+    MessageWindows {
+        id: messageWindows
+
+        messageWindows: window.messageWindows
+        commands: window.commands
+        tools: ({ actions: window.actions, folderPicker: window.folderPicker, categoryPicker: window.categoryPicker,
+                  timeChoices: window.timeChoices, commandPalette: window.commandPalette,
+                  shortcuts: window.shortcuts })
+        compose: window.compose
+        partsOf: window.partsOf
+        htmlView: Component { MailBodyView {} }
+        onSignaturesRequested: window.openSetting("Writing")
+    }
+
+    Connections {
+        target: window.notices
+
+        function onRepliesPageRequested() {
+            window.openSetting("Automatic replies")
+        }
+    }
+
+    // A sign-in that ended with an account shows it: in Settings → Accounts when it was started
+    // there, and an account added from the folder pane by opening its Inbox.
     Connections {
         target: window.signIn
 
         function onFinished(accountId: string) {
             if (accountId.length === 0 || window.shownScreen !== "accounts")
                 return
-            window.openSettings()
-            settingsPopup.showAccount(accountId)
+            if (settingsPopup.visible)
+                settingsPopup.showAccount(accountId)
+            else if (signInPopup.visible && signInPopup.newAccount)
+                window.folders.showAccount(accountId)
         }
-    }
-
-    Shortcut {
-        sequence: "Ctrl+,"
-        enabled: window.shownScreen === "accounts" && !settingsPopup.visible
-        onActivated: window.openSettings()
     }
 
     Rectangle {
@@ -129,37 +247,19 @@ T.ApplicationWindow {
             anchors.top: parent.top
             anchors.margins: window.frameWidth
             height: Theme.headerHeight
+            visible: window.shownScreen !== "accounts"
 
-            // Empty header space: dragging moves the window, a double click maximises or
-            // restores. The drag starts only after the system's drag distance, so taps and
-            // double clicks still arrive.
-            Item {
-                id: dragArea
-
-                objectName: "dragArea"
+            WindowDragArea {
                 anchors.fill: parent
-
-                DragHandler {
-                    id: moveHandler
-
-                    target: null
-                    onActiveChanged: if (active) window.startSystemMove()
-                }
-
-                TapHandler {
-                    id: titleTapHandler
-
-                    objectName: "titleTapHandler"
-                    acceptedButtons: Qt.LeftButton
-                    gesturePolicy: TapHandler.DragThreshold
-                    onDoubleTapped: window.toggleMaximized()
-                }
+                hostWindow: window
+                onDoubleTapped: windowButtons.toggleMaximized()
             }
 
             Label {
                 id: headerTitle
 
                 objectName: "headerTitle"
+                visible: Session.ownTitleBar
                 anchors.centerIn: parent
                 width: Theme.headerTitleWidth
                 horizontalAlignment: Text.AlignHCenter
@@ -180,45 +280,73 @@ T.ApplicationWindow {
                 anchors.bottom: parent.bottom
                 width: Theme.windowButtonsZone
 
-                Row {
+                WindowButtons {
                     id: windowButtons
 
+                    visible: Session.ownTitleBar
                     anchors.right: parent.right
                     anchors.rightMargin: Theme.space6
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: Theme.space2
-
-                    IconButton {
-                        id: minimiseButton
-
-                        objectName: "minimiseButton"
-                        text: "Minimise"
-                        iconName: "window-minimize"
-                        iconSize: Theme.iconSm
-                        onClicked: window.showMinimized()
-                    }
-
-                    IconButton {
-                        id: maximiseButton
-
-                        objectName: "maximiseButton"
-                        text: window.visibility === Window.Maximized ? "Restore" : "Maximise"
-                        iconName: window.visibility === Window.Maximized ? "window-restore"
-                                                                         : "window-maximize"
-                        iconSize: Theme.iconSm
-                        onClicked: window.toggleMaximized()
-                    }
-
-                    IconButton {
-                        id: closeButton
-
-                        objectName: "closeButton"
-                        text: "Close"
-                        iconName: "window-close"
-                        iconSize: Theme.iconSm
-                        onClicked: window.close()
-                    }
+                    hostWindow: window
                 }
+            }
+        }
+    }
+
+    // --- The main screen (DESIGN §3.1), inside the frame line ----------------------------------
+    // Loaded with the first account and gone with the last one: while nobody is signed in there
+    // is nothing to show in it.
+    Loader {
+        id: mainScreenLoader
+
+        objectName: "mainScreenLoader"
+        anchors.fill: parent
+        anchors.margins: window.frameWidth
+        focus: true
+        active: window.shownScreen === "accounts"
+        onLoaded: Qt.callLater(() => {
+            if (window.mainScreen && window.mainScreenListens)
+                window.mainScreen.focusStart()
+        })
+
+        sourceComponent: MainScreen {
+            hostWindow: window
+            folders: window.folders
+            messages: window.messages
+            reading: window.reading
+            status: window.mailStatus
+            commands: window.commands
+            mainView: window.mainView
+            signIn: window.signIn
+            agenda: window.agenda
+            agendaDetails: window.agendaDetails
+            nextMeeting: window.nextMeeting
+            search: window.search
+            searchDates: window.searchDates
+            actions: window.actions
+            folderPicker: window.folderPicker
+            categoryPicker: window.categoryPicker
+            timeChoices: window.timeChoices
+            commandPalette: window.commandPalette
+            shortcuts: window.shortcuts
+            compose: window.compose
+            outbox: window.outbox
+            partsOf: window.partsOf
+            notices: window.notices
+            commandsElsewhere: messageWindows.front.length > 0
+            toastHost: toastLayer
+            onMailLinkHelpRequested: mailLinkDialog.openFromKeyboard()
+            listening: window.mainScreenListens
+            onSettingsRequested: window.openSettings()
+            onSettingRequested: (settingId) => window.openSetting(settingId)
+            onAccountSettingsRequested: (accountId) => {
+                window.openSettings()
+                settingsPopup.showAccount(accountId)
+            }
+            onSignInRequested: (newAccount) => {
+                signInPopup.newAccount = newAccount
+                signInPopup.title = newAccount ? "Add an account" : "Sign in again"
+                signInPopup.openFromKeyboard()
             }
         }
     }
@@ -237,10 +365,23 @@ T.ApplicationWindow {
         SignInCard {
             id: firstStartCard
 
-            anchors.centerIn: parent
+            anchors.horizontalCenter: parent.horizontalCenter
+            // With the line under it, the two are centred together.
+            y: Math.round((parent.height - height - (waitingLine.visible ? waitingLine.height + Theme.space16 : 0)) / 2)
             width: Theme.signInCardWidth
             signIn: window.signIn
             framed: true
+        }
+
+        MailLinkWaiting {
+            id: waitingLine
+
+            objectName: "mailLinkWaiting"
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: firstStartCard.bottom
+            anchors.topMargin: Theme.space16
+            width: firstStartCard.width
+            text: window.notices.waitingText
         }
     }
 
@@ -251,15 +392,47 @@ T.ApplicationWindow {
         settings: window.settings
         accounts: window.accounts
         signIn: window.signIn
+        notifications: window.notifications
+        writing: window.writing
+        preferences: window.preferences
+        senders: window.pictureSenders
+        replies: window.replies
+        shortcuts: window.shortcuts
+        about: window.about
+        licences: window.licences
+        onMailLinkHelpRequested: mailLinkDialog.openFromKeyboard()
+        onPaletteRequested: {
+            settingsPopup.close()
+            window.commands.run("command-palette")
+        }
+    }
+
+    // --- How links to addresses open here (DESIGN §3.23) --------------------------------------
+    MailLinkDialog {
+        id: mailLinkDialog
+
+        objectName: "mailLinkHelp"
+        notices: window.notices
+    }
+
+    // --- The sign-in card over the main screen, for the folder pane's Add an account and Sign in ---
+    SignInDialog {
+        id: signInPopup
+
+        // A new account, or one that signs in again.
+        property bool newAccount: false
+
+        signIn: window.signIn
     }
 
     // --- The toast (DESIGN §3.8) -------------------------------------------------------------
     ToastHost {
-        id: toastHost
+        id: toastLayer
 
         objectName: "toastHost"
         anchors.fill: parent
         toasts: window.toasts
+        inPaneCycle: window.mainScreenListens
     }
 
     // --- Resize band (inside the frame; see docs/DESIGN.md §3.1) -------------------------------

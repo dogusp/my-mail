@@ -117,9 +117,7 @@ async fn nothing_to_do_asks_nothing() {
 async fn each_message_has_its_own_outcome() {
     let server = MockServer::start().await;
     answer_batches(&server, |part| match part["url"].as_str().unwrap() {
-        "/me/messages/gone/move" | "/me/messages/gone2/permanentDelete" => {
-            (404, value!({}), refusal("ErrorItemNotFound"))
-        }
+        "/me/messages/gone/move" => (404, value!({}), refusal("ErrorItemNotFound")),
         "/me/messages/theirs/move" => (403, value!({}), refusal("ErrorAccessDenied")),
         "/me/messages/copied/copy" => (201, value!({}), value!({"id": "the-copy"})),
         _ => (201, value!({}), value!({"id": "x"})),
@@ -134,7 +132,6 @@ async fn each_message_has_its_own_outcome() {
                 id("nameless"),
                 MessageAction::SetCategories(vec![" ".into()]),
             ),
-            (id("gone2"), MessageAction::DeleteForever),
             (id("theirs"), MessageAction::archive()),
             (id("copied"), MessageAction::Copy(archive.into())),
             (id("spam"), MessageAction::junk()),
@@ -159,14 +156,13 @@ async fn each_message_has_its_own_outcome() {
             "Done",
             "NotFound",
             "Other",
-            "Done",
             "AccessDenied",
             "copy the-copy",
             "Done"
         ]
     );
     // The unusable one was not sent.
-    assert_eq!(batches(&server).await[0].len(), 6);
+    assert_eq!(batches(&server).await[0].len(), 5);
 }
 
 #[tokio::test]
@@ -639,11 +635,11 @@ async fn nothing_follows_an_action_that_failed_on_its_message() {
         let report = client(&server)
             .act(&[
                 (id("a"), copy()),
-                (id("a"), MessageAction::DeleteForever),
+                (id("a"), MessageAction::delete()),
                 (id("b"), MessageAction::SetCategories(vec![String::new()])),
-                (id("b"), MessageAction::DeleteForever),
+                (id("b"), MessageAction::delete()),
                 (id("c"), MessageAction::SetRead(true)),
-                (id("c"), MessageAction::DeleteForever),
+                (id("c"), MessageAction::delete()),
             ])
             .await;
         let ActionOutcome::Failed(error) = &report.outcomes[0] else {
@@ -665,7 +661,7 @@ async fn nothing_follows_an_action_that_failed_on_its_message() {
             [
                 "/me/messages/a/copy",
                 "/me/messages/c",
-                "/me/messages/c/permanentDelete"
+                "/me/messages/c/move"
             ]
         );
         assert!(matches!(report.outcomes[1], ActionOutcome::Skipped));

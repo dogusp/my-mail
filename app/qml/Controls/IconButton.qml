@@ -13,6 +13,10 @@ T.Button {
     property string iconName
     // The glyph's size: Theme.icon, or Theme.iconSm for window buttons.
     property int iconSize: Theme.icon
+    // The glyph's colour, and under the pointer or the focus; an icon that shows a state (a flag
+    // that is set) keeps its own.
+    property color idleColor: Theme.muted
+    property color activeColor: Theme.text
     // The keyboard shortcut for this action, e.g. "Ctrl+B"; empty when it has none.
     property string shortcut
 
@@ -39,8 +43,8 @@ T.Button {
             glyph: control.iconName
             size: control.iconSize
             color: !control.enabled ? Theme.faint
-                 : control.hovered || control.down || control.visualFocus ? Theme.text
-                 : Theme.muted
+                 : control.hovered || control.down || control.visualFocus ? control.activeColor
+                 : control.idleColor
         }
     }
 

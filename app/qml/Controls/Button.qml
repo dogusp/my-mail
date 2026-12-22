@@ -25,6 +25,12 @@ T.Button {
 
     property int variant: Button.Secondary
     property int size: Button.Regular
+    // A 16 px icon before the words ("New mail"); empty for none.
+    property string iconName
+    // What it does cannot be undone: a secondary button with `negative` words (DESIGN §3.12).
+    property bool destructive: false
+    // The action's keys, for screen readers; empty when it has none.
+    property string shortcut
 
     readonly property bool primary: variant === Button.Primary
     // A primary button under the pointer changes its fill to `accentHover` (DESIGN §2.1).
@@ -80,14 +86,31 @@ T.Button {
                : size === Button.Compact ? Theme.buttonCompactWeight
                : Theme.weightMedium
 
+    readonly property color inkColor: !enabled ? Theme.faint : primary ? Theme.accentOn
+                                    : destructive ? (hovered || down ? Theme.negativeHover : Theme.negative) : Theme.text
+
     contentItem: Text {
+        id: label
+
         text: control.text
         textFormat: Text.PlainText
         font: control.font
-        color: !control.enabled ? Theme.faint : control.primary ? Theme.accentOn : Theme.text
+        color: control.inkColor
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
+        // The icon and the words are centred together.
+        leftPadding: icon.visible ? icon.width + Theme.space8 : 0
+
+        Icon {
+            id: icon
+
+            objectName: "icon"
+            anchors.verticalCenter: parent.verticalCenter
+            x: Math.round((label.width + label.leftPadding - label.contentWidth) / 2) - label.leftPadding
+            glyph: control.iconName
+            color: control.inkColor
+        }
     }
 
     background: Rectangle {
@@ -126,6 +149,7 @@ T.Button {
 
     Accessible.role: Accessible.Button
     Accessible.name: text
+    Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
     Accessible.focusable: true
     Accessible.onPressAction: control.click()
 }

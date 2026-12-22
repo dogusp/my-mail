@@ -2,7 +2,7 @@
 
 use tokio::sync::mpsc;
 
-use crate::accounts::{AccountSummary, AccountsProblem, SignInState};
+use crate::accounts::{AccountSummary, AccountsProblem, RemovalFacts, SignInState};
 use crate::agenda::AgendaEvent;
 use crate::app::AppEvent;
 use crate::chooser::Chosen;
@@ -39,6 +39,9 @@ pub enum Event {
     /// Where the sign-in in progress is (`docs/DESIGN.md` §3.3, the states of the sign-in
     /// card).
     SignIn(SignInState),
+    /// What removing an account would lose
+    /// ([`Command::DescribeRemoval`](crate::Command::DescribeRemoval)), as it was when asked.
+    Removal(RemovalFacts),
     /// An account was removed: show the Undo toast ("Removed {name}"). Its removal is finished
     /// by [`Command::FinishRemovingAccount`](crate::Command::FinishRemovingAccount) or at quit.
     AccountRemoved(AccountSummary),
@@ -97,6 +100,7 @@ impl Event {
             Self::Appearance(_) => "Appearance",
             Self::Accounts(_) => "Accounts",
             Self::SignIn(_) => "SignIn",
+            Self::Removal(_) => "Removal",
             Self::AccountRemoved(_) => "AccountRemoved",
             Self::AccountMoved { .. } => "AccountMoved",
             Self::AccountsProblem(_) => "AccountsProblem",

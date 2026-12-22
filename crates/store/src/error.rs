@@ -230,6 +230,34 @@ impl StoreError {
         }
     }
 
+    /// The same path, to be named otherwise.
+    pub(crate) fn path_mut(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Self::RelativeDirectory { path }
+            | Self::ReadOnly { path, .. }
+            | Self::DiskFull { path, .. }
+            | Self::Corrupt { path, .. }
+            | Self::NotMyMail { path }
+            | Self::TooNew { path, .. }
+            | Self::Busy { path, .. }
+            | Self::InvalidRow { path, .. }
+            | Self::Io { path, .. }
+            | Self::NotOwned { path }
+            | Self::SymbolicLink { path }
+            | Self::Sqlite { path, .. } => Some(path),
+            Self::NoDataDirectory
+            | Self::AlreadyAdded { .. }
+            | Self::NotFound { .. }
+            | Self::OrderMismatch
+            | Self::FolderNotFound { .. }
+            | Self::WindowTooLarge { .. }
+            | Self::RowKeyMismatch { .. }
+            | Self::Thread(_)
+            | Self::Closed
+            | Self::Interrupted => None,
+        }
+    }
+
     /// Whether the way out is to move the database file aside and start with a new one: the file
     /// is damaged, not a database, or another program's. my-mail never does that by itself; the
     /// interface offers it. A database from a newer my-mail is not one of these: the newer

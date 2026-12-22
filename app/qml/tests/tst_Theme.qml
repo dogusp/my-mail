@@ -142,7 +142,7 @@ TestCase {
         compare(Theme.messageRowPadding, 10)
         compare(Theme.messageRowLines, 3)
         compare(Theme.messageRowAvatar, Theme.avatarSm)
-        compare(Theme.unreadDotColumn, 0)
+        compare(Theme.messageRowShortHeight, 59)
         compare(Theme.folderRowHeight, 30)
         compare(Theme.groupHeaderHeight, 28)
         Session.compactDensity = true
@@ -151,9 +151,9 @@ TestCase {
         compare(Theme.messageRowPadding, 6)
         compare(Theme.messageRowLines, 2)
         compare(Theme.messageRowAvatar, 0)
-        compare(Theme.unreadDotColumn, 12)
+        compare(Theme.messageRowShortHeight, 50)
         compare(Theme.folderRowHeight, 26)
-        compare(Theme.groupHeaderHeight, 24)
+        compare(Theme.groupHeaderHeight, 28)
     }
 
     // Text size scales type, lines, controls and rows: sizes rounded to whole pixels, line heights

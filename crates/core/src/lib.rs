@@ -62,13 +62,14 @@ mod signals;
 mod status;
 mod storage;
 pub mod times;
+mod words;
 pub mod writing;
 
 pub use accent::{AccentColour, AccentTokens, Rgb};
 pub use accounts::{
     AccountAction, AccountSummary, AccountsConfig, AccountsError, AccountsProblem, Bus,
-    LocalProblem, ParentWindow, RegistrationProblems, SignInFailure, SignInState, SignInTarget,
-    check_registration, initials,
+    LocalProblem, ParentWindow, RegistrationProblems, RemovalFacts, SignInFailure, SignInState,
+    SignInTarget, check_registration, initials,
 };
 pub use agenda::{
     AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Card,
@@ -76,7 +77,7 @@ pub use agenda::{
     MeetingService, MonthDay, Participant, Place, RepeatPattern, Repeats, Trouble, Upcoming,
 };
 pub use app::{
-    AppCommand, AppConfig, AppEvent, Started, Stopped, TaughtKey, crash_file,
+    AppCommand, AppConfig, AppEvent, AppPage, Started, Stopped, TaughtKey, crash_file,
     default_state_directory,
 };
 pub use appearance::{
@@ -120,7 +121,7 @@ pub use search::{
 pub use settings::{
     AccentPreference, AfterRemoving, Density, KeepOffline, MarkRead, MotionPreference,
     NotificationContent, ParseThemePreferenceError, SettingChange, Settings, TEXT_SIZE_STEP,
-    TEXT_SIZES, ThemePreference, default_settings_directory,
+    TEXT_SIZES, ThemePreference, WindowSize, default_settings_directory,
 };
 pub use status::{Phase, Status};
 pub use storage::{StorageCommand, StorageEvent};
@@ -135,8 +136,8 @@ pub use my_mail_model::{
     AccountId, AccountKind, ActionKind, CategoryColour, CategoryName, Classification,
     ConversationId, ConversationKey, ConversationSummary, CountShown, Day, FailureReason,
     FlagChange, FlagDates, FlagStatus, FolderId, FolderName, FolderRole, Grouping, Importance,
-    ListFilter, ListScope, ListView, MailAction, Mailbox, MessageId, MessageSummary, ServerId,
-    SortBy, StepId, Subject, Timestamp, is_bidi_control,
+    ListFilter, ListScope, ListView, MailAction, Mailbox, MessageId, MessageSummary, SafeFileName,
+    ServerId, SortBy, StepId, Subject, Timestamp, is_bidi_control,
 };
 pub use my_mail_pictures::Picture;
 pub use my_mail_sanitize::{Link, RemoteContent, Sanitized};
@@ -150,6 +151,10 @@ pub use my_mail_store::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, SearchOrder,
 };
 pub use my_mail_sync::{Activity, Backoff, FirstLoad, ProblemKind, SyncConfig, SyncStatus};
+pub use words::{
+    CATEGORY_COLOURS, category_colour, category_colour_id, drag_text, drop_text, message_count,
+    question_words,
+};
 
 /// The version of my-mail, shared by every crate of the workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -21,6 +21,9 @@ fn main() {
     .qt_module("QuickControls2")
     // The engine policy's network access manager.
     .qt_module("Network")
+    // The view of a message's HTML.
+    .qt_module("WebEngineCore")
+    .qt_module("WebEngineQuick")
     .files(BRIDGE_FILES.iter().copied())
     .cpp_files(SHIM_FILES.iter().copied())
     .qrc_resources(RESOURCES.iter().copied())

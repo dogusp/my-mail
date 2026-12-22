@@ -23,10 +23,23 @@ pub(crate) enum Invocation {
 }
 
 /// How to run the application.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Options {
-    /// The colour theme: from `--theme`, else from `MY_MAIL_THEME`, else follow the system.
-    pub theme: ThemePreference,
+    /// The colour theme: from `--theme`, else from `MY_MAIL_THEME`, else as the settings say.
+    pub theme: Option<ThemePreference>,
+    /// A `mailto:` link to write to, as the desktop hands it over (`Exec=my-mail %u`). It is as it
+    /// came: the core reads it.
+    pub link: Option<String>,
+}
+
+impl fmt::Debug for Options {
+    /// Without the link, which has an address and a text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("theme", &self.theme)
+            .field("has_link", &self.link.is_some())
+            .finish()
+    }
 }
 
 /// The command line could not be understood.
@@ -60,12 +73,13 @@ impl std::error::Error for CliError {}
 /// The text `--help` prints.
 pub(crate) fn usage() -> String {
     format!(
-        "Usage: my-mail [OPTIONS]\n\
+        "Usage: my-mail [OPTIONS] [MAILTO-LINK]\n\
          \n\
-         A mail client for Microsoft 365 and Outlook.com.\n\
+         A mail client for Microsoft 365 and Outlook.com. With a mailto: link it writes a\n\
+         message to its address.\n\
          \n\
          Options:\n\
-         \x20 --theme <system|light|dark>  Colour theme (default: follow the system)\n\
+         \x20 --theme <system|light|dark>  Colour theme (default: as in the settings)\n\
          \x20 -h, --help                   Print this help and exit\n\
          \x20 -V, --version                Print the version and exit\n\
          \n\
@@ -91,6 +105,7 @@ pub(crate) fn parse(
     let mut theme_arg: Option<String> = None;
     let mut help = false;
     let mut version = false;
+    let mut link: Option<String> = None;
     // The first malformed option. It is reported only after the whole line was read, so that
     // `--help` and `--version` still win.
     let mut malformed: Option<CliError> = None;
@@ -123,6 +138,9 @@ pub(crate) fn parse(
             _ => {
                 if let Some(value) = text.strip_prefix("--theme=") {
                     theme_arg = Some(value.to_owned());
+                } else if is_mail_link(text) {
+                    // The desktop gives one (`%u`); of several, the first.
+                    link.get_or_insert_with(|| text.to_owned());
                 }
             }
         }
@@ -139,20 +157,26 @@ pub(crate) fn parse(
     }
 
     let theme = match (theme_arg, theme_env) {
-        (Some(value), _) => parse_theme(&value, "--theme")?,
+        (Some(value), _) => Some(parse_theme(&value, "--theme")?),
         (None, Some(value)) => {
             let value = value
                 .into_string()
                 .map_err(|_| CliError::NotUnicode(THEME_ENV))?;
             if value.trim().is_empty() {
-                ThemePreference::default()
+                None
             } else {
-                parse_theme(&value, THEME_ENV)?
+                Some(parse_theme(&value, THEME_ENV)?)
             }
         }
-        (None, None) => ThemePreference::default(),
+        (None, None) => None,
     };
-    Ok(Invocation::Run(Options { theme }))
+    Ok(Invocation::Run(Options { theme, link }))
+}
+
+/// Whether `text` is a `mailto:` link; a scheme's case does not matter (RFC 3986 §3.1).
+fn is_mail_link(text: &str) -> bool {
+    text.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
 }
 
 fn parse_theme(value: &str, source: &'static str) -> Result<ThemePreference, CliError> {
@@ -171,13 +195,44 @@ mod tests {
         list.iter().map(OsString::from).collect()
     }
 
-    fn run(theme: ThemePreference) -> Invocation {
-        Invocation::Run(Options { theme })
+    fn run(theme: impl Into<Option<ThemePreference>>) -> Invocation {
+        Invocation::Run(Options {
+            theme: theme.into(),
+            link: None,
+        })
     }
 
     #[test]
-    fn no_arguments_follow_the_system() {
-        assert_eq!(parse(args(&[]), None), Ok(run(ThemePreference::System)));
+    fn a_mail_link_is_taken_as_it_is_and_only_the_first() {
+        let line = [
+            "-platform",
+            "wayland",
+            "MailTo:a@example.com?subject=x",
+            "mailto:b",
+        ];
+        let Ok(Invocation::Run(options)) = parse(args(&line), None) else {
+            panic!("not understood");
+        };
+        assert_eq!(
+            options.link.as_deref(),
+            Some("MailTo:a@example.com?subject=x")
+        );
+        assert_eq!(options.theme, None);
+        let shown = format!("{options:?}");
+        assert!(!shown.contains("example"), "{shown}");
+        for other in [
+            "mailt",
+            "https://example.com/",
+            "é€mailto:",
+            "file:///mailto:",
+        ] {
+            assert_eq!(parse(args(&[other]), None), Ok(run(None)), "{other}");
+        }
+    }
+
+    #[test]
+    fn no_arguments_follow_the_settings() {
+        assert_eq!(parse(args(&[]), None), Ok(run(None)));
     }
 
     #[test]
@@ -222,14 +277,8 @@ mod tests {
 
     #[test]
     fn an_empty_environment_value_means_unset() {
-        assert_eq!(
-            parse(args(&[]), Some(String::new().into())),
-            Ok(run(ThemePreference::System))
-        );
-        assert_eq!(
-            parse(args(&[]), Some("  ".into())),
-            Ok(run(ThemePreference::System))
-        );
+        assert_eq!(parse(args(&[]), Some(String::new().into())), Ok(run(None)));
+        assert_eq!(parse(args(&[]), Some("  ".into())), Ok(run(None)));
     }
 
     #[test]
@@ -325,7 +374,8 @@ mod tests {
     fn qt_arguments_and_non_unicode_arguments_are_left_alone() {
         let mut list = args(&["-platform", "wayland", "-qwindowgeometry", "800x600"]);
         list.push(OsString::from_vec(vec![0xff, 0xfe]));
-        assert_eq!(parse(list, None), Ok(run(ThemePreference::System)));
+        // Nothing was said about the theme: it is as in the settings.
+        assert_eq!(parse(list, None), Ok(Invocation::Run(Options::default())));
     }
 
     #[test]
@@ -458,7 +508,7 @@ mod tests {
     #[test]
     fn usage_is_plain_text_that_fits_a_terminal() {
         let text = usage();
-        assert!(text.starts_with("Usage: my-mail [OPTIONS]\n"));
+        assert!(text.starts_with("Usage: my-mail [OPTIONS] [MAILTO-LINK]\n"));
         assert!(text.ends_with('\n'));
         for line in text.lines() {
             assert!(line.len() <= 80, "too wide: {line:?}");
@@ -476,6 +526,7 @@ mod tests {
         use proptest::prelude::*;
 
         use super::super::*;
+        use super::run;
 
         /// Arguments as they reach a program: any bytes, our options, Qt's, and near misses.
         fn argument() -> impl Strategy<Value = OsString> {
@@ -561,7 +612,7 @@ mod tests {
             ) {
                 let mut with_theme: Vec<OsString> = list.iter().map(OsString::from).collect();
                 with_theme.insert(0, OsString::from(format!("--theme={theme}")));
-                prop_assert_eq!(parse(with_theme, None), Ok(Invocation::Run(Options { theme })));
+                prop_assert_eq!(parse(with_theme, None), Ok(run(theme)));
                 let alone: Vec<OsString> = list.iter().map(OsString::from).collect();
                 prop_assert_eq!(parse(alone, None), Ok(Invocation::Run(Options::default())));
             }
@@ -585,7 +636,7 @@ mod tests {
                 let last = themes.last().map(|(theme, _)| *theme).unwrap_or_default();
                 prop_assert_eq!(
                     parse(list, env.map(OsString::from)),
-                    Ok(Invocation::Run(Options { theme: last }))
+                    Ok(run(last))
                 );
             }
         }

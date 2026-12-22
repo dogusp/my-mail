@@ -183,10 +183,16 @@ pub fn plus_months(day: Day, months: i32) -> Day {
         .unwrap_or(day)
 }
 
-/// Reads a time of day as people type it: "8", "08", "0800", "8:00", "8.30".
+/// Reads a time of day as people type it: "8", "08", "0800", "8:00", "8.30", "8 PM", "8:30pm".
 #[must_use]
 pub fn parse_time(text: &str) -> Option<(u8, u8)> {
-    let text = text.trim();
+    let text = text.trim().to_ascii_lowercase();
+    let half = |half: &str| text.strip_suffix(half).map(str::trim_end);
+    let (text, afternoon) = match (half("am"), half("pm")) {
+        (Some(text), _) => (text, Some(false)),
+        (_, Some(text)) => (text, Some(true)),
+        _ => (&*text, None),
+    };
     let (hour, minute) = match text.split_once([':', '.']) {
         Some((hour, minute)) if minute.len() == 2 => (hour, minute),
         Some(_) => return None,
@@ -199,6 +205,11 @@ pub fn parse_time(text: &str) -> Option<(u8, u8)> {
             .flatten()
     };
     let (hour, minute) = (number(hour)?, number(minute)?);
+    let hour = match afternoon {
+        None => hour,
+        Some(afternoon) if (1..=12).contains(&hour) => hour % 12 + if afternoon { 12 } else { 0 },
+        Some(_) => return None,
+    };
     (hour < 24 && minute < 60).then_some((hour, minute))
 }
 
@@ -343,11 +354,17 @@ mod tests {
             ("8.30", (8, 30)),
             ("23:59", (23, 59)),
             ("0", (0, 0)),
+            ("8 PM", (20, 0)),
+            ("8:30pm", (20, 30)),
+            ("12 am", (0, 0)),
+            ("12pm", (12, 0)),
+            ("11.59 AM", (11, 59)),
         ] {
             assert_eq!(parse_time(text), Some(time), "{text}");
         }
         for text in [
             "", "24", "8:60", "8:5", "8:", ":30", "abc", "08000", "+8", "8:0é", "é00", "1:2:3",
+            "13 pm", "0 am", "pm", "8 p",
         ] {
             assert_eq!(parse_time(text), None, "{text}");
         }

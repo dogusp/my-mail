@@ -130,9 +130,12 @@ fn registration_columns(registration: AppRegistration) -> (Option<String>, Optio
     }
 }
 
-/// Runs `write` with `synchronous = FULL` on the connection, then goes back to `NORMAL`.
+/// Runs `write` with `synchronous = FULL` on the connection, then goes back to `NORMAL`: for what
+/// nobody else can say again after a power cut. A `FULL` commit also flushes every commit before it.
 ///
-/// The writes that decide whether an account exists or is being removed (adding it, marking or
+/// What the user did (a message moved, a time to snooze to) is only here until the server has it, and
+/// what is about to be sent is noted before, so that after a power cut it is asked about and not
+/// sent blindly. The writes that decide whether an account exists or is being removed (adding it, marking or
 /// unmarking its removal, deleting it) go together with a keyring write outside the database. In
 /// WAL mode with `NORMAL`, a power cut may undo the last commits, which would separate the two: an
 /// account confirmed after its refresh token was saved could come back hidden, or a removal could
@@ -158,7 +161,7 @@ pub(crate) fn durably<T>(
 #[cfg(test)]
 thread_local! {
     /// The `synchronous` setting the last durable write on this thread ran with.
-    static SYNCHRONOUS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    pub(crate) static SYNCHRONOUS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

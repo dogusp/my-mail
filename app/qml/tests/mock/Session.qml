@@ -1,6 +1,6 @@
 pragma Singleton
 
-import QtQml
+import QtQuick
 
 // A stand-in for the Rust `Session` object (app/src/bridge/session.rs) in the QML tests, which
 // run in Qt's qmltestrunner without the application's Rust code. It has exactly the real
@@ -20,7 +20,13 @@ QtObject {
     property bool reduceMotion: false
     property bool compositing: true
     property bool compactDensity: false
+    property bool ownTitleBar: true
     property real textScale: 1.0
+    // The default accent, blue.
+    property color accent: dark ? "#62a9ef" : "#005db9"
+    property color accentOn: dark ? "#0d0f12" : "#ffffff"
+    property color accentHover: dark ? "#89bef3" : "#004990"
+    property color selection: dark ? "#203f5f" : "#bfd2e6"
 
     signal quitRequested()
 
@@ -46,5 +52,10 @@ QtObject {
         compactDensity = false
         focusReports = []
         textScale = 1.0
+        ownTitleBar = true
+        accent = Qt.binding(() => dark ? "#62a9ef" : "#005db9")
+        accentOn = Qt.binding(() => dark ? "#0d0f12" : "#ffffff")
+        accentHover = Qt.binding(() => dark ? "#89bef3" : "#004990")
+        selection = Qt.binding(() => dark ? "#203f5f" : "#bfd2e6")
     }
 }

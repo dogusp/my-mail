@@ -1,0 +1,270 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import MyMail
+
+// One row of the folder pane (DESIGN §3.1): a favourite, an account's heading, one of its folders,
+// or the three placeholder bars of an account whose folders are not here yet. The core decides
+// the order, what is open, which count shows and in which weight, and writes the sentence screen
+// readers hear.
+Item {
+    id: row
+
+    required property int index
+    // "favourite", "account", "folder" or "loading".
+    required property string kind
+    required property string name
+    required property string provider
+    required property int depth
+    required property string count
+    required property bool countUnread
+    required property bool expandable
+    required property bool expanded
+    required property bool needsSignIn
+    required property bool current
+    required property string spokenName
+
+    property bool windowActive: true
+    // Whether the tree's keys are on this row, and whether that shows (the tree has the focus).
+    property bool cursor: false
+    property bool focusShown: false
+    // Its name is being typed: what stands in the field first, and what is wrong with the last try.
+    property bool naming: false
+    readonly property ActionsRename rename: field.item as ActionsRename
+    property string nameText
+    property string nameProblem
+    // Messages dragged over it would go here.
+    property bool dropMarked: false
+
+    signal pressed()
+    signal toggled()
+    signal menuRequested(var point)
+    signal signInRequested()
+    signal named(string name)
+    signal namingCancelled()
+
+    readonly property bool account: kind === "account"
+    readonly property bool loading: kind === "loading"
+    readonly property real gapAbove: account ? Theme.accountGap : 0
+    readonly property color inkColor: account || current ? Theme.text : Theme.textSoft
+    // Where the chevron, or the name of a row without one, starts.
+    readonly property real indent: kind === "folder"
+        ? (expandable ? Theme.folderChevronIndent : Theme.folderIndent) + depth * Theme.folderIndentStep
+        : Theme.space10
+    readonly property alias body: rowBody
+
+    implicitHeight: gapAbove + (loading ? bars.implicitHeight : Theme.folderRowHeight)
+                    + (rename ? Math.max(0, rename.implicitHeight - Theme.folderRowHeight) : 0)
+
+    Item {
+        id: rowBody
+
+        objectName: "folderBody"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        y: row.gapAbove
+        height: Theme.folderRowHeight
+        visible: !row.loading
+
+        SelectionFill {
+            objectName: "folderSelection"
+            anchors.fill: parent
+            visible: row.current
+            windowActive: row.windowActive
+        }
+
+        Rectangle {
+            objectName: "folderOverlay"
+            anchors.fill: parent
+            radius: Theme.radiusControl
+            color: press.pressed ? Theme.press : Theme.hover
+            visible: hover.hovered && !row.current
+        }
+
+        ActionsDropMark {
+            anchors.fill: parent
+            visible: row.dropMarked
+        }
+
+        Icon {
+            id: chevron
+
+            objectName: "folderChevron"
+            x: row.indent
+            anchors.verticalCenter: parent.verticalCenter
+            glyph: !row.expandable ? "" : row.expanded ? "chevron-down" : "chevron-right"
+            size: Theme.iconSm
+            color: row.inkColor
+        }
+
+        Icon {
+            id: warning
+
+            objectName: "folderWarning"
+            x: chevron.x + (chevron.visible ? chevron.width + Theme.space10 : 0)
+            anchors.verticalCenter: parent.verticalCenter
+            glyph: row.needsSignIn ? "warning" : ""
+            size: Theme.iconRow
+            color: Theme.warning
+        }
+
+        Text {
+            id: nameText
+
+            objectName: "folderName"
+            visible: !row.naming
+            anchors.left: parent.left
+            anchors.leftMargin: row.indent
+                                + (chevron.visible ? chevron.width + Theme.space10 : 0)
+                                + (warning.visible ? warning.width + Theme.space10 : 0)
+            anchors.right: trailing.left
+            anchors.rightMargin: trailing.width > 0 ? Theme.space10 : 0
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignLeft
+            text: row.name
+            textFormat: Text.PlainText
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.textBase
+            font.weight: row.account ? Theme.weightSemiBold : Theme.weightRegular
+            color: row.inkColor
+            elide: Text.ElideRight
+        }
+
+        Row {
+            id: trailing
+
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.space10
+            anchors.verticalCenter: parent.verticalCenter
+
+            Text {
+                objectName: "folderCount"
+                visible: text.length > 0
+                text: row.count
+                textFormat: Text.PlainText
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.textSm
+                font.weight: row.countUnread ? Theme.weightSemiBold : Theme.weightRegular
+                color: row.countUnread ? (row.current ? Theme.text : Theme.accent)
+                                       : (row.current ? Theme.textSoft : Theme.muted)
+            }
+
+            Text {
+                objectName: "folderProvider"
+                visible: text.length > 0
+                // The count takes its place on a collapsed account, and so does "Sign in again".
+                text: row.needsSignIn || row.count.length > 0 ? "" : row.provider
+                textFormat: Text.PlainText
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.textXs
+                color: Theme.muted
+            }
+
+            LinkButton {
+                id: signInLink
+
+                objectName: "folderSignIn"
+                visible: row.needsSignIn
+                small: true
+                strong: true
+                text: "Sign in again"
+                // A Tab stop only while the keys are on its row, so the tree stays one stop.
+                focusPolicy: row.cursor ? Qt.TabFocus : Qt.NoFocus
+                onClicked: row.signInRequested()
+            }
+        }
+
+        Loader {
+            id: field
+
+            width: parent.width
+            active: row.naming
+            sourceComponent: ActionsRename {
+                initialText: row.nameText
+                problem: row.nameProblem
+                nameStart: nameText.x
+                onAccepted: (name) => row.named(name)
+                onCancelled: row.namingCancelled()
+                Component.onCompleted: start()
+            }
+        }
+
+        FocusRing {
+            shown: row.focusShown && !row.naming
+            inside: true
+            targetRadius: Theme.radiusControl
+        }
+
+        HoverHandler {
+            id: hover
+        }
+
+        // One handler: a press on the chevron (24 px around it) opens or closes the row,
+        // anywhere else it opens the folder, or opens and closes an account.
+        TapHandler {
+            id: press
+
+            acceptedButtons: Qt.LeftButton
+            onTapped: (eventPoint) => {
+                const middle = chevron.x + chevron.width / 2
+                const onChevron = row.expandable
+                                  && Math.abs(eventPoint.position.x - middle) <= Theme.space24 / 2
+                if (row.account || onChevron)
+                    row.toggled()
+                else
+                    row.pressed()
+            }
+        }
+
+        TapHandler {
+            acceptedButtons: Qt.RightButton
+            onTapped: (eventPoint) => row.menuRequested(eventPoint.position)
+        }
+    }
+
+    Column {
+        id: bars
+
+        objectName: "folderPlaceholders"
+        visible: row.loading
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: Theme.folderIndent
+        spacing: Theme.space2
+
+        Repeater {
+            model: row.loading ? [Theme.placeholderFolderFirst, Theme.placeholderFolderSecond,
+                                  Theme.placeholderFolderThird] : []
+
+            Item {
+                id: bar
+
+                required property real modelData
+
+                width: bars.width
+                height: Theme.folderRowHeight
+
+                PlaceholderBar {
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: Theme.placeholderBar
+                    part: bar.modelData
+                    space: bar.width
+                }
+            }
+        }
+    }
+
+    Accessible.role: Accessible.TreeItem
+    Accessible.name: spokenName
+    Accessible.selectable: kind === "favourite" || kind === "folder"
+    Accessible.selected: current
+    Accessible.focusable: !loading
+    Accessible.focused: cursor && focusShown
+    Accessible.onPressAction: {
+        if (row.account)
+            row.toggled()
+        else if (!row.loading)
+            row.pressed()
+    }
+    Accessible.onToggleAction: if (expandable) toggled()
+}

@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::StoreError;
-use crate::contents::private_directory;
-use crate::files::FILE_MODE;
+use crate::contents::{is_directory, private_directory};
+use crate::files::{DataDirectory, FILE_MODE};
 
 /// The directory's name, next to the database.
 const DIRECTORY_NAME: &str = "drafts";
@@ -29,6 +29,7 @@ const CHUNK: usize = 256 * 1024;
 /// The files of drafts, below the directory of the database.
 #[derive(Debug, Clone)]
 pub(crate) struct DraftFiles {
+    data: DataDirectory,
     directory: PathBuf,
 }
 
@@ -94,12 +95,17 @@ pub enum CopyError {
 }
 
 impl DraftFiles {
-    /// The files beside the database at `database`. Nothing is created before the first copy.
-    pub(crate) fn beside(database: &Path) -> Self {
-        let data = database.parent().unwrap_or(Path::new("/"));
+    /// The files beside the database in `data`. Nothing is created before the first copy.
+    pub(crate) fn new(data: &DataDirectory) -> Self {
         Self {
             directory: data.join(DIRECTORY_NAME),
+            data: data.clone(),
         }
+    }
+
+    /// An error of the file at `path`, by the name the user knows.
+    fn failed(&self, path: &Path, error: io::Error) -> StoreError {
+        self.data.name(StoreError::from_io(path, error))
     }
 
     /// Copies `source`, at most `limit` bytes, and flushes it to the disk. `go_on` is asked between
@@ -111,7 +117,7 @@ impl DraftFiles {
         go_on: &dyn Fn() -> bool,
     ) -> Result<Copied, CopyError> {
         let (copied, mut file) = self.begin()?;
-        let failed = |error| CopyError::Store(StoreError::from_io(&copied.path, error));
+        let failed = |error| CopyError::Store(self.failed(&copied.path, error));
         let mut size = 0_u64;
         let mut piece = vec![0; CHUNK];
         loop {
@@ -135,7 +141,7 @@ impl DraftFiles {
 
     /// An empty file for a copy that comes piece by piece; [`DraftFiles::seal`] ends it.
     pub(crate) fn begin(&self) -> Result<(Copied, File), StoreError> {
-        private_directory(&self.directory)?;
+        private_directory(&self.directory).map_err(|error| self.data.name(error))?;
         let name = unique();
         let path = self.directory.join(&name);
         let file = OpenOptions::new()
@@ -143,7 +149,7 @@ impl DraftFiles {
             .create_new(true)
             .mode(FILE_MODE)
             .open(&path)
-            .map_err(|error| StoreError::from_io(&path, error))?;
+            .map_err(|error| self.failed(&path, error))?;
         let copied = Copied {
             path,
             name,
@@ -159,7 +165,7 @@ impl DraftFiles {
             .sync_all()
             .and_then(|()| File::open(&self.directory)?.sync_all())
             .and_then(|()| file.metadata())
-            .map_err(|error| StoreError::from_io(&copied.path, error))?
+            .map_err(|error| self.failed(&copied.path, error))?
             .len();
         copied.size = size;
         Ok(copied)
@@ -168,20 +174,22 @@ impl DraftFiles {
     /// Opens the copy named `name`.
     pub(crate) fn open(&self, name: &str) -> Result<File, StoreError> {
         let path = self.path_of(name)?;
+        self.is_there()?;
         OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
-            .map_err(|error| StoreError::from_io(&path, error))
+            .map_err(|error| self.failed(&path, error))
     }
 
     /// Removes these copies. One that is not there is removed already; one that stays is found by
     /// [`DraftFiles::sweep`].
     pub(crate) fn remove(&self, names: &[String]) {
         for name in names {
-            let removed = self.path_of(name).and_then(|path| {
-                fs::remove_file(&path).map_err(|error| StoreError::from_io(&path, error))
-            });
+            let removed = self
+                .is_there()
+                .and_then(|_| self.path_of(name))
+                .and_then(|path| fs::remove_file(&path).map_err(|error| self.failed(&path, error)));
             if let Err(error) = removed
                 && !matches!(&error, StoreError::Io { source, .. }
                     if source.kind() == io::ErrorKind::NotFound)
@@ -193,7 +201,10 @@ impl DraftFiles {
 
     /// Removes every copy that is not among `known`. Only at the start, before new ones are made.
     pub(crate) fn sweep(&self, known: &HashSet<String>) -> Result<(), StoreError> {
-        let failed = |error| StoreError::from_io(&self.directory, error);
+        if !self.is_there()? {
+            return Ok(());
+        }
+        let failed = |error| self.failed(&self.directory, error);
         let listing = match fs::read_dir(&self.directory) {
             Ok(listing) => listing,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -212,16 +223,22 @@ impl DraftFiles {
         Ok(())
     }
 
+    /// Whether the directory is there. One that is a link is refused: what lies behind it is not ours to
+    /// read or remove.
+    fn is_there(&self) -> Result<bool, StoreError> {
+        is_directory(&self.directory).map_err(|error| self.data.name(error))
+    }
+
     fn path_of(&self, name: &str) -> Result<PathBuf, StoreError> {
         if is_name(name) {
             Ok(self.directory.join(name))
         } else {
             // Written by hand: it could lead anywhere.
-            Err(StoreError::InvalidRow {
+            Err(self.data.name(StoreError::InvalidRow {
                 path: self.directory.clone(),
                 table: "draft_files",
                 column: "stored",
-            })
+            }))
         }
     }
 }
@@ -253,7 +270,7 @@ mod tests {
 
     fn files() -> (tempfile::TempDir, DraftFiles) {
         let root = tempfile::tempdir().unwrap();
-        let files = DraftFiles::beside(&root.path().join("mail.db"));
+        let files = DraftFiles::new(&DataDirectory::resolve(root.path()).unwrap());
         (root, files)
     }
 
@@ -305,6 +322,22 @@ mod tests {
         unused.release();
         drop(unused);
         assert_eq!(count(&files), 0);
+    }
+
+    #[test]
+    fn nothing_behind_a_linked_directory_is_touched() {
+        let (root, files) = files();
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let name = "file-20261222-1";
+        fs::write(elsewhere.join(name), "the user's").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &files.directory).unwrap();
+        let refused = |error: StoreError| matches!(error, StoreError::SymbolicLink { .. });
+        assert!(refused(files.sweep(&HashSet::new()).unwrap_err()));
+        assert!(refused(files.open(name).unwrap_err()));
+        assert!(refused(files.begin().unwrap_err()));
+        files.remove(&[name.to_owned()]);
+        assert!(elsewhere.join(name).exists());
     }
 
     #[test]

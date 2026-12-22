@@ -11,6 +11,7 @@ use my_mail_model::{AccountId, FolderId, FolderRole};
 
 use crate::commands::{self, COMMANDS, CommandId, On, Situation, Unavailable, availability, label};
 use crate::mail::AccountFolders;
+use crate::settings::ThemePreference;
 
 /// A setting, or a page of them, that can be gone to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +221,21 @@ pub enum Target {
     Setting(String),
     /// Searches the mail for what was typed: offered when nothing matches.
     SearchMail,
+}
+
+/// What is so now, beside the commands that change it: "now: System" for the three themes.
+#[must_use]
+pub fn now(target: &Target, theme: ThemePreference) -> Option<&'static str> {
+    let Target::Command(CommandId::SystemTheme | CommandId::LightTheme | CommandId::DarkTheme) =
+        target
+    else {
+        return None;
+    };
+    Some(match theme {
+        ThemePreference::System => "now: System",
+        ThemePreference::Light => "now: Light",
+        ThemePreference::Dark => "now: Dark",
+    })
 }
 
 /// A line of the palette.
@@ -1031,5 +1047,15 @@ mod tests {
             let typed: String = name.chars().take(length).collect();
             prop_assert!(Query::new(&typed).find(&name, &[], "").is_some());
         }
+    }
+
+    #[test]
+    fn the_theme_commands_say_which_one_is_used() {
+        let dark = Target::Command(CommandId::DarkTheme);
+        assert_eq!(now(&dark, ThemePreference::System), Some("now: System"));
+        assert_eq!(now(&dark, ThemePreference::Light), Some("now: Light"));
+        assert_eq!(now(&dark, ThemePreference::Dark), Some("now: Dark"));
+        let archive = Target::Command(CommandId::Archive);
+        assert_eq!(now(&archive, ThemePreference::Dark), None);
     }
 }

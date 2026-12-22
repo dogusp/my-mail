@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use my_mail_auth::{AccountIdentity, CredentialStore, CredentialStoreError, RefreshToken};
 use my_mail_model::{Account, AccountId, IdentityKey, NewAccount};
-use my_mail_store::{Store, StoreError};
+use my_mail_store::{NotOnServer, Store, StoreError};
 use tokio::sync::OnceCell;
 
 use super::Bus;
@@ -43,6 +43,11 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Account>, StoreError>> + Send;
     /// Removes an account's row.
     fn remove(&self, id: AccountId) -> impl Future<Output = Result<Account, StoreError>> + Send;
+    /// What only this computer has of an account.
+    fn not_on_server(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<NotOnServer, StoreError>> + Send;
     /// Closes the database.
     fn close(self) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
@@ -83,6 +88,13 @@ impl Records for Store {
 
     fn remove(&self, id: AccountId) -> impl Future<Output = Result<Account, StoreError>> + Send {
         Store::remove_account(self, id)
+    }
+
+    fn not_on_server(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<NotOnServer, StoreError>> + Send {
+        Store::not_on_server(self, id)
     }
 
     fn close(self) -> impl Future<Output = Result<(), StoreError>> + Send {

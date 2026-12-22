@@ -11,6 +11,7 @@ use my_mail_model::Timestamp;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, StatusCode};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 use url::Url;
 
 use crate::GraphEndpoint;
@@ -221,7 +222,16 @@ pub(crate) enum Repeat {
     /// again when in doubt; the request then ends in [`GraphError::OutcomeUnknown`], and the
     /// caller finds out before it asks again.
     Never,
+    /// Doing it twice is doing it once, but it is right only because of what was found out just
+    /// before (deleting for good what is still in Deleted Items). Sent at most once and only soon
+    /// after that ([`CHECK_HOLDS`], or the moment its caller names: [`Call::not_after`]), whatever the
+    /// answer: turned away or late, it is not done, and the caller finds out again before it asks again.
+    Checked,
 }
+
+/// How long what a [`Repeat::Checked`] request rests on is taken to hold, unless its caller says: enough
+/// for one request on a slow connection, far less than Microsoft asks a throttled mailbox to wait.
+const CHECK_HOLDS: Duration = Duration::from_secs(15);
 
 /// One request to Microsoft Graph.
 pub(crate) struct Call {
@@ -235,6 +245,10 @@ pub(crate) struct Call {
     /// requests at a time).
     weight: usize,
     upload: bool,
+    /// Not sent after this moment.
+    latest: Option<Instant>,
+    /// Not waited for after this moment.
+    answer_by: Option<Instant>,
 }
 
 impl Call {
@@ -248,6 +262,8 @@ impl Call {
             repeat,
             weight: 1,
             upload: false,
+            latest: (repeat == Repeat::Checked).then(|| Instant::now() + CHECK_HOLDS),
+            answer_by: None,
         }
     }
 
@@ -286,6 +302,13 @@ impl Call {
     /// Counting as `weight` of the mailbox's requests at a time.
     pub(crate) fn weight(mut self, weight: usize) -> Self {
         self.weight = weight;
+        self
+    }
+
+    /// Not sent after `moment`, and given up then if there is no answer.
+    pub(crate) fn not_after(mut self, moment: Instant) -> Self {
+        self.latest = Some(moment);
+        self.answer_by = Some(moment);
         self
     }
 
@@ -770,6 +793,9 @@ impl<T: AccessTokens> GraphClient<T> {
             Answer::Unauthorized { claims: None, .. } => {
                 tracing::debug!("Microsoft Graph refused the access token; refreshing it once");
                 self.inner.tokens.reject(&token).await;
+                if call.repeat == Repeat::Checked {
+                    return Err(GraphError::CheckAgain);
+                }
             }
         }
         let token = self.inner.tokens.access_token().await?;
@@ -787,17 +813,29 @@ impl<T: AccessTokens> GraphClient<T> {
         let policy = self.inner.config.retry;
         let mut retry = 0;
         loop {
+            let longest_wait = match call.latest {
+                Some(latest) => latest.saturating_duration_since(Instant::now()),
+                None => policy.max_delay,
+            };
             let slot = self
                 .inner
                 .limiter
-                .slots(call.weight, policy.max_delay)
+                .slots(call.weight, longest_wait)
                 .await
                 .map_err(|left| GraphError::MailboxPaused { retry_after: left })?;
+            // The token or the slot may have taken long.
+            if call.latest.is_some_and(|latest| Instant::now() > latest) {
+                return Err(GraphError::CheckAgain);
+            }
             let limit = if call.upload {
                 self.inner.config.upload_timeout
             } else {
                 self.inner.config.request_timeout
             };
+            // Making the connection may take long as well, and the request leaves only after that.
+            let limit = call.answer_by.map_or(limit, |moment| {
+                limit.min(moment.saturating_duration_since(Instant::now()))
+            });
             let request = self.request(call, token, limit);
             #[cfg(feature = "test-endpoints")]
             my_mail_auth::guard::local_only(&call.url);
@@ -837,7 +875,8 @@ impl<T: AccessTokens> GraphClient<T> {
                 // Microsoft counts every request of a throttled client: hold the whole mailbox.
                 self.inner.limiter.pause(wait);
             }
-            if in_doubt || retry >= policy.max_retries || wait > policy.max_delay {
+            let last = call.repeat == Repeat::Checked || retry >= policy.max_retries;
+            if in_doubt || last || wait > policy.max_delay {
                 let error =
                     GraphError::from_answer(error, call.kind == Request::Delta, retry_after);
                 return Err(if in_doubt {

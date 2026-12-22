@@ -1,5 +1,5 @@
-//! What the bridge objects need from `main`: the way to the core, the event dispatcher and the
-//! core's current appearance.
+//! What the bridge objects need from `main`: the way to the core, the event dispatcher, the core's
+//! current appearance and the user's settings.
 //!
 //! QML creates the bridge objects itself (they are QML types), so they cannot receive these as
 //! constructor arguments. `main` installs them here once, before the QML engine loads anything,
@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use my_mail_core::{AppearanceReader, CommandSender};
+use my_mail_core::{AppearanceReader, CommandSender, Settings};
 
 use crate::dispatch::Dispatcher;
 
@@ -19,6 +19,10 @@ pub(crate) struct AppContext {
     pub(crate) dispatcher: Arc<Dispatcher>,
     /// How the interface should look now; changes arrive as events.
     pub(crate) appearance: AppearanceReader,
+    /// The user's settings when the core started.
+    pub(crate) settings: Settings,
+    /// A mail link started my-mail.
+    pub(crate) by_link: bool,
 }
 
 static CONTEXT: OnceLock<AppContext> = OnceLock::new();
@@ -54,6 +58,8 @@ mod tests {
             commands: core.commands(),
             dispatcher: Arc::new(Dispatcher::default()),
             appearance: core.appearance(),
+            settings: core.settings(),
+            by_link: false,
         };
         assert!(install(first).is_ok());
 
@@ -62,6 +68,8 @@ mod tests {
             commands: light_core.commands(),
             dispatcher: Arc::new(Dispatcher::default()),
             appearance: light_core.appearance(),
+            settings: light_core.settings(),
+            by_link: false,
         };
         let refused = install(second).expect_err("a second install is refused");
         assert!(

@@ -1452,6 +1452,21 @@ async fn links_to_the_cloud_open_the_message_on_the_web() {
     ));
 }
 
+/// Microsoft counts no inline file, and the text does not show this one: only the list tells.
+#[tokio::test]
+async fn an_inline_file_that_the_text_does_not_show_is_listed() {
+    let mut bench = Bench::new().await;
+    bench.fake.html("m", "See the contract");
+    bench
+        .fake
+        .files("m", &json!([inline("a", "not-in-the-text@x")]));
+    let id = bench.message("m", |_| {}).await;
+    bench.open(id);
+    assert_eq!(bench.attachments().await.files.len(), 1);
+    let (body, _) = bench.store.body(id).await.unwrap().unwrap();
+    assert_eq!(body.attachments.len(), 1);
+}
+
 #[tokio::test]
 async fn a_message_shows_when_its_attachments_cannot_be_listed() {
     let mut bench = Bench::new().await;

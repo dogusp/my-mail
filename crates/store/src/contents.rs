@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest as _, Sha256};
 
 use crate::StoreError;
-use crate::files::{self, DIRECTORY_MODE, FILE_MODE};
+use crate::files::{self, DIRECTORY_MODE, DataDirectory, FILE_MODE};
 
 /// The directory's name, next to the database.
 pub(crate) const DIRECTORY_NAME: &str = "bodies";
@@ -65,6 +65,7 @@ impl Hash {
 /// The directory of the contents.
 #[derive(Debug)]
 pub(crate) struct Contents {
+    data: DataDirectory,
     directory: PathBuf,
     /// Tells this run's unfinished files from an earlier one's.
     run: String,
@@ -92,12 +93,13 @@ impl Drop for Incoming {
 
 impl Contents {
     /// The contents beside the database in `data`. Nothing is created before the first file is written.
-    pub(crate) fn new(data: &Path) -> Self {
+    pub(crate) fn new(data: DataDirectory) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         Self {
             directory: data.join(DIRECTORY_NAME),
+            data,
             run: format!("{}-{}", std::process::id(), now.as_nanos()),
             next: AtomicU64::new(0),
         }
@@ -110,6 +112,11 @@ impl Contents {
 
     /// Writes `content` to a file of its own, to be put in its [place](Self::place) later.
     pub(crate) fn write(&self, content: &[u8]) -> Result<Incoming, StoreError> {
+        self.write_in(content)
+            .map_err(|error| self.data.name(error))
+    }
+
+    fn write_in(&self, content: &[u8]) -> Result<Incoming, StoreError> {
         private_directory(&self.directory)?;
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let path = self
@@ -133,7 +140,12 @@ impl Contents {
 
     /// Puts a written file under its hash, over one that is there: that one may be broken. On the
     /// store's thread only.
-    pub(crate) fn place(&self, mut incoming: Incoming, hash: Hash) -> Result<(), StoreError> {
+    pub(crate) fn place(&self, incoming: Incoming, hash: Hash) -> Result<(), StoreError> {
+        self.place_in(incoming, hash)
+            .map_err(|error| self.data.name(error))
+    }
+
+    fn place_in(&self, mut incoming: Incoming, hash: Hash) -> Result<(), StoreError> {
         let place = self.place_of(hash);
         if let Some(directory) = place.parent() {
             private_directory(directory)?;
@@ -145,7 +157,17 @@ impl Contents {
 
     /// The content named `hash`; `None` when it is not there or is not what its name says.
     pub(crate) fn read(&self, hash: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.read_in(hash).map_err(|error| self.data.name(error))
+    }
+
+    fn read_in(&self, hash: Hash) -> Result<Option<Vec<u8>>, StoreError> {
         let place = self.place_of(hash);
+        match self.is_ours(&place) {
+            Ok(true) => {}
+            // A link is not followed, and what is behind one is not there.
+            Ok(false) | Err(StoreError::SymbolicLink { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
         let opened = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -165,7 +187,14 @@ impl Contents {
     /// Removes the file named `hash`; one that is not there is removed already. On the store's
     /// thread only.
     pub(crate) fn remove(&self, hash: Hash) -> Result<(), StoreError> {
+        self.remove_in(hash).map_err(|error| self.data.name(error))
+    }
+
+    fn remove_in(&self, hash: Hash) -> Result<(), StoreError> {
         let place = self.place_of(hash);
+        if !self.is_ours(&place)? {
+            return Ok(());
+        }
         match fs::remove_file(&place) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 Err(StoreError::from_io(&place, error))
@@ -174,9 +203,18 @@ impl Contents {
         }
     }
 
+    /// Whether the directories `place` is in are there; one that is a link is refused.
+    fn is_ours(&self, place: &Path) -> Result<bool, StoreError> {
+        Ok(is_directory(&self.directory)? && place.parent().map_or(Ok(false), is_directory)?)
+    }
+
     /// Every content there is a file for. Files an earlier run never finished are removed on the way,
     /// and what is not ours is left alone.
     pub(crate) fn list(&self) -> Result<Vec<Hash>, StoreError> {
+        self.list_in().map_err(|error| self.data.name(error))
+    }
+
+    fn list_in(&self) -> Result<Vec<Hash>, StoreError> {
         let mut found = Vec::new();
         for (path, name) in entries(&self.directory)? {
             if name.starts_with(INCOMING) {
@@ -207,9 +245,32 @@ impl Contents {
     }
 }
 
+/// Whether `directory` is there and a directory. A link to one is refused, like where it is written to:
+/// what lies behind it is not the store's.
+pub(crate) fn is_directory(directory: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_symlink() => Err(StoreError::SymbolicLink {
+            path: directory.to_path_buf(),
+        }),
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(StoreError::from_io(directory, error)),
+    }
+}
+
 /// What is in `directory`: paths and names (those that are text). Nothing when it does not exist
-/// or is no directory.
+/// or is no directory; a link to one is refused.
 fn entries(directory: &Path) -> Result<Vec<(PathBuf, String)>, StoreError> {
+    if !is_directory(directory)? {
+        return Ok(Vec::new());
+    }
     let failed = |error| StoreError::from_io(directory, error);
     let listing = match fs::read_dir(directory) {
         Ok(listing) => listing,
@@ -241,6 +302,8 @@ pub(crate) fn private_directory(directory: &Path) -> Result<(), StoreError> {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(failed(error)),
         _ => {}
     }
+    // Says so of a link; opened as a directory, it would only be "not a directory".
+    is_directory(directory)?;
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -259,7 +322,7 @@ mod tests {
 
     fn contents() -> (tempfile::TempDir, Contents) {
         let directory = tempfile::tempdir().unwrap();
-        let contents = Contents::new(directory.path());
+        let contents = Contents::new(DataDirectory::resolve(directory.path()).unwrap());
         (directory, contents)
     }
 
@@ -321,7 +384,7 @@ mod tests {
     fn only_what_an_earlier_run_abandoned_is_cleaned_up() {
         let (directory, contents) = contents();
         let running = contents.write(b"now").unwrap();
-        let before = Contents::new(directory.path());
+        let before = Contents::new(DataDirectory::resolve(directory.path()).unwrap());
         let (old, recent) = (before.write(b"old").unwrap(), before.write(b"new").unwrap());
         let long_ago = SystemTime::now() - 2 * ABANDONED_AFTER;
         for incoming in [&running, &old] {
@@ -335,10 +398,68 @@ mod tests {
     }
 
     #[test]
+    fn errors_name_the_directory_as_it_was_given() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("disk")).unwrap();
+        let given = root.path().join("given");
+        symlink("disk", &given).unwrap();
+        let contents = Contents::new(DataDirectory::resolve(&given).unwrap());
+        let hash = Hash::of(b"text");
+        contents
+            .place(contents.write(b"text").unwrap(), hash)
+            .unwrap();
+        assert_eq!(contents.read(hash).unwrap().unwrap(), b"text");
+
+        // A directory where the file should be.
+        let place = contents.place_of(hash);
+        contents.remove(hash).unwrap();
+        fs::create_dir(&place).unwrap();
+        let inside = given.join(DIRECTORY_NAME);
+        for error in [
+            contents.read(hash).unwrap_err(),
+            contents.remove(hash).unwrap_err(),
+            contents
+                .place(contents.write(b"text").unwrap(), hash)
+                .unwrap_err(),
+        ] {
+            assert!(error.path().unwrap().starts_with(&inside), "{error:?}");
+        }
+
+        // And one where the directory should be.
+        fs::remove_dir_all(&contents.directory).unwrap();
+        fs::write(&contents.directory, b"").unwrap();
+        let error = contents.write(b"text").unwrap_err();
+        assert_eq!(error.path(), Some(inside.as_path()), "{error:?}");
+    }
+
+    #[test]
     fn a_directory_that_is_a_link_is_refused_and_an_open_one_is_closed() {
         let (directory, contents) = contents();
         let elsewhere = directory.path().join("elsewhere");
-        fs::create_dir(&elsewhere).unwrap();
+        let hash = keep(&contents, b"words");
+        fs::rename(&contents.directory, &elsewhere).unwrap();
+        fs::write(elsewhere.join("incoming-1-1-0"), b"x").unwrap();
+        let long_ago = SystemTime::now() - 2 * ABANDONED_AFTER;
+        let abandoned = File::options()
+            .write(true)
+            .open(elsewhere.join("incoming-1-1-0"));
+        abandoned.unwrap().set_modified(long_ago).unwrap();
+        symlink(&elsewhere, &contents.directory).unwrap();
+        let refused = |error: StoreError| matches!(error, StoreError::SymbolicLink { .. });
+        let there = || fs::read_dir(&elsewhere).unwrap().count();
+        assert!(refused(contents.list().unwrap_err()));
+        assert!(refused(contents.remove(hash).unwrap_err()));
+        assert_eq!(contents.read(hash).unwrap(), None);
+        assert_eq!(there(), 2, "nothing behind the link was touched");
+        // The same for one of the directories in it.
+        fs::remove_file(&contents.directory).unwrap();
+        fs::create_dir(&contents.directory).unwrap();
+        let shelf = contents.place_of(hash).parent().unwrap().to_path_buf();
+        symlink(elsewhere.join(shelf.file_name().unwrap()), &shelf).unwrap();
+        assert!(refused(contents.list().unwrap_err()));
+        assert!(refused(contents.remove(hash).unwrap_err()));
+        assert_eq!(contents.read(hash).unwrap(), None);
+        fs::remove_dir_all(&contents.directory).unwrap();
         symlink(&elsewhere, &contents.directory).unwrap();
         let error = contents.write(b"words").unwrap_err();
         assert!(

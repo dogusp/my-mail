@@ -1,0 +1,144 @@
+import QtQuick
+import QtTest
+import MyMail
+import "mock" as Core
+
+// Settings → Notifications (DESIGN §3.17): the switches and the three levels, applied at once (ARCHITECTURE §9.10).
+TestCase {
+    id: testCase
+
+    name: "SettingsNotifications"
+    width: 500
+    height: 540
+    visible: true
+    when: windowShown
+
+    Component {
+        id: hostComponent
+
+        Rectangle {
+            property alias notifications: notifications
+            property alias page: page
+
+            width: 480
+            height: 520
+            color: Theme.pane
+
+            Core.Notifications { id: notifications }
+            SettingsNotifications {
+                id: page
+
+                anchors.fill: parent
+                notifications: notifications
+            }
+        }
+    }
+
+    function make(): var {
+        const host = createTemporaryObject(hostComponent, testCase)
+        waitForRendering(host)
+        return host
+    }
+
+    function options(host: var): var {
+        const group = findChild(host, "notificationLevel")
+        verify(group)
+        return group
+    }
+
+    function test_the_choices() {
+        const host = make()
+        const group = options(host)
+        compare(group.labels, ["Sender, subject and first line", "Sender only", "Only that there is new mail"])
+        compare(group.currentIndex, 0)
+        host.notifications.level = "hidden"
+        compare(group.currentIndex, 2)
+        const marks = findAll(group, "radioMark")
+        compare(marks.length, 3)
+        verify(Qt.colorEqual(marks[2].color, Theme.accent))
+        verify(Qt.colorEqual(marks[0].color, Theme.none))
+    }
+
+    function test_a_click_and_the_keys() {
+        const host = make()
+        const group = options(host)
+        mouseClick(findAll(group, "radioMark")[1])
+        compare(host.notifications.calls, ["setLevel sender"])
+        // Pressing the one that holds changes nothing.
+        mouseClick(findAll(group, "radioMark")[1])
+        compare(host.notifications.calls.length, 1)
+        group.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        compare(host.notifications.level, "hidden")
+        keyClick(Qt.Key_Up)
+        keyClick(Qt.Key_Up)
+        compare(host.notifications.level, "full")
+    }
+
+    function test_the_switches() {
+        const host = make()
+        const shown = findChild(host, "showNotifications")
+        const next = findChild(host, "showNextMeeting")
+        verify(shown.on && next.on)
+        mouseClick(next)
+        compare(host.notifications.calls, ["setShowNextMeeting false"])
+        verify(!next.on && options(host).enabled)
+        shown.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        verify(!shown.on)
+        // The choice keeps its value, and can't be changed or reached.
+        const group = options(host)
+        verify(!group.enabled)
+        compare(group.currentIndex, 0)
+        mouseClick(findAll(group, "radioMark")[1])
+        compare(host.notifications.level, "full")
+        keyClick(Qt.Key_Tab)
+        verify(next.activeFocus)
+        keyClick(Qt.Key_Backtab)
+        keyClick(Qt.Key_Return)
+        verify(shown.on && group.enabled)
+        keyClick(Qt.Key_Tab)
+        verify(group.activeFocus)
+        compare(shown.Accessible.name, "Show notifications")
+        verify(next.Accessible.description.length > 0)
+    }
+
+    function test_the_keyboard_scrolls_a_low_window() {
+        const host = make()
+        host.height = 120
+        const next = findChild(host, "showNextMeeting")
+        next.forceActiveFocus(Qt.TabFocusReason)
+        const top = next.mapToItem(host, 0, 0).y
+        verify(top >= 0 && top + next.height <= host.height)
+        findChild(host, "showNotifications").forceActiveFocus(Qt.TabFocusReason)
+        verify(findChild(host, "showNotifications").mapToItem(host, 0, 0).y >= 0)
+    }
+
+    function test_screen_readers() {
+        const host = make()
+        const group = options(host)
+        compare(group.Accessible.name, "What notifications show")
+        const option = findAll(group, "radioMark")[1].parent
+        compare(option.Accessible.role, Accessible.RadioButton)
+        compare(option.Accessible.name, "Sender only")
+        compare(option.Accessible.description, "For a shared screen")
+        verify(!option.Accessible.checked)
+    }
+
+    function test_a_low_window_scrolls() {
+        const host = make()
+        host.height = 90
+        verify(host.page.interactive)
+        verify(host.page.contentHeight > host.page.height)
+    }
+
+    function findAll(item: var, name: string): var {
+        const found = []
+        for (const child of item.children) {
+            if (child.objectName === name)
+                found.push(child)
+            found.push(...findAll(child, name))
+        }
+        return found
+    }
+}

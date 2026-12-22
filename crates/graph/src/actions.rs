@@ -3,7 +3,7 @@
 //!
 //! Every action goes through [`batch`](crate::batch): a click on one message is a batch of one, so
 //! there is one path with one set of rules. The pages behind it, read 2026-12-22:
-//! `message-update`, `followupflag`, `message-move`, `message-copy`, `message-permanentdelete` and
+//! `message-update`, `followupflag`, `message-move`, `message-copy` and
 //! `inferenceclassificationoverride` in Microsoft's reference.
 //!
 //! **Junk** is a move to Junk Email, and not junk a move to the Inbox. Graph's `reportMessage` would
@@ -11,9 +11,10 @@
 //!
 //! **Deleting** is a move to Deleted Items. `DELETE /me/messages/{id}` exists, but its page does
 //! not say where the message goes, and a delete the user cannot take back is not a guess to make.
-//! Deleting for good is `permanentDelete`, and only that.
+//! Deleting for good is `permanentDelete`, and only that; it has a module and rules of its own
+//! ([`deletion`](crate::deletion)).
 //!
-//! **Doing it twice.** Everything here sets a state (read, flagged, in that folder, gone) and may
+//! **Doing it twice.** Everything here sets a state (read, flagged, in that folder) and may
 //! be repeated, except copying, which makes a second copy: a copy whose answer is lost is
 //! reported as [`GraphError::OutcomeUnknown`] and never sent again by the client.
 
@@ -130,8 +131,6 @@ pub enum MessageAction {
     Move(Destination),
     /// Copies it; the copy has an id of its own.
     Copy(Destination),
-    /// Deletes it for good. Nothing the user has brings it back.
-    DeleteForever,
 }
 
 impl std::fmt::Debug for MessageAction {
@@ -144,7 +143,6 @@ impl std::fmt::Debug for MessageAction {
             Self::SetInference(inference) => write!(f, "SetInference({inference:?})"),
             Self::Move(to) => write!(f, "Move({to:?})"),
             Self::Copy(to) => write!(f, "Copy({to:?})"),
-            Self::DeleteForever => f.write_str("DeleteForever"),
         }
     }
 }
@@ -199,7 +197,6 @@ impl MessageAction {
                 Some(json!({ "destinationId": to.as_str() })),
                 Repeat::Never,
             ),
-            Self::DeleteForever => ("POST", Some("permanentDelete"), None, Repeat::Harmless),
         }
     }
 
@@ -259,7 +256,7 @@ pub enum ActionOutcome {
     /// ([`ActionReport::stopped`]). Asking again is harmless.
     Pending,
     /// Not tried, because an action before it on the same message failed or may have. What was
-    /// to follow it may be wrong without it (copy, then delete for good): ask the user again.
+    /// to follow it may be wrong without it (copy, then delete): ask the user again.
     Skipped,
 }
 
@@ -298,8 +295,7 @@ impl<T: AccessTokens> GraphClient<T> {
     /// Does each action to its message, twenty per request, and says what became of each.
     ///
     /// Actions on the same message are done in the order given, and end with the first that is not
-    /// done ([`ActionOutcome::Skipped`]); others in any order. A message that is gone already
-    /// counts as deleted.
+    /// done ([`ActionOutcome::Skipped`]); others in any order.
     pub async fn act(&self, work: &[(MessageId, MessageAction)]) -> ActionReport {
         let mut outcomes: Vec<ActionOutcome> = Vec::with_capacity(work.len());
         let mut parts = Vec::with_capacity(work.len());
@@ -331,12 +327,6 @@ impl<T: AccessTokens> GraphClient<T> {
                     )
                 }
                 PartOutcome::Done(_) => ActionOutcome::Done,
-                PartOutcome::Failed(error)
-                    if *action == MessageAction::DeleteForever
-                        && error.kind() == ErrorKind::NotFound =>
-                {
-                    ActionOutcome::Done
-                }
                 PartOutcome::Failed(error) => ActionOutcome::Failed(error),
                 PartOutcome::Pending => ActionOutcome::Pending,
                 PartOutcome::Skipped => ActionOutcome::Skipped,
@@ -549,12 +539,6 @@ mod tests {
                 MessageAction::not_junk(),
                 "move",
                 to("inbox"),
-                Repeat::Harmless,
-            ),
-            (
-                MessageAction::DeleteForever,
-                "permanentDelete",
-                None,
                 Repeat::Harmless,
             ),
         ] {

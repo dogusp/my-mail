@@ -16,6 +16,24 @@ use crate::accent::AccentColour;
 /// allows, which fits them to its window: this only keeps nonsense out.
 const PANE_WIDTHS: RangeInclusive<u32> = 1..=10_000;
 
+/// The sizes a window can have; the interface fits them to the screen.
+const WINDOW_SIDES: RangeInclusive<u32> = 100..=20_000;
+
+/// How large a window is, in the interface's pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowSize {
+    /// Its width.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+}
+
+impl WindowSize {
+    fn is_sane(self) -> bool {
+        WINDOW_SIDES.contains(&self.width) && WINDOW_SIDES.contains(&self.height)
+    }
+}
+
 /// How large a message's body can be drawn, in percent (`docs/DESIGN.md` §3.1, "Body").
 const BODY_ZOOMS: RangeInclusive<u32> = 50..=200;
 
@@ -254,6 +272,8 @@ pub struct Settings {
     pub body_zoom: u32,
     /// How long "Undo" is offered after Send.
     pub undo_send: UndoWindow,
+    /// How large a message's own window is, as the user left the last one; `None` for the design's.
+    pub message_window: Option<WindowSize>,
 }
 
 impl Default for Settings {
@@ -278,6 +298,7 @@ impl Default for Settings {
             keep_offline: KeepOffline::default(),
             body_zoom: 100,
             undo_send: UndoWindow::default(),
+            message_window: None,
         }
     }
 }
@@ -324,6 +345,8 @@ pub enum SettingChange {
     BodyZoom(u32),
     /// [`Settings::undo_send`].
     UndoSend(UndoWindow),
+    /// [`Settings::message_window`].
+    MessageWindow(WindowSize),
 }
 
 const FOLDER_PANE_WIDTH: &str = "folder_pane_width";
@@ -345,6 +368,7 @@ const AFTER_REMOVING: &str = "after_removing";
 const KEEP_OFFLINE: &str = "keep_offline";
 const BODY_ZOOM: &str = "body_zoom";
 const UNDO_SEND: &str = "undo_send_seconds";
+const MESSAGE_WINDOW: &str = "message_window";
 
 impl Settings {
     /// The settings a file's JSON object says.
@@ -424,6 +448,14 @@ impl Settings {
                         .find(|window| window.duration().as_secs() == seconds)
                 })
                 .unwrap_or(default.undo_send),
+            message_window: file.get(MESSAGE_WINDOW).and_then(|size| {
+                let side = |name| u32::try_from(size.get(name)?.as_u64()?).ok();
+                let size = WindowSize {
+                    width: side("width")?,
+                    height: side("height")?,
+                };
+                Some(size).filter(|size| size.is_sane())
+            }),
         }
     }
 
@@ -438,6 +470,13 @@ impl Settings {
                 None => file.remove(name),
             };
         }
+        match self.message_window {
+            Some(WindowSize { width, height }) => {
+                let size = serde_json::json!({ "width": width, "height": height });
+                file.insert(MESSAGE_WINDOW.to_owned(), size)
+            }
+            None => file.remove(MESSAGE_WINDOW),
+        };
         for (name, value) in [
             (FOLDER_PANE_SHOWN, self.folder_pane_shown.into()),
             (DENSITY, self.density.as_str().into()),
@@ -465,7 +504,8 @@ impl Settings {
     }
 
     /// The settings after `change`. A width, a zoom or a size that makes no sense changes nothing.
-    pub(super) fn after(mut self, change: SettingChange) -> Self {
+    #[must_use]
+    pub fn after(mut self, change: SettingChange) -> Self {
         let sane = |width: &Option<u32>| width.is_none_or(|width| PANE_WIDTHS.contains(&width));
         match change {
             SettingChange::FolderPaneWidth(width) if sane(&width) => {
@@ -488,11 +528,15 @@ impl Settings {
             SettingChange::AfterRemoving(what) => self.after_removing = what,
             SettingChange::KeepOffline(time) => self.keep_offline = time,
             SettingChange::BodyZoom(zoom) if BODY_ZOOMS.contains(&zoom) => self.body_zoom = zoom,
+            SettingChange::MessageWindow(size) if size.is_sane() => {
+                self.message_window = Some(size);
+            }
             // Out of its bounds.
             SettingChange::FolderPaneWidth(_)
             | SettingChange::ListPaneWidth(_)
             | SettingChange::TextSize(_)
-            | SettingChange::BodyZoom(_) => {}
+            | SettingChange::BodyZoom(_)
+            | SettingChange::MessageWindow(_) => {}
             SettingChange::UndoSend(window) => self.undo_send = window,
         }
         self
@@ -526,7 +570,7 @@ mod tests {
             "notifications": "off", "notification_content": "all of it", "next_meeting": 0,
             "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
             "desktop_title_bar": "yes", "mark_read": 3, "after_removing": "", "keep_offline": 12,
-            "body_zoom": 49, "undo_send_seconds": 7
+            "body_zoom": 49, "undo_send_seconds": 7, "message_window": { "width": 0, "height": 700 }
         }));
         let expected = Settings {
             list_pane_width: Some(400),
@@ -571,6 +615,10 @@ mod tests {
             SettingChange::BodyZoom(125),
             SettingChange::UndoSend(UndoWindow::Off),
             SettingChange::UndoSend(UndoWindow::Seconds30),
+            SettingChange::MessageWindow(WindowSize {
+                width: 900,
+                height: 700,
+            }),
         ] {
             let after = settings.after(change);
             assert_ne!(after, settings, "{change:?}");
@@ -597,6 +645,10 @@ mod tests {
             keep_offline: KeepOffline::Everything,
             body_zoom: 125,
             undo_send: UndoWindow::Seconds30,
+            message_window: Some(WindowSize {
+                width: 900,
+                height: 700,
+            }),
         };
         assert_eq!(settings, expected);
         for nonsense in [Some(0), Some(10_001)] {
@@ -614,6 +666,10 @@ mod tests {
         }
         for nonsense in [0, 49, 201] {
             assert_eq!(settings.after(SettingChange::BodyZoom(nonsense)), settings);
+        }
+        for (width, height) in [(0, 700), (900, 99), (20_001, 700), (900, u32::MAX)] {
+            let nonsense = SettingChange::MessageWindow(WindowSize { width, height });
+            assert_eq!(settings.after(nonsense), settings);
         }
         let reset = settings.after(SettingChange::FolderPaneWidth(None));
         assert_eq!(reset.folder_pane_width, None);
@@ -644,7 +700,9 @@ mod tests {
             proptest::sample::select(KeepOffline::ALL),
             proptest::sample::select(UndoWindow::ALL.as_slice()),
         );
-        let widths = (width(), width());
+        let size = proptest::option::of((WINDOW_SIDES, WINDOW_SIDES));
+        let size = size.prop_map(|size| size.map(|(width, height)| WindowSize { width, height }));
+        let widths = (width(), width(), size);
         (widths, any::<[bool; 7]>(), content, BODY_ZOOMS, look, mail).prop_map(
             |(widths, on, content, zoom, look, mail)| Settings {
                 folder_pane_width: widths.0,
@@ -670,6 +728,7 @@ mod tests {
                 after_removing: mail.1,
                 keep_offline: mail.2,
                 undo_send: mail.3,
+                message_window: widths.2,
             },
         )
     }

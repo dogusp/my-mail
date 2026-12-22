@@ -16,7 +16,7 @@ use my_mail_model::{
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use self::organise::{Coloured, Other, Rearranged};
+use self::organise::{Coloured, Other, Rearranged, Uncreated};
 use self::value::{Delta, Field, Value};
 use crate::StoreError;
 use crate::db::Db;
@@ -36,7 +36,7 @@ pub(crate) mod steps;
 mod tests;
 pub(crate) mod value;
 
-pub use deletions::{Deletion, DeletionWork};
+pub use deletions::{Deletion, DeletionWork, SeenIn};
 pub use organise::{
     CategoryResult, CategoryTask, CategoryWork, FolderProblem, FolderResult, FolderTask,
     FolderWork, ListedCategory, RemoteCategory, SenderResult, SenderWork,
@@ -187,6 +187,9 @@ pub struct Undone {
     pub messages: u32,
     /// The folder they are back in, when they were moved back and it is one.
     pub back_in: Option<FolderName>,
+    /// The folder the step had made stays; why is told like any other failure
+    /// ([`Store::take_failures`](crate::Store::take_failures)).
+    pub folder_stays: bool,
     /// What changed.
     pub touched: Touched,
 }
@@ -620,10 +623,7 @@ pub(crate) fn act(
 
 fn ask(db: Db<'_>, ids: &[i64]) -> Result<Acted, StoreError> {
     Ok(Acted {
-        ask: Some(Deletion {
-            messages: with_folders(db, ids)?,
-            ..Deletion::default()
-        }),
+        ask: Some(Deletion::of(db, with_folders(db, ids)?, Vec::new())?),
         ..Acted::default()
     })
 }
@@ -978,12 +978,7 @@ pub(crate) fn empty(db: Db<'_>, folder: FolderId, now: Timestamp) -> Result<Acte
         };
         let mut inside: Vec<i64> = folders.into_iter().skip(1).collect();
         inside.reverse();
-        let deletion = Deletion {
-            messages,
-            folders: inside,
-            folder: Some(name),
-            whole_folder: false,
-        };
+        let deletion = Deletion::of(db, messages, inside)?.about(name, false);
         return Ok(Acted {
             ask: Some(deletion).filter(|deletion| !deletion.is_empty()),
             ..Acted::default()
@@ -1021,12 +1016,7 @@ pub(crate) fn delete_folder(
         };
         folders.reverse();
         return Ok(Ok(Acted {
-            ask: Some(Deletion {
-                messages,
-                folders,
-                folder: Some(name),
-                whole_folder: true,
-            }),
+            ask: Some(Deletion::of(db, messages, folders)?.about(name, true)),
             ..Acted::default()
         }));
     }
@@ -1042,9 +1032,10 @@ pub(crate) fn delete_folder(
     doing.finish(true).map(Ok)
 }
 
-/// Deletes for good what the user said yes to.
+/// Deletes for good what the user said yes to. What was moved since the question is not that any more: it
+/// stays, and the step says so.
 pub(crate) fn delete_forever(db: Db<'_>, deletion: &Deletion) -> Result<Acted, StoreError> {
-    let kind = match (&deletion.folder, deletion.whole_folder) {
+    let kind = match (deletion.folder(), deletion.whole_folder()) {
         (Some(folder), true) => ActionKind::DeleteFolderForever {
             folder: folder.clone(),
         },
@@ -1053,15 +1044,19 @@ pub(crate) fn delete_forever(db: Db<'_>, deletion: &Deletion) -> Result<Acted, S
         },
         (None, _) => ActionKind::DeleteForever,
     };
-    let subject = match deletion.messages.as_slice() {
-        [(id, _)] => db.first("SELECT subject FROM messages WHERE id = ?1", [id], |row| {
+    let subject = match deletion.only() {
+        Some(id) => db.first("SELECT subject FROM messages WHERE id = ?1", [id], |row| {
             row.get::<_, String>(0)
         })?,
-        _ => None,
+        None => None,
     };
     let mut doing = Doing::begin(db, kind)?;
-    doing.changed = deletions::delete(db, deletion, doing.step, &mut doing.touched)?;
-    if doing.changed == 0 && deletion.folders.is_empty() {
+    for id in deletion.moved(db)? {
+        doing.refuse(id, &Value::Gone, FailureReason::MovedElsewhere)?;
+    }
+    let (messages, any) = deletions::delete(db, deletion, doing.step, &mut doing.touched)?;
+    doing.changed = messages;
+    if !any {
         return doing.finish(false);
     }
     db.run(
@@ -1299,8 +1294,11 @@ pub(crate) fn undo(db: Db<'_>, step: Option<StepId>) -> Result<Option<Undone>, S
             doing.count(id, counted.insert(id))?;
         }
     }
+    let mut folder_stays = false;
     for other in created {
-        organise::take_back(db, other, doing.step, &mut doing.touched)?;
+        if let Other::Created { folder } = other {
+            folder_stays |= take_away(db, *folder, &mut doing.touched)?;
+        }
     }
     db.run("UPDATE action_steps SET undoable = 0 WHERE id = ?1", [step])?;
     let folders = db.all(
@@ -1319,8 +1317,34 @@ pub(crate) fn undo(db: Db<'_>, step: Option<StepId>) -> Result<Option<Undone>, S
             [only] => Some(FolderName::new(only)),
             _ => None,
         },
+        folder_stays,
         touched: acted.touched,
     }))
+}
+
+/// Takes away the folder an undone step made; answers whether it stays. That is a step of its own: when
+/// it fails, now or on the server, what failed is deleting the folder, not making it.
+fn take_away(db: Db<'_>, folder: i64, touched: &mut Touched) -> Result<bool, StoreError> {
+    let Some(known) = organise::folder(db, folder)? else {
+        return Ok(false);
+    };
+    touched.account(&known.account);
+    let kind = ActionKind::DeleteFolder {
+        folder: FolderName::new(&known.placed.name),
+    };
+    let mut doing = Doing::begin(db, kind)?;
+    let stays = match organise::uncreate(db, folder, doing.step)? {
+        Uncreated::Gone(moved) => {
+            doing.others.extend(moved);
+            false
+        }
+        Uncreated::Stays(reason) => {
+            steps::fail(db, doing.step, reason, None)?;
+            true
+        }
+    };
+    doing.finish(false)?;
+    Ok(stays)
 }
 
 /// Messages by what one field of them was and became.
@@ -1361,28 +1385,43 @@ pub fn can_try_again(reason: FailureReason) -> bool {
     )
 }
 
-/// Does again what failed of step `step`.
+/// Does again what failed of step `step`, each part of it whose own reason can pass; the others are
+/// told again. What was to be deleted for good is so only where the user saw it when they said yes: a
+/// message that is somewhere else by now, or whose folder was taken out of Deleted Items, was rescued.
 pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acted, StoreError> {
     let Some(was) = steps::load(db, step.raw())? else {
         return Ok(Acted::default());
     };
     let failed = steps::done(db, step.raw(), true)?;
     let mut doing = Doing::begin(db, was.kind)?;
-    if steps::failed_itself(db, step.raw())? {
+    if steps::failed_itself(db, step.raw())?.is_some_and(can_try_again) {
         for other in &was.others {
             let again = organise::redo(db, other, doing.step, &mut doing.touched)?;
             doing.others.extend(again);
         }
     }
     let mut last = None;
-    let mut deletion = Deletion::default();
+    let mut to_delete = Vec::new();
     for done in failed {
         let Some(id) = done.message else {
             continue;
         };
+        if let Some(reason) = done.failed.filter(|reason| !can_try_again(*reason)) {
+            doing.refuse(id, &done.became, reason)?;
+            continue;
+        }
         let changed = match &done.became {
             Value::Gone => {
-                deletion.messages.extend(with_folders(db, &[id])?);
+                let shown_in = overlay::shown(db, id)?.and_then(|now| now.folder);
+                match done.seen {
+                    Some((seen_in, bin))
+                        if shown_in == Some(seen_in)
+                            && (bin.is_none() || organise::bin(db, seen_in)? == bin) =>
+                    {
+                        to_delete.push((id, seen_in));
+                    }
+                    _ => doing.refuse(id, &done.became, FailureReason::MovedElsewhere)?,
+                }
                 false
             }
             // A time that has passed since does not snooze.
@@ -1407,14 +1446,11 @@ pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acte
             last = Some(id);
         }
     }
-    let deletes = !deletion.is_empty();
+    let deletes = !to_delete.is_empty();
     if deletes {
-        doing.changed = doing.changed.saturating_add(deletions::delete(
-            db,
-            &deletion,
-            doing.step,
-            &mut doing.touched,
-        )?);
+        let deletion = Deletion::of(db, to_delete, Vec::new())?;
+        let (count, _) = deletions::delete(db, &deletion, doing.step, &mut doing.touched)?;
+        doing.changed = doing.changed.saturating_add(count);
     }
     db.run(
         "UPDATE action_steps SET told = 1 WHERE id = ?1",

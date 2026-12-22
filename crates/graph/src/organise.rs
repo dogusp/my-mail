@@ -260,19 +260,6 @@ impl<T: AccessTokens> GraphClient<T> {
         error
     }
 
-    /// Deletes a folder and everything in it for good. One that is gone already is no error.
-    ///
-    /// # Errors
-    ///
-    /// Any [`GraphError`] but "not found".
-    pub async fn delete_folder_forever(&self, folder: &FolderId) -> Result<(), GraphError> {
-        self.gone(&Call::post(
-            self.me(["mailFolders", folder.as_str(), "permanentDelete"]),
-            Repeat::Harmless,
-        ))
-        .await
-    }
-
     /// The mailbox's categories, with their colours.
     ///
     /// # Errors

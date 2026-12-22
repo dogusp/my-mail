@@ -282,6 +282,52 @@ async fn news_that_change_no_word_do_not_write_the_index_again() {
     assert_eq!(bench.found("category:trips").await, []);
 }
 
+/// Before the text of a message is here the list shows how it begins, so that is found.
+#[tokio::test]
+async fn what_the_list_shows_is_found_before_the_text_is_here() {
+    let bench = Bench::new().await;
+    let mut message = mail("a", 0, "One");
+    message.preview = Preview::new("Within the allowance we agreed on");
+    let id = bench.write(message).await;
+    bench.index().await;
+    assert_eq!(bench.found("allowance").await, [id]);
+    // Its text says more.
+    bench
+        .keep(
+            id,
+            body(
+                BodyKind::Text,
+                "Within the allowance we agreed on. Bring the ledger.",
+            ),
+        )
+        .await;
+    bench.index().await;
+    assert_eq!(bench.found("allowance ledger").await, [id]);
+}
+
+/// The filters of a search read the messages they are true of from an index: the rows are scattered over
+/// the disk, and reading them all took ten seconds when they were not in memory.
+#[tokio::test]
+async fn filters_are_answered_by_indexes_alone() {
+    let bench = Bench::new().await;
+    for condition in [
+        "is_read = 0",
+        "flag = 1",
+        "has_attachments = 1",
+        "folder_id IN (1, 2)",
+    ] {
+        let sql = format!("EXPLAIN QUERY PLAN SELECT id FROM messages WHERE {condition}");
+        let plan: String = bench
+            .store
+            .call(move |connection, _| {
+                Ok(connection.query_row(&sql, [], |row| row.get(3)).unwrap())
+            })
+            .await
+            .unwrap();
+        assert!(plan.contains("USING COVERING INDEX"), "{condition}: {plan}");
+    }
+}
+
 #[tokio::test]
 async fn moves_and_deletions_are_right_at_once() {
     let bench = Bench::new().await;

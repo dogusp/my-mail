@@ -131,6 +131,24 @@ pub(crate) fn whole_draft() -> Policy {
     }
 }
 
+/// The policy for a draft this computer wrote and kept. It is as long as it is: a limit would only cut
+/// off what the user wrote. The sizes stand for "all of it": the longest text that is kept
+/// ([`MAX_KEPT_BYTES`](crate::MAX_KEPT_BYTES)) is not half as long with everything around it, and an
+/// element takes at least four bytes.
+fn own_draft() -> Policy {
+    let whole = whole_draft();
+    Policy {
+        limits: Limits {
+            max_input_bytes: 256 * 1024 * 1024,
+            max_output_bytes: 256 * 1024 * 1024,
+            max_elements: 64 * 1024 * 1024,
+            max_work: u64::MAX,
+            ..whole.limits
+        },
+        ..whole
+    }
+}
+
 /// The parts of a saved draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedBody {
@@ -157,7 +175,19 @@ impl SavedBody {
     /// Call it on a blocking thread, as everything that sanitises.
     #[must_use]
     pub fn read(html: &str) -> Self {
-        let safe = sanitize(html, &whole_draft());
+        Self::read_within(html, &whole_draft(), document::MAX_PREFORMATTED_LINES)
+    }
+
+    /// The same for a draft this computer kept, whose HTML is what [`Body::new`] gave or what
+    /// [`read`](Self::read) read whole before: nothing of it is cut, however long it is. The limits
+    /// of `read` are for what comes from the server, which anybody may have made.
+    #[must_use]
+    pub fn read_own(html: &str) -> Self {
+        Self::read_within(html, &own_draft(), usize::MAX)
+    }
+
+    fn read_within(html: &str, policy: &Policy, most_lines: usize) -> Self {
+        let safe = sanitize(html, policy);
         let mut tree = Tree::parse(safe.body());
         restore_content_ids(&mut tree);
         let embedded = take_embedded(&mut tree);
@@ -169,7 +199,10 @@ impl SavedBody {
                 write_attribute(name, value, &mut around);
             }
         }
-        let fragment = |html: &str| fragment(&format!("{around}>{html}</{BODY_ELEMENT}>"), &rules);
+        let fragment = |html: &str| {
+            let html = format!("{around}>{html}</{BODY_ELEMENT}>");
+            fragment(&html, &rules, most_lines)
+        };
         let mut parts = parts(&tree);
         let mut last_with = |class: &str| {
             let last = *parts.last()?;
@@ -193,17 +226,17 @@ impl SavedBody {
         Self {
             written,
             signature: signature.map(|id| fragment(&content(id)).fragment),
-            quote: quote.map(|id| Quote::from_draft(content(id), safe.css())),
+            quote: quote.map(|id| Quote::from_draft(content(id), safe.css(), most_lines)),
             embedded,
         }
     }
 }
 
 /// Sanitised HTML with `cid:` addresses as a fragment.
-fn fragment(html: &str, rules: &Rules) -> Converted {
+fn fragment(html: &str, rules: &Rules, most_lines: usize) -> Converted {
     let tree = Tree::parse(html);
     let pictures = &PictureSource::from_url;
-    let read = document::read(&tree, ROOT, Source::Mail, rules, pictures);
+    let read = document::read_up_to(most_lines, &tree, ROOT, Source::Mail, rules, pictures);
     Converted {
         fragment: Fragment::new(&read.document),
         pictures_left_out: read.pictures_left_out,

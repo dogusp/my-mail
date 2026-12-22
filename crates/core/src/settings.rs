@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub use file::default_settings_directory;
 pub use values::{
     AccentPreference, AfterRemoving, Density, KeepOffline, MarkRead, MotionPreference,
-    NotificationContent, SettingChange, Settings, TEXT_SIZE_STEP, TEXT_SIZES,
+    NotificationContent, SettingChange, Settings, TEXT_SIZE_STEP, TEXT_SIZES, WindowSize,
 };
 
 use crate::driver::Work;

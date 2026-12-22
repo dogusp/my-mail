@@ -23,12 +23,17 @@ doc = false
 cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml", "qt_quickcontrols"] }
+# What is pasted into and copied from the editor, and link addresses.
+my-mail-compose.workspace = true
 my-mail-core.workspace = true
 # Only with `test-endpoints`: the identity platform the tests fake on this computer.
 my-mail-auth = { workspace = true, optional = true }
 # The same: that fake platform is their Microsoft Graph too.
 my-mail-graph = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+# The message view: the page the sanitiser made, and the remote pictures the reader allowed.
+my-mail-pictures.workspace = true
+my-mail-sanitize.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
@@ -46,11 +51,24 @@ test-endpoints = [
     "dep:url",
     "my-mail-auth/test-endpoints",
     "my-mail-graph/test-endpoints",
+    "my-mail-pictures/test-endpoints",
 ]
 
-# Qt needs the main thread: this test brings its own `main`.
+# Qt needs the main thread: these tests bring their own `main`.
+[[test]]
+name = "editor"
+harness = false
+
 [[test]]
 name = "network_policy"
+harness = false
+
+[[test]]
+name = "body_text"
+harness = false
+
+[[test]]
+name = "mail_view"
 harness = false
 
 [dev-dependencies]
@@ -62,13 +80,19 @@ my-mail = { path = ".", features = ["test-endpoints"] }
 base64.workspace = true
 my-mail-auth = { workspace = true, features = ["test-endpoints"] }
 my-mail-model.workspace = true
+# The fake Microsoft Graph (crates/sync/tests/common/fake.rs) is written with its types.
+my-mail-graph = { workspace = true, features = ["test-endpoints"] }
 my-mail-store.workspace = true
+# The certificate of the server the message view's test gets its pictures from.
+rcgen = "0.14.12"
 reqwest = { workspace = true, features = ["rustls"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "rt-multi-thread", "macros", "time"] }
 url.workspace = true
 wiremock.workspace = true
 x11rb = { workspace = true, features = ["xtest"] }
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
+# The same server's TLS, as in `my-mail-pictures`.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # FIFOs that tell the network policy test whether a file was opened.
 libc.workspace = true
 proptest.workspace = true

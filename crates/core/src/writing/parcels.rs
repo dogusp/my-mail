@@ -8,24 +8,29 @@
 //! 2. one that may have been sent is looked for, once; then the user is asked;
 //! 3. its text is saved when the server has an older one;
 //! 4. its files are uploaded or taken out, one at a time and beside the text;
-//! 5. when the server has all of it, and only then, it is sent.
+//! 5. when the server has all of it, that is compared with what is here ([`Courier::check`]);
+//! 6. only when both are the same, and right after that, it is sent.
 //!
 //! **An attempt is written down before it is made**, and not made when that fails. One that got no
 //! answer is only ever looked at. Whether the server says that it is still a draft or that it is gone
-//! makes no difference: only "it was sent" is believed, everything else the user decides.
+//! makes no difference: only "it was sent" is believed, everything else the user decides. The same goes
+//! for a message that was sent or deleted on another device while it waited.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use my_mail_compose::{Evidence, FailureReason, OutboxItem, Outcome, State, UndoWindow, Wait};
-use my_mail_graph::{AttachmentUpload, GraphError, SendState};
+use my_mail_graph::{AttachmentUpload, GraphError};
 use my_mail_model::{AccountId, DraftId, SafeFileName, ServerId, Timestamp};
 use my_mail_store::{DraftFile, DraftRow};
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, Id};
 use tokio::time::Instant;
 
-use super::courier::{Courier, End, Remedy, TextEnd, Trouble, later, outcome};
+use super::courier::{
+    CheckEnd, Courier, End, Found, Leave, Other, Remedy, TextEnd, Trouble, later, new_key, outcome,
+    throw_away,
+};
 use super::hub::{Hub, Report};
 use super::record::{Fields, graph_id, read_outbox, write_outbox};
 use super::view::{
@@ -40,6 +45,14 @@ const AFTER_REFUSAL: Duration = Duration::from_mins(5);
 /// How soon something that could not be written down is tried again.
 const STORE_AGAIN: Duration = Duration::from_secs(5);
 
+/// The longest a pause from before the start still lasts: it was written down as a time of day, and the
+/// clock may have been set since. Microsoft says it again when it wants more.
+const LONGEST_REST: Duration = Duration::from_mins(5);
+
+/// How often a message becomes a draft of its own because the server's copy is another one, before
+/// that is given up.
+const MAX_PARTINGS: usize = 3;
+
 /// What a parcel waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pause {
@@ -53,6 +66,7 @@ enum Pause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum What {
     Text,
+    Check,
     Send(my_mail_compose::AttemptId),
     Look,
     Discard,
@@ -86,21 +100,31 @@ pub(super) struct Parcel {
     /// Uploads that stopped half way, with the server's draft they belong to.
     uploads: HashMap<i64, (ServerId, Box<AttachmentUpload>)>,
     pub(super) faults: HashMap<i64, FileFault>,
+    /// Files whose place is there while they are still being copied into the open mail.
+    pub(super) copying: HashSet<i64>,
     trouble: Option<Problem>,
     pause: Pause,
     tries: usize,
     /// Somebody looked whether it was sent.
     looked: bool,
-    /// The user wants another copy sent although the first may be out.
-    again: bool,
+    /// What the user wants left behind: a copy that may be out, or one that was deleted (whoever opens
+    /// it in Deleted Items and presses Send wants it sent).
+    leave: Leave,
+    /// The server's copy was compared a moment ago and is what is here.
+    checked: bool,
+    /// How often it became a draft of its own since the user pressed Send.
+    partings: usize,
+    /// The version of another device, until the user chose one.
+    other: Option<Other>,
     /// When it is deleted on the server.
     discard_at: Option<Instant>,
     told: Option<Notice>,
 }
 
 impl Parcel {
+    /// One that is stored, and waits in the outbox when that is stored too.
     pub(super) fn new(row: DraftRow) -> Self {
-        Self {
+        let mut parcel = Self {
             fields: Fields::read(&row.fields),
             item: None,
             queued_at: row.changed_at,
@@ -110,27 +134,27 @@ impl Parcel {
             file: None,
             uploads: HashMap::new(),
             faults: HashMap::new(),
+            copying: HashSet::new(),
             trouble: None,
             pause: Pause::Nothing,
             tries: 0,
             looked: false,
-            again: false,
+            leave: Leave::default(),
+            checked: false,
+            partings: 0,
+            other: None,
             discard_at: row.dropped.then(Instant::now),
             told: None,
             row,
-        }
-    }
-
-    /// One that is there when my-mail starts.
-    pub(super) fn restored(row: DraftRow) -> Self {
-        let outbox = row.outbox.clone();
-        let mut parcel = Self::new(row);
-        if let Some(outbox) = outbox {
+        };
+        if let Some(outbox) = parcel.row.outbox.clone() {
             let item = read_outbox(&outbox);
             if let State::Queued(Wait::Until(at)) = item.state() {
-                let wait = at.unix_millis() - Timestamp::now().unix_millis();
-                let wait = Duration::from_millis(u64::try_from(wait).unwrap_or_default());
-                parcel.pause = Pause::Until(Instant::now() + wait, at);
+                let now = Timestamp::now();
+                let wait = at.unix_millis().saturating_sub(now.unix_millis());
+                let wait = Duration::from_millis(u64::try_from(wait).unwrap_or_default())
+                    .min(LONGEST_REST);
+                parcel.pause = Pause::Until(Instant::now() + wait, later(now, Some(wait)));
             }
             parcel.queued_at = outbox.queued_at;
             parcel.item = Some(item);
@@ -147,6 +171,8 @@ impl Parcel {
             .retain(|_, (draft, _)| Some(&*draft) == on_server);
         self.faults
             .retain(|file, _| row.files.iter().any(|one| one.id == *file && !one.dropped));
+        self.copying
+            .retain(|file| row.files.iter().any(|one| one.id == *file));
         self.row = row;
     }
 
@@ -156,6 +182,14 @@ impl Parcel {
         {
             job.sent = sent;
         }
+    }
+
+    /// The user opened it, from Deleted Items or not.
+    pub(super) const fn opened(&mut self, in_bin: bool) {
+        self.leave = Leave {
+            sent: false,
+            deleted: in_bin,
+        };
     }
 
     /// my-mail ends: what waits only for the user goes.
@@ -208,7 +242,8 @@ impl Parcel {
     /// The first file something has to be done for.
     fn next_file(&self) -> Option<&DraftFile> {
         self.row.files.iter().find(|file| {
-            file.dropped || (file.server_id.is_none() && !self.faults.contains_key(&file.id))
+            let is_held = self.faults.contains_key(&file.id) || self.copying.contains(&file.id);
+            file.dropped || (file.server_id.is_none() && !is_held)
         })
     }
 
@@ -282,6 +317,13 @@ impl Parcel {
             && !self.waits_for_files()
     }
 
+    /// The server has what is here. What the user wanted left behind is.
+    fn is_saved(&mut self) {
+        self.tries = 0;
+        self.trouble = None;
+        self.leave = Leave::default();
+    }
+
     fn stop_file(&mut self) {
         if let Some(job) = &mut self.file {
             job.cancel = None;
@@ -289,7 +331,7 @@ impl Parcel {
     }
 
     /// Ends what runs, but never the sending: its answer is wanted whatever happens.
-    fn halt(&mut self) {
+    pub(super) fn halt(&mut self) {
         if let Some(job) = self.job.take_if(|job| !matches!(job.what, What::Send(_))) {
             job.work.abort();
         }
@@ -365,6 +407,8 @@ impl Parcel {
                 _ => OutboxState::Unsure,
             },
             State::Sending(_) => OutboxState::Sending,
+            State::Failed(FailureReason::SentElsewhere) => OutboxState::AlreadySent,
+            State::Failed(FailureReason::DeletedElsewhere) => OutboxState::DeletedElsewhere,
             State::Failed(reason) => OutboxState::Failed {
                 reason,
                 files: self.file_names(|file| self.faults.contains_key(&file.id)),
@@ -451,6 +495,8 @@ impl<M: Mailbox> Hub<M> {
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
+        // It counts for this round only: later the server may have something else.
+        let is_checked = std::mem::take(&mut parcel.checked);
         if parcel.job.is_some() {
             return;
         }
@@ -510,6 +556,10 @@ impl<M: Mailbox> Hub<M> {
             let Ok(attempt) = item.begin(Timestamp::now()) else {
                 return;
             };
+            if !is_checked {
+                self.begin(id, What::Check);
+                return;
+            }
             parcel.item = Some(item);
             if self.write_item(id).await.is_ok() {
                 self.begin(id, What::Send(attempt));
@@ -560,6 +610,7 @@ impl<M: Mailbox> Hub<M> {
             client,
             sources,
             draft: id,
+            patience: self.config.send_patience,
         }))
     }
 
@@ -576,21 +627,26 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         let row = parcel.row.clone();
-        let may_part = parcel.item.is_none() || parcel.again;
-        let patience = self.config.send_patience;
+        let leave = if parcel.item.is_none() {
+            Leave::ALL
+        } else {
+            parcel.leave
+        };
         let message = row.server.as_ref().and_then(|copy| graph_id(&copy.id));
         let work = self.tasks.spawn(async move {
             let end = match (what, message) {
-                (What::Text, _) => End::Text(courier.save(may_part).await),
+                (What::Text, _) => End::Text(courier.save(leave).await),
+                (What::Check, _) => End::Checked(courier.check(&row).await),
                 (What::Discard, _) => End::Discarded(courier.discard(&row).await),
                 (What::Send(attempt), Some(message)) => courier.send(message, attempt).await,
-                (What::Look, Some(message)) => courier.look(message, patience).await,
+                (What::Look, Some(message)) => courier.look(message).await,
                 // It was never saved, so it was never sent.
                 (What::Send(attempt), None) => End::Sent {
                     attempt,
                     result: Err(GraphError::InvalidInput("the message is not on the server")),
+                    found: None,
                 },
-                (What::Look, None) => End::Looked(Ok(SendState::Gone)),
+                (What::Look, None) => End::Looked(Ok(Found::Gone)),
             };
             Report::Ended(id, end)
         });
@@ -705,7 +761,12 @@ impl<M: Mailbox> Hub<M> {
         }
         match end {
             End::Text(result) => self.text_ended(id, result, now).await,
-            End::Sent { attempt, result } => self.send_ended(id, attempt, result, now).await,
+            End::Checked(result) => self.check_ended(id, result, now).await,
+            End::Sent {
+                attempt,
+                result,
+                found,
+            } => self.send_ended(id, attempt, result, found, now).await,
             End::Looked(result) => self.look_ended(id, result, now).await,
             End::Discarded(Ok(())) => {
                 self.parcels.remove(&id);
@@ -721,35 +782,125 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         match result {
-            Ok(TextEnd::Saved | TextEnd::Gone) => {
-                parcel.tries = 0;
-                parcel.trouble = None;
-            }
-            Ok(TextEnd::Parted) => {
-                parcel.tries = 0;
-                parcel.trouble = None;
-                parcel.stop_file();
-                let is_again = std::mem::take(&mut parcel.again);
-                let subject = parcel.fields.subject.clone();
-                if !is_again {
-                    let notice = Notice::ChangedElsewhere { draft: id, subject };
-                    self.emit(WritingEvent::Notice(notice));
+            Ok(TextEnd::Saved | TextEnd::Gone) => parcel.is_saved(),
+            Ok(TextEnd::Parted(other)) => {
+                // The user, who is not told, said that another copy is to go beside the one that is out.
+                let is_out = other.id.is_none();
+                let is_wanted = is_out && parcel.leave.sent;
+                let is_queued = parcel.item.is_some();
+                parcel.is_saved();
+                if !is_wanted {
+                    self.parted(id, other).await;
+                    if is_out && is_queued {
+                        // Send was pressed while it was being found out, so without knowing it.
+                        self.failed(id, FailureReason::SentElsewhere).await;
+                    }
                 }
             }
-            Ok(TextEnd::WasSent) => {
-                let Some(item) = &mut parcel.item else {
-                    return;
-                };
-                let last = my_mail_compose::AttemptId::from_raw(item.record().attempts);
-                if item.finish(last, Outcome::Accepted).is_ok() {
-                    // An attempt of ours arrived after all.
-                    self.sent(id, now).await;
-                } else {
-                    // Somebody sent it from another device, perhaps with another text.
-                    self.failed(id, FailureReason::Refused).await;
-                }
-            }
+            Ok(TextEnd::WasSent { is_ours }) => self.sent_already(id, is_ours, now).await,
+            Ok(TextEnd::WasDeleted) => self.failed(id, FailureReason::DeletedElsewhere).await,
             Err(trouble) => self.troubled(id, &trouble, now).await,
+        }
+    }
+
+    async fn check_ended(&mut self, id: DraftId, result: Result<CheckEnd, Trouble>, now: Instant) {
+        self.reload(id).await;
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        match result {
+            Ok(CheckEnd::Same) => parcel.checked = true,
+            // What there is to do first is worked out from what is stored.
+            Ok(CheckEnd::Stale) => {}
+            Ok(CheckEnd::Parted(other)) => self.parted(id, other).await,
+            Ok(CheckEnd::WasSent { is_ours }) => self.sent_already(id, is_ours, now).await,
+            Ok(CheckEnd::WasDeleted) => self.failed(id, FailureReason::DeletedElsewhere).await,
+            Err(trouble) => self.troubled(id, &trouble, now).await,
+        }
+    }
+
+    /// It is a draft of its own now, beside what another device made of it.
+    async fn parted(&mut self, id: DraftId, other: Other) {
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        parcel.stop_file();
+        parcel.partings += 1;
+        let is_restless = parcel.item.is_some() && parcel.partings > MAX_PARTINGS;
+        let notice = Notice::ChangedElsewhere {
+            draft: id,
+            subject: parcel.fields.subject.clone(),
+            still_draft: other.id.is_some(),
+            changed_at: other.changed_at,
+        };
+        parcel.other = Some(other).filter(|other| other.id.is_some());
+        self.emit(WritingEvent::Notice(notice));
+        if is_restless {
+            // Each time leaves a draft behind; that must not go on for ever.
+            self.failed(id, FailureReason::TriedTooOften).await;
+        }
+    }
+
+    /// The message is among the sent ones, without an answer to an attempt of ours that says so.
+    /// `is_ours`: one of them had none, and what was sent is what is here.
+    async fn sent_already(&mut self, id: DraftId, is_ours: bool, now: Instant) {
+        let Some(item) = self
+            .parcels
+            .get_mut(&id)
+            .and_then(|parcel| parcel.item.as_mut())
+        else {
+            return;
+        };
+        let last = my_mail_compose::AttemptId::from_raw(item.record().attempts);
+        if is_ours && item.finish(last, Outcome::Accepted).is_ok() {
+            // An attempt of ours arrived after all.
+            self.sent(id, now).await;
+        } else {
+            // Somebody sent it from another device, or with another text: what is here stays.
+            self.failed(id, FailureReason::SentElsewhere).await;
+        }
+    }
+
+    /// What another device made of this draft, while the user has not chosen between the two.
+    pub(super) fn other_version(&self, id: DraftId) -> Option<(AccountId, ServerId)> {
+        let other = self.parcels.get(&id)?.other.as_ref()?;
+        Some((other.account, other.id.clone()?))
+    }
+
+    /// "Keep this one": the other version is deleted, as a draft is in Outlook.
+    pub(super) fn drop_other_version(&mut self, id: DraftId) {
+        let Some((account, server_id)) = self.other_version(id) else {
+            return;
+        };
+        let refuse = |hub: &Self, problem| {
+            hub.emit(WritingEvent::Notice(Notice::OtherNotDeleted {
+                draft: id,
+                problem,
+            }));
+        };
+        let client = match self.client(account) {
+            Some(Ok(client)) => client,
+            Some(Err(error)) => return refuse(self, Problem::from_graph(&error)),
+            None => return refuse(self, Problem::no_account()),
+        };
+        let Some(message) = graph_id(&server_id) else {
+            return refuse(self, Problem::not_found());
+        };
+        if let Some(parcel) = self.parcels.get_mut(&id) {
+            parcel.other = None;
+        }
+        self.tasks
+            .spawn(async move { Report::OtherDropped(id, throw_away(&client, &message).await) });
+    }
+
+    /// The other version is deleted, or it could not be.
+    pub(super) fn other_dropped(&self, id: DraftId, result: Result<(), GraphError>) {
+        if let Err(error) = result {
+            tracing::info!(kind = ?error.kind(), "the other version of a draft could not be deleted");
+            self.emit(WritingEvent::Notice(Notice::OtherNotDeleted {
+                draft: id,
+                problem: Problem::from_graph(&error),
+            }));
         }
     }
 
@@ -780,10 +931,12 @@ impl<M: Mailbox> Hub<M> {
             Err(trouble) => trouble,
         };
         tracing::warn!(error = %trouble, "a file of a draft is not uploaded");
+        let is_tried = parcel.tries >= self.config.pauses.len();
         let fault = match (&trouble, trouble.remedy()) {
             (Trouble::File(fault), _) => *fault,
             (_, Remedy::None(FailureReason::TooLarge)) => FileFault::TooLarge,
             (_, Remedy::None(_)) => FileFault::Refused,
+            (_, Remedy::Soon(_)) if is_tried => FileFault::Refused,
             _ => return self.troubled(id, &trouble, now).await,
         };
         if parcel
@@ -811,6 +964,7 @@ impl<M: Mailbox> Hub<M> {
         id: DraftId,
         attempt: my_mail_compose::AttemptId,
         result: Result<(), GraphError>,
+        found: Option<Found>,
         now: Instant,
     ) {
         let Some(parcel) = self.parcels.get_mut(&id) else {
@@ -819,7 +973,13 @@ impl<M: Mailbox> Hub<M> {
         let Some(item) = &mut parcel.item else {
             return;
         };
-        let outcome = outcome(&result, Timestamp::now());
+        let outcome = match found {
+            // An earlier attempt arrived after all.
+            Some(Found::Sent { is_ours: true }) => Outcome::Accepted,
+            Some(Found::Sent { is_ours: false }) => Outcome::Refused(FailureReason::SentElsewhere),
+            Some(Found::Gone) => Outcome::Refused(FailureReason::DeletedElsewhere),
+            Some(Found::StillDraft) | None => outcome(&result, Timestamp::now()),
+        };
         if let Err(error) = &result {
             tracing::warn!(kind = ?error.kind(), %error, "a message was not sent, or nobody knows");
         }
@@ -844,12 +1004,7 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    async fn look_ended(
-        &mut self,
-        id: DraftId,
-        result: Result<SendState, GraphError>,
-        now: Instant,
-    ) {
+    async fn look_ended(&mut self, id: DraftId, result: Result<Found, Trouble>, now: Instant) {
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
@@ -857,15 +1012,24 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         match result {
-            Ok(SendState::Sent) => {
+            Ok(Found::Sent { is_ours: true }) => {
                 if item.verified(Evidence::Sent).is_ok() {
                     self.sent(id, now).await;
                 }
             }
+            // The attempt came too late: what is here is not what went out.
+            Ok(Found::Sent { is_ours: false }) => {
+                let reason = FailureReason::SentElsewhere;
+                if let State::Unknown(attempt) = item.state()
+                    && item.finish(attempt, Outcome::Refused(reason)).is_ok()
+                {
+                    let _ = self.write_item(id).await;
+                    self.tell_failure(id, reason);
+                }
+            }
             // Still a draft, or gone: neither proves that the request is not under way any more.
-            Ok(SendState::StillDraft | SendState::Gone) => self.unsure(id).await,
-            Err(error) => {
-                let trouble = Trouble::Graph(error);
+            Ok(Found::StillDraft | Found::Gone) => self.unsure(id).await,
+            Err(trouble) => {
                 if matches!(trouble.remedy(), Remedy::None(_)) {
                     self.unsure(id).await;
                 } else {
@@ -910,7 +1074,8 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             Remedy::Later(after) => parcel.put_off(now, after, &pauses),
-            Remedy::None(reason) => {
+            Remedy::Soon(_) if parcel.tries < pauses.len() => parcel.put_off(now, None, &pauses),
+            Remedy::Soon(reason) | Remedy::None(reason) => {
                 parcel.put_off(now, Some(AFTER_REFUSAL), &pauses);
                 if parcel.item.is_some() && !parcel.row.dropped {
                     self.failed(id, reason).await;
@@ -938,11 +1103,16 @@ impl<M: Mailbox> Hub<M> {
 
     fn tell_failure(&self, id: DraftId, reason: FailureReason) {
         if let Some(parcel) = self.parcels.get(&id) {
-            self.emit(WritingEvent::Notice(Notice::Failed {
-                draft: id,
-                subject: parcel.fields.subject.clone(),
-                account: parcel.row.account,
-                reason,
+            let subject = parcel.fields.subject.clone();
+            self.emit(WritingEvent::Notice(match reason {
+                FailureReason::SentElsewhere => Notice::AlreadySent { draft: id, subject },
+                FailureReason::DeletedElsewhere => Notice::DeletedElsewhere { draft: id, subject },
+                reason => Notice::Failed {
+                    draft: id,
+                    subject,
+                    account: parcel.row.account,
+                    reason,
+                },
             }));
         }
     }
@@ -1104,7 +1274,8 @@ impl<M: Mailbox> Hub<M> {
         parcel.queued_at = now;
         parcel.quiet = false;
         parcel.looked = false;
-        parcel.again = false;
+        parcel.leave.sent = false;
+        parcel.partings = 0;
         parcel.told = None;
         if let Err(problem) = self.write_item(id).await {
             if let Some(parcel) = self.parcels.get_mut(&id) {
@@ -1128,6 +1299,7 @@ impl<M: Mailbox> Hub<M> {
         let Some(mut item) = parcel.item else {
             return self.open_draft(compose, id);
         };
+        let state = item.state();
         if item.take_back().is_err() {
             self.emit(WritingEvent::Notice(Notice::TooLate { draft: id }));
             return self.emit(not_opened(Problem::not_found()));
@@ -1135,6 +1307,18 @@ impl<M: Mailbox> Hub<M> {
         if let Err(error) = self.store.leave_outbox(id).await {
             tracing::error!(%error, "a message could not be taken out of the outbox");
             return self.emit(not_opened(Problem::from_store(&error)));
+        }
+        if matches!(
+            state,
+            State::Failed(FailureReason::SentElsewhere | FailureReason::DeletedElsewhere)
+        ) {
+            // The user has seen what became of the other: this is a new draft from here on.
+            let account = parcel.row.account;
+            if let Err(error) = self.store.part_draft(id, account, new_key()).await {
+                // It is parted when it is saved, too.
+                tracing::error!(%error, "a draft could not be parted from the one it was");
+            }
+            self.reload(id).await;
         }
         if let Some(parcel) = self.parcels.get_mut(&id) {
             parcel.item = None;
@@ -1164,6 +1348,15 @@ impl<M: Mailbox> Hub<M> {
         let Some(mut item) = parcel.item else {
             return;
         };
+        let leave = match item.state() {
+            // The user was told that it may arrive twice.
+            State::Unknown(_) => Leave::ALL,
+            State::Failed(FailureReason::DeletedElsewhere) => Leave {
+                sent: false,
+                deleted: true,
+            },
+            _ => Leave::default(),
+        };
         if item.send_again().is_err() || !parcel.end_look() {
             return;
         }
@@ -1186,13 +1379,23 @@ impl<M: Mailbox> Hub<M> {
             return;
         }
         if let Some(parcel) = self.parcels.get_mut(&id) {
-            parcel.again = true;
+            parcel.leave = leave;
+            parcel.partings = 0;
             parcel.quiet = false;
             parcel.go_on();
         }
     }
 
     pub(super) async fn was_sent(&mut self, id: DraftId) {
+        let elsewhere = State::Failed(FailureReason::SentElsewhere);
+        let parcel = self.parcels.get(&id);
+        if parcel.is_some_and(|parcel| parcel.item.is_some_and(|item| item.state() == elsewhere)) {
+            // A draft of its own that was made of it meanwhile goes too; the sent one stays.
+            if let Err(problem) = self.throw_away(id, Instant::now()).await {
+                tracing::error!(reason = ?problem.reason, "a message of the outbox stays there");
+            }
+            return;
+        }
         let dismissed = self.parcels.get_mut(&id).is_some_and(|parcel| {
             parcel.end_look()
                 && parcel

@@ -41,7 +41,6 @@ pub use policy::{Limits, Policy, RemoteContent};
 pub use report::{LimitsReached, RemoteFound, Report};
 pub use urls::{CID_SCHEME, content_id_of, is_public_address, remote_picture_url};
 
-use parse::MAX_WORK;
 use write::Written;
 
 /// How often a result is read again before only its text is kept. Real mail needs one or two
@@ -172,7 +171,7 @@ fn markup(
     policy: &Policy,
     limits: &mut LimitsReached,
 ) -> Option<(Written, RemoteFound, bool)> {
-    let mut work = MAX_WORK;
+    let mut work = policy.limits.max_work;
     let first = round(html, policy, false, limits, &mut work)?;
     // What the message wanted is only visible now; in later rounds it is gone.
     let remote = first.found.remote;
@@ -229,6 +228,19 @@ fn round(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::MAX_WORK;
+
+    #[test]
+    fn the_work_is_limited_by_the_policy() {
+        let html = "<p>a <b>b</b></p>".repeat(100);
+        let mut policy = Policy::default();
+        assert!(!sanitize(&html, &policy).report().limits.markup);
+        policy.limits.max_work = 10;
+        let safe = sanitize(&html, &policy);
+        assert!(safe.report().limits.markup && !safe.body().contains("<b>"));
+        policy.limits.max_work = u64::MAX;
+        assert!(!sanitize(&html, &policy).report().limits.markup);
+    }
 
     /// The body of `html` with only its text, as when markup does not settle.
     fn text_only(html: &str, policy: &Policy) -> Written {

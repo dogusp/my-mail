@@ -21,7 +21,7 @@ use my_mail_model::Timestamp;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use note::{crash_file, default_state_directory};
-pub use view::{AppCommand, AppEvent, Started, Stopped, TaughtKey};
+pub use view::{AppCommand, AppEvent, AppPage, Started, Stopped, TaughtKey};
 
 use self::instance::{Arrived, Claimed, Instance};
 use self::note::Note;

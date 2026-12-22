@@ -8,7 +8,11 @@
 //!
 //! **Deleting a folder** moves it into Deleted Items with everything in it. Only inside Deleted
 //! Items is it deleted for good, message by message first (see `deletions.rs`), and the folder itself only once
-//! the server says that it is empty.
+//! the server says that it is empty and still in Deleted Items.
+//!
+//! **Undoing a new folder** takes the folder away only when the server said that our request made it
+//! (`made_here`). One that was there already, made on another device, only gets the messages back that
+//! the user moved into it; and as nobody can say which it is when the answer was lost, it stays then too.
 
 use my_mail_model::{
     AccountId, CategoryColour, CategoryName, Classification, FailureReason, FolderId, FolderName,
@@ -163,13 +167,49 @@ pub(crate) fn tree(db: Db<'_>, id: i64) -> Result<Vec<i64>, StoreError> {
     )
 }
 
+/// The recursive table `up`: folder `?1` and every folder it lies in, by the parents shown.
+fn up() -> String {
+    format!(
+        "WITH RECURSIVE up(id, account_id, parent, role, depth) AS ( \
+         SELECT id, account_id, parent_server_id, role, 0 FROM folders WHERE id = ?1 UNION \
+         SELECT f.id, f.account_id, f.parent_server_id, f.role, u.depth + 1 \
+         FROM up AS u JOIN folders AS f ON f.account_id = u.account_id AND f.server_id = u.parent \
+         WHERE u.depth < {MAX_DEPTH}) "
+    )
+}
+
+/// The Deleted Items or Junk Email that folder `id` lies in, or is.
+pub(crate) fn bin(db: Db<'_>, id: i64) -> Result<Option<i64>, StoreError> {
+    db.first(
+        &format!(
+            "{}SELECT id FROM up WHERE role IN (?2, ?3) ORDER BY depth LIMIT 1",
+            up()
+        ),
+        params![
+            id,
+            role_to_column(FolderRole::DeletedItems),
+            role_to_column(FolderRole::JunkEmail)
+        ],
+        |row| row.get(0),
+    )
+}
+
+/// Whether folder `id`, or one it lies in, is where the user moved it and not yet on the server.
+pub(crate) fn is_moving(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
+    db.exists(
+        &format!(
+            "{}SELECT 1 FROM up JOIN folder_changes AS c ON c.folder_id = up.id WHERE c.moved = 1",
+            up()
+        ),
+        [id],
+    )
+}
+
 /// Whether folder `id` is Deleted Items or inside it.
 pub(crate) fn is_in_trash(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
-    let Some(known) = folder(db, id)? else {
-        return Ok(false);
-    };
-    match with_role(db, &known.account, FolderRole::DeletedItems)? {
-        Some(trash) => Ok(tree(db, trash)?.contains(&id)),
+    match bin(db, id)? {
+        Some(bin) => Ok(folder(db, bin)?
+            .is_some_and(|bin| bin.role == role_to_column(FolderRole::DeletedItems))),
         None => Ok(false),
     }
 }
@@ -442,10 +482,12 @@ pub(crate) fn delete(
     }))
 }
 
-/// Folder `id` is to be deleted for good, once its messages are: it is not shown any more.
+/// Folder `id`, which lies in `bin`, is to be deleted for good, once its messages are: it is not shown
+/// any more.
 pub(crate) fn delete_folder_forever(
     db: Db<'_>,
     id: i64,
+    bin: Option<i64>,
     step: i64,
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
@@ -461,11 +503,11 @@ pub(crate) fn delete_folder_forever(
         return Ok(());
     }
     db.run(
-        "INSERT INTO folder_changes (folder_id, step_id, forever, server_name, server_parent, \
-         server_hidden) SELECT id, ?2, 1, name, parent_server_id, is_hidden FROM folders \
-         WHERE id = ?1 ON CONFLICT (folder_id) DO UPDATE SET forever = 1, \
+        "INSERT INTO folder_changes (folder_id, step_id, forever, bin, server_name, server_parent, \
+         server_hidden) SELECT id, ?2, 1, ?3, name, parent_server_id, is_hidden FROM folders \
+         WHERE id = ?1 ON CONFLICT (folder_id) DO UPDATE SET forever = 1, bin = excluded.bin, \
          step_id = excluded.step_id, tries = 0, retry_at = NULL",
-        params![id, step],
+        params![id, step, bin.unwrap_or_default()],
     )?;
     db.run("UPDATE folders SET is_hidden = 1 WHERE id = ?1", [id])?;
     Ok(())
@@ -485,26 +527,47 @@ fn is_sent(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
     )
 }
 
-/// Takes back that folder `id` was created. An empty one the server never heard of just goes; any
-/// other goes to Deleted Items, whatever is in it by now.
-fn uncreate(db: Db<'_>, id: i64, step: i64) -> Result<(), StoreError> {
+/// What became of a folder whose creation was undone.
+pub(crate) enum Uncreated {
+    /// It goes; when the server has it, to Deleted Items like this.
+    Gone(Option<Other>),
+    /// It stays, for this reason.
+    Stays(FailureReason),
+}
+
+/// Takes back that folder `id` was created, after what the same step moved into it is back. One the
+/// server never heard of just goes, and one the server made for us goes to Deleted Items. It stays when
+/// anything is in it, and when it may have been there before: then it is not ours to take away.
+pub(crate) fn uncreate(db: Db<'_>, id: i64, step: i64) -> Result<Uncreated, StoreError> {
     let Some(known) = folder(db, id)? else {
-        return Ok(());
+        return Ok(Uncreated::Gone(None));
     };
+    let unheard_of = is_provisional(&known.server_id) && !is_sent(db, id)?;
+    let ours = db.exists(
+        "SELECT 1 FROM folders WHERE id = ?1 AND made_here = 1",
+        [id],
+    )?;
+    if !unheard_of && !ours {
+        return Ok(Uncreated::Stays(FailureReason::NotMadeHere));
+    }
     let used = db.exists(
         "SELECT 1 FROM messages WHERE folder_id = ?1 UNION ALL \
          SELECT 1 FROM folders WHERE account_id = ?2 AND parent_server_id = ?3",
         params![id, known.account, known.server_id],
     )?;
-    if is_provisional(&known.server_id) && !used && !is_sent(db, id)? {
+    if used {
+        return Ok(Uncreated::Stays(FailureReason::NotEmpty));
+    }
+    if unheard_of {
         db.run("DELETE FROM folders WHERE id = ?1", [id])?;
-        return Ok(());
+        return Ok(Uncreated::Gone(None));
     }
-    if let Some(id) = FolderId::from_raw(id) {
-        // Without a Deleted Items it stays, empty.
-        let _ = delete(db, id, step)?;
-    }
-    Ok(())
+    let id = FolderId::from_raw(id).ok_or_else(|| db.invalid("folders", "id"))?;
+    Ok(match delete(db, id, step)? {
+        Ok(moved) => Uncreated::Gone(Some(moved)),
+        // Without a Deleted Items there is no place for it.
+        Err(_) => Uncreated::Stays(FailureReason::Refused),
+    })
 }
 
 /// The server's word on a folder that is stored: what is shown is that, but for what the user
@@ -716,10 +779,13 @@ pub enum FolderTask {
         /// Whether that parent is Deleted Items, where a name that is taken gets a number.
         to_deleted_items: bool,
     },
-    /// Delete it for good if it is empty.
+    /// Delete it for good if it is empty and still lies in `bin`, at any depth.
     DeleteForever {
         /// The server's id of it.
         server_id: ServerId,
+        /// The Deleted Items or Junk Email it lay in when the user was asked; `None`: it is not to be
+        /// deleted any more.
+        bin: Option<ServerId>,
     },
 }
 
@@ -728,6 +794,10 @@ pub enum FolderTask {
 pub enum FolderResult {
     /// The server has it so now.
     Now(RemoteFolder),
+    /// Our request made it, so.
+    Made(RemoteFolder),
+    /// It was to be deleted for good, but was taken out of Deleted Items: it stays, so.
+    MovedElsewhere(RemoteFolder),
     /// It is gone from the server.
     Gone,
     /// The server refused.
@@ -741,19 +811,26 @@ pub(crate) fn folder_work(
     account: &str,
     now: Timestamp,
 ) -> Result<Option<FolderWork>, StoreError> {
-    // A folder in one that is not made yet waits for it; one to be deleted for good waits for its
-    // messages, and for the folders in it.
+    // A folder in one that is not made yet waits for it. One to be deleted for good is first made and
+    // moved as the user had it, and then waits for its messages and the folders in it, those that
+    // are to be deleted as well as those the user took out.
     let row = db.first(
         "SELECT f.id, f.server_id, f.name, f.parent_server_id, c.created, c.renamed, c.moved, \
-         c.unsure, c.server_name, c.server_parent, coalesce((SELECT p.role FROM folders AS p \
+         c.unsure, c.server_name, c.server_parent, \
+         (SELECT b.server_id FROM folders AS b WHERE b.id = c.bin), coalesce((SELECT p.role FROM folders AS p \
            WHERE p.account_id = f.account_id AND p.server_id = f.parent_server_id), '') \
          FROM folder_changes AS c JOIN folders AS f ON f.id = c.folder_id \
          WHERE f.account_id = ?1 AND (c.retry_at IS NULL OR c.retry_at <= ?2) \
          AND (c.created = 0 OR coalesce(c.server_parent, '') NOT LIKE 'my-mail:new:%') \
          AND (c.created = 1 OR c.moved = 0 OR coalesce(f.parent_server_id, '') \
               NOT LIKE 'my-mail:new:%') \
-         AND (c.forever = 0 OR (NOT EXISTS (SELECT 1 FROM message_deletions AS d \
+         AND (c.forever = 0 OR c.created = 1 OR c.renamed = 1 OR c.moved = 1 \
+              OR (NOT EXISTS (SELECT 1 FROM message_deletions AS d \
                 WHERE d.shown_in = f.id OR d.was_in = f.id) \
+              AND NOT EXISTS (SELECT 1 FROM message_shadows AS s WHERE s.folder_id = f.id) \
+              AND NOT EXISTS (SELECT 1 FROM folder_changes AS o JOIN folders AS i \
+                ON i.id = o.folder_id WHERE i.account_id = f.account_id AND o.moved = 1 \
+                AND o.server_parent = f.server_id) \
               AND NOT EXISTS (SELECT 1 FROM folders AS i JOIN folder_changes AS x \
                 ON x.folder_id = i.id AND x.forever = 1 WHERE i.account_id = f.account_id \
                 AND i.parent_server_id = f.server_id))) \
@@ -770,11 +847,11 @@ pub(crate) fn folder_work(
                     row.get::<_, bool>(7)?,
                 ),
                 (row.get::<_, String>(8)?, row.get::<_, Option<String>>(9)?),
-                row.get::<_, String>(10)?,
+                (row.get::<_, Option<String>>(10)?, row.get::<_, String>(11)?),
             ))
         },
     )?;
-    let Some(((id, server_id), (name, parent), flags, first, parent_role)) = row else {
+    let Some(((id, server_id), (name, parent), flags, first, (bin, parent_role))) = row else {
         return Ok(None);
     };
     let (created, renamed, moved, unsure) = flags;
@@ -804,6 +881,7 @@ pub(crate) fn folder_work(
     } else {
         FolderTask::DeleteForever {
             server_id: parse(server_id, "server_id")?,
+            bin: bin.map(|id| parse(id, "server_id")).transpose()?,
         }
     };
     db.run(
@@ -829,8 +907,9 @@ pub(crate) fn folder_done(
         return Ok(());
     };
     touched.account(&known.account);
+    let made = matches!(result, FolderResult::Made(_));
     match result {
-        FolderResult::Now(remote) => {
+        FolderResult::Now(remote) | FolderResult::Made(remote) => {
             if is_provisional(&known.server_id) {
                 let real = remote.server_id.as_str();
                 // The folder list may have brought it before the answer did.
@@ -843,6 +922,12 @@ pub(crate) fn folder_done(
                 }
                 become_real(db, &known.account, id, &known.server_id, real)?;
             }
+            if made {
+                db.run(
+                    "UPDATE folders SET made_here = 1 WHERE id = ?1 AND server_id = ?2",
+                    params![id, remote.server_id.as_str()],
+                )?;
+            }
             let (name, parent, hidden) = heard(db, id, &remote)?;
             db.run(
                 "UPDATE folders SET name = ?2, parent_server_id = ?3, is_hidden = ?4 WHERE id = ?1",
@@ -852,6 +937,41 @@ pub(crate) fn folder_done(
                 "UPDATE folder_changes SET unsure = 0, tries = 0, retry_at = NULL \
                  WHERE folder_id = ?1",
                 [id],
+            )?;
+            settle(db, id)?;
+            // The answer to a move into Deleted Items was lost, and the folder is not there: it never
+            // went, or somebody took it out again. It goes there (again), but no further.
+            let still_moving: Option<bool> = db.first(
+                "SELECT moved FROM folder_changes WHERE folder_id = ?1 AND forever = 1",
+                [id],
+                |row| row.get(0),
+            )?;
+            if still_moving == Some(true) {
+                let inside = tree(db, id)?;
+                super::deletions::call_off(db, &inside)?;
+                for folder in inside {
+                    db.run(
+                        "UPDATE folder_changes SET bin = 0 WHERE folder_id = ?1 AND forever = 1",
+                        [folder],
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        FolderResult::MovedElsewhere(remote) => {
+            let step: Option<i64> = db.first(
+                "UPDATE folder_changes SET forever = 0, bin = NULL, unsure = 0, tries = 0, \
+                 retry_at = NULL WHERE folder_id = ?1 RETURNING step_id",
+                [id],
+                |row| row.get(0),
+            )?;
+            if let Some(step) = step {
+                steps::fail(db, step, FailureReason::MovedElsewhere, None)?;
+            }
+            let (name, parent, hidden) = heard(db, id, &remote)?;
+            db.run(
+                "UPDATE folders SET name = ?2, parent_server_id = ?3, is_hidden = ?4 WHERE id = ?1",
+                params![id, name, parent, hidden],
             )?;
             settle(db, id)
         }
@@ -1449,12 +1569,8 @@ pub(crate) fn take_back(
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
     match other {
-        Other::Created { folder: id } => {
-            if let Some(known) = folder(db, *id)? {
-                touched.account(&known.account);
-            }
-            uncreate(db, *id, step)
-        }
+        // `undo` does these last, each as a step of its own.
+        Other::Created { .. } => Ok(()),
         Other::Folder {
             folder: id,
             was,

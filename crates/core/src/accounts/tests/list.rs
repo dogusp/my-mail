@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use my_mail_auth::CredentialStoreError;
 use my_mail_model::{AccountId, AppRegistration, DisplayName, NewAccount};
-use my_mail_store::{Store, StoreError};
+use my_mail_store::{NewDraft, OutboxRow, Store, StoreError};
 
 use super::support::{Bench, Call, FakeVault, FaultyRecords, Op, Person, Platform, failed};
 use crate::accounts::manager::moved;
-use crate::accounts::{AccountAction, AccountSummary, AccountsProblem};
+use crate::accounts::{AccountAction, AccountSummary, AccountsProblem, RemovalFacts};
 use crate::{Command, Event};
 
 /// A bench with `n` accounts, added through sign-in.
@@ -495,5 +495,78 @@ async fn an_undo_while_the_removal_is_being_finished_is_too_late() {
     gate.send(()).unwrap();
     bench.quiet().await;
     assert_eq!(bench.rows().await.len(), 0);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn what_a_removal_would_lose_is_told_before_it() {
+    let (mut bench, accounts) = with_accounts(2).await;
+    let store = bench.records.store.clone();
+    let facts = |account: usize, changes, unsent| RemovalFacts {
+        account: accounts[account].clone(),
+        changes,
+        unsent,
+    };
+    let ask = |account: usize| Command::DescribeRemoval {
+        account: accounts[account].id,
+    };
+    bench.send(ask(0));
+    let nothing = facts(0, 0, 0);
+    assert!(nothing.loses_nothing());
+    assert_eq!(bench.next().await, Event::Removal(nothing));
+
+    let colour = my_mail_model::CategoryColour::NONE;
+    let made = store.create_category(accounts[0].id, "Red".to_owned(), colour, None);
+    made.await.unwrap().unwrap();
+    let draft = store.add_draft(NewDraft {
+        account: accounts[0].id,
+        key: "k".to_owned(),
+        fields: "{}".to_owned(),
+        body: String::new(),
+        server: None,
+    });
+    let row = OutboxRow {
+        state: "queued".to_owned(),
+        attempts: 0,
+        counted: 0,
+        unanswered: false,
+        uploads_pending: false,
+        queued_at: my_mail_model::Timestamp::now(),
+    };
+    store.write_outbox(draft.await.unwrap(), row).await.unwrap();
+    bench.send(ask(0));
+    let (both, none) = (facts(0, 1, 1), facts(1, 0, 0));
+    assert!(!both.loses_nothing());
+    assert_eq!(bench.next().await, Event::Removal(both.clone()));
+    bench.send(ask(1));
+    assert_eq!(bench.next().await, Event::Removal(none));
+
+    // Asking changed nothing. Removed, it is answered with the list; and back, nothing was lost.
+    assert!(!bench.rows().await[0].removal_pending);
+    bench.send(Command::RemoveAccount {
+        account: accounts[0].id,
+    });
+    bench.list().await;
+    bench.count(1).await;
+    bench.next().await;
+    bench.send(ask(0));
+    assert_eq!(ids(&bench.list().await), [accounts[1].id]);
+    bench.send(Command::UndoRemoveAccount {
+        account: accounts[0].id,
+    });
+    bench.list().await;
+    bench.count(2).await;
+    bench.send(ask(0));
+    assert_eq!(bench.next().await, Event::Removal(both));
+
+    // The database cannot say: that is told too.
+    let broken = StoreError::NotFound { id: accounts[0].id };
+    bench.records.fail(Call::NotOnServer, broken);
+    bench.send(ask(0));
+    bench.list().await;
+    let Event::AccountsProblem(problem) = bench.next().await else {
+        panic!("a question that cannot be answered is a problem");
+    };
+    assert_eq!(problem.action, AccountAction::Remove);
     bench.stop().await;
 }

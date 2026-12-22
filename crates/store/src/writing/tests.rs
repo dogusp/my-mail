@@ -3,7 +3,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::testing::{person, remote_folder, remote_message};
-use crate::{FolderChange, FolderPage, MessageChange, MessagePage};
+use crate::{FolderChange, FolderPage, MessageChange, MessagePage, NotOnServer};
 
 async fn store() -> (TempDir, Store) {
     let root = tempfile::tempdir().unwrap();
@@ -70,6 +70,7 @@ fn queued(state: &str) -> OutboxRow {
         state: state.to_owned(),
         attempts: 2,
         counted: 1,
+        unanswered: false,
         uploads_pending: true,
         queued_at: Timestamp::from_unix_millis(9),
     }
@@ -184,9 +185,14 @@ async fn a_file_is_kept_until_neither_side_needs_it() {
     store.drop_draft_file(plan).await.unwrap();
     let row = store.draft(id).await.unwrap().unwrap();
     assert!(row.files[0].dropped && row.files[0].asked);
-    assert_eq!((&row.files[0].stored, copies_on_disk(&store)), (&None, 0));
+    // It may arrive late, and is known by its content then.
+    assert_eq!(
+        (row.files[0].stored.as_ref(), copies_on_disk(&store)),
+        (Some(&stored), 1)
+    );
     store.delete_draft_file(plan).await.unwrap();
     assert_eq!(store.draft(id).await.unwrap().unwrap().files, []);
+    assert_eq!(copies_on_disk(&store), 0);
 
     // Never sent: gone at once.
     let mut other = file("b");
@@ -207,6 +213,51 @@ async fn a_file_is_kept_until_neither_side_needs_it() {
     late.copy = Some(copied(&store, "d"));
     assert_eq!(store.add_draft_file(id, late).await.unwrap(), None);
     assert_eq!(copies_on_disk(&store), 0);
+}
+
+/// The place of a file that is being copied becomes the file; both or neither.
+#[tokio::test]
+async fn a_file_takes_the_place_that_was_held_for_it() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let place = store.add_draft_file(id, file("a")).await.unwrap().unwrap();
+    let mut whole = file("a");
+    whole.copy = Some(copied(&store, "whole"));
+    let new = store.replace_draft_file(id, place, whole).await.unwrap();
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!((row.files.len(), Some(row.files[0].id)), (1, new));
+    assert!(row.files[0].stored.is_some());
+    assert_eq!(copies_on_disk(&store), 1);
+    // The draft is gone: nothing is left of it.
+    store.delete_draft(id).await.unwrap();
+    let mut late = file("a");
+    late.copy = Some(copied(&store, "late"));
+    let late = store.replace_draft_file(id, place, late).await.unwrap();
+    assert_eq!((late, copies_on_disk(&store)), (None, 0));
+}
+
+/// What the server was asked to write is known until it is confirmed, and not for ever.
+#[tokio::test]
+async fn words_are_ours_until_they_are_confirmed() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let written = async || store.draft(id).await.unwrap().unwrap().written;
+    assert_eq!(written().await, Vec::<[u8; 32]>::new());
+    store.draft_writing(id, vec![[1; 32]]).await.unwrap();
+    store.draft_writing(id, vec![[2; 32]]).await.unwrap();
+    // The same again is known once.
+    store.draft_writing(id, vec![[2; 32]]).await.unwrap();
+    assert_eq!(written().await, [[1; 32], [2; 32]]);
+    store.draft_confirmed(id, vec![[2; 32]]).await.unwrap();
+    assert_eq!(written().await, [[1; 32]], "a late one may still arrive");
+    for number in 10..30 {
+        store.draft_writing(id, vec![[number; 32]]).await.unwrap();
+    }
+    let last = written().await;
+    assert_eq!(last.len(), MAX_WRITTEN);
+    assert_eq!(last.last(), Some(&[29; 32]));
 }
 
 #[tokio::test]
@@ -437,6 +488,67 @@ async fn only_what_the_server_has_whole_is_tidied_away() {
     assert_eq!(copies_on_disk(&store), 1);
 }
 
+/// A draft gives way to a newer one of the server's only as long as it is the one that was compared.
+#[tokio::test]
+async fn a_draft_gives_way_only_when_nothing_happened_to_it() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let from_server = async |key: &str| {
+        let mut new = new(account, key);
+        new.server = Some(server(key));
+        let id = store.add_draft(new).await.unwrap();
+        store.draft(id).await.unwrap().unwrap()
+    };
+
+    let written = from_server("written").await;
+    store
+        .write_draft(written.id, "{}".into(), Some("<p>More</p>".into()))
+        .await
+        .unwrap();
+    // Also when the server has that by now.
+    let saved = from_server("saved").await;
+    store
+        .write_draft(saved.id, "{}".into(), None)
+        .await
+        .unwrap();
+    store
+        .draft_saved(saved.id, server("saved"), Some(2))
+        .await
+        .unwrap();
+    let dropped = from_server("dropped").await;
+    store.drop_draft(dropped.id, true).await.unwrap();
+    let waiting = from_server("waiting").await;
+    store
+        .write_outbox(waiting.id, queued("queued"))
+        .await
+        .unwrap();
+    let with_file = from_server("with-file").await;
+    store
+        .add_draft_file(with_file.id, file("a.txt"))
+        .await
+        .unwrap();
+    let parted = from_server("parted").await;
+    store
+        .draft_saved(parted.id, server("another"), None)
+        .await
+        .unwrap();
+    for row in [&written, &saved, &dropped, &waiting, &with_file, &parted] {
+        assert!(!store.give_way(row).await.unwrap(), "{row:?}");
+        assert!(store.draft(row.id).await.unwrap().is_some());
+    }
+
+    let same = from_server("same").await;
+    let mut copy = file("b.txt");
+    copy.server_id = Some("b".parse().unwrap());
+    copy.copy = Some(copied(&store, "data"));
+    store.add_draft_file(same.id, copy).await.unwrap();
+    assert_eq!(copies_on_disk(&store), 1);
+    assert!(store.give_way(&same).await.unwrap());
+    assert_eq!(store.draft(same.id).await.unwrap(), None);
+    assert_eq!(copies_on_disk(&store), 0);
+    assert!(!store.give_way(&same).await.unwrap(), "it is gone");
+}
+
 #[tokio::test]
 async fn a_row_nobody_can_read_does_not_hide_the_others() {
     let (_root, store) = store().await;
@@ -596,4 +708,41 @@ fn debug_says_nothing_of_what_was_written() {
         file("plan.txt").copy
     );
     assert!(!shown.contains("Hello"), "{shown}");
+}
+
+/// What only this computer has of an account outlasts its removal's Undo, and goes with the account.
+#[tokio::test]
+async fn what_the_server_lacks_is_counted_for_each_account() {
+    let (_root, store) = store().await;
+    let (one, two) = (account(&store, 1).await, account(&store, 2).await);
+    let facts = |changes, unsent| NotOnServer { changes, unsent };
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(0, 0));
+    for (account, key) in [(one, "a"), (one, "b"), (two, "c")] {
+        let id = store.add_draft(new(account, key)).await.unwrap();
+        store
+            .write_outbox(id, queued("failed:refused"))
+            .await
+            .unwrap();
+    }
+    // A draft that is not to be sent is no unsent mail.
+    store.add_draft(new(one, "d")).await.unwrap();
+    for name in ["Red", "Blue"] {
+        let colour = my_mail_model::CategoryColour::NONE;
+        let made = store.create_category(one, name.to_owned(), colour, None);
+        made.await.unwrap().unwrap();
+    }
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, 2));
+    assert_eq!(store.not_on_server(two).await.unwrap(), facts(0, 1));
+    assert_eq!(store.waiting_steps().await.unwrap(), 2);
+
+    store.set_removal_pending(one, true).await.unwrap();
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, 2));
+    assert_eq!(store.waiting_steps().await.unwrap(), 0, "nobody sends them");
+    store.set_removal_pending(one, false).await.unwrap();
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, 2));
+    assert_eq!(store.waiting_steps().await.unwrap(), 2);
+
+    store.remove_account(one).await.unwrap();
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(0, 0));
+    assert_eq!(store.not_on_server(two).await.unwrap(), facts(0, 1));
 }

@@ -5,7 +5,7 @@
 //! Every run gets a D-Bus address that leads nowhere, so the desktop's real settings portal
 //! never decides a test's theme (without a portal the core falls back to light) and the real
 //! keyring is never reached, and each test a folder of its own with `HOME`, `XDG_DATA_HOME`,
-//! `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` inside it, so the user's are never touched and no two
+//! `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` inside it, so the user's are never touched and no two
 //! tests share a database.
 
 // A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
@@ -52,6 +52,7 @@ fn in_test_folder(command: &mut Command) {
         ("XDG_DATA_HOME", "data"),
         ("XDG_CONFIG_HOME", "config"),
         ("XDG_CACHE_HOME", "cache"),
+        ("XDG_STATE_HOME", "state"),
     ] {
         let path = folder.join(sub);
         std::fs::create_dir_all(&path).expect("the test's folder can be made");
@@ -237,6 +238,48 @@ fn assert_closed_cleanly(status: ExitStatus, lines: &[String], expected_reason: 
         problems.is_empty(),
         "errors or warnings logged:\n{problems:?}"
     );
+}
+
+/// A crash ends the process with its own signal, and leaves what the next start needs to say so.
+#[test]
+fn a_crash_is_noted_and_the_next_start_reads_it() {
+    use std::os::unix::process::ExitStatusExt as _;
+    const SIGABRT: i32 = 6;
+    let command = app();
+    let state = command
+        .get_envs()
+        .find_map(|(name, value)| (name == "XDG_STATE_HOME").then_some(value?))
+        .expect("the test's own state folder");
+    let crash = std::path::Path::new(state).join("my-mail").join("crash");
+    let _ = std::fs::remove_file(&crash);
+    // No core dump of a crash that is meant.
+    let mut limited = Command::new("prlimit");
+    limited.args(["--core=0", BINARY]);
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => limited.env(name, value),
+            None => limited.env_remove(name),
+        };
+    }
+    let mut run = Running::spawn(limited, &[]);
+    run.wait_for("status shown status=\"Ready\" accounts=0", START_TIMEOUT);
+    run.signal("ABRT");
+    let (status, _) = run.finish();
+    assert_eq!(status.signal(), Some(SIGABRT));
+    let noted = std::fs::read_to_string(&crash).expect("the crash is noted");
+    let (signal, seconds) = noted.trim_end().split_once(' ').expect("two numbers");
+    assert_eq!(signal, "6");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(now.abs_diff(seconds.parse().expect("seconds")) < 60);
+    // The next one reads it, once, and closes cleanly.
+    let mut run = Running::start(&[]);
+    run.wait_for("status shown status=\"Ready\" accounts=0", START_TIMEOUT);
+    assert!(!crash.exists());
+    run.signal("TERM");
+    assert!(run.finish().0.success());
 }
 
 #[test]

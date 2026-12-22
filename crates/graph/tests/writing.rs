@@ -287,33 +287,69 @@ async fn sending_is_accepted_or_refused() {
     }
 }
 
+/// The wait, or a new sign-in, may have been long: whoever asked compares the draft again first.
 #[tokio::test]
-async fn a_send_that_was_turned_away_is_sent_again() {
-    let server = MockServer::start().await;
-    // Throttled, then with a refused token: neither did anything.
-    for answer in [
-        json(429, fixture("error-throttled.json", &server)).insert_header("Retry-After", "0"),
-        json(401, fixture("error-invalid-token.json", &server)),
+async fn a_send_or_move_that_was_turned_away_is_not_repeated() {
+    for verb in ["send", "move"] {
+        for (answer, kind) in [
+            (429, ErrorKind::Throttled),
+            (509, ErrorKind::Throttled),
+            (401, ErrorKind::Throttled),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(format!("{DRAFT}/{verb}")))
+                .respond_with(ResponseTemplate::new(answer).insert_header("Retry-After", "0"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let tokens = Arc::new(FakeTokens::default());
+            let graph = client_with(&server, tokens.clone());
+            let error = match verb {
+                "send" => graph.send_draft(&draft_id()).await,
+                _ => graph.discard_draft(&draft_id()).await,
+            }
+            .unwrap_err();
+            assert_eq!(error.kind(), kind, "{verb} {answer}: {error:?}");
+            // The next one has another token.
+            assert_eq!(tokens.rejected().len(), usize::from(answer == 401));
+        }
+    }
+}
+
+/// What the answer says is how the draft was after this request, whatever happens to it later.
+#[tokio::test]
+async fn writing_a_draft_tells_how_it_left_it() {
+    let saved = r#"{"id":"AAMkAFAKE-draft=","isDraft":true,"subject":"S",
+        "body":{"contentType":"html","content":"<html>as kept</html>"},
+        "bccRecipients":[{"emailAddress":{"address":"b@example.com"}}]}"#;
+    for (answer, told) in [
+        (json(200, saved.into()), true),
+        (json(200, r#"{"id":"AAMkAFAKE-draft="}"#.into()), false),
+        (json(200, "<html>".into()), false),
+        (ResponseTemplate::new(204), false),
     ] {
-        Mock::given(method("POST"))
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path(DRAFT))
             .respond_with(answer)
-            .up_to_n_times(1)
             .expect(1)
             .mount(&server)
             .await;
+        let left = client(&server)
+            .update_draft(&draft_id(), &written())
+            .await
+            .unwrap();
+        assert_eq!(left.is_some(), told);
+        if let Some(left) = left {
+            assert_eq!(
+                left.body.content,
+                BodyContent::Html("<html>as kept</html>".into())
+            );
+            assert_eq!(left.body.bcc.len(), 1);
+            assert!(!left.is_looked_up);
+        }
     }
-    Mock::given(method("POST"))
-        .and(header("authorization", "Bearer token-2"))
-        .respond_with(ResponseTemplate::new(202))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let tokens = Arc::new(FakeTokens::default());
-    client_with(&server, tokens.clone())
-        .send_draft(&draft_id())
-        .await
-        .unwrap();
-    assert_eq!(tokens.rejected(), ["token-1"]);
 }
 
 #[tokio::test]
@@ -576,7 +612,10 @@ async fn a_large_file_goes_up_in_ranges_without_the_token() {
         .attach(&mut upload, &mut source, |sent| told.push(sent), pending())
         .await
         .unwrap();
-    assert_eq!(id, AttachmentId::from_stored("AAkAFAKE-big="));
+    assert_eq!(
+        id, None,
+        "the id in Location may have another form than the list's"
+    );
     assert_eq!(told, [2_097_152, 4_194_304, 5_242_880]);
     assert_eq!(*uploads.kept.lock().unwrap(), *source.get_ref());
     let requests = uploads.server.received_requests().await.unwrap();

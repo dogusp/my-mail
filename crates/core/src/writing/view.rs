@@ -53,6 +53,8 @@ pub enum Start {
     /// A draft of this computer: after a crash, or a toast's "Open". One in the outbox is not opened;
     /// that is [`WritingCommand::TakeBack`].
     Draft(DraftId),
+    /// What another device made of this draft ([`Notice::ChangedElsewhere`]).
+    OtherVersion(DraftId),
 }
 
 impl fmt::Debug for Start {
@@ -70,6 +72,7 @@ impl fmt::Debug for Start {
                 .finish(),
             Self::Message(message) => f.debug_tuple("Message").field(message).finish(),
             Self::Draft(draft) => f.debug_tuple("Draft").field(draft).finish(),
+            Self::OtherVersion(draft) => f.debug_tuple("OtherVersion").field(draft).finish(),
         }
     }
 }
@@ -259,6 +262,12 @@ pub enum WritingCommand {
         /// The opening to show it in.
         compose: ComposeId,
     },
+    /// Keep the draft as it is here, and delete what another device made of it
+    /// ([`Notice::ChangedElsewhere`]).
+    DropOtherVersion {
+        /// The draft.
+        draft: DraftId,
+    },
     /// Look once more whether a message was sent.
     Look {
         /// The message.
@@ -325,7 +334,7 @@ pub enum WritingCommand {
     ChooseSignature {
         /// The account.
         account: AccountId,
-        /// For replies, or for new mail and forwards.
+        /// For replies and forwards, or for new mail.
         replies: bool,
         /// Which; `None` for none.
         signature: Option<SignatureId>,
@@ -361,6 +370,7 @@ impl WritingCommand {
             Self::QueryOutbox => "QueryOutbox",
             Self::QueryOutboxText { .. } => "QueryOutboxText",
             Self::TakeBack { .. } => "TakeBack",
+            Self::DropOtherVersion { .. } => "DropOtherVersion",
             Self::Look { .. } => "Look",
             Self::SendAgain { .. } => "SendAgain",
             Self::WasSent { .. } => "WasSent",
@@ -457,7 +467,8 @@ pub enum WritingEvent {
         /// What.
         question: Question,
     },
-    /// It can be kept nowhere: the disk refuses it and Microsoft cannot be reached. The window stays.
+    /// It can be kept nowhere: the disk refuses it and Microsoft cannot be reached. The window stays,
+    /// unless my-mail is being closed.
     CannotKeep {
         /// The mail.
         compose: ComposeId,
@@ -740,6 +751,8 @@ pub enum FileFault {
     Gone,
     /// Microsoft refused it.
     Refused,
+    /// my-mail was closed before it was copied: it has to be attached again.
+    CutOff,
 }
 
 /// What stops the sending.
@@ -845,7 +858,11 @@ impl OutboxMessage {
     pub const fn needs_you(&self) -> bool {
         matches!(
             self.state,
-            OutboxState::Unsure | OutboxState::Failed { .. } | OutboxState::SignIn
+            OutboxState::Unsure
+                | OutboxState::Failed { .. }
+                | OutboxState::SignIn
+                | OutboxState::AlreadySent
+                | OutboxState::DeletedElsewhere
         )
     }
 }
@@ -891,11 +908,20 @@ pub enum OutboxState {
     SignIn,
     /// It was not sent. Needs the user.
     Failed {
-        /// Why.
+        /// Why. [`FailureReason::SentElsewhere`] and [`FailureReason::DeletedElsewhere`] are states of
+        /// their own below.
         reason: FailureReason,
         /// The files that could not be uploaded: [`WritingCommand::SendWithoutFiles`].
         files: Vec<SafeFileName>,
     },
+    /// It was sent from another device before this one came to it, perhaps with another text. Needs the
+    /// user: [`WritingCommand::WasSent`] takes it out, [`WritingCommand::TakeBack`] opens what is
+    /// written here as a new draft. [`WritingCommand::SendAgain`] does nothing.
+    AlreadySent,
+    /// It was deleted on another device while it waited, so it was not sent. Needs the user:
+    /// [`WritingCommand::SendAgain`] sends it all the same, [`WritingCommand::TakeBack`] and
+    /// [`WritingCommand::DeleteUnsent`] are the other two ways.
+    DeletedElsewhere,
 }
 
 /// Something to say in a toast. Those of a `draft` replace what was said of it before.
@@ -946,6 +972,21 @@ pub enum Notice {
         /// Its subject.
         subject: String,
     },
+    /// "“…” was already sent from another device.": see [`OutboxState::AlreadySent`].
+    AlreadySent {
+        /// The message.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+    },
+    /// "“…” was deleted on another device, so it wasn't sent.": see
+    /// [`OutboxState::DeletedElsewhere`].
+    DeletedElsewhere {
+        /// The message.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+    },
     /// It could not be taken back: it is on its way.
     TooLate {
         /// The message.
@@ -958,6 +999,18 @@ pub enum Notice {
         draft: DraftId,
         /// Its subject.
         subject: String,
+        /// The other version is a draft, too, and one of the two can be chosen
+        /// ([`Start::OtherVersion`], [`WritingCommand::DropOtherVersion`]). Otherwise it was sent.
+        still_draft: bool,
+        /// When it was changed there.
+        changed_at: Option<Timestamp>,
+    },
+    /// The other version could not be deleted; both are still there.
+    OtherNotDeleted {
+        /// The draft.
+        draft: DraftId,
+        /// Why.
+        problem: Problem,
     },
 }
 
@@ -970,8 +1023,11 @@ impl fmt::Debug for Notice {
             Self::Sent { draft } => write!(f, "Sent({draft})"),
             Self::Failed { draft, reason, .. } => write!(f, "Failed({draft}, {reason:?})"),
             Self::Unsure { draft, .. } => write!(f, "Unsure({draft})"),
+            Self::AlreadySent { draft, .. } => write!(f, "AlreadySent({draft})"),
+            Self::DeletedElsewhere { draft, .. } => write!(f, "DeletedElsewhere({draft})"),
             Self::TooLate { draft } => write!(f, "TooLate({draft})"),
             Self::ChangedElsewhere { draft, .. } => write!(f, "ChangedElsewhere({draft})"),
+            Self::OtherNotDeleted { draft, .. } => write!(f, "OtherNotDeleted({draft})"),
         }
     }
 }
@@ -1007,8 +1063,8 @@ pub struct SignatureRow {
 pub struct AccountSignatures {
     /// The account.
     pub account: AccountId,
-    /// For new mail and forwards.
+    /// For new mail.
     pub for_new: Option<SignatureId>,
-    /// For replies.
+    /// For replies and forwards.
     pub for_replies: Option<SignatureId>,
 }

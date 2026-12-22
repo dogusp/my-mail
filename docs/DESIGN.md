@@ -69,6 +69,9 @@ Hex values for the default accent (blue). The neutral colours are my-kde's graph
 | `selection` | `#203f5f` | `#bfd2e6` | the selected row, folder, chip and switch segment; the invitation's month strip |
 | `selectionInactive` | `#262e3a` | `#d6dce4` | selection while the window is not active; recipient chips; the remote-pictures bar; progress track |
 | `avatar` | `#262e3a` | `#d9dfe7` | the circle behind initials (light differs from my-kde's `selection_inactive`, see §2.2) |
+| `paper` | `#ffffff` | `#ffffff` | the sheet under a message that brings its own colours (M3) |
+| `paperText` | `#232831` | `#232831` | the text on `paper` that has no colour of its own: the light theme's `text`, in both themes |
+| `paperLink` | `#005db9` | `#005db9` | the same for links: the light theme's `link` |
 | `hover` | `rgba(230,233,239,0.07)` | `rgba(35,40,49,0.06)` | overlay under the pointer: `text` at 7 % (dark) and 6 % (light), as drawn |
 | `press` | `rgba(230,233,239,0.11)` | `rgba(35,40,49,0.10)` | overlay while pressed or while the control's menu is open |
 | `focusRing` | = `accent` | = `accent` | 2 px keyboard focus ring |
@@ -129,7 +132,7 @@ replacement passes, and every value here is the measured one rounded to the deci
 with. An overlay is measured the way Qt Quick draws it, 8 bits a channel (an alpha of 0.06 is
 15/255). Values marked "measured" come from that test (2026-12-15). The others were computed by
 hand and agree with it. Wherever the test and this table disagree, the test is right and the table
-gets corrected. The other nine accents are checked when the accent setting is built (§2.3).
+gets corrected. All ten accents are in §2.3.
 
 **Dark**
 
@@ -215,12 +218,26 @@ guard. It is written in Rust, because it is logic, and exposed to `Theme`.
 6. **accentOn** = `#0d0f12` in dark, `#ffffff` in light. Step 1 already guarantees ≥ 5.5:1 and
    ≥ 6.1:1 for every possible accent.
 
+**The ten, by this rule.** `accent` · `accentHover` · `selection`. The lowest contrast is that of `accent` as text on every
+ground it may stand on, then that of `accentOn` on it. A test in `crates/core/src/accent.rs` keeps the table true.
+
+| Name | Dark | Lowest | Light | Lowest |
+| --- | --- | --- | --- | --- |
+| Orange | `#ef845e` · `#f3a386` · `#583026` | 5.3, 7.4 | `#a53c17` · `#812f12` · `#ddccc9` | 4.6, 6.4 |
+| Blue | `#62a9ef` · `#89bef3` · `#203f5f` | 5.5, 7.7 | `#005db9` · `#004990` · `#bfd2e6` | 4.5, 6.4 |
+| Purple | `#aa9ee6` · `#bfb6ec` · `#3c3a5c` | 5.7, 8.0 | `#6051af` · `#4b3f88` · `#d0d0e4` | 4.5, 6.4 |
+| Red | `#e98798` · `#eea5b2` · `#56323c` | 5.5, 7.7 | `#b12a41` · `#8a2133` · `#dfc9d0` | 4.5, 6.4 |
+| Magenta | `#d08fd0` · `#dcabdc` · `#4c3553` | 5.6, 7.8 | `#8f3d8f` · `#703070` · `#d9ccdf` | 4.6, 6.5 |
+| Sage | `#9daba0` · `#b6c0b8` · `#374040` | 5.7, 8.0 | `#516254` · `#3f4c42` · `#ced3d4` | 4.6, 6.5 |
+| Olive | `#8eb25f` · `#aac587` · `#314326` | 5.7, 7.9 | `#3c6a01` · `#2f5301` · `#cad5c5` | 4.6, 6.5 |
+| Warty Brown | `#c6ac8e` · `#d4c1aa` · `#484039` | 6.3, 8.9 | `#715b42` · `#584733` · `#d3d2d1` | 4.5, 6.4 |
+| Prussian Green | `#7bb0ae` · `#9cc4c2` · `#2a4245` | 5.6, 7.9 | `#266866` · `#1e5150` · `#c6d4d7` | 4.6, 6.5 |
+| Yellow | `#d6a640` · `#e0bc70` · `#4e3e19` | 6.1, 8.6 | `#805700` · `#644400` · `#d6d1c5` | 4.5, 6.4 |
+
 For blue this gives: dark strong `#2e8cea` (t = 0.18), accent `#62a9ef`, selection `#203f5f`, which
 are exactly the drawn values. Light strong = accent `#005db9` (t = 0.19; the 4.8 target alone stops
 at 0.17 with `#005fbe`, the guard needs 0.19), selection `#bfd2e6`. The drawing has `#005fbf` /
 `#bfd3e7`. The difference is at most 6/255 in one channel and cannot be seen.
-The other nine accents are not listed here because they were not computed by hand. When the
-accent setting is built, the `theme_contrast` test measures every accent and they are added here.
 `selectionInactive`, `avatar` and every other neutral are fixed per theme and do not follow the
 accent.
 
@@ -309,11 +326,16 @@ new pill height gets its own token here, rather than computing it in QML.
 | `iconInline` | 13 | the warning icon inside a 12 px text line (Settings → Accounts) |
 | `iconBack` | 14 | the Back chevron in sign-in |
 | `iconDismiss` | 10 | the × in the toast's dismiss button |
+| `iconRow` | 14 | the marks in a message row, the search icon, and the warning icon of the needs-sign-in bar and of an account |
+| `iconEmpty` | 32 | the picture of an empty list |
+| `avatarCard` | 28 | the sender in an open conversation card (M3) |
 | `avatarSm` / `avatarMd` / `avatarLg` | 32 / 36 / 38 | list and "already here" box / Settings account rows and sign-in status circles / reading header |
 | `buttonCompact` | 30 tall, padding 0 12, 13/500 | the Copy and Copy details buttons inside a copy box |
 | `buttonSmall` | 32 tall, padding 0 12, 13/500 | "Sign in again" in an account row |
 | `textButtonPadding` | 8 | horizontal padding of a text button (`tx`, 32 tall) |
 | `buttonPadding` | 16 | horizontal padding of 36 px buttons |
+| `tabHeight` / `tabUnderline` | 30 / 2 | the Focused and Other tabs and the line under the current one |
+| `selectionActionHeight` / `selectionActionsWidth` | 40 / 420 | the buttons shown while several messages are selected, and the width they wrap in (M4) |
 | `controlToastClose` | 28 | the toast's dismiss button |
 | `spinnerSize` / `spinnerStroke` | 16 / 2 | the sign-in spinner |
 | `gripWidth` / `gripHeight` | 12 / 16 | drag grip (six dots, radius 1.2) |
@@ -343,13 +365,22 @@ new pill height gets its own token here, rather than computing it in QML.
 | `composeMinWidth` / `composeMinHeight` | 640 / 480 | |
 | `splitterLine` | 1 | visible splitter (a `border` line) |
 | `splitterZone` | 6 | invisible drag zone, centred on the line |
+| `splitterStep` | 10 | one press of an arrow key on a focused splitter |
+| `scrollBarWidth` / `scrollBarHandle` / `scrollBarMinHandle` | 10 / 6 / 32 | the scroll bar's strip, its handle's thickness, and the handle's least length |
+| `folderIndent` / `folderChevronIndent` / `folderIndentStep` | 32 / 16 / 22 | where a folder's name starts; where its chevron starts when it has subfolders; one level further in |
+| `accountGap` | 8 | above each account in the folder pane |
+| `placeholderRowHeight` | 67 | a row of the first load (comfortable; compact uses `messageRowHeight`) |
+| `placeholderBar` / `placeholderBarSmall` / `placeholderBarBody` | 10 / 9 / 12 | the bars where a name, a line of a row and a line of a body will be |
+| `emptyStateLift` | 60 | how much of the list's foot is left out when an empty state is centred |
+| `bodyNoticeWidth` | 480 | the longest line of a message in place of a body (M3) |
+| `detailsLabelWidth` | 44 | "From", "To", "Cc", "Date" in the sender's details (M3) |
 | `resizeBand` | 6 | window resize band inside the frame (§3.1) |
 | `resizeCorner` | 16 | diagonal resize zone, along each edge from a corner |
 
 Pane widths are remembered. Below `folderPaneAutoHide` the folder toggle shows the folder pane over
 the list, and it closes after a choice or `Esc`.
 
-**Density** (a setting, both from `Theme`; compact is **to be drawn**)
+**Density** (a setting, both from `Theme`; both drawn, compact approved on 2026-12-22)
 
 | Token | Comfortable (default, as drawn) | Compact |
 | --- | --- | --- |
@@ -357,9 +388,10 @@ the list, and it closes after a choice or `Esc`.
 | `messageRowPadding` (vertical; horizontal is always 12) | 10 | 6 |
 | `messageRowLines` | 3 (sender 20, subject 18, preview 18, `rowLineGap` 1 apart) | 2 (sender 20, subject 18, no gap) |
 | `messageRowAvatar` | 32 (`avatarSm`) | 0 (hidden) |
-| `unreadDotColumn` | 0 (the dot sits on line 1) | 12 (the leading column where the avatar was) |
+| `messageRowShortHeight` (a message inside a conversation; a row while previews are off) | 59 | 50 |
 | `folderRowHeight` | 30 | 26 |
-| `groupHeaderHeight` | 28 | 24 |
+| `groupHeaderHeight` | 28 | 28 |
+| `groupHeaderGap` (above every heading but the first) | 4 | 4 |
 
 Toolbars, the header and the writing window do not change with density.
 
@@ -431,12 +463,15 @@ fills except small dots. 12 px glyphs (window buttons, chevrons) use the same st
 File icons are 18 px with a 1.3 px stroke. Idle icons are `muted`. Under the pointer they turn
 `text`. On `accent` they are `accentOn`. The flag is `warning`, high importance is `negative`.
 
+The three pictures of the empty states (`empty-inbox`, `empty-folder`, `empty-filter`) are 16 px
+drawings shown at 32 px with a 0.9 px stroke, so their lines are 1.8 px there.
+
 Set (from the drawings and the planned additions): pencil (new mail), sidebar, search, minimise,
 maximise, restore, close, chevron down/right, mail, calendar, settings, select, sort, reply, reply
 all, forward, archive, delete, move, flag, mark unread, mark read, more, invitation, attachment,
 file, archive file, save, pictures blocked, check, warning, lock, send, bold, italic, underline,
 bulleted list, numbered list, quote, link, text colour, clear formatting, remove, snooze (clock),
-undo, error, offline, high importance, conversation.
+undo, error, offline, high importance, conversation, picture, open in a window, people.
 
 ### 2.12 Other fixed values
 
@@ -468,12 +503,152 @@ These values appear in §3 but belong in `Theme` too, so the 1:1 test covers the
 | `accountRowPadding` | 12 10 12 8 | Settings → Accounts rows |
 | `settingsContentPadding` | 22 28 | Settings content |
 | `dialogHeaderPadding` | 0 10 0 20 | dialog header |
+| `paperPadding` | 20 24 20 24 | the white area of a message with its own colours (M3) |
+| `placeholderSender` / `placeholderSubject` / `placeholderPreview` | 0.55 / 0.80 / 0.68 | the first load's bars, as parts of the text's width |
+| `placeholderFolderFirst` / `placeholderFolderSecond` / `placeholderFolderThird` | 0.52 / 0.40 / 0.60 | the bars of an account whose folders are not here yet |
+| `placeholderBodyFirst` / `placeholderBodySecond` / `placeholderBodyThird` / `placeholderBodyFourth` | 0.92 / 0.85 / 0.88 / 0.60 | the four bars of a body on its way (M3) |
+| `scrollBarHideDelay` | 800 ms | from the last scroll until the scroll bar fades |
 | `searchDebounce` | 150 ms | |
 | `bodyPlaceholderDelay` | 300 ms | |
 | `draftSaveDelay` | 2000 ms | after typing stops |
 | `undoSendDelay` | 10 s (choices 0, 5, 10, 20, 30) | setting, default |
 | `undoDepth` | 20 | `Ctrl+Z` history |
+| `composeLabelWidth` / `composeLabelInline` | 64 / 24 | the labels before the fields of a mail being written, in its window and in the reading pane (M5) |
+| `composeLabelsMinWidth` | 656 | below this width of the writing window, Attach is its icon, the key hint goes and the save state is short (M5) |
+| `composeRecipientLines` | 3 | lines of recipients while writing elsewhere (M5) |
+| `composeInputMin` | 80 | the least room for typing a recipient beside the others (M5) |
+| `composeQuoteIndent` | 16 | from the bar of a quote to its text in the editor, the bar included (M5) |
+| `composeSignatureGap` | 18 | above the signature (M5) |
+| `suggestionsWidth` / `accountMenuWidth` / `linkPanelWidth` | 380 / 330 / 360 | who to write to, whom to write as, and a new link (M5) |
+| `toolbarSeparator` | 18 | the lines between groups of buttons in the writing bars (M5) |
+| `formatSwatchWidth` / `formatSwatchHeight` / `formatSwatchRadius` | 14 / 3 / 1 | the current text colour under its “A” (M5) |
+| `colourDot` | 18 | a colour to choose, in a 36 × 32 cell (M5) |
+| `pictureHandle` / `pictureOutline` | 9 / 2 | the corners and the frame of a chosen picture (M5) |
+| `dropOutline` / `dropDash` | 2 / 6 | the frame of a place to drop a file, and its dashes (M5) |
+| `titleButtonsZone` | 100 | either side of the writing window's title, so it is centred (M5) |
+| `confirmWidth` | 440 | a dialog with one question (M5) |
+| `outboxRowHeight` / `outboxPadding` | 78 / 28 | a message in the Outbox, and the sides of the one shown (M5) |
+| `signatureListWidth` / `signatureBoxHeight` / `signatureChoiceWidth` / `signatureChoiceHeight` | 176 / 178 / 176 / 42 | Settings → Writing (M5) |
+| `inkBrown` / `inkGrey` / `inkRed` / `inkOrange` / `inkYellow` / `inkGreen` / `inkTeal` / `inkBlue` / `inkPurple` / `inkMagenta` | `#96632f` / `#7d8592` / `#c7162b` / `#c4441a` / `#a87400` / `#2c7a3f` / `#308280` / `#1d6fd0` / `#7764d8` / `#b34cb3` | the ten colours of text in a mail; the same in both themes, because they are part of the message (M5) |
 | `bodyZoomMin` / `bodyZoomMax` | 0.5 / 2.0 | `Ctrl` `+`/`−` |
+
+### 2.13 Actions, pickers and the palette (M4)
+
+The 25 colours of Outlook's categories, in a shade for each theme. They are only ever a dot beside the
+category's name, never text and never the only sign. The ratios are the lowest against `window`, `pane` and
+`raised`, dark / light: every dot has at least 3:1 there (WCAG 1.4.11). On `selection` and under the pointer
+some have less (down to 2.2:1); the name beside the dot says the same.
+
+| Token | Dark | Light | Used for |
+| --- | --- | --- | --- |
+| `categoryRed` | `#e97276` | `#e0393e` | Red: 5.0:1 / 3.4:1 |
+| `categoryOrange` | `#ef7b1c` | `#c66617` | Orange: 5.3:1 / 3.1:1 |
+| `categoryBrown` | `#be8c5c` | `#a67648` | Brown: 5.0:1 / 3.1:1 |
+| `categoryYellow` | `#e8c400` | `#947d00` | Yellow: 8.7:1 / 3.2:1 |
+| `categoryGreen` | `#45ab4b` | `#36903b` | Green: 5.1:1 / 3.2:1 |
+| `categoryTeal` | `#1ca89d` | `#168e85` | Teal: 5.0:1 / 3.1:1 |
+| `categoryOlive` | `#909e37` | `#798629` | Olive: 5.0:1 / 3.1:1 |
+| `categoryBlue` | `#5999e6` | `#2f7fe0` | Blue: 5.0:1 / 3.2:1 |
+| `categoryPurple` | `#a886e1` | `#8a5bd6` | Purple: 5.1:1 / 3.6:1 |
+| `categoryCranberry` | `#df74a6` | `#d23b82` | Cranberry: 5.1:1 / 3.5:1 |
+| `categorySteel` | `#8598b1` | `#708198` | Steel: 5.0:1 / 3.1:1 |
+| `categoryGrey` | `#969696` | `#808080` | Grey: 5.0:1 / 3.1:1 |
+| `categoryBlack` | `#727272` | `#4e4e4e` | Black: 3.1:1 / 6.5:1 |
+| `categoryDarkRed` | `#d3363a` | `#922528` | Dark red: 3.1:1 / 6.5:1 |
+| `categoryDarkOrange` | `#b15b15` | `#773d0e` | Dark orange: 3.1:1 / 6.7:1 |
+| `categoryDarkBrown` | `#946940` | `#66482c` | Dark brown: 3.1:1 / 6.5:1 |
+| `categoryDarkYellow` | `#877200` | `#5a4c00` | Dark yellow: 3.1:1 / 6.7:1 |
+| `categoryDarkGreen` | `#318336` | `#215925` | Dark green: 3.1:1 / 6.5:1 |
+| `categoryDarkTeal` | `#147f77` | `#0e5751` | Dark teal: 3.1:1 / 6.6:1 |
+| `categoryDarkOlive` | `#6c7825` | `#4a5219` | Dark olive: 3.1:1 / 6.6:1 |
+| `categoryDarkBlue` | `#2a72ca` | `#1d4d89` | Dark blue: 3.1:1 / 6.7:1 |
+| `categoryDarkPurple` | `#8759d2` | `#5c3d8f` | Dark purple: 3.1:1 / 6.5:1 |
+| `categoryDarkCranberry` | `#ca397d` | `#8b2756` | Dark cranberry: 3.1:1 / 6.5:1 |
+| `categoryDarkSteel` | `#637387` | `#454f5d` | Dark steel: 3.1:1 / 6.5:1 |
+| `categoryDarkGrey` | `#727272` | `#4d4d4d` | Dark grey: 3.1:1 / 6.6:1 |
+
+| Token | px | |
+| --- | --- | --- |
+| `pickerWidth` | 340 | the folder and category pickers |
+| `pickerRows` | 12 | the most rows before a picker scrolls |
+| `messageMenuWidth` | 240 | the menu of one message (others: `menuWidth`) |
+| `severalMenuWidth` | 256 | the menu of several messages |
+| `flagMenuWidth` | 260 | when to flag for |
+| `snoozeMenuWidth` | 280 | when to snooze to |
+| `datePickerWidth` | 300 | the month, for a flag |
+| `dateTimePickerWidth` | 324 | the month and a time, for a snooze |
+| `swatchesWidth` | 326 | the 25 colours with their padding |
+| `categoriesWidth` | 520 | the categories of an account |
+| `shortcutsWidth` | 880 | the shortcut sheet |
+| `shortcutsHeight` | 600 |  |
+| `shortcutsFieldWidth` | 240 | its search field, and the least width of a column |
+| `shortcutsColumnGap` | 36 |  |
+| `shortcutRowHeight` | 28 |  |
+| `categoryRowHeight` | 44 |  |
+| `paletteInputHeight` | 52 |  |
+| `paletteFooterHeight` | 34 |  |
+| `checkBoxSize` | 16 |  |
+| `checkBoxLine` | 1.4 | the outline of an empty box |
+| `swatch` | 18 | a colour, in a 32 px cell |
+| `swatchColumns` | 9 |  |
+| `categoryDot` | 12 | in a picker |
+| `categoryDotSmall` | 10 | in a message's header |
+| `categoryDotRow` | 8 | in a row of the list |
+| `categoryDotButton` | 14 | in the management dialog |
+| `categoryDotGap` | 5 | dot to name in a row of the list |
+| `iconRemove` | 9 | the × of a category chip |
+| `rowAction` | 28 | a quick action |
+| `weekdayHeight` | 24 |  |
+| `timeFieldWidth` | 62 |  |
+| `dragLabelOffset` | 14 | from the pointer to the label of a drag |
+| `draggedOpacity` | 0.45 | the rows being dragged |
+
+### 2.14 The agenda, search and notifications (D1, M6)
+
+| Token | Value | |
+| --- | --- | --- |
+| `agendaTimeWidth` | 40 | the column of the times; wider where the clock has "10:00 AM" or the text is large |
+| `agendaRowPadding` | 9 | above and below a meeting |
+| `agendaRowGap` | 12 | from the times to the title, and to Join |
+| `agendaMarkGap` | 5 | from the mark of a place or an overlap to its words |
+| `nowLineHeight` / `nowLinePadding` | 2 / 3 | the line at the present time |
+| `nowLinePlace` | 0.33 | how far down the agenda that line is when it opens |
+| `emptyDayTop` / `emptyDayBottom` | 34 / 30 | around "Nothing today" |
+| `personRowHeight` | 52 | a person above the messages found |
+| `recentRemove` | 24 | the × of a recent search |
+| `iconChip` | 11 | the chevron of a search filter (its × is `iconRemove`) |
+| `radioSize` / `radioDot` | 16 / 6 | a round choice in Settings, and its dot |
+
+### 2.15 Settings, windows and long conversations (M7)
+
+| Token | Value | |
+| --- | --- | --- |
+| `settingsNavText` | 177 | the longest section name at 100 %; the navigation grows with it, to a third of the dialog |
+| `switchWidth` / `switchHeight` / `switchKnob` | 36 / 20 / 12 | a switch |
+| `settingWordsLeast` | 220 | narrower than this beside its control, a setting has the control below |
+| `settingChoiceWidth` / `settingMenuWide` | 220 / 260 | a drop-down in Settings, and its menu when the choices are longer |
+| `settingMarkTime` | 2000 | ms: how long the setting that was looked for is marked |
+| `stepperValueWidth` | 56 | the value between − and + |
+| `themeCardWidth` / `themeCardHeight` | 132 / 54 | the picture of a theme |
+| `previewBarShort` / `previewBarMiddle` / `previewBarLast` / `previewBarLong` | 26 / 36 / 30 / 44 | the bars in it, as widths |
+| `previewBarTop` / `previewBar` / `previewBarSecond` / `previewBarThird` | 6 / 5 / 25 / 36 | the first bar from the top, its height, and where the others start |
+| `previewDarkWindow` / `previewDarkAccent` / `previewDarkText` / `previewDarkLine` | `#14171c` / `#62a9ef` / `#9aa3b2` / `#4a5361` | the dark theme in its picture, whichever theme is on |
+| `previewLightWindow` / `previewLightAccent` / `previewLightText` / `previewLightLine` | `#e1e4ea` / `#005db9` / `#565d6a` / `#a3adba` | the light theme in its picture |
+| `wheelFirst` / `wheelSecond` / `wheelThird` / `wheelFourth` | `#e95420` / `#0073e5` / `#4b8501` / `#b34cb3` | the desktop's accent, as a wheel of four |
+| `menuRowTall` | 44 | a choice with a line of explanation |
+| `replyLabelWidth` / `replyDateWidth` / `replyTimeWidth` | 40 / 190 / 76 | "From" and "Until", a date, a time |
+| `replyTimesWidth` / `replyTimesRows` | 130 / 7 | the list of times: its width, and the rows it shows |
+| `zonePickerWidth` | 340 | the time zones |
+| `replyEditorHeight` / `replyEditorTall` | 188 / 200 | the text; the second without tabs over it |
+| `replyAudienceWidth` / `audienceMenuWidth` | 176 / 300 | "Who gets it" and its menu |
+| `typingRest` | 400 | ms: how long typing or resizing rests before the core hears of it |
+| `licenceListWidth` | 250 | the list beside a licence |
+| `mailLinkWidth` / `stepNumber` | 520 / 20 | "Show me how", and the circle of a step |
+| `noticeWordsLeast` | 120 | narrower than this beside its buttons, a bar has them below |
+| `conversationMoreHeight` / `foldedRowDash` | 36 / 4 | the folded messages of a long conversation, and the dashes around them |
+| `messageWindowWidth` / `messageWindowHeight` | 900 / 680 | a message's own window, the first time |
+| `messageWindowMinWidth` / `messageWindowMinHeight` | 480 / 360 | and the smallest |
+| `firstDaysWidth` | 360 | the keys of the first days |
 
 ---
 
@@ -518,9 +693,18 @@ bar and under the reading toolbar.
 **Changes to the first drawing.** Drawn and approved by the owner on 2026-12-15, so they are built
 with this screen: the selection cue (a 3 px accent bar on selected rows and folders, a 1 px accent
 outline on the selected chip and switch segment, §2.2) and the sender's address next to the name
-in the reading header (below). The toast is drawn too (§3.8). Still **to be drawn** before they
-are built: Focused/Other tabs, snooze, compact density, the undo-send countdown and the palette
-(§3.4–§3.8).
+in the reading header (below). The toast is drawn too (§3.8). Drawn and approved on 2026-12-22: the
+list's states, Focused and Other (§3.6), compact density (§3.7), expanded conversations, the folder
+pane's account states, the status bar's six states, and the reading pane's states with its
+conversations. Still **to be drawn** before they are built: snooze, the undo-send countdown and the
+palette (§3.4–§3.8).
+
+**What is drawn before it works.** The window is built milestone by milestone (ROADMAP). A control of
+a later milestone that has its place in the approved drawing (New mail, Search, Calendar, Select
+messages) is there from the start, **disabled** (§2.1), until the core offers its command; nothing
+pretends to work. What is only in a menu or on a hover (the row's context menu, the check box in
+place of the avatar, dragging) is not there until it works. The next-meeting card comes with the
+calendar.
 
 #### Header (44)
 
@@ -528,7 +712,7 @@ are built: Focused/Other tabs, snooze, compact density, the undo-send countdown 
 | --- | --- |
 | Folder toggle (32 icon button, left) | Hides or shows the folder pane (`Ctrl+B`). Its name follows its state: "Hide the folder list" / "Show the folder list". |
 | "my-mail" (13 `muted`, 190 wide) | App name. The area is also a drag handle. |
-| Search field (460 × 30, centred, `pane` fill, `border`, radius 6) | Search icon, placeholder "Search mail and people" (`muted`), and a `kbd` hint "Ctrl E" that hides once there is text. It shrinks down to 240 px. `Ctrl+E` or `F3` focuses it. Results update as you type (150 ms after the last key) and replace the list (§3.1 List, "Search"). `Esc` clears it and returns to the folder. In D1 it searches the local index over every folder and account. Server search (M6) adds "Search Microsoft too" at the end of the results. |
+| Search field (460 × 30, centred, `pane` fill, `border`, radius 6) | Search icon, placeholder "Search mail and people" (`muted`), and a `kbd` hint "Ctrl E" that hides once there is text. It shrinks down to 240 px. `Ctrl+E` or `F3` focuses it. Results update as you type (150 ms after the last key) and replace the list (§3.1 List, "Search"). `Esc` clears it and returns to the folder and the message that was open. All of it is in §3.16. |
 | Window buttons (three 32 px icon buttons, right, gap 2; the zone is 236 wide to keep search centred) | Minimise, Maximise/Restore, Close. Hover uses the ordinary `hover` overlay. No red close: calm, and the same everywhere. |
 
 **Window decorations.** my-mail draws its own title bar (client-side decorations) **by default on
@@ -567,21 +751,16 @@ From top to bottom:
 2. **Favourites** label (12/500 `muted`), then favourite folders. The default set is All inboxes,
    Flagged, Drafts (across accounts). Any folder can be added or removed from its context menu
    ("Add to Favourites" / "Remove from Favourites").
-3. **Accounts**, one block each, 12 px above the first and 4 px between them: a header row (12 px
-   chevron, account name 14/600 `text`, provider "Microsoft 365" / "Outlook.com" 11 `muted`),
-   then its folders indented to 32 px. Well-known folders come first in Outlook's order (Inbox,
+3. **Accounts**, one block each, `accountGap` (8 px) above each: a header row (12 px chevron,
+   account name 14/600 `text`, provider "Microsoft 365" / "Outlook.com" 11 `muted`, or the unread
+   total in its place while the account is collapsed), then its folders indented to 32 px. A folder
+   with subfolders has its chevron at 16 px, so its name starts at 38; its subfolders start 22 px
+   further in than its siblings. Well-known folders come first in Outlook's order (Inbox,
    Drafts, Sent Items, Archive, Deleted Items, Junk Email, Snoozed when it exists), then the user's
    folders alphabetically, with subfolders under chevrons. Folder names are the server's, shown as
    they come.
 4. A flexible gap.
-5. **Next meeting card** (`pane`, `border`, radius 8, padding 10 12, gap 3): "Next · in 12 min"
-   (12 `muted`) with a "Today" link on the right, the title (14/500), and "10:00–10:15 · Online"
-   (12 `muted`). Clicking the card opens the agenda at that meeting. A meeting with an online link
-   gets a "Join" text button in `accent` (it opens the link in the system browser or app). States:
-   during a meeting, "Now · ends in 20 min"; nothing left today, the card shrinks to one line,
-   "Nothing else today" with the "Today" link; calendar not readable (offline before the first
-   load, or an error), the card is hidden. It refreshes with the mail poll and covers all accounts
-   (the earliest wins).
+5. **Next meeting card** (`pane`, `border`, radius 8, padding 10 12): §3.15.
 6. **Bottom bar** (border above, padding 8 2 0): Mail and Calendar (32, icon + label;
    `Ctrl+1`/`Ctrl+2`), with the active one in `selection` and an accent outline (§2.2), then
    Settings (32 icon button, `Ctrl+,`).
@@ -593,37 +772,44 @@ Junk Email, user folders) are `accent` 600. Total counts (Drafts, the Flagged fa
 total of its inboxes. Drop target: dragging messages onto a folder highlights it with `selection`
 and moves them on drop (with Undo).
 
-**Account states.** Needs sign-in again: a `warning` icon before the name and, in place of the
-provider label, a "Sign in again" link. The status bar repeats it (below). While an account's
-folders are loading for the first time: the account header plus three placeholder rows
-(`selectionInactive` bars, static).
+**The menu of a row** (right-click, `Menu`, `Shift+F10`): a folder has Open, Expand or Collapse when it
+has subfolders, and "Add to Favourites" or "Remove from Favourites"; an account has Expand or
+Collapse, "Sign in again" and "Add an account". The folder's own actions (rename, delete, mark all
+as read) join with the milestone that builds them.
+
+**Account states** (drawn and approved on 2026-12-22). Needs sign-in again: a 14 px `warning` icon before the
+name and, in place of the provider label, a "Sign in again" link (12/500). The status bar repeats it (below). While an account's
+folders are loading for the first time: the account header plus three placeholder rows, each a 10 px
+bar at the folders' indent (`placeholderFolder…`, `selectionInactive`, static).
 
 **Calendar** (phase 1): the read-only agenda, today and the next 7 days, in the list and reading
-panes, with today's meetings first and Join links. **(to be drawn)**
+panes, with today's meetings first and Join links: §3.15.
 
 #### Message list (384, `pane`)
 
 **Title row** (padding 12 12 8 18): folder name (20/600), account name (13 `muted`; "All accounts"
 for favourites), then two icon buttons: **Select messages** (shows check boxes on every row) and
-**Sort and view** (a menu: sort by date, from, subject, size; newest or oldest first; show as
+**Sort and view** (a menu: sort by date, from, subject; newest or oldest first; show as
 conversations on/off; density; show previews on/off).
 
-**Focused / Other** (Inbox folders and All inboxes only) (to be drawn): two text tabs between the
-title row and the chips, 13/500. The active tab is `text` 600 with a 2 px `accent` underline. The
-other tab is `muted`. "Other" carries its unread count once new mail lands there ("Other · 3").
-`Ctrl+Tab` switches. The account setting "Sort mail into Focused and Other" (on by default when the
-mailbox classifies mail) hides the tabs when it is off. Moving a message: "Move to Other" / "Move
-to Focused" in the context menu, the More menu and the palette. The toast then offers "Always for
-this sender" (a server-side override, so Outlook follows too) and Undo.
+The menu's groups are "Sort by" (Date, From, Subject; not by size: approved on 2026-12-22), the order in words that fit the sort
+("Newest first" / "Oldest first", "A to Z" / "Z to A"), "Show as
+conversations" and "Show previews", and "Density" (Comfortable, Compact). What is on has a check
+mark. "Show as conversations" is disabled in a list that is not by date, and "Show previews" in
+compact, because neither can have an effect there.
+
+**Focused / Other** (Inbox folders and All inboxes only): §3.6.
 
 **Filter chips** (padding 0 18 10, gap 6): All, Unread, Flagged, To me, Has files. Exactly one is
 active (like Outlook's filter). Chip: 26, pill, 12/500, `muted` text, 1 px `border`. Active chip:
 `selection` fill, `text`, 1 px `accent` outline. The filter resets to All when the folder changes.
+Chips that do not fit on one line (a narrow list, large text) wrap to the next.
 
-**Date groups** (12/500 `muted`, padding 6 18, 10 above all but the first). Today, Yesterday,
+**Date groups** (12/500 `muted`, padding 6 18, 10 above all but the first: `groupHeaderHeight` 28 and
+`groupHeaderGap` 4). Today, Yesterday,
 weekday names for the rest of this week, Last week, Earlier this month, then month names
 ("November"), and "November 2025" for other years. The header sticks to the top while its group
-scrolls.
+scrolls, and the next one pushes it out. A list that is not by date has no groups.
 
 **Row anatomy** (comfortable: margin 0 6, padding 10 12, gap 10, radius 6)
 
@@ -633,12 +819,13 @@ scrolls.
 | Line 1 | Unread dot (7, `accent`) when unread. Sender 14, 600 unread / 400 read, ellipsised. Sent Items and Drafts show "To: name". Conversations show participants ("Mara, Jonas"). Conversation count: 11 `muted`, pill, 1 px `border`, padding 0 6, only when > 1. Time 12 `muted`. |
 | Line 2 | Subject 13 `text`, weight as the sender. Then 14 px `muted` icons in this order: high importance (`negative`), invitation, attachment, snoozed (clock), flag (`warning`). A draft shows "Draft" in `negative` 12/500 before the subject. |
 | Line 3 | Preview 13 `muted`, one line, ellipsised (hidden in compact and when previews are off). |
+| Inside a conversation | Drawn and approved on 2026-12-22. Indented by 16 px, no avatar and no subject: sender and time, then the preview, also in compact and with previews off (there it is all that tells the messages apart). The user's own messages say "You". 59 tall, 50 in compact. |
+| Not read from the cache yet | Three static bars (`selectionInactive`) and the avatar's circle, in a row of the same height, so nothing moves when it arrives. |
 | Time format | today: clock time ("09:58"); this week: weekday ("Mon"); this year: date ("12 Dec"); older: "12 Dec 2025". In Snoozed: the wake time ("Tue 08:00"). Format rules in §6. |
 | States | hover: overlay. Selected: `selection` + accent bar + the selected-row text rule. Window inactive: `selectionInactive`. Keyboard focus: 2 px ring inside the row. Multi-selected: every selected row has `selection` and a checked box in place of the avatar. |
 
 **Interaction.** Click selects and shows the message. `Ctrl`-click and `Shift`-click select several.
-Double-click on a draft opens it in the writing window. On any other message it does the same as a
-click, because there is no separate reading window in this scope. Drag rows to a
+Double-click on a draft opens it in the writing window, on any other message its own window (§3.26). Drag rows to a
 folder to move them. Right-click (or `Menu` / `Shift+F10`) opens the context menu: Reply, Reply all,
 Forward · Archive, Delete, Move to…, Snooze… · Mark as read/unread, Flag, Categories ▸ · Move to
 Other/Focused · Report junk / Not junk. A conversation row expands with `Right` or its count badge
@@ -647,17 +834,25 @@ to show its messages indented by 16 px, and collapses with `Left`.
 After Archive, Delete, Move or Snooze, the selection moves to the next row below (older), or the
 one above when there is none.
 
-**States**
+**The place in the list is kept.** What is selected stays selected, and what is on screen stays where
+it is, when mail arrives or goes, a conversation opens, the density or the text size changes. At the
+very top, new mail is shown as it arrives.
+
+**The scroll bar** lies over the list's edge: a 6 px `muted` handle in a 10 px strip, shown while the
+list scrolls or the pointer is over it, gone 0.8 s later. Dragging with the mouse never scrolls the
+list (it will drag messages); touch does.
+
+**States** (drawn and approved on 2026-12-22)
 
 | State | What shows |
 | --- | --- |
-| First load, nothing cached | 6 placeholder rows (avatar circle and three bars in `selectionInactive`, static, no shimmer). Status bar: "Getting your mail…". |
-| Folder empty | Centred in the list: 32 px folder icon (`muted`), headline 15/500 `text`, one line 13 `muted`. Inbox: "You're all caught up" / "New mail shows up here." Other folders: "Nothing in Archive". |
-| Filter empty | "No unread messages" (or flagged, to you, with files), plus an "All" text button that resets the filter. |
-| Focused empty, Other not | "Nothing in Focused", with "3 new in Other" as a link. |
-| Search | Title "Results for “budget”", count in `muted`. Rows add the folder name in `muted` after the time. Matches in subject and preview are 600 (not coloured). Empty: "No results for “budget”" / "Check the spelling or try fewer words." Searching only the cached mail (D1): a one-line note at the end: "Searched mail on this computer." |
+| First load, nothing cached | 6 placeholder rows, 67 apart (avatar circle, and bars 55, 80 and 68 % wide in `selectionInactive`, static, no shimmer). No tabs yet. Status bar: "Getting your mail…". |
+| Folder empty | Centred in the list, 60 px above its foot: a 32 px picture (`muted`; a tray for the inbox, a folder for others), headline 15/500 `text`, one line 13 `muted`. Inbox: "You're all caught up" / "New mail shows up here." Other folders: "Nothing in Archive". |
+| Filter empty | A 32 px funnel, "No unread messages" ("No flagged messages", "No messages to you", "No messages with files"), and a "Show all" text button that resets the filter. |
+| Focused empty, Other not | "Nothing in Focused", with "3 new in Other" as a 13 px link that opens Other. |
+| Search | The results take the list's place: §3.16. |
 | Offline | The list works from the cache, and everything stays usable. Only the status bar says so. |
-| Account needs sign-in | A bar at the top of that account's folders (the remote-pictures bar style, `warning` icon): "Sign in again to keep Work up to date." with a "Sign in" button. |
+| Account needs sign-in | A bar between the title and the tabs in that account's folders (the remote-pictures bar style, margin 0 12 10, `warning` icon): "Sign in again to keep Work up to date." with a "Sign in" button (`buttonCompact`). A long account name wraps. |
 
 #### Reading pane (`window`)
 
@@ -671,10 +866,10 @@ read"). Every icon button has a tooltip with its name and shortcut ("Archive  Ba
 source.
 
 **Header** (content padding 20 28, gap 14): subject 22/600, line height 1.25, wrapping. Sender row:
-38 avatar, name 14/600, then **the sender's address in 13 `muted` on the same line** (approved 2026-12-15:
-a mail client must not hide the address behind a display name), and "to you, Platform team ·
-Today 09:58" (13 `muted`) below. Clicking the sender row expands full details: From, To, Cc, date
-in full, each address with Copy. If the display name itself contains an address different from the
+38 avatar, name 14/600, then **the sender's address in 14 `muted` on the same line** (approved 2026-12-15;
+14 as drawn on 2026-12-22: a mail client must not hide the address behind a display name), and "to you, Platform team ·
+Today 09:58" (13 `muted`) below. Clicking the sender row expands full details (drawn and approved on 2026-12-22): a box with From, To, Cc and Date (labels 44 wide, `muted`), each address with Copy, and the date in
+full ("Tuesday 15 December 2026, 08:05"). If the display name itself contains an address different from the
 real sender, the header shows a `warning` icon and "This name doesn't match the sender's address."
 
 **Invitation card** (meeting requests; `pane`, `border`, radius 8, padding 14 16, gap 14):
@@ -700,36 +895,38 @@ After "Always for…", the bar goes away. The More menu gets "Block pictures fro
 gaps): 18 px file icon `muted`, name 13 `text`, size 12 `muted`, and a Save icon button (system file
 chooser through the portal). Clicking the card opens the file with the default app through the
 portal. That is a request, so it is allowed. Program files (`.desktop`, `.sh`, `.AppImage`, `.exe`,
-`.flatpakref`, `.jar`, scripts) are never opened: the card shows only Save, and its tooltip says "my-mail
-doesn't open programs. Save it if you trust it." With more than 3 attachments a "Save all" text
-button follows them. Downloading shows a 3 px progress bar in the card. Failure: the size line
-becomes "Couldn't download. Try again" in `negative`, with a retry button.
+`.flatpakref`, `.jar`, scripts) are never opened: the card shows only Save, its size line says
+"3 KB · my-mail doesn't open programs", and its tooltip "my-mail doesn't open programs. Save it if you
+trust it." With more than 3 attachments a "Save all" text button follows them. Downloading
+("Downloading… 4.1 of 12 MB") shows a 3 px progress bar in the card. Failure: the size line becomes
+"Couldn't download." in `negative`, with a "Try again" button. (Drawn and approved on 2026-12-22.)
 
 **Body**: plain text in 15 `textSoft`, line height 1.6 (24), max width 600, with quoted lines (`> `)
 indented behind a 2 px `borderStrong` bar in `muted`. HTML is sanitised in Rust, rendered with
 scripts off, as wide as the pane minus padding. **HTML colours:** a message that sets no colours
 takes our theme's text and background. A message that sets its own colours or backgrounds is shown
-as the sender made it, on a white "paper" area (radius 8) in both themes, rather than being
-inverted. Links are `link` and always underlined in bodies. Pointing at one shows its real address
+as the sender made it, on a white "paper" area (radius 8, padding 20 24, at most 600 wide) in both
+themes, rather than being inverted (drawn and approved on 2026-12-22). Links are `link` and always underlined in bodies. Pointing at one shows its real address
 in the status bar. Clicking opens the system browser. `Ctrl` `+`/`−`/`0` zoom the body (50–200 %,
 remembered).
 
-**Conversations** (to be drawn): the reading pane stacks a conversation's messages, newest on top
-(Outlook's default), as cards. The newest and any unread message are expanded. Older ones are
-one-line headers (sender, preview, time) that expand on click.
+**Conversations** (drawn and approved on 2026-12-22): the subject with "3 messages" beside it, then the
+conversation's messages, newest on top (Outlook's default), as cards (`border`, radius 8). The newest
+and any unread message are open (padding 14 16, 28 px avatar). Older ones are one line (padding
+10 12: name 14/500, preview, time) that opens on click.
 
-**States**
+**States** (drawn and approved on 2026-12-22)
 
 | State | What shows |
 | --- | --- |
-| Nothing selected | Centred, 15/500 `text` "Select a message to read it", below it 13 `muted` "214 messages, 7 unread". |
-| Several selected | "3 messages selected" (18/600) and large secondary buttons: Archive, Delete, Move to…, Mark as read, Flag, Snooze. (to be drawn) |
-| Body loading | The header shows at once from the cache. After 300 ms without the body, four static placeholder lines. |
-| Body not cached and offline | "This message isn't on this computer yet. It will load when you're back online." with "Try again". |
-| Body error | "Couldn't load this message." plus the reason in plain words and "Try again". A "Details" disclosure holds the technical error and a "Copy details" button. |
+| Nothing selected | The toolbar disabled, and centred "Select a message to read it" (15/500 `text`) with "214 messages, 7 unread" (13 `muted`) below. |
+| Several selected | "3 messages selected" (18/600) and 40 px secondary buttons with icons that wrap in 420 px: Archive, Delete, Move to…, Mark as read, Flag, Snooze. |
+| Body loading | The header shows at once from the cache. After 300 ms without the body, four static bars, 12 px high, 92, 85, 88 and 60 % wide. |
+| Body not cached and offline | "This message isn't on this computer yet. It will load when you're back online." (15, at most 480 wide) with "Try again". |
+| Body error | "Couldn't load this message.", the reason in plain words ("Microsoft didn't answer as expected. Trying again usually helps.") and "Try again". A "Details" disclosure holds the technical error and a "Copy details" button. |
 | Message deleted elsewhere | "This message was moved or deleted in another app." The list updates. |
 
-#### Status bar (28, `window`, padding 0 12, gap 16, 12 `muted`, `border` above)
+#### Status bar (28, `window`, padding 0 12, gap 16, 12 `muted`, `border` above; drawn and approved on 2026-12-22)
 
 Left: a 6 px status dot and text, then "Inbox · 214 messages, 7 unread". Right: a context hint,
 "Press ? for keyboard shortcuts" by default, and a link's real address while one is pointed at.
@@ -738,60 +935,82 @@ Left: a 6 px status dot and text, then "Inbox · 214 messages, 7 unread". Right:
 | --- | --- | --- |
 | Up to date | `positive` | "Synced just now" / "Synced 5 min ago" |
 | Syncing | `accent` | "Syncing…" (no spinner) |
+| First load | `accent` | "Getting your mail…", with no counts yet |
 | Offline | `warning` | "Offline · changes are kept and sync when you're back" |
 | Server slow (throttled or retrying for more than 2 min) | `warning` | "Microsoft is slow to answer · trying again in 1 min" |
 | Account needs sign-in | `negative` | "Work needs you to sign in again" with a "Sign in" link |
 | Outbox not empty | – | "1 message waiting to send" (a second item; click opens Outbox) |
+
+Too narrow for all of it, the hint goes first, then the counts are cut; what the state says stays.
 
 The status text is a polite live region (screen readers hear changes, at most once per 10 s for
 the same state).
 
 ### 3.2 The writing window
 
-A separate top-level window for each draft (New mail, Reply, Reply all, Forward). Default 1000 × 760,
-`window` surface, the same client-side decorations as the main window. Inline replies in the
-reading pane are not in this scope: one editor, one behaviour.
+Drawn and approved on 2026-12-22 (M5). New mail and Forward open a separate top-level window for the
+draft: 1000 × 760, at least 640 × 480, `window` surface, the main window's own decorations. **Reply and
+Reply all open in the reading pane**, on a card above the mail they answer, with "Open in its own window";
+the same editor in both places.
 
 | Area | Spec |
 | --- | --- |
 | Title bar (44) | Centred: subject (13 `textSoft`), "New message" while it is empty. Minimise, Maximise, and Close, whose name is "Close and keep the draft". |
-| Action bar (52, padding 0 12 0 16, gap 8) | **Send** (primary, 36 tall, normalised from the drawn 34, send icon), `kbd` "Ctrl Enter", separator, **Attach** (text button with icon), spacer, save state (12 `muted`), **Discard draft** (trash icon button). |
-| From (44 row) | Label 64 wide 13 `muted`. Account picker (text button "Work · Microsoft 365" with a chevron). With a single account it is plain text. |
-| To (44 row) | Recipient chips (26, pill, `selectionInactive`, 13 `text`, remove button 20 with a 24 px target), then the input (14). "Cc" and "Bcc" text buttons on the right reveal their rows (and are remembered per draft). |
-| Subject (44 row) | 15/600 input. |
-| Formatting bar (44, `role=toolbar`) | Bold, Italic, Underline · Bulleted list, Numbered list, Quote, Link, Text colour (swatch shows the current colour), Clear formatting. Buttons show their on/off state with `selection` fill and accent outline. |
-| Body (padding 18 24) | 15 `text`, line height 1.6. The signature block is drawn in `muted` 14 so it is recognisable. It is sent without a colour, like the rest of the text. Replies end with "Show quoted text" (26, outlined), which expands the original. |
-| Attachment tray (border above, padding 12 16, gap 10, wraps) | Cards 240–300 wide as in the reading pane, with Remove instead of Save. While uploading: "18.4 MB · uploading, 62%" and a 3 px bar (`selectionInactive` track, `accent` fill), and the button becomes "Cancel the upload of …". Dropping files anywhere on the window attaches them. While dragging, a 2 px `accent` frame and "Drop to attach" (15/500) cover the body. |
+| Action bar (52, padding 0 12 0 16, gap 8) | **Send** (primary, 36, send icon), `kbd` "Ctrl Enter", a line, **Attach** (toolbar button), spacer, save state (12 `muted`, with an icon when something is wrong), **Discard draft**. Below 656 wide Attach is its icon and the key hint goes; the save state takes its short form where the long one does not fit. |
+| From (44 row) | Label 64 wide 13 `muted`. Account button "Work · Microsoft 365" with a chevron; its menu (330) has each account's name and address and a check. With one account it is plain text. At the right "Signature **Work**": the signatures, "No signature", "Edit signatures…". |
+| To (44 row, grows) | Recipient chips (26, pill, `selectionInactive`, 13 `text`, remove button 20 with a 24 px target), then the input (14). "Cc" and "Bcc" at the right reveal their rows, each its own. |
+| Subject (44 row) | 15/600 input. `Enter` goes to the text. |
+| Formatting bar (44, one `Tab` stop) | Bold, Italic, Underline · Bulleted list, Numbered list, Quote · Link, Picture, Text colour ("A" over the colour at the cursor), Clear formatting. On: `selection` fill and accent outline. Where they do not fit (a narrow reading pane), the rarer ones are in "More formatting". |
+| Text (padding 18 24; in the reading pane 14 16) | 15/24 `text`. The signature 18 below, 14/21 `muted`, can be changed for this mail; it is sent without a colour. An answer ends with "Show quoted text" (26, outlined), which unfolds the original behind a 2 px bar; it can be edited too. `Up` and `Down` go from one part to the next. |
+| Attachment tray (border above, padding 12 16, gap 10, wraps; at most a quarter of the window, then it scrolls) | Cards 240–300 wide with Remove. Uploading: "18.4 MB · uploading, 62%" and a 3 px bar, and the button is "Cancel the upload of …". Too large: "412 MB · the limit is 150 MB" with an error icon. Failed: "Couldn't upload." and Try again. |
 
-**Recipients.** Typing suggests addresses from mail on this computer (people you wrote to and who
-wrote to you, by frequency and recency), in a `raised` popup with name and address per row. `Enter`,
-`Tab`, `,` or `;` turn the text into a chip. Pasting a list makes one chip per address.
-`Backspace` in an empty input selects the last chip, and pressing it again removes it. A chip
-that isn't a valid address gets a `negative` outline, a warning icon and the tooltip "This isn't a
-valid address". Double-click or `Enter` on a chip edits it.
+**In the reading pane** the card has a 1 px `borderStrong` outline and radius 8, no From and no Subject, and
+is as tall as its text until it scrolls inside.
 
-**Saving.** The draft is a server draft. It is saved 2 s after typing stops, on blur and on close.
-States in the action bar: "Saving…", "Draft saved 09:51 · also in Outlook on your phone" (as drawn),
-"Saved on this computer · syncs when you're back online" (offline), and "Couldn't save the draft
-online · kept on this computer" with a `warning` icon. Nothing is ever only in memory.
+**Recipients.** Typing suggests people from mail on this computer in a 380 wide popup: avatar, name and
+address, what matched in 600, the first marked. `Up`/`Down` move the mark, `Enter` and `Tab` take it, `Esc`
+closes it. `Enter`, `Tab`, `,`, `;` and leaving the field turn the text into a chip; pasting a list makes one
+chip per address. `Backspace` or `Left` at the beginning goes to the last chip; there `Left`/`Right`
+move, `Delete` and `Backspace` remove, `Enter` or a double click edits. A chip that isn't a valid address has
+a `negative` outline, a warning icon and the tooltip "This isn't a valid address". While it is not being
+edited a field takes at most three lines and ends with "14 more"; the fields together leave the text
+half of the window.
+
+**The text.** Formats, lists, quotes, links, pictures and ten colours, all with keys (§4.2) and undo.
+- *Links*: `Ctrl+K` or the button opens a 360 panel under the button (at the text when a link is changed) with Text and Address; the selected words and a web address
+  on the clipboard are filled in. With the cursor in a link a bar under it shows the address (opens it), Edit,
+  Copy, Remove link. `Ctrl`+click opens. What is typed after a link is not part of it.
+- *Pictures*: a chosen one has a 2 px accent frame and corners that resize it, never wider than the text. Its
+  menu (right click, `Menu`): Fit to the text, Small, Original size, Describe the picture…, Send as an
+  attachment.
+- *Direction*: each paragraph starts at the side its own words do.
+- *Text colour*: the ten colours of §2.12 and Automatic. They are part of the message, so they are the same in
+  both themes; on the light window Grey reaches 2.9:1 (3.7:1 on white, where mail is read).
+- *Pasting* keeps structure (paragraphs, lists, quotes, bold, italic, underline, links) and drops fonts,
+  sizes, colours, remote pictures and anything active. `Ctrl+Shift+V` pastes only the words. A picture goes
+  into the text, files become attachments. A middle click pastes the selection the same way.
+- *Dropping*: files over the window show "Drop to attach 3 files" in a 2 px accent frame. Pictures offer two
+  places: "Put it in the text" and "Attach it".
+- `Tab` leaves the text, so the keyboard is never caught in it; lists are made with their keys.
+
+**Saving.** The draft is a server draft, saved 2 s after typing stops and on close. "Saving…", "Draft saved
+09:51 · also in Outlook on your phone", "Saved on this computer · syncs when you're back online" (offline
+icon), "Couldn't save the draft online · kept on this computer" (`warning`), "Couldn't save" (`negative`).
 
 **Sending** (`Ctrl+Enter`, `Alt+S`, or Send):
-- No recipient: nothing is sent. The To row shows "Add at least one recipient" (13 `negative`)
-  and gets focus.
-- An invalid chip: the same, "Fix or remove “mara@”".
-- The text mentions an attachment ("attached", "attachment", "enclosed") and there is none: a bar
-  above the body says "Did you mean to attach a file?" with "Attach…" and "Send anyway". This is
-  the one check before sending (industry standard), decided in Rust.
-- No subject: sent without asking. The toast says "(no subject)", and Undo covers it.
-- Uploads still running: sending is allowed, and the message waits in the outbox until they finish.
-- Otherwise the window closes at once and the main window shows the undo-send toast (§3.8).
+- No recipient, or an invalid one: nothing is sent, the field gets the focus and the sentence is under it
+  (13 `negative`): "Add at least one recipient.", "Fix or remove “mara@”. It isn't a full address."
+- Questions come in a bar above the text (`selectionInactive`, radius 6), never in a dialog:
+  "Did you mean to attach a file?" (the text says so and there is none; the word is underlined) with Attach…;
+  "This message has no subject." with Add a subject (the focus is in Subject); both in one; each with "Send
+  anyway".
+- From 20 people in To and Cc an answer says so beforehand: "This goes to 24 people." with "Reply only to Priya".
+- Uploads still running: the message waits in the Outbox until they are done.
+- Otherwise the window closes at once and the undo-send toast shows (§3.8).
 
-**Closing** (Close button or `Ctrl+W`) keeps the draft, with no question asked. **Discard draft**
-deletes it and shows "Draft discarded" with Undo in the main window.
-
-**States**: opening a reply shows the editor at once, with the quoted original filled in when it
-arrives. Offline: everything works and the draft and sending wait (status text above). Attachment
-too large for the server: the card shows the server's reason in `negative` and the file is not sent.
+**Closing** (Close or `Ctrl+W`) keeps the draft, with no question asked. Only when it can be kept nowhere
+(the disk is full and the server can't be reached) a dialog asks: "This draft isn't saved", "Close and
+lose it" or "Keep writing", which has the focus. **Discard draft** shows "Draft discarded" with Undo.
 
 ### 3.3 First start and sign-in
 
@@ -913,44 +1132,63 @@ Adding a second account: the palette ("Add an account"), Settings → Accounts (
 or the account context menu. It shows the same card in a dialog over the main window
 (the dialog frame of §3.9).
 
-### 3.4 Command palette (`Ctrl+K`; also `Ctrl+Shift+P`) (to be drawn)
+### 3.4 Command palette (`Ctrl+K`; also `Ctrl+Shift+P`) (drawn and approved on 2026-12-22)
 
-- A `raised` panel, 560 wide, `borderStrong`, radius 8, 72 px from the top of the window,
-  horizontally centred, with no scrim. A text input (18) with the placeholder "Type a command or a
-  folder…", then up to 8 result rows (36: icon 16, name 14, context in `muted` such as the folder's
-  account, and the shortcut as a `kbd` on the right).
-- The commands come from the core for the current context (selection, focused pane, window), so the
-  palette, menus and shortcuts never disagree. Empty input shows recent commands first, then all of
-  them grouped (Message, Go to, Create, View, Account, Help). Matching is fuzzy over names and
-  aliases ("trash" finds Delete, "rsvp" finds Accept/Maybe/Decline). Folder names appear as
-  "Go to Projects" and, with messages selected, "Move to Projects".
-- `Up`/`Down` move, `Enter` runs, `Esc` or `Ctrl+K` closes. Commands that need input (Snooze…,
-  Move to…) continue in the same panel. No match: "No command matches “xyz”".
+- A `raised` panel, 560 wide, `borderStrong`, radius 8, 72 px from the top of the window, horizontally
+  centred, with no scrim. A 52 px field (18 px text) with the placeholder "Type a command or a folder…", the
+  results (36 px: icon 16, name 14, 12 px `muted` words, then the keys), and a 34 px foot that says what
+  `Up / Down`, `Enter` and `Esc` do here.
+- **Empty**: "Recent", then "For this message" (or the folder). **Typing** finds names, other words and keys;
+  the found letters are 600. A command found by another word says so ("also: trash"). Folders are "Go to
+  Projects" and, with messages selected, "Move to Projects", each with its place.
+- **What cannot run now** is listed last, in `faint`, with its reason in `muted` ("Select a message first",
+  "Inbox keeps its name", "Nothing to undo yet"). The arrows pass over it.
+- **Several messages selected**: a chip before the field ("12 messages").
+- **A command that needs more** continues here: its name becomes the chip, the placeholder asks ("Until
+  when?"), and a Back button appears. `Esc`, or `Backspace` in the empty field, goes back a step.
+- **No match**: "No command matches “xyz”", and "Search mail for “xyz”" marked under it.
+- `Esc`, `Ctrl+K` or a press outside closes it, and the focus goes back to where it was.
+- The core finds, ranks and says what is available, so the palette, the menus and the keys never disagree.
 - In the writing window `Ctrl+K` inserts a link (Outlook's and Word's key), so the palette is
   `Ctrl+Shift+P` there.
 
-### 3.5 Snooze (to be drawn)
+### 3.5 Snooze (drawn and approved on 2026-12-22)
 
-- Where: a clock icon button in the reading toolbar between Move and Flag, in the row context menu,
-  in the palette, and `Ctrl+H`.
-- A `raised` menu: **Later today** (3 hours from now, rounded up to the hour; not offered after
-  18:00), **Tomorrow** (08:00), **This weekend** (Saturday 08:00; not offered on Saturday or
-  Sunday), **Next week** (Monday 08:00), **Choose a date and time…** (a date grid and a time field
-  in the same popup). Each row shows its exact time on the right in `muted` ("Tue 08:00").
-- The message leaves the list at once, and a toast says "Snoozed until tomorrow 08:00" with Undo.
-  It lives in the account's **Snoozed** folder (a real server folder), whose rows show the wake
-  time. At the wake time it returns to the Inbox as unread, on top. **Unsnooze** (menu and palette)
-  brings it back now.
+- Where: the reading toolbar's clock button, the message menu, the palette, and `Ctrl+H`.
+- A menu, 280 wide: **Later today**, **Tomorrow**, **This weekend**, **Next week**, each with its exact time
+  at the far edge ("Wed 08:00"); a line; **Choose a date and time…** (§3.13). A note at the foot: "my-mail
+  brings it back while it is open, or the next time it starts." The core leaves out what does not make sense
+  now (Later today in the evening, This weekend on a weekend).
+- The message leaves the list at once, with an Undo toast. It lives in the account's **Snoozed** folder (a
+  real server folder) and comes back to the Inbox as unread, on top. In its header: "Back in Inbox tomorrow
+  at 08:00", with **Change** and **Unsnooze**.
 
-### 3.6 Focused and Other (to be drawn)
+### 3.6 Focused and Other (drawn and approved on 2026-12-22)
 
-Placement and behaviour are in §3.1 (List). Notifications (D1) are only for Focused mail when the
-tabs are on. Other shows a count, never a notification.
+In the Inbox folders and All inboxes only: two text tabs between the title row and the chips, 30 tall,
+18 px apart, 13 px. The current tab is `text` 600 with a 2 px `accent` underline; the other is `muted`
+500. A 1 px `border` line runs under them across the whole list, 10 px above the chips. "Other" carries
+its unread count once new mail lands there ("Other · 3").
 
-### 3.7 Density (to be drawn)
+`Ctrl+Tab` and `Ctrl+Shift+Tab` switch from anywhere; the tabs are one `Tab` stop, where `Left` and `Right`
+switch. An empty Focused says so and links to what is new in Other (§3.1). The account setting "Sort
+mail into Focused and Other" (on by default when the mailbox classifies mail) hides the tabs when it is
+off, and there are none during the first load.
 
-Comfortable (as drawn) or Compact, set in Settings and in the list's Sort and view menu. Values in
-§2.7. It changes live, and the selection and scroll position are kept.
+Moving a message (M4): "Move to Other" / "Move to Focused" in the context menu, the More menu and the
+palette. The toast then offers "Always for this sender" (a server-side override, so Outlook follows
+too) and Undo.
+
+Notifications (D1) are only for Focused mail when the tabs are on. Other shows a count, never a
+notification.
+
+### 3.7 Density (drawn and approved on 2026-12-22)
+
+Comfortable or Compact, set in Settings and in the list's Sort and view menu. Values in §2.7. Compact
+rows are 50 tall, with the sender and time, then the subject and its marks: no avatar and no preview,
+and the unread dot stays on line 1 before the sender. Folder rows are 26. Headings, the tabs, the
+chips, toolbars and the header do not change. It changes live, and the selection and scroll position
+are kept.
 
 ### 3.8 Toasts, undo and undo send
 
@@ -987,15 +1225,30 @@ Comfortable (as drawn) or Compact, set in Settings and in the list's Sort and vi
   this session's last 20 (archive, delete, move, flag, read, snooze, categories, Focused/Other).
   The toast is only the visible shortcut. **One exception: removing an account** (§3.10), which can
   be undone only while its toast is showing.
-- **Undo send**: Send closes the writing window, and the toast reads "Sending “Thursday deploy…” in
-  10 s" with **Undo**. The number counts down each second visually, and is announced only once.
-  Undo (or `Ctrl+Z` while it shows) reopens the writing window with everything as it was. When the
-  time is up: "Sent", for `toastInfoDuration`. Offline: "Will send when you're back online", and the message waits in
-  the outbox. Failure: an error toast "Couldn't send “…”: <reason>" with "Open draft". The message
-  stays in the outbox and the status bar counts it. The delay is a setting (Off, 5, 10, 20, 30 s;
-  default 10). Quitting with a message in its undo window sends it right away (the user asked to
-  send). If offline, it stays in the outbox for the next start.
-- The undo-send toast's countdown wording is **to be drawn**. Its frame is the drawn toast.
+- **Undo send** (drawn and approved on 2026-12-22, M5): Send closes the writing window, and the toast
+  reads "Sending “Re: Deploy window moved to…” in 10 s" with **Undo**. The number counts down each second in
+  digits of one width and is read out once. Undo (or `Ctrl+Z`) reopens the writing as it was. Then
+  "Sending “…”" without Undo when it takes longer than a second, and "Sent" (check) for
+  `toastInfoDuration`. The delay is a setting (§3.9). Quitting with a message in its undo time sends it right
+  away; offline it stays in the Outbox for the next start.
+- **Other ends**: "Will send when you're back online" and "Will send when photos.zip is uploaded" (Undo);
+  "Couldn't send “Site plan”: it is too large for Work." (error, Open draft, stays); "my-mail isn't sure
+  “Offer for the workshop” was sent." (`warning`, Show); "Draft discarded" (Undo); "Draft kept in Drafts",
+  "Draft kept on this computer" (Open).
+- In the narrowest toast (320) the action and Dismiss stay at the right edge.
+
+**The Outbox** (M5) is under Favourites only while something is in it, for all accounts together. Its list has
+the messages under "Needs you" first, then "Goes by itself"; rows are 78 with whom it is for, the subject
+and its state with an icon (13). The message shows a card (`pane`, `border`, radius 8, padding 14 16) with what
+is wrong or what it waits for and what can be done, the best first:
+- "my-mail isn't sure this was sent": Look in Sent Items again, Send again, It was sent, remove it. my-mail
+  never sends twice by itself.
+- "Couldn't send this message", with the reason: Edit and send, Try again.
+- "Work needs you to sign in again": Sign in again.
+- "Waiting for the connection"; "Waiting for photos.zip" with a progress bar and Send without the file.
+
+`Enter`, a double click or Edit makes it a draft again; `Delete` deletes it (Undo).
+
 - **Permanent deletion** (`Shift+Delete`, or Delete inside Deleted Items) asks first, because it
   cannot be undone:
   a dialog in the §3.9 frame (sized to its content, 440 wide) "Delete 3 messages permanently? This
@@ -1021,7 +1274,8 @@ Comfortable (as drawn) or Compact, set in Settings and in the list's Sort and vi
 - **Header** (`dialogHeaderHeight` 52, padding 0 10 0 20, `border` below): the title "Settings" in
   `textHeading` (16/600), then a 32 px Close icon button with the 12 px × glyph.
 - **Navigation** (`settingsNavWidth` 200, padding 12 10, gap 2, `border` on its right): Accounts,
-  Appearance, Mail, Writing, Notifications, Keyboard.
+  Appearance, Mail, Writing, Automatic replies, Notifications, Keyboard, About. It is as wide as its longest
+  name needs, at most a third of the dialog, and scrolls when it is too low (2026-12-22).
   - Items: 32 tall (`control`), padding 0 10, radius 6, 14 `textSoft`.
   - Pointer: the `hover` overlay.
   - Selected: `selection` fill, `text`, and the 3 px `accent` bar at the leading edge
@@ -1030,8 +1284,17 @@ Comfortable (as drawn) or Compact, set in Settings and in the list's Sort and vi
 - **Content** (padding 22 28: `space22` `space28`; gap 6): the section title in `title` (20/600),
   then the section.
 
-Only the **Accounts** section is drawn. Appearance, Mail, Writing, Notifications and Keyboard are in
-§3.11 and are drawn before they are built.
+**Writing** (drawn and approved on 2026-12-22, M5):
+- **Signatures**: a box (`window`, `border`, radius 8) with the list (176, 32 px rows, "Add a signature" at its
+  end) and the one that is edited: its name, Delete, the formatting bar and the text (14/21).
+- **Which signature goes where**: a row (42) for each account with a drop-down for new messages and one for
+  replies and forwards.
+- **Undo send**: Off, 5 s, 10 s (default), 20 s, 30 s.
+- With no signature there is "No signatures yet" and the button that adds one; the table comes with the first.
+
+**Notifications** (drawn and approved on 2026-12-22, D1): §3.17.
+
+Appearance: §3.18. Mail: §3.19. Keyboard: §3.20. About: §3.21. Automatic replies: §3.22.
 
 ### 3.10 Settings → Accounts (drawn and approved on 2026-12-15)
 
@@ -1091,21 +1354,229 @@ Screen readers hear "Moved Sam Lee to position 1 of 3".
 
 ### 3.11 Not yet drawn, needed in this scope
 
-- **Settings sections**:
-  - Appearance: theme, accent, density, text size, reduce motion, title bar;
-  - Mail: Focused/Other per account, mark as read, conversations;
-  - Writing: signatures per account, undo-send delay;
-  - Notifications;
-  - Keyboard: the shortcut list.
-- **Dialogs**: confirmation for removing an account with unsent mail; permanent deletion.
-- **Main window**: the keyboard shortcuts overlay (`?`), the agenda, multi-selection,
-  conversations in the reading pane, categories (colour dot + name in rows and the header),
-  "Propose a new time", the undo-send countdown toast.
+- **Dialogs**: confirmation for removing an account with unsent mail.
+- **Writing**: checking the spelling, and a menu for Cut, Copy and Paste on a right click in the text.
+- **Main window**: "Propose a new time".
 - **Keyring and states**: the keyring locked at start-up (with accounts already added); every empty
-  and error state of the main and writing windows described above. Sign-in itself has no undrawn
+  and error state of the writing window described above. Sign-in itself has no undrawn
   states left (§3.3: 1–14 and 6b, plus first start and the consent card).
 
 Each one is drawn and approved before it is built.
+
+### 3.12 Actions (M4, drawn and approved on 2026-12-22)
+
+- **Menus.** A right-click, `Shift+F10` or the Menu key on messages: Reply, Reply all, Forward; Archive,
+  Delete, Move to…, Snooze…; Mark as unread, Flag, Flag with a date…, Categories…; Move to Other, Mark as
+  junk. Several messages say their number ("Archive 12 messages"). In Archive, Deleted Items and Junk Email the
+  menu begins with the way out ("Move to Inbox", "Not junk"), and "Delete permanently…" is `negative`. The core
+  gives the lines, so what does not apply, or does not exist yet, is not there: no dead entries. A folder's
+  menu: Open, New folder inside, Rename, Delete folder; Mark all as read, Empty folder; Add to Favourites. The
+  folders every mailbox has cannot be renamed or deleted.
+- **More** in the reading toolbar, its right edge on the button's: Categories…, Flag with a date…; Move to
+  Other, Mark as junk; Block pictures from…, Save as file…, View source.
+- **Quick actions.** The row under the pointer shows Archive, Delete and Flag (28 px) over its time, and a
+  check box in place of the avatar. They act on that row only. They are for the pointer: the keys and the
+  menu do the same, so they are no `Tab` stops.
+- **Several messages.** `Ctrl`-click, `Shift`-click, the boxes or Select. The bar replaces the chips at the same
+  height: a box (a dash while only some are selected), "12 selected", "Select all 214", "Clear". The reading
+  pane says "12 messages selected", what they are ("5 unread · all in Inbox"), and has the actions as 40 px
+  buttons and "Clear selection" (`Esc`).
+- **Renaming** happens in the folder's row: the field over the name with a 2 px ring, the name selected.
+  `Enter` or a click elsewhere keeps it, `Esc` does not. A refused name turns the ring `negative`, is explained
+  under the field, and the field stays open. A new folder is the same field in a new row.
+- **Dragging** messages: their rows at 45 %, a label beside the pointer ("Move to **Projects**"), and the
+  folder in `selection` with a 1 px `accent` outline. Folders that cannot take them do not light up.
+- **Two questions only**, for what cannot be undone: deleting permanently and emptying Junk Email or Deleted
+  Items. 440 wide; the act in `negative` words, then Cancel, which has the focus. Everything else is undone.
+- **Toasts** may have a second action before Undo ("Always for this sender"), 4 px from it.
+- **Junk Email.** A bar over the message: "This is in Junk Email. Links and pictures are off." with **Not junk**.
+- **The status bar** says what waits: "Offline · changes are kept and sync when you're back", "3 changes
+  waiting", "Syncing 3 changes…".
+
+### 3.13 Pickers (M4, drawn and approved on 2026-12-22)
+
+- **All of them**: a `raised` panel under the button that opened it, centred on it and inside the window, or
+  72 px from the top when that button is not on screen. The focus is in the field and stays there; `Up`, `Down`,
+  `Page Up` and `Page Down` move the mark (`selection`), which screen readers hear. `Esc` goes back a step,
+  then closes, and the focus returns to where it was. `Tab` stays inside.
+- **Folders** ("Move to…", "Go to folder…"): the ones used last under "Recent", then the account's tree, and
+  "New folder…" always in reach. Typing shows the matches with their place ("in Projects") and offers "Create
+  “rep”…", which is marked when nothing matches. **New folder** asks for the name and **Inside**, which opens
+  the same list with "Work (top level)" first.
+- **Categories**: a box, dot and name for each; a dash and "3 of 12" when only some have it. `Enter` or a click
+  turns one on or off and the picker stays open; `Space` does the same until something is typed. **New
+  category…** asks for a name and one of the 25 colours, whose name is written above them. **Manage
+  categories…** is a dialog: change a colour, delete (undoable), create. Microsoft does not let a category be
+  renamed, so nothing offers it.
+- On messages, a category is a dot and its name: the first and "+1" before the preview in the list, chips with
+  a × under the subject in the reading pane.
+- **Flag with a date**: Today, Tomorrow, This week, Next week and "Choose a date…"; "No date", "Clear flag". The
+  header says "Flagged · due Friday 18 December" with **Change** and **Clear flag**.
+- **The month**: the chosen day filled with `accent`, today's number in `accent`, days gone by in `faint`
+  and not to be chosen. One `Tab` stop: arrows a day or a week, `Home` and `End` the ends of the week,
+  `Page Up` and `Page Down` a month, `Enter` confirms. For snoozing also a time: three usual ones, and a field
+  that takes "8", "0800" or "8:00". What was chosen is written out beside the button.
+
+### 3.14 Keyboard shortcuts (`?`, `Ctrl+?`, `F1`; M4, drawn and approved on 2026-12-22)
+
+A dialog, 880 × 600: the keys of the core's command list in three columns, "Find a shortcut" in its header (by
+name, other word or key), and a line at the foot that points to the palette. In a smaller window, or with
+larger text, it has fewer columns and scrolls with `Up`, `Down`, `Page Up` and `Page Down`.
+
+### 3.15 The agenda and the next-meeting card (D1, drawn and approved on 2026-12-22)
+
+Read only until phase 2. The agenda stands in the message list's place, the chosen event in the reading
+pane's. Every time and countdown is the core's; the interface has no clock of its own.
+
+**The list** (384, `pane`): "Agenda" (20/600) and the date (13 `muted`), then today and the next 7 days:
+- **A day** (12/500 `muted`): "Today", "Tomorrow", "Thursday". Days without anything are left out, but today
+  is always there: "Nothing today" and when the next meeting is.
+- **All day**: "All day" (12 `muted`) and a 26 px bar (`selectionInactive`, radius 6) for each; more than three
+  fold into "2 more", which opens.
+- **A meeting**: start (13/500) over end (12 `muted`) in a 40 px column, the title (14/500), its place with a pin,
+  or a camera when it is online (12 `muted`), and "Overlaps with Supplier call" with the `warning` triangle. One that is
+  over has its title in 400 `muted`. "Join" (primary, 30) is there from 15 minutes before the start to the end.
+- **Now**: a 2 px `accent` line with the time (12/600). The agenda opens with it a third from the top.
+- Loading, offline before the first load, an error and no calendar are a page: a 32 px picture, a line (15/500),
+  one that explains (13 `muted`) and "Try again" where it helps.
+
+**The details**: a 48 px toolbar ("Mail everyone"; "Open in Outlook on the web", the icon alone where it is
+narrow), then the title (22/600), when, where and how often (14 `textSoft` with a 16 px icon each), "Join" and "Copy the link",
+"Mara Lindqvist invited 4 people" with a 32 px row for each and their answer, and the start of the
+description (15/24, at most 600 wide). An answer is an icon and a word: Organiser, Accepted (`positive`), Maybe,
+Declined, No answer yet.
+
+**The card** (`pane`, `border`, radius 8, padding 10 12, gap 3), over the bottom bar in every view, for all accounts:
+"Next · in 12 min" (12 `muted`) and "Today", the title (14/500), "10:00–10:15 · Online" (12 `muted`) and "Join" (the
+same rule). A click opens the agenda at the meeting, "Today" at the present time. States: "Now · ends in 9 min";
+further away "Next · 11:30"; "Supplier call overlaps"; "Nothing today" with tomorrow's first meeting; one line for "All day · Release week 2.4" and
+"Nothing else today"; "As of 08:30, you're offline"; hidden while nothing is known.
+
+**The status bar** says "Today · 5 meetings, next in 12 min" in place of the folder and its counts while the agenda
+is shown.
+
+### 3.16 Search (D1 and M6, drawn and approved on 2026-12-22)
+
+**The box** (§3.1). With nothing typed, `Ctrl+E` shows the recent searches under it: at most eight, kept on this
+computer only, each with a × and "Clear recent searches" at the end; the first is marked with `hover`. With
+text the hint gives way to a × ("Clear the search").
+
+**The results** replace the list while typing, 150 ms after the last key, over every account and folder: "Results for “budget”"
+and the count, "Sort and view" (Newest first, Best match first, Show previews), the filters, then
+- **People** whose name or address matches (52 px, avatar, name, address, "Mail from Mara", which becomes the From filter),
+  above **Messages**; the two headings are there only when somebody was found;
+- **messages** as in the list, with the folder after the time ("9 Dec · Projects"). What matched is 600 in the
+  sender, the subject and the preview, which shows the part that matched. In unread mail sender and subject are 600 as a whole;
+- at the end what was searched ("Searched the mail on this computer, back to 15 September.") and "Search on the server"
+  (secondary, 32). What was found stays while it is searched ("Searching Microsoft…"); the rest comes under
+  "On the server · 12". Offline there is no button, and the line says so.
+
+**Filters** (26 px pills like the list's chips, wrapping): From, Date and Folder open their choices, Unread, Flagged
+and Has files go on and off. One that is set shows its value ("From Nadia Torres") on `selection` with a ×; a click on it clears it.
+They combine. Typed filters (`from:nadia`) set the same ones. Date: Today, Last 7 days, Last 30 days, This year, "Between two
+dates…". The last opens §3.13's month with "From" and "To" over it (*not drawn; built from the
+approved month*): the first day chosen, it goes on to the last; days to come can't be chosen.
+
+**Nothing found**: "No results for “bugdet”", "Check the spelling, try fewer words, or look further back.", and
+"Search on the server".
+
+**In the message** the words have a `selection` band behind them, in the subject and in the text.
+
+### 3.17 Settings → Notifications (D1, drawn and approved on 2026-12-22)
+
+"New mail": the switch "Show notifications", "For new mail, and for a message that couldn't be sent." "Next
+meeting": the switch "Show the next meeting", "A small card under the folders. The calendar keeps every meeting
+either way." Both are on at first, apply at once and are rows as on the other pages (§3.9). With the first off
+the choice below is disabled and keeps its value; with the second off the card is gone and leaves no gap.
+
+"What notifications show", between them, a choice that applies at once: "Sender, subject and first line" (the default),
+"Sender only", "Only that there is new mail", each with a line that says when it is good (12 `muted`). A round 16 px
+mark: a 1.4 px `muted` ring, `accent` with a 6 px `pane` dot when chosen.
+
+### 3.18 Settings → Appearance (M7, drawn and approved on 2026-12-22)
+
+**A setting** (all pages): its name 14 `text`, a note 12 `muted` under it, its control at the right edge, a `border` line below.
+When less than 220 is left for the words, the control goes below them. A group starts with a 14/600 heading and a note.
+
+- **Theme**: three pictures (132 × 54) of the app in it: System (half dark, half light), Light, Dark; the chosen one has a 2 px `accent`
+  ring. Under them what System gives now: "Your desktop is dark now, and my-mail follows it."
+- **Accent colour**: System (a wheel of four colours) and the ten of §2.3 as circles; the name of the chosen one beside "Accent colour".
+- **Density**, **Text size** (− 100 % +, 90 to 150), **Motion** (System, Reduced, Full), **Use the desktop's title bar**.
+
+Everything applies at once, in this dialog too.
+
+### 3.19 Settings → Mail (M7, drawn and approved on 2026-12-22)
+
+- **Reading**: Show as conversations, Show previews (switches), Mark as read ("When I open it", "After 3 seconds", "Only when I mark
+  it"), and what opens after archiving, deleting or moving.
+- **Focused and Other**: a switch for each account that has them. my-mail does the sorting into tabs itself, so it works offline too.
+- **Pictures from the internet**: "Allowed senders" with their number and Show. That page has a way back, a search field once there are many,
+  and for each sender the name, the address, the day and Remove (Undo in the toast). Without any it says how to add one.
+- **Mail on this computer**: how long text and files are kept (1 month, 3 months, 1 year, everything; first 3 months), and what they take with Free up
+  space. When the disk is nearly full a `warning` line says so.
+- **Links to mail addresses**: "Show me how" (§3.23).
+
+### 3.20 Settings → Keyboard (M7, drawn and approved on 2026-12-22)
+
+A search field, then every command with a key, in the groups of §3.14 in one column. What is found is bold; when another word of the command
+was found the row says it ("also: mark"). The sentence above leads to the palette, which has the commands without a key. The keys cannot be changed.
+
+### 3.21 Settings → About (M7, drawn and approved on 2026-12-22)
+
+The app mark, the version with Copy details; "**Nothing is tracked.** my-mail has no server…"; the licence, the source code, a report, and what it is made
+with. "Show their licences" has a list (250) with the text beside it; in a narrow dialog the text is below. The browser is opened by the core only.
+
+### 3.22 Settings → Automatic replies (M7, drawn and approved on 2026-12-22)
+
+- **Accounts** as tabs, with a dot where the replies are on; none with one account.
+- **When**: Off, On, Between two dates. The dates open the pickers' month (days before today cannot be chosen), a time the half hours, where any
+  other can be typed; the time zone opens a search.
+- **What it says**: the writing window's editor without pictures, for "Your organisation" and "Everyone else"; a personal account has one text.
+  For everyone else: who gets it (anyone, my contacts, nobody) and "Copy the other text". With nobody a sentence takes the text's place.
+- **Foot**: "Turn on" or "Save changes", Discard changes, and a line that says what is true at Microsoft now. This is the only page with a Save: other people
+  read the text, and half of a sentence must not go out.
+- **States**: getting them; couldn't get them, not allowed by the organisation (a page, never a form that may be wrong); offline (the form as it was,
+  resting, with the time); couldn't turn on (the text is kept, Try again); nobody outside gets it; the end is before the start (the focus goes to the
+  dates).
+
+### 3.23 Reminders and links to mail addresses (M7, drawn and approved on 2026-12-22)
+
+Bars over the list, where "Sign in again" is (§3.1), in its style, with an `accent` icon and an outlined button. In a narrow list or with large
+text the buttons go below the words.
+
+- **"Automatic replies on until Thu 08:00"** with "Turn off", which works at once (Undo in the toast). The words lead to the page. With several
+  accounts "Automatic replies are on in Work and Personal." with "Show". It cannot be dismissed: it stays while people get them.
+- **"Open mail links from other apps in my-mail?"** with "Show me how" and × ("Don't ask again"): once, after the first day, and never when a link has already come.
+
+**"Show me how"** (520): that the desktop decides, three steps, the command with Copy (whole, it wraps), "Try a mail link" and Done.
+
+**A link opened** fills the writing window. Without an account the first start says "Your message to … opens when an account is added." When the link wanted to
+attach a file, a bar over the text says that my-mail doesn't let links do that.
+
+### 3.24 The first days, crashes and the folder pane's menus (M7, drawn and approved on 2026-12-22)
+
+- **Faster with the keyboard**: a card (360) under "Select a message to read it" with five keys, "All shortcuts" and "Got it". It is gone for good after "Got it" or
+  when three of the five were used.
+- **After a crash**: a draft that was open opens again with "my-mail stopped unexpectedly. This is your text as of 09:51.", which goes when typing goes on.
+  Several: a toast that stays, "my-mail stopped unexpectedly. 3 drafts were open." with "Open them". Mail that waits: "1 message is still
+  waiting to send" with "Show".
+- **Changed on another device too**: a `warning` bar over the text with "Show the other" and "Keep this one", which stays until one is chosen.
+- **Menus**: an account (Collapse, Mark all as read, New folder… · Automatic replies…, Sign in again · Move up, Move down · Account settings…), a favourite
+  (Open, Mark all as read · Move up, Move down · Show in its account, Remove from Favourites), All inboxes (Open, Mark all as read), the empty space (New
+  folder in Work…, Add an account). What cannot be done now rests, so a menu always has the same lines.
+- **Sort and view**: by Date, From ("To" in Sent Items and Drafts) or Subject.
+
+### 3.25 Long conversations (M7, drawn and approved on 2026-12-22)
+
+From ten messages on. Under the subject "34 messages · 2 unread · Jonas, Mara, Priya and 5 more" and, at the right, "Oldest first". The unread ones are open; the last
+two read ones and the very first are lines; what is between them is one dashed line (36): "Show 29 more messages, 24 November to 13 December".
+Offline, a line below says how many aren't on this computer yet. In the list the first five show, then "Show 29 more".
+
+### 3.26 A message in its own window (M7, drawn and approved on 2026-12-22)
+
+Double click, `Ctrl+O` or "Open in its own window". The reading pane under a title bar with the subject; 900 × 680 at first, then as the last one was left; at
+least 480 × 360. Several can be open; one that is open already comes to the front. `Ctrl+W` and `Esc` close it. After Archive, Delete or Move here it closes, and the
+toast is in the main window (Undo brings back the message, not the window); when that happened elsewhere it stays and says so. Reply opens in it.
 
 ---
 
@@ -1273,8 +1744,7 @@ searches `Up`/`Down` move, `Enter` searches, `Delete` removes one; the focus sta
 - **Announcements** (`Accessible.announce`, Qt 6.8+): toasts (polite; errors assertive), sync state
   changes (polite, de-duplicated), search result counts. The undo-send countdown is announced
   once: "Sending in 10 seconds. Press Control Z to undo."
-- **Not by colour alone.** Unread: weight and dot. Selected: fill and accent bar/outline (to be
-  drawn). Flagged, importance and errors: icon plus text. Focus: ring. Links in bodies: underlined.
+- **Not by colour alone.** Unread: weight and dot. Selected: fill and accent bar/outline. Flagged, importance and errors: icon plus text. Focus: ring. Links in bodies: underlined.
 - **Contrast** as in §2.2, checked by `theme_contrast` for both themes (default accent; every accent
   once the accent setting exists). Higher
   contrast follows the portal.
@@ -1348,6 +1818,20 @@ New strings in the drawings of 2026-12-15 (exact, with their place):
 | Settings → Accounts (§3.10) | "The order here is the order in the folder list. Drag a row, or press Alt+Up and Alt+Down.", "Work · Microsoft 365", "Personal · Outlook.com", "· your organisation's own app registration", "Needs you to sign in again: its mail is not updating", "Sign in again", "More for this account", "Move up", "Move down", "Remove from my-mail", "Add an account", "Removing an account deletes only what my-mail keeps on this computer: its cached mail and its sign-in in your keyring. Nothing changes on the server." |
 | Toast (§3.8) | "Removed <address> from my-mail. Its mail stays on the server.", "Undo", "Dismiss" |
 | Error toasts for accounts (§3.8, §3.10; written 2026-12-15 by the rule above, not drawn: the drawn error toast with other words) | "Couldn't move <address>. The list is back as it was.", "Couldn't remove <address>. It's still in my-mail; try again.", "Couldn't finish removing <address>. my-mail finishes it the next time it starts.", "Couldn't bring back <address>. It stays removed." |
+
+New strings in the drawings of 2026-12-22 (exact), and the few written to go with them:
+
+| Where | Strings |
+| --- | --- |
+| The list (§3.1, §3.6) | "Focused", "Other · 3", "You're all caught up", "New mail shows up here.", "Nothing in Archive", "No unread messages", "Show all", "Nothing in Focused", "3 new in Other", "Sign in again to keep Work up to date.", "Sign in" |
+| The list, not drawn | "No flagged messages", "No messages to you", "No messages with files"; the Sort and view menu: "Sort by", "Date", "From", "Subject", "Newest first", "Oldest first", "A to Z", "Z to A", "Show as conversations", "Show previews", "Density", "Comfortable", "Compact"; for screen readers, a row not read yet: "Getting this message…" |
+| The list, when its data can't be read, and Other when empty (not drawn) | "Couldn't show Inbox", "my-mail couldn't read its data on this computer.", "Try again"; "Nothing in Other"; "Show Other" (nothing new there) |
+| A row's fallbacks (not drawn) | "(No subject)", "(Unknown sender)", "(No recipients)", "To: Alex, Sam and 4 more" |
+| The status bar's further states (not drawn) | "Synced", "Synced 5 min ago", "Synced 3 h ago", "Synced yesterday", "Synced 2 days ago"; " · trying again in 5 min" (or "in 2 h", or without a time) after any of: "Couldn't update Work", "Work has no mailbox my-mail can reach", "Work doesn't let my-mail read its mail: your organisation decides that", "Work's mailbox is full", "Unlock your system's keyring to update Work", "Couldn't use the sign-in of Work", "Couldn't save mail on this computer: the disk may be full" |
+| Said to screen readers when a list was filtered, sorted or switched | "12 conversations", "1 message", or the empty list's title |
+| The folder pane, not drawn | "Open", "Expand", "Collapse", "Add to Favourites", "Remove from Favourites" |
+| The reading pane (§3.1, M3) | "3 messages selected", "Couldn't load this message.", "Microsoft didn't answer as expected. Trying again usually helps.", "Try again", "Copy details", "Downloading… 4.1 of 12 MB", "Couldn't download.", "3 KB · my-mail doesn't open programs", "Save all", "3 messages", "You accepted", "Change", "This meeting was cancelled", "Remove from calendar"; and, undrawn: "You said maybe", "You declined", "Getting this message…" (for screen readers), "Block pictures from Priya", "Copied" |
+
 - **Numbers** are digits. Sizes are "212 KB", "18.4 MB".
 - **Dates and times:** the *conventions* follow the system locale (`LC_TIME`): 12- or 24-hour clock,
   day-before-month or month-before-day, and the first day of the week (agenda, date picker). The
@@ -1355,11 +1839,58 @@ New strings in the drawings of 2026-12-15 (exact, with their place):
   2:00 PM", and de_DE or en_GB give "12 Dec, 14:00". Formatting is done in Rust from the locale's
   conventions, never from a translated name table.
 
+Actions, pickers and the palette (M4):
+
+| Where | Strings |
+| --- | --- |
+| The selection (§3.12) | "12 selected", "Select all 214", "Clear", "12 messages selected", "5 unread · all in Inbox", "Clear selection" |
+| Questions (§3.12) | "Delete 23 messages permanently?", "Delete 23 messages", "Cancel" |
+| Over a message (§3.12, §3.13) | "This is in Junk Email. Links and pictures are off.", "Not junk", "Back in Inbox tomorrow at 08:00", "Change", "Unsnooze", "Flagged · due Friday 18 December", "Clear flag" |
+| Folders (§3.13) | "Find a folder", "Recent", "New folder…", "Create “rep”…", "No folder matches “Offsite 2027”.", "New folder", "Name", "Inside", "Work (top level)", "Create and move", "There is already a folder called Clients here." |
+| Categories (§3.13) | "Find or create a category", "New category…", "Manage categories…", "3 of 12", "all 12", "Colour: teal", "Outlook has the same 25 colours.", "Create and add", "Categories in Work", "They are kept in your mailbox, so Outlook shows the same ones." |
+| Times (§3.5, §3.13) | "Later today", "Tomorrow", "This weekend", "Next week", "Choose a date and time…", "Today", "This week", "Choose a date…", "No date", "Flag with a date", "Time", "Due Friday 18 December" |
+| Palette and shortcuts (§3.4, §3.14) | "Type a command or a folder…", "Until when?", "No command matches “xyz”", "Search mail for “xyz”", "Keyboard shortcuts", "Find a shortcut", "Everything else is in the command palette: press Ctrl+K and type what you want to do." |
+| Not drawn, written by the same rules | "No category matches “x”.", "No shortcut matches “x”.", "Give the folder a name.", "Give the category a name.", "There is already a category called Travel.", "Type a time like 08:00.", "Choose a time that is still to come.", "The name is too long.", "No time matches “x”", "Due today", "Due tomorrow" |
+
+Writing and sending (M5):
+
+| Where | Strings |
+| --- | --- |
+| The writing window (§3.2) | "New message", "Close and keep the draft", "Send", "Attach", "Discard draft", "Open in its own window", "From", "Signature", "No signature", "Edit signatures…", "To", "Cc", "Bcc", "Subject", "14 more", "Show quoted text", "Hide quoted text" |
+| The text (§3.2) | "Bold", "Italic", "Underline", "Bulleted list", "Numbered list", "Quote", "Link", "Picture", "Text colour", "Automatic", "Clear formatting", "More formatting", "Text", "Address", "Insert link", "Edit", "Copy", "Remove link", "Fit to the text", "Small", "Original size", "Describe the picture…", "Send as an attachment" |
+| Not drawn, written by the same rules | "Change link", "Edit the link", "This isn't an address a link can have", "What the picture shows, for people who can't see it", "Done", "Select a message to see what it waits for", "Drop to attach 1 file", "None" (no signature) |
+| Settings → Writing (§3.9) | "Signatures", "Add a signature", "Name", "Delete this signature", "Which signature goes where", "New messages", "Replies and forwards", "Undo send", "How long a message waits after Send, so that it can be taken back.", "No signatures yet", "Your name and contact details, added below what you write." |
+
+The agenda, search and notifications (D1, M6):
+
+| Where | Strings |
+| --- | --- |
+| Agenda (§3.15) | "Agenda", "Today", "Tomorrow", "All day", "2 more", "Join", "Online", "Room 4 and online", "Online · not answered yet", "Overlaps with Supplier call", "Nothing today", "The next meeting is tomorrow at 09:30.", "Your agenda isn't on this computer yet", "It loads when you're back online.", "Try again" |
+| An event (§3.15) | "Mail everyone", "Open in Outlook on the web", "Today, 10:00–10:15 · in 12 min", "Online, Microsoft Teams", "Every weekday", "Copy the link", "Copied", "Mara Lindqvist invited 4 people", "You", "Organiser", "Accepted", "Maybe", "Declined", "No answer yet" |
+| The card (§3.15) | "Next · in 12 min", "Next · 11:30", "Now · ends in 9 min", "Supplier call overlaps", "All day · Release week 2.4", "Nothing else today", "Nothing today", "Tomorrow 09:30 · Online", "As of 08:30, you're offline" |
+| Search (§3.16) | "Recent searches", "Clear recent searches", "Clear the search", "Results for “budget”", "People", "Messages", "Mail from Mara", "From", "Date", "Folder", "Unread", "Flagged", "Has files", "From Nadia Torres", "Today", "Last 7 days", "Last 30 days", "This year", "Between two dates…", "Searched the mail on this computer, back to 15 September.", "Search on the server", "Searching Microsoft…", "On the server · 12", "You're offline, so only the mail on this computer was searched.", "No results for “bugdet”", "Check the spelling, try fewer words, or look further back.", "5 results for “budget”", "Esc goes back to Inbox" |
+| Notifications (§3.17) | "What notifications show", "Sender, subject and first line", "The most useful on your own desk", "Sender only", "For a shared screen", "Only that there is new mail", "Nothing about the message or the account" |
+| Not drawn, written by the same rules | "Select a meeting to see its details", "This meeting isn't in your calendar any more.", "Loading your agenda…", "Couldn't load your agenda", "No calendar", "Newest first", "Best match first", "Nobody in these results", "No folder in these results", "Between two dates", "Show results", "Remove budget" |
+
+Settings, automatic replies and what is around them (M7):
+
+| Where | Strings |
+| --- | --- |
+| Appearance (§3.18) | "Theme", "System", "Light", "Dark", "Your desktop is dark now, and my-mail follows it.", "Accent colour", "From your desktop", "Density", "How close the rows of the lists are.", "Text size", "For the whole window. Ctrl + and − change only the message.", "Motion", "Reduced", "Full", "System follows your desktop's setting.", "Use the desktop's title bar", "The window buttons move there; the header keeps the search." |
+| Mail (§3.19) | "Reading", "Show as conversations", "Messages and their answers are one row in the list.", "Show previews", "Mark as read", "When I open it", "After 3 seconds", "Only when I mark it", "After archiving, deleting or moving", "Open the next message", "Open the previous message", "Open nothing", "Pictures from the internet", "Allowed senders", "Mail on this computer", "Keep text and files for", "Newer mail opens without a connection.", "Space used", "Free up space", "Links to mail addresses", "Open them in my-mail" |
+| Keyboard, About (§3.20, §3.21) | "Every command is in the command palette, with or without a key.", "Copy details", "Nothing is tracked.", "Free and open source, for good", "Read the licence", "Source code", "Report a problem", "Made with", "Show their licences", "New versions come with your system's app updates." |
+| Automatic replies (§3.22) | "Off", "On", "Between two dates", "What it says", "Your organisation", "Everyone else", "Who gets it", "Anyone", "My contacts", "Nobody", "Copy the other text", "Turn on", "Save changes", "Discard changes", "Each person gets it once, however often they write.", "People still get the text from before.", "Your text is kept.", "The end is before the start." |
+| Reminders and links (§3.23) | "Automatic replies on until Thu 08:00", "Automatic replies are on in Work and Personal.", "Turn off", "Show", "Open mail links from other apps in my-mail?", "Show me how", "Don't ask again", "Open mail links in my-mail", "Your desktop decides which app opens them, and apps can't change that for you.", "Try a mail link", "Your message to mara.lindqvist@example.com opens when an account is added.", "The link wanted to attach a file. my-mail doesn't let links do that." |
+| First days, crashes (§3.24) | "Faster with the keyboard", "All shortcuts", "Got it", "my-mail stopped unexpectedly. This is your text as of 09:51.", "my-mail stopped unexpectedly. 3 drafts were open.", "Open them", "1 message is still waiting to send", "This draft was also changed on another device, at 10:04.", "Show the other", "Keep this one" |
+| Conversations, windows (§3.25, §3.26) | "34 messages · 2 unread · Jonas, Mara, Priya and 5 more", "Oldest first", "Show 29 more messages, 24 November to 13 December", "12 of them aren't on this computer yet. They load when you're back online.", "Show 29 more", "Open in its own window" |
+| Not drawn, written by the same rules | "Turn off the automatic replies", "Copy the command", "Show the allowed senders", "Don't show these keys again" (said by screen readers) |
+
 ---
 
 ## 7. Decisions
 
-All on 2026-12-15, with design D approved by the owner the same day.
+On 2026-12-15, with design D approved by the owner the same day; the last rows, from "The list's states"
+on, on 2026-12-22.
 
 | Decision | Why |
 | --- | --- |
@@ -1401,8 +1932,8 @@ All on 2026-12-15, with design D approved by the owner the same day.
 | Undo instead of confirmation, with a 20-step `Ctrl+Z` history beyond the toast | Fewest steps and nothing lost. Undo also works after the toast has gone (WCAG timing). |
 | Undo send 10 s by default (setting: off/5/10/20/30), quitting sends pending mail | Owner-approved, and the user's intent to send is kept. |
 | Invitation answers also wait 10 s in the outbox | The same certain Undo as sending. |
-| One confirmation before sending: a missing attachment the text mentions; no question for an empty subject | It catches the common mistake without nagging, and undo send covers the rest. |
-| Writing in its own window for new mail, replies and forwards (no inline replies in this scope) | As drawn: one editor and one behaviour. |
+| Two questions before sending, in a bar: a missing attachment the text mentions, and an empty subject (the owner, 2026-12-22) | They catch the common mistakes without a dialog; undo send covers the rest. |
+| Replies open in the reading pane, new mail and forwards in their own window (the owner, 2026-12-22) | An answer is written beside what it answers; the same editor in both, and one press moves it to a window. |
 | Closing the writing window keeps the draft without asking, and `Esc` never closes it | Nothing is lost, and no accidental closes. |
 | Show the sender's address next to the name in the reading header (drawn and approved 2026-12-15) | Display names are trivially spoofed, and mail is untrusted. |
 | HTML messages with their own colours are shown on white paper; others take the theme | Avoids broken inverted newsletters in dark mode, while plain messages still match the theme. |
@@ -1441,8 +1972,63 @@ All on 2026-12-15, with design D approved by the owner the same day.
 | "Add an account" in Settings starts the sign-in at once; the dialog opens on state 1 | The first-start card's welcome, privacy note and "Gmail, IMAP…" line are for the empty window; inside Settings the user has already chosen to add an account, and Microsoft's page is where the account is chosen. |
 | `Delete` on an account row removes it (undoable), and the menu item shows the key | The key every mail and file app uses; the removal has Undo, so it does not ask. |
 | An account without a display name is shown by its address alone | Line 1 would otherwise start with an empty name and a bracketed address. |
-| With accounts and no main window yet (before M2), the window shows Settings → Accounts over the empty window; a finished sign-in makes the new account the current row | It is the drawn screen that is true about what exists; the main window replaces it in M2. The owner decides whether anything else should show meanwhile. |
 | A dialog closing gives the focus back to what had it, or to the window when that is no longer shown | Focus on an invisible item would swallow the keys (Esc, Tab) until the user clicked. |
 | A list with rows always has a current row | After the last row is removed and brought back (Undo), the keys would otherwise act on nothing. |
 | State 3's name and address wrap with the sentence and are never cut off | They are how the user checks the right account was added; a long address wraps inside itself. |
 | The surfaces of menus, dialogs and toasts are drawn without the shadow effect, the shadow under them | With Qt's software renderer (no GPU) the surface still shows and only the shadow is missing. |
+| The list's states, Focused and Other, compact density, conversations, the folder pane's account states, the six status bar states, and the reading pane's states are built as drawn | Approved by the owner on 2026-12-22. |
+| What the toolbar cannot do yet is disabled, never hidden; "Propose a new time" too until its popup is drawn, and "More actions" while its menu is empty | The bar is the drawn one from the first day, and nothing pretends to work (§3.1). |
+| An address in the reading pane wraps and is never cut; a long name is cut at its end, a long file name in its middle | The address is how a sender is checked, and the ending is how a file is. |
+| The sender's address is 14, as on the board of 2026-12-22 (was 13) | The newer drawing. |
+| The conversation's count stands under the subject | As drawn on the board of 2026-12-22. |
+| A conversation's messages fold with `Left` and unfold with `Right`, `Enter` or a click | As in the lists; every message is a `Tab` stop. |
+| The links of a plain text are `Tab` stops; the text itself is selected with the mouse, and `Tab` goes on after what was clicked | WCAG 2.1.1, without a stop that does nothing. |
+| A name or subject in a taller script gets the height it needs; each paragraph of a plain text reads in its own direction | Arabic and Thai lines ran into the line below, and an English paragraph after an Arabic one stood at the right. |
+| With large text the reading toolbar goes on a second line | No action disappears and none is cut. |
+| `retry` is a whole circular arrow | The board's arc was broken: its two ends did not meet the arrow head. |
+| Compact keeps the unread dot on line 1 and the 28 px headings (the earlier plan had a dot column and 24) | As drawn: the dot stays next to the name it belongs to in both densities. |
+| An empty filter's button says "Show all", not "All" | As drawn. "All" is the chip's name; the button is a verb phrase (§6). |
+| On a selected row the time, preview and initials follow the selected-row rule (`textSoft`, and `text` for counts), although the drawings kept `muted` and `accent` there | The §2.2 rule: both fail 4.5:1 on the selection colour. |
+| Controls of later milestones that the drawing places are shown disabled; menu entries, hover controls and dragging appear only when they work | The window looks as approved and never pretends. A disabled button says "not yet"; a dead menu entry only gets in the way. |
+| No context menu on message rows before M4 | All its entries belong to later milestones. |
+| Mail and Calendar have their icons, as in design D (the folder board drew the words alone) | The board repeats the pane at a smaller scale; the whole window is the drawing of that bar. |
+| A small overlay scroll bar that fades, with a handle never shorter than 32 px | Undrawn. It takes no room from the rows, which are drawn edge to edge, and can still be grabbed in a list of 100 000. |
+| The heading of the section on screen sticks, drawn over the rows | §3.1 asks for it. Rows are read as they come on screen, so the heading comes from the row at the top. |
+| The splitters are `Tab` stops, moved with the arrows; the focused one is a 2 px accent line | WCAG 2.5.7: dragging needs another way, and this is the usual splitter behaviour. |
+| In a narrow window the folder list floats over the messages (`shadowPopup`, 1 px `borderStrong` edge); choosing a folder, `Esc`, the button or a press elsewhere puts it away, and that press does nothing else | §2.7. A press that closes something should not also open what lies under it. The wide window's own choice (shown or hidden) is kept apart. |
+| Panes give way before the reading pane gets narrower than 420, and take their own widths back when there is room | The widths the user chose are never overwritten by a small window. |
+| Moving with the arrows in the folder pane opens nothing; `Enter` or `Space` does | Opening each folder on the way would load it. Outlook and file managers' trees do the same. |
+| Clicking an account's row opens or closes it; a folder's chevron does so without opening the folder | An account has nothing of its own to show, and its whole row is the larger target. |
+| `Space` on a folder opens it and keeps the focus there | For looking through folders one by one. |
+| Text in the panes starts at the left, also right-to-left text, and is cut at its end | The interface is English and its columns line up; the words inside keep their own direction. |
+| Menus mark what is on with a check mark in a leading column, and may have small headings (12/500 `muted`) that the keys pass over | Undrawn; the usual form of a view menu. |
+| The app starts on the first account's Inbox, and "Go to Inbox" stays in the account whose folder is open | What people open first; with one account there is no difference to a remembered folder. |
+| While the first rows are on their way the keyboard waits on the filters and goes to the list when they come, unless a filter was chosen or the focus moved; a list that empties hands the focus to the filters | Placeholders cannot take keys, and the keyboard must never be on nothing. New mail in an empty list does not pull the focus. |
+| Settings never opens by itself; an account added from the folder pane opens its Inbox, one added in Settings is shown there | The user sees what they just did where they did it. |
+| The three favourites (All inboxes, Flagged, Drafts) can't be removed, and their menu doesn't offer it | They are the ways into all accounts at once; folders the user adds come after them and can be taken out. |
+| An account is called "Work" or "Personal"; with two of one kind, by its address | Short while it is clear, exact when it isn't. |
+| Focused and Other show once an Inbox is read completely; until then its messages are one list | Which mail is missing can't be told while it still comes; the list keeps its place when the tabs appear. |
+| Opening another folder resets the filter to All and keeps the sort | A filter is about one folder, a sort is a habit. Each sort starts in its own direction. |
+| When the selected message goes, the one that takes its place is selected | As after deleting in every mail app. In a closed conversation it is the conversation. |
+| At the very top of the list new mail moves in; scrolled down, what is on screen stays where it is | Reading is never interrupted, and nothing new is hidden from someone looking at the top. |
+| One status for all accounts, the most urgent first: offline, sign-in, a problem, slow, first load, syncing, synced; "synced" counts from the account checked longest ago | The bar has one line, and it must not say all is well when one account isn't. A problem has the red dot, like the sign-in. |
+| Pickers keep the focus in their field and move a mark (2026-12-22) | One can type, move and choose without leaving the field, as in every palette; the marked row is announced to screen readers. |
+| In the category picker `Space` toggles until something is typed (2026-12-22) | A check box is expected to answer `Space`, and a category's name may contain one. |
+| Quick actions are not `Tab` stops (2026-12-22) | They appear under the pointer only; the same actions have keys and are in the row's menu. |
+| `Delete` on a folder deletes it, undoable (2026-12-22) | Outlook documents only the menu for it, but every file manager uses `Delete`, and Undo makes a slip harmless. |
+| The message, the signature and the quote are three editors (2026-12-22) | Changing the signature or folding the quote never touches what was written; the arrows go from one to the next. |
+| No spell checking yet (2026-12-22) | It is not drawn. Without a desktop's library the way is Hunspell's dictionaries read in Rust, underlined by the editor's highlighter. |
+| The found words are bands behind the text, not a change of the text (2026-12-22) | The text of a message stays as it came: it can be selected and copied, and nothing is built into its markup. |
+| In the search box `Enter` searches at once, then goes to the results (2026-12-22) | One key does what is expected at both moments, and the box never has to be left with the mouse. |
+| "Between two dates…" uses the pickers' month, with "From" and "To" as chips (2026-12-22) | One calendar in the whole product; `Enter` twice is enough. |
+| The card keeps a meeting until it ends and names the one it overlaps with; a meeting after midnight counts once it is under an hour away (2026-12-22) | "Join" is needed most by who is late. At 23:30, "Nothing else today" would hide a call at 00:10. |
+| "Join" is there only for Teams, Zoom, Google Meet, Webex and GoTo Meeting (2026-12-22) | An invitation comes from anybody and the button is pressed without looking. Other links are in the invitation's mail, with their address. |
+| Cancelled and declined meetings are not in the agenda (2026-12-22) | The mail tells of a cancellation, and a declined meeting is not the user's. |
+| Mail that comes within a moment is one notification, for all accounts; it goes away once it is read anywhere (2026-12-22) | One check is one interruption, and nothing on the screen tells of mail that was dealt with. |
+| A setting's control goes below its words when they would be a narrow column, and a bar's buttons too (2026-12-22) | With text at 150 % or in a small window everything stays readable, and nothing is cut. |
+| Only automatic replies have a Save (2026-12-22) | Everything else applies at once; this text goes to other people. |
+| The picture of a theme shows its own colours, whichever theme is on (2026-12-22) | It is a picture of what one would get. |
+| A menu's line that cannot be used now rests instead of going away (2026-12-22) | The lines stay where the hand knows them. |
+| `Esc` closes a message's window (2026-12-22) | In the main window it leaves the message for the list; here there is nothing else to go to. Nothing is lost by it. |
+| The command of "Show me how" wraps instead of being cut (2026-12-22) | Who runs a command in a terminal should have read it. |
+| No sorting by size (2026-12-22) | Microsoft's interface has no size for a message; "Has files" finds the large ones. |

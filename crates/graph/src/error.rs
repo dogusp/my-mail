@@ -308,6 +308,11 @@ pub enum GraphError {
         retry_after: Duration,
     },
 
+    /// Not sent, or turned away: what the request rests on was found out too long ago by now
+    /// (deleting for good what was just seen in Deleted Items). Find out again, then ask again.
+    #[error("the request came too late after its check")]
+    CheckAgain,
+
     /// The service failed or was busy, and the retries ran out.
     #[error("Microsoft Graph is unavailable ({error})")]
     ServiceUnavailable {
@@ -432,7 +437,9 @@ impl GraphError {
             },
             Self::Unauthorized { .. } => ErrorKind::SignInAgain,
             Self::Offline(_) | Self::Network(_) => ErrorKind::Offline,
-            Self::Throttled { .. } | Self::MailboxPaused { .. } => ErrorKind::Throttled,
+            Self::Throttled { .. } | Self::MailboxPaused { .. } | Self::CheckAgain => {
+                ErrorKind::Throttled
+            }
             Self::ServiceUnavailable { .. } | Self::Timeout(_) | Self::Stalled => {
                 ErrorKind::ServiceUnavailable
             }

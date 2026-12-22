@@ -18,8 +18,13 @@
 //!   file, or belongs to someone else, is an error as well.
 //!
 //! Every check and change goes through one open descriptor (`fstat`, then `fchmod`), never by
-//! path twice, so nothing can be swapped in between. The directory itself may be
-//!   a link (users move their data folders that way); its target is what is checked.
+//! path twice, so nothing can be swapped in between.
+//!
+//! The directory itself, and any on the way to it, may be a link (users move their home or data folders to
+//! another disk that way). It is resolved once, when it is there ([`DataDirectory`]), and everything is
+//! opened below the resolved one: SQLite's `SQLITE_OPEN_NOFOLLOW` refuses a link anywhere in a path, and a
+//! link that is changed while my-mail runs does not part the database from its files. Errors keep
+//! naming the path the store was given: the other one says where the user's disks are.
 
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io;
@@ -38,22 +43,78 @@ pub(crate) const FILE_MODE: u32 = 0o600;
 /// The files SQLite keeps beside the database, by their suffix.
 pub(crate) const SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// Where the store's files are.
+#[derive(Debug, Clone)]
+pub(crate) struct DataDirectory {
+    /// Without a symbolic link in it: files are opened below this one.
+    real: PathBuf,
+    /// As the store was given it: what errors and [`Store::path`](crate::Store::path) name.
+    given: PathBuf,
+}
+
+impl DataDirectory {
+    /// The directory `given`, which exists.
+    pub(crate) fn resolve(given: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            real: fs::canonicalize(given).map_err(|error| StoreError::from_io(given, error))?,
+            given: given.to_path_buf(),
+        })
+    }
+
+    /// The file or directory `name` in it, to be opened.
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
+        self.real.join(name)
+    }
+
+    /// The database, to be opened.
+    pub(crate) fn database(&self) -> PathBuf {
+        self.join(DATABASE_FILE_NAME)
+    }
+
+    /// The database, to be named.
+    pub(crate) fn given_database(&self) -> PathBuf {
+        self.given.join(DATABASE_FILE_NAME)
+    }
+
+    /// `error` with its path as the store was given it.
+    pub(crate) fn name(&self, mut error: StoreError) -> StoreError {
+        if let Some(path) = error.path_mut()
+            && let Ok(rest) = path.strip_prefix(&self.real)
+        {
+            *path = if rest.as_os_str().is_empty() {
+                self.given.clone()
+            } else {
+                self.given.join(rest)
+            };
+        }
+        error
+    }
+}
+
 /// Creates `directory` (and its missing parents, `0700` like it) and the database file in it,
-/// checks who owns them, makes what is the store's own private, and returns the database's path.
-pub(crate) fn prepare(directory: &Path) -> Result<PathBuf, StoreError> {
+/// checks who owns them, makes what is the store's own private, and says where they are.
+pub(crate) fn prepare(directory: &Path) -> Result<DataDirectory, StoreError> {
     let created = create_directory(directory)?;
+    let data = DataDirectory::resolve(directory)?;
+    let own = created || directory.file_name() == Some(DATA_DIRECTORY_NAME.as_ref());
+    make_ready(&data.real, own).map_err(|error| data.name(error))?;
+    Ok(data)
+}
+
+/// The work of [`prepare`] in the resolved `directory`, which is made private when it is the store's `own`.
+fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
     // Everything below is checked and changed through one open descriptor (`fstat`, `fchmod`),
     // never by path twice, so nothing can be swapped in between the check and the change.
     let opened = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(directory)
         .map_err(|error| StoreError::from_io(directory, error))?;
     let metadata = opened
         .metadata()
         .map_err(|error| StoreError::from_io(directory, error))?;
     require_owner(directory, &metadata)?;
-    if created || directory.file_name() == Some(DATA_DIRECTORY_NAME.as_ref()) {
+    if own {
         tighten(&opened, metadata.mode()).map_err(|error| StoreError::from_io(directory, error))?;
     }
     drop(opened);
@@ -105,7 +166,7 @@ pub(crate) fn prepare(directory: &Path) -> Result<PathBuf, StoreError> {
         tighten(&opened, side_metadata.mode())
             .map_err(|error| StoreError::from_io(&side, error))?;
     }
-    Ok(database)
+    Ok(())
 }
 
 /// Creates `directory` and its missing parents with [`DIRECTORY_MODE`] and says whether
@@ -329,9 +390,49 @@ mod tests {
         fs::create_dir(&real).unwrap();
         let link = root.path().join("my-mail");
         symlink(&real, &link).unwrap();
-        let database = prepare(&link).unwrap();
-        assert_eq!(database, link.join(DATABASE_FILE_NAME));
-        assert!(real.join(DATABASE_FILE_NAME).is_file());
+        set_mode(&real, 0o755);
+        let data = prepare(&link).unwrap();
+        assert_eq!(data.given_database(), link.join(DATABASE_FILE_NAME));
+        let real = fs::canonicalize(&real).unwrap();
+        assert_eq!(data.database(), real.join(DATABASE_FILE_NAME));
+        assert!(data.database().is_file());
+        assert_eq!(
+            mode(&real),
+            0o700,
+            "named my-mail, so it is the store's own"
+        );
+    }
+
+    #[test]
+    fn errors_below_a_linked_directory_name_the_link() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = root.path().join("link");
+        symlink(&real, &link).unwrap();
+        symlink("elsewhere.db", real.join(DATABASE_FILE_NAME)).unwrap();
+        let error = prepare(&link).unwrap_err();
+        assert!(
+            matches!(&error, StoreError::SymbolicLink { path } if *path == link.join("mail.db")),
+            "{error:?}"
+        );
+
+        let data = DataDirectory::resolve(&link).unwrap();
+        let named = |path: &Path| {
+            let error = StoreError::from_io(path, io::Error::from(io::ErrorKind::NotFound));
+            data.name(error).path().unwrap().to_path_buf()
+        };
+        assert_eq!(named(&data.join("")), link);
+        assert_eq!(named(&data.join("drafts").join("a")), link.join("drafts/a"));
+        assert_eq!(named(Path::new("/other")), Path::new("/other"));
+        assert!(matches!(data.name(StoreError::Closed), StoreError::Closed));
+
+        // A link that leads nowhere: the folder cannot be made.
+        let dangling = root.path().join("dangling");
+        symlink(root.path().join("none"), &dangling).unwrap();
+        let error = prepare(&dangling).unwrap_err();
+        assert_eq!(error.path(), Some(dangling.as_path()), "{error:?}");
+        assert!(!root.path().join("none").exists());
     }
 
     #[test]

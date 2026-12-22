@@ -20,7 +20,7 @@ QtObject {
     readonly property bool reduceMotion: Session.reduceMotion
     readonly property bool compact: Session.compactDensity
 
-    // --- Colours by role (§2.1), the default (blue) accent -------------------------------------
+    // --- Colours by role (§2.1) ----------------------------------------------------------------
 
     // Surfaces. A raised surface is never darker than what is under it.
     readonly property color window: dark ? "#14171c" : "#e1e4ea"
@@ -37,17 +37,21 @@ QtObject {
     readonly property color muted: highContrast ? textSoft : (dark ? "#9aa3b2" : "#565d6a")
     readonly property color faint: dark ? "#6b7381" : "#7d8592"
 
-    // The accent and what is drawn on it.
-    readonly property color accent: dark ? "#62a9ef" : "#005db9"
-    readonly property color accentOn: dark ? "#0d0f12" : "#ffffff"
-    readonly property color accentHover: dark ? "#89bef3" : "#004990"
+    // The accent and what is drawn on it, worked out by the core from the one chosen (§2.3).
+    readonly property color accent: Session.accent
+    readonly property color accentOn: Session.accentOn
+    readonly property color accentHover: Session.accentHover
     readonly property color link: accent
 
     // Selection, and the neutral fills that sit at the same level. A disabled primary button is
     // filled with `selectionInactive` (§2.1, disabled controls).
-    readonly property color selection: dark ? "#203f5f" : "#bfd2e6"
+    readonly property color selection: Session.selection
     readonly property color selectionInactive: dark ? "#262e3a" : "#d6dce4"
     readonly property color avatar: dark ? "#262e3a" : "#d9dfe7"
+    // What a message with colours of its own is shown on, in both themes.
+    readonly property color paper: "#ffffff"
+    readonly property color paperText: "#232831"
+    readonly property color paperLink: "#005db9"
 
     // State overlays, drawn over whatever is underneath (§2.12 opacities). A primary button
     // under the pointer is filled with `accentHover` instead; pressed, it gets `accentOn` at the
@@ -214,6 +218,11 @@ QtObject {
     readonly property int avatarSm: 32
     readonly property int avatarMd: 36
     readonly property int avatarLg: 38
+    // The icons inside a message row, the search field and the bars, and an empty list's picture.
+    readonly property int iconRow: 14
+    readonly property int iconEmpty: 32
+    // The sender in an open card of a conversation, in the reading pane (M3).
+    readonly property int avatarCard: 28
 
     // Buttons. Compact (inside a copy box) and small (in an account row) are 13/500.
     readonly property int buttonCompactHeight: scaled(30)
@@ -226,6 +235,11 @@ QtObject {
     readonly property int buttonSmallWeight: Font.Medium
     readonly property int textButtonPadding: 8
     readonly property int buttonPadding: 16
+    readonly property int tabHeight: scaled(30)
+    readonly property int tabUnderline: 2
+    // The buttons over several selected messages (M4), and how wide they run before they wrap.
+    readonly property int selectionActionHeight: scaled(40)
+    readonly property int selectionActionsWidth: 420
     readonly property int controlToastClose: scaled(28)
 
     readonly property int spinnerSize: 16
@@ -283,14 +297,47 @@ QtObject {
     readonly property int resizeBand: 6
     readonly property int resizeCorner: 16
 
+    readonly property int splitterStep: 10
+    readonly property int scrollBarWidth: 10
+    readonly property int scrollBarHandle: 6
+    readonly property int scrollBarMinHandle: 32
+
+    // The folder tree: a folder's name, or its chevron when it has subfolders, and how much
+    // further in each level sits.
+    readonly property int folderIndent: 32
+    readonly property int folderChevronIndent: 16
+    readonly property int folderIndentStep: 22
+    readonly property int accountGap: 8
+
+    // Static placeholders while something loads: bar heights, and widths as parts of the space.
+    readonly property int placeholderRowHeight: scaled(67)
+    readonly property int placeholderBar: 10
+    readonly property int placeholderBarSmall: 9
+    readonly property int placeholderBarBody: 12
+    readonly property real placeholderSender: 0.55
+    readonly property real placeholderSubject: 0.80
+    readonly property real placeholderPreview: 0.68
+    readonly property real placeholderFolderFirst: 0.52
+    readonly property real placeholderFolderSecond: 0.40
+    readonly property real placeholderFolderThird: 0.60
+    readonly property real placeholderBodyFirst: 0.92
+    readonly property real placeholderBodySecond: 0.85
+    readonly property real placeholderBodyThird: 0.88
+    readonly property real placeholderBodyFourth: 0.60
+    readonly property int emptyStateLift: 60
+
     // Density: comfortable (default) or compact.
     readonly property int messageRowHeight: scaled(compact ? 50 : 78)
     readonly property int messageRowPadding: compact ? 6 : 10
     readonly property int messageRowLines: compact ? 2 : 3
     readonly property int messageRowAvatar: compact ? 0 : avatarSm
-    readonly property int unreadDotColumn: compact ? 12 : 0
+    // A row without its preview: a message inside an expanded conversation (it has no subject
+    // line), and every comfortable row while previews are off.
+    readonly property int messageRowShortHeight: scaled(compact ? 50 : 59)
     readonly property int folderRowHeight: scaled(compact ? 26 : 30)
-    readonly property int groupHeaderHeight: scaled(compact ? 24 : 28)
+    readonly property int groupHeaderHeight: scaled(28)
+    // Every date section but the first starts this much lower.
+    readonly property int groupHeaderGap: 4
 
     // --- Other fixed values (§2.12) ------------------------------------------------------------
 
@@ -320,6 +367,8 @@ QtObject {
     readonly property int toolbarLabelsMinWidth: 560
     readonly property int quoteBarWidth: 2
     readonly property int progressHeight: 3
+    readonly property int bodyNoticeWidth: 480
+    readonly property int detailsLabelWidth: 44
 
     // Insets: top, right, bottom, left.
     readonly property int copyBoxPaddingTop: 10
@@ -341,9 +390,55 @@ QtObject {
     readonly property int dialogHeaderPaddingRight: 10
     readonly property int dialogHeaderPaddingBottom: 0
     readonly property int dialogHeaderPaddingLeft: 20
+    readonly property int paperPaddingTop: 20
+    readonly property int paperPaddingRight: 24
+    readonly property int paperPaddingBottom: 20
+    readonly property int paperPaddingLeft: 24
     // `kbd` hints: 11/500 `muted`, 1 px `border`, radius 4, padding 1 5 (as drawn in §3.10).
     readonly property int kbdPaddingVertical: 1
     readonly property int kbdPaddingHorizontal: 5
+
+    // Writing (M5): the bars, fields and panels of a mail being written.
+    readonly property int composeLabelWidth: 64
+    readonly property int composeLabelInline: 24
+    readonly property int composeLabelsMinWidth: 656
+    readonly property int composeRecipientLines: 3
+    readonly property int composeInputMin: 80
+    readonly property int composeQuoteIndent: 16
+    readonly property int composeSignatureGap: 18
+    readonly property int suggestionsWidth: 380
+    readonly property int accountMenuWidth: 330
+    readonly property int linkPanelWidth: 360
+    readonly property int toolbarSeparator: 18
+    readonly property int formatSwatchWidth: 14
+    readonly property int formatSwatchHeight: 3
+    readonly property int formatSwatchRadius: 1
+    readonly property int colourDot: 18
+    readonly property int pictureHandle: 9
+    readonly property int pictureOutline: 2
+    readonly property int dropOutline: 2
+    readonly property int dropDash: 6
+    readonly property int titleButtonsZone: 100
+    readonly property int confirmWidth: 440
+    readonly property int outboxRowHeight: 78
+    readonly property int outboxPadding: 28
+    readonly property int signatureListWidth: 176
+    readonly property int signatureBoxHeight: scaled(178)
+    readonly property int signatureChoiceWidth: 176
+    readonly property int signatureChoiceHeight: scaled(42)
+
+    // The ten colours of text in a mail, in the order they are offered. They are part of the message,
+    // so they are the same in both themes.
+    readonly property color inkBrown: "#96632f"
+    readonly property color inkGrey: "#7d8592"
+    readonly property color inkRed: "#c7162b"
+    readonly property color inkOrange: "#c4441a"
+    readonly property color inkYellow: "#a87400"
+    readonly property color inkGreen: "#2c7a3f"
+    readonly property color inkTeal: "#308280"
+    readonly property color inkBlue: "#1d6fd0"
+    readonly property color inkPurple: "#7764d8"
+    readonly property color inkMagenta: "#b34cb3"
 
     // Times, in milliseconds.
     readonly property int tooltipDelay: 600
@@ -351,6 +446,7 @@ QtObject {
     readonly property int toastInfoDuration: 4000
     readonly property int copiedFeedback: 2000
     readonly property int searchDebounce: 150
+    readonly property int scrollBarHideDelay: 800
     readonly property int bodyPlaceholderDelay: 300
     readonly property int draftSaveDelay: 2000
     readonly property int undoSendDelay: 10000
@@ -358,6 +454,148 @@ QtObject {
     readonly property int undoDepth: 20
     readonly property real bodyZoomMin: 0.5
     readonly property real bodyZoomMax: 2.0
+
+    // --- Actions, pickers and the palette (§2.13) ----------------------------------------------
+
+    // Outlook's 25 category colours. Always beside the category's name, never alone.
+    readonly property color categoryRed: dark ? "#e97276" : "#e0393e"
+    readonly property color categoryOrange: dark ? "#ef7b1c" : "#c66617"
+    readonly property color categoryBrown: dark ? "#be8c5c" : "#a67648"
+    readonly property color categoryYellow: dark ? "#e8c400" : "#947d00"
+    readonly property color categoryGreen: dark ? "#45ab4b" : "#36903b"
+    readonly property color categoryTeal: dark ? "#1ca89d" : "#168e85"
+    readonly property color categoryOlive: dark ? "#909e37" : "#798629"
+    readonly property color categoryBlue: dark ? "#5999e6" : "#2f7fe0"
+    readonly property color categoryPurple: dark ? "#a886e1" : "#8a5bd6"
+    readonly property color categoryCranberry: dark ? "#df74a6" : "#d23b82"
+    readonly property color categorySteel: dark ? "#8598b1" : "#708198"
+    readonly property color categoryGrey: dark ? "#969696" : "#808080"
+    readonly property color categoryBlack: dark ? "#727272" : "#4e4e4e"
+    readonly property color categoryDarkRed: dark ? "#d3363a" : "#922528"
+    readonly property color categoryDarkOrange: dark ? "#b15b15" : "#773d0e"
+    readonly property color categoryDarkBrown: dark ? "#946940" : "#66482c"
+    readonly property color categoryDarkYellow: dark ? "#877200" : "#5a4c00"
+    readonly property color categoryDarkGreen: dark ? "#318336" : "#215925"
+    readonly property color categoryDarkTeal: dark ? "#147f77" : "#0e5751"
+    readonly property color categoryDarkOlive: dark ? "#6c7825" : "#4a5219"
+    readonly property color categoryDarkBlue: dark ? "#2a72ca" : "#1d4d89"
+    readonly property color categoryDarkPurple: dark ? "#8759d2" : "#5c3d8f"
+    readonly property color categoryDarkCranberry: dark ? "#ca397d" : "#8b2756"
+    readonly property color categoryDarkSteel: dark ? "#637387" : "#454f5d"
+    readonly property color categoryDarkGrey: dark ? "#727272" : "#4d4d4d"
+
+    // Popups and dialogs.
+    readonly property int pickerWidth: 340
+    readonly property int pickerRows: 12
+    readonly property int messageMenuWidth: 240
+    readonly property int severalMenuWidth: 256
+    readonly property int flagMenuWidth: 260
+    readonly property int snoozeMenuWidth: 280
+    readonly property int datePickerWidth: 300
+    readonly property int dateTimePickerWidth: 324
+    readonly property int swatchesWidth: 326
+    readonly property int categoriesWidth: 520
+    readonly property int shortcutsWidth: 880
+    readonly property int shortcutsHeight: 600
+    readonly property int shortcutsFieldWidth: 240
+    readonly property int shortcutsColumnGap: 36
+    readonly property int shortcutRowHeight: scaled(28)
+    readonly property int categoryRowHeight: scaled(44)
+    readonly property int paletteInputHeight: scaled(52)
+    readonly property int paletteFooterHeight: scaled(34)
+    // Parts.
+    readonly property int checkBoxSize: 16
+    readonly property real checkBoxLine: 1.4
+    readonly property int swatch: 18
+    readonly property int swatchColumns: 9
+    readonly property int categoryDot: 12
+    readonly property int categoryDotSmall: 10
+    readonly property int categoryDotRow: 8
+    readonly property int categoryDotButton: 14
+    readonly property int categoryDotGap: 5
+    readonly property int iconRemove: 9
+    readonly property int rowAction: scaled(28)
+    readonly property int weekdayHeight: scaled(24)
+    readonly property int timeFieldWidth: scaled(62)
+    readonly property int dragLabelOffset: 14
+    readonly property real draggedOpacity: 0.45
+
+    // --- The agenda, search and notifications (§2.14) ------------------------------------------
+
+    readonly property int agendaTimeWidth: 40
+    readonly property int agendaRowPadding: 9
+    readonly property int agendaRowGap: 12
+    readonly property int agendaMarkGap: 5
+    readonly property int nowLineHeight: 2
+    readonly property int nowLinePadding: 3
+    readonly property real nowLinePlace: 0.33
+    readonly property int emptyDayTop: 34
+    readonly property int emptyDayBottom: 30
+    readonly property int personRowHeight: scaled(52)
+    readonly property int recentRemove: 24
+    readonly property int iconChip: 11
+    readonly property int radioSize: 16
+    readonly property int radioDot: 6
+
+    // --- Settings, windows and long conversations (§2.15) --------------------------------------
+
+    readonly property int settingsNavText: 177
+    readonly property int switchWidth: 36
+    readonly property int switchHeight: 20
+    readonly property int switchKnob: 12
+    readonly property int settingWordsLeast: 220
+    readonly property int settingChoiceWidth: 220
+    readonly property int settingMenuWide: 260
+    readonly property int settingMarkTime: 2000
+    readonly property int stepperValueWidth: scaled(56)
+    readonly property int themeCardWidth: 132
+    readonly property int themeCardHeight: 54
+    readonly property int previewBarShort: 26
+    readonly property int previewBarMiddle: 36
+    readonly property int previewBarLast: 30
+    readonly property int previewBarLong: 44
+    readonly property int previewBarTop: 6
+    readonly property int previewBar: 5
+    readonly property int previewBarSecond: 25
+    readonly property int previewBarThird: 36
+    // The two themes' own colours in the pictures of them, whichever is on.
+    readonly property color previewDarkWindow: "#14171c"
+    readonly property color previewDarkAccent: "#62a9ef"
+    readonly property color previewDarkText: "#9aa3b2"
+    readonly property color previewDarkLine: "#4a5361"
+    readonly property color previewLightWindow: "#e1e4ea"
+    readonly property color previewLightAccent: "#005db9"
+    readonly property color previewLightText: "#565d6a"
+    readonly property color previewLightLine: "#a3adba"
+    // The desktop's accent, as a wheel of four.
+    readonly property color wheelFirst: "#e95420"
+    readonly property color wheelSecond: "#0073e5"
+    readonly property color wheelThird: "#4b8501"
+    readonly property color wheelFourth: "#b34cb3"
+    readonly property int menuRowTall: scaled(44)
+    readonly property int replyLabelWidth: scaled(40)
+    readonly property int replyDateWidth: scaled(190)
+    readonly property int replyTimeWidth: scaled(76)
+    readonly property int replyTimesWidth: 130
+    readonly property int replyTimesRows: 7
+    readonly property int zonePickerWidth: 340
+    readonly property int replyEditorHeight: 188
+    readonly property int replyEditorTall: 200
+    readonly property int replyAudienceWidth: 176
+    readonly property int audienceMenuWidth: 300
+    // How long the typing rests before the core hears of it.
+    readonly property int typingRest: 400
+    readonly property int licenceListWidth: 250
+    readonly property int mailLinkWidth: 520
+    readonly property int stepNumber: scaled(20)
+    readonly property int noticeWordsLeast: scaled(120)
+    readonly property int conversationMoreHeight: scaled(36)
+    readonly property int messageWindowWidth: 900
+    readonly property int messageWindowHeight: 680
+    readonly property int messageWindowMinWidth: 480
+    readonly property int messageWindowMinHeight: 360
+    readonly property int firstDaysWidth: 360
+    readonly property int foldedRowDash: 4
 
     // --- Motion (§2.8) -------------------------------------------------------------------------
 

@@ -227,18 +227,27 @@ pub(super) fn revive(
     known: &[(SignatureId, Fragment)],
 ) -> Revived {
     let files = row.files.iter().filter(|file| !file.dropped);
-    revive_text(fields, body, from, known, files.map(attachment).collect())
+    let saved = SavedBody::read_own(body);
+    revive_saved(fields, saved, from, known, files.map(attachment).collect())
 }
 
-/// The same for one that is not stored yet.
+/// The same for one that comes from the server and is not stored yet.
 pub(super) fn revive_text(
     fields: &Fields,
     body: &str,
     from: Sender,
     known: &[(SignatureId, Fragment)],
+) -> Revived {
+    revive_saved(fields, SavedBody::read(body), from, known, Vec::new())
+}
+
+fn revive_saved(
+    fields: &Fields,
+    saved: SavedBody,
+    from: Sender,
+    known: &[(SignatureId, Fragment)],
     attachments: Vec<Attachment>,
 ) -> Revived {
-    let saved = SavedBody::read(body);
     let signature = match (fields.signature, saved.signature) {
         (SignatureMark::Removed, _) => DraftSignature::Removed,
         (SignatureMark::Kept(id), Some(content)) if !content.is_empty() => DraftSignature::Kept {
@@ -315,6 +324,92 @@ pub(super) fn picture_source(name: &str) -> Option<PictureSource> {
     }
 }
 
+/// The hash of what a mail says, whatever the markup around it: the subject, the people in each field,
+/// and the text with its links and pictures. Exchange writes the HTML it is given in its own form, so
+/// this is what tells whether a draft of the server's is what we asked it to write. A change of the
+/// formatting alone does not show. `None` for a text that cannot be read whole, or that holds
+/// pictures itself, which nothing we write does.
+///
+/// Blocks: it sanitises.
+fn words<'a>(
+    subject: &str,
+    people: [&mut dyn Iterator<Item = &'a str>; 3],
+    body: &BodyContent,
+) -> Option<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut add = |part: &str| {
+        // Spaces and line ends are the form's.
+        let part = part.split_whitespace().collect::<Vec<_>>().join(" ");
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    };
+    add(subject);
+    for field in people {
+        let field: std::collections::BTreeSet<String> = field.map(str::to_lowercase).collect();
+        add(&field.into_iter().collect::<Vec<_>>().join(","));
+    }
+    let html = match body {
+        BodyContent::Text(text) => {
+            add(text);
+            return Some(hash.finalize().into());
+        }
+        BodyContent::Html(html) => html,
+    };
+    let saved = SavedBody::read(html);
+    if saved.written.is_cut || !saved.embedded.is_empty() {
+        return None;
+    }
+    let (signature, quote) = (saved.signature.as_ref(), saved.quote.as_ref());
+    let texts = [
+        Some(saved.written.fragment.text()),
+        signature.map(Fragment::text),
+        quote.map(my_mail_compose::Quote::text),
+    ];
+    // In one: which of them is which is said by classes, which may get lost.
+    add(&texts.into_iter().flatten().collect::<Vec<_>>().join(" "));
+    let pictures = saved.written.fragment.pictures().iter();
+    let pictures = pictures
+        .chain(signature.into_iter().flat_map(|one| one.pictures()))
+        .chain(quote.into_iter().flat_map(|one| one.pictures()));
+    for picture in pictures {
+        add(&picture_name(picture));
+    }
+    Some(hash.finalize().into())
+}
+
+/// The [`words`] of a draft for the server. Blocks.
+pub(super) fn words_sent(draft: &my_mail_graph::Draft) -> Option<[u8; 32]> {
+    let of = |people: &'_ [GraphMailbox]| -> Vec<String> {
+        people.iter().map(|person| person.address.clone()).collect()
+    };
+    let (to, cc, bcc) = (of(&draft.to), of(&draft.cc), of(&draft.bcc));
+    words(
+        &draft.subject,
+        [
+            &mut to.iter().map(String::as_str),
+            &mut cc.iter().map(String::as_str),
+            &mut bcc.iter().map(String::as_str),
+        ],
+        &draft.body,
+    )
+}
+
+/// The [`words`] of a message as the server says it. Blocks.
+pub(super) fn words_there(
+    record: &my_mail_graph::MessageRecord,
+    body: &my_mail_graph::MessageBody,
+) -> Option<[u8; 32]> {
+    words(
+        &record.subject,
+        [
+            &mut record.to.iter().map(|person| &*person.address),
+            &mut record.cc.iter().map(|person| &*person.address),
+            &mut body.bcc.iter().map(|person| &*person.address),
+        ],
+        &body.content,
+    )
+}
+
 /// The hash of what the server says of a draft. A new date alone is no change by somebody.
 pub(super) fn seen(
     record: &my_mail_graph::MessageRecord,
@@ -344,7 +439,7 @@ pub(super) fn graph_id(id: &ServerId) -> Option<my_mail_graph::MessageId> {
 }
 
 /// The words for why a message was not sent.
-const REASONS: [(FailureReason, &str); 7] = [
+const REASONS: [(FailureReason, &str); 9] = [
     (FailureReason::RecipientRefused, "recipient"),
     (FailureReason::TooLarge, "too_large"),
     (FailureReason::SendingNotAllowed, "not_allowed"),
@@ -352,6 +447,8 @@ const REASONS: [(FailureReason, &str); 7] = [
     (FailureReason::AttachmentFailed, "attachment"),
     (FailureReason::Refused, "refused"),
     (FailureReason::TriedTooOften, "too_often"),
+    (FailureReason::SentElsewhere, "sent_elsewhere"),
+    (FailureReason::DeletedElsewhere, "deleted_elsewhere"),
 ];
 
 /// A message on its way, for the store.
@@ -360,6 +457,7 @@ pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp) -> OutboxRow
         state,
         attempts,
         counted,
+        unanswered,
         uploads_pending,
     } = item.record();
     let state = match state {
@@ -381,6 +479,7 @@ pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp) -> OutboxRow
         state,
         attempts,
         counted,
+        unanswered,
         uploads_pending,
         queued_at,
     }
@@ -396,6 +495,7 @@ pub(super) fn read_outbox(row: &OutboxRow) -> OutboxItem {
         state,
         attempts: row.attempts,
         counted: row.counted,
+        unanswered: row.unanswered,
         uploads_pending: row.uploads_pending,
     })
 }
@@ -438,6 +538,7 @@ mod tests {
             state: state.to_owned(),
             attempts,
             counted: 0,
+            unanswered: false,
             uploads_pending: false,
             queued_at: at(1),
         }
@@ -463,6 +564,7 @@ mod tests {
                 state: State::Queued(Wait::Nothing),
                 attempts: 1,
                 counted: 0,
+                unanswered: false,
                 uploads_pending: false,
             });
             // Through the text alone: `restored` changes some on purpose.
@@ -572,7 +674,7 @@ mod tests {
                 ..Fields::default()
             };
             let fields = Fields::read(&fields.write());
-            let read = revive_text(&fields, &draft.body().html, from, &[], Vec::new());
+            let read = revive_text(&fields, &draft.body().html, from, &[]);
             prop_assert_eq!(&read.draft.written, &draft.written);
             prop_assert_eq!(&read.draft.signature, &draft.signature);
             prop_assert_eq!(&read.draft.subject, &draft.subject);

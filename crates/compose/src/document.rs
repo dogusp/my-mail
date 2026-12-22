@@ -169,7 +169,7 @@ pub(crate) enum Source {
 
 /// The most lines of preformatted text that are read from outside. Elements have a limit of their
 /// own, but each of these costs as much and only two bytes of the message.
-const MAX_PREFORMATTED_LINES: usize = 200_000;
+pub(crate) const MAX_PREFORMATTED_LINES: usize = 200_000;
 
 /// What was read.
 #[derive(Debug, Default)]
@@ -190,7 +190,21 @@ pub(crate) fn read(
     rules: &Rules,
     pictures: &dyn Fn(&str) -> Option<PictureSource>,
 ) -> Read {
+    read_up_to(MAX_PREFORMATTED_LINES, tree, root, source, rules, pictures)
+}
+
+/// The same with another limit for the lines of preformatted text: [`usize::MAX`] for what was
+/// written here, which is as long as it is.
+pub(crate) fn read_up_to(
+    most_lines: usize,
+    tree: &Tree,
+    root: NodeId,
+    source: Source,
+    rules: &Rules,
+    pictures: &dyn Fn(&str) -> Option<PictureSource>,
+) -> Read {
     let mut reader = Reader {
+        most_lines,
         tree,
         rules,
         parents: if rules.is_empty() {
@@ -214,7 +228,7 @@ pub(crate) fn read(
             blocks: out.finish(),
         },
         pictures_left_out: reader.left_out,
-        is_cut: reader.lines.get() > MAX_PREFORMATTED_LINES,
+        is_cut: reader.lines.get() > most_lines,
     }
 }
 
@@ -268,6 +282,7 @@ struct Reader<'a> {
     source: Source,
     pictures: &'a dyn Fn(&str) -> Option<PictureSource>,
     left_out: usize,
+    most_lines: usize,
     /// How many lines of preformatted text were read.
     lines: cell::Cell<usize>,
 }
@@ -315,7 +330,7 @@ impl<'a> Reader<'a> {
                 '\n' if flow.keeps_spaces => {
                     if flow.setting.kind == Kind::Pre {
                         self.lines.set(self.lines.get() + 1);
-                        if self.lines.get() > MAX_PREFORMATTED_LINES {
+                        if self.lines.get() > self.most_lines {
                             return;
                         }
                     }

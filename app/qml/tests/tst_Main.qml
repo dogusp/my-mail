@@ -37,11 +37,20 @@ TestCase {
     function cleanup() {
         window = null
         Session.reset()
+        Compose.clear()
+        Compose.calls = []
+        Compose.empty = true
         SignIn.state = "first-start"
         SignIn.calls = []
         Toasts.showing = false
         Accounts.fill()
         Settings.section = 0
+        Folders.fill("")
+        Messages.fill()
+        Commands.calls = []
+        Notices.mainWindow = true
+        Notices.waitingText = ""
+        OpenMessages.clear()
     }
 
     // Every visible item under `item` that shows text.
@@ -264,6 +273,48 @@ TestCase {
     function test_the_core_can_ask_the_window_to_close() {
         Session.quitRequested()
         tryCompare(window, "visible", false)
+    }
+
+    // A reply in it is kept first; what the core says after that closes it.
+    function test_closing_waits_for_the_reply_in_the_window() {
+        Compose.empty = false
+        mouseClick(find("closeButton"))
+        compare(Compose.calls, ["leave"])
+        verify(window.visible)
+        Compose.left()
+        tryCompare(window, "visible", false)
+        compare(Compose.calls, ["leave"], "asked once")
+    }
+
+    function test_quitting_hands_over_every_mail_and_asks_nothing() {
+        Compose.empty = false
+        Compose.append({ draftId: "4" })
+        Compose.append({ draftId: "5" })
+        const windows = window.writingWindows
+        compare(windows.count, 2)
+        const drafts = [0, 1].map(at => windows.objectAt(at).draft)
+        compare(drafts.map(draft => draft.draftId), ["4", "5"])
+        const opened = [0, 1].map(at => windows.objectAt(at))
+        opened.forEach(one => verify(one.visible))
+        Session.quitRequested()
+        tryCompare(window, "visible", false)
+        opened.forEach(one => verify(!one.visible))
+        for (const draft of drafts) {
+            verify(draft.calls.some(call => call.startsWith("setContent")))
+            verify(!draft.calls.includes("close"), "the core keeps it by itself")
+        }
+        compare(Compose.calls, [])
+    }
+
+    function test_the_signatures_of_a_writing_window_open_in_the_settings() {
+        ignoreWarning("This plugin does not support raise()")
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        Compose.append({ draftId: "4" })
+        window.writingWindows.signaturesRequested()
+        tryVerify(() => window.settingsDialog.opened)
+        compare(window.settingsDialog.section, "Writing")
+        window.settingsDialog.close()
     }
 
     function test_escape_never_closes_the_window() {
@@ -559,16 +610,28 @@ TestCase {
         verify(!window.settingsDialog.visible)
     }
 
-    function test_with_accounts_settings_shows_them() {
+    // With an account, the main screen fills the window, with its own header; the keyboard starts on
+    // the list, and Settings opens over it only when asked.
+    function test_with_accounts_the_main_screen_shows() {
+        compare(window.mainScreen, null, "not before there is one")
         Session.screen = "accounts"
-        tryVerify(() => window.settingsDialog.opened)
+        tryVerify(() => window.mainScreen)
+        const screen = window.mainScreen
         verify(!find("firstStartPage").visible)
+        verify(!find("header").visible, "the main screen has its own")
+        compare(screen.width, window.width - 2 * window.frameWidth)
+        compare(screen.height, window.height - 2 * window.frameWidth)
+        tryVerify(() => findChild(screen, "messageList").activeFocus, 1000, "the list has the keyboard")
+        verify(!window.settingsDialog.visible)
+        screen.settingsRequested()
+        tryVerify(() => window.settingsDialog.opened)
         compare(window.settingsDialog.title, "Settings")
         verify(window.settingsDialog.accountsPage, "Accounts is shown")
         keyClick(Qt.Key_Escape)
         tryVerify(() => !window.settingsDialog.visible)
+        tryVerify(() => findChild(screen, "messageList").activeFocus, 1000, "and gives the keyboard back")
         keyClick(Qt.Key_Comma, Qt.ControlModifier)
-        tryVerify(() => window.settingsDialog.opened, 1000, "Ctrl+, opens it again")
+        tryVerify(() => window.settingsDialog.opened, 1000, "Ctrl+, opens it")
         keyClick(Qt.Key_Comma, Qt.ControlModifier)
         tryVerify(() => !window.settingsDialog.visible, 1000, "and closes it")
         keyClick(Qt.Key_Comma, Qt.ControlModifier)
@@ -577,10 +640,27 @@ TestCase {
         Session.screen = "first-start"
         tryVerify(() => !window.settingsDialog.visible)
         verify(find("firstStartPage").visible)
+        compare(window.mainScreen, null)
+        verify(find("header").visible)
     }
 
-    function test_a_finished_sign_in_shows_its_account() {
+    // The keys of the main screen are not heard under a dialog.
+    function test_a_dialog_takes_the_main_screens_keys() {
         Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        keyClick(Qt.Key_F9)
+        tryCompare(Commands, "calls", ["sync-now"])
+        window.openSettings()
+        tryVerify(() => window.settingsDialog.opened)
+        keyClick(Qt.Key_F9)
+        keyClick(Qt.Key_F6)
+        compare(Commands.calls, ["sync-now"])
+    }
+
+    function test_a_finished_sign_in_shows_its_account_in_settings() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        window.openSettings()
         tryVerify(() => window.settingsDialog.opened)
         const page = window.settingsDialog.accountsPage
         compare(page.list.currentIndex, 0)
@@ -590,18 +670,15 @@ TestCase {
         // A sign-in that ended without an account changes nothing.
         SignIn.finished("")
         compare(page.list.currentIndex, 2)
-        // With Settings closed, the account still gets shown.
-        window.settingsDialog.close()
-        tryVerify(() => !window.settingsDialog.visible)
-        SignIn.finished("a2")
-        tryVerify(() => window.settingsDialog.opened)
-        tryCompare(window.settingsDialog.accountsPage.list, "currentIndex", 1)
+        compare(Folders.calls, [], "the folder pane stays as it is")
     }
 
     // Add an account from Settings with the keyboard: when the core says it is over, the card
     // closes and the new account is the current row, with the ring.
     function test_a_sign_in_from_settings_ends_on_its_account() {
         Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        window.openSettings()
         tryVerify(() => window.settingsDialog.opened)
         const page = window.settingsDialog.accountsPage
         page.addButton.forceActiveFocus(Qt.TabFocusReason)
@@ -616,6 +693,41 @@ TestCase {
         verify(page.listControl.visualFocus, "opened from the keyboard: the ring shows")
     }
 
+    // Add an account or sign in again from the main screen: the card opens over it, and an added
+    // account's Inbox opens.
+    function test_a_sign_in_from_the_main_screen_data() {
+        return [ { tag: "a new account", isNew: true, title: "Add an account", shows: ["showAccount a3"] },
+                 { tag: "again", isNew: false, title: "Sign in again", shows: [] } ]
+    }
+
+    function test_a_sign_in_from_the_main_screen(data) {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        const list = findChild(window.mainScreen, "messageList")
+        tryVerify(() => list.activeFocus)
+        window.mainScreen.signInRequested(data.isNew)
+        tryVerify(() => window.signInDialog.opened)
+        compare(window.signInDialog.title, data.title)
+        verify(!window.settingsDialog.visible)
+        SignIn.finished("a3")
+        tryVerify(() => !window.signInDialog.visible)
+        compare(Folders.calls, data.shows)
+        verify(!window.settingsDialog.visible)
+        tryVerify(() => list.activeFocus, 1000, "the keyboard is back where it was")
+        // Given up: nothing opens.
+        window.mainScreen.signInRequested(data.isNew)
+        tryVerify(() => window.signInDialog.opened)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !window.signInDialog.visible)
+        compare(SignIn.calls[SignIn.calls.length - 1], "cancel")
+        compare(Folders.calls, data.shows)
+        // The last account goes meanwhile: the card is not left over first start.
+        window.mainScreen.signInRequested(data.isNew)
+        tryVerify(() => window.signInDialog.opened)
+        Session.screen = "first-start"
+        tryVerify(() => !window.signInDialog.visible)
+    }
+
     function test_the_toast_floats_over_every_screen() {
         for (const screen of ["first-start", "accounts"]) {
             Session.screen = screen
@@ -624,7 +736,16 @@ TestCase {
             const toast = findChild(window, "toastHost").toast
             tryVerify(() => toast.opened)
             compare(toast.message, Toasts.message)
-            keyClick(Qt.Key_Z, Qt.ControlModifier)
+            if (screen === "accounts") {
+                // Here Ctrl+Z is the command, which knows what was done last: the toast alone or more.
+                Commands.append({ commandId: "undo", keys: "Ctrl+Z", ready: true })
+                keyClick(Qt.Key_Z, Qt.ControlModifier)
+                compare(Commands.calls[Commands.calls.length - 1], "undo")
+                Commands.fill()
+                Toasts.act()
+            } else {
+                keyClick(Qt.Key_Z, Qt.ControlModifier)
+            }
             tryVerify(() => !toast.visible)
             compare(Toasts.calls[Toasts.calls.length - 1], "act")
         }
@@ -649,37 +770,51 @@ TestCase {
     }
 
     // Shortcuts belong to one place each: two enabled shortcuts on one key would fire neither
-    // (Qt reports the clash and drops both). The core's command list takes this over in M2
-    // (ARCHITECTURE §9).
+    // (Qt reports the clash and drops both).
     function test_no_two_enabled_shortcuts_share_a_key_data() {
         return [ { tag: "starting", screen: "" }, { tag: "first start", screen: "first-start" },
                  { tag: "accounts", screen: "accounts" },
                  { tag: "accounts with a toast", screen: "accounts", toast: true },
                  { tag: "toast focused", screen: "accounts", toast: true, focusToast: true },
-                 { tag: "sign-in dialog", screen: "accounts", signInDialog: true } ]
+                 { tag: "settings", screen: "accounts", settings: true },
+                 { tag: "settings with a toast", screen: "accounts", settings: true, toast: true },
+                 { tag: "sign-in dialog", screen: "accounts", signInDialog: true },
+                 { tag: "sign-in over settings", screen: "accounts", settings: true, settingsSignIn: true } ]
     }
 
     function test_no_two_enabled_shortcuts_share_a_key(data) {
         Session.screen = data.screen
         if (data.screen === "accounts")
+            tryVerify(() => window.mainScreen)
+        if (data.settings) {
+            window.openSettings()
             tryVerify(() => window.settingsDialog.opened)
+        }
         if (data.toast) {
             Toasts.show("Removed a@example.com from my-mail. Its mail stays on the server.", "Undo", false, true, null)
             tryVerify(() => findChild(window, "toastHost").toast.opened)
         }
         if (data.focusToast) {
-            keyClick(Qt.Key_F6)
+            findChild(window, "toastHost").focusToast()
             tryVerify(() => findChild(window, "toastHost").toast.holdsFocus)
         }
         if (data.signInDialog) {
+            window.mainScreen.signInRequested(true)
+            tryVerify(() => window.signInDialog.opened)
+        }
+        if (data.settingsSignIn) {
             window.settingsDialog.signInDialog.open()
             tryVerify(() => window.settingsDialog.signInDialog.opened)
         }
         const all = allObjects(window, []).filter(
             o => o && "sequence" in o && "autoRepeat" in o && "context" in o)
-        verify(all.length >= 5, "the window's shortcuts were found: " + all.length)
+        // The command list's are the Instantiator's own, which no item lists.
+        const listed = findChild(window, "commandShortcuts")
+        for (let at = 0; listed && at < listed.count; ++at)
+            all.push(listed.objectAt(at))
+        verify(all.length >= (data.screen === "accounts" ? 15 : 4), "the window's shortcuts were found: " + all.length)
         const shortcuts = all.filter(o => o.enabled)
-        const keys = shortcuts.map(o => String(o.sequence))
+        const keys = shortcuts.map(o => String(o.sequence ?? "") || String(o.sequences[0]))
         const unique = keys.filter((key, i) => keys.indexOf(key) === i)
         compare(keys.length, unique.length, "enabled shortcuts: " + keys.join(", "))
     }
@@ -697,5 +832,90 @@ TestCase {
         compare(keys.filter(key => key === "Ctrl+Q").length, 2)
         first.destroy()
         second.destroy()
+    }
+
+    // --- What M7 brought --------------------------------------------------------------------------
+
+    // Every section has its objects (DESIGN §3.9).
+    function test_every_section_of_the_settings_opens() {
+        // Once for each time that the window is asked to come to the front.
+        for (let time = 0; time <= Settings.sections.length; ++time)
+            ignoreWarning("This plugin does not support raise()")
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        for (const section of Settings.sections) {
+            window.openSetting(section)
+            tryVerify(() => window.settingsDialog.opened)
+            compare(window.settingsDialog.section, section)
+            const control = { "Accounts": "accountList", "Appearance": "themeCards", "Mail": "conversations",
+                              "Writing": "undoTimes", "Automatic replies": "replyMode",
+                              "Notifications": "showNotifications", "Keyboard": "keyField",
+                              "About": "copyDetails" }[section]
+            tryVerify(() => findChild(window.settingsDialog.contentItem, control)?.visible, 1000, section)
+        }
+        // The reminder over the list leads there from any window.
+        window.settingsDialog.close()
+        tryVerify(() => !window.settingsDialog.visible)
+        Notices.repliesPageRequested()
+        tryVerify(() => window.settingsDialog.opened)
+        compare(window.settingsDialog.section, "Automatic replies")
+        // "Every command is in the command palette": it opens in the place of the settings.
+        window.settingsDialog.paletteRequested()
+        tryVerify(() => !window.settingsDialog.visible)
+        compare(Commands.calls, ["command-palette"])
+        window.settingsDialog.close()
+    }
+
+    function test_the_help_for_mail_links() {
+        ignoreWarning("This plugin does not support raise()")
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        window.mainScreen.mailLinkHelpRequested()
+        const help = window.mailLinkHelp
+        tryVerify(() => help.opened)
+        verify(!window.mainScreenListens, "the list's keys rest")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !help.visible)
+        window.openSetting("Mail")
+        tryVerify(() => window.settingsDialog.opened)
+        window.settingsDialog.mailLinkHelpRequested()
+        tryVerify(() => help.opened, 1000, "over the settings")
+        help.close()
+        window.settingsDialog.close()
+    }
+
+    // A link that waits for an account, under the sign-in card.
+    function test_a_link_waits_on_the_first_start() {
+        // The window's smallest size grows with the line, and goes back.
+        ignoreWarning("This plugin does not support propagateSizeHints()")
+        ignoreWarning("This plugin does not support propagateSizeHints()")
+        Session.screen = "first-start"
+        const line = find("mailLinkWaiting")
+        verify(!line.visible)
+        Notices.waitingText = "Your message to mara.lindqvist@example.com opens when an account is added."
+        verify(line.visible)
+        const card = window.signInCard
+        verify(line.mapToItem(null, 0, 0).y >= card.mapToItem(null, 0, card.height).y)
+        window.height = window.minimumHeight
+        tryVerify(() => line.mapToItem(null, 0, line.height).y <= window.height, 1000,
+                  "in the smallest window too: " + line.mapToItem(null, 0, line.height).y + ", " + card.height)
+    }
+
+    // A mail link started my-mail: only its writing window shows, until the main one is wanted.
+    function test_the_main_window_waits_until_it_is_wanted() {
+        Notices.mainWindow = false
+        const waiting = createTemporaryObject(mainComponent, null)
+        verify(!waiting.visible)
+        Notices.mainWindow = true
+        tryVerify(() => waiting.visible)
+    }
+
+    function test_the_desktop_s_title_bar() {
+        Session.ownTitleBar = false
+        compare(window.flags & Qt.FramelessWindowHint, 0)
+        compare(window.frameWidth, 0)
+        verify(!find("headerTitle").visible)
+        Session.ownTitleBar = true
+        verify(window.flags & Qt.FramelessWindowHint)
     }
 }

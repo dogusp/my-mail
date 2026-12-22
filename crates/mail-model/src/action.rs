@@ -247,6 +247,9 @@ pub enum FailureReason {
     MovedElsewhere,
     /// The folder is still being read for the first time: what is in it is not known.
     StillReading,
+    /// The folder may have been there before it was to be made here, or been made on another device: it
+    /// is not taken away with the step.
+    NotMadeHere,
     /// The server refused it for a reason of its own.
     Refused,
 }

@@ -1,0 +1,248 @@
+//! Settings, automatic replies and mail links end to end, on a desk of its own ([`desk`]) with the
+//! keyboard only: what is changed is there after a restart, automatic replies reach the fake
+//! Microsoft Graph, and a `mailto:` link is never lost, whether my-mail runs, starts, or has no account.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+mod desk;
+
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+use wiremock::ResponseTemplate;
+
+use desk::{App, Desk, first_sign_in, keysym, shown};
+
+const LINK: &str =
+    "mailto:sam@example.com?subject=Plan%20for%20Friday&body=Hello&attach=/etc/passwd";
+const SETTING: &str = "/mailboxSettings/automaticRepliesSetting";
+
+const fn key(letter: u8) -> u32 {
+    letter as u32
+}
+
+/// The mailbox's automatic replies, as Graph keeps them.
+fn replies(status: &str) -> Value {
+    let time = |day: &str| json!({ "dateTime": format!("2030-01-{day}T09:00:00.0000000"), "timeZone": "UTC" });
+    json!({
+        "status": status,
+        "externalAudience": "all",
+        "internalReplyMessage": "<p>I am away.</p>",
+        "externalReplyMessage": "<p>I am away.</p>",
+        "scheduledStartDateTime": time("02"),
+        "scheduledEndDateTime": time("09"),
+    })
+}
+
+/// What the mailbox answers from now on, asked or told.
+fn mailbox_has(desk: &Desk, status: &str) {
+    let ok = |body: Value| ResponseTemplate::new(200).set_body_json(body);
+    let mut mailbox = desk.graph.mailbox();
+    mailbox.serve(&format!("GET {SETTING}"), ok(replies(status)));
+    mailbox.serve(
+        "GET /mailboxSettings/timeZone",
+        ok(json!({ "value": "UTC" })),
+    );
+    mailbox.serve(
+        "PATCH /mailboxSettings",
+        ok(json!({ "automaticRepliesSetting": replies(status) })),
+    );
+}
+
+/// The statuses that were asked for, in order.
+fn told(desk: &Desk) -> Vec<String> {
+    let requests = desk
+        .runtime
+        .block_on(desk.graph.server().received_requests())
+        .expect("requests are kept");
+    requests
+        .iter()
+        .filter(|request| {
+            request.method == wiremock::http::Method::PATCH
+                && request.url.path().ends_with("/mailboxSettings")
+        })
+        .map(|request| {
+            let body: Value = request.body_json().expect("JSON");
+            let status = body["automaticRepliesSetting"]["status"].as_str();
+            status.expect("a status").to_owned()
+        })
+        .collect()
+}
+
+/// Opens Settings at a section, `down` below the first one, with the keyboard on the sections.
+fn open_settings(app: &mut App, down: usize, section: &str) {
+    app.press(&[keysym::CONTROL, key(b',')]);
+    app.focus("settingsNavigation");
+    app.press(&[keysym::HOME]);
+    for _ in 0..down {
+        app.press(&[keysym::DOWN]);
+    }
+    app.expect(&format!("settings section shown section=\"{section}\""));
+}
+
+/// Tab until the keyboard is on `item`.
+fn tab_to(app: &mut App, item: &str) {
+    for _ in 0..40 {
+        app.press(&[keysym::TAB]);
+        if app
+            .expect("focus moved item=")
+            .contains(&format!("item={item} "))
+        {
+            return;
+        }
+    }
+    panic!("Tab never reaches {item}");
+}
+
+fn end(mut app: App) {
+    app.assert_no_problems();
+    app.assert_log_keeps_secrets();
+    app.quit();
+}
+
+#[test]
+fn what_is_changed_in_the_settings_is_there_after_a_restart() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    open_settings(&mut app, 1, "Appearance");
+    // System, Light, Dark: this desk's own is light already.
+    tab_to(&mut app, "themeCards");
+    app.press(&[keysym::RIGHT]);
+    app.press(&[keysym::RIGHT]);
+    app.expect("theme applied dark=true");
+    tab_to(&mut app, "density");
+    app.press(&[keysym::RIGHT]);
+    app.expect("density shown compact=true");
+    app.quit();
+
+    let app = desk.app();
+    // The window is made with them, so they were told before it was there.
+    for line in ["theme applied dark=true", "density shown compact=true"] {
+        assert!(app.seen.iter().any(|seen| seen.contains(line)), "{line}");
+    }
+    end(app);
+}
+
+#[test]
+fn automatic_replies_are_turned_on_and_off() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    mailbox_has(&desk, "disabled");
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    open_settings(&mut app, 4, "Automatic replies");
+    app.expect("automatic replies shown state=\"form\" mode=0");
+    tab_to(&mut app, "replyMode");
+    app.press(&[keysym::DOWN]);
+    app.expect("automatic replies shown state=\"form\" mode=1 can_save=true");
+    assert!(told(&desk).is_empty(), "nothing goes out before Turn on");
+    mailbox_has(&desk, "alwaysEnabled");
+    tab_to(&mut app, "replySave");
+    app.press(&[keysym::RETURN]);
+    app.expect("can_save=false saving=true");
+    app.expect("reminders shown main_window=true replies=true");
+    assert_eq!(told(&desk), ["alwaysEnabled"]);
+    app.quit();
+
+    // The reminder is over the list at the next start, until they are off.
+    let mut app = desk.app();
+    app.expect("reminders shown main_window=true replies=true");
+    open_settings(&mut app, 4, "Automatic replies");
+    app.expect("automatic replies shown state=\"form\" mode=1");
+    mailbox_has(&desk, "disabled");
+    tab_to(&mut app, "replyMode");
+    // "Off" needs no button: nobody should get one more.
+    app.press(&[keysym::UP]);
+    app.expect("reminders shown main_window=true replies=false");
+    assert_eq!(told(&desk), ["alwaysEnabled", "disabled"]);
+    end(app);
+}
+
+#[test]
+fn a_mail_link_opens_a_writing_window_from_a_start_and_from_a_second_one() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    app.quit();
+
+    // The link starts my-mail: only the writing window comes.
+    let mut app = desk.app_with(&[LINK]);
+    app.expect("writing windows shown windows=1");
+    app.focus("bodyArea");
+    assert!(
+        !app.seen
+            .iter()
+            .any(|line| line.contains("reminders shown main_window=true")),
+        "the main window was not asked for"
+    );
+    // Started once more, the running one gets the link, and a start without one the main window.
+    for (arguments, comes) in [
+        (&[LINK][..], "writing windows shown windows=2"),
+        (&[][..], "reminders shown main_window=true"),
+    ] {
+        let second = second_start(&desk, arguments);
+        assert!(second.contains("my-mail is running already"), "{second}");
+        assert!(!second.contains("example.com"), "the link is in the log");
+        app.expect(comes);
+    }
+    end(app);
+}
+
+/// Starts my-mail while it runs, and gives what that one logged.
+fn second_start(desk: &Desk, arguments: &[&str]) -> String {
+    let mut command: Command = desk.command();
+    let output = command
+        .args(arguments)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("it starts");
+    assert!(output.status.success(), "{}", output.status);
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn a_mail_link_without_an_account_waits_for_one() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = desk.app_with(&[LINK]);
+    app.expect("reminders shown main_window=true replies=false link_waits=true");
+    app.press(&[keysym::RETURN]);
+    app.expect_all(&[&shown("waiting"), "link_ready=false"]);
+    app.expect_each(&[
+        "accounts shown count=1",
+        "reminders shown main_window=true replies=false link_waits=false",
+        "writing windows shown windows=1",
+    ]);
+    end(app);
+}
+
+#[test]
+fn a_message_opens_in_its_own_window_and_is_answered_there() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    desk.graph.mailbox().fill("f-inbox", 3);
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    app.expect("list rows held first=0 count=");
+    app.press(&[keysym::HOME]);
+    app.expect("message selected row=0");
+    app.press(&[keysym::CONTROL, key(b'o')]);
+    app.expect("message windows windows=1");
+    app.keys.as_mut().unwrap().go_to_new_window();
+    // Its answer is written in it, not in the main window.
+    app.press(&[keysym::CONTROL, key(b'r')]);
+    app.focus("bodyArea");
+    app.type_text("thanks");
+    app.press(&[keysym::CONTROL, key(b'w')]);
+    app.expect("message windows windows=0");
+    app.keys.as_mut().unwrap().go_back();
+    end(app);
+}

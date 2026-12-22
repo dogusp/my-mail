@@ -167,6 +167,16 @@ impl Bench {
             .unwrap()
     }
 
+    /// What waits of this account, of `other`, and in all.
+    fn waiting(&mut self, other: AccountId) -> (u32, u32, u32) {
+        let (one, two) = (self.account.to_string(), other.to_string());
+        (
+            self.db(|db| steps::waiting_of(db, &one)),
+            self.db(|db| steps::waiting_of(db, &two)),
+            self.db(steps::waiting),
+        )
+    }
+
     fn failures(&mut self) -> Vec<StepFailure> {
         self.db(steps::failures)
     }
@@ -671,7 +681,7 @@ fn only_what_was_confirmed_is_deleted_and_only_where_it_was() {
     assert_eq!(work.len(), 2);
     assert!(
         work.iter()
-            .all(|one| one.folders == ["trash".parse().unwrap()])
+            .all(|one| one.folders == [seen_in("trash", Some("trash"))])
     );
     // A page that still has it does not bring it back; but when somebody took it out, it stays.
     add_messages(&mut bench.connection, trash, vec![remote_message("a1", 10)]);
@@ -688,7 +698,8 @@ fn only_what_was_confirmed_is_deleted_and_only_where_it_was() {
     bench.db(|db| queue::deleted(db, account, &id, &result, NOW, &mut Touched::default()));
     let failure = &bench.failures()[0];
     assert_eq!(failure.reason, FailureReason::MovedElsewhere);
-    assert_eq!((failure.failed, failure.messages), (1, 2));
+    // That one, and the one the user moved while the question was open.
+    assert_eq!((failure.failed, failure.messages), (2, 3));
     assert_eq!(bench.db(steps::waiting), 0);
 }
 
@@ -717,10 +728,397 @@ fn deleting_in_deleted_items_asks_and_a_refusal_brings_it_back() {
     assert_eq!(bench.message("b").folder, bench.trash);
     let failure = &bench.failures()[0];
     assert_eq!(failure.kind, ActionKind::DeleteForever);
-    // Trying again deletes the same message, wherever its row is now.
+    // Trying again deletes the same message, which has another row by now, where it was seen.
     let acted = bench.db(|db| try_again(db, failure.step, NOW));
     assert_eq!(acted.done.unwrap().messages, 1);
     assert!(bench.find("b").is_none());
+}
+
+/// Everything the question was about was moved before the answer: nothing is deleted, and that is said.
+#[test]
+fn a_yes_about_what_has_been_moved_is_answered() {
+    let mut bench = Bench::new();
+    bench.act(&["a1", "b"], &MailAction::Delete);
+    while bench.send_all(&Sent::Done) > 0 {}
+    let asked = bench.act(&["a1", "b"], &MailAction::Delete).ask.unwrap();
+    let inbox = bench.inbox;
+    add_messages(
+        &mut bench.connection,
+        inbox,
+        vec![remote_message("a1", 10), remote_message("b", 40)],
+    );
+    let acted = bench.db(|db| delete_forever(db, &asked));
+    assert_eq!(acted.done, None);
+    assert_eq!(bench.work(NOW), None);
+    let failure = bench.failures().remove(0);
+    assert_eq!(
+        (failure.failed, failure.messages, failure.reason),
+        (2, 2, FailureReason::MovedElsewhere)
+    );
+    // The same when they are where they were, but in a folder that has left Deleted Items.
+    let mut bench = Bench::with_work_in_trash();
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.work_moves_to("top");
+    assert_eq!(bench.db(|db| delete_forever(db, &asked)).done, None);
+    let failure = bench.failures().remove(0);
+    assert_eq!((failure.failed, failure.messages), (1, 1));
+    assert_eq!(failure.subject.unwrap().as_str(), "Subject b");
+    // What is gone altogether is what the user wanted.
+    let asked = bench.act(&["a1"], &MailAction::DeleteForever).ask.unwrap();
+    bench
+        .connection
+        .execute("DELETE FROM messages WHERE server_id = 'a1'", [])
+        .unwrap();
+    assert_eq!(bench.db(|db| delete_forever(db, &asked)).done, None);
+    assert_eq!(bench.failures(), []);
+}
+
+fn seen_in(folder: &str, bin: Option<&str>) -> SeenIn {
+    SeenIn {
+        folder: folder.parse().unwrap(),
+        bin: bin.map(|bin| bin.parse().unwrap()),
+    }
+}
+
+impl Bench {
+    /// "work" with `b` in it, in Deleted Items, here and on the server.
+    fn with_work_in_trash() -> Self {
+        let mut bench = Self::new();
+        let work = bench.work;
+        bench.act(&["b"], &MailAction::MoveTo(work));
+        bench.send_all(&Sent::Done);
+        bench.db(|db| delete_folder(db, work)).unwrap();
+        bench.work(NOW);
+        bench.folder_sent(work, FolderResult::Now(work_in("trash")));
+        bench
+    }
+
+    /// The question about deleting "work" for good.
+    fn ask_about_work(&mut self) -> Deletion {
+        let work = self.work;
+        self.db(|db| delete_folder(db, work)).unwrap().ask.unwrap()
+    }
+
+    /// Somebody else moved "work".
+    fn work_moves_to(&mut self, parent: &str) {
+        self.folder_page(vec![FolderChange::Upsert(work_in(parent))]);
+    }
+
+    fn deleted(&mut self, server_id: &str, result: &DeletionResult) {
+        let (account, id) = (self.account, server_id.parse().unwrap());
+        self.db(|db| queue::deleted(db, account, &id, result, NOW, &mut Touched::default()));
+    }
+
+    fn deletions(&mut self) -> Vec<DeletionWork> {
+        match self.work(NOW) {
+            Some(Work::Deletions(work)) => work,
+            other => panic!("not deletions: {other:?}"),
+        }
+    }
+}
+
+fn work_in(parent: &str) -> RemoteFolder {
+    placed("work", FolderRole::Regular, parent)
+}
+
+fn there(id: &str, folder: &str) -> Answer {
+    Answer::There(Box::new(remote_message(id, 40)), folder.parse().unwrap())
+}
+
+#[test]
+fn trying_again_deletes_only_what_is_where_the_user_saw_it() {
+    let mut bench = Bench::new();
+    let all = ["a1", "a2", "a3", "b"];
+    bench.act(&all, &MailAction::Delete);
+    while bench.send_all(&Sent::Done) > 0 {}
+    let asked = bench.act(&all, &MailAction::Delete).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    let refused =
+        |id: &str| DeletionResult::Refused(FailureReason::NotAllowed, None, there(id, "trash"));
+    for id in ["a1", "a2", "a3"] {
+        bench.deleted(id, &refused(id));
+    }
+    // This one was rescued on another device before it could be deleted.
+    bench.deleted("b", &DeletionResult::MovedElsewhere(there("b", "work")));
+    let failure = bench.failures().remove(0);
+    assert_eq!(
+        (failure.failed, failure.reason),
+        (4, FailureReason::NotAllowed)
+    );
+    assert!(can_try_again(failure.reason));
+    // Of the refused ones the user takes one back, and another device moves one.
+    let (inbox, junk) = (bench.inbox, bench.junk);
+    bench.act(&["a1"], &MailAction::MoveTo(inbox));
+    bench.send_all(&Sent::Done);
+    add_messages(&mut bench.connection, junk, vec![remote_message("a2", 20)]);
+
+    let acted = bench.db(|db| try_again(db, failure.step, NOW));
+    assert_eq!(acted.done.unwrap().messages, 1);
+    let deletions = bench.deletions();
+    assert_eq!(deletions.len(), 1);
+    assert_eq!(deletions[0].server_id.as_str(), "a3");
+    assert_eq!(bench.message("a1").folder, bench.inbox);
+    assert_eq!(bench.message("a2").folder, bench.junk);
+    assert_eq!(bench.message("b").folder, bench.work);
+    // The others are told, and there is nothing to try again about them.
+    bench.deleted("a3", &DeletionResult::Gone);
+    let told = bench.failures().remove(0);
+    assert_eq!(
+        (told.failed, told.messages, told.reason),
+        (3, 4, FailureReason::MovedElsewhere)
+    );
+    let again = bench.db(|db| try_again(db, told.step, NOW));
+    assert_eq!(again.done, None);
+    assert_eq!(bench.work(NOW), None);
+}
+
+#[test]
+fn trying_again_leaves_what_is_in_a_folder_that_was_taken_out() {
+    let mut bench = Bench::with_work_in_trash();
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    let refused = DeletionResult::Refused(FailureReason::NotAllowed, None, there("b", "work"));
+    bench.deleted("b", &refused);
+    let failure = bench.failures().remove(0);
+    // The message is in the same folder, but that is not in Deleted Items any more.
+    bench.work_moves_to("top");
+    let acted = bench.db(|db| try_again(db, failure.step, NOW));
+    assert_eq!(acted.done, None);
+    assert!(bench.find("b").is_some());
+    assert_eq!(bench.failures()[0].reason, FailureReason::MovedElsewhere);
+    // Deleted from an ordinary folder it could be, wherever that is now.
+    let forever = bench.act(&["b"], &MailAction::DeleteForever).ask.unwrap();
+    bench.db(|db| delete_forever(db, &forever));
+    assert_eq!(bench.deletions()[0].folders, [seen_in("work", None)]);
+    bench.deleted("b", &refused);
+    let failure = bench.failures().remove(0);
+    bench.work_moves_to("junk");
+    let acted = bench.db(|db| try_again(db, failure.step, NOW));
+    assert_eq!(acted.done.unwrap().messages, 1);
+}
+
+#[test]
+fn only_what_can_pass_is_tried_again_in_a_step_with_several_reasons() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench.act(&["b", "a1"], &MailAction::MoveTo(work));
+    let Some(Work::Messages(sent)) = bench.work(NOW) else {
+        panic!("nothing to send");
+    };
+    let report = sent
+        .into_iter()
+        .map(|one| {
+            let reason = if one.server_id.as_str() == "b" {
+                FailureReason::NotAllowed
+            } else {
+                FailureReason::FolderGone
+            };
+            (one, vec![Sent::Refused(reason, None)])
+        })
+        .collect::<Vec<_>>();
+    bench.db(|db| queue::sent(db, &report, NOW, &mut Touched::default()));
+    let failure = bench.failures().remove(0);
+    let acted = bench.db(|db| try_again(db, failure.step, NOW));
+    assert_eq!(acted.done.unwrap().messages, 1);
+    assert_eq!(bench.message("b").folder, work);
+    assert_eq!(bench.message("a1").folder, bench.inbox);
+}
+
+#[test]
+fn a_folder_taken_out_while_the_question_is_open_is_not_deleted() {
+    let mut bench = Bench::with_work_in_trash();
+    let folder = bench.ask_about_work();
+    let message = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.work_moves_to("top");
+    for asked in [folder, message] {
+        let acted = bench.db(|db| delete_forever(db, &asked));
+        assert_eq!(acted.done, None);
+        assert_eq!(bench.failures()[0].reason, FailureReason::MovedElsewhere);
+        assert_eq!(bench.work(NOW), None);
+        assert!(bench.find("b").is_some() && !bench.folder("work").hidden);
+    }
+}
+
+#[test]
+fn a_folder_taken_out_on_the_server_comes_back_with_its_messages() {
+    let mut bench = Bench::with_work_in_trash();
+    let asked = bench.ask_about_work();
+    bench.db(|db| delete_forever(db, &asked));
+    assert_eq!(
+        bench.deletions()[0].folders,
+        [seen_in("work", Some("trash"))]
+    );
+    bench.deleted("b", &DeletionResult::MovedElsewhere(there("b", "work")));
+    let Some(Work::Folder(sent)) = bench.work(NOW) else {
+        panic!("then the folder");
+    };
+    let task = FolderTask::DeleteForever {
+        server_id: "work".parse().unwrap(),
+        bin: Some("trash".parse().unwrap()),
+    };
+    assert_eq!(sent.task, task);
+    let work = bench.work;
+    bench.folder_sent(work, FolderResult::MovedElsewhere(work_in("top")));
+    let folder = bench.folder("work");
+    assert_eq!(folder.parent.unwrap().as_str(), "top");
+    assert!(!folder.hidden);
+    assert_eq!(bench.message("b").folder, work);
+    assert_eq!(bench.db(steps::waiting), 0);
+    assert_eq!(bench.failures()[0].reason, FailureReason::MovedElsewhere);
+}
+
+#[test]
+fn a_bin_that_is_no_more_holds_nothing() {
+    let mut bench = Bench::with_work_in_trash();
+    let asked = bench.ask_about_work();
+    bench.db(|db| delete_forever(db, &asked));
+    for table in ["message_deletions SET was_bin = 0,", "folder_changes SET"] {
+        let sql = format!("UPDATE {table} bin = 0");
+        bench.db(|db| db.run(&sql, []).map(drop));
+    }
+    assert_eq!(bench.deletions()[0].folders, []);
+    bench.deleted("b", &DeletionResult::Gone);
+    let Some(Work::Folder(sent)) = bench.work(NOW) else {
+        panic!("then the folder");
+    };
+    assert!(matches!(
+        sent.task,
+        FolderTask::DeleteForever { bin: None, .. }
+    ));
+}
+
+#[test]
+fn a_folder_goes_into_deleted_items_before_anything_of_it_is_deleted_for_good() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench.act(&["b"], &MailAction::MoveTo(work));
+    bench.send_all(&Sent::Done);
+    bench.db(|db| delete_folder(db, work)).unwrap();
+    let asked = bench.ask_about_work();
+    bench.db(|db| delete_forever(db, &asked));
+    let Some(Work::Folder(sent)) = bench.work(NOW) else {
+        panic!("the folder first");
+    };
+    assert!(matches!(sent.task, FolderTask::Change { .. }));
+    // While it is put off, so are the messages.
+    bench.folder_sent(work, FolderResult::Failing);
+    assert_eq!(bench.work(NOW), None);
+    assert!(matches!(bench.work(later(60_000)), Some(Work::Folder(_))));
+    bench.folder_sent(work, FolderResult::Now(work_in("trash")));
+    assert_eq!(bench.deletions().len(), 1);
+}
+
+#[test]
+fn a_folder_that_did_not_stay_in_deleted_items_is_not_deleted_for_good() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench.act(&["b"], &MailAction::MoveTo(work));
+    bench.send_all(&Sent::Done);
+    bench.db(|db| delete_folder(db, work)).unwrap();
+    let asked = bench.ask_about_work();
+    bench.db(|db| delete_forever(db, &asked));
+    // The answer to the move is lost. The folder is at the top: perhaps it never went, perhaps
+    // somebody took it out. It goes to Deleted Items, which can be undone, and no further.
+    bench.work(NOW);
+    let Some(Work::Folder(look)) = bench.work(NOW) else {
+        panic!("it is looked for");
+    };
+    assert!(look.unsure);
+    bench.folder_sent(work, FolderResult::Now(work_in("top")));
+    let Some(Work::Folder(again)) = bench.work(NOW) else {
+        panic!("it is moved");
+    };
+    assert!(matches!(again.task, FolderTask::Change { .. }));
+    bench.folder_sent(work, FolderResult::Now(work_in("trash")));
+    assert_eq!(bench.deletions()[0].folders, []);
+    bench.deleted("b", &DeletionResult::MovedElsewhere(there("b", "work")));
+    let Some(Work::Folder(last)) = bench.work(NOW) else {
+        panic!("then the folder");
+    };
+    assert!(matches!(
+        last.task,
+        FolderTask::DeleteForever { bin: None, .. }
+    ));
+}
+
+#[test]
+fn where_a_message_was_counts_only_while_its_move_was_never_sent() {
+    for sent in [false, true] {
+        let mut bench = Bench::new();
+        bench.act(&["b"], &MailAction::Delete);
+        if sent {
+            // No answer: it may have been moved, and been put back by somebody.
+            bench.work(NOW);
+        }
+        let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+        bench.db(|db| delete_forever(db, &asked));
+        let mut expected = vec![seen_in("trash", Some("trash"))];
+        if !sent {
+            expected.push(seen_in("inbox", None));
+        }
+        assert_eq!(bench.deletions()[0].folders, expected);
+    }
+}
+
+#[test]
+fn where_a_message_was_has_to_lie_in_its_bin_too() {
+    let mut bench = Bench::with_work_in_trash();
+    // Moved here from a folder in Deleted Items to Deleted Items itself, which is not sent yet.
+    let trash = bench.trash;
+    bench.act(&["b"], &MailAction::MoveTo(trash));
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    assert_eq!(
+        bench.deletions()[0].folders,
+        [
+            seen_in("trash", Some("trash")),
+            seen_in("work", Some("trash"))
+        ]
+    );
+}
+
+#[test]
+fn a_folder_waits_for_what_the_user_took_out_of_it() {
+    let mut bench = Bench::with_work_in_trash();
+    let work = bench.work;
+    bench.folder_page(vec![FolderChange::Upsert(placed(
+        "inside",
+        FolderRole::Regular,
+        "work",
+    ))]);
+    let inside = bench.folder("inside").id;
+    add_messages(&mut bench.connection, inside, Vec::new());
+    let inbox = bench.inbox;
+    bench.act(&["b"], &MailAction::MoveTo(inbox));
+    bench
+        .db(|db| change_folder(db, inside, Rearranged::Into(None)))
+        .unwrap();
+    let asked = bench.ask_about_work();
+    assert_eq!(asked.messages(), 0);
+    bench.db(|db| delete_forever(db, &asked));
+    // First the folder out of it, then the message, and only then itself.
+    let Some(Work::Folder(sent)) = bench.work(NOW) else {
+        panic!("the folder in it first");
+    };
+    assert_eq!(sent.folder, inside);
+    bench.folder_sent(inside, FolderResult::Failing);
+    assert_eq!(bench.send_all(&Sent::Unknown), 1);
+    assert!(matches!(bench.work(NOW), Some(Work::Ask(_))));
+    let (account, id) = (bench.account, "b".parse().unwrap());
+    let answer = there("b", "inbox");
+    bench.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
+    assert_eq!(bench.work(NOW), None, "the folder in it is still to go");
+    let Some(Work::Folder(sent)) = bench.work(later(60_000)) else {
+        panic!("again");
+    };
+    assert_eq!(sent.folder, inside);
+    let out = placed("inside", FolderRole::Regular, "top");
+    bench.folder_sent(inside, FolderResult::Now(out));
+    let Some(Work::Folder(sent)) = bench.work(NOW) else {
+        panic!("now itself");
+    };
+    assert_eq!(sent.folder, work);
+    assert!(matches!(sent.task, FolderTask::DeleteForever { .. }));
 }
 
 #[test]
@@ -862,18 +1260,13 @@ fn undoing_a_new_folder_takes_it_away() {
     assert_eq!(bench.message("b").folder, bench.inbox);
     assert!(bench.folders().iter().all(|known| known.id != folder));
     assert_eq!(bench.work(NOW), None);
-    // One the server may have goes to Deleted Items instead.
+    // One the server made for us goes to Deleted Items instead.
     let (folder, _) = bench.create("Plans", None);
     bench.work(NOW);
-    bench.undo().unwrap();
+    bench.folder_sent(folder, FolderResult::Made(plans()));
+    assert!(!bench.undo().unwrap().folder_stays);
     let trash = bench.folder("trash").server_id;
     assert_eq!(bench.folder("Plans").parent, Some(trash));
-    let remote = placed("real", FolderRole::Regular, "top");
-    let remote = RemoteFolder {
-        name: FolderName::new("Plans"),
-        ..remote
-    };
-    bench.folder_sent(folder, FolderResult::Now(remote));
     let Some(Work::Folder(work)) = bench.work(NOW) else {
         panic!("it has to be moved now");
     };
@@ -884,6 +1277,82 @@ fn undoing_a_new_folder_takes_it_away() {
             ..
         }
     ));
+    // When the server refuses that, it is deleting the folder that failed, and it can be tried again.
+    let refused = FolderResult::Refused(FailureReason::NotAllowed, None);
+    bench.folder_sent(folder, refused);
+    let failure = bench.failures().remove(0);
+    let deleting = ActionKind::DeleteFolder {
+        folder: FolderName::new("Plans"),
+    };
+    assert_eq!(
+        (&failure.kind, failure.reason, failure.failed),
+        (&deleting, FailureReason::NotAllowed, 0)
+    );
+    assert_eq!(bench.folder("Plans").parent, Some("top".parse().unwrap()));
+    bench.db(|db| try_again(db, failure.step, NOW));
+    assert!(matches!(bench.work(NOW), Some(Work::Folder(_))));
+}
+
+/// The folder "Plans" as the server has it.
+fn plans() -> RemoteFolder {
+    RemoteFolder {
+        name: FolderName::new("Plans"),
+        ..placed("real", FolderRole::Regular, "top")
+    }
+}
+
+#[test]
+fn undoing_a_new_folder_leaves_one_that_may_have_been_there() {
+    // How our side learns of the folder: the list had it, or the answer to our request is lost.
+    for listed in [true, false] {
+        let mut bench = Bench::new();
+        let chosen = bench.chosen(&["b"]);
+        let (folder, _) = bench.create("Plans", Some(&chosen));
+        bench.work(NOW);
+        if listed {
+            bench.folder_page(vec![FolderChange::Upsert(plans())]);
+            // What the server says of it later does not make it ours.
+            bench.folder_sent(folder, FolderResult::Now(plans()));
+        }
+        let undone = bench.undo().unwrap();
+        assert_eq!((undone.messages, undone.folder_stays), (1, true));
+        let failure = bench.failures().remove(0);
+        assert_eq!(failure.reason, FailureReason::NotMadeHere);
+        assert!(matches!(failure.kind, ActionKind::DeleteFolder { .. }));
+        assert_eq!(
+            bench.message("b").folder,
+            bench.inbox,
+            "its own move is back"
+        );
+        let top = Some("top".parse().unwrap());
+        assert_eq!(bench.folder("Plans").parent, top, "listed: {listed}");
+        assert_eq!(bench.folder("Plans").id, folder);
+        // Nor does an answer that comes after all.
+        bench.folder_sent(folder, FolderResult::Made(plans()));
+        assert_eq!(bench.folder("Plans").parent, top);
+        assert_eq!(bench.db(steps::waiting), 0);
+    }
+}
+
+#[test]
+fn undoing_a_new_folder_leaves_what_came_into_it_since() {
+    for made in [true, false] {
+        let mut bench = Bench::new();
+        let (folder, acted) = bench.create("Plans", None);
+        if made {
+            bench.work(NOW);
+            bench.folder_sent(folder, FolderResult::Made(plans()));
+        }
+        bench.act(&["b"], &MailAction::MoveTo(folder));
+        let undone = bench
+            .db(|db| undo(db, Some(acted.done.unwrap().step)))
+            .unwrap();
+        assert_eq!((undone.messages, undone.folder_stays), (0, true));
+        assert_eq!(bench.failures()[0].reason, FailureReason::NotEmpty);
+        assert_eq!(bench.message("b").folder, folder);
+        let top = Some("top".parse().unwrap());
+        assert_eq!(bench.folder("Plans").parent, top, "made: {made}");
+    }
 }
 
 #[test]
@@ -1315,4 +1784,29 @@ fn a_page_of_an_unanswered_change_waits_for_the_question() {
     );
     assert_eq!(bench.send_all(&Sent::Done), 1);
     assert_eq!(bench.message("b").folder, bench.inbox);
+}
+
+/// A step counts once for each account it is about, whatever it did there.
+#[test]
+fn waiting_steps_are_told_apart_by_account() {
+    let mut bench = Bench::new();
+    let other = add_account(&mut bench.connection, 2).id;
+    let folders = add_folders(
+        &mut bench.connection,
+        other,
+        vec![placed("elsewhere", FolderRole::Inbox, "top")],
+    );
+    add_messages(
+        &mut bench.connection,
+        folders[0],
+        vec![remote_message("x", 50)],
+    );
+    assert_eq!(bench.waiting(other), (0, 0, 0));
+    // One step on messages of both, then a deletion, a folder and a category of the first.
+    bench.act(&["a3", "b", "x"], &MailAction::Flag(FlagChange::Set));
+    let asked = bench.act(&["a1"], &MailAction::DeleteForever).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    bench.create("Plans", None);
+    bench.category("Red", 1).unwrap();
+    assert_eq!(bench.waiting(other), (4, 1, 4));
 }

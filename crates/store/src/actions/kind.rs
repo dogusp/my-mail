@@ -162,7 +162,7 @@ pub(crate) fn read(db: Db<'_>, text: &str) -> Result<ActionKind, StoreError> {
 }
 
 /// The reasons and their names in the `failed` columns.
-const REASONS: [(FailureReason, &str); 10] = [
+const REASONS: [(FailureReason, &str); 11] = [
     (FailureReason::FolderGone, "folder_gone"),
     (FailureReason::OtherAccount, "other_account"),
     (FailureReason::NameTaken, "name_taken"),
@@ -172,6 +172,7 @@ const REASONS: [(FailureReason, &str); 10] = [
     (FailureReason::NotEmpty, "not_empty"),
     (FailureReason::MovedElsewhere, "moved_elsewhere"),
     (FailureReason::StillReading, "still_reading"),
+    (FailureReason::NotMadeHere, "not_made_here"),
     (FailureReason::Refused, "refused"),
 ];
 

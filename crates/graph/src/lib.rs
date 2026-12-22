@@ -21,9 +21,11 @@
 //!   [`GraphClient::answer_meeting`] answers it, and [`GraphClient::calendar_view`] reads the
 //!   calendar for [`conflicts`], the day's agenda and the [`next_meeting`].
 //! - **Actions**: [`GraphClient::act`] reads, flags, categorises, moves, copies and
-//!   deletes any number of messages, twenty per request, and says what became of each;
+//!   deletes (to Deleted Items) any number of messages, twenty per request, and says what became of each;
 //!   [`GraphClient::mark_all_read`] does a folder. Folders, the category list, Focused and Other
 //!   for a sender and automatic replies have methods of their own.
+//! - **Deleting for good**: [`GraphClient::delete_message_forever`] and
+//!   [`GraphClient::delete_folder_forever`], one at a time and only where it was just seen.
 //! - **Writing**: [`GraphClient::create_draft`], [`GraphClient::create_answer`],
 //!   [`GraphClient::update_draft`], [`GraphClient::attach`] and [`GraphClient::send_draft`]. What
 //!   must not happen twice is never sent again when its answer is lost:
@@ -78,6 +80,7 @@ mod bodies;
 mod calendar;
 mod challenge;
 mod client;
+mod deletion;
 mod delta;
 mod drafts;
 mod endpoint;
@@ -118,6 +121,7 @@ pub use calendar::{
 pub use client::{
     FolderDelta, GraphClient, GraphConfig, MessageDelta, MessageWindow, WellKnownFolders,
 };
+pub use deletion::Erased;
 pub use delta::{DeltaLink, NextLink, Page, PageNext, RemovalReason, Round};
 pub use drafts::{
     AnswerKind, Draft, DraftKey, SEND_PATIENCE, SavedDraft, SendState, USUAL_RECIPIENT_LIMIT,

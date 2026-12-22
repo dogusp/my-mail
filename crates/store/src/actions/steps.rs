@@ -141,14 +141,33 @@ pub(crate) fn newest(db: Db<'_>) -> Result<Option<HistoryStep>, StoreError> {
     .transpose()
 }
 
-/// How many steps have something on its way to the server.
+/// The steps with something on its way to the server, each with the account it is of: one that is about
+/// several accounts has a row for each.
+const WAITING: &str = "(SELECT c.step_id, m.account_id FROM message_changes AS c \
+     JOIN messages AS m ON m.id = c.message_id \
+     UNION SELECT step_id, account_id FROM message_deletions \
+     UNION SELECT f.step_id, o.account_id FROM folder_changes AS f \
+     JOIN folders AS o ON o.id = f.folder_id \
+     UNION SELECT step_id, account_id FROM categories WHERE step_id IS NOT NULL \
+     UNION SELECT step_id, account_id FROM sender_rules WHERE step_id IS NOT NULL)";
+
+/// How many steps have something on its way to the server. Those of an account whose removal waits for
+/// its Undo to pass do not count: nothing of it is sent, unless it comes back.
 pub(crate) fn waiting(db: Db<'_>) -> Result<u32, StoreError> {
     db.count(
-        "SELECT count(*) FROM (SELECT step_id FROM message_changes \
-         UNION SELECT step_id FROM message_deletions UNION SELECT step_id FROM folder_changes \
-         UNION SELECT step_id FROM categories WHERE step_id IS NOT NULL \
-         UNION SELECT step_id FROM sender_rules WHERE step_id IS NOT NULL)",
+        &format!(
+            "SELECT count(DISTINCT w.step_id) FROM {WAITING} AS w \
+             JOIN accounts AS a ON a.id = w.account_id WHERE a.removal_pending = 0"
+        ),
         [],
+    )
+}
+
+/// The same of one account, whatever is about to become of it.
+pub(crate) fn waiting_of(db: Db<'_>, account: &str) -> Result<u32, StoreError> {
+    db.count(
+        &format!("SELECT count(DISTINCT step_id) FROM {WAITING} WHERE account_id = ?1"),
+        [account],
     )
 }
 
@@ -190,12 +209,17 @@ pub(crate) struct Done {
     pub(crate) message: Option<i64>,
     pub(crate) was: Value,
     pub(crate) became: Value,
+    /// Why it failed, when it did.
+    pub(crate) failed: Option<FailureReason>,
+    /// For a deletion for good: the folder the user saw it in, and the bin that lay in.
+    pub(crate) seen: Option<(i64, Option<i64>)>,
 }
 
 /// What step `id` did, message by message; only what `failed`, when asked.
 pub(crate) fn done(db: Db<'_>, id: i64, failed: bool) -> Result<Vec<Done>, StoreError> {
     let rows = db.all(
-        "SELECT message_id, account_id, server_id, was, became FROM step_changes \
+        "SELECT message_id, account_id, server_id, was, became, failed, seen_in, seen_bin \
+         FROM step_changes \
          WHERE step_id = ?1 AND (?2 = 0 OR failed IS NOT NULL) ORDER BY message_id, field",
         params![id, failed],
         |row| {
@@ -205,11 +229,13 @@ pub(crate) fn done(db: Db<'_>, id: i64, failed: bool) -> Result<Vec<Done>, Store
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                (row.get::<_, Option<i64>>(6)?, row.get::<_, Option<i64>>(7)?),
             ))
         },
     )?;
     let mut done = Vec::with_capacity(rows.len());
-    for (id, account, server_id, was, became) in rows {
+    for (id, account, server_id, was, became, failed, (seen_in, seen_bin)) in rows {
         // The row may have come anew since, with another id: the server's id tells.
         let message = if overlay::identity(db, id)?.is_some() {
             Some(id)
@@ -220,6 +246,8 @@ pub(crate) fn done(db: Db<'_>, id: i64, failed: bool) -> Result<Vec<Done>, Store
             message,
             was: Value::read(db, "step_changes", "was", &was)?,
             became: Value::read(db, "step_changes", "became", &became)?,
+            failed: failed.as_deref().map(reason_from_column),
+            seen: seen_in.map(|folder| (folder, seen_bin)),
         });
     }
     Ok(done)
@@ -406,12 +434,14 @@ pub(crate) fn failures(db: Db<'_>) -> Result<Vec<StepFailure>, StoreError> {
     Ok(failures)
 }
 
-/// Whether step `id` failed at what it did besides messages.
-pub(crate) fn failed_itself(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
-    db.exists(
-        "SELECT 1 FROM action_steps WHERE id = ?1 AND failed IS NOT NULL",
+/// Why step `id` failed at what it did besides messages, when it did.
+pub(crate) fn failed_itself(db: Db<'_>, id: i64) -> Result<Option<FailureReason>, StoreError> {
+    let reason: Option<String> = db.first(
+        "SELECT failed FROM action_steps WHERE id = ?1 AND failed IS NOT NULL",
         [id],
-    )
+        |row| row.get(0),
+    )?;
+    Ok(reason.as_deref().map(reason_from_column))
 }
 
 /// Replaces what step `id` did besides messages.

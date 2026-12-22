@@ -18,8 +18,12 @@ T.Button {
 
     property int tone: TextButton.Accent
     property bool strong: false
+    // 26 tall with 13 px words, inside a line of text ("Change", "Clear").
+    property bool small: false
     property string iconName
     property int iconSize: Theme.icon
+    // The icon stands after the words ("Open", in the browser).
+    property bool iconLast: false
     // The keyboard shortcut, when the action has one; it is part of the accessible description.
     property string shortcut
 
@@ -43,11 +47,12 @@ T.Button {
     hoverEnabled: enabled
 
     font.family: Theme.fontFamily
-    font.pixelSize: Theme.textBase
+    font.pixelSize: small ? Theme.textMd : Theme.textBase
     font.weight: strong ? Theme.weightSemiBold : Theme.weightMedium
 
     contentItem: Row {
         spacing: control.spacing
+        layoutDirection: control.iconLast ? Qt.RightToLeft : Qt.LeftToRight
 
         Icon {
             objectName: "icon"
@@ -72,7 +77,7 @@ T.Button {
 
     background: Rectangle {
         implicitWidth: Theme.control
-        implicitHeight: Theme.control
+        implicitHeight: control.small ? Theme.controlSm : Theme.control
         radius: Theme.radiusControl
         color: !control.enabled ? Theme.none
              : control.down ? Theme.press : control.hovered ? Theme.hover : Theme.none

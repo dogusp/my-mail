@@ -1,0 +1,682 @@
+//! The words of writing and sending (DESIGN §3.2, §3.8): how a draft is kept, what stops it, what the
+//! toasts and the outbox say. Names, addresses, subjects and file names are untrusted: a line composed
+//! here has no control characters and nothing that turns text around. Plain Rust, tested without Qt.
+
+use my_mail_core::writing::{
+    FailureReason, Field, FileFault, FileProgress, FileRow, Notice, OutboxMessage, OutboxState,
+    Question, RecipientEntry, SaveState, SendBlocker,
+};
+use my_mail_core::{Mailbox, Problem, ProblemReason, Recipient, SafeFileName};
+
+use super::message_text::{first_name, letters};
+use super::reading_text::{clean, reason, size};
+use super::when::Calendar;
+
+/// How much of a subject a sentence holds: "Re: Deploy window moved to…".
+const SHORT: usize = 30;
+
+/// How a mail is kept, in the bar of its window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Saved {
+    pub(crate) state: &'static str,
+    pub(crate) text: String,
+    pub(crate) short: String,
+}
+
+impl Saved {
+    fn new(state: &'static str, text: &str, short: &str) -> Self {
+        Self {
+            state,
+            text: text.to_owned(),
+            short: short.to_owned(),
+        }
+    }
+}
+
+pub(crate) fn saved(save: &SaveState, calendar: &Calendar) -> Saved {
+    match save {
+        SaveState::Nothing => Saved::default(),
+        SaveState::Saving => Saved::new("saving", "Saving…", "Saving…"),
+        SaveState::Saved { at, uploading } => {
+            let time = calendar.time(*at);
+            let more = match uploading {
+                0 => "also in Outlook on your phone".to_owned(),
+                1 => "1 file still uploading".to_owned(),
+                files => format!("{files} files still uploading"),
+            };
+            Saved::new(
+                "saved",
+                &format!("Draft saved {time} · {more}"),
+                &format!("Saved {time}"),
+            )
+        }
+        SaveState::Local { .. } => Saved::new(
+            "local",
+            "Saved on this computer · syncs when you're back online",
+            "Saved on this computer",
+        ),
+        SaveState::Warning(_) => Saved::new(
+            "warning",
+            "Couldn't save the draft online · kept on this computer",
+            "Kept on this computer",
+        ),
+        SaveState::Error(_) => Saved::new("error", "Couldn't save", "Couldn't save"),
+        SaveState::TooLong => Saved::new(
+            "error",
+            "Couldn't save · the text is too long for a message",
+            "The text is too long",
+        ),
+    }
+}
+
+/// The name a field goes by in QML.
+pub(crate) fn field_name(field: Field) -> &'static str {
+    match field {
+        Field::To => "to",
+        Field::Cc => "cc",
+        Field::Bcc => "bcc",
+    }
+}
+
+pub(crate) fn field(name: &str) -> Option<Field> {
+    match name {
+        "to" => Some(Field::To),
+        "cc" => Some(Field::Cc),
+        "bcc" => Some(Field::Bcc),
+        _ => None,
+    }
+}
+
+/// What stops the sending: at a field, or for the bar above the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Field(Field, String),
+    /// A file that has to go first; its number.
+    File(i64, String),
+    Said(String),
+}
+
+pub(crate) fn stop(
+    blocker: &SendBlocker,
+    entry: impl Fn(Field, usize) -> Option<String>,
+    files: &[FileRow],
+) -> Stop {
+    match blocker {
+        SendBlocker::NoRecipient => {
+            Stop::Field(Field::To, "Add at least one recipient.".to_owned())
+        }
+        SendBlocker::InvalidRecipient { field, index } => {
+            let text = entry(*field, *index).map_or_else(
+                || "Fix or remove what isn't a full address.".to_owned(),
+                |text| format!("Fix or remove “{}”. It isn't a full address.", clean(&text)),
+            );
+            Stop::Field(*field, text)
+        }
+        SendBlocker::TooManyRecipients { count } => Stop::Field(
+            Field::To,
+            format!("{count} people are too many for one message. Send it in parts."),
+        ),
+        SendBlocker::File { file } => {
+            let name = files
+                .iter()
+                .find(|row| row.id == *file)
+                .map_or("A file", |row| row.name.as_str());
+            Stop::File(
+                *file,
+                format!(
+                    "{} isn't in the message. Try it again, or send without it.",
+                    clean(name)
+                ),
+            )
+        }
+        SendBlocker::TooLong => Stop::Said(
+            "The text is too long for a message. Shorten it, or attach it as a file.".to_owned(),
+        ),
+        SendBlocker::NotKept(problem) => Stop::Said(format!(
+            "my-mail couldn't put this message in the Outbox. {}",
+            reason(problem.reason)
+        )),
+        _ => Stop::Said("This message can't be sent as it is.".to_owned()),
+    }
+}
+
+/// A question before the sending: its kind, its words and its button.
+pub(crate) fn question(question: Question) -> (&'static str, &'static str, &'static str) {
+    match question {
+        Question::Files => ("files", "Did you mean to attach a file?", "Attach…"),
+        Question::Subject => ("subject", "This message has no subject.", "Add a subject"),
+        Question::Both => (
+            "both",
+            "Did you mean to attach a file? The message has no subject either.",
+            "Attach…",
+        ),
+    }
+}
+
+/// "Reply only to Priya".
+pub(crate) fn only_to(sender: Option<&Recipient>) -> String {
+    match sender {
+        Some(sender) => format!("Reply only to {}", clean(first_name(&mailbox(sender)))),
+        None => "Reply only to the sender".to_owned(),
+    }
+}
+
+/// What is lost when a mail that can be kept nowhere is closed.
+pub(crate) fn lost(problem: &Problem) -> String {
+    match problem.reason {
+        ProblemReason::Storage | ProblemReason::Offline => {
+            "This computer can't store it and Microsoft can't be reached, so closing now loses the text."
+        }
+        _ => "It can be kept neither on this computer nor online, so closing now loses the text.",
+    }
+    .to_owned()
+}
+
+/// "On Tuesday 15 December 2026, 09:42, Tom Becker wrote:".
+pub(crate) fn quote_intro(
+    from: &str,
+    at: Option<my_mail_core::Timestamp>,
+    calendar: &Calendar,
+) -> String {
+    let from = clean(from);
+    match (at, from.is_empty()) {
+        (Some(at), false) => format!("On {}, {from} wrote:", calendar.full(at)),
+        (Some(at), true) => format!("On {}:", calendar.full(at)),
+        (None, false) => format!("{from} wrote:"),
+        (None, true) => String::new(),
+    }
+}
+
+// ----- Files -----
+
+/// A card of the tray.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Card {
+    pub(crate) name: String,
+    pub(crate) note: String,
+    pub(crate) short_note: String,
+    pub(crate) status: &'static str,
+    pub(crate) progress: f64,
+}
+
+/// How much of `total` is `done`, 0 to 1.
+#[allow(clippy::cast_precision_loss)] // a bar is a few hundred pixels long
+pub(crate) fn part(done: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    (done as f64 / total as f64).clamp(0.0, 1.0)
+}
+
+/// Whole percent, never 100 before it is done.
+pub(crate) fn percent(done: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(done) * 100 / u128::from(total))
+        .unwrap_or(99)
+        .min(99)
+}
+
+pub(crate) fn card(file: &FileRow) -> Card {
+    let whole = size(file.size);
+    let card = |status, progress, note: String, short_note: String| Card {
+        name: clean(file.name.as_str()),
+        note,
+        short_note,
+        status,
+        progress,
+    };
+    match &file.progress {
+        FileProgress::Ready => card("ready", 1.0, whole.clone(), whole),
+        FileProgress::Waiting => card(
+            "uploading",
+            0.0,
+            format!("{whole} · waiting to upload"),
+            "waiting to upload".to_owned(),
+        ),
+        FileProgress::Uploading { sent } => {
+            let done = format!("uploading, {}%", percent(*sent, file.size));
+            card(
+                "uploading",
+                part(*sent, file.size),
+                format!("{whole} · {done}"),
+                done,
+            )
+        }
+        FileProgress::Refused { limit } => {
+            let note = format!("{whole} · the limit is {}", size(*limit));
+            card("refused", 0.0, note.clone(), note)
+        }
+        FileProgress::Failed(fault) => {
+            let note = match fault {
+                FileFault::Unreadable => "Couldn't read this file.",
+                FileFault::DiskFull => "This computer has no room for it.",
+                FileFault::TooLarge => "Too large for this account.",
+                FileFault::Gone => "It isn't in the mailbox any more.",
+                FileFault::CutOff => "my-mail was closed before this was copied. Attach it again.",
+                FileFault::Refused => "Couldn't upload.",
+                _ => {
+                    tracing::warn!("a file failed for a reason that has no words");
+                    "Couldn't attach this file."
+                }
+            };
+            // Trying the same again changes nothing about its size.
+            let status = match fault {
+                FileFault::TooLarge => "refused",
+                _ => "failed",
+            };
+            card(status, 0.0, note.to_owned(), note.to_owned())
+        }
+    }
+}
+
+/// "photos.zip", or "3 files".
+fn files(names: &[SafeFileName]) -> String {
+    match names {
+        [] => "its files".to_owned(),
+        [one] => clean(one.as_str()),
+        several => format!("{} files", several.len()),
+    }
+}
+
+// ----- People -----
+
+/// A recipient as the list's own values, for initials and first names.
+pub(crate) fn mailbox(person: &Recipient) -> Mailbox {
+    Mailbox {
+        name: person.name().clone(),
+        address: person.address().into(),
+    }
+}
+
+/// "Sam Lee, 2 more" and the letters of the first.
+pub(crate) fn people(people: &[RecipientEntry]) -> (String, String) {
+    let Some(first) = people.first() else {
+        return ("(No recipients)".to_owned(), String::new());
+    };
+    let initials = first
+        .recipient()
+        .map_or_else(String::new, |person| letters(&mailbox(person)));
+    let label = clean(first.label());
+    match people.len() - 1 {
+        0 => (label, initials),
+        more => (format!("{label}, {more} more"), initials),
+    }
+}
+
+/// "to Sam Lee, Aiko Kimura, Mara Lindqvist · Today 09:51".
+pub(crate) fn sent_to(message: &OutboxMessage, calendar: &Calendar) -> String {
+    const NAMES: usize = 5;
+    let mut names: Vec<String> = message
+        .people
+        .iter()
+        .take(NAMES)
+        .map(|entry| clean(entry.label()))
+        .collect();
+    let more = message.people.len().saturating_sub(NAMES);
+    if more > 0 {
+        names.push(format!("{more} more"));
+    }
+    format!(
+        "to {} · {}",
+        names.join(", "),
+        calendar.moment(message.queued_at)
+    )
+}
+
+/// A person of a field as the entry's chip says it aloud.
+pub(crate) fn spoken_entry(entry: &RecipientEntry) -> String {
+    match entry {
+        RecipientEntry::Valid(person) if person.name().is_empty() => {
+            clean(person.address().as_str())
+        }
+        RecipientEntry::Valid(person) => {
+            format!(
+                "{}, {}",
+                clean(person.label()),
+                clean(person.address().as_str())
+            )
+        }
+        RecipientEntry::Invalid(invalid) => {
+            format!("{}. This isn't a valid address", clean(invalid.text()))
+        }
+    }
+}
+
+/// An entry as text again, to be edited.
+pub(crate) fn entry_text(entry: &RecipientEntry) -> String {
+    match entry {
+        RecipientEntry::Valid(person) => person.to_string(),
+        RecipientEntry::Invalid(invalid) => invalid.text().to_owned(),
+    }
+}
+
+/// What matched, as `start` and length, in the order of the text and apart.
+pub(crate) fn in_order(marks: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    let mut sorted = marks.to_vec();
+    sorted.sort_unstable();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(sorted.len());
+    for (start, length) in sorted {
+        let end = start + length;
+        match ranges.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => ranges.push(start..end),
+        }
+    }
+    ranges
+}
+
+// ----- Toasts -----
+
+/// "“Re: Deploy window moved to…”", or "your message" without a subject.
+pub(crate) fn named(subject: &str) -> String {
+    let subject = clean(subject);
+    if subject.is_empty() {
+        return "your message".to_owned();
+    }
+    if subject.chars().count() <= SHORT {
+        return format!("“{subject}”");
+    }
+    let cut: String = subject.chars().take(SHORT).collect();
+    let whole_words = cut
+        .rsplit_once(char::is_whitespace)
+        .map_or(&*cut, |(words, _)| words);
+    // One very long word is cut where it has to be.
+    let kept = if whole_words.chars().count() * 2 < SHORT {
+        &*cut
+    } else {
+        whole_words
+    };
+    format!("“{}…”", kept.trim_end())
+}
+
+/// Why a message was not sent, after "Couldn't send …: ".
+fn why(reason: FailureReason, account: &str) -> String {
+    match reason {
+        FailureReason::RecipientRefused => "one of its addresses was refused".to_owned(),
+        FailureReason::TooLarge => format!("it is too large for {account}"),
+        FailureReason::SendingNotAllowed => format!("{account} may not send mail now"),
+        FailureReason::FromRefused => format!("{account} may not send from this address"),
+        FailureReason::AttachmentFailed => "a file couldn't be uploaded".to_owned(),
+        FailureReason::Refused => "Microsoft refused it".to_owned(),
+        FailureReason::TriedTooOften => "Microsoft didn't take it after many tries".to_owned(),
+        FailureReason::SentElsewhere => "it was already sent from another device".to_owned(),
+        FailureReason::DeletedElsewhere => "it was deleted on another device".to_owned(),
+        _ => {
+            tracing::warn!("a message failed for a reason that has no words");
+            "something unexpected went wrong".to_owned()
+        }
+    }
+}
+
+/// What a toast says about a message on its way.
+pub(crate) fn notice(notice: &Notice, account: &str) -> String {
+    match notice {
+        Notice::Sending {
+            subject, left: 0, ..
+        } => format!("Sending {}", named(subject)),
+        Notice::Sending { subject, left, .. } => format!("Sending {} in {left} s", named(subject)),
+        Notice::WaitsForFiles { files: names, .. } => {
+            let are = if names.len() == 1 { "is" } else { "are" };
+            format!("Will send when {} {are} uploaded", files(names))
+        }
+        Notice::WaitsForConnection { .. } => "Will send when you're back online".to_owned(),
+        Notice::Sent { .. } => "Sent".to_owned(),
+        Notice::Failed {
+            subject, reason, ..
+        } => {
+            format!(
+                "Couldn't send {}: {}.",
+                named(subject),
+                why(*reason, account)
+            )
+        }
+        Notice::Unsure { subject, .. } => {
+            format!("my-mail isn't sure {} was sent.", named(subject))
+        }
+        Notice::AlreadySent { subject, .. } => {
+            format!(
+                "{} was already sent from another device.",
+                upper(&named(subject))
+            )
+        }
+        Notice::DeletedElsewhere { subject, .. } => format!(
+            "{} was deleted on another device, so it wasn't sent.",
+            upper(&named(subject))
+        ),
+        Notice::TooLate { .. } => "Too late to take it back: it is on its way.".to_owned(),
+        Notice::OtherNotDeleted { problem, .. } => format!(
+            "Couldn't delete the other version. {} Both are in Drafts.",
+            reason(problem.reason)
+        ),
+        Notice::ChangedElsewhere {
+            subject,
+            still_draft: false,
+            ..
+        } => format!(
+            "{} was sent or changed on another device. What is written here is a draft of its own now.",
+            upper(&named(subject))
+        ),
+        Notice::ChangedElsewhere { subject, .. } => format!(
+            "{} was changed on another device too. Both versions are in Drafts.",
+            upper(&named(subject))
+        ),
+        _ => String::new(),
+    }
+}
+
+fn upper(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+// ----- The outbox -----
+
+/// What another device did is a state of its own, however it is told: it never offers what a message that
+/// failed does.
+fn told_apart(state: &OutboxState) -> &OutboxState {
+    match state {
+        OutboxState::Failed {
+            reason: FailureReason::SentElsewhere,
+            ..
+        } => &OutboxState::AlreadySent,
+        OutboxState::Failed {
+            reason: FailureReason::DeletedElsewhere,
+            ..
+        } => &OutboxState::DeletedElsewhere,
+        state => state,
+    }
+}
+
+/// The icon and the words of a row's state.
+pub(crate) fn outbox_state(
+    state: &OutboxState,
+    account: &str,
+    calendar: &Calendar,
+) -> (&'static str, String) {
+    match told_apart(state) {
+        OutboxState::Unsure => ("unsure", "Not sure whether it was sent".to_owned()),
+        OutboxState::AlreadySent => ("unsure", "Already sent from another device".to_owned()),
+        OutboxState::DeletedElsewhere => {
+            ("unsure", "Deleted on another device, not sent".to_owned())
+        }
+        OutboxState::Failed { reason, .. } => {
+            let why = match reason {
+                FailureReason::TooLarge => format!("too large for {account}"),
+                reason => why(*reason, account),
+            };
+            ("failed", format!("Couldn't send: {why}"))
+        }
+        OutboxState::SignIn => ("sign-in", format!("{account} needs you to sign in again")),
+        OutboxState::Offline => ("offline", "Waiting for the connection".to_owned()),
+        OutboxState::Files { sent, total } => (
+            "files",
+            format!("Waiting for its files, {}%", percent(*sent, *total)),
+        ),
+        OutboxState::Held => ("waiting", "Goes in a moment".to_owned()),
+        OutboxState::Later { at } => ("waiting", format!("Tries again at {}", calendar.time(*at))),
+        OutboxState::Sending => ("waiting", "Sending…".to_owned()),
+        OutboxState::Checking => ("waiting", "Looking in Sent Items…".to_owned()),
+        OutboxState::Waiting => ("waiting", "Waiting to be sent".to_owned()),
+        _ => {
+            tracing::warn!("a state of the outbox that has no words");
+            ("waiting", "Not sent yet".to_owned())
+        }
+    }
+}
+
+/// What the card above the chosen message says, how far its files are, and what can be done: each with
+/// the words of its button.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Explained {
+    pub(crate) title: String,
+    pub(crate) text: String,
+    pub(crate) progress: f64,
+    pub(crate) actions: Vec<(&'static str, &'static str)>,
+}
+
+pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar) -> Explained {
+    let say = |title: &str, text: &str, actions: &[(&'static str, &'static str)]| Explained {
+        title: title.to_owned(),
+        text: text.to_owned(),
+        progress: -1.0,
+        actions: actions.to_vec(),
+    };
+    match told_apart(state) {
+        OutboxState::Unsure => say(
+            "my-mail isn't sure this was sent",
+            "The connection broke while Microsoft was taking it, and it isn't in Sent Items. If it did go \
+             out, sending it again delivers it twice.",
+            &[
+                ("look", "Look in Sent Items again"),
+                ("again", "Send again"),
+                ("sent", "It was sent, remove it"),
+            ],
+        ),
+        OutboxState::AlreadySent => say(
+            "Already sent from another device",
+            "It is in Sent Items, perhaps with another text. What is written here was not sent, so that \
+             nobody gets it twice.",
+            &[
+                ("sent", "It was sent, remove it"),
+                ("edit", "Edit as a new draft"),
+            ],
+        ),
+        OutboxState::DeletedElsewhere => say(
+            "Deleted on another device, not sent",
+            "It was deleted there while it waited here. Nobody has received it.",
+            &[("again", "Send anyway"), ("edit", "Edit and send")],
+        ),
+        OutboxState::Failed {
+            reason,
+            files: names,
+        } => say(
+            "Couldn't send this message",
+            &format!(
+                "{} Nobody has received it yet.{}",
+                failed(*reason, names, account),
+                advice(*reason)
+            ),
+            &[("edit", "Edit and send"), ("again", "Try again")],
+        ),
+        OutboxState::SignIn => say(
+            &format!("{account} needs you to sign in again"),
+            "This message goes by itself after that.",
+            &[("sign-in", "Sign in again")],
+        ),
+        OutboxState::Offline => say(
+            "Waiting for the connection",
+            "It goes by itself when you're back online, also after a restart.",
+            &[],
+        ),
+        OutboxState::Files { sent, total } => Explained {
+            progress: part(*sent, *total),
+            ..say(
+                "Waiting for its files",
+                &format!(
+                    "{} of {} are up. The message goes when that is done.",
+                    size(*sent),
+                    size(*total)
+                ),
+                &[("without-file", "Send without the files")],
+            )
+        },
+        OutboxState::Later { at } => say(
+            "Waiting to be sent",
+            &format!(
+                "Microsoft didn't take it yet. my-mail tries again at {}.",
+                calendar.time(*at)
+            ),
+            &[],
+        ),
+        OutboxState::Sending => say("Sending…", "It is on its way.", &[]),
+        OutboxState::Checking => say(
+            "Looking in Sent Items…",
+            "The connection broke while Microsoft was taking it. my-mail looks whether it went out.",
+            &[],
+        ),
+        OutboxState::Held => say(
+            "Goes in a moment",
+            "Until then it can be taken back: Edit makes it a draft again.",
+            &[],
+        ),
+        OutboxState::Waiting => say("Waiting to be sent", "It goes by itself.", &[]),
+        // `outbox_state` logs it.
+        _ => say("Not sent yet", "It is still in the Outbox.", &[]),
+    }
+}
+
+fn failed(reason: FailureReason, names: &[SafeFileName], account: &str) -> String {
+    match (reason, names) {
+        (FailureReason::AttachmentFailed, [_, ..]) => {
+            format!("{} couldn't be uploaded.", upper(&files(names)))
+        }
+        _ => format!("{}.", upper(&why(reason, account))),
+    }
+}
+
+fn advice(reason: FailureReason) -> &'static str {
+    match reason {
+        FailureReason::RecipientRefused => " Check the addresses.",
+        FailureReason::TooLarge => " Remove a file, or send it in two parts.",
+        FailureReason::AttachmentFailed => " Try again, or remove the file.",
+        FailureReason::FromRefused => " Choose another account.",
+        FailureReason::SendingNotAllowed => " Try again later, or from another account.",
+        _ => "",
+    }
+}
+
+/// "4 messages".
+pub(crate) fn count(messages: usize) -> String {
+    match messages {
+        1 => "1 message".to_owned(),
+        messages => format!("{messages} messages"),
+    }
+}
+
+/// "2 need you".
+pub(crate) fn need_you(needing: usize) -> String {
+    match needing {
+        1 => "1 needs you".to_owned(),
+        several => format!("{several} need you"),
+    }
+}
+
+/// "2 messages waiting to send · 2 need you", for the status bar.
+pub(crate) fn waiting(all: usize, needing: usize) -> String {
+    let by_itself = all.saturating_sub(needing);
+    let waits = (by_itself > 0).then(|| format!("{} waiting to send", count(by_itself)));
+    let needs = (needing > 0).then(|| need_you(needing));
+    waits
+        .into_iter()
+        .chain(needs)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+#[cfg(test)]
+#[path = "writing_text_tests.rs"]
+mod tests;

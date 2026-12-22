@@ -8,21 +8,31 @@
 //! - **No connection, a throttled mailbox and a sign-in that ran out are nobody's refusal.** The
 //!   work stays as it is and the engine waits, as for reading.
 //! - **A refusal is of one change of one message.** The others go on.
-//! - **Nothing is deleted for good on old knowledge.** The server is asked where the message is, and
-//!   whether the folder is empty, right before. Graph has no request that checks and deletes in one.
+//! - **Nothing is deleted for good on old knowledge.** Right before, the server is asked where the
+//!   message is and whether that folder still lies in Deleted Items or Junk Email, and whether a folder
+//!   is empty and still lies there. Each message is looked at and deleted by itself, so none waits for
+//!   the look at another; the thing itself is looked at last, straight before; and all of that has
+//!   [`CHECK_HOLDS`], or nothing is deleted and it is tried again later. The deletion then goes through
+//!   the folders it was just seen in, after a request that finds it there
+//!   ([`GraphClient::delete_message_forever`], which says what of that Microsoft does not promise). Without
+//!   that promise, what is left is the time between two requests that follow each other, and for a
+//!   folder above, or for mail that comes into the folder being deleted, there is no such request at all.
 //!
 //! [`MessageAction`]s that follow a failed one on the same message come back as
 //! [`ActionOutcome::Skipped`]. Here every action sets one thing the user asked for by itself, so a
 //! skipped one is asked about and then sent without the one before it. That could not be said of a
 //! copy followed by a delete, which is never sent from here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use jiff::tz::TimeZone;
 use my_mail_graph as graph;
 use my_mail_graph::{
-    AccessTokens, ActionOutcome, Destination, ErrorKind, GraphClient, GraphError, MessageAction,
+    AccessTokens, ActionOutcome, Destination, Erased, ErrorKind, GraphClient, GraphError,
+    MessageAction,
 };
 use my_mail_model::{
     CategoryColour, CategoryName, Classification, FailureReason, FlagStatus, FolderRole,
@@ -30,14 +40,22 @@ use my_mail_model::{
 };
 use my_mail_store::{
     Answer, CategoryResult, CategoryTask, CategoryWork, DeletionResult, DeletionWork, FolderResult,
-    FolderTask, FolderWork, MessageWork, RemoteCategory, Send, SenderResult, SenderWork, Sent,
+    FolderTask, FolderWork, MessageWork, RemoteCategory, SeenIn, Send, SenderResult, SenderWork,
+    Sent,
 };
+use tokio::time::Instant;
 
 use crate::page::StepError;
 use crate::{days, map};
 
 /// How many messages are asked for at once.
 const QUESTIONS_AT_ONCE: usize = 4;
+/// How long looking at one thing and deleting it for good may take, from the first question until the
+/// deletion is sent. A few requests on a slow connection, and no more: whoever takes the thing out
+/// meanwhile, on another device, may be too late.
+const CHECK_HOLDS: Duration = Duration::from_secs(5);
+/// How many folders are followed upwards: more than a mailbox can have one inside the other.
+const MAX_DEPTH: usize = 300;
 
 /// What a failed request means for the change it carried.
 #[derive(Debug)]
@@ -286,53 +304,167 @@ pub(crate) struct Deleted {
     pub(crate) stopped: Option<StepError>,
 }
 
-/// Deletes messages for good, those that are still where the user saw them.
+/// Whether a folder lies in another, at any depth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lies {
+    /// By this way: the folder, the one it is in, and so on up to the other.
+    Inside(Vec<graph::FolderId>),
+    Outside,
+    /// The server does not say.
+    Unclear,
+}
+
+/// Whether `folder` is `bin` or lies in it, as the server says now.
+async fn lies<T: AccessTokens>(
+    graph: &GraphClient<T>,
+    folder: &ServerId,
+    bin: &ServerId,
+) -> Result<Lies, StepError> {
+    let mut at = folder.clone();
+    let mut passed = HashSet::new();
+    let mut way = vec![folder_id(&at)?];
+    while at != *bin {
+        if passed.len() == MAX_DEPTH || !passed.insert(at.clone()) {
+            return Ok(Lies::Outside);
+        }
+        let parent = match graph.fetch_folder(&folder_id(&at)?).await {
+            Ok(Some(record)) => record.parent_id.as_ref().and_then(map::folder_id),
+            // Above the top of the tree, which is a folder too, there is none to be had. (Or it has
+            // just gone, and then nothing in it is left to delete.)
+            Ok(None) => None,
+            Err(error) => {
+                return match StepError::of_item(error) {
+                    StepError::Item(_) => Ok(Lies::Unclear),
+                    error => Err(error),
+                };
+            }
+        };
+        let Some(parent) = parent else {
+            return Ok(Lies::Outside);
+        };
+        way.push(folder_id(&parent)?);
+        at = parent;
+    }
+    Ok(Lies::Inside(way))
+}
+
+/// What a look at something that is to be deleted for good says.
+enum Seen<R> {
+    /// It is not to be deleted, or cannot be now; this is what came of it.
+    Settled(R),
+    /// It is where the user saw it, by this way.
+    There(Vec<graph::FolderId>),
+}
+
+/// Whether a message is still where the user saw it, and how it is now.
+async fn see_message<T: AccessTokens>(
+    graph: &GraphClient<T>,
+    work: &DeletionWork,
+) -> Result<(Seen<DeletionResult>, Option<Answer>), StepError> {
+    // The folders first: the message is looked at last, right before it goes.
+    let mut places = Vec::with_capacity(work.folders.len());
+    for SeenIn { folder, bin } in &work.folders {
+        let lies = match bin {
+            Some(bin) => lies(graph, folder, bin).await?,
+            None => Lies::Inside(vec![folder_id(folder)?]),
+        };
+        places.push((folder, lies));
+    }
+    let there = match look(graph, &work.server_id).await? {
+        Some(there @ Answer::There(..)) => there,
+        Some(Answer::Gone) => return Ok((Seen::Settled(DeletionResult::Gone), None)),
+        // The server fails to say where it is: not now.
+        None => return Ok((Seen::Settled(DeletionResult::Failing(None)), None)),
+    };
+    let place = match &there {
+        Answer::There(_, now_in) => places.into_iter().find(|(folder, _)| *folder == now_in),
+        Answer::Gone => None,
+    };
+    Ok(match place {
+        Some((_, Lies::Inside(way))) => (Seen::There(way), Some(there)),
+        Some((_, Lies::Unclear)) => {
+            let failing = DeletionResult::Failing(Some(there));
+            (Seen::Settled(failing), None)
+        }
+        Some((_, Lies::Outside)) | None => {
+            let elsewhere = DeletionResult::MovedElsewhere(there);
+            (Seen::Settled(elsewhere), None)
+        }
+    })
+}
+
+/// Deletes one message for good, if it is still where the user saw it.
+async fn delete_one<T: AccessTokens>(
+    graph: &GraphClient<T>,
+    work: &DeletionWork,
+) -> Result<DeletionResult, StepError> {
+    let latest = Instant::now() + CHECK_HOLDS;
+    let (way, there) = match see_message(graph, work).await? {
+        (Seen::There(way), there) => (way, there),
+        (Seen::Settled(result), _) => return Ok(result),
+    };
+    // Looking took too long for the answers to be trusted.
+    if Instant::now() > latest {
+        return Ok(DeletionResult::Failing(there));
+    }
+    let id = message_id(&work.server_id)?;
+    let error = match graph.delete_message_forever(&id, &way, latest).await {
+        Ok(Erased::Done) => return Ok(DeletionResult::Gone),
+        // Between the look and now it went somewhere else, or was deleted.
+        Ok(Erased::NotThere) => {
+            return Ok(match see_message(graph, work).await? {
+                (Seen::Settled(result), _) => result,
+                // It is there, and the server does not find it there: not now.
+                (Seen::There(_), there) => DeletionResult::Failing(there),
+            });
+        }
+        Err(error) => error,
+    };
+    match (verdict(error), there) {
+        (Verdict::Refused(reason, details), Some(there)) => {
+            Ok(DeletionResult::Refused(reason, details, there))
+        }
+        (Verdict::Refused(..) | Verdict::Failing, there) => Ok(DeletionResult::Failing(there)),
+        // It stays in the queue, and is looked for before it is tried again.
+        (Verdict::Trouble(error), _) => Err(error.into()),
+    }
+}
+
+/// Deletes messages for good, those that are still where the user saw them; each by itself.
 pub(crate) async fn delete<T: AccessTokens>(
     graph: &GraphClient<T>,
     work: Vec<DeletionWork>,
-) -> Result<Deleted, StepError> {
-    let mut done = Deleted::default();
-    let folders: HashMap<ServerId, Vec<ServerId>> = work
-        .into_iter()
-        .map(|one| (one.server_id, one.folders))
-        .collect();
-    let answers = ask(graph, folders.keys().cloned().collect()).await?;
-    let mut confirmed: BTreeMap<ServerId, Answer> = BTreeMap::new();
-    for (id, answer) in answers {
-        match answer {
-            Some(Answer::Gone) => done.results.push((id, DeletionResult::Gone)),
-            Some(there @ Answer::There(..)) => {
-                let Answer::There(_, folder) = &there else {
-                    continue;
-                };
-                if folders.get(&id).is_some_and(|may| may.contains(folder)) {
-                    confirmed.insert(id, there);
-                } else {
-                    done.results
-                        .push((id, DeletionResult::MovedElsewhere(there)));
+) -> Deleted {
+    // Once the connection, the mailbox or the sign-in is in trouble no other is begun. Those on their
+    // way are waited for: what became of them has to be kept.
+    let trouble = AtomicBool::new(false);
+    let outcomes: Vec<_> = futures_util::stream::iter(work)
+        .map(|one| {
+            let trouble = &trouble;
+            async move {
+                if trouble.load(Ordering::Relaxed) {
+                    return None;
                 }
+                let result = delete_one(graph, &one).await;
+                if result.is_err() {
+                    trouble.store(true, Ordering::Relaxed);
+                }
+                Some((one.server_id, result))
             }
-            // The server fails to say where it is: not now.
-            None => done.results.push((id, DeletionResult::Failing(None))),
+        })
+        .buffered(QUESTIONS_AT_ONCE)
+        .collect()
+        .await;
+    let mut done = Deleted::default();
+    for (id, result) in outcomes.into_iter().flatten() {
+        match result {
+            Ok(result) => done.results.push((id, result)),
+            Err(error) => {
+                done.stopped.get_or_insert(error);
+            }
         }
     }
-    let requests = confirmed
-        .keys()
-        .map(|id| Ok((message_id(id)?, MessageAction::DeleteForever)))
-        .collect::<Result<Vec<_>, StepError>>()?;
-    let report = graph.act(&requests).await;
-    done.stopped = report.stopped.map(StepError::Graph);
-    for ((id, there), outcome) in confirmed.into_iter().zip(report.outcomes) {
-        let result = match outcome_of(outcome, &mut done.stopped) {
-            Sent::Done => DeletionResult::Gone,
-            Sent::Refused(reason, details) => DeletionResult::Refused(reason, details, there),
-            Sent::Failing => DeletionResult::Failing(Some(there)),
-            // It stays in the queue, and is looked for before it is tried again.
-            Sent::Unknown => continue,
-        };
-        done.results.push((id, result));
-    }
-    Ok(done)
+    done
 }
 
 // ----- Folders -----
@@ -362,6 +494,9 @@ pub(crate) async fn send_folder<T: AccessTokens>(
             match graph.create_folder(parent.as_ref(), name.as_str()).await {
                 Err(GraphError::AlreadyExists(error)) => {
                     return Ok(FolderSent::Taken(Some(error.to_string())));
+                }
+                Ok(record) => {
+                    return Ok(FolderSent::Result(FolderResult::Made(remote(&record)?)));
                 }
                 answer => answer,
             }
@@ -394,25 +529,8 @@ pub(crate) async fn send_folder<T: AccessTokens>(
                 (None, None) => return now(graph, &id, remote).await,
             }
         }
-        FolderTask::DeleteForever { server_id } => {
-            let id = folder_id(server_id)?;
-            let there = match graph.fetch_folder(&id).await {
-                Ok(there) => there,
-                Err(error) => return folder_trouble(error),
-            };
-            let Some(there) = there else {
-                return Ok(FolderSent::Result(FolderResult::Gone));
-            };
-            if there.total_count > 0 || there.child_folder_count > 0 {
-                return Ok(FolderSent::Result(FolderResult::Refused(
-                    FailureReason::NotEmpty,
-                    None,
-                )));
-            }
-            return match graph.delete_folder_forever(&id).await {
-                Ok(()) => Ok(FolderSent::Result(FolderResult::Gone)),
-                Err(error) => folder_trouble(error),
-            };
+        FolderTask::DeleteForever { server_id, bin } => {
+            return delete_folder(graph, server_id, bin.as_ref(), remote).await;
         }
     };
     match answer {
@@ -427,6 +545,79 @@ pub(crate) async fn send_folder<T: AccessTokens>(
                 }
             }
             folder_trouble(error)
+        }
+        Err(error) => folder_trouble(error),
+    }
+}
+
+/// Whether a folder is empty and still in `bin`, by the folder it lies in and those above.
+async fn see_folder<T: AccessTokens>(
+    graph: &GraphClient<T>,
+    id: &graph::FolderId,
+    bin: Option<&ServerId>,
+    remote: impl Fn(&graph::FolderRecord) -> Result<RemoteFolder, StepError>,
+    latest: Instant,
+) -> Result<Seen<FolderSent>, StepError> {
+    let settled = |result| Ok(Seen::Settled(FolderSent::Result(result)));
+    // The folder it was in, and the way up from there.
+    let mut known: Option<(ServerId, Vec<graph::FolderId>)> = None;
+    loop {
+        let there = match graph.fetch_folder(id).await {
+            Ok(Some(there)) => there,
+            Ok(None) => return settled(FolderResult::Gone),
+            Err(error) => return Ok(Seen::Settled(folder_trouble(error)?)),
+        };
+        let parent = there.parent_id.as_ref().and_then(map::folder_id);
+        let (Some(parent), Some(bin)) = (parent, bin) else {
+            return settled(FolderResult::MovedElsewhere(remote(&there)?));
+        };
+        let looked_last = known.as_ref().is_some_and(|(was, _)| *was == parent);
+        if !looked_last {
+            match lies(graph, &parent, bin).await? {
+                Lies::Inside(way) => known = Some((parent, way)),
+                Lies::Outside => {
+                    return settled(FolderResult::MovedElsewhere(remote(&there)?));
+                }
+                Lies::Unclear => return settled(FolderResult::Failing),
+            }
+        }
+        if there.total_count > 0 || there.child_folder_count > 0 {
+            return settled(FolderResult::Refused(FailureReason::NotEmpty, None));
+        }
+        if Instant::now() > latest {
+            return settled(FolderResult::Failing);
+        }
+        // The way up was asked for after the folder: mail may have come in since, so once more. In
+        // Deleted Items itself there was nothing to ask.
+        if let Some((_, way)) = known.take_if(|(_, way)| looked_last || way.len() == 1) {
+            return Ok(Seen::There(way));
+        }
+    }
+}
+
+/// Deletes a folder for good, if it is empty and still in `bin`.
+async fn delete_folder<T: AccessTokens>(
+    graph: &GraphClient<T>,
+    server_id: &ServerId,
+    bin: Option<&ServerId>,
+    remote: impl Fn(&graph::FolderRecord) -> Result<RemoteFolder, StepError>,
+) -> Result<FolderSent, StepError> {
+    let id = folder_id(server_id)?;
+    let latest = Instant::now() + CHECK_HOLDS;
+    let way = match see_folder(graph, &id, bin, &remote, latest).await? {
+        Seen::There(way) => way,
+        Seen::Settled(sent) => return Ok(sent),
+    };
+    match graph.delete_folder_forever(&id, &way, latest).await {
+        Ok(Erased::Done) => Ok(FolderSent::Result(FolderResult::Gone)),
+        // Between the look and now it went somewhere else, or was deleted.
+        Ok(Erased::NotThere) => {
+            let latest = Instant::now() + CHECK_HOLDS;
+            Ok(match see_folder(graph, &id, bin, &remote, latest).await? {
+                Seen::Settled(sent) => sent,
+                // It is there, and the server does not find it there: not now.
+                Seen::There(_) => FolderSent::Result(FolderResult::Failing),
+            })
         }
         Err(error) => folder_trouble(error),
     }

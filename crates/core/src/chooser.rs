@@ -1,5 +1,6 @@
 //! The system's file chooser, through the freedesktop `FileChooser` portal
-//! (`org.freedesktop.portal.FileChooser`): where an attachment is saved. Inside Flatpak the portal
+//! (`org.freedesktop.portal.FileChooser`): where an attachment is saved, and which files are
+//! attached. Inside Flatpak the portal
 //! gives access to exactly what the user chose, and to nothing else.
 
 use std::collections::HashMap;
@@ -43,6 +44,11 @@ pub enum FileChoice {
     SaveAs(SafeFileName),
     /// A folder to save several files in.
     SaveIn,
+    /// Files to attach, any number of them.
+    Open {
+        /// Only pictures, for the text.
+        pictures: bool,
+    },
 }
 
 impl fmt::Debug for FileChoice {
@@ -51,6 +57,7 @@ impl fmt::Debug for FileChoice {
         f.write_str(match self {
             Self::SaveAs(_) => "SaveAs",
             Self::SaveIn => "SaveIn",
+            Self::Open { .. } => "Open",
         })
     }
 }
@@ -60,6 +67,8 @@ impl fmt::Debug for FileChoice {
 pub enum Chosen {
     /// The user chose this.
     Path(PathBuf),
+    /// The user chose these, to be attached; at least one.
+    Files(Vec<PathBuf>),
     /// The user chose nothing.
     Cancelled,
     /// There is no file chooser, or it failed.
@@ -71,6 +80,7 @@ impl fmt::Debug for Chosen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Path(_) => "Path",
+            Self::Files(_) => "Files",
             Self::Cancelled => "Cancelled",
             Self::Failed => "Failed",
         })
@@ -80,13 +90,20 @@ impl fmt::Debug for Chosen {
 /// Lets the user choose, and waits for it as long as it takes.
 pub(crate) async fn choose(bus: &Bus, choice: &FileChoice, window: &ParentWindow) -> Chosen {
     match ask(bus, choice, window).await {
-        Ok(results) => path_of(&results).map_or_else(
-            || {
+        Ok(results) => {
+            let mut paths = paths_of(&results);
+            let chosen = match choice {
+                FileChoice::Open { .. } if !paths.is_empty() => Some(Chosen::Files(paths)),
+                FileChoice::Open { .. } => None,
+                FileChoice::SaveAs(_) | FileChoice::SaveIn => {
+                    paths.drain(..).next().map(Chosen::Path)
+                }
+            };
+            chosen.unwrap_or_else(|| {
                 tracing::warn!("the file chooser named no file on this computer");
                 Chosen::Failed
-            },
-            Chosen::Path,
-        ),
+            })
+        }
         Err(BrowserError::Refused(1)) => Chosen::Cancelled,
         Err(error) => {
             tracing::warn!(reason = error.kind(), "the file chooser could not be used");
@@ -102,7 +119,11 @@ async fn ask(
 ) -> Result<HashMap<String, OwnedVariant>, BrowserError> {
     let asking = Asking::start(bus).await?;
     let portal = FileChooserProxy::new(&asking.connection).await?;
-    let mut options = HashMap::from([asking.token(), ("accept_label", Variant::from("Save"))]);
+    let accept = match choice {
+        FileChoice::Open { .. } => "Attach",
+        FileChoice::SaveAs(_) | FileChoice::SaveIn => "Save",
+    };
+    let mut options = HashMap::from([asking.token(), ("accept_label", Variant::from(accept))]);
     let handle = match choice {
         FileChoice::SaveAs(name) => {
             options.insert("current_name", Variant::from(name.as_str()));
@@ -116,14 +137,35 @@ async fn ask(
                 .open_file(window.as_str(), "Save all files in", options)
                 .await?
         }
+        FileChoice::Open { pictures } => {
+            options.insert("multiple", Variant::from(true));
+            let title = if *pictures {
+                // What every mail program shows (DESIGN §3.9).
+                let types: Vec<(u32, String)> = PICTURES.map(|kind| (1, kind.to_owned())).into();
+                let filters = vec![("Pictures".to_owned(), types)];
+                options.insert("filters", Variant::from(filters));
+                "Insert pictures"
+            } else {
+                "Attach files"
+            };
+            portal.open_file(window.as_str(), title, options).await?
+        }
     };
     asking.answer(handle).await
 }
 
-/// The first of the chosen `uris`, when it is a path on this computer.
-fn path_of(results: &HashMap<String, OwnedVariant>) -> Option<PathBuf> {
-    let uris: Vec<String> = results.get("uris")?.try_clone().ok()?.try_into().ok()?;
-    url::Url::parse(uris.first()?).ok()?.to_file_path().ok()
+/// The kinds of picture a text can show.
+const PICTURES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The chosen `uris` that are paths on this computer.
+fn paths_of(results: &HashMap<String, OwnedVariant>) -> Vec<PathBuf> {
+    let uris = results.get("uris").and_then(|uris| uris.try_clone().ok());
+    let uris: Vec<String> = uris
+        .and_then(|uris| uris.try_into().ok())
+        .unwrap_or_default();
+    uris.iter()
+        .filter_map(|uri| url::Url::parse(uri).ok()?.to_file_path().ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -256,6 +298,26 @@ mod tests {
             ),
             (plan(), (1, Vec::new()), Chosen::Cancelled),
             (plan(), (2, Vec::new()), Chosen::Failed),
+            (
+                FileChoice::Open { pictures: false },
+                (0, vec!["file:///home/someone/a%20b.txt", "file:///tmp/c"]),
+                Chosen::Files(vec!["/home/someone/a b.txt".into(), "/tmp/c".into()]),
+            ),
+            (
+                FileChoice::Open { pictures: true },
+                (0, vec!["file:///tmp/c.png", "https://example.com/x"]),
+                Chosen::Files(vec!["/tmp/c.png".into()]),
+            ),
+            (
+                FileChoice::Open { pictures: false },
+                (0, vec!["https://example.com/x"]),
+                Chosen::Failed,
+            ),
+            (
+                FileChoice::Open { pictures: false },
+                (1, Vec::new()),
+                Chosen::Cancelled,
+            ),
             // Nothing that can be written to.
             (plan(), (0, Vec::new()), Chosen::Failed),
             (plan(), (0, vec!["https://example.com/x"]), Chosen::Failed),
@@ -269,6 +331,7 @@ mod tests {
             let expected = match choice {
                 FileChoice::SaveAs(name) => ("save", window, Some(name.as_str().to_owned()), false),
                 FileChoice::SaveIn => ("open", window, None, true),
+                FileChoice::Open { .. } => ("open", window, None, false),
             };
             assert_eq!(*asked.lock().unwrap(), [expected]);
         }
@@ -319,6 +382,11 @@ mod tests {
     fn debug_names_no_file() {
         assert_eq!(format!("{:?}", plan()), "SaveAs");
         assert_eq!(format!("{:?}", FileChoice::SaveIn), "SaveIn");
+        assert_eq!(format!("{:?}", FileChoice::Open { pictures: true }), "Open");
         assert_eq!(format!("{:?}", Chosen::Path("/secret".into())), "Path");
+        assert_eq!(
+            format!("{:?}", Chosen::Files(vec!["/secret".into()])),
+            "Files"
+        );
     }
 }

@@ -44,8 +44,8 @@ use super::portal::BrowserError;
 use super::ports::{Browser, Records, Vault};
 use super::tokens::{Shared, TokenService};
 use super::view::{
-    AccountAction, AccountSummary, AccountsProblem, LocalProblem, ParentWindow, SignInFailure,
-    SignInState, SignInTarget, check_registration,
+    AccountAction, AccountSummary, AccountsProblem, LocalProblem, ParentWindow, RemovalFacts,
+    SignInFailure, SignInState, SignInTarget, check_registration,
 };
 use crate::event::EventSink;
 use crate::status::StatusCell;
@@ -481,6 +481,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Command::MoveAccount { account, position } => {
                 self.move_account(account, position).await;
             }
+            Command::DescribeRemoval { account } => self.describe_removal(account).await,
             Command::RemoveAccount { account } => self.remove(account).await,
             Command::UndoRemoveAccount { account } => self.undo_remove(account).await,
             Command::FinishRemovingAccount { account } => {
@@ -1001,6 +1002,22 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     return;
                 }
             }
+        }
+    }
+
+    /// What would be lost with an account. Every question is answered, so the interface never waits.
+    async fn describe_removal(&mut self, id: AccountId) {
+        let Some(account) = self.visible(id).map(|account| self.summary(account)) else {
+            self.events.emit(Event::Accounts(self.summaries()));
+            return;
+        };
+        match self.records.not_on_server(id).await {
+            Ok(there) => self.events.emit(Event::Removal(RemovalFacts {
+                account,
+                changes: there.changes,
+                unsent: there.unsent,
+            })),
+            Err(error) => self.problem(AccountAction::Remove, id, &error).await,
         }
     }
 

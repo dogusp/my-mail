@@ -5,12 +5,19 @@
 //! messages ([`Deletion`]), and only those are deleted, however many come in before the answer; one that was
 //! moved since the question stays; and one that was taken out of Deleted Items elsewhere (on a
 //! telephone, while this computer was offline) comes back here instead of being destroyed there.
+//!
+//! **A folder can be taken out too**, with everything in it, and then the messages are still in the
+//! folder the user saw them in. So whatever lay under Deleted Items or Junk Email (its *bin*) when the
+//! user was asked has to lie there still: here when the answer comes and on "Try again", and on the
+//! server right before it is deleted.
 
-use my_mail_model::{FailureReason, FolderName, MessageId, Timestamp};
+use std::collections::{BTreeMap, BTreeSet};
+
+use my_mail_model::{FailureReason, FolderId, FolderName, MessageId, ServerId, Timestamp};
 use rusqlite::params;
 
 use super::value::Value;
-use super::{Touched, overlay, steps};
+use super::{Touched, organise, overlay, steps};
 use crate::StoreError;
 use crate::db::Db;
 
@@ -18,19 +25,104 @@ use crate::db::Db;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Deletion {
     /// Each message, and the folder it was shown in.
-    pub(crate) messages: Vec<(i64, i64)>,
+    messages: Vec<(i64, i64)>,
     /// The folders, those inside others first.
-    pub(crate) folders: Vec<i64>,
+    folders: Vec<i64>,
+    /// The bin each of these folders lay under; those under none are left out.
+    bins: BTreeMap<i64, i64>,
     /// The name of the folder it is about.
     pub(crate) folder: Option<FolderName>,
     pub(crate) whole_folder: bool,
 }
 
 impl Deletion {
+    /// `messages` (each with the folder it is shown in) and `folders`, as they lie now.
+    pub(crate) fn of(
+        db: Db<'_>,
+        messages: Vec<(i64, i64)>,
+        folders: Vec<i64>,
+    ) -> Result<Self, StoreError> {
+        let shown_in = messages.iter().map(|(_, folder)| *folder);
+        let all: BTreeSet<i64> = shown_in.chain(folders.iter().copied()).collect();
+        let mut bins = BTreeMap::new();
+        for folder in all {
+            if let Some(bin) = organise::bin(db, folder)? {
+                bins.insert(folder, bin);
+            }
+        }
+        Ok(Self {
+            messages,
+            folders,
+            bins,
+            folder: None,
+            whole_folder: false,
+        })
+    }
+
+    /// About the folder `name`: emptied, or the `whole` of it deleted.
+    pub(crate) fn about(mut self, name: FolderName, whole: bool) -> Self {
+        self.folder = Some(name);
+        self.whole_folder = whole;
+        self
+    }
+
+    /// Our id of the message, when it is only one.
+    pub(crate) fn only(&self) -> Option<i64> {
+        match self.messages.as_slice() {
+            [(id, _)] => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The folders that have left their bin since the question.
+    fn left(&self, db: Db<'_>) -> Result<BTreeSet<i64>, StoreError> {
+        let mut left = BTreeSet::new();
+        for (&folder, &bin) in &self.bins {
+            if organise::bin(db, folder)? != Some(bin) {
+                left.insert(folder);
+            }
+        }
+        Ok(left)
+    }
+
+    /// The messages that are still here, but not where the user saw them when they were asked: moved
+    /// since, or with a folder that left its bin.
+    pub(crate) fn moved(&self, db: Db<'_>) -> Result<Vec<i64>, StoreError> {
+        let left = self.left(db)?;
+        let mut moved = Vec::new();
+        for (id, shown_in) in &self.messages {
+            let now_in: Option<i64> = db.first(
+                "SELECT folder_id FROM messages WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            if now_in.is_some_and(|now_in| now_in != *shown_in || left.contains(shown_in)) {
+                moved.push(*id);
+            }
+        }
+        Ok(moved)
+    }
+
     /// How many messages it is.
     #[must_use]
     pub fn messages(&self) -> u32 {
         u32::try_from(self.messages.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Each message, the folder the user saw it in, and the Deleted Items or Junk Email that lay in.
+    pub fn seen(&self) -> impl Iterator<Item = (MessageId, FolderId, Option<FolderId>)> {
+        self.messages.iter().filter_map(|(id, folder)| {
+            let bin = self.bins.get(folder).copied().and_then(FolderId::from_raw);
+            Some((MessageId::from_raw(*id)?, FolderId::from_raw(*folder)?, bin))
+        })
+    }
+
+    /// The folders that go too, and the Deleted Items or Junk Email each lay in.
+    pub fn folders(&self) -> impl Iterator<Item = (FolderId, Option<FolderId>)> {
+        self.folders.iter().filter_map(|folder| {
+            let bin = self.bins.get(folder).copied().and_then(FolderId::from_raw);
+            Some((FolderId::from_raw(*folder)?, bin))
+        })
     }
 
     /// Whether there is nothing to delete.
@@ -105,25 +197,32 @@ pub(crate) fn end(
     Ok(())
 }
 
-/// Deletes what `deletion` names, for step `step`: every message that is still shown where it was.
-/// Answers how many.
+/// Deletes what `deletion` names, for step `step`: every message that is still shown where it was, and
+/// every folder, but none in a folder that has left its bin; the step says so then. Answers how many
+/// messages, and whether anything at all.
 pub(crate) fn delete(
     db: Db<'_>,
     deletion: &Deletion,
     step: i64,
     touched: &mut Touched,
-) -> Result<u32, StoreError> {
+) -> Result<(u32, bool), StoreError> {
     db.connection
         .execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS deleting (id INTEGER PRIMARY KEY, shown_in INTEGER) \
-             STRICT; DELETE FROM deleting;",
+            "CREATE TEMP TABLE IF NOT EXISTS deleting (id INTEGER PRIMARY KEY, shown_in INTEGER, \
+             bin INTEGER) STRICT; DELETE FROM deleting;",
         )
         .map_err(|error| StoreError::from_sqlite(db.path, error))?;
+    let left = deletion.left(db)?;
+    if !left.is_empty() {
+        steps::fail(db, step, FailureReason::MovedElsewhere, None)?;
+    }
     for (id, shown_in) in &deletion.messages {
-        db.run(
-            "INSERT OR IGNORE INTO deleting (id, shown_in) VALUES (?1, ?2)",
-            [id, shown_in],
-        )?;
+        if !left.contains(shown_in) {
+            db.run(
+                "INSERT OR IGNORE INTO deleting (id, shown_in, bin) VALUES (?1, ?2, ?3)",
+                params![id, shown_in, deletion.bins.get(shown_in)],
+            )?;
+        }
     }
     // What was moved away since the question is not what the user said yes to.
     db.run(
@@ -137,23 +236,39 @@ pub(crate) fn delete(
         |row| row.get::<_, String>(0),
     )?;
     db.run(
-        "INSERT INTO step_changes (step_id, message_id, field, account_id, server_id, was, became) \
-         SELECT ?1, m.id, ?2, m.account_id, m.server_id, ?3, ?3 \
+        "INSERT INTO step_changes (step_id, message_id, field, account_id, server_id, was, became, \
+         seen_in, seen_bin) \
+         SELECT ?1, m.id, ?2, m.account_id, m.server_id, ?3, ?3, d.shown_in, d.bin \
          FROM deleting AS d JOIN messages AS m ON m.id = d.id WHERE true \
-         ON CONFLICT (step_id, message_id, field) DO UPDATE SET became = excluded.became",
+         ON CONFLICT (step_id, message_id, field) DO UPDATE SET became = excluded.became, \
+         seen_in = excluded.seen_in, seen_bin = excluded.seen_bin",
         params![step, Value::Gone.field().column(), Value::Gone.write()],
     )?;
+    // Where the server had it counts too, when the user's own move away from there was never sent.
+    // Once it was, a message that is there may have been put back by somebody: nobody can say.
     db.run(
         &format!(
-            "INSERT INTO message_deletions (account_id, server_id, was_in, shown_in, step_id) \
-             SELECT m.account_id, m.server_id, {}, d.shown_in, ?1 \
+            "INSERT INTO message_deletions (account_id, server_id, was_in, shown_in, bin, step_id) \
+             SELECT m.account_id, m.server_id, CASE WHEN EXISTS (SELECT 1 FROM message_shadows AS u \
+             WHERE u.message_id = m.id AND u.unsure = 1) THEN NULL ELSE {} END, d.shown_in, d.bin, ?1 \
              FROM deleting AS d JOIN messages AS m ON m.id = d.id WHERE true \
              ON CONFLICT DO UPDATE SET was_in = excluded.was_in, shown_in = excluded.shown_in, \
-             step_id = excluded.step_id, tries = 0, retry_at = NULL",
+             bin = excluded.bin, was_bin = NULL, step_id = excluded.step_id, tries = 0, retry_at = NULL",
             overlay::SERVER_FOLDER
         ),
         [step],
     )?;
+    let were_in = db.all(
+        "SELECT DISTINCT was_in FROM message_deletions WHERE step_id = ?1 AND was_in IS NOT NULL",
+        [step],
+        |row| row.get::<_, i64>(0),
+    )?;
+    for folder in were_in {
+        db.run(
+            "UPDATE message_deletions SET was_bin = ?3 WHERE step_id = ?1 AND was_in = ?2",
+            params![step, folder, organise::bin(db, folder)?],
+        )?;
+    }
     db.run(
         "DELETE FROM snoozes WHERE (account_id, server_id) IN (SELECT m.account_id, m.server_id \
          FROM deleting AS d JOIN messages AS m ON m.id = d.id)",
@@ -168,23 +283,52 @@ pub(crate) fn delete(
     touched
         .removed
         .extend(gone.into_iter().filter_map(MessageId::from_raw));
+    let mut any = deleted > 0;
     for folder in &deletion.folders {
-        super::organise::delete_folder_forever(db, *folder, step, touched)?;
+        if !left.contains(folder) {
+            let bin = deletion.bins.get(folder).copied();
+            organise::delete_folder_forever(db, *folder, bin, step, touched)?;
+            any = true;
+        }
     }
     for account in accounts {
         touched.account(&account);
     }
-    Ok(deleted)
+    Ok((deleted, any))
+}
+
+/// The messages waiting to be deleted from `folders` are not to be deleted any more, wherever the
+/// server has them; the next look at each brings it back.
+pub(crate) fn call_off(db: Db<'_>, folders: &[i64]) -> Result<(), StoreError> {
+    for folder in folders {
+        db.run(
+            "UPDATE message_deletions SET was_in = NULL, was_bin = NULL, bin = 0 \
+             WHERE was_in = ?1 OR shown_in = ?1",
+            [folder],
+        )?;
+    }
+    Ok(())
+}
+
+/// A folder a message may be in to be deleted for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenIn {
+    /// The server's id of it.
+    pub folder: ServerId,
+    /// The Deleted Items or Junk Email it lay in when the user was asked (or is). It has to lie there
+    /// still, at any depth; ask the server right before. `None`: it lay in neither, and may be
+    /// anywhere.
+    pub bin: Option<ServerId>,
 }
 
 /// A message to be deleted for good on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletionWork {
     /// The server's id of it.
-    pub server_id: my_mail_model::ServerId,
+    pub server_id: ServerId,
     /// The folders it may be in for that: where the server had it and where the user saw it. In any other
     /// it was taken out, and is not to be deleted.
-    pub folders: Vec<my_mail_model::ServerId>,
+    pub folders: Vec<SeenIn>,
 }
 
 /// The deletions of `account` that can be sent now, at most `limit`.
@@ -194,32 +338,61 @@ pub(crate) fn work(
     now: Timestamp,
     limit: i64,
 ) -> Result<Vec<DeletionWork>, StoreError> {
+    // A folder the user moved has to be moved on the server first: before that, it lies elsewhere
+    // than the user saw it.
+    let mut moving = Vec::new();
+    for folder in db.all(
+        "SELECT shown_in FROM message_deletions WHERE account_id = ?1 AND bin IS NOT NULL \
+         UNION SELECT was_in FROM message_deletions WHERE account_id = ?1 AND was_bin IS NOT NULL",
+        [account],
+        |row| row.get::<_, i64>(0),
+    )? {
+        if organise::is_moving(db, folder)? {
+            moving.push(folder.to_string());
+        }
+    }
+    let moving = moving.join(", ");
     let rows = db.all(
-        "SELECT server_id, was_in, shown_in FROM message_deletions \
-         WHERE account_id = ?1 AND (retry_at IS NULL OR retry_at <= ?2) \
-         ORDER BY step_id, server_id LIMIT ?3",
+        &format!(
+            "SELECT server_id, was_in, was_bin, shown_in, bin FROM message_deletions \
+             WHERE account_id = ?1 AND (retry_at IS NULL OR retry_at <= ?2) \
+             AND shown_in NOT IN ({moving}) AND coalesce(was_in, 0) NOT IN ({moving}) \
+             ORDER BY step_id, server_id LIMIT ?3"
+        ),
         params![account, now.unix_millis(), limit],
         |row| {
+            let was_in: Option<i64> = row.get(1)?;
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, i64>(2)?,
+                was_in.zip(Some(row.get::<_, Option<i64>>(2)?)),
+                (row.get::<_, i64>(3)?, row.get::<_, Option<i64>>(4)?),
             ))
         },
     )?;
+    let on_server = |id: i64| -> Result<Option<ServerId>, StoreError> {
+        let id: Option<String> =
+            db.first("SELECT server_id FROM folders WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })?;
+        Ok(id.and_then(|id| id.parse().ok()))
+    };
     let mut work = Vec::with_capacity(rows.len());
     for (server_id, was_in, shown_in) in rows {
         let mut folders = Vec::new();
-        for folder in was_in.into_iter().chain([shown_in]) {
-            let id: Option<String> = db.first(
-                "SELECT server_id FROM folders WHERE id = ?1",
-                [folder],
-                |row| row.get(0),
-            )?;
-            if let Some(id) = id.and_then(|id| id.parse().ok())
-                && !folders.contains(&id)
-            {
-                folders.push(id);
+        for (folder, bin) in [shown_in].into_iter().chain(was_in) {
+            let Some(folder) = on_server(folder)? else {
+                continue;
+            };
+            let bin = match bin {
+                Some(bin) => match on_server(bin)? {
+                    Some(bin) => Some(bin),
+                    // Its bin is no more, so it cannot lie in it.
+                    None => continue,
+                },
+                None => None,
+            };
+            if folders.iter().all(|one: &SeenIn| one.folder != folder) {
+                folders.push(SeenIn { folder, bin });
             }
         }
         work.push(DeletionWork {

@@ -9,22 +9,29 @@ mod bridge;
 mod cli;
 mod compositing;
 mod context;
+mod decorations;
 mod dispatch;
+mod raise;
+mod web_engine;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::Command;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
-use my_mail_core::{AccountsConfig, AppearanceSource, Core, CoreConfig, CoreError};
+use my_mail_core::{AccountsConfig, AppConfig, AppearanceSource, Core, CoreConfig, CoreError};
 
+use crate::bridge::crash::ffi as crash;
 use crate::bridge::engine_policy::ffi as engine_policy;
+use crate::bridge::mail_engine::ffi as mail_engine;
 use crate::cli::{Invocation, Options};
 use crate::context::AppContext;
 use crate::dispatch::Dispatcher;
+pub use crate::web_engine::WEB_ENGINE_ENVIRONMENT;
 
 /// The window the application opens.
 const MAIN_QML: &str = "qrc:/qt/qml/MyMail/qml/Main.qml";
@@ -51,6 +58,8 @@ pub const PLATFORM_THEME_VAR: &str = "QT_QPA_PLATFORMTHEME";
 pub struct LaunchEnvironment {
     /// The user's `QT_QPA_PLATFORMTHEME`, or `None` when it was not set.
     pub platform_theme: Option<OsString>,
+    /// The user's values of [`WEB_ENGINE_ENVIRONMENT`], in its order.
+    pub web_engine: [Option<OsString>; WEB_ENGINE_ENVIRONMENT.len()],
 }
 
 impl LaunchEnvironment {
@@ -59,15 +68,22 @@ impl LaunchEnvironment {
     pub fn capture() -> Self {
         Self {
             platform_theme: std::env::var_os(PLATFORM_THEME_VAR),
+            web_engine: WEB_ENGINE_ENVIRONMENT.map(|(name, _)| std::env::var_os(name)),
         }
     }
 
     /// Gives `command` the user's values back in place of the application's own.
     pub fn restore_for(&self, command: &mut Command) {
-        match &self.platform_theme {
-            Some(value) => command.env(PLATFORM_THEME_VAR, value),
-            None => command.env_remove(PLATFORM_THEME_VAR),
-        };
+        let web_engine = WEB_ENGINE_ENVIRONMENT.iter().map(|(name, _)| *name);
+        let theirs = web_engine
+            .zip(&self.web_engine)
+            .chain([(PLATFORM_THEME_VAR, &self.platform_theme)]);
+        for (name, value) in theirs {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
     }
 }
 
@@ -116,6 +132,11 @@ pub fn run(launch: &LaunchEnvironment) -> ExitCode {
         Ok(Invocation::Run(options)) => match run_app(&options) {
             Ok(()) => {
                 tracing::info!("closed cleanly");
+                ExitCode::SUCCESS
+            }
+            // The other one shows its window, and what my-mail was started for.
+            Err(RunError::CoreStart(CoreError::HandedOver)) => {
+                tracing::info!("my-mail is running already");
                 ExitCode::SUCCESS
             }
             Err(error) => {
@@ -198,15 +219,27 @@ fn print(text: &str) -> ExitCode {
 }
 
 fn run_app(options: &Options) -> Result<(), RunError> {
+    let application = AppConfig::system().started_with(options.link.clone(), activation());
+    let crash_file = application
+        .state_directory
+        .as_deref()
+        .map(my_mail_core::crash_file);
     let config = CoreConfig {
+        application,
         handle_signals: true,
-        theme: Some(options.theme),
+        theme: options.theme,
         appearance: AppearanceSource::SessionBus,
         accounts: Some(accounts_config()?),
         settings: my_mail_core::default_settings_directory(),
         ..CoreConfig::default()
     };
     let (core, events) = Core::start(config).map_err(RunError::CoreStart)?;
+    // Only now: another my-mail that runs already has its own file.
+    if let Some(file) = crash_file
+        && !crash::note_crashes_in(file.as_os_str().as_bytes())
+    {
+        tracing::warn!("a crash of this run could not be noted");
+    }
 
     let dispatcher = Arc::new(Dispatcher::default());
     let pump =
@@ -215,6 +248,8 @@ fn run_app(options: &Options) -> Result<(), RunError> {
         commands: core.commands(),
         dispatcher,
         appearance: core.appearance(),
+        settings: core.settings(),
+        by_link: options.link.is_some(),
     })
     .map_err(|_| RunError::ContextInstalled)?;
 
@@ -229,6 +264,14 @@ fn run_app(options: &Options) -> Result<(), RunError> {
     qt_result?;
     shutdown.map_err(RunError::CoreShutdown)?;
     pumped.map_err(|_| RunError::EventThreadPanicked)
+}
+
+/// The token whoever started my-mail gave it, to put a window in front: Wayland's, or X11's.
+fn activation() -> Option<String> {
+    ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|token| !token.is_empty())
 }
 
 /// Where the accounts live: the user's data directory, keyring and browser, and Microsoft's
@@ -282,6 +325,8 @@ fn run_qt() -> Result<(), RunError> {
     // internals we use (popups' overlay), never a desktop's style.
     QQuickStyle::set_style(&QString::from("Basic"));
 
+    // Before the application object, which Qt wants told.
+    mail_engine::prepare_mail_engine();
     let mut app = QGuiApplication::new();
     let mut engine = QQmlApplicationEngine::new();
     let (Some(mut app_ref), Some(mut engine_ref)) = (app.as_mut(), engine.as_mut()) else {
@@ -316,6 +361,7 @@ fn run_qt() -> Result<(), RunError> {
 
     let code = app_ref.exec();
     drop(engine);
+    mail_engine::close_mail_engine();
     drop(app);
     if code == 0 {
         Ok(())
@@ -331,6 +377,7 @@ pub mod test_support {
     use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QString, QUrl};
 
     use crate::bridge::engine_policy::ffi as engine_policy;
+    use crate::bridge::mail_engine::ffi as mail_engine;
 
     /// What a QML file run by [`run_secured_qml`] left behind.
     #[derive(Debug)]
@@ -343,11 +390,95 @@ pub mod test_support {
         pub allowed_import_paths: Vec<String>,
     }
 
+    /// A message for [`run_mail_views`].
+    #[cfg(feature = "test-endpoints")]
+    #[derive(Debug, Clone, Default)]
+    pub struct TestMessage {
+        /// Its HTML as it came.
+        pub html: String,
+        /// Shown as it came, without the sanitiser.
+        pub raw: bool,
+        /// Whether its remote pictures are allowed.
+        pub remote_pictures: bool,
+        /// Its inline pictures by Content-ID.
+        pub parts: Vec<(String, Vec<u8>)>,
+    }
+
+    /// [`run_secured_qml`] with messages for its `MailBodyView`s. In `qml`, `@PAGES@` becomes the
+    /// list of their names; remote pictures are fetched with `fetcher`, and `dark` is the theme.
+    #[cfg(feature = "test-endpoints")]
+    #[must_use]
+    pub fn run_mail_views(
+        qml: &str,
+        url: &str,
+        messages: Vec<TestMessage>,
+        fetcher: my_mail_pictures::Fetcher,
+        dark: bool,
+    ) -> Option<SecuredRun> {
+        use my_mail_core::{Core, CoreConfig, ThemePreference};
+        use my_mail_pictures::Picture;
+        use my_mail_sanitize::{Policy, RemoteContent, sanitize};
+
+        use crate::bridge::mail_page::{Page, PublishedPage, publish};
+        use crate::context::{self, AppContext};
+
+        let theme = if dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        let config = CoreConfig {
+            theme: Some(theme),
+            ..CoreConfig::default()
+        };
+        let (core, _events) = Core::start(config).ok()?;
+        let installed = context::install(AppContext {
+            commands: core.commands(),
+            dispatcher: std::sync::Arc::default(),
+            appearance: core.appearance(),
+            settings: core.settings(),
+            by_link: false,
+        });
+        if installed.is_err() || !crate::bridge::mail_engine::fetch_with(fetcher) {
+            return None;
+        }
+        let published: Vec<_> = messages
+            .into_iter()
+            .map(|message| {
+                let remote = if message.remote_pictures {
+                    RemoteContent::Allow
+                } else {
+                    RemoteContent::Block
+                };
+                let parts = message
+                    .parts
+                    .into_iter()
+                    .filter_map(|(id, bytes)| Some((id, Picture::read(bytes).ok()?)))
+                    .collect();
+                publish(if message.raw {
+                    Page::raw(message.html, remote, parts)
+                } else {
+                    let policy = Policy {
+                        remote_content: remote,
+                        ..Policy::default()
+                    };
+                    Page::new(sanitize(&message.html, &policy), remote, parts)
+                })
+            })
+            .collect();
+        let names: Vec<_> = published.iter().map(PublishedPage::name).collect();
+        let run = run_secured_qml(&qml.replace("@PAGES@", &format!("{names:?}")), url);
+        drop(published);
+        core.shutdown().ok()?;
+        run
+    }
+
     /// Runs `qml` (the text of a QML file, given the address `url`) in an engine secured exactly
     /// as the application's, until the QML calls `Qt.exit`. Call it on the main thread, once per
     /// process.
     #[must_use]
     pub fn run_secured_qml(qml: &str, url: &str) -> Option<SecuredRun> {
+        mail_engine::prepare_mail_engine();
         let mut app = QGuiApplication::new();
         let mut engine = QQmlApplicationEngine::new();
         let mut app_ref = app.as_mut()?;
@@ -370,6 +501,7 @@ pub mod test_support {
             .load_data(&QByteArray::from(qml), &QUrl::from(url));
         let exit_code = app_ref.exec();
         drop(engine);
+        mail_engine::close_mail_engine();
         drop(app);
         Some(SecuredRun {
             exit_code,
@@ -414,6 +546,7 @@ mod tests {
     fn a_child_gets_the_users_platform_theme_back() {
         let launch = LaunchEnvironment {
             platform_theme: Some(OsString::from("kde")),
+            ..LaunchEnvironment::default()
         };
         let mut command = Command::new("true");
         launch.restore_for(&mut command);
@@ -426,6 +559,19 @@ mod tests {
         let mut command = Command::new("true");
         launch.restore_for(&mut command);
         assert_eq!(platform_theme(&command), Variable::Removed, "not inherited");
+    }
+
+    #[test]
+    fn a_child_gets_the_users_own_switches_for_the_web_engine() {
+        let mut launch = LaunchEnvironment::default();
+        launch.web_engine[0] = Some(OsString::from("--theirs"));
+        let mut command = Command::new("true");
+        launch.restore_for(&mut command);
+        for (index, (name, _)) in super::WEB_ENGINE_ENVIRONMENT.iter().enumerate() {
+            let value = command.get_envs().find(|(set, _)| set == name);
+            let theirs = (index == 0).then(|| OsStr::new("--theirs"));
+            assert_eq!(value, Some((OsStr::new(name), theirs)));
+        }
     }
 
     #[test]
@@ -501,6 +647,7 @@ mod tests {
     fn the_restored_value_reaches_the_child() {
         let launch = LaunchEnvironment {
             platform_theme: Some(OsString::from("gtk3")),
+            ..LaunchEnvironment::default()
         };
         let mut command = Command::new("sh");
         command

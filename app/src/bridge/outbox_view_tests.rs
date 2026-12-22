@@ -1,0 +1,223 @@
+use my_mail_core::writing::{FailureReason, OutboxState, RecipientList};
+use my_mail_core::{AccountKind, AccountSummary, Timestamp};
+
+use super::super::mail_data::tests::account;
+use super::super::when::tests::calendar;
+use super::*;
+
+const NOW: i64 = 1_797_325_200_000;
+
+fn draft(id: i64) -> DraftId {
+    DraftId::from_raw(id).expect("a draft's id")
+}
+
+struct Bench {
+    view: OutboxView,
+    work: AccountSummary,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        let mut view = OutboxView::default();
+        view.apply(&Event::Accounts(vec![work.clone()]));
+        Self { view, work }
+    }
+
+    fn message(&self, id: i64, state: OutboxState) -> OutboxMessage {
+        let mut people = RecipientList::new();
+        people.add_text("Sam Lee <sam@example.com>, aiko@example.com");
+        OutboxMessage {
+            draft: draft(id),
+            account: self.work.id,
+            people: people.entries().to_vec(),
+            subject: format!("Mail {id}"),
+            queued_at: Timestamp::from_unix_millis(NOW),
+            state,
+        }
+    }
+
+    fn show(&mut self, messages: Vec<OutboxMessage>) -> Vec<Effect> {
+        self.view
+            .apply(&Event::Writing(WritingEvent::Outbox(messages)));
+        self.view.take_effects()
+    }
+}
+
+fn unsure() -> OutboxState {
+    OutboxState::Unsure
+}
+
+#[test]
+fn rows_say_who_what_and_why() {
+    let mut bench = Bench::new();
+    let failed = OutboxState::Failed {
+        reason: FailureReason::TooLarge,
+        files: Vec::new(),
+    };
+    let messages = vec![
+        bench.message(1, unsure()),
+        bench.message(2, failed),
+        bench.message(3, OutboxState::Offline),
+    ];
+    assert_eq!(bench.show(messages.clone()), [Effect::Counts(3, 2)]);
+    assert_eq!(bench.show(messages), [], "the same is no news");
+    let rows = bench.view.rows(&calendar(NOW));
+    assert_eq!(rows[0].section, "Needs you");
+    assert_eq!(rows[2].section, "Goes by itself");
+    assert_eq!(rows[0].person, "Sam Lee, 1 more");
+    assert_eq!(rows[0].initials, "SL");
+    assert_eq!(rows[1].state_text, "Couldn't send: too large for Work");
+    assert_eq!(
+        rows[2].spoken_name,
+        "Sam Lee, 1 more. Mail 3. Waiting for the connection. 09:00."
+    );
+    let face = bench.view.face(&calendar(NOW));
+    assert_eq!((face.current_row, &*face.count_text), (-1, "3 messages"));
+}
+
+#[test]
+fn the_chosen_message_is_explained_and_its_text_asked_for_once() {
+    let mut bench = Bench::new();
+    let messages = vec![
+        bench.message(1, OutboxState::Offline),
+        bench.message(2, unsure()),
+    ];
+    bench.show(messages);
+    bench.view.opened(Some(draft(2)));
+    let ask = |id| Effect::Send(WritingCommand::QueryOutboxText { draft: draft(id) });
+    assert_eq!(bench.view.take_effects(), [ask(2)]);
+    bench.view.opened(None);
+    assert_eq!(bench.view.current(), Some(1), "it stays chosen");
+    let text = |id| {
+        Event::Writing(WritingEvent::OutboxText {
+            draft: draft(id),
+            text: "Hello".to_owned(),
+        })
+    };
+    bench.view.apply(&text(2));
+    bench.view.apply(&text(9));
+    let face = bench.view.face(&calendar(NOW));
+    assert_eq!(face.body_text, "Hello");
+    assert_eq!(face.address, "alex.morgan@example.com");
+    assert_eq!(
+        face.recipients,
+        "to Sam Lee, aiko@example.com · Today 09:00"
+    );
+    assert_eq!(face.actions, ["look", "again", "sent"]);
+    bench.view.step(-1);
+    bench.view.step(-1);
+    assert_eq!(bench.view.take_effects(), [ask(1)]);
+    bench.view.step(1);
+    bench.view.step(1);
+    bench.view.select(9);
+    assert_eq!(bench.view.current(), Some(1));
+    assert_eq!(bench.view.take_effects(), [], "its text is known");
+}
+
+#[test]
+fn every_action_goes_to_the_chosen_message_and_only_while_it_is_offered() {
+    let mut bench = Bench::new();
+    bench.view.act("again");
+    assert_eq!(bench.view.take_effects(), [], "nothing is chosen");
+    bench.show(vec![bench.message(1, unsure())]);
+    bench.view.opened(None);
+    bench.view.take_effects();
+    for action in [
+        "look",
+        "again",
+        "sent",
+        "edit",
+        "delete",
+        "without-file",
+        "x",
+    ] {
+        bench.view.act(action);
+    }
+    let one = draft(1);
+    assert_eq!(
+        bench.view.take_effects(),
+        [
+            Effect::Send(WritingCommand::Look { draft: one }),
+            Effect::Send(WritingCommand::SendAgain { draft: one }),
+            Effect::Send(WritingCommand::WasSent { draft: one }),
+            Effect::Edit(one),
+            Effect::Deleted(one),
+        ]
+    );
+    // It is on its way now: "Send again" pressed at that moment would send it twice.
+    let sending = bench.message(1, OutboxState::Sending);
+    bench.show(vec![sending]);
+    bench.view.act("again");
+    assert_eq!(bench.view.take_effects(), []);
+    let sign_in = bench.message(1, OutboxState::SignIn);
+    bench.show(vec![sign_in]);
+    bench.view.act("sign-in");
+    assert_eq!(bench.view.take_effects(), [Effect::SignIn(bench.work.id)]);
+    let files = bench.message(1, OutboxState::Files { sent: 1, total: 4 });
+    bench.show(vec![files]);
+    bench.view.act("without-file");
+    let without = Effect::Send(WritingCommand::SendWithoutFiles { draft: one });
+    assert_eq!(bench.view.take_effects(), [without]);
+}
+
+#[test]
+fn news_of_the_chosen_message_is_said_and_percents_are_not() {
+    let mut bench = Bench::new();
+    let files = |bench: &Bench, sent| bench.message(1, OutboxState::Files { sent, total: 100 });
+    bench.show(vec![files(&bench, 10)]);
+    bench.view.opened(None);
+    bench.view.take_effects();
+    let more = files(&bench, 60);
+    assert_eq!(bench.show(vec![more]), []);
+    assert!((bench.view.face(&calendar(NOW)).progress - 0.6).abs() < 1e-9);
+    let now = bench.message(1, OutboxState::Offline);
+    assert_eq!(
+        bench.show(vec![now]),
+        [Effect::Announce("Waiting for the connection".to_owned())]
+    );
+}
+
+#[test]
+fn the_next_one_is_chosen_when_the_chosen_one_is_sent() {
+    let mut bench = Bench::new();
+    let all: Vec<OutboxMessage> = (1..=3)
+        .map(|id| bench.message(id, OutboxState::Waiting))
+        .collect();
+    bench.show(all.clone());
+    bench.view.opened(Some(draft(3)));
+    bench.show(all[..2].to_vec());
+    assert_eq!(bench.view.current(), Some(1));
+    bench.show(Vec::new());
+    assert_eq!(bench.view.current(), None);
+    assert!(bench.view.is_empty());
+    assert_eq!(bench.view.face(&calendar(NOW)).current_row, -1);
+}
+
+#[test]
+fn a_message_sent_from_another_device_is_never_sent_again() {
+    let mut bench = Bench::new();
+    let messages = vec![
+        bench.message(1, OutboxState::AlreadySent),
+        bench.message(2, OutboxState::DeletedElsewhere),
+    ];
+    assert_eq!(bench.show(messages), [Effect::Counts(2, 2)]);
+    let rows = bench.view.rows(&calendar(NOW));
+    assert!(rows.iter().all(|row| row.section == "Needs you"));
+    bench.view.opened(Some(draft(1)));
+    bench.view.take_effects();
+    assert_eq!(bench.view.face(&calendar(NOW)).actions, ["sent", "edit"]);
+    bench.view.act("again");
+    assert_eq!(bench.view.take_effects(), []);
+    bench.view.act("sent");
+    let sent = WritingCommand::WasSent { draft: draft(1) };
+    assert_eq!(bench.view.take_effects(), [Effect::Send(sent)]);
+    bench.view.act("edit");
+    assert_eq!(bench.view.take_effects(), [Effect::Edit(draft(1))]);
+    // Nobody has the other one.
+    bench.view.select(1);
+    bench.view.take_effects();
+    bench.view.act("again");
+    let again = WritingCommand::SendAgain { draft: draft(2) };
+    assert_eq!(bench.view.take_effects(), [Effect::Send(again)]);
+}

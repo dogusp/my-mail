@@ -554,6 +554,22 @@ async fn a_snoozed_message_comes_back_by_itself() {
     bench.stop().await;
 }
 
+/// The hub was busy when the time came, and plans its next look only afterwards.
+#[tokio::test]
+async fn a_snooze_time_that_passes_unnoticed_is_not_missed() {
+    let (mut bench, account) = Bench::ready().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let ids = bench.in_folder(inbox).await;
+    let past = Timestamp::from_unix_millis(Timestamp::now().unix_millis() - 1000);
+    bench.act_on(vec![ids[2]], MailAction::Snooze(past));
+    assert_eq!(bench.done().await.kind, ActionKind::Snooze(past));
+    while bench.in_folder(inbox).await.first() != Some(&ids[2]) {
+        bench.event().await;
+    }
+    bench.sent().await;
+    bench.stop().await;
+}
+
 #[tokio::test]
 async fn senders_can_go_to_other_for_good() {
     let (mut bench, account) = Bench::ready().await;
@@ -672,4 +688,80 @@ fn a_core_without_mail_answers_what_waits_for_an_answer() {
             "Mail::CategoryAnswer"
         ]
     );
+}
+
+/// What the user did in an account that was removed waits: nothing of it is sent while the removal can be
+/// undone, all of it when it was, and nothing ever when it was not.
+#[tokio::test]
+async fn changes_of_a_removed_account_wait_for_it_to_come_back() {
+    for undone in [true, false] {
+        let mut bench = Bench::new(1, |_| {}).await;
+        let boxes = bench.mailboxes.borrow().clone();
+        let account = boxes[0].0;
+        bench.synced(account).await;
+        bench
+            .store
+            .set_removal_pending(account, true)
+            .await
+            .unwrap();
+        bench.mailboxes.send_replace(Vec::new());
+        // Made in the moment before the engine stopped, for instance.
+        let colour = CategoryColour::preset(3).unwrap();
+        bench
+            .store
+            .create_category(account, "Red".to_owned(), colour, None)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(bench.fake.mailbox().writes, [""; 0]);
+        let waits = bench.store.not_on_server(account).await.unwrap();
+        assert_eq!(waits.changes, 1);
+        if undone {
+            bench
+                .store
+                .set_removal_pending(account, false)
+                .await
+                .unwrap();
+            bench.mailboxes.send_replace(boxes);
+            bench.sent().await;
+            let there = bench.fake.mailbox().categories.clone();
+            assert!(there.iter().any(|(_, name, _)| name == "Red"));
+        } else {
+            bench.store.remove_account(account).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(bench.fake.mailbox().writes, [""; 0]);
+        }
+        bench.stop().await;
+    }
+}
+
+/// Undoing a new folder that has mail in it by now: it stays, and that is what is told.
+#[tokio::test]
+async fn a_folder_that_stays_after_undo_is_told_as_a_failure() {
+    let mut bench = Bench::new(1, |mailbox| mailbox.fill("f-inbox", 1)).await;
+    let account = bench.account(0);
+    bench.synced(account).await;
+    bench.act(ActionCommand::CreateFolder {
+        request: 1,
+        account,
+        parent: None,
+        name: "Plans".to_owned(),
+        then_move: None,
+    });
+    let step = bench.done().await.step;
+    bench.folder_answer(1).await.unwrap();
+    bench.sent().await;
+    bench
+        .refresh_after(|mailbox| mailbox.fill("made1", 1))
+        .await;
+    bench.synced(account).await;
+    bench.heard.clear();
+    bench.act(ActionCommand::Undo { step: Some(step) });
+    let failed = bench.failed().await;
+    assert_eq!(failed.reason, FailureReason::NotEmpty);
+    assert!(matches!(failed.kind, ActionKind::DeleteFolder { .. }));
+    let undone = |event: &MailEvent| matches!(event, MailEvent::Did(ActionEvent::Undone(_)));
+    assert!(!bench.heard.iter().any(undone), "it is not gone again");
+    bench.stop().await;
 }

@@ -1,0 +1,1082 @@
+//! What the `Reading` model shows: the message or the conversation the list has selected
+//! (ARCHITECTURE §9.5, §9.8). Plain Rust, tested without Qt.
+//!
+//! **Showings.** Each thing to be read is asked for with a [`PaneId`] of its own. What is on screen
+//! stays until the core answers, then the new rows take its place in one step; what comes for an
+//! earlier showing is dropped. While the arrow keys run through the list the core gets the
+//! openings, and only the last one is ever answered with a body.
+//!
+//! **What the core does not say** is remembered here, for as long as something of it is on its way:
+//! how downloads go (their events name no showing), what the user asked to do with a file (to try
+//! it again), what a path is being chosen for, and which invitations were answered.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use my_mail_core::{
+    AccountId, Activity, AnswerProgress, Attachments, BodyState, Chosen, Command, FileChoice,
+    FileId, FileKind, FileState, FlagStatus, Folded, FolderRole, Invitation, InvitationAnswer,
+    InvitationState, Mailbox, MessageId, PaneId, ParentWindow, ReadMessage, ReadingCommand,
+    ReadingEvent, ReadingTarget, RemotePictures, Shown, Timestamp,
+};
+
+use super::list_rows::common;
+use super::mail_page::{Page, PublishedPage, publish};
+use super::message_text::first_name;
+use super::reading_text as words;
+use super::when::Calendar;
+
+/// What the list has selected, and what the user is likely to read next.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Selection {
+    pub(crate) target: Option<ReadingTarget>,
+    pub(crate) ahead: Vec<MessageId>,
+}
+
+/// A value in a row of one of the lists inside a message.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Cell {
+    Text(String),
+    Number(i32),
+    Real(f64),
+    Flag(bool),
+}
+
+impl From<&str> for Cell {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl From<String> for Cell {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+/// The rows of a list inside a message, each with a value for each of its roles.
+pub(crate) type Cells = Vec<Vec<Cell>>;
+
+pub(crate) const PEOPLE: &[&str] = &["label", "who", "address"];
+pub(crate) const INVITATION: &[&str] = &[
+    "title",
+    "when",
+    "month",
+    "day",
+    "weekday",
+    "availability",
+    "availabilityText",
+    "canAnswer",
+    "answer",
+    "answerText",
+    "canPropose",
+    "cancelled",
+    "canRemove",
+];
+pub(crate) const ATTACHMENTS: &[&str] = &["name", "note", "status", "progress"];
+pub(crate) const QUOTES: &[&str] = &["start", "length", "depth"];
+pub(crate) const LINKS: &[&str] = &["start", "length", "url"];
+
+/// The lists inside a message, in the order of [`Row::parts`].
+pub(crate) const PARTS: [&[&str]; 5] = [PEOPLE, INVITATION, ATTACHMENTS, QUOTES, LINKS];
+
+/// What a row is, within its showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RowId {
+    Message(MessageId),
+    /// The line in place of folded messages, by the time of the oldest: it stays while more and more
+    /// of the newer ones are shown.
+    More(Timestamp),
+}
+
+/// A row: a message of a showing, or the line in place of those that are folded away. The same
+/// message shown again is another row.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // one flag per role
+pub(crate) struct Row {
+    id: (PaneId, RowId),
+    /// The words of the line; empty for a message, and all else is empty for the line.
+    pub(crate) more: String,
+    pub(crate) open: bool,
+    pub(crate) unread: bool,
+    pub(crate) sender: String,
+    pub(crate) address: String,
+    pub(crate) initials: String,
+    pub(crate) summary: String,
+    pub(crate) time: String,
+    pub(crate) preview: String,
+    pub(crate) spoken_name: String,
+    pub(crate) name_mismatch: bool,
+    pub(crate) pictures_blocked: bool,
+    /// Empty when "Always for …" cannot be offered.
+    pub(crate) pictures_from: String,
+    pub(crate) body_state: &'static str,
+    pub(crate) body_text: Rc<str>,
+    pub(crate) page: String,
+    pub(crate) paper: bool,
+    pub(crate) error_reason: String,
+    pub(crate) error_details: String,
+    /// People, invitation, attachments, quotes, links.
+    pub(crate) parts: [Cells; 5],
+}
+
+/// What is on screen, for the debug log and the tests that read it: nothing of what a message says.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Gist {
+    pub(crate) pane: u64,
+    pub(crate) messages: usize,
+    pub(crate) open: usize,
+    /// Of the first open message.
+    pub(crate) body: &'static str,
+    pub(crate) pictures_blocked: bool,
+    pub(crate) answer: String,
+    /// The files' states.
+    pub(crate) files: String,
+}
+
+pub(crate) fn gist(rows: &[Rc<Row>]) -> Gist {
+    let text = |row: Option<&Vec<Cell>>, names: &[&str], name: &str| {
+        let at = names.iter().position(|one| *one == name);
+        match at.and_then(|at| row?.get(at)) {
+            Some(Cell::Text(text)) => text.clone(),
+            _ => String::new(),
+        }
+    };
+    let Some(row) = rows.iter().find(|row| row.open) else {
+        return Gist {
+            messages: rows.len(),
+            ..Gist::default()
+        };
+    };
+    let files = row.parts[2].iter();
+    Gist {
+        pane: row.id.0.0,
+        messages: rows.len(),
+        open: rows.iter().filter(|row| row.open).count(),
+        body: row.body_state,
+        pictures_blocked: row.pictures_blocked,
+        answer: text(row.parts[1].first(), INVITATION, "answer"),
+        files: files
+            .map(|file| text(Some(file), ATTACHMENTS, "status"))
+            .collect::<Vec<_>>()
+            .join(","),
+    }
+}
+
+/// One change of the rows, to be made in order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Edit {
+    Remove { at: usize, count: usize },
+    Insert { at: usize, rows: Vec<Rc<Row>> },
+    Change { at: usize, row: Rc<Row> },
+}
+
+/// How `old` becomes `new`: rows that stay keep their place, and only those that show something else
+/// change.
+pub(crate) fn edits(old: &[Rc<Row>], new: &[Rc<Row>]) -> Vec<Edit> {
+    let ids = |rows: &[Rc<Row>]| rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    let stay = common(&ids(old), &ids(new));
+    let mut edits = Vec::new();
+    // From the end, so that the places before stay what they were.
+    let mut end = (old.len(), new.len());
+    for &(from, to) in stay.iter().rev().chain([&(usize::MAX, usize::MAX)]) {
+        let (after_old, after_new) = (from.wrapping_add(1), to.wrapping_add(1));
+        if after_old < end.0 {
+            let count = end.0 - after_old;
+            edits.push(Edit::Remove {
+                at: after_old,
+                count,
+            });
+        }
+        if after_new < end.1 {
+            edits.push(Edit::Insert {
+                at: after_old,
+                rows: new[after_new..end.1].to_vec(),
+            });
+        }
+        end = (from, to);
+    }
+    for (from, to) in stay {
+        if old[from] != new[to] {
+            edits.push(Edit::Change {
+                at: to,
+                row: Rc::clone(&new[to]),
+            });
+        }
+    }
+    edits
+}
+
+/// The object's properties.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Face {
+    pub(crate) state: &'static str,
+    pub(crate) folder_text: String,
+    pub(crate) count_text: String,
+    pub(crate) missing_text: String,
+    pub(crate) subject: String,
+    pub(crate) unread: bool,
+    pub(crate) flagged: bool,
+    pub(crate) allowed_senders: Vec<String>,
+}
+
+/// What a toast's button does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Offer {
+    Send(Command),
+    Copy(String),
+    /// Shows this message in the outbox.
+    Outbox(my_mail_core::writing::DraftId),
+    /// Opens these drafts again, which were open when my-mail stopped, then.
+    OpenDrafts(Vec<my_mail_core::writing::DraftId>, Timestamp),
+}
+
+/// Something to say in the toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub(crate) text: String,
+    /// Its button: the words, and what it does.
+    pub(crate) offer: Option<(&'static str, Offer)>,
+    pub(crate) error: bool,
+    pub(crate) undoable: bool,
+}
+
+/// One line of what is shown.
+#[derive(Clone, Copy)]
+enum Line<'a> {
+    Message(&'a Message),
+    More(Folded),
+}
+
+impl Notice {
+    pub(crate) fn error(text: String) -> Self {
+        Self {
+            text,
+            offer: None,
+            error: true,
+            undoable: false,
+        }
+    }
+}
+
+/// What the object does after a call, besides replaying the edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Send(Command),
+    /// Something else is shown: from its top.
+    Reveal,
+    /// This message was read.
+    Seen(MessageId),
+    Announce(String),
+    Tell(Notice),
+    Copy(String),
+}
+
+/// A message on screen.
+struct Message {
+    read: ReadMessage,
+    body: BodyState,
+    page: Option<PublishedPage>,
+    attachments: Attachments,
+    invitation: Option<Invitation>,
+}
+
+impl Message {
+    fn new(read: ReadMessage) -> Self {
+        Self {
+            read,
+            body: BodyState::Loading,
+            page: None,
+            attachments: Attachments::default(),
+            invitation: None,
+        }
+    }
+
+    fn id(&self) -> MessageId {
+        self.read.message.id
+    }
+
+    /// Takes a body; an HTML one becomes a page for the view.
+    fn set_body(&mut self, body: BodyState) {
+        if body == self.body {
+            return;
+        }
+        self.page = match &body {
+            BodyState::Html(html) => Some(publish(Page::new(
+                html.message.clone(),
+                html.remote,
+                html.parts.clone(),
+            ))),
+            _ => None,
+        };
+        self.body = body;
+    }
+}
+
+/// What the user wanted of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    Open,
+    Save(PathBuf),
+}
+
+/// What a path is chosen for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Purpose {
+    One(FileId),
+    All(MessageId),
+}
+
+/// A window has this many bits of its own to number what it asks the file chooser.
+const REQUESTS_OF_A_WINDOW: u32 = 16;
+
+/// The reading pane.
+#[derive(Default)]
+pub(crate) struct ReadingView {
+    /// The showing asked for last; its answer is waited for while it is not `shown`.
+    wanted: Option<PaneId>,
+    shown: Option<PaneId>,
+    panes: u64,
+    target: Option<ReadingTarget>,
+    ahead: Vec<MessageId>,
+    messages: Vec<Message>,
+    /// The lines in place of messages, each before the message at its `position`, in order.
+    lines: Vec<Folded>,
+    total: u32,
+    unread: u32,
+    people: (Vec<Mailbox>, u32),
+    /// The accounts without a connection.
+    offline: HashSet<AccountId>,
+    /// What the user folded and unfolded in this showing.
+    folded: HashMap<MessageId, bool>,
+    folder_text: String,
+    downloads: HashMap<FileId, FileState>,
+    asked: HashMap<FileId, Asked>,
+    requests: u64,
+    choosing: HashMap<u64, Purpose>,
+    /// The invitations answered, by their titles, and how their answers did when last heard of.
+    answered: HashMap<MessageId, (String, AnswerProgress)>,
+    effects: Vec<Effect>,
+}
+
+impl ReadingView {
+    /// What a window of its own shows, for as long as that is open.
+    pub(crate) fn of_window(pane: PaneId, message: MessageId) -> Self {
+        let target = ReadingTarget::Message(message);
+        let mut view = Self {
+            wanted: Some(pane),
+            target: Some(target.clone()),
+            // The answers of the file chooser go to every `Reading`, so the numbers differ.
+            requests: pane.0 << REQUESTS_OF_A_WINDOW,
+            ..Self::default()
+        };
+        view.send(ReadingCommand::OpenWindow { pane, target });
+        view
+    }
+
+    // ----- What the object reads -----
+
+    pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    pub(crate) fn face(&self) -> Face {
+        let mut face = Face {
+            state: "none",
+            folder_text: self.folder_text.clone(),
+            ..Face::default()
+        };
+        let Some(first) = self.messages.first() else {
+            return face;
+        };
+        let subject = &first.read.message.subject;
+        face.subject = if subject.is_empty() {
+            "(No subject)".to_owned()
+        } else {
+            subject.as_str().to_owned()
+        };
+        if self.single() {
+            face.state = "message";
+        } else {
+            face.state = "conversation";
+            face.count_text = words::conversation(self.total, self.unread, &self.people);
+            let missing: u32 = self.lines.iter().map(|line| line.not_here).sum();
+            if missing > 0 && self.offline.contains(&first.read.message.account) {
+                face.missing_text = words::missing(missing);
+            }
+        }
+        let messages = || self.messages.iter().map(|message| &message.read.message);
+        face.unread = self.unread > 0 || messages().any(|message| !message.read);
+        face.flagged = messages().any(|message| message.flag == FlagStatus::Flagged);
+        face.allowed_senders = self.allowed().map(|(_, name)| name).collect();
+        face
+    }
+
+    /// Whether what is shown is one message, not a conversation.
+    fn single(&self) -> bool {
+        self.messages.len() == 1 && self.total <= 1
+    }
+
+    /// The messages whose senders' pictures always load, one for each sender, with the names.
+    fn allowed(&self) -> impl Iterator<Item = (&ReadMessage, String)> {
+        let mut known: Vec<(AccountId, String)> = Vec::new();
+        self.messages.iter().filter_map(move |message| {
+            let from = message.read.message.from.as_ref()?;
+            let key = (message.read.message.account, from.address.key());
+            if !message.read.pictures_allowed || known.contains(&key) {
+                return None;
+            }
+            known.push(key);
+            Some((&message.read, first_name(from).to_owned()))
+        })
+    }
+
+    /// The rows as they are to be drawn.
+    pub(crate) fn rows(&self, calendar: &Calendar) -> Vec<Rc<Row>> {
+        let Some(pane) = self.shown else {
+            return Vec::new();
+        };
+        self.lines()
+            .map(|line| match line {
+                Line::Message(message) => self.row(pane, message, calendar),
+                Line::More(folded) => more(pane, &folded, calendar),
+            })
+            .map(Rc::new)
+            .collect()
+    }
+
+    /// The rows from top to bottom.
+    fn lines(&self) -> impl Iterator<Item = Line<'_>> {
+        let here = |at: usize| {
+            let lines = self.lines.iter().filter(move |line| line.position == at);
+            lines.map(|line| Line::More(*line))
+        };
+        let messages = self.messages.iter().enumerate();
+        messages
+            .flat_map(move |(at, message)| here(at).chain([Line::Message(message)]))
+            .chain(here(self.messages.len()))
+    }
+
+    fn row(&self, pane: PaneId, message: &Message, calendar: &Calendar) -> Row {
+        let summary = &message.read.message;
+        let from = summary.from.as_ref();
+        let own = words::is_own(&message.read, from);
+        let (body, error) = (&message.body, words::body_error(&message.body));
+        let mut row = Row {
+            id: (pane, RowId::Message(summary.id)),
+            more: String::new(),
+            open: self.is_open(message),
+            unread: !summary.read,
+            sender: words::sender(from, own),
+            address: from.map_or_else(String::new, |who| words::address_beside(who, own)),
+            initials: from.map_or_else(String::new, super::message_text::letters),
+            summary: words::summary(&message.read, calendar),
+            time: calendar.time(summary.received_at),
+            preview: summary.preview.as_str().to_owned(),
+            spoken_name: String::new(),
+            name_mismatch: message.read.name_claims.is_some(),
+            pictures_blocked: false,
+            pictures_from: from
+                .filter(|_| message.read.can_always_show_pictures)
+                .map_or_else(String::new, |who| first_name(who).to_owned()),
+            body_state: words::body_state(body),
+            body_text: "".into(),
+            page: message
+                .page
+                .as_ref()
+                .map_or_else(String::new, |page| page.name().to_owned()),
+            paper: false,
+            error_reason: error.0,
+            error_details: error.1,
+            parts: [
+                words::people(&message.read, calendar),
+                message
+                    .invitation
+                    .iter()
+                    .map(|invitation| words::invitation(invitation, calendar))
+                    .collect(),
+                self.files(message),
+                Vec::new(),
+                Vec::new(),
+            ],
+        };
+        row.spoken_name = words::folded(&row);
+        match body {
+            BodyState::Html(html) => {
+                row.pictures_blocked = html.pictures == RemotePictures::Blocked;
+                row.paper = html.message.report().sets_colours;
+            }
+            BodyState::Text(text) => {
+                row.body_text = text.text.as_str().into();
+                row.parts[3] = words::quotes(text);
+                row.parts[4] = words::links(text);
+            }
+            _ => {}
+        }
+        row
+    }
+
+    fn is_open(&self, message: &Message) -> bool {
+        self.single()
+            || self
+                .folded
+                .get(&message.id())
+                .copied()
+                .unwrap_or(message.read.open)
+    }
+
+    /// The files of a message; in place of files that are not known, a line that says so.
+    fn files(&self, message: &Message) -> Cells {
+        let mut files: Cells = message
+            .attachments
+            .files
+            .iter()
+            .map(|file| words::file(file, self.downloads.get(&file.id)))
+            .collect();
+        if message.attachments.problem.is_some() {
+            files.push(words::unknown_files());
+        }
+        files
+    }
+
+    // ----- What the list says -----
+
+    /// The list has something else selected, or something else comes after it.
+    pub(crate) fn select(&mut self, selection: Selection) {
+        let another = selection.target != self.target;
+        if another {
+            self.target.clone_from(&selection.target);
+            match selection.target {
+                Some(target) => {
+                    self.panes += 1;
+                    let pane = PaneId(self.panes);
+                    self.wanted = Some(pane);
+                    self.send(ReadingCommand::Open { pane, target });
+                }
+                None => {
+                    if let Some(pane) = self.wanted.take() {
+                        self.send(ReadingCommand::Close { pane });
+                    }
+                    self.clear();
+                }
+            }
+        }
+        if selection.ahead != self.ahead {
+            self.ahead.clone_from(&selection.ahead);
+            self.send(ReadingCommand::FetchAhead {
+                messages: selection.ahead,
+            });
+        }
+    }
+
+    /// Whether an account has a connection, by what its sync does.
+    pub(crate) fn synced(&mut self, account: AccountId, activity: &Activity) {
+        if matches!(activity, Activity::Offline { .. }) {
+            self.offline.insert(account);
+        } else {
+            self.offline.remove(&account);
+        }
+    }
+
+    /// What the open folder holds: "214 messages, 7 unread".
+    pub(crate) fn set_folder_text(&mut self, text: String) {
+        self.folder_text = text;
+    }
+
+    fn clear(&mut self) {
+        self.shown = None;
+        self.messages.clear();
+        self.lines.clear();
+        self.total = 0;
+        self.unread = 0;
+        self.people = Default::default();
+        self.folded.clear();
+    }
+
+    fn send(&mut self, command: ReadingCommand) {
+        self.effects.push(Effect::Send(Command::Reading(command)));
+    }
+
+    // ----- What the core says -----
+
+    pub(crate) fn apply(&mut self, event: ReadingEvent) {
+        match event {
+            ReadingEvent::Shown(shown) if self.wanted == Some(shown.pane) => self.show(shown),
+            ReadingEvent::Gone { pane } if self.wanted == Some(pane) => self.clear(),
+            ReadingEvent::Body {
+                pane,
+                message,
+                body,
+            } => {
+                if let Some(message) = self.message(pane, message) {
+                    message.set_body(body);
+                }
+            }
+            ReadingEvent::Attachments {
+                pane,
+                message,
+                attachments,
+            } => {
+                if let Some(message) = self.message(pane, message) {
+                    message.attachments = attachments;
+                }
+            }
+            ReadingEvent::Invitation {
+                message,
+                invitation,
+            } => self.invited(message, *invitation),
+            ReadingEvent::File { file, state } => self.file_told(file, state),
+            ReadingEvent::SaveAllFailed { problem, .. } => {
+                let text = format!("Couldn't save the files. {}", words::file_reason(&problem));
+                self.effects.push(Effect::Tell(Notice::error(text)));
+            }
+            ReadingEvent::RemoveFromCalendarFailed { problem, .. } => {
+                let text = format!(
+                    "Couldn't remove the meeting from your calendar. {}",
+                    words::reason(problem.reason)
+                );
+                self.effects.push(Effect::Tell(Notice::error(text)));
+            }
+            ReadingEvent::AnswerSent { message, .. } => {
+                self.answered.remove(&message);
+            }
+            ReadingEvent::LinkQuestion {
+                pane,
+                message,
+                url,
+                claims,
+            } if self.shown == Some(pane) => self.ask_about(pane, message, url, claims.as_deref()),
+            // Whether it is marked is the user's (`Settings::mark_read`); when it counts as seen, and
+            // that it is told once, is the core's.
+            ReadingEvent::Seen { message, .. } => {
+                self.effects.push(Effect::Seen(message));
+            }
+            ReadingEvent::LinkFailed { pane, url, .. } if self.shown == Some(pane) => {
+                self.effects.push(Effect::Tell(Notice {
+                    text: "Couldn't open your browser.".to_owned(),
+                    offer: Some(("Copy the link", Offer::Copy(url))),
+                    error: true,
+                    undoable: false,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    /// The message of a showing that is on screen.
+    fn message(&mut self, pane: PaneId, id: MessageId) -> Option<&mut Message> {
+        if self.shown != Some(pane) {
+            return None;
+        }
+        self.messages.iter_mut().find(|message| message.id() == id)
+    }
+
+    fn show(&mut self, shown: Shown) {
+        if self.shown != Some(shown.pane) {
+            self.clear();
+            self.shown = Some(shown.pane);
+            self.effects.push(Effect::Reveal);
+            // How a download went is news once.
+            self.downloads
+                .retain(|_, state| matches!(state, FileState::Downloading { .. }));
+        }
+        let mut before: HashMap<MessageId, Message> = std::mem::take(&mut self.messages)
+            .into_iter()
+            .map(|message| (message.id(), message))
+            .collect();
+        self.messages = shown
+            .messages
+            .into_iter()
+            .map(|read| match before.remove(&read.message.id) {
+                Some(message) => Message { read, ..message },
+                None => Message::new(read),
+            })
+            .collect();
+        self.lines = shown.folded;
+        self.total = shown.total;
+        self.unread = shown.unread;
+        self.people = (shown.people, shown.more_people);
+        // One message is never folded: when it is all that is left of a conversation, it opens.
+        if let [only] = self.messages.as_slice()
+            && self.single()
+            && !only.read.open
+            && self.folded.insert(only.id(), true) != Some(true)
+        {
+            let message = only.id();
+            self.send(ReadingCommand::SetOpen {
+                pane: shown.pane,
+                message,
+                open: true,
+            });
+        }
+    }
+
+    fn invited(&mut self, message: MessageId, invitation: Invitation) {
+        if let Some((title, before)) = self.answered.get_mut(&message) {
+            let after = invitation.progress.clone();
+            let changed = std::mem::replace(before, after.clone()) != after;
+            let about = words::quoted(title);
+            match after {
+                AnswerProgress::Failed(problem) if changed => {
+                    let text = format!(
+                        "Couldn't send your answer{about}. {}",
+                        words::reason(problem.reason)
+                    );
+                    self.answered.remove(&message);
+                    self.effects.push(Effect::Tell(Notice::error(text)));
+                }
+                AnswerProgress::Unknown if changed => {
+                    let text = format!(
+                        "my-mail isn't sure your answer{about} was sent. Look in your calendar, or \
+                         answer again."
+                    );
+                    self.answered.remove(&message);
+                    self.effects.push(Effect::Tell(Notice::error(text)));
+                }
+                _ => {}
+            }
+        }
+        if let Some(message) = self.messages.iter_mut().find(|shown| shown.id() == message) {
+            message.invitation = Some(invitation);
+        }
+    }
+
+    fn file_told(&mut self, file: FileId, state: FileState) {
+        if let FileState::Saved(path) = &state {
+            let name = path.file_name().map(|name| name.to_string_lossy());
+            let name = words::clean(&name.unwrap_or_default());
+            self.effects.push(Effect::Announce(format!("Saved {name}")));
+        }
+        match state {
+            FileState::Downloading { .. } | FileState::Failed(_) => {
+                self.downloads.insert(file, state);
+            }
+            _ => {
+                self.downloads.remove(&file);
+                self.asked.remove(&file);
+            }
+        }
+    }
+
+    /// A link is not what it seems: the toast asks, and doing nothing opens nothing.
+    fn ask_about(&mut self, pane: PaneId, message: MessageId, url: String, claims: Option<&str>) {
+        let place = words::place(&url);
+        let text = match claims {
+            Some(claims) => format!(
+                "This link says {} but goes to {place}.",
+                words::clean(claims)
+            ),
+            None => format!("This link goes to {place}."),
+        };
+        // The window is the one the question is answered in: there is only one.
+        let open = ReadingCommand::OpenLink {
+            pane,
+            message,
+            url,
+            confirmed: true,
+            window: super::desktop::parent_window(),
+        };
+        self.effects.push(Effect::Tell(Notice {
+            text,
+            offer: Some(("Open anyway", Offer::Send(Command::Reading(open)))),
+            error: true,
+            undoable: false,
+        }));
+    }
+
+    /// What the user did in the file chooser.
+    pub(crate) fn chosen(&mut self, request: u64, chosen: Chosen) {
+        let Some(purpose) = self.choosing.remove(&request) else {
+            return;
+        };
+        match (chosen, purpose) {
+            (Chosen::Path(to), Purpose::One(file)) => {
+                self.asked.insert(file.clone(), Asked::Save(to.clone()));
+                self.send(ReadingCommand::SaveAttachment { file, to });
+            }
+            (Chosen::Path(folder), Purpose::All(message)) => {
+                self.send(ReadingCommand::SaveAllAttachments { message, folder });
+            }
+            // The files to attach are chosen for what is written, not here.
+            (Chosen::Cancelled | Chosen::Files(_), _) => {}
+            (Chosen::Failed, _) => {
+                let text = "Couldn't open the file chooser. Nothing was saved.".to_owned();
+                self.effects.push(Effect::Tell(Notice::error(text)));
+            }
+        }
+    }
+
+    // ----- What the user does -----
+
+    /// The showing and the message of a row.
+    fn at(&self, row: usize) -> Option<(PaneId, &Message)> {
+        match (self.shown?, self.lines().nth(row)?) {
+            (pane, Line::Message(message)) => Some((pane, message)),
+            (_, Line::More(_)) => None,
+        }
+    }
+
+    /// Unfolds what a line stands for: the newest hundred of it.
+    pub(crate) fn show_more(&mut self, row: usize) {
+        let position = match self.lines().nth(row) {
+            Some(Line::More(folded)) => folded.position,
+            _ => return,
+        };
+        if let Some(pane) = self.shown {
+            self.send(ReadingCommand::ShowMore { pane, position });
+        }
+    }
+
+    pub(crate) fn set_open(&mut self, row: usize, open: bool) {
+        let Some((pane, message)) = self.at(row) else {
+            return;
+        };
+        if self.single() || self.is_open(message) == open {
+            return;
+        }
+        let message = message.id();
+        self.folded.insert(message, open);
+        self.send(ReadingCommand::SetOpen {
+            pane,
+            message,
+            open,
+        });
+    }
+
+    pub(crate) fn try_again(&mut self, row: usize) {
+        if let Some((pane, message)) = self.at(row) {
+            let message = message.id();
+            self.send(ReadingCommand::TryAgain { pane, message });
+        }
+    }
+
+    pub(crate) fn show_pictures(&mut self, row: usize) {
+        if let Some((pane, message)) = self.at(row) {
+            let message = message.id();
+            self.send(ReadingCommand::ShowPictures { pane, message });
+        }
+    }
+
+    pub(crate) fn always_show_pictures(&mut self, row: usize) {
+        if let Some((pane, message)) = self.at(row)
+            && message.read.can_always_show_pictures
+        {
+            let message = message.id();
+            self.send(ReadingCommand::AlwaysShowPictures { pane, message });
+        }
+    }
+
+    pub(crate) fn block_pictures(&mut self, index: usize) {
+        let sender = self.allowed().nth(index).and_then(|(read, _)| {
+            let from = read.message.from.as_ref()?;
+            Some((read.message.account, from.address.clone()))
+        });
+        if let Some((account, sender)) = sender {
+            self.send(ReadingCommand::BlockPictures { account, sender });
+        }
+    }
+
+    /// The pictures of everybody shown stop loading by themselves.
+    pub(crate) fn block_all_pictures(&mut self) {
+        for index in (0..self.allowed().count()).rev() {
+            self.block_pictures(index);
+        }
+    }
+
+    /// What is read, and which of its messages an answer is to: the newest that was sent. `None`
+    /// while that is not known yet.
+    pub(crate) fn to_answer(&self) -> Option<(ReadingTarget, MessageId)> {
+        if self.wanted != self.shown {
+            return None;
+        }
+        let sent = |message: &&Message| message.read.folder_role != FolderRole::Drafts;
+        let newest = self.messages.iter().rev().find(sent)?;
+        Some((self.target.clone()?, newest.id()))
+    }
+
+    /// The row of the invitation that can be answered, of the newest message that has one.
+    pub(crate) fn invitation_row(&self) -> Option<usize> {
+        let mut rows = (0..self.lines().count()).rev();
+        rows.find(|row| {
+            self.at(*row).is_some_and(|(_, message)| {
+                let invitation = message.invitation.as_ref();
+                invitation.is_some_and(|invitation| invitation.can_answer)
+            })
+        })
+    }
+
+    pub(crate) fn copy_address(&mut self, row: usize, person: usize) {
+        let address = self
+            .at(row)
+            .and_then(|(_, message)| words::address_of(&message.read, person));
+        if let Some(address) = address {
+            self.effects.push(Effect::Copy(address));
+        }
+    }
+
+    pub(crate) fn copy_error_details(&mut self, row: usize) {
+        if let Some((_, message)) = self.at(row) {
+            let (_, details) = words::body_error(&message.body);
+            if !details.is_empty() {
+                self.effects.push(Effect::Copy(details));
+            }
+        }
+    }
+
+    fn file_kind(&self, row: usize, file: usize) -> Option<(FileId, FileKind)> {
+        let file = self.at(row)?.1.attachments.files.get(file)?;
+        Some((file.id.clone(), file.kind))
+    }
+
+    pub(crate) fn open_attachment(&mut self, row: usize, file: usize, window: ParentWindow) {
+        if let Some((file, FileKind::File | FileKind::CloudLink)) = self.file_kind(row, file) {
+            self.asked.insert(file.clone(), Asked::Open);
+            self.send(ReadingCommand::OpenAttachment { file, window });
+        }
+    }
+
+    pub(crate) fn save_attachment(&mut self, row: usize, file: usize, window: ParentWindow) {
+        let Some((id, FileKind::File | FileKind::Program)) = self.file_kind(row, file) else {
+            return;
+        };
+        let name = self
+            .at(row)
+            .and_then(|(_, message)| Some(message.attachments.files.get(file)?.name.clone()));
+        if let Some(name) = name {
+            self.choose(FileChoice::SaveAs(name), Purpose::One(id), window);
+        }
+    }
+
+    pub(crate) fn save_all(&mut self, row: usize, window: ParentWindow) {
+        if let Some((_, message)) = self.at(row)
+            && !message.attachments.files.is_empty()
+        {
+            let purpose = Purpose::All(message.id());
+            self.choose(FileChoice::SaveIn, purpose, window);
+        }
+    }
+
+    /// One chooser at a time: a second one would open over the first.
+    fn choose(&mut self, choice: FileChoice, purpose: Purpose, window: ParentWindow) {
+        if !self.choosing.is_empty() {
+            return;
+        }
+        self.requests += 1;
+        self.choosing.insert(self.requests, purpose);
+        self.effects.push(Effect::Send(Command::ChooseFile {
+            request: self.requests,
+            choice,
+            window,
+        }));
+    }
+
+    /// Does again what failed; when the files themselves are not known, asks for them.
+    pub(crate) fn try_attachment_again(&mut self, row: usize, file: usize, window: ParentWindow) {
+        let Some((id, _)) = self.file_kind(row, file) else {
+            let unknown = self.at(row).is_some_and(|(_, message)| {
+                message.attachments.problem.is_some() && file == message.attachments.files.len()
+            });
+            if unknown {
+                self.try_again(row);
+            }
+            return;
+        };
+        match self.asked.get(&id).cloned() {
+            Some(Asked::Save(to)) => self.send(ReadingCommand::SaveAttachment { file: id, to }),
+            Some(Asked::Open) => self.open_attachment(row, file, window),
+            // It failed with the others of "Save all", whose folder may be what was wrong.
+            None => self.save_attachment(row, file, window),
+        }
+    }
+
+    pub(crate) fn answer_invitation(&mut self, row: usize, answer: &str) {
+        let answer = match answer {
+            "accepted" => InvitationAnswer::Accepted,
+            "tentative" => InvitationAnswer::Tentative,
+            "declined" => InvitationAnswer::Declined,
+            _ => return,
+        };
+        let shown = self
+            .at(row)
+            .map(|(pane, message)| (pane, message.id()))
+            .and_then(|(pane, message)| self.message(pane, message))
+            .and_then(|message| Some((message.id(), message.invitation.as_mut()?)));
+        let Some((message, invitation)) = shown.filter(|(_, invitation)| invitation.can_answer)
+        else {
+            return;
+        };
+        // It shows at once; the core's own word follows.
+        invitation.answer = Some(answer);
+        let title = invitation.title.clone();
+        let text = format!("{}{}", words::answer(answer), words::quoted(&title));
+        self.answered.insert(message, (title, AnswerProgress::None));
+        self.send(ReadingCommand::AnswerInvitation {
+            message,
+            answer,
+            propose: None,
+            comment: String::new(),
+        });
+        let undo = Command::Reading(ReadingCommand::UndoAnswer { message });
+        self.effects.push(Effect::Tell(Notice {
+            text,
+            offer: Some(("Undo", Offer::Send(undo))),
+            error: false,
+            undoable: true,
+        }));
+    }
+
+    pub(crate) fn remove_from_calendar(&mut self, row: usize) {
+        let message = self.at(row).and_then(|(_, message)| {
+            let state = message.invitation.as_ref()?.state;
+            (state == InvitationState::Cancelled { in_calendar: true }).then(|| message.id())
+        });
+        if let Some(message) = message {
+            self.send(ReadingCommand::RemoveFromCalendar { message });
+        }
+    }
+
+    pub(crate) fn open_link(&mut self, row: usize, url: String, window: ParentWindow) {
+        if let Some((pane, message)) = self.at(row) {
+            let message = message.id();
+            self.send(ReadingCommand::OpenLink {
+                pane,
+                message,
+                url,
+                confirmed: false,
+                window,
+            });
+        }
+    }
+}
+
+/// The row in place of messages that are folded away.
+fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
+    Row {
+        id: (pane, RowId::More(folded.from)),
+        more: words::more(folded, calendar),
+        open: false,
+        unread: false,
+        sender: String::new(),
+        address: String::new(),
+        initials: String::new(),
+        summary: String::new(),
+        time: String::new(),
+        preview: String::new(),
+        spoken_name: String::new(),
+        name_mismatch: false,
+        pictures_blocked: false,
+        pictures_from: String::new(),
+        body_state: "loading",
+        body_text: "".into(),
+        page: String::new(),
+        paper: false,
+        error_reason: String::new(),
+        error_details: String::new(),
+        parts: Default::default(),
+    }
+}
+
+#[cfg(test)]
+#[path = "reading_view_tests.rs"]
+mod tests;

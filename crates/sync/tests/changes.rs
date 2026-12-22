@@ -15,50 +15,8 @@ use my_mail_model::{
     CategoryColour, CategoryName, Classification, Day, FailureReason, FlagChange, FlagDates,
     MailAction, Timestamp,
 };
-use my_mail_store::{Acted, Chosen, StepFailure};
 use my_mail_sync::{Activity, Connectivity, Notice};
 use serde_json::json;
-
-impl Bench {
-    /// A mailbox with four messages in the Inbox and one in the folder Work, all of it here.
-    async fn ready() -> Self {
-        let mut bench = Self::new().await;
-        {
-            let mut mailbox = bench.fake.mailbox();
-            mailbox.fill("f-inbox", 4);
-            mailbox.add_folder("work", "root");
-            mailbox.fill("work", 1);
-        }
-        bench.start();
-        bench.up_to_date().await;
-        bench
-    }
-
-    async fn chosen(&self, servers: &[&str]) -> Chosen {
-        let mut ids = Vec::new();
-        for folder in self.folders().await.into_values() {
-            for message in common::messages(&self.store, folder.id).await {
-                if servers.contains(&message.server_id.as_str()) {
-                    ids.push(message.id);
-                }
-            }
-        }
-        assert_eq!(ids.len(), servers.len());
-        Chosen::Messages(ids)
-    }
-
-    /// Does it here and tells the engine.
-    async fn act(&self, servers: &[&str], action: MailAction) -> Acted {
-        let chosen = self.chosen(servers).await;
-        let acted = self.store.act(chosen, action).await.unwrap();
-        self.engine().changed();
-        acted
-    }
-
-    async fn failures(&self) -> Vec<StepFailure> {
-        self.store.take_failures().await.unwrap()
-    }
-}
 
 const FIRST: &str = "f-inbox-0000";
 const SECOND: &str = "f-inbox-0001";

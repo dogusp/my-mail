@@ -16,6 +16,7 @@ use std::thread;
 use rusqlite::{Connection, InterruptHandle};
 use tokio::sync::oneshot;
 
+use crate::files::DataDirectory;
 use crate::{StoreError, database};
 
 /// Its name, as debuggers and `top -H` show it.
@@ -47,6 +48,7 @@ enum Desk {
 
 /// The connection for searching.
 pub(crate) struct Reader {
+    data: DataDirectory,
     path: Arc<Path>,
     desk: Mutex<Desk>,
     current: Current,
@@ -86,10 +88,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Reader {
-    /// For the database at `path`, which is open.
-    pub(crate) fn new(path: Arc<Path>) -> Self {
+    /// For the database in `data`, which is open.
+    pub(crate) fn new(data: DataDirectory) -> Self {
         Self {
-            path,
+            path: Arc::from(data.given_database()),
+            data,
             desk: Mutex::new(Desk::Waiting),
             current: Current::default(),
         }
@@ -133,11 +136,11 @@ impl Reader {
         if matches!(*desk, Desk::Waiting) {
             let (orders, received) = mpsc::channel();
             let (end, ended) = oneshot::channel();
-            let (path, current) = (Arc::clone(&self.path), Arc::clone(&self.current));
+            let (data, current) = (self.data.clone(), Arc::clone(&self.current));
             thread::Builder::new()
                 .name(THREAD_NAME.to_owned())
                 .spawn(move || {
-                    serve(&path, &current, &received);
+                    serve(&data, &current, &received);
                     let _ = end.send(());
                 })
                 .map_err(StoreError::Thread)?;
@@ -165,12 +168,12 @@ impl Reader {
 }
 
 /// The thread: one job after the other, until nobody can send any more.
-fn serve(path: &Path, current: &Current, orders: &mpsc::Receiver<Ordered>) {
+fn serve(data: &DataDirectory, current: &Current, orders: &mpsc::Receiver<Ordered>) {
     let mut open: Option<Connection> = None;
     while let Ok(Ordered { dropped, job }) = orders.recv() {
         let connection = match &mut open {
             Some(connection) => connection,
-            None => match database::open_to_read(path) {
+            None => match database::open_to_read(data) {
                 Ok(connection) => open.insert(connection),
                 Err(error) => {
                     // The next search tries again.
@@ -296,10 +299,10 @@ mod tests {
     #[tokio::test]
     async fn a_database_that_cannot_be_opened_is_an_error_of_the_search() {
         let directory = tempfile::tempdir().unwrap();
-        let reader = Reader::new(Arc::from(directory.path().join("none.db")));
+        let reader = Reader::new(DataDirectory::resolve(directory.path()).unwrap());
         assert!(reader.read(one).await.is_err());
         assert!(reader.read(one).await.is_err());
         reader.close().await;
-        assert!(!directory.path().join("none.db").exists());
+        assert!(!directory.path().join("mail.db").exists());
     }
 }

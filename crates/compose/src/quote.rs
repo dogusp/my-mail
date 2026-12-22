@@ -60,24 +60,24 @@ impl Quote {
                  padding:0 0 0 6pt\">{body}</blockquote>"
             )
         };
-        let mut quote = Self::from_parts(html, &css);
+        let mut quote = Self::from_parts(html, &css, document::MAX_PREFORMATTED_LINES);
         quote.is_cut |= is_cut;
         quote.embedded = embedded;
         quote
     }
 
     /// The quote of a draft that was saved: `html` is what [`html`](Self::html) gave, sanitised
-    /// since, and `css` the rules of the whole draft.
-    pub(crate) fn from_draft(html: String, css: &str) -> Self {
-        Self::from_parts(html, &scope(css, Sheet::Draft))
+    /// since, and `css` the rules of the whole draft. `most_lines` is the limit for its preformatted text.
+    pub(crate) fn from_draft(html: String, css: &str, most_lines: usize) -> Self {
+        Self::from_parts(html, &scope(css, Sheet::Draft), most_lines)
     }
 
-    fn from_parts(html: String, css: &str) -> Self {
+    fn from_parts(html: String, css: &str, most_lines: usize) -> Self {
         let tree = Tree::parse(&html);
         let css = needed(css, &tree);
         let rules = Rules::parse(&css);
         let pictures = &PictureSource::from_url;
-        let read = document::read(&tree, ROOT, Source::Mail, &rules, pictures);
+        let read = document::read_up_to(most_lines, &tree, ROOT, Source::Mail, &rules, pictures);
         let mut pictures = Vec::new();
         collect_pictures(&read.document.blocks, &mut HashSet::new(), &mut pictures);
         // Backgrounds are pictures too, though a document has none.

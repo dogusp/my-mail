@@ -7,10 +7,19 @@ mod common;
 
 use std::fs;
 use std::future::Future as _;
+use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::sync::Arc;
 
-use common::{mode, new_account, permissions_are_ignored, set_mode};
-use my_mail_store::{APPLICATION_ID, SCHEMA_VERSION, Store, StoreError};
+use common::{
+    link, mode, new_account, permissions_are_ignored, remote_folder, remote_message, set_mode,
+};
+use my_mail_model::{DeltaCursor, FolderRole, MessageId};
+use my_mail_search::{Calendar, Query, Weekday};
+use my_mail_store::{
+    APPLICATION_ID, BodyKind, FolderChange, FolderPage, Keeping, KeptBody, MailQuery,
+    MessageChange, MessagePage, SCHEMA_VERSION, SearchOrder, Store, StoreError,
+};
 use rusqlite::Connection;
 
 fn database_in(directory: &Path) -> std::path::PathBuf {
@@ -445,4 +454,152 @@ async fn a_reader_that_never_lets_go_makes_the_open_busy() {
         .close()
         .await
         .unwrap();
+}
+
+/// Writes a message with its text and a draft with a file through `directory`, closes the store, and finds
+/// all of it again through the same path.
+async fn write_and_find_again(directory: &Path) {
+    let first = Store::open(directory).await.unwrap();
+    assert_eq!(
+        first.path(),
+        database_in(directory),
+        "named as it was given"
+    );
+    let account = first.add_account(new_account(1)).await.unwrap().id;
+    let inbox = first
+        .apply_folder_page(
+            account,
+            FolderPage {
+                changes: vec![FolderChange::Upsert(remote_folder(
+                    "inbox",
+                    FolderRole::Inbox,
+                ))],
+                cursor: DeltaCursor::Done(link("folders")),
+            },
+        )
+        .await
+        .unwrap()
+        .added[0];
+    first
+        .apply_message_page(
+            inbox,
+            MessagePage {
+                changes: vec![MessageChange::Upsert(remote_message("one", 1_000))],
+                cursor: DeltaCursor::Done(link("messages")),
+            },
+        )
+        .await
+        .unwrap();
+    let id = search(&first, "subject").await[0];
+    let revision = first.message_to_read(id).await.unwrap().unwrap().revision;
+    let body = KeptBody {
+        kind: BodyKind::Text,
+        content: "the lighthouse".into(),
+        reply_to: Vec::new(),
+        bcc: Vec::new(),
+        web_link: None,
+        attachments: Vec::new(),
+        meeting: None,
+    };
+    let kept = first.keep_body(id, revision, Arc::new(body)).await.unwrap();
+    assert_eq!(kept, Keeping::Kept);
+    let copy = first
+        .copy_for_draft(&mut &b"a file"[..], 100, &|| true)
+        .unwrap();
+    assert_eq!(copy.size(), 6);
+    first.close().await.unwrap();
+
+    let again = Store::open(directory).await.unwrap();
+    assert_eq!(search(&again, "lighthouse").await, [id]);
+    let (body, _) = again.body(id).await.unwrap().unwrap();
+    assert_eq!(body.content, "the lighthouse");
+    again.close().await.unwrap();
+}
+
+async fn search(store: &Store, text: &str) -> Vec<MessageId> {
+    while store.index_waiting().await.unwrap() {}
+    let query = MailQuery {
+        query: Query::parse(text),
+        calendar: Calendar::system(Weekday::Monday),
+    };
+    store
+        .find_messages(query, SearchOrder::Newest, 10)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_link_on_the_way_to_the_data_folder_is_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let disk = root.path().join("disk");
+    fs::create_dir(&disk).unwrap();
+    symlink(&disk, root.path().join("home")).unwrap();
+    // The data folder and one above it do not exist yet, as on the first start.
+    write_and_find_again(&root.path().join("home").join("share").join("my-mail")).await;
+    let real = disk.join("share").join("my-mail");
+    assert_eq!(mode(&real), 0o700);
+    for name in ["mail.db", "bodies", "drafts"] {
+        assert!(real.join(name).exists(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_linked_data_folder_is_followed() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("disk")).unwrap();
+    let directory = root.path().join("my-mail");
+    // A relative link, as `ln -s` makes them.
+    symlink("disk", &directory).unwrap();
+    write_and_find_again(&directory).await;
+    assert!(root.path().join("disk").join("mail.db").is_file());
+    assert!(fs::symlink_metadata(&directory).unwrap().is_symlink());
+}
+
+#[tokio::test]
+async fn behind_a_linked_folder_the_database_itself_is_still_no_link() {
+    let root = tempfile::tempdir().unwrap();
+    let disk = root.path().join("disk");
+    fs::create_dir(&disk).unwrap();
+    let directory = root.path().join("my-mail");
+    symlink(&disk, &directory).unwrap();
+    symlink(root.path().join("other.db"), disk.join("mail.db")).unwrap();
+    let error = Store::open(&directory).await.unwrap_err();
+    assert!(
+        matches!(&error, StoreError::SymbolicLink { path } if *path == database_in(&directory)),
+        "{error:?}"
+    );
+    assert!(!root.path().join("other.db").exists());
+}
+
+#[tokio::test]
+async fn an_error_behind_a_link_does_not_name_where_it_leads() {
+    let root = tempfile::tempdir().unwrap();
+    let disk = root.path().join("private-disk");
+    fs::create_dir(&disk).unwrap();
+    let directory = root.path().join("my-mail");
+    symlink(&disk, &directory).unwrap();
+    let store = Store::open(&directory).await.unwrap();
+
+    // A file where the folder of the copies should be.
+    fs::write(disk.join("drafts"), b"").unwrap();
+    let copy = store
+        .copy_for_draft(&mut &b"a file"[..], 100, &|| true)
+        .unwrap_err();
+    assert!(!format!("{copy:?}").contains("private-disk"), "{copy:?}");
+    assert!(format!("{copy:?}").contains("my-mail/drafts"), "{copy:?}");
+    store.close().await.unwrap();
+
+    // SQLite's own words name the file as it was opened.
+    fs::remove_file(disk.join("mail.db")).unwrap();
+    fs::write(
+        disk.join("mail.db"),
+        b"this is no database at all, only words",
+    )
+    .unwrap();
+    let damaged = Store::open(&directory).await.unwrap_err();
+    assert_eq!(damaged.path(), Some(database_in(&directory).as_path()));
+    assert!(
+        !format!("{damaged:?}").contains("private-disk"),
+        "{damaged:?}"
+    );
 }

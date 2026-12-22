@@ -119,13 +119,13 @@ impl Shelf {
             })
     }
 
-    /// The one `account` starts with.
-    pub(super) fn default_for(&self, account: AccountId, is_reply: bool) -> DraftSignature {
+    /// The one `account` starts with, for new mail or for a reply or a forward.
+    pub(super) fn default_for(&self, account: AccountId, is_answer: bool) -> DraftSignature {
         self.choices
             .iter()
             .find(|choice| choice.account == account)
             .and_then(|choice| {
-                if is_reply {
+                if is_answer {
                     choice.for_answers
                 } else {
                     choice.for_new

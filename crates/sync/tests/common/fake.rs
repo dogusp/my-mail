@@ -36,6 +36,54 @@ pub(crate) struct Folder {
     pub(crate) search: bool,
 }
 
+/// What was deleted for good: a message or a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Destruction {
+    pub(crate) id: String,
+    /// The folder it was in and those that lies in (for a folder: itself first), as the mailbox had said
+    /// last; empty when nobody had asked.
+    pub(crate) way: Vec<Step>,
+    /// How long before that was said of the thing itself.
+    pub(crate) age: Duration,
+    /// The same way as it really was at that moment.
+    pub(crate) really: Vec<String>,
+}
+
+/// One folder on a way up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub(crate) folder: String,
+    /// How long before the mailbox had said where this folder lies; `None` when it was never asked.
+    pub(crate) age: Option<Duration>,
+}
+
+/// What an address through a folder (`/mailFolders/{id}/messages/{id}`) finds. Microsoft does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Addresses {
+    /// Only what is in that folder.
+    ByPlace,
+    /// Whatever has the id, wherever it is.
+    ById,
+    /// Nothing, ever.
+    Broken,
+}
+
+/// The requests that ask about one thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Message,
+    Folder,
+}
+
+/// Something that happens in the mailbox right after it said how something is.
+type Afterwards = Box<dyn FnOnce(&mut State) + Send>;
+
+#[derive(Debug, Clone)]
+struct FolderLook {
+    parent: String,
+    empty: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Message {
     pub(crate) folder: String,
@@ -121,6 +169,18 @@ pub(crate) struct State {
     write_faults: Vec<writes::WriteFault>,
     /// The messages deleted for good.
     pub(crate) destroyed: Vec<String>,
+    /// The same, with where whoever deleted them had just been told that they are.
+    pub(crate) destructions: Vec<Destruction>,
+    /// Every folder each message has been in.
+    pub(crate) been: HashMap<String, BTreeSet<String>>,
+    /// What was last said of a message, and of a folder, and when that arrived.
+    looks: HashMap<String, (Instant, String)>,
+    folder_looks: HashMap<String, (Instant, FolderLook)>,
+    pub(crate) by_folder: Addresses,
+    /// How long the next answers about something take: what is asked, for what (part of the id), how many.
+    slow: Vec<(Look, String, u32, Duration)>,
+    /// What happens once something, by its id, was asked for so many times more.
+    afterwards: Vec<(String, u32, Afterwards)>,
     created: u32,
     base: String,
 }
@@ -174,6 +234,13 @@ impl State {
             writes: Vec::new(),
             write_faults: Vec::new(),
             destroyed: Vec::new(),
+            destructions: Vec::new(),
+            been: HashMap::new(),
+            looks: HashMap::new(),
+            folder_looks: HashMap::new(),
+            by_folder: Addresses::ByPlace,
+            slow: Vec::new(),
+            afterwards: Vec::new(),
             created: 0,
             base,
         }
@@ -194,6 +261,10 @@ impl State {
             message: message.to_owned(),
             property,
         });
+        if property.is_none() {
+            let been = self.been.entry(message.to_owned()).or_default();
+            been.insert(folder.to_owned());
+        }
         // Its folder's counts moved with it.
         self.folder_touches.push((seq, folder.to_owned()));
     }
@@ -233,6 +304,155 @@ impl State {
             }
         }
         true
+    }
+
+    /// The next `times` answers about something whose id contains `part` take `delay`.
+    pub(crate) fn slow(&mut self, look: Look, part: &str, times: u32, delay: Duration) {
+        self.slow.push((look, part.to_owned(), times, delay));
+    }
+
+    /// `change` happens right after the mailbox was asked for `id` for the `nth` time from now.
+    pub(crate) fn after_look(
+        &mut self,
+        id: &str,
+        nth: u32,
+        change: impl FnOnce(&mut Self) + Send + 'static,
+    ) {
+        self.afterwards.push((id.to_owned(), nth, Box::new(change)));
+    }
+
+    /// How long the answer about `id` takes.
+    fn takes(&mut self, look: Look, id: &str) -> Duration {
+        let slow = self.slow.iter_mut().find(|(what, part, times, _)| {
+            *what == look && *times > 0 && id.contains(part.as_str())
+        });
+        match slow {
+            Some((_, _, times, delay)) => {
+                *times -= 1;
+                *delay
+            }
+            None => self.delay,
+        }
+    }
+
+    /// `id` was asked for, and is answered.
+    fn looked(&mut self, id: &str) {
+        for (what, left, _) in &mut self.afterwards {
+            if what == id {
+                *left = left.saturating_sub(1);
+            }
+        }
+        let is_due = |(_, left, _): &(String, u32, Afterwards)| *left == 0;
+        while let Some(at) = self.afterwards.iter().position(is_due) {
+            let (_, _, change) = self.afterwards.remove(at);
+            change(self);
+        }
+    }
+
+    /// The folders `id` lies in, itself first: as last said, or else as they are.
+    fn way_up(&self, id: &str) -> Vec<Step> {
+        let mut way: Vec<Step> = Vec::new();
+        let mut at = id.to_owned();
+        while way.len() <= self.folders.len() {
+            let said = self.folder_looks.get(&at);
+            way.push(Step {
+                folder: at.clone(),
+                age: said.map(|(when, _)| when.elapsed()),
+            });
+            at = match (said, self.folders.get(&at)) {
+                (Some((_, look)), _) => look.parent.clone(),
+                (None, Some(folder)) => folder.parent.clone(),
+                (None, None) => break,
+            };
+        }
+        way
+    }
+
+    /// The same as they are.
+    fn really_up(&self, id: &str) -> Vec<String> {
+        let mut way = vec![id.to_owned()];
+        while let Some(folder) = way.last().and_then(|at| self.folders.get(at))
+            && way.len() <= self.folders.len()
+        {
+            way.push(folder.parent.clone());
+        }
+        way
+    }
+
+    /// Message `id` is deleted for good. Between the answer that says where it is and this request
+    /// anything can happen; so what counts is that answer, and how old it is. It counts once: without
+    /// another look nothing is known about the message any more.
+    pub(super) fn destroy(&mut self, id: &str) {
+        let really = self.really_up(&self.messages[id].folder);
+        self.delete(id);
+        let (way, age) = match self.looks.get(id) {
+            Some((when, folder)) => (self.way_up(folder), when.elapsed()),
+            None => (Vec::new(), Duration::MAX),
+        };
+        self.destroyed.push(id.to_owned());
+        self.destructions.push(Destruction {
+            id: id.to_owned(),
+            way,
+            age,
+            really,
+        });
+    }
+
+    /// Folder `id` is deleted for good, with whatever it was said to hold.
+    pub(super) fn destroy_folder(&mut self, id: &str) {
+        let look = self.folder_looks.get(id).cloned();
+        let inside: Vec<(String, String)> = self
+            .messages
+            .iter()
+            .filter(|(_, message)| self.is_under(&message.folder, id))
+            .map(|(message, inside)| (message.clone(), inside.folder.clone()))
+            .collect();
+        let age = look
+            .as_ref()
+            .map_or(Duration::MAX, |(when, _)| when.elapsed());
+        if look.as_ref().is_none_or(|(_, look)| !look.empty) {
+            for (message, folder) in inside {
+                self.destroyed.push(message.clone());
+                self.destructions.push(Destruction {
+                    id: message,
+                    way: self.way_up(&folder),
+                    age,
+                    really: self.really_up(&folder),
+                });
+            }
+        }
+        let way = if look.is_some() {
+            self.way_up(id)
+        } else {
+            Vec::new()
+        };
+        self.destructions.push(Destruction {
+            id: id.to_owned(),
+            way,
+            age,
+            really: self.really_up(id),
+        });
+        self.remove_folder(id);
+    }
+
+    fn looked_at_folder(&mut self, id: &str, arrives: Instant) {
+        let look = FolderLook {
+            parent: self.folders[id].parent.clone(),
+            empty: !self.messages.values().any(|message| message.folder == id)
+                && !self.folders.values().any(|folder| folder.parent == id),
+        };
+        self.folder_looks.insert(id.to_owned(), (arrives, look));
+    }
+
+    /// Something was to be deleted for good and was not: it has to be looked for again first.
+    pub(super) fn forget_look(&mut self, path: &str) {
+        let parts: Vec<&str> = path.split('/').collect();
+        if let [.., kind, id, "permanentDelete"] = parts.as_slice() {
+            match *kind {
+                "messages" => drop(self.looks.remove(*id)),
+                _ => drop(self.folder_looks.remove(*id)),
+            }
+        }
     }
 
     pub(crate) fn remove_folder(&mut self, id: &str) {
@@ -340,6 +560,7 @@ impl State {
     pub(crate) fn heal(&mut self) {
         self.faults.clear();
         self.write_faults.clear();
+        self.slow.clear();
     }
 
     /// How many requests had `part` in their path or query.
@@ -571,7 +792,9 @@ impl State {
             .find(|fault| fault.times > 0 && asked.contains(&fault.part))
         {
             fault.times -= 1;
-            return fault.answer.clone();
+            let answer = fault.answer.clone();
+            self.turned_away(request);
+            return answer;
         }
         let call = path.replace("%24", "$");
         let call = format!("{} {}", request.method, call.trim_start_matches("/v1.0/me"));
@@ -595,7 +818,11 @@ impl State {
                     .find(|(name, ..)| name == id)
                     .map_or(*id, |(_, id, _)| *id);
                 if self.folders.contains_key(id) {
-                    ResponseTemplate::new(200).set_body_json(self.folder_json(id))
+                    let delay = self.takes(Look::Folder, id);
+                    self.looked_at_folder(id, Instant::now() + delay);
+                    let answer = ResponseTemplate::new(200).set_body_json(self.folder_json(id));
+                    self.looked(id);
+                    return answer.set_delay(delay);
                 } else {
                     error(404, "ErrorItemNotFound")
                 }
@@ -616,8 +843,18 @@ impl State {
                     .collect();
                 ResponseTemplate::new(200).set_body_json(json!({ "value": list }))
             }
+            ["messages"] => {
+                let filter = query.get("$filter").map_or("", String::as_str);
+                ResponseTemplate::new(200).set_body_json(self.drafts_with(filter))
+            }
             ["messages", id] if self.messages.contains_key(*id) => {
-                ResponseTemplate::new(200).set_body_json(self.message_json(id, None))
+                let folder = self.messages[*id].folder.clone();
+                let delay = self.takes(Look::Message, id);
+                self.looks
+                    .insert((*id).to_owned(), (Instant::now() + delay, folder));
+                let answer = ResponseTemplate::new(200).set_body_json(self.message_json(id, None));
+                self.looked(id);
+                return answer.set_delay(delay);
             }
             ["messages", id, "attachments"] if self.messages.contains_key(*id) => {
                 ResponseTemplate::new(200).set_body_json(json!({"value": []}))

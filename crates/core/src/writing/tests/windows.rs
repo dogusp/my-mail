@@ -7,6 +7,7 @@ use my_mail_sync::Connectivity;
 
 use super::super::*;
 use super::support::{Bench, Fault, PNG, Tokens};
+use crate::ProblemReason;
 
 #[tokio::test]
 async fn a_new_mail_is_saved_here_and_on_the_server() {
@@ -272,9 +273,16 @@ async fn a_change_on_another_device_is_kept_beside_ours() {
         mails.values_mut().next().unwrap().html = "<p>theirs</p>".into();
     });
     bench.write(compose, "mine, longer");
-    bench
+    let notice = bench
         .notice(|notice| matches!(notice, Notice::ChangedElsewhere { .. }))
         .await;
+    assert!(matches!(
+        notice,
+        Notice::ChangedElsewhere {
+            still_draft: true,
+            ..
+        }
+    ));
     let mut texts: Vec<_> = bench
         .graph
         .drafts()
@@ -308,6 +316,63 @@ async fn a_change_on_another_device_is_kept_beside_ours() {
         .await;
     assert_eq!(bench.graph.drafts().len(), 2);
     bench.stop().await;
+}
+
+/// A draft that another device changed too, as the notice says.
+async fn parted(bench: &mut Bench) -> (ComposeId, DraftId) {
+    let compose = bench.written("mine").await;
+    bench.saved(compose).await;
+    bench.graph.elsewhere(|mails| {
+        mails.values_mut().next().unwrap().html = "<p>theirs</p>".into();
+    });
+    bench.write(compose, "mine, longer");
+    let notice = bench
+        .notice(|notice| matches!(notice, Notice::ChangedElsewhere { .. }))
+        .await;
+    let Notice::ChangedElsewhere { draft, .. } = notice else {
+        unreachable!()
+    };
+    (compose, draft)
+}
+
+#[tokio::test]
+async fn the_version_of_another_device_opens_beside_ours() {
+    let mut bench = Bench::new().await;
+    let (_, draft) = parted(&mut bench).await;
+    let (_, content) = bench.open(Start::OtherVersion(draft)).await;
+    assert!(content.body.contains("theirs"), "{}", content.body);
+    assert_eq!(bench.graph.drafts().len(), 2);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn keeping_ours_deletes_the_version_of_another_device() {
+    let mut bench = Bench::new().await;
+    let (_, draft) = parted(&mut bench).await;
+    bench.send(WritingCommand::DropOtherVersion { draft });
+    bench
+        .until("theirs is gone", async || {
+            let drafts = bench.graph.drafts();
+            drafts.len() == 1 && drafts[0].html.contains("mine")
+        })
+        .await;
+    // It was chosen: there is nothing to open or to delete any more.
+    let compose = bench.next_compose();
+    let start = Start::OtherVersion(draft);
+    bench.send(WritingCommand::Open { compose, start });
+    let reason = bench
+        .find(|event| match event {
+            WritingEvent::NotOpened {
+                compose: refused,
+                problem,
+            } if *refused == compose => Some(problem.reason),
+            _ => None,
+        })
+        .await;
+    assert_eq!(reason, ProblemReason::NotFound);
+    bench.send(WritingCommand::DropOtherVersion { draft });
+    bench.stop().await;
+    assert_eq!(bench.graph.drafts().len(), 1);
 }
 
 #[tokio::test]
@@ -443,6 +508,9 @@ async fn another_account_takes_the_mail_with_its_files_and_leaves_nothing() {
 #[tokio::test]
 async fn what_is_thrown_away_comes_back_until_the_time_is_over() {
     let mut bench = Bench::new().await;
+    bench.stop().await;
+    bench.config.undo_discard = Duration::from_secs(3600);
+    bench.start();
     let compose = bench.written("no").await;
     bench.saved(compose).await;
     bench.send(WritingCommand::Discard { compose });
@@ -456,8 +524,12 @@ async fn what_is_thrown_away_comes_back_until_the_time_is_over() {
         compose: Some(compose),
     });
     assert!(bench.content(compose).await.body.contains("no"));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // It is a draft like any other again: ending my-mail does not throw it away.
+    bench.stop().await;
     assert_eq!(bench.graph.drafts().len(), 1);
+    bench.config.undo_discard = Duration::from_millis(50);
+    bench.start();
+    let (compose, _) = bench.open(Start::Draft(draft)).await;
     bench.send(WritingCommand::Discard { compose });
     bench.closed(compose).await;
     bench
@@ -624,7 +696,7 @@ async fn a_large_file_can_be_stopped_and_one_that_is_refused_tried_again() {
     bench.graph.fail("PUT", Fault::Silent);
     let compose = bench.open_new().await;
     bench.attach(compose, "large.bin", &large);
-    bench.graph.struck().await;
+    bench.graph.struck("PUT").await;
     let state = bench
         .state(compose, |state| {
             matches!(state.files.first(), Some(file) if matches!(file.progress, FileProgress::Uploading { .. }))
@@ -842,6 +914,22 @@ async fn signatures_follow_the_account_until_the_user_chooses() {
     });
     let state = bench.state(compose, |state| state.account == second).await;
     assert_eq!(state.signature, ShownSignature::None, "taken out stays out");
+
+    // What an account starts replies with goes under a forward too.
+    let message = bench.received("f", "<p>See this</p>", &[], |_| {}).await;
+    bench.send(WritingCommand::ChooseSignature {
+        account: first,
+        replies: true,
+        signature: Some(home),
+    });
+    let (compose, _) = bench
+        .open(Start::Answer {
+            message,
+            kind: AnswerKind::Forward,
+        })
+        .await;
+    let state = bench.state(compose, |_| true).await;
+    assert_eq!(state.signature, ShownSignature::Kept(home));
 
     bench.send(WritingCommand::RemoveSignature { signature: work });
     let left = all(&mut bench, &|all| all.all.len() == 1).await;

@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use wiremock::{Request, ResponseTemplate};
 
-use super::{Folder, State, WELL_KNOWN};
+use super::{Addresses, Folder, State, WELL_KNOWN};
 
 /// How one request of a batch goes wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,20 @@ fn refused(status: u16, code: &str) -> Answer {
 
 fn gone() -> Answer {
     refused(404, "ErrorItemNotFound")
+}
+
+/// The parts of an address after `/me/`.
+fn segments(path: &str) -> Vec<String> {
+    let me = path.strip_prefix("/me/").unwrap();
+    me.split('/')
+        .map(|part| {
+            url::form_urlencoded::parse(format!("x={part}").as_bytes())
+                .next()
+                .unwrap()
+                .1
+                .into_owned()
+        })
+        .collect()
 }
 
 fn text(body: &Value, name: &str) -> Option<String> {
@@ -69,6 +83,7 @@ impl State {
                 template.set_body_json(answer)
             };
         }
+        let mut statuses = std::collections::HashMap::new();
         let responses: Vec<Value> = body["requests"]
             .as_array()
             .unwrap()
@@ -85,11 +100,61 @@ impl State {
                         .contains("ImmutableId"),
                     "ids that do not change when a message moves"
                 );
-                let (status, body) = self.write(method, url, &one["body"]);
+                let depends = one["dependsOn"].as_array().into_iter().flatten();
+                let is_done = |id: &Value| matches!(statuses.get(id), Some(200..=299));
+                let (status, body) = if !depends.into_iter().all(is_done) {
+                    refused(424, "FailedDependency")
+                } else if method == "GET" {
+                    self.find(url)
+                } else {
+                    self.write(method, url, &one["body"])
+                };
+                statuses.insert(one["id"].clone(), status);
                 json!({"id": one["id"], "status": status, "body": body})
             })
             .collect();
         ResponseTemplate::new(200).set_body_json(json!({ "responses": responses }))
+    }
+
+    /// A `GET` inside a batch: whether something is where its address says.
+    fn find(&mut self, url: &str) -> Answer {
+        let said = format!("GET {url}");
+        let fault = self.write_faults.iter_mut().find(|fault| {
+            fault.times > 0 && fault.part.starts_with("GET ") && said.contains(&fault.part)
+        });
+        if let Some(WriteFault {
+            times,
+            trouble: Trouble::Refused(status, code),
+            ..
+        }) = fault
+        {
+            *times -= 1;
+            return refused(*status, code);
+        }
+        let path = url.split('?').next().unwrap();
+        let parts = segments(path);
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let ["mailFolders", folder, kind, id] = parts.as_slice() else {
+            return refused(400, "BadRequest");
+        };
+        if self.is_at(folder, kind, id) {
+            (200, json!({"id": id}))
+        } else {
+            gone()
+        }
+    }
+
+    /// Whether the address of `id` through `folder` finds it.
+    fn is_at(&self, folder: &str, kind: &str, id: &str) -> bool {
+        let is_in = match kind {
+            "messages" => self.messages.get(id).map(|message| &message.folder),
+            _ => self.folders.get(id).map(|folder| &folder.parent),
+        };
+        match self.by_folder {
+            Addresses::ByPlace => is_in.is_some_and(|is_in| is_in == folder),
+            Addresses::ById => is_in.is_some(),
+            Addresses::Broken => false,
+        }
     }
 
     fn write(&mut self, method: &str, path: &str, body: &Value) -> Answer {
@@ -103,30 +168,44 @@ impl State {
                 fault.times -= 1;
                 fault.trouble
             });
-        match trouble {
+        let answer = match trouble {
             Some(Trouble::Refused(status, code)) => refused(status, code),
             Some(Trouble::DoneButFailed) => {
                 self.do_write(method, path, body);
                 refused(500, "ErrorInternalServerError")
             }
             None => self.do_write(method, path, body),
+        };
+        self.forget_look(path);
+        answer
+    }
+
+    /// A whole request was turned away, with everything in it.
+    pub(super) fn turned_away(&mut self, request: &Request) {
+        self.forget_look(request.url.path());
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        for part in body["requests"].as_array().into_iter().flatten() {
+            self.forget_look(part["url"].as_str().unwrap());
         }
     }
 
     fn do_write(&mut self, method: &str, path: &str, body: &Value) -> Answer {
-        let me = path.strip_prefix("/me/").unwrap();
-        let decoded: Vec<String> = me
-            .split('/')
-            .map(|part| {
-                url::form_urlencoded::parse(format!("x={part}").as_bytes())
-                    .next()
-                    .unwrap()
-                    .1
-                    .into_owned()
-            })
-            .collect();
+        let decoded = segments(path);
         let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
         match (method, parts.as_slice()) {
+            ("POST", ["messages"]) => {
+                let id = self.add_draft(body);
+                (201, self.message_json(&id, None))
+            }
+            ("POST", ["messages", id, "send"]) => self.send(id),
+            (
+                "POST",
+                [
+                    "messages",
+                    id,
+                    verb @ ("createReply" | "createReplyAll" | "createForward"),
+                ],
+            ) => self.answer_message(id, verb),
             ("PATCH", ["messages", id]) => self.patch_message(id, body),
             ("POST", ["messages", id, "move"]) => {
                 let Some(to) = self.destination(body) else {
@@ -138,12 +217,24 @@ impl State {
                 self.move_message(id, &to);
                 (201, json!({"id": id}))
             }
-            ("POST", ["messages", id, "permanentDelete"]) => {
-                if !self.messages.contains_key(*id) {
+            (
+                "POST",
+                [
+                    "mailFolders",
+                    folder,
+                    kind @ ("messages" | "childFolders"),
+                    id,
+                    "permanentDelete",
+                ],
+            ) => {
+                if !self.is_at(folder, kind, id) {
                     return gone();
                 }
-                self.delete(id);
-                self.destroyed.push((*id).to_owned());
+                if *kind == "messages" {
+                    self.destroy(id);
+                } else {
+                    self.destroy_folder(id);
+                }
                 (204, Value::Null)
             }
             ("POST", ["mailFolders"]) => self.create(super::ROOT, body),
@@ -168,13 +259,6 @@ impl State {
                 };
                 let name = folder.name.clone();
                 self.place_folder(id, &to, &name)
-            }
-            ("POST", ["mailFolders", id, "permanentDelete"]) => {
-                if !self.folders.contains_key(*id) {
-                    return gone();
-                }
-                self.remove_folder(id);
-                (204, Value::Null)
             }
             _ => self.write_setting(method, &parts, body),
         }
@@ -257,6 +341,9 @@ impl State {
         if !self.messages.contains_key(id) {
             return gone();
         }
+        if self.messages[id].folder == "f-drafts" {
+            self.write_draft(id, body);
+        }
         if let Some(read) = body.get("isRead").and_then(Value::as_bool) {
             self.change(id, "isRead", |message| message.read = read);
         }
@@ -288,6 +375,107 @@ impl State {
             self.change(id, "categories", |message| message.categories = names);
         }
         (200, json!({"id": id}))
+    }
+
+    // ----- Drafts -----
+
+    fn add_draft(&mut self, body: &Value) -> String {
+        self.created += 1;
+        let id = format!("draft-{}", self.created);
+        // They are the newest of the mailbox.
+        self.add_message(&id, "f-drafts", 2_000_000 + self.created);
+        self.write_draft(&id, body);
+        id
+    }
+
+    /// What a draft is written with; `lastModifiedDateTime` moves on, as it does there.
+    fn write_draft(&mut self, id: &str, body: &Value) {
+        self.created += 1;
+        let modified = super::time(2_000_000 + self.created);
+        self.change(id, "subject", |message| {
+            if let Some(subject) = text(body, "subject") {
+                message.subject = subject;
+            }
+            // What the user wrote is read; a flag or a category says nothing of that.
+            if ["subject", "body"]
+                .iter()
+                .any(|name| body.get(name).is_some())
+            {
+                message.read = true;
+            }
+            let own = &mut message.properties;
+            own.insert("lastModifiedDateTime".into(), json!(modified));
+            for name in [
+                "body",
+                "toRecipients",
+                "ccRecipients",
+                "bccRecipients",
+                "singleValueExtendedProperties",
+            ] {
+                if let Some(value) = body.get(name) {
+                    own.insert(name.to_owned(), value.clone());
+                }
+            }
+        });
+    }
+
+    /// The draft leaves for Sent Items; one that has gone is not sent again.
+    fn send(&mut self, id: &str) -> Answer {
+        match self.messages.get(id) {
+            None => gone(),
+            Some(message) if message.folder != "f-drafts" => refused(400, "ErrorInvalidOperation"),
+            Some(_) => {
+                self.move_message(id, "f-sent");
+                (202, Value::Null)
+            }
+        }
+    }
+
+    fn answer_message(&mut self, id: &str, verb: &str) -> Answer {
+        let Some(message) = self.messages.get(id) else {
+            return gone();
+        };
+        let forward = verb == "createForward";
+        let sender =
+            json!([{"emailAddress": {"name": "Someone", "address": "someone@example.com"}}]);
+        let body = json!({
+            "subject": format!("{}: {}", if forward { "Fw" } else { "Re" }, message.subject),
+            "body": {"contentType": "html", "content": "<p>Exchange's own quote</p>"},
+            "toRecipients": if forward { json!([]) } else { sender },
+        });
+        let new = self.add_draft(&body);
+        (201, self.message_json(&new, None))
+    }
+
+    /// The drafts written with a key that `filter` asks for.
+    pub(super) fn drafts_with(&self, filter: &str) -> Value {
+        let found: Vec<Value> = self
+            .messages
+            .iter()
+            .filter(|(_, message)| {
+                let key = message.properties.get("singleValueExtendedProperties");
+                key.and_then(|key| key[0]["value"].as_str())
+                    .is_some_and(|key| filter.contains(key))
+            })
+            .map(|(id, _)| self.message_json(id, None))
+            .collect();
+        json!({ "value": found })
+    }
+
+    /// The subjects and the HTML of the messages in a folder, the oldest first.
+    pub(crate) fn written(&self, folder: &str) -> Vec<(String, String)> {
+        let mut inside: Vec<_> = self
+            .messages
+            .values()
+            .filter(|message| message.folder == folder)
+            .collect();
+        inside.sort_by_key(|message| message.received);
+        let html = |message: &&super::Message| {
+            let body = message.properties.get("body");
+            let html = body.and_then(|body| body["content"].as_str());
+            (message.subject.clone(), html.unwrap_or_default().to_owned())
+        };
+        inside.iter().map(html).collect()
     }
 
     fn is_taken(&self, parent: &str, name: &str, but: &str) -> bool {

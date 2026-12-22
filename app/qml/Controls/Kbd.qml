@@ -8,6 +8,8 @@ Rectangle {
     id: kbd
 
     property string keys
+    // On a selected row `muted` does not reach 4.5:1 (§2.2).
+    property bool soft: false
 
     implicitWidth: label.implicitWidth + 2 * Theme.kbdPaddingHorizontal + 2 * Theme.borderWidth
     implicitHeight: Theme.textXsLine + 2 * Theme.kbdPaddingVertical + 2 * Theme.borderWidth
@@ -26,7 +28,7 @@ Rectangle {
         font.family: Theme.fontFamily
         font.pixelSize: Theme.textXs
         font.weight: Theme.weightMedium
-        color: kbd.enabled ? Theme.muted : Theme.faint
+        color: !kbd.enabled ? Theme.faint : kbd.soft ? Theme.textSoft : Theme.muted
     }
 
     Accessible.ignored: true

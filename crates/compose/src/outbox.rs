@@ -125,6 +125,13 @@ pub enum FailureReason {
     /// It was tried [`MAX_ATTEMPTS`] times.
     #[error("it was tried too often")]
     TriedTooOften,
+    /// It was sent from another device before this one came to it, perhaps with another text. It is
+    /// not [sent again](OutboxItem::send_again): the recipients would have it twice.
+    #[error("it was sent from another device")]
+    SentElsewhere,
+    /// It was thrown away on another device. Only the user can say that it goes all the same.
+    #[error("it was deleted on another device")]
+    DeletedElsewhere,
 }
 
 /// Where a message is on its way.
@@ -192,6 +199,7 @@ pub struct OutboxItem {
     attempts: u32,
     /// How many of them count towards [`MAX_ATTEMPTS`].
     counted: u32,
+    unanswered: bool,
     uploads_pending: bool,
 }
 
@@ -204,6 +212,8 @@ pub struct Record {
     pub attempts: u32,
     /// How many of them count towards [`MAX_ATTEMPTS`].
     pub counted: u32,
+    /// Whether one of them ended without an answer.
+    pub unanswered: bool,
     /// Whether files are still being uploaded.
     pub uploads_pending: bool,
 }
@@ -225,6 +235,7 @@ impl OutboxItem {
             state,
             attempts: 0,
             counted: 0,
+            unanswered: false,
             uploads_pending,
         }
     }
@@ -252,6 +263,7 @@ impl OutboxItem {
             state,
             attempts: record.attempts.max(begun),
             counted: record.counted,
+            unanswered: record.unanswered || begun > 0,
             uploads_pending: record.uploads_pending,
         }
     }
@@ -263,8 +275,16 @@ impl OutboxItem {
             state: self.state,
             attempts: self.attempts,
             counted: self.counted,
+            unanswered: self.unanswered,
             uploads_pending: self.uploads_pending,
         }
+    }
+
+    /// Whether an attempt ended without an answer, so that one of ours may be what sent the message
+    /// when it turns out to be sent. An attempt that was turned away is no reason to think so.
+    #[must_use]
+    pub const fn was_unanswered(&self) -> bool {
+        self.unanswered
     }
 
     /// Where it is.
@@ -402,6 +422,7 @@ impl OutboxItem {
             }
             Outcome::NoAnswer if self.state == State::Sending(attempt) => {
                 self.state = State::Unknown(attempt);
+                self.unanswered = true;
                 Ok(())
             }
             Outcome::NotAccepted(wait) if is_current => {
@@ -449,9 +470,11 @@ impl OutboxItem {
     /// second copy.
     ///
     /// # Errors
-    /// In every other state.
+    /// In every other state, and when it was sent from another device.
     pub fn send_again(&mut self) -> Result<(), NotNow> {
-        if !matches!(self.state, State::Failed(_) | State::Unknown(_)) {
+        if !matches!(self.state, State::Failed(_) | State::Unknown(_))
+            || self.state == State::Failed(FailureReason::SentElsewhere)
+        {
             return Err(self.not_now());
         }
         self.counted = 0;
@@ -460,11 +483,15 @@ impl OutboxItem {
     }
 
     /// The user found it among the sent messages themselves, or no longer wants to be asked about a
-    /// message that may have been sent.
+    /// message that may have been sent, or was sent from another device.
     ///
     /// # Errors
     /// When there is no such question.
     pub fn dismiss(&mut self) -> Result<(), NotNow> {
+        if self.state == State::Failed(FailureReason::SentElsewhere) {
+            self.state = State::Sent;
+            return Ok(());
+        }
         self.verified(Evidence::Sent)
     }
 }
@@ -500,6 +527,30 @@ mod tests {
         assert!(!item.can_take_back() && item.take_back().is_err());
         item.finish(attempt, Outcome::Accepted).unwrap();
         assert!(item.state() == State::Sent && !item.is_open());
+    }
+
+    #[test]
+    fn only_an_attempt_without_an_answer_leaves_a_doubt() {
+        let (mut item, first) = sending();
+        item.finish(first, Outcome::NotAccepted(Wait::Nothing))
+            .unwrap();
+        assert!(!item.was_unanswered(), "it was turned away");
+        let second = item.begin(NOW).unwrap();
+        assert!(!item.was_unanswered());
+        item.finish(second, Outcome::NoAnswer).unwrap();
+        assert!(item.was_unanswered());
+        // It stays so whatever comes after, also when it is written down.
+        item.send_again().unwrap();
+        let third = item.begin(NOW).unwrap();
+        item.finish(third, Outcome::Refused(FailureReason::Refused))
+            .unwrap();
+        assert!(OutboxItem::restored(item.record()).was_unanswered());
+        // The program ended during an attempt.
+        let (item, _) = sending();
+        assert!(!item.was_unanswered());
+        assert!(OutboxItem::restored(item.record()).was_unanswered());
+        // A message the user sends anew is another one.
+        assert!(!queued().was_unanswered());
     }
 
     #[test]
@@ -728,7 +779,8 @@ mod tests {
                             prop_assert_eq!(copies, 0, "taken back after it was sent");
                         }
                     }
-                    Happens::Uploads(pending) => item.set_uploads_pending(pending),
+                    Happens::Uploads(pending) => item.set_unanswered: false,
+            uploads_pending(pending),
                     Happens::Wait(wait) => {
                         let wait = if wait { Wait::Connection } else { Wait::Nothing };
                         let _ = item.wait_for(wait);
@@ -777,5 +829,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_was_sent_from_another_device_is_never_sent_again() {
+        let mut item = OutboxItem::new(NOW, UndoWindow::Off, false);
+        item.fail(FailureReason::SentElsewhere).unwrap();
+        assert!(item.send_again().is_err());
+        assert!(item.can_take_back(), "its text is still the user's");
+        item.dismiss().unwrap();
+        assert_eq!(item.state(), State::Sent);
+    }
+
+    #[test]
+    fn what_was_deleted_on_another_device_goes_when_the_user_says_so() {
+        let mut item = OutboxItem::new(NOW, UndoWindow::Off, false);
+        item.fail(FailureReason::DeletedElsewhere).unwrap();
+        assert!(item.dismiss().is_err(), "nobody sent it");
+        item.send_again().unwrap();
+        assert_eq!(item.state(), State::Queued(Wait::Nothing));
     }
 }

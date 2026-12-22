@@ -1,0 +1,1318 @@
+use my_mail_core::writing::{
+    AccountSignatures, FailureReason, FileFault, FileProgress, SignatureRow,
+};
+use my_mail_core::{AccountKind, AccountSummary, Picture, SafeFileName};
+
+use super::super::mail_data::tests::account;
+use super::super::when::tests::calendar;
+use super::*;
+
+const NOW: i64 = 1_797_325_200_000;
+
+fn message(id: i64) -> MessageId {
+    MessageId::from_raw(id).expect("a message's id")
+}
+
+fn draft(id: i64) -> DraftId {
+    DraftId::from_raw(id).expect("a draft's id")
+}
+
+fn list(text: &str) -> RecipientList {
+    let mut list = RecipientList::new();
+    list.add_text(text);
+    list
+}
+
+fn problem(reason: ProblemReason) -> Problem {
+    Problem {
+        reason,
+        details: String::new(),
+    }
+}
+
+fn picture() -> Picture {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend(4_u32.to_be_bytes());
+    bytes.extend(3_u32.to_be_bytes());
+    Picture::read(bytes).expect("a small picture")
+}
+
+fn file(id: i64, name: &str, progress: FileProgress) -> FileRow {
+    FileRow {
+        id,
+        name: SafeFileName::new(name),
+        size: 1 << 20,
+        progress,
+    }
+}
+
+/// A desk with two accounts and two signatures, and what it did.
+struct Bench {
+    desk: Desk,
+    work: AccountSummary,
+    home: AccountSummary,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        let home = account(AccountKind::Personal, "alex@example.org");
+        let mut desk = Desk::default();
+        desk.apply(&Event::Accounts(vec![work.clone(), home.clone()]));
+        let mut bench = Self { desk, work, home };
+        bench.hear(WritingEvent::Signatures(Signatures {
+            all: [(1, "Work"), (2, "Short")]
+                .map(|(id, name)| SignatureRow {
+                    id: SignatureId(id),
+                    name: name.to_owned(),
+                    html: String::new(),
+                })
+                .to_vec(),
+            choices: vec![AccountSignatures {
+                account: bench.work.id,
+                for_new: Some(SignatureId(1)),
+                for_replies: Some(SignatureId(2)),
+            }],
+        }));
+        bench
+    }
+
+    fn hear(&mut self, event: WritingEvent) {
+        self.desk.apply(&Event::Writing(event));
+    }
+
+    /// What it sends, but nothing else it does.
+    fn sent(&mut self) -> Vec<WritingCommand> {
+        let effects = self.desk.take_effects().into_iter();
+        effects
+            .filter_map(|effect| match effect {
+                Effect::Send(Command::Writing(command)) => Some(command),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn told(&mut self) -> Told {
+        let told: Vec<Told> = (self.desk.take_effects().into_iter())
+            .filter_map(|effect| match effect {
+                Effect::Tell(told) => Some(told),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "one toast");
+        told.into_iter().next().expect("a toast")
+    }
+
+    /// The number of the mail the desk asks to open now.
+    fn opening(&mut self) -> (ComposeId, Start) {
+        let sent = self.sent();
+        let opened = sent.into_iter().find_map(|command| match command {
+            WritingCommand::Open { compose, start } => Some((compose, start)),
+            _ => None,
+        });
+        opened.expect("something opens")
+    }
+
+    fn state(&self, compose: ComposeId, kind: DraftKind) -> DraftState {
+        DraftState {
+            compose,
+            draft: None,
+            kind,
+            account: self.work.id,
+            subject: String::new(),
+            to: RecipientList::new(),
+            cc: RecipientList::new(),
+            bcc: RecipientList::new(),
+            signature: ShownSignature::Kept(SignatureId(1)),
+            has_quote: kind != DraftKind::New,
+            files: Vec::new(),
+            save: SaveState::Nothing,
+            audience: None,
+        }
+    }
+
+    fn arrives(&mut self, state: DraftState) {
+        self.hear(WritingEvent::Opened(Box::new(Content {
+            compose: state.compose,
+            kind: state.kind,
+            body: "<p>Hello</p>".to_owned(),
+            signature: "<p>Alex</p>".to_owned(),
+            quote: "<p>Before</p>".to_owned(),
+            quote_from: "Tom Becker".to_owned(),
+            quote_at: Some(Timestamp::from_unix_millis(NOW)),
+            is_copy: false,
+        })));
+        self.hear(WritingEvent::State(Box::new(state)));
+    }
+
+    /// A new mail in its window.
+    fn new_mail(&mut self) -> ComposeId {
+        self.desk.write(None);
+        let (id, start) = self.opening();
+        assert_eq!(start, Start::New { account: None });
+        self.arrives(self.state(id, DraftKind::New));
+        self.desk.take_effects();
+        id
+    }
+
+    /// An answer to `at`, above it.
+    fn reply(&mut self, at: i64) -> ComposeId {
+        self.desk.read(Some(ReadingTarget::Message(message(at))));
+        self.desk.answer(message(at), AnswerKind::Reply, None);
+        let (id, _) = self.opening();
+        self.arrives(self.state(id, DraftKind::Reply));
+        self.desk.take_effects();
+        id
+    }
+
+    fn face(&self, id: ComposeId) -> Face {
+        self.desk.face(id, &calendar(NOW)).expect("an open mail")
+    }
+
+    fn closed(&mut self, compose: ComposeId, how: Closed) {
+        self.hear(WritingEvent::Closed { compose, how });
+    }
+}
+
+#[test]
+fn a_new_mail_gets_a_window_when_the_core_has_it() {
+    let mut bench = Bench::new();
+    bench.desk.write(Some(bench.home.id));
+    let (id, start) = bench.opening();
+    let account = Some(bench.home.id);
+    assert_eq!(start, Start::New { account });
+    assert!(bench.desk.windows().is_empty(), "nothing to show yet");
+    bench.arrives(bench.state(id, DraftKind::New));
+    assert_eq!(bench.desk.windows(), [id]);
+    assert_eq!(bench.desk.inline(), None);
+    let face = bench.face(id);
+    assert_eq!(face.kind, "new");
+    assert_eq!(
+        face.account_names,
+        ["Work · Microsoft 365", "Personal · Outlook.com"]
+    );
+    assert_eq!((face.account, face.signature), (0, 0));
+    assert_eq!(face.signature_names, ["Work", "Short"]);
+    assert!(face.has_signature && !face.has_quote && !face.cc_shown && !face.bcc_shown);
+}
+
+#[test]
+fn an_answer_is_written_above_what_is_read_and_a_forward_in_a_window() {
+    let mut bench = Bench::new();
+    let reply = bench.reply(7);
+    assert_eq!(bench.desk.inline(), Some(reply));
+    assert!(bench.desk.windows().is_empty());
+    assert_eq!(
+        bench.face(reply).quote_intro,
+        "On Tuesday 15 December 2026, 09:00, Tom Becker wrote:"
+    );
+    bench.desk.answer(message(7), AnswerKind::Forward, None);
+    let (forward, _) = bench.opening();
+    bench.arrives(bench.state(forward, DraftKind::Forward));
+    assert_eq!(bench.desk.windows(), [forward]);
+    assert_eq!(bench.desk.inline(), Some(reply));
+    bench.desk.pop_out(reply);
+    assert_eq!(bench.desk.inline(), None);
+    assert_eq!(bench.desk.windows(), [reply, forward]);
+}
+
+#[test]
+fn the_same_answer_twice_is_one_and_another_kind_replaces_an_empty_one() {
+    let mut bench = Bench::new();
+    bench.desk.read(Some(ReadingTarget::Message(message(7))));
+    bench.desk.answer(message(7), AnswerKind::Reply, None);
+    let (id, _) = bench.opening();
+    bench.desk.answer(message(7), AnswerKind::Reply, None);
+    assert_eq!(bench.desk.take_effects(), [], "it is on its way");
+    bench.arrives(bench.state(id, DraftKind::Reply));
+    assert_eq!(bench.desk.take_effects(), [Effect::Raise(id)]);
+    bench.desk.answer(message(7), AnswerKind::Reply, None);
+    assert_eq!(bench.desk.take_effects(), [Effect::Raise(id)]);
+
+    bench.desk.answer(message(7), AnswerKind::ReplyAll, None);
+    let sent = bench.sent();
+    assert_eq!(
+        sent[0],
+        WritingCommand::Close {
+            compose: id,
+            lose: false
+        }
+    );
+    let WritingCommand::Open { compose: all, .. } = sent[1] else {
+        panic!("the other answer opens");
+    };
+    bench.closed(id, Closed::Nothing);
+    bench.arrives(bench.state(all, DraftKind::ReplyAll));
+    assert_eq!(bench.desk.inline(), Some(all));
+
+    // Something is written in it: it stays, and the other one gets a window.
+    bench.desk.edited(all, Part::Body);
+    bench.desk.take_effects();
+    bench.desk.answer(message(7), AnswerKind::Reply, None);
+    let (third, _) = bench.opening();
+    bench.arrives(bench.state(third, DraftKind::Reply));
+    assert_eq!(bench.desk.inline(), Some(all));
+    assert_eq!(bench.desk.windows(), [third]);
+}
+
+#[test]
+fn a_written_answer_waits_where_it_was_and_an_empty_one_goes() {
+    let mut bench = Bench::new();
+    let id = bench.reply(7);
+    bench.desk.edited(id, Part::Body);
+    bench.desk.take_effects();
+    bench.desk.read(Some(ReadingTarget::Message(message(8))));
+    assert_eq!(
+        bench.desk.take_effects(),
+        [Effect::Settle(id), Effect::Then(Later::Left, id)],
+        "its text is asked for before it leaves"
+    );
+    bench.desk.then(Later::Left, id);
+    assert_eq!(bench.desk.take_effects(), [], "it is not closed");
+    assert_eq!(bench.desk.inline(), None);
+    bench.desk.read(Some(ReadingTarget::Message(message(7))));
+    assert_eq!(bench.desk.inline(), Some(id), "it is there again");
+
+    let mut bench = Bench::new();
+    let id = bench.reply(7);
+    bench.desk.read(None);
+    bench.desk.take_effects();
+    bench.desk.then(Later::Left, id);
+    let close = WritingCommand::Close {
+        compose: id,
+        lose: false,
+    };
+    assert_eq!(bench.sent(), [close]);
+}
+
+#[test]
+fn an_answer_that_comes_after_its_message_left_is_not_shown() {
+    let mut bench = Bench::new();
+    bench.desk.read(Some(ReadingTarget::Message(message(7))));
+    bench.desk.answer(message(7), AnswerKind::Reply, None);
+    let (id, _) = bench.opening();
+    bench.desk.read(Some(ReadingTarget::Message(message(8))));
+    assert_eq!(
+        bench.sent(),
+        [WritingCommand::Close {
+            compose: id,
+            lose: false
+        }]
+    );
+    bench.arrives(bench.state(id, DraftKind::Reply));
+    assert_eq!(bench.desk.inline(), None);
+    assert!(bench.desk.windows().is_empty());
+}
+
+#[test]
+fn what_was_not_opened_is_said_and_what_is_open_already_comes_forward() {
+    let mut bench = Bench::new();
+    bench.desk.go_on(message(3));
+    let (id, start) = bench.opening();
+    assert_eq!(start, Start::Message(message(3)));
+    bench.hear(WritingEvent::NotOpened {
+        compose: id,
+        problem: problem(ProblemReason::Offline),
+    });
+    let told = bench.told();
+    assert!(told.error);
+    assert_eq!(
+        told.text,
+        "Couldn't open the draft. You're offline. Try again when you're back online."
+    );
+
+    let open = bench.new_mail();
+    bench.desk.go_on(message(3));
+    let (compose, _) = bench.opening();
+    bench.hear(WritingEvent::Raise { compose, open });
+    assert_eq!(bench.desk.take_effects(), [Effect::Raise(open)]);
+    // An answer that waits above another message gets a window to come forward in.
+    let reply = bench.reply(7);
+    bench.desk.edited(reply, Part::Body);
+    bench.desk.read(None);
+    bench.desk.take_effects();
+    bench.hear(WritingEvent::Raise {
+        compose,
+        open: reply,
+    });
+    assert_eq!(bench.desk.windows(), [open, reply]);
+}
+
+#[test]
+fn the_texts_are_given_once_and_only_those_that_changed() {
+    let mut bench = Bench::new();
+    let id = bench.reply(7);
+    let texts = || ["<p>New</p>", "<p>Sig</p>", "<p>Old</p>"].map(str::to_owned);
+    bench.desk.content(id, texts());
+    assert_eq!(bench.sent(), [], "nothing changed: opening is not writing");
+    bench.desk.edited(id, Part::Body);
+    assert_eq!(bench.sent(), [WritingCommand::Edited { compose: id }]);
+    bench.desk.content(id, texts());
+    assert_eq!(
+        bench.sent(),
+        [WritingCommand::Content {
+            compose: id,
+            body: "<p>New</p>".to_owned(),
+            signature: None,
+            quote: None,
+        }]
+    );
+    bench.desk.content(id, texts());
+    assert_eq!(bench.sent(), []);
+    // The core asks: it gets them, and the signature too now that it was changed.
+    bench.desk.edited(id, Part::Signature);
+    bench.sent();
+    bench.hear(WritingEvent::ContentWanted { compose: id });
+    assert_eq!(
+        bench.desk.take_effects(),
+        [Effect::Signal(id, Signal::Wanted)]
+    );
+    bench.desk.content(id, texts());
+    let sent = bench.sent();
+    let [
+        WritingCommand::Content {
+            signature, quote, ..
+        },
+    ] = &sent[..]
+    else {
+        panic!("the texts");
+    };
+    assert_eq!(signature.as_deref(), Some("<p>Sig</p>"));
+    assert_eq!(*quote, None);
+    // A window of its own is a new editor: it starts with what was written, not with what was opened.
+    bench.desk.pop_out(id);
+    assert!(bench.desk.html(id, Part::Body).contains("New"));
+    assert_eq!(bench.desk.html(id, Part::Quote), "<p>Before</p>");
+}
+
+#[test]
+fn what_is_typed_counts_at_once_and_an_old_answer_does_not_undo_it() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.set_subject(id, "R".to_owned());
+    bench.desk.set_subject(id, "Re".to_owned());
+    bench.desk.set_subject(id, "Rep ".to_owned());
+    let mut state = bench.state(id, DraftKind::New);
+    state.subject = "R".to_owned();
+    bench.hear(WritingEvent::State(Box::new(state.clone())));
+    assert_eq!(bench.face(id).subject, "Rep ");
+    state.subject = "Rep".to_owned();
+    bench.hear(WritingEvent::State(Box::new(state.clone())));
+    assert_eq!(bench.face(id).subject, "Rep ", "the space may go on");
+    // It changed elsewhere.
+    state.subject = "Another".to_owned();
+    bench.hear(WritingEvent::State(Box::new(state)));
+    assert_eq!(bench.face(id).subject, "Another");
+}
+
+#[test]
+fn recipients_are_taken_as_they_end_and_come_back_as_text() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    assert_eq!(bench.desk.typed(id, Field::To, "sam@exa"), "sam@exa");
+    assert_eq!(bench.sent(), []);
+    let rest = bench
+        .desk
+        .typed(id, Field::To, "Sam Lee <sam@example.com>, ai");
+    assert_eq!(rest, "ai");
+    assert_eq!(bench.sent().len(), 1);
+    bench.desk.add(id, Field::To, "not an address");
+    bench.desk.add(id, Field::To, "  ");
+    let entries = bench.desk.entries(id, Field::To).expect("the field");
+    assert_eq!(entries.len(), 2);
+    bench.sent();
+    let text = bench.desk.remove(id, Field::To, 0);
+    assert_eq!(text, "Sam Lee <sam@example.com>");
+    assert_eq!(bench.desk.remove(id, Field::To, 9), "");
+    assert_eq!(bench.sent().len(), 1);
+    bench.desk.show_field(id, Field::Bcc);
+    assert!(bench.face(id).bcc_shown);
+    // A state from before these changes takes nothing back.
+    let before = bench.state(id, DraftKind::New);
+    bench.hear(WritingEvent::State(Box::new(before)));
+    assert_eq!(
+        bench.desk.entries(id, Field::To).map(|all| all.len()),
+        Some(1)
+    );
+}
+
+#[test]
+fn suggestions_are_for_what_is_typed_now() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let person = Suggestion {
+        person: list("Priya Nair <priya@example.com>")
+            .recipients()
+            .next()
+            .cloned()
+            .expect("a person"),
+        name_marks: vec![(0, 2)],
+        address_marks: Vec::new(),
+    };
+    let answer = |text: &str| WritingEvent::Suggestions {
+        compose: id,
+        field: Field::Cc,
+        text: text.to_owned(),
+        people: vec![person.clone(); 9],
+    };
+    bench.desk.suggest(id, Field::Cc, "p");
+    bench.desk.suggest(id, Field::Cc, "pr");
+    bench.hear(answer("p"));
+    assert_eq!(bench.desk.suggestions(id).map(<[_]>::len), Some(0));
+    bench.hear(answer("pr"));
+    assert_eq!(
+        bench.desk.suggestions(id).map(<[_]>::len),
+        Some(SUGGESTIONS)
+    );
+    bench.sent();
+    bench.desk.accept(id, 99);
+    assert_eq!(bench.sent(), []);
+    bench.desk.accept(id, 0);
+    assert_eq!(bench.sent().len(), 1);
+    assert_eq!(
+        bench.desk.entries(id, Field::Cc).map(|all| all.len()),
+        Some(1)
+    );
+    assert_eq!(bench.desk.suggestions(id).map(<[_]>::len), Some(0));
+    bench.desk.suggest(id, Field::Cc, " ");
+    assert_eq!(bench.sent(), []);
+}
+
+#[test]
+fn what_stops_the_sending_is_said_where_it_is() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.send_mail(id, false);
+    let send = WritingCommand::Send {
+        compose: id,
+        anyway: false,
+    };
+    assert_eq!(bench.sent(), [send]);
+    bench.hear(WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::NoRecipient,
+    });
+    let face = bench.face(id);
+    assert_eq!(face.problem_field, "to");
+    assert_eq!(face.problem_text, "Add at least one recipient.");
+    assert_eq!(face.ask_kind, "");
+    bench.desk.add(id, Field::Bcc, "nobody");
+    assert_eq!(bench.face(id).problem_text, "", "it is being put right");
+    bench.hear(WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::InvalidRecipient {
+            field: Field::Bcc,
+            index: 0,
+        },
+    });
+    let face = bench.face(id);
+    assert_eq!(face.problem_field, "bcc");
+    assert_eq!(
+        face.problem_text,
+        "Fix or remove “nobody”. It isn't a full address."
+    );
+    bench.hear(WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::TooLong,
+    });
+    let face = bench.face(id);
+    assert_eq!((face.ask_kind, &*face.ask_action), ("stopped", ""));
+    bench.hear(WritingEvent::PictureRefused { compose: id });
+    assert_eq!(
+        bench.face(id).ask_text,
+        "This picture can't be shown in a message."
+    );
+}
+
+#[test]
+fn a_file_that_failed_can_be_removed_from_the_question() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let mut state = bench.state(id, DraftKind::New);
+    let failed = FileProgress::Failed(FileFault::Unreadable);
+    state.files = vec![
+        file(4, "notes.txt", FileProgress::Ready),
+        file(5, "plan.pdf", failed),
+    ];
+    bench.hear(WritingEvent::State(Box::new(state)));
+    let blocked = WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::File { file: 5 },
+    };
+    bench.hear(blocked.clone());
+    let face = bench.face(id);
+    assert_eq!(
+        (face.ask_kind, &*face.ask_action),
+        ("file", "Remove the file")
+    );
+    assert!(face.ask_text.starts_with("plan.pdf "));
+    // Writing on does not answer it.
+    bench.desk.set_subject(id, "Plan".to_owned());
+    bench.sent();
+    assert_eq!(bench.face(id).ask_kind, "file");
+    assert!(!bench.desk.answer_ask(id, false));
+    let remove = WritingCommand::RemoveFile {
+        compose: id,
+        file: 5,
+    };
+    assert_eq!(bench.sent(), [remove]);
+    assert_eq!(bench.face(id).ask_kind, "");
+    bench.hear(blocked);
+    bench.desk.try_file_again(id, 1);
+    let again = WritingCommand::TryFileAgain {
+        compose: id,
+        file: 5,
+    };
+    assert_eq!(bench.sent(), [again]);
+    assert_eq!(bench.face(id).ask_kind, "");
+}
+
+#[test]
+fn questions_are_answered_once() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let ask = |question| WritingEvent::Asked {
+        compose: id,
+        question,
+    };
+    bench.hear(ask(Question::Files));
+    assert_eq!(bench.face(id).ask_kind, "files");
+    assert!(bench.desk.answer_ask(id, false), "a file is chosen");
+    assert_eq!(bench.sent(), []);
+    bench.hear(ask(Question::Subject));
+    assert!(!bench.desk.answer_ask(id, false));
+    assert_eq!(bench.sent(), []);
+    bench.hear(ask(Question::Both));
+    assert!(!bench.desk.answer_ask(id, true));
+    let send = WritingCommand::Send {
+        compose: id,
+        anyway: true,
+    };
+    assert_eq!(bench.sent(), [send]);
+    // Nothing is asked any more: pressed twice, it is not sent twice.
+    assert!(!bench.desk.answer_ask(id, true));
+    assert_eq!(bench.sent(), []);
+    // A subject is an answer too.
+    bench.hear(ask(Question::Subject));
+    bench.desk.set_subject(id, "Hello".to_owned());
+    assert_eq!(bench.face(id).ask_kind, "");
+}
+
+#[test]
+fn an_answer_to_many_says_so_once() {
+    let mut bench = Bench::new();
+    bench.desk.read(Some(ReadingTarget::Message(message(7))));
+    bench.desk.answer(message(7), AnswerKind::ReplyAll, None);
+    let (id, _) = bench.opening();
+    let mut state = bench.state(id, DraftKind::ReplyAll);
+    state.to = list("Priya Nair <priya@example.com>");
+    state.audience = Some(24);
+    bench.arrives(state);
+    let face = bench.face(id);
+    assert_eq!(face.ask_kind, "people");
+    assert_eq!(face.ask_text, "This goes to 24 people.");
+    assert_eq!(face.ask_action, "Reply only to Priya");
+    bench.desk.take_effects();
+    bench.desk.answer_ask(id, false);
+    let only = WritingCommand::ReplyToSenderOnly { compose: id };
+    assert_eq!(bench.sent(), [only]);
+    assert_eq!(bench.face(id).ask_kind, "");
+}
+
+#[test]
+fn files_are_chosen_for_the_mail_that_asked() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.new_mail(), bench.new_mail());
+    bench.desk.choose(first, false, ParentWindow::none());
+    bench.desk.choose(second, true, ParentWindow::none());
+    let requests: Vec<u64> = (bench.desk.take_effects().into_iter())
+        .filter_map(|effect| match effect {
+            Effect::Send(Command::ChooseFile { request, .. }) => Some(request),
+            _ => None,
+        })
+        .collect();
+    let chosen = |request, chosen| Event::FileChosen { request, chosen };
+    let files = vec![PathBuf::from("/tmp/a.txt")];
+    // Another object's.
+    bench.desk.apply(&chosen(1, Chosen::Files(files.clone())));
+    assert_eq!(bench.sent(), []);
+    bench
+        .desk
+        .apply(&chosen(requests[1], Chosen::Files(files.clone())));
+    bench
+        .desk
+        .apply(&chosen(requests[0], Chosen::Path(files[0].clone())));
+    let attach = |compose, in_text| WritingCommand::AttachFiles {
+        compose,
+        files: files.clone(),
+        in_text,
+    };
+    assert_eq!(bench.sent(), [attach(second, true), attach(first, false)]);
+    bench
+        .desk
+        .apply(&chosen(requests[0], Chosen::Files(files.clone())));
+    assert_eq!(bench.sent(), [], "answered already");
+    for (answer, kind) in [(Chosen::Cancelled, ""), (Chosen::Failed, "stopped")] {
+        bench.desk.choose(first, false, ParentWindow::none());
+        bench.desk.take_effects();
+        let request = FIRST_REQUEST + bench.desk.requests;
+        bench.desk.apply(&chosen(request, answer));
+        assert_eq!(bench.face(first).ask_kind, kind);
+    }
+}
+
+#[test]
+fn pictures_belong_to_their_mail() {
+    let mut bench = Bench::new();
+    let (id, other) = (bench.new_mail(), bench.new_mail());
+    bench.hear(WritingEvent::Picture {
+        compose: id,
+        content_id: "one".to_owned(),
+        picture: picture(),
+        place: true,
+    });
+    let effects = bench.desk.take_effects();
+    let [Effect::Signal(_, Signal::Picture(name, _, true))] = &effects[..] else {
+        panic!("the picture");
+    };
+    let name = name.clone();
+    bench.desk.picture_as_file(other, &name);
+    assert_eq!(bench.sent(), []);
+    bench.desk.picture_as_file(id, &name);
+    let as_file = WritingCommand::PictureAsFile {
+        compose: id,
+        content_id: "one".to_owned(),
+    };
+    assert_eq!(bench.sent(), [as_file]);
+    // A new view gets the pictures, and the words that speak of a file.
+    bench.hear(WritingEvent::Mention {
+        compose: id,
+        words: Some("attached".to_owned()),
+    });
+    bench.desk.take_effects();
+    bench.desk.greet(id);
+    assert_eq!(bench.desk.take_effects().len(), 2);
+    bench.hear(WritingEvent::SignatureReplaced {
+        compose: id,
+        html: "<p>S</p>".to_owned(),
+    });
+    let effects = bench.desk.take_effects();
+    assert_eq!(
+        effects[0],
+        Effect::Signal(id, Signal::Replaced(Part::Signature))
+    );
+    assert_eq!(bench.desk.html(id, Part::Signature), "<p>S</p>");
+}
+
+#[test]
+fn a_changed_signature_keeps_its_name() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.set_signature(id, Some(1));
+    bench.desk.set_signature(id, Some(9));
+    bench.desk.set_signature(id, None);
+    assert_eq!(bench.sent().len(), 2);
+    let mut state = bench.state(id, DraftKind::New);
+    state.signature = ShownSignature::Kept(SignatureId(2));
+    bench.hear(WritingEvent::State(Box::new(state.clone())));
+    assert_eq!(bench.face(id).signature, 1);
+    state.signature = ShownSignature::Changed;
+    bench.hear(WritingEvent::State(Box::new(state.clone())));
+    assert_eq!(bench.face(id).signature, 1);
+    state.signature = ShownSignature::None;
+    bench.hear(WritingEvent::State(Box::new(state)));
+    let face = bench.face(id);
+    assert_eq!((face.signature, face.has_signature), (-1, false));
+}
+
+#[test]
+fn two_windows_do_not_touch_each_other() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.new_mail(), bench.new_mail());
+    bench.desk.set_subject(first, "One".to_owned());
+    bench.desk.add(second, Field::To, "sam@example.com");
+    bench.hear(WritingEvent::Asked {
+        compose: second,
+        question: Question::Subject,
+    });
+    assert_eq!(bench.face(first).subject, "One");
+    assert_eq!(bench.face(second).subject, "");
+    assert_eq!(bench.face(first).ask_kind, "");
+    assert_eq!(
+        bench.desk.entries(first, Field::To).map(|all| all.len()),
+        Some(0)
+    );
+    bench.closed(first, Closed::Nothing);
+    assert_eq!(bench.desk.windows(), [second]);
+    assert_eq!(bench.desk.face(first, &calendar(NOW)), None);
+    // What is still asked of the closed one is asked of nobody.
+    bench.desk.take_effects();
+    bench.desk.edited(first, Part::Body);
+    bench.desk.send_mail(first, false);
+    bench.desk.close(first, true);
+    bench.desk.save(first);
+    bench.desk.discard(first);
+    assert_eq!(bench.sent(), []);
+}
+
+#[test]
+fn an_account_removed_meanwhile_leaves_the_mail_open() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.set_subject(id, "Kept".to_owned());
+    bench.desk.edited(id, Part::Body);
+    bench.desk.apply(&Event::Accounts(vec![bench.home.clone()]));
+    let face = bench.face(id);
+    assert_eq!((face.account, &*face.subject), (-1, "Kept"));
+    // The core gives it to the account that is left.
+    let mut state = bench.state(id, DraftKind::New);
+    state.account = bench.home.id;
+    bench.hear(WritingEvent::State(Box::new(state)));
+    let face = bench.face(id);
+    assert_eq!((face.account, &*face.subject), (0, "Kept"));
+    bench.desk.set_account(id, 7);
+    bench.desk.set_account(id, 0);
+    bench.desk.take_effects();
+    // And when none is left, it closes.
+    bench.closed(id, Closed::NoAccount);
+    assert_eq!(bench.desk.take_effects(), []);
+    assert!(bench.desk.windows().is_empty());
+}
+
+#[test]
+fn closing_says_what_became_of_the_mail_and_can_be_undone() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let kept = |online| Closed::Kept {
+        draft: Some(draft(5)),
+        online,
+    };
+    bench.closed(id, kept(true));
+    let told = bench.told();
+    assert_eq!(told.text, "Draft kept in Drafts");
+    let Some(("Open", Offered::Write(WritingCommand::Open { compose, start }))) = told.offer else {
+        panic!("it opens again");
+    };
+    assert_eq!(start, Start::Draft(draft(5)));
+    bench.arrives(bench.state(compose, DraftKind::New));
+    assert_eq!(bench.desk.windows(), [compose]);
+    bench.closed(compose, kept(false));
+    assert_eq!(bench.told().text, "Draft kept on this computer");
+
+    let id = bench.new_mail();
+    bench.closed(id, Closed::Discarded(draft(6)));
+    let told = bench.told();
+    assert!(told.undo);
+    assert_eq!(told.text, "Draft discarded");
+    assert!(matches!(
+        told.offer,
+        Some(("Undo", Offered::Write(WritingCommand::UndoDiscard { .. })))
+    ));
+    for how in [
+        Closed::Nothing,
+        Closed::Lost,
+        Closed::Kept {
+            draft: None,
+            online: true,
+        },
+    ] {
+        let id = bench.new_mail();
+        bench.closed(id, how);
+        assert_eq!(bench.desk.take_effects(), []);
+    }
+}
+
+#[test]
+fn a_mail_that_can_be_kept_nowhere_asks_in_a_window() {
+    let mut bench = Bench::new();
+    let id = bench.reply(7);
+    bench.desk.close(id, false);
+    bench.desk.take_effects();
+    bench.hear(WritingEvent::CannotKeep {
+        compose: id,
+        problem: problem(ProblemReason::Storage),
+    });
+    assert_eq!(bench.desk.take_effects(), [Effect::Settle(id)]);
+    assert_eq!(bench.desk.windows(), [id]);
+    assert!(
+        bench
+            .face(id)
+            .close_question
+            .ends_with("closing now loses the text.")
+    );
+    bench.desk.keep_writing(id);
+    assert_eq!(bench.face(id).close_question, "");
+    bench.desk.close(id, true);
+    let close = WritingCommand::Close {
+        compose: id,
+        lose: true,
+    };
+    assert_eq!(bench.sent(), [close]);
+}
+
+#[test]
+fn closing_while_a_save_runs_waits_for_the_core() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.edited(id, Part::Body);
+    let mut state = bench.state(id, DraftKind::New);
+    state.save = SaveState::Saving;
+    bench.hear(WritingEvent::State(Box::new(state.clone())));
+    assert_eq!(bench.face(id).save_state, "saving");
+    bench.desk.close(id, false);
+    assert_eq!(bench.desk.windows(), [id], "it is there until all is kept");
+    state.draft = Some(draft(5));
+    state.save = SaveState::Local {
+        at: Timestamp::from_unix_millis(NOW),
+    };
+    bench.hear(WritingEvent::State(Box::new(state)));
+    assert_eq!(bench.desk.windows(), [id]);
+    bench.closed(
+        id,
+        Closed::Kept {
+            draft: Some(draft(5)),
+            online: false,
+        },
+    );
+    assert!(bench.desk.windows().is_empty());
+}
+
+#[test]
+fn the_main_window_waits_for_the_answers_in_it() {
+    let mut bench = Bench::new();
+    let window = bench.new_mail();
+    assert!(bench.desk.leave(), "windows of their own stay");
+    let (hidden, shown) = (bench.reply(7), bench.reply(8));
+    bench.desk.edited(hidden, Part::Body);
+    bench.desk.take_effects();
+    assert!(!bench.desk.leave());
+    let effects = bench.desk.take_effects();
+    assert_eq!(
+        effects,
+        [
+            Effect::Settle(hidden),
+            Effect::Then(Later::Close, hidden),
+            Effect::Settle(shown),
+            Effect::Then(Later::Close, shown),
+        ]
+    );
+    bench.desk.then(Later::Close, hidden);
+    bench.desk.then(Later::Close, shown);
+    assert_eq!(bench.sent().len(), 2);
+    bench.closed(shown, Closed::Nothing);
+    assert_eq!(bench.desk.take_effects(), []);
+    bench.closed(
+        hidden,
+        Closed::Kept {
+            draft: Some(draft(5)),
+            online: true,
+        },
+    );
+    assert_eq!(bench.desk.take_effects(), [Effect::Left]);
+    assert_eq!(bench.desk.windows(), [window]);
+    assert!(bench.desk.leave());
+}
+
+#[test]
+fn the_toast_follows_a_message_until_it_is_sent() {
+    let mut bench = Bench::new();
+    let id = bench.reply(7);
+    bench.closed(id, Closed::Sending(draft(5)));
+    assert_eq!(bench.desk.take_effects(), []);
+    let sending = |left| {
+        WritingEvent::Notice(Notice::Sending {
+            draft: draft(5),
+            subject: "Plan".to_owned(),
+            left,
+        })
+    };
+    bench.hear(sending(10));
+    let first = bench.told();
+    assert_eq!(first.text, "Sending “Plan” in 10 s");
+    assert_eq!(first.spoken, "Sending “Plan”. Undo with Control Z.");
+    assert!(first.starts && first.held && first.undo && !first.ends);
+    bench.hear(sending(9));
+    let second = bench.told();
+    assert!(!second.starts);
+    assert_eq!(first.offer, second.offer, "one undo, not one each second");
+    bench.hear(sending(0));
+    let last = bench.told();
+    assert_eq!((last.offer, last.undo), (None, false), "it is too late now");
+    bench.hear(WritingEvent::Notice(Notice::Sent { draft: draft(5) }));
+    let sent = bench.told();
+    assert_eq!(
+        (&*sent.text, sent.kind, sent.ends),
+        ("Sent", "success", true)
+    );
+}
+
+#[test]
+fn an_undone_answer_opens_where_it_was_written() {
+    let mut bench = Bench::new();
+    let id = bench.reply(7);
+    bench.closed(id, Closed::Sending(draft(5)));
+    bench.hear(WritingEvent::Notice(Notice::Sending {
+        draft: draft(5),
+        subject: String::new(),
+        left: 10,
+    }));
+    let Some((_, Offered::Write(WritingCommand::TakeBack { compose, .. }))) = bench.told().offer
+    else {
+        panic!("it can be taken back");
+    };
+    bench.arrives(bench.state(compose, DraftKind::Reply));
+    assert_eq!(bench.desk.inline(), Some(compose));
+    // Something else is read when it is undone: a window.
+    bench.closed(compose, Closed::Sending(draft(5)));
+    bench.hear(WritingEvent::Notice(Notice::WaitsForConnection {
+        draft: draft(5),
+    }));
+    let told = bench.told();
+    assert_eq!((told.kind, told.undo, told.held), ("offline", true, false));
+    let Some((_, Offered::Write(WritingCommand::TakeBack { compose, .. }))) = told.offer else {
+        panic!("it can be taken back");
+    };
+    bench.desk.read(None);
+    bench.arrives(bench.state(compose, DraftKind::Reply));
+    assert_eq!(bench.desk.windows(), [compose]);
+}
+
+#[test]
+fn trouble_with_a_message_is_said_with_what_can_be_done() {
+    let mut bench = Bench::new();
+    bench.hear(WritingEvent::Notice(Notice::Failed {
+        draft: draft(5),
+        subject: "Plan".to_owned(),
+        account: bench.work.id,
+        reason: FailureReason::TooLarge,
+    }));
+    let told = bench.told();
+    assert_eq!(told.text, "Couldn't send “Plan”: it is too large for Work.");
+    assert!(told.error && matches!(told.offer, Some(("Open draft", _))));
+    bench.hear(WritingEvent::Notice(Notice::Unsure {
+        draft: draft(5),
+        subject: "Plan".to_owned(),
+    }));
+    let told = bench.told();
+    assert_eq!(told.offer, Some(("Show", Offered::Outbox(draft(5)))));
+    assert!(told.held);
+    // What another device did meanwhile needs an answer too.
+    bench.hear(WritingEvent::Notice(Notice::AlreadySent {
+        draft: draft(6),
+        subject: "Plan".to_owned(),
+    }));
+    let told = bench.told();
+    assert_eq!(told.text, "“Plan” was already sent from another device.");
+    assert_eq!(told.offer, Some(("Show", Offered::Outbox(draft(6)))));
+    assert!(told.held && told.kind == "warning");
+    bench.hear(WritingEvent::Notice(Notice::DeletedElsewhere {
+        draft: draft(7),
+        subject: String::new(),
+    }));
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "Your message was deleted on another device, so it wasn't sent."
+    );
+    assert_eq!(told.offer, Some(("Show", Offered::Outbox(draft(7)))));
+    bench.hear(WritingEvent::Notice(Notice::WaitsForFiles {
+        draft: draft(5),
+        files: vec![SafeFileName::new("photos.zip")],
+    }));
+    assert_eq!(bench.told().text, "Will send when photos.zip is uploaded");
+    bench.hear(WritingEvent::Notice(Notice::ChangedElsewhere {
+        draft: draft(5),
+        subject: "Plan".to_owned(),
+        still_draft: true,
+        changed_at: None,
+    }));
+    assert_eq!(bench.told().kind, "info");
+
+    // Too late to take it back: said once, not again for the window that did not open.
+    bench.desk.take_back(draft(5));
+    let effects = bench.desk.take_effects();
+    let Effect::Send(Command::Writing(WritingCommand::TakeBack { compose, .. })) = effects[0]
+    else {
+        panic!("it is taken back");
+    };
+    assert_eq!(effects[1], Effect::SendingOver(draft(5)));
+    bench.hear(WritingEvent::Notice(Notice::TooLate { draft: draft(5) }));
+    bench.told();
+    bench.hear(WritingEvent::NotOpened {
+        compose,
+        problem: problem(ProblemReason::NotFound),
+    });
+    assert_eq!(bench.desk.take_effects(), []);
+}
+
+#[test]
+fn a_link_that_opens_nothing_is_said() {
+    let mut bench = Bench::new();
+    bench.desk.apply(&Event::App(AppEvent::LinkFailed));
+    let told = bench.told();
+    assert_eq!(told.text, "Couldn't open the link.");
+    assert!(told.error);
+}
+
+#[test]
+fn a_deleted_message_can_come_back_to_the_outbox() {
+    let mut bench = Bench::new();
+    bench.desk.delete_unsent(draft(5));
+    let effects = bench.desk.take_effects();
+    let Some(Effect::Tell(told)) = effects.last() else {
+        panic!("a toast");
+    };
+    assert_eq!(told.text, "Message deleted");
+    let undo = WritingCommand::UndoDiscard {
+        draft: draft(5),
+        compose: None,
+    };
+    assert_eq!(told.offer, Some(("Undo", Offered::Write(undo))));
+}
+
+/// The answer above a message in its own window (DESIGN §3.26): it is that window's, whatever the
+/// reading pane shows.
+#[test]
+fn an_answer_in_a_messages_own_window_stays_there() {
+    let mut bench = Bench::new();
+    bench.desk.message_windows(vec![message(7), message(9)]);
+    bench.desk.read(Some(ReadingTarget::Message(message(7))));
+    bench
+        .desk
+        .answer(message(7), AnswerKind::Reply, Some(message(7)));
+    let (id, _) = bench.opening();
+    bench
+        .desk
+        .answer(message(7), AnswerKind::Reply, Some(message(7)));
+    assert_eq!(bench.desk.take_effects(), [], "it is on its way");
+    bench.arrives(bench.state(id, DraftKind::Reply));
+    assert_eq!(bench.desk.take_effects(), [Effect::Raise(id)]);
+    assert_eq!(bench.desk.over(message(7)), Some(id));
+    assert_eq!(bench.desk.over(message(9)), None);
+    assert_eq!(bench.desk.inline(), None);
+    assert!(bench.desk.windows().is_empty());
+    // The reading pane has an answer of its own to the same message.
+    let inline = bench.reply(7);
+    assert_eq!(bench.desk.inline(), Some(inline));
+    bench.desk.read(None);
+    bench.desk.take_effects();
+    assert_eq!(bench.desk.over(message(7)), Some(id));
+    // The main window waits only for its own.
+    bench.desk.then(Later::Left, inline);
+    bench.closed(inline, Closed::Nothing);
+    bench.desk.take_effects();
+    assert!(bench.desk.leave());
+}
+
+#[test]
+fn an_answer_leaves_the_screen_with_the_window_of_its_message() {
+    for used in [false, true] {
+        let mut bench = Bench::new();
+        bench.desk.message_windows(vec![message(7)]);
+        bench
+            .desk
+            .answer(message(7), AnswerKind::ReplyAll, Some(message(7)));
+        let (id, _) = bench.opening();
+        bench.arrives(bench.state(id, DraftKind::ReplyAll));
+        if used {
+            bench.desk.edited(id, Part::Body);
+        }
+        bench.desk.take_effects();
+        bench.desk.message_windows(Vec::new());
+        assert_eq!(
+            bench.desk.take_effects(),
+            [Effect::Settle(id), Effect::Then(Later::Left, id)]
+        );
+        assert_eq!(bench.desk.over(message(7)), Some(id));
+        bench.desk.then(Later::Left, id);
+        let close = WritingCommand::Close {
+            compose: id,
+            lose: false,
+        };
+        let expected = if used { Vec::new() } else { vec![close] };
+        assert_eq!(bench.sent(), expected);
+        // Asked for in Drafts, what is hidden gets a window.
+        if used {
+            bench.hear(WritingEvent::Raise {
+                compose: ComposeId(99),
+                open: id,
+            });
+            assert_eq!(bench.desk.windows(), [id]);
+        }
+    }
+}
+
+#[test]
+fn an_answer_whose_window_went_before_it_came_is_not_shown() {
+    let mut bench = Bench::new();
+    bench.desk.message_windows(vec![message(7)]);
+    bench
+        .desk
+        .answer(message(7), AnswerKind::Reply, Some(message(7)));
+    let (id, _) = bench.opening();
+    bench.desk.message_windows(Vec::new());
+    let close = WritingCommand::Close {
+        compose: id,
+        lose: false,
+    };
+    assert_eq!(bench.sent(), [close]);
+    bench.arrives(bench.state(id, DraftKind::Reply));
+    assert_eq!(bench.desk.over(message(7)), None);
+    // The window went before the command came: the answer gets one of its own.
+    bench
+        .desk
+        .answer(message(7), AnswerKind::Reply, Some(message(7)));
+    let (id, _) = bench.opening();
+    bench.arrives(bench.state(id, DraftKind::Reply));
+    assert_eq!(bench.desk.windows(), [id]);
+}
+
+#[test]
+fn a_mail_to_the_people_of_a_meeting_is_from_its_account() {
+    let mut bench = Bench::new();
+    let account = "0198c6de-0000-7000-8000-000000000001"
+        .parse()
+        .expect("an account's id");
+    let mara = Recipient::new("Mara", "mara@example.com".parse().expect("an address"));
+    bench
+        .desk
+        .write_to_people(account, vec![mara.clone()], &Subject::new("Stand-up"));
+    let (id, start) = bench.opening();
+    let Start::Filled {
+        account: from,
+        to,
+        cc,
+        bcc,
+        subject,
+        text,
+    } = start
+    else {
+        panic!("filled in from the meeting: {start:?}");
+    };
+    assert_eq!((from, to), (Some(account), vec![mara]));
+    assert_eq!((cc, bcc), (Vec::new(), Vec::new()));
+    assert_eq!((subject.as_str(), text.as_str()), ("Stand-up", ""));
+    bench.arrives(bench.state(id, DraftKind::New));
+    assert_eq!(bench.desk.windows(), [id]);
+}
+
+#[test]
+fn a_mail_link_is_written_on_in_a_window_and_says_that_it_wanted_a_file() {
+    for wanted_file in [false, true] {
+        let mut bench = Bench::new();
+        let link = MailLink {
+            subject: "Hello".to_owned(),
+            wanted_file,
+            ..MailLink::default()
+        };
+        bench.desk.write_to(link);
+        let (id, start) = bench.opening();
+        let Start::Filled {
+            account: None,
+            subject,
+            ..
+        } = start
+        else {
+            panic!("filled in from the link: {start:?}");
+        };
+        assert_eq!(subject, "Hello");
+        bench.arrives(bench.state(id, DraftKind::New));
+        assert_eq!(bench.desk.windows(), [id]);
+        assert_eq!(bench.desk.notes(id).link, wanted_file);
+        bench.desk.change_notes(id, |notes| notes.link = false);
+        assert_eq!(bench.desk.notes(id), Notes::default());
+    }
+}
+
+#[test]
+fn drafts_that_were_open_come_back_and_say_from_when_they_are() {
+    let mut bench = Bench::new();
+    let at = Timestamp::from_unix_millis(NOW);
+    bench.desk.open_again(vec![draft(3), draft(4)], at);
+    let opened: Vec<(ComposeId, Start)> = bench
+        .sent()
+        .into_iter()
+        .filter_map(|command| match command {
+            WritingCommand::Open { compose, start } => Some((compose, start)),
+            _ => None,
+        })
+        .collect();
+    let starts: Vec<Start> = opened.iter().map(|(_, start)| start.clone()).collect();
+    assert_eq!(starts, [Start::Draft(draft(3)), Start::Draft(draft(4))]);
+    let (first, second) = (opened[0].0, opened[1].0);
+    assert_eq!(bench.desk.notes(first).recovered, Some(at));
+    bench.arrives(DraftState {
+        draft: Some(draft(3)),
+        ..bench.state(first, DraftKind::New)
+    });
+    assert_eq!(bench.desk.drafts(), [draft(3)]);
+    // One that cannot be opened leaves nothing behind.
+    bench.hear(WritingEvent::NotOpened {
+        compose: second,
+        problem: problem(ProblemReason::NotFound),
+    });
+    assert_eq!(bench.desk.notes(second), Notes::default());
+    // Neither does one that is closed.
+    bench.closed(
+        first,
+        Closed::Kept {
+            draft: Some(draft(3)),
+            online: true,
+        },
+    );
+    assert_eq!(bench.desk.notes(first), Notes::default());
+}
+
+#[test]
+fn a_draft_changed_elsewhere_can_be_looked_at_or_kept() {
+    let changed = |still_draft| {
+        WritingEvent::Notice(Notice::ChangedElsewhere {
+            draft: draft(3),
+            subject: "Hello".to_owned(),
+            still_draft,
+            changed_at: None,
+        })
+    };
+    let open = |bench: &mut Bench| {
+        let id = bench.new_mail();
+        bench.hear(WritingEvent::State(Box::new(DraftState {
+            draft: Some(draft(3)),
+            ..bench.state(id, DraftKind::New)
+        })));
+        id
+    };
+    let mut bench = Bench::new();
+    let id = open(&mut bench);
+    // Nothing to answer yet: nothing happens.
+    bench.desk.show_other_version(id);
+    bench.desk.keep_this_version(id);
+    assert_eq!(bench.desk.take_effects(), []);
+
+    bench.hear(changed(true));
+    assert_eq!(bench.desk.take_effects(), [], "said over its text");
+    assert_eq!(bench.desk.notes(id).other, Some(None));
+    bench.desk.show_other_version(id);
+    let (_, start) = bench.opening();
+    assert_eq!(start, Start::OtherVersion(draft(3)));
+    assert_eq!(bench.desk.notes(id).other, None);
+
+    bench.hear(changed(true));
+    bench.desk.keep_this_version(id);
+    let drop = WritingCommand::DropOtherVersion { draft: draft(3) };
+    assert_eq!(bench.sent(), [drop]);
+    assert_eq!(bench.desk.notes(id).other, None);
+
+    // Sent or deleted there, or its window is closed: a toast says it.
+    bench.hear(changed(false));
+    bench.told();
+    bench.closed(
+        id,
+        Closed::Kept {
+            draft: Some(draft(3)),
+            online: true,
+        },
+    );
+    bench.desk.take_effects();
+    bench.hear(changed(true));
+    bench.told();
+}

@@ -1,7 +1,11 @@
-//! The clipboard and the window's id for the portals, from the C++ shim
-//! (`app/shims/desktop.cpp`).
+//! The clipboard, the window's id for the portals, the main window coming to the front and how the
+//! system writes dates, from the C++
+//! shim (`app/shims/desktop.cpp`).
 
+use cxx_qt_lib::QString;
 use my_mail_core::ParentWindow;
+
+use crate::raise;
 
 #[cxx_qt::bridge]
 pub mod ffi {
@@ -22,6 +26,34 @@ pub mod ffi {
         /// The X11 id of the application's window; 0 on other window systems.
         #[cxx_name = "x11WindowId"]
         fn x11_window_id() -> u64;
+
+        /// Calls `changed` whenever the main window becomes or stops being the active one.
+        #[cxx_name = "followActiveWindow"]
+        fn follow_active_window(changed: fn(bool));
+
+        /// Brings the main window up; its X11 id, 0 on other window systems.
+        #[cxx_name = "raiseMainWindow"]
+        fn raise_main_window(token: &QString, activate: bool) -> u64;
+
+        /// The system's short date format, in Qt's letters.
+        #[cxx_name = "systemDateFormat"]
+        fn system_date_format() -> QString;
+
+        /// The system's short time format, in Qt's letters.
+        #[cxx_name = "systemTimeFormat"]
+        fn system_time_format() -> QString;
+
+        /// Qt's version, as it runs.
+        #[cxx_name = "qtVersion"]
+        fn qt_version() -> QString;
+
+        /// The first day of the week: 1 is Monday, 7 Sunday.
+        #[cxx_name = "systemFirstDayOfWeek"]
+        fn system_first_day_of_week() -> i32;
+
+        /// Gives the next window the desktop's permission to come to the front.
+        #[cxx_name = "allowNewWindow"]
+        fn allow_new_window(token: &QString);
     }
 }
 
@@ -31,5 +63,36 @@ pub(crate) fn parent_window() -> ParentWindow {
     match ffi::x11_window_id() {
         0 => ParentWindow::none(),
         id => ParentWindow::x11(id),
+    }
+}
+
+/// The next window that opens may come to the front, because of what the user did elsewhere; `token` is
+/// the desktop's permission for that, empty for none.
+pub(crate) fn allow_new_window(token: &str) {
+    if !token.is_empty() {
+        ffi::allow_new_window(&QString::from(token));
+    }
+}
+
+/// Brings the main window to the front because the user clicked a notification; `token` is the
+/// desktop's permission for that, empty for none.
+pub(crate) fn raise_window(token: &str) {
+    let time = raise::click_time(token);
+    let permission = QString::from(token);
+    let window = ffi::raise_main_window(&permission, time.is_none());
+    tracing::debug!(
+        permitted = !token.is_empty(),
+        timed = time.is_some(),
+        "main window raised"
+    );
+    let (Some(time), Ok(window)) = (time, u32::try_from(window)) else {
+        return;
+    };
+    if window == 0 {
+        return;
+    }
+    if let Err(error) = raise::activate(None, window, time) {
+        tracing::debug!(%error, "the click's time could not be given; asking without it");
+        ffi::raise_main_window(&permission, true);
     }
 }

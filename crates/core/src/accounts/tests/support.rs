@@ -14,7 +14,7 @@ use my_mail_auth::{
     RefreshToken, RetryPolicy,
 };
 use my_mail_model::{Account, AccountId, IdentityKey, NewAccount};
-use my_mail_store::{Store, StoreError};
+use my_mail_store::{NotOnServer, Store, StoreError};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -602,6 +602,7 @@ pub(super) enum Call {
     SetPending,
     Reorder,
     Remove,
+    NotOnServer,
 }
 
 /// The real store, with failures where a test asks for them.
@@ -676,6 +677,11 @@ impl Records for FaultyRecords {
     async fn remove(&self, id: AccountId) -> Result<Account, StoreError> {
         self.check(Call::Remove)?;
         self.store.remove_account(id).await
+    }
+
+    async fn not_on_server(&self, id: AccountId) -> Result<NotOnServer, StoreError> {
+        self.check(Call::NotOnServer)?;
+        self.store.not_on_server(id).await
     }
 
     async fn close(self) -> Result<(), StoreError> {

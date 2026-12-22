@@ -38,7 +38,8 @@ use tokio::sync::{mpsc, watch};
 pub(crate) use failure::error_details;
 pub use view::{
     AccountAction, AccountSummary, AccountsProblem, LocalProblem, ParentWindow,
-    RegistrationProblems, SignInFailure, SignInState, SignInTarget, check_registration, initials,
+    RegistrationProblems, RemovalFacts, SignInFailure, SignInState, SignInTarget,
+    check_registration, initials,
 };
 
 use self::manager::{Input, Manager};

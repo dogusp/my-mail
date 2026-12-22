@@ -83,6 +83,9 @@ pub struct DraftRow {
     /// Whether the server was asked to create it: when there is no copy, there may be one all the
     /// same.
     pub asked: bool,
+    /// The hashes of the words the server was asked to write and did not confirm: when its copy has them, it
+    /// is ours. The oldest first.
+    pub written: Vec<[u8; 32]>,
     /// When it was last changed here.
     pub changed_at: Timestamp,
     /// When it was last saved on the server.
@@ -188,6 +191,8 @@ pub struct OutboxRow {
     pub attempts: u32,
     /// How many of them count towards the limit.
     pub counted: u32,
+    /// Whether one of them ended without an answer, so that it may have been sent.
+    pub unanswered: bool,
     /// Whether files are still being uploaded.
     pub uploads_pending: bool,
     /// When the user pressed Send.
@@ -221,9 +226,9 @@ impl fmt::Debug for Signature {
 pub struct SignatureChoice {
     /// The account.
     pub account: AccountId,
-    /// For new mail and forwards.
+    /// For new mail.
     pub for_new: Option<i64>,
-    /// For replies.
+    /// For replies and forwards.
     pub for_answers: Option<i64>,
 }
 
@@ -254,6 +259,9 @@ impl fmt::Debug for KnownPerson {
 
 const DRAFTS: &str = "drafts";
 const FILES: &str = "draft_files";
+
+/// The most unconfirmed writes that are remembered of a draft.
+const MAX_WRITTEN: usize = 8;
 
 /// Runs `write` in a transaction that is on the disk when it returns.
 fn lasting<T>(
@@ -291,10 +299,11 @@ struct RawDraft {
     changed_at: i64,
     saved_at: Option<i64>,
     dropped: bool,
+    written: Vec<u8>,
 }
 
 const DRAFT_COLUMNS: &str = "id, account_id, server_key, fields, revision, saved_revision, \
-    server_id, asked, seen_at, seen, changed_at, saved_at, dropped";
+    server_id, asked, seen_at, seen, changed_at, saved_at, dropped, written";
 
 impl RawDraft {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -312,6 +321,7 @@ impl RawDraft {
             changed_at: row.get(10)?,
             saved_at: row.get(11)?,
             dropped: row.get(12)?,
+            written: row.get(13)?,
         })
     }
 
@@ -336,12 +346,13 @@ impl RawDraft {
             saved_revision: self.saved_revision,
             server,
             asked: self.asked,
+            written: self.written.as_chunks().0.to_vec(),
             changed_at: Timestamp::from_unix_millis(self.changed_at),
             saved_at: self.saved_at.map(Timestamp::from_unix_millis),
             dropped: self.dropped,
             files: files_of(db, self.id)?,
             outbox: db.first(
-                "SELECT state, attempts, counted, uploads, queued_at FROM outbox \
+                "SELECT state, attempts, counted, uploads, queued_at, unanswered FROM outbox \
                  WHERE draft_id = ?1",
                 [self.id],
                 |row| {
@@ -351,6 +362,7 @@ impl RawDraft {
                         counted: number(row.get(2)?),
                         uploads_pending: row.get(3)?,
                         queued_at: Timestamp::from_unix_millis(row.get(4)?),
+                        unanswered: row.get(5)?,
                     })
                 },
             )?,
@@ -417,24 +429,26 @@ fn draft(db: Db<'_>, id: DraftId) -> Result<Option<DraftRow>, StoreError> {
 
 fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(), StoreError> {
     db.run(
-        "INSERT INTO outbox (draft_id, state, attempts, counted, uploads, queued_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (draft_id) DO UPDATE SET \
+        "INSERT INTO outbox (draft_id, state, attempts, counted, uploads, queued_at, unanswered) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (draft_id) DO UPDATE SET \
          state = excluded.state, attempts = excluded.attempts, counted = excluded.counted, \
-         uploads = excluded.uploads, queued_at = excluded.queued_at",
+         uploads = excluded.uploads, queued_at = excluded.queued_at, \
+         unanswered = excluded.unanswered",
         params![
             id.raw(),
             row.state,
             row.attempts,
             row.counted,
             row.uploads_pending,
-            row.queued_at.unix_millis()
+            row.queued_at.unix_millis(),
+            row.unanswered
         ],
     )?;
     Ok(())
 }
 
 /// The draft is no longer the one on the server. What only the server has of its files is fetched
-/// from the old one.
+/// from the old one. (The copy of a file that was taken out goes at the next start.)
 fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError> {
     db.run(
         "UPDATE draft_files SET \
@@ -448,7 +462,7 @@ fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError
         [id.raw()],
     )?;
     db.run(
-        "DELETE FROM draft_files WHERE draft_id = ?1 AND dropped = 1 AND stored IS NULL",
+        "DELETE FROM draft_files WHERE draft_id = ?1 AND dropped = 1",
         [id.raw()],
     )?;
     db.run(
@@ -457,7 +471,7 @@ fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError
     )?;
     db.run(
         "UPDATE drafts SET server_key = ?2, server_id = NULL, asked = 0, seen_at = NULL, \
-         seen = NULL, saved_revision = 0, saved_at = NULL WHERE id = ?1",
+         seen = NULL, written = x'', saved_revision = 0, saved_at = NULL WHERE id = ?1",
         params![id.raw(), key],
     )?;
     Ok(())
@@ -474,7 +488,7 @@ fn copies(db: Db<'_>, condition: &str, id: i64) -> Result<Vec<String>, StoreErro
 
 impl Store {
     fn draft_files(&self) -> DraftFiles {
-        DraftFiles::beside(self.path())
+        DraftFiles::new(self.data())
     }
 
     /// Keeps a new draft, at revision 1.
@@ -656,6 +670,64 @@ impl Store {
         .await
     }
 
+    /// Notes that the server is about to be asked to write these words (their hashes) into its copy, or into
+    /// a new one: until [`Store::draft_confirmed`], a copy that has them is ours.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn draft_writing(&self, id: DraftId, words: Vec<[u8; 32]>) -> Result<(), StoreError> {
+        self.call(move |connection, path| {
+            lasting(connection, path, |db| {
+                let before: Option<Vec<u8>> = db.first(
+                    "SELECT written FROM drafts WHERE id = ?1",
+                    [id.raw()],
+                    |row| row.get(0),
+                )?;
+                let mut written = before.unwrap_or_default().as_chunks().0.to_vec();
+                written.retain(|known| !words.contains(known));
+                written.extend(words);
+                let old = written.len().saturating_sub(MAX_WRITTEN);
+                db.run(
+                    "UPDATE drafts SET written = ?2 WHERE id = ?1",
+                    params![id.raw(), written[old..].concat()],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Notes that it is known what became of the writing of these words. Those of other requests stay: a
+    /// late one may still arrive.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn draft_confirmed(
+        &self,
+        id: DraftId,
+        words: Vec<[u8; 32]>,
+    ) -> Result<(), StoreError> {
+        self.call(move |connection, path| {
+            lasting(connection, path, |db| {
+                let before: Option<Vec<u8>> = db.first(
+                    "SELECT written FROM drafts WHERE id = ?1",
+                    [id.raw()],
+                    |row| row.get(0),
+                )?;
+                let mut written = before.unwrap_or_default().as_chunks().0.to_vec();
+                written.retain(|known| !words.contains(known));
+                db.run(
+                    "UPDATE drafts SET written = ?2 WHERE id = ?1",
+                    params![id.raw(), written.concat()],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
     /// Notes that the server's copy is `copy`, with `revision` in it when that was written.
     ///
     /// # Errors
@@ -805,6 +877,50 @@ impl Store {
         .await
     }
 
+    /// Deletes a draft another device has a newer version of, if nothing happened to it here since `seen`
+    /// was read: it has the same revision and files, the server has all of it, and it neither waits in
+    /// the outbox nor was thrown away. `false` when it stays.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn give_way(&self, seen: &DraftRow) -> Result<bool, StoreError> {
+        let files = self.draft_files();
+        let (id, revision, on_server) = (seen.id, seen.revision, seen.server.clone());
+        let had: Vec<i64> = seen.files.iter().map(|file| file.id).collect();
+        self.call(move |connection, path| {
+            let gone = lasting(connection, path, |db| {
+                let has: Vec<i64> = db.all(
+                    "SELECT id FROM draft_files WHERE draft_id = ?1 ORDER BY id",
+                    [id.raw()],
+                    |row| row.get(0),
+                )?;
+                if has != had {
+                    return Ok(None);
+                }
+                let gone = copies(db, "draft_id = ?1", id.raw())?;
+                let deleted = db.run(
+                    "DELETE FROM drafts WHERE id = ?1 AND revision = ?2 \
+                     AND saved_revision = revision AND server_id IS ?3 AND dropped = 0 \
+                     AND id NOT IN (SELECT draft_id FROM outbox) \
+                     AND id NOT IN (SELECT draft_id FROM draft_files WHERE server_id IS NULL \
+                       OR dropped = 1)",
+                    params![
+                        id.raw(),
+                        revision,
+                        on_server.as_ref().map(|copy| copy.id.as_str())
+                    ],
+                )?;
+                Ok((deleted > 0).then_some(gone))
+            })?;
+            if let Some(gone) = &gone {
+                files.remove(gone);
+            }
+            Ok(gone.is_some())
+        })
+        .await
+    }
+
     /// Tidies up at the start: drafts the server has as they are and that nobody changed since `before`
     /// go, and so do copies of files no draft has.
     ///
@@ -889,7 +1005,31 @@ impl Store {
     pub async fn add_draft_file(
         &self,
         id: DraftId,
+        file: NewDraftFile,
+    ) -> Result<Option<i64>, StoreError> {
+        self.put_draft_file(id, file, None).await
+    }
+
+    /// Puts `file` in the place of `old`, which has neither a copy nor an attachment: both happen or
+    /// neither. The new number, or `None` when the draft is gone.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn replace_draft_file(
+        &self,
+        id: DraftId,
+        old: i64,
+        file: NewDraftFile,
+    ) -> Result<Option<i64>, StoreError> {
+        self.put_draft_file(id, file, Some(old)).await
+    }
+
+    async fn put_draft_file(
+        &self,
+        id: DraftId,
         mut file: NewDraftFile,
+        old: Option<i64>,
     ) -> Result<Option<i64>, StoreError> {
         self.call(move |connection, path| {
             let mut copy = file.copy.take();
@@ -897,6 +1037,13 @@ impl Store {
             let added = lasting(connection, path, |db| {
                 if !db.exists("SELECT 1 FROM drafts WHERE id = ?1", [id.raw()])? {
                     return Ok(None);
+                }
+                if let Some(old) = old {
+                    db.run(
+                        "DELETE FROM draft_files WHERE id = ?1 AND stored IS NULL \
+                         AND server_id IS NULL",
+                        [old],
+                    )?;
                 }
                 let origin = file.origin.as_ref();
                 db.first(
@@ -999,7 +1146,8 @@ impl Store {
     }
 
     /// Takes a file out of its draft. One the server may have stays, marked, until
-    /// [`Store::delete_draft_file`].
+    /// [`Store::delete_draft_file`]; so does its copy when nobody knows which attachment it became,
+    /// since only its content tells then.
     ///
     /// # Errors
     ///
@@ -1021,7 +1169,7 @@ impl Store {
         let files = self.draft_files();
         self.call(move |connection, path| {
             let gone = lasting(connection, path, |db| {
-                let gone = copies(db, "id = ?1", file)?;
+                let mut gone = copies(db, "id = ?1", file)?;
                 let deleted = db.run(
                     "DELETE FROM draft_files WHERE id = ?1 \
                      AND (?2 OR (server_id IS NULL AND asked = 0))",
@@ -1029,9 +1177,13 @@ impl Store {
                 )?;
                 if deleted == 0 {
                     db.run(
-                        "UPDATE draft_files SET dropped = 1, stored = NULL WHERE id = ?1",
+                        "UPDATE draft_files SET dropped = 1, \
+                         stored = CASE WHEN server_id IS NULL THEN stored END WHERE id = ?1",
                         [file],
                     )?;
+                    if !copies(db, "id = ?1", file)?.is_empty() {
+                        gone.clear();
+                    }
                 }
                 Ok(gone)
             })?;

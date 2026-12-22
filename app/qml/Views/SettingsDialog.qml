@@ -20,6 +20,28 @@ Dialog {
     required property var settings
     required property var accounts
     required property var signIn
+    // The other sections' objects. The core lists a section only once it has its object.
+    property var preferences: null
+    property var senders: null
+    property var writing: null
+    property var replies: null
+    property var notifications: null
+    property var shortcuts: null
+    property var about: null
+    property var licences: null
+
+    readonly property string section: settings.sections[settings.section] ?? ""
+    // A page inside a section: "senders" in Mail, "licences" in About, or none.
+    property string subPage
+    // The row whose button led to it, for the way back.
+    property string returnSetting
+    // The page shown now, when it has the whole right side (SettingsPage).
+    readonly property SettingsPage page: pageLoader.item as SettingsPage
+
+    // "Show me how" for links to addresses, and the command palette.
+    signal mailLinkHelpRequested()
+    signal paletteRequested()
+
     readonly property alias navigation: navControl
     readonly property alias signInDialog: signInPopup
     readonly property AccountsPage accountsPage: accountsLoader.item as AccountsPage
@@ -32,8 +54,8 @@ Dialog {
     // The account to show once the sign-in dialog has given the focus back.
     property string pendingAccount
 
-    // Shows the account in Accounts (ARCHITECTURE §9.2: `SignIn.finished`); until the main window
-    // exists (M2), this is where an added account is shown.
+    // Shows the account in Accounts (ARCHITECTURE §9.2: `SignIn.finished`), after a sign-in started
+    // here.
     function showAccount(accountId: string) {
         const accountsIndex = dialog.settings.sections.indexOf("Accounts")
         if (accountsIndex >= 0)
@@ -49,8 +71,6 @@ Dialog {
             page.showAccount(accountId, dialog.keyboardFocus ? Qt.TabFocusReason : Qt.OtherFocusReason)
     }
 
-    onOpened: Qt.callLater(dialog.showPendingAccount)
-
     function showPendingAccount() {
         const accountId = dialog.pendingAccount
         dialog.pendingAccount = ""
@@ -58,9 +78,53 @@ Dialog {
             dialog.showAccount(accountId)
     }
 
+    // Opens at a setting: its row is marked and the keyboard is on it (DESIGN §3.9).
+    property string pendingSetting
+
+    function showSetting(sectionName: string, settingId: string) {
+        const index = settings.sections.indexOf(sectionName)
+        if (index < 0)
+            return
+        subPage = ""
+        showSection(index)
+        pendingSetting = settingId
+        if (opened)
+            showPendingSetting()
+    }
+
+    function showPendingSetting() {
+        const settingId = pendingSetting
+        pendingSetting = ""
+        if (settingId.length > 0 && page)
+            page.reveal(settingId)
+    }
+
+    // Into a page inside the section, and back to the button that led there.
+    function openSubPage(name: string, fromKeyboard: bool) {
+        subPage = name
+        page?.backButton.forceActiveFocus(fromKeyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
+    }
+
+    function leaveSubPage(settingId: string) {
+        const keyboard = page?.backButton.visualFocus ?? false
+        subPage = ""
+        const row = page?.rowOf(page.column, settingId) ?? null
+        if (!row)
+            return
+        page.bringIntoSight(row)
+        row.controlItem?.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
+    }
+
+    onOpened: {
+        Qt.callLater(dialog.showPendingAccount)
+        Qt.callLater(dialog.showPendingSetting)
+    }
+    onClosed: subPage = ""
+
     function showSection(index: int) {
         if (index < 0 || index >= navList.count || index === dialog.settings.section)
             return
+        dialog.subPage = ""
         dialog.settings.showSection(index)
         dialog.contentItem.Accessible.announce(dialog.settings.sections[index])
     }
@@ -81,7 +145,8 @@ Dialog {
 
             Rectangle {
                 Layout.fillHeight: true
-                Layout.preferredWidth: Theme.settingsNavWidth
+                Layout.preferredWidth: Math.min(Math.max(Theme.settingsNavWidth, Theme.scaled(Theme.settingsNavText)),
+                                                Math.round(dialog.width / 3))
                 color: Theme.none
 
                 // The navigation is one Tab stop: this control takes the focus and the keys.
@@ -103,7 +168,11 @@ Dialog {
                         model: dialog.settings.sections
                         currentIndex: dialog.settings.section
                         spacing: Theme.space2
-                        interactive: false
+                        // Larger text or a low window: the current one stays in sight.
+                        interactive: contentHeight > height
+                        clip: interactive
+                        boundsBehavior: Flickable.StopAtBounds
+                        acceptedButtons: Qt.NoButton
                         keyNavigationEnabled: false
 
                         delegate: NavigationItem {}
@@ -136,51 +205,160 @@ Dialog {
                 }
             }
 
-            ColumnLayout {
+            Item {
                 objectName: "settingsPage"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.topMargin: Theme.settingsContentPaddingTop
-                Layout.bottomMargin: Theme.settingsContentPaddingBottom
-                Layout.leftMargin: Theme.settingsContentPaddingLeft
-                Layout.rightMargin: Theme.settingsContentPaddingRight
-                spacing: Theme.space6
 
-                Label {
-                    objectName: "sectionTitle"
-                    Layout.fillWidth: true
-                    textStyle: Label.Title
-                    text: dialog.settings.sections[dialog.settings.section] ?? ""
-                    Accessible.role: Accessible.Heading
-                }
+                // Sections with a layout of their own under the title.
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.topMargin: Theme.settingsContentPaddingTop
+                    anchors.bottomMargin: Theme.settingsContentPaddingBottom
+                    anchors.leftMargin: Theme.settingsContentPaddingLeft
+                    anchors.rightMargin: Theme.settingsContentPaddingRight
+                    visible: !pageLoader.sourceComponent
+                    spacing: Theme.space6
 
-                Loader {
-                    id: accountsLoader
+                    Label {
+                        objectName: visible ? "sectionTitle" : ""
+                        Layout.fillWidth: true
+                        textStyle: Label.Title
+                        text: dialog.section
+                        Accessible.role: Accessible.Heading
+                    }
 
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    active: dialog.settings.sections[dialog.settings.section] === "Accounts"
-                    sourceComponent: AccountsPage {
-                        accounts: dialog.accounts
-                        signIn: dialog.signIn
-                        onSignInRequested: (newAccount) => {
-                            signInPopup.title = newAccount ? "Add an account" : "Sign in again"
-                            if (dialog.keyboardFocus)
-                                signInPopup.openFromKeyboard()
-                            else
-                                signInPopup.openFromPointer()
+                    Loader {
+                        id: accountsLoader
+
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        visible: active
+                        active: dialog.section === "Accounts"
+                        sourceComponent: AccountsPage {
+                            accounts: dialog.accounts
+                            signIn: dialog.signIn
+                            onSignInRequested: (newAccount) => {
+                                signInPopup.title = newAccount ? "Add an account" : "Sign in again"
+                                if (dialog.keyboardFocus)
+                                    signInPopup.openFromKeyboard()
+                                else
+                                    signInPopup.openFromPointer()
+                            }
                         }
+                    }
+
+                    Loader {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        visible: active
+                        active: dialog.section === "Writing" && dialog.writing !== null
+                        sourceComponent: SettingsWriting {
+                            writing: dialog.writing
+                        }
+                    }
+
+                    Item {
+                        Layout.fillHeight: true
                     }
                 }
 
-                Item {
-                    Layout.fillHeight: true
-                    visible: !accountsLoader.active
+                // Sections that scroll as a whole, up to the dialog's edges.
+                Loader {
+                    id: pageLoader
+
+                    anchors.fill: parent
+                    sourceComponent: {
+                        if (dialog.section === "Appearance" && dialog.preferences)
+                            return appearancePage
+                        if (dialog.section === "Mail" && dialog.preferences)
+                            return dialog.subPage === "senders" && dialog.senders ? sendersPage : mailPage
+                        if (dialog.section === "Automatic replies" && dialog.replies)
+                            return repliesPage
+                        if (dialog.section === "Notifications" && dialog.notifications)
+                            return notificationsPage
+                        if (dialog.section === "Keyboard" && dialog.shortcuts)
+                            return keyboardPage
+                        if (dialog.section === "About" && dialog.about)
+                            return dialog.subPage === "licences" && dialog.licences ? licencesPage : aboutPage
+                        return null
+                    }
                 }
 
                 Accessible.role: Accessible.PageTab
-                Accessible.name: dialog.settings.sections[dialog.settings.section] ?? ""
+                Accessible.name: dialog.section
             }
+        }
+    }
+
+    Component {
+        id: appearancePage
+
+        SettingsAppearance {
+            preferences: dialog.preferences
+        }
+    }
+    Component {
+        id: mailPage
+
+        SettingsMail {
+            preferences: dialog.preferences
+            onSendersRequested: (fromKeyboard) => dialog.openSubPage("senders", fromKeyboard)
+            onMailLinkHelpRequested: dialog.mailLinkHelpRequested()
+        }
+    }
+    Component {
+        id: notificationsPage
+
+        SettingsNotifications {
+            notifications: dialog.notifications
+        }
+    }
+    Component {
+        id: sendersPage
+
+        SettingsSenders {
+            senders: dialog.senders
+            onBackRequested: dialog.leaveSubPage("senders")
+        }
+    }
+
+    Component {
+        id: repliesPage
+
+        SettingsReplies {
+            replies: dialog.replies
+        }
+    }
+    Component {
+        id: keyboardPage
+
+        SettingsKeyboard {
+            shortcuts: dialog.shortcuts
+            onPaletteRequested: {
+                dialog.close()
+                dialog.paletteRequested()
+            }
+        }
+    }
+    Component {
+        id: aboutPage
+
+        SettingsAbout {
+            about: dialog.about
+            onLicencesRequested: (own, fromKeyboard) => {
+                dialog.licences.show(own)
+                dialog.returnSetting = own ? "licence" : "licences"
+                dialog.openSubPage("licences", fromKeyboard)
+            }
+        }
+    }
+    Component {
+        id: licencesPage
+
+        SettingsLicences {
+            licences: dialog.licences
+            onBackRequested: dialog.leaveSubPage(dialog.returnSetting)
         }
     }
 

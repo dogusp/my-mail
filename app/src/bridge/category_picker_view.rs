@@ -1,0 +1,433 @@
+//! The categories of the selected messages, new ones, and managing them (DESIGN §3.13). Plain Rust,
+//! tested without Qt.
+
+use my_mail_core::{
+    AccountId, ActionCommand, CATEGORY_COLOURS, CategoryColour, CategoryName, CategoryProblem,
+    MailAction, category_colour, category_colour_id, message_count,
+};
+
+use super::acting::Acting;
+use super::actions_text::category_problem;
+use super::folder_picker_view::Does;
+use super::shortcuts_view::{found, marks};
+
+/// A row of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Line {
+    category: CategoryName,
+    pub(crate) name: String,
+    pub(crate) colour: &'static str,
+    /// `on`, `off` or `some`.
+    pub(crate) box_state: &'static str,
+    pub(crate) count_text: String,
+    pub(crate) marks: String,
+    pub(crate) messages_text: String,
+    pub(crate) spoken_name: String,
+}
+
+/// What the object shows besides the rows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Face {
+    pub(crate) page: &'static str,
+    pub(crate) manage_title: String,
+    pub(crate) marked_row: i32,
+    pub(crate) marked_text: String,
+    pub(crate) empty_text: String,
+    pub(crate) create_text: String,
+    pub(crate) create_action_text: &'static str,
+    pub(crate) new_name: String,
+    pub(crate) new_colour: &'static str,
+    pub(crate) colour_text: String,
+    pub(crate) problem: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CategoryPickerView {
+    account: Option<AccountId>,
+    /// The list is managed, not put on messages.
+    managing: bool,
+    creating: bool,
+    query: String,
+    lines: Vec<Line>,
+    /// The row, or one of the two lines under the last.
+    marked: usize,
+    new_name: String,
+    new_colour: &'static str,
+    problem: String,
+    asked: Option<(u64, String)>,
+}
+
+impl CategoryPickerView {
+    pub(crate) fn lines(&self) -> &[Line] {
+        &self.lines
+    }
+
+    pub(crate) fn open(&mut self, managing: bool, acting: &Acting) {
+        *self = Self {
+            account: acting.account(true),
+            managing,
+            new_colour: "red",
+            ..Self::default()
+        };
+        self.fill(acting);
+    }
+
+    pub(crate) fn search(&mut self, text: &str, acting: &Acting) {
+        text.clone_into(&mut self.query);
+        self.marked = 0;
+        self.fill(acting);
+    }
+
+    /// The rows as they are now; the mark stays where it is.
+    pub(crate) fn fill(&mut self, acting: &Acting) {
+        let query = self.query.trim();
+        let facts = acting.facts();
+        let categories = self
+            .account
+            .map_or(&[][..], |account| acting.categories(account));
+        self.lines = categories
+            .iter()
+            .filter(|one| query.is_empty() || found(one.name.as_str(), query).is_some())
+            .map(|one| {
+                let key = one.name.key();
+                let has = facts.categories.iter().find(|(name, _)| name.key() == key);
+                let has = has.map_or(0, |(_, messages)| *messages);
+                let count_text = match (facts.messages, has) {
+                    (0 | 1, _) | (_, 0) => String::new(),
+                    (all, has) if has >= all => format!("all {all}"),
+                    (all, has) => format!("{has} of {all}"),
+                };
+                let name = one.name.to_string();
+                Line {
+                    category: one.name.clone(),
+                    colour: category_colour_id(one.colour),
+                    box_state: match has {
+                        0 => "off",
+                        has if has >= facts.messages => "on",
+                        _ => "some",
+                    },
+                    marks: marks(&name, query),
+                    messages_text: message_count(one.messages),
+                    spoken_name: if count_text.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}, {count_text}")
+                    },
+                    count_text,
+                    name,
+                }
+            })
+            .collect();
+        self.marked = self.marked.min(self.lines.len() + 1);
+    }
+
+    pub(crate) fn move_mark(&mut self, step: i32) {
+        let step = isize::try_from(step).unwrap_or(0);
+        let to = self.marked.saturating_add_signed(step);
+        self.marked = to.min(self.lines.len() + 1);
+    }
+
+    /// Puts the category on all the messages, or takes it from them.
+    pub(crate) fn toggle(&mut self, row: usize) -> Option<MailAction> {
+        let line = self.lines.get(row)?;
+        self.marked = row;
+        let name = vec![line.category.clone()];
+        let (add, remove) = if line.box_state == "on" {
+            (Vec::new(), name)
+        } else {
+            (name, Vec::new())
+        };
+        Some(MailAction::Categories { add, remove })
+    }
+
+    /// The step that names a new one, with what was typed and a colour nobody has yet.
+    pub(crate) fn start_create(&mut self, acting: &Acting) {
+        self.query.trim().clone_into(&mut self.new_name);
+        self.problem.clear();
+        self.creating = true;
+        let used = self
+            .account
+            .map_or(&[][..], |account| acting.categories(account));
+        let free = CATEGORY_COLOURS.iter().find(|(name, ..)| {
+            used.iter()
+                .all(|one| category_colour_id(one.colour) != *name)
+        });
+        self.new_colour = free.map_or("red", |(name, ..)| name);
+    }
+
+    pub(crate) fn back(&mut self, acting: &Acting) {
+        self.creating = false;
+        self.problem.clear();
+        self.query.clear();
+        self.marked = 0;
+        self.fill(acting);
+    }
+
+    pub(crate) fn choose_colour(&mut self, colour: &str) {
+        if let Some((name, ..)) = CATEGORY_COLOURS.iter().find(|(name, ..)| *name == colour) {
+            self.new_colour = name;
+        }
+    }
+
+    pub(crate) fn create(&mut self, name: &str, request: u64, acting: &Acting) -> Option<Does> {
+        if self.asked.is_some() {
+            return None;
+        }
+        self.problem.clear();
+        if name.trim().is_empty() {
+            self.problem = category_problem(&CategoryProblem::NoName, name);
+            return None;
+        }
+        let command = ActionCommand::CreateCategory {
+            request,
+            account: self.account?,
+            name: name.to_owned(),
+            colour: category_colour(self.new_colour).unwrap_or(CategoryColour::NONE),
+            add_to: if self.managing {
+                None
+            } else {
+                acting.selection()
+            },
+        };
+        self.asked = Some((request, name.to_owned()));
+        Some(Does::Send(command))
+    }
+
+    /// The core's answer; true when it was made.
+    pub(crate) fn answered(&mut self, request: u64, result: &Result<(), CategoryProblem>) -> bool {
+        let Some((_, name)) = self.asked.take_if(|(asked, _)| *asked == request) else {
+            return false;
+        };
+        if let Err(problem) = result {
+            self.problem = category_problem(problem, &name);
+        }
+        result.is_ok()
+    }
+
+    pub(crate) fn recolour(&self, row: usize, colour: &str) -> Option<ActionCommand> {
+        Some(ActionCommand::RecolourCategory {
+            account: self.account?,
+            name: self.lines.get(row)?.category.clone(),
+            colour: category_colour(colour)?,
+        })
+    }
+
+    pub(crate) fn delete(&self, row: usize) -> Option<ActionCommand> {
+        Some(ActionCommand::DeleteCategory {
+            account: self.account?,
+            name: self.lines.get(row)?.category.clone(),
+        })
+    }
+
+    pub(crate) fn face(&self, acting: &Acting) -> Face {
+        let query = self.query.trim();
+        let create_text = if query.is_empty() {
+            "New category…".to_owned()
+        } else {
+            format!("Create “{query}”…")
+        };
+        let spoken = CATEGORY_COLOURS
+            .iter()
+            .find(|(name, ..)| *name == self.new_colour)
+            .map_or_else(String::new, |(_, name, _)| name.to_lowercase());
+        Face {
+            page: if self.creating {
+                "create"
+            } else {
+                "categories"
+            },
+            manage_title: self.account.map_or_else(
+                || "Categories".to_owned(),
+                |account| format!("Categories in {}", acting.data.name(account)),
+            ),
+            marked_row: i32::try_from(self.marked).unwrap_or(-1),
+            marked_text: match self.lines.get(self.marked) {
+                Some(line) => line.spoken_name.clone(),
+                None if self.marked == self.lines.len() => create_text.clone(),
+                None => "Manage categories…".to_owned(),
+            },
+            empty_text: if self.lines.is_empty() && !query.is_empty() {
+                format!("No category matches “{query}”.")
+            } else {
+                String::new()
+            },
+            create_text,
+            create_action_text: if self.managing {
+                "Create"
+            } else {
+                "Create and add"
+            },
+            new_name: self.new_name.clone(),
+            new_colour: self.new_colour,
+            colour_text: format!("Colour: {spoken}"),
+            problem: self.problem.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use my_mail_core::{
+        AccountCategories, ActionEvent, Category, Event, MailEvent, SelectionFacts,
+    };
+
+    use super::super::acting::tests::{acting, choose};
+    use super::*;
+
+    fn name(name: &str) -> CategoryName {
+        CategoryName::new(name).expect("a name")
+    }
+
+    /// Two messages of Work selected; "Clients" on one, "Travel" on both.
+    fn with_categories() -> (Acting, CategoryPickerView) {
+        let (mut acting, work, _) = acting();
+        let one = |text, preset, messages| Category {
+            name: name(text),
+            colour: CategoryColour::preset(preset).expect("a preset"),
+            messages,
+        };
+        let list = AccountCategories {
+            account: work.id,
+            categories: vec![
+                one("Clients", 0, 1),
+                one("Finance", 1, 64),
+                one("Travel", 11, 23),
+            ],
+        };
+        acting.apply(&Event::Mail(MailEvent::Did(ActionEvent::Categories(list))));
+        choose(&mut acting, work.id, 1, 2);
+        let mut choice = acting.choice().clone();
+        choice.known = SelectionFacts {
+            categories: vec![(name("clients"), 1), (name("Travel"), 2)],
+            ..choice.known
+        };
+        choice.selection = None;
+        acting.choose(choice.clone());
+        let mut view = CategoryPickerView::default();
+        view.open(false, &acting);
+        (acting, view)
+    }
+
+    #[test]
+    fn the_boxes_say_how_many_have_it() {
+        let (acting, mut view) = with_categories();
+        let rows: Vec<_> = view
+            .lines()
+            .iter()
+            .map(|line| (line.name.as_str(), line.box_state, line.count_text.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Clients", "some", "1 of 2"),
+                ("Finance", "off", ""),
+                ("Travel", "on", "all 2"),
+            ]
+        );
+        assert_eq!(view.lines()[2].colour, "dark-steel");
+        assert_eq!(view.lines()[0].messages_text, "1 message");
+        assert_eq!(view.lines()[0].spoken_name, "Clients, 1 of 2");
+        assert_eq!(
+            view.toggle(0),
+            Some(MailAction::Categories {
+                add: vec![name("Clients")],
+                remove: Vec::new()
+            })
+        );
+        assert_eq!(
+            view.toggle(2),
+            Some(MailAction::Categories {
+                add: Vec::new(),
+                remove: vec![name("Travel")]
+            })
+        );
+        assert_eq!(view.face(&acting).marked_row, 2);
+        assert_eq!(view.toggle(9), None);
+    }
+
+    #[test]
+    fn the_mark_goes_on_to_the_two_lines_under_the_list() {
+        let (acting, mut view) = with_categories();
+        for (step, row, text) in [
+            (0, 0, "Clients, 1 of 2"),
+            (3, 3, "New category…"),
+            (1, 4, "Manage categories…"),
+            (5, 4, "Manage categories…"),
+            (-9, 0, "Clients, 1 of 2"),
+        ] {
+            view.move_mark(step);
+            let face = view.face(&acting);
+            assert_eq!((face.marked_row, face.marked_text.as_str()), (row, text));
+        }
+        view.search("FIN", &acting);
+        assert_eq!(view.lines().len(), 1);
+        assert_eq!(view.lines()[0].marks, "0+3");
+        view.search("xyz", &acting);
+        let face = view.face(&acting);
+        assert_eq!(face.empty_text, "No category matches “xyz”.");
+        assert_eq!(face.marked_text, "Create “xyz”…");
+    }
+
+    #[test]
+    fn a_new_one_gets_a_free_colour_and_goes_on_the_messages() {
+        let (mut acting, mut view) = with_categories();
+        let account = acting.account(true).expect("an account");
+        choose(&mut acting, account, 1, 2);
+        view.search("Offsite", &acting);
+        view.start_create(&acting);
+        let face = view.face(&acting);
+        assert_eq!((face.page, face.new_name.as_str()), ("create", "Offsite"));
+        assert_eq!(face.new_colour, "brown", "red and orange are taken");
+        assert_eq!(face.colour_text, "Colour: brown");
+        view.choose_colour("dark-teal");
+        view.choose_colour("pink");
+        assert_eq!(view.face(&acting).colour_text, "Colour: dark teal");
+        assert_eq!(view.create("", 1, &acting), None);
+        assert_eq!(view.face(&acting).problem, "Give the category a name.");
+        let Some(Does::Send(ActionCommand::CreateCategory { colour, add_to, .. })) =
+            view.create("Offsite", 2, &acting)
+        else {
+            panic!("it is made");
+        };
+        assert_eq!(colour.number(), Some(20));
+        assert_eq!(add_to, acting.selection());
+        assert_eq!(view.create("Offsite", 3, &acting), None, "once");
+        assert!(!view.answered(2, &Err(CategoryProblem::NameTaken)));
+        assert_eq!(
+            view.face(&acting).problem,
+            "There is already a category called Offsite."
+        );
+        assert!(!view.answered(2, &Ok(())), "it was answered");
+        view.create("Offsite 2", 4, &acting);
+        assert!(view.answered(4, &Ok(())));
+    }
+
+    #[test]
+    fn managing_changes_the_list_only() {
+        let (acting, mut view) = with_categories();
+        view.open(true, &acting);
+        let face = view.face(&acting);
+        assert_eq!(face.create_action_text, "Create");
+        assert!(face.manage_title.starts_with("Categories in "));
+        assert!(matches!(
+            view.recolour(1, "blue"),
+            Some(ActionCommand::RecolourCategory { colour, .. }) if colour.number() == Some(7)
+        ));
+        assert_eq!(view.recolour(1, "pink"), None);
+        assert!(matches!(
+            view.delete(0),
+            Some(ActionCommand::DeleteCategory { .. })
+        ));
+        assert_eq!(view.delete(7), None);
+        view.start_create(&acting);
+        assert!(matches!(
+            view.create("New", 1, &acting),
+            Some(Does::Send(ActionCommand::CreateCategory {
+                add_to: None,
+                ..
+            }))
+        ));
+        view.back(&acting);
+        assert_eq!(view.face(&acting).page, "categories");
+    }
+}

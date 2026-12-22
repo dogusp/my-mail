@@ -53,7 +53,7 @@ mod writing;
 pub use actions::{
     Acted, Answer, CategoryProblem, CategoryResult, CategoryTask, CategoryWork, Chosen,
     ChosenFacts, Deletion, DeletionResult, DeletionWork, FolderProblem, FolderResult, FolderTask,
-    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, RemoteCategory, Send,
+    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, RemoteCategory, SeenIn, Send,
     SenderResult, SenderWork, Sent, StepDone, StepFailure, Touched, Undone, Work, can_try_again,
 };
 pub use agenda::{
@@ -85,7 +85,7 @@ pub use search::{
     SearchOrder,
 };
 pub use space::ToFetch;
-pub use store::{PURGE_CHUNK, Store};
+pub use store::{NotOnServer, PURGE_CHUNK, Store};
 pub use sync::SyncState;
 pub use writing::{
     DraftFile, DraftRow, KnownPerson, NewDraft, NewDraftFile, Origin, OutboxRow, ServerCopy,

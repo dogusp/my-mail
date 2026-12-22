@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use my_mail_compose::{Fragment, MAX_EDITOR_BYTES, PictureSource, SavedBody, TextTooLong};
+use my_mail_compose::{
+    Body, Fragment, MAX_EDITOR_BYTES, MAX_KEPT_BYTES, PictureSource, Quote, SavedBody, TextTooLong,
+};
 use my_mail_sanitize::{Policy, sanitize};
 use proptest::prelude::*;
 
@@ -129,6 +131,47 @@ fn unknown_pictures_are_left_out_and_counted() {
 fn a_text_that_is_too_long_is_refused_whole() {
     let html = "x".repeat(MAX_EDITOR_BYTES + 1);
     assert_eq!(Fragment::from_editor(&html, picture), Err(TextTooLong));
+}
+
+/// Whatever fills it: the limits for what comes from outside are not for what was written here.
+#[test]
+fn what_is_kept_comes_back_whole_however_many_lines_it_has() {
+    let texts = [
+        "<p>a</p>".repeat(1_100_000),
+        format!("<p>{}end</p>", "a<br />".repeat(1_100_000)),
+        "<pre>a</pre>".repeat(210_000),
+    ];
+    for html in texts {
+        let kept = Fragment::from_editor_to_keep(&html, picture)
+            .unwrap()
+            .fragment;
+        let quote = Quote::edited(&Fragment::from_text("the quote"));
+        let body = Body::new(&kept, None, Some(&quote));
+        let read = SavedBody::read_own(&body.html);
+        assert!(!read.written.is_cut);
+        assert!(read.written.fragment == kept, "{}", &html[..12]);
+        assert_eq!(read.quote.as_ref(), Some(&quote));
+        // Neither does showing it in the editor, or giving its pictures a width, lose a line.
+        let again = kept.with_picture_widths(|_| None);
+        assert!(again == kept);
+    }
+}
+
+/// It is kept on this computer, and there again when it is read back.
+#[test]
+fn a_text_too_long_to_send_can_be_kept() {
+    let html = format!("<p>first {} last</p>", "x".repeat(MAX_EDITOR_BYTES));
+    let kept = Fragment::from_editor_to_keep(&html, picture)
+        .unwrap()
+        .fragment;
+    let read = SavedBody::read_own(&Body::new(&kept, None, None).html);
+    assert!(!read.written.is_cut);
+    assert_eq!(read.written.fragment.text().len(), kept.text().len());
+    let html = "x".repeat(MAX_KEPT_BYTES + 1);
+    assert_eq!(
+        Fragment::from_editor_to_keep(&html, picture),
+        Err(TextTooLong)
+    );
 }
 
 #[test]

@@ -249,25 +249,25 @@ impl<M: Mailbox> Reader<M> {
         let Some(server_id) = GraphMessageId::from_stored(now.message.server_id.as_str()) else {
             return Ok(Fetched::Gone);
         };
-        let Some(answer) = self.client.message_body(&server_id).await? else {
+        // The files are asked for whatever the message says: Microsoft does not count those that call
+        // themselves part of the text, and the text need not show them. What is kept as "no files"
+        // has none, for a forward and for "Save all" too.
+        let (answer, attachments) = tokio::join!(
+            self.client.message_body(&server_id),
+            self.attachments(&server_id)
+        );
+        let Some(answer) = answer? else {
             return Ok(Fetched::Gone);
         };
         let (kind, content) = match answer.content {
             BodyContent::Html(html) => (BodyKind::Html, html),
             BodyContent::Text(text) => (BodyKind::Text, text),
         };
-        // Pictures inside the text do not count as attachments for the server.
-        let has_parts = kind == BodyKind::Html && mentions_parts(&content);
-        let (attachments, problem) =
-            if answer.has_attachments || now.message.has_attachments || has_parts {
-                match self.attachments(&server_id).await {
-                    Ok(attachments) => (attachments, None),
-                    Err(GraphError::NotFound(_)) => return Ok(Fetched::Gone),
-                    Err(error) => (Vec::new(), Some(Problem::from_graph(&error))),
-                }
-            } else {
-                (Vec::new(), None)
-            };
+        let (attachments, problem) = match attachments {
+            Ok(attachments) => (attachments, None),
+            Err(GraphError::NotFound(_)) => return Ok(Fetched::Gone),
+            Err(error) => (Vec::new(), Some(Problem::from_graph(&error))),
+        };
         let people = |people: Vec<my_mail_graph::Mailbox>| -> Vec<my_mail_model::Mailbox> {
             people
                 .into_iter()
@@ -526,13 +526,6 @@ impl<M: Mailbox> Reader<M> {
         }
         (old.as_ref() != Some(&new)).then_some(new)
     }
-}
-
-/// Whether the HTML refers to a part of its message.
-fn mentions_parts(html: &str) -> bool {
-    html.as_bytes()
-        .windows(4)
-        .any(|window| window.eq_ignore_ascii_case(b"cid:"))
 }
 
 /// Makes `body` safe to show, off the runtime. `Err` is what shows as it is: a plain text, or that

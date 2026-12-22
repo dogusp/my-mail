@@ -27,8 +27,8 @@ use live_support::{Live, PREFIX, Raw, client, live, session, unique};
 use my_mail_auth::LiveTestSlot;
 use my_mail_graph::{
     ActionOutcome, AnswerKind, AttachmentUpload, AutomaticReplies, BodyContent, CategoryColor,
-    Draft, DraftKey, ErrorKind, FlagChange, FolderId, GraphClient, Importance, Inference, Mailbox,
-    MessageAction, MessageId, MessageRecord, NewAttachment, OutsideAudience, ReplyPeriod,
+    Draft, DraftKey, Erased, ErrorKind, FlagChange, FolderId, GraphClient, Importance, Inference,
+    Mailbox, MessageAction, MessageId, MessageRecord, NewAttachment, OutsideAudience, ReplyPeriod,
     SEND_PATIENCE, SendState, WallTime, WellKnownFolder,
 };
 use my_mail_model::Timestamp;
@@ -67,6 +67,60 @@ async fn does(graph: &GraphClient<Live>, id: &MessageId, action: MessageAction) 
     let mut report = graph.act(&[(id.clone(), action)]).await;
     assert!(report.all_done(), "{what}: {report:?}");
     report.outcomes.remove(0)
+}
+
+fn soon() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(20)
+}
+
+/// Deletes a message for good, where it is.
+async fn erase(graph: &GraphClient<Live>, id: &MessageId) {
+    let folder = fetch(graph, id).await.folder_id.expect("it is in a folder");
+    let erased = graph.delete_message_forever(id, &[folder], soon()).await;
+    assert_eq!(erased.unwrap(), Erased::Done);
+}
+
+/// Deletes a folder for good, where it is; `false` when it is gone already.
+async fn erase_folder(graph: &GraphClient<Live>, id: &FolderId) -> bool {
+    let Some(folder) = graph.fetch_folder(id).await.unwrap() else {
+        return false;
+    };
+    let way = [folder.parent_id.expect("it is in a folder")];
+    let erased = graph.delete_folder_forever(id, &way, soon()).await;
+    assert_eq!(erased.unwrap(), Erased::Done);
+    true
+}
+
+/// Deletes `copy`, a message in `folder`, for good, after it was looked for in the wrong places.
+async fn forever(
+    slot: LiveTestSlot,
+    graph: &GraphClient<Live>,
+    copy: &MessageId,
+    folder: &FolderId,
+    inbox: &FolderId,
+) {
+    let there = std::slice::from_ref(folder);
+    // What deleting for good assumes and Microsoft does not say (`deletion.rs`): an address through a
+    // folder does not find what is in another one.
+    does(graph, copy, MessageAction::Move(inbox.clone().into())).await;
+    let elsewhere = graph.delete_message_forever(copy, there, soon()).await;
+    assert_eq!(elsewhere.unwrap(), Erased::NotThere, "{slot}");
+    assert_eq!(fetch(graph, copy).await.folder_id.as_ref(), Some(inbox));
+    // Nor when it is the folder that has gone from the one it was in.
+    does(graph, copy, MessageAction::Move(folder.clone().into())).await;
+    let way = [
+        folder.clone(),
+        graph.create_folder(None, &unique()).await.unwrap().id,
+    ];
+    let elsewhere = graph.delete_message_forever(copy, &way, soon()).await;
+    assert_eq!(elsewhere.unwrap(), Erased::NotThere, "{slot}");
+    assert!(erase_folder(graph, &way[1]).await, "{slot}");
+    fetch(graph, copy).await;
+
+    erase(graph, copy).await;
+    assert!(graph.fetch_message(copy).await.unwrap().is_none(), "{slot}");
+    let again = graph.delete_message_forever(copy, there, soon()).await;
+    assert_eq!(again.unwrap(), Erased::NotThere, "{slot}");
 }
 
 /// Every action on a draft of the run's own.
@@ -162,12 +216,7 @@ async fn actions(slot: LiveTestSlot) {
         panic!("{slot}: the copy has no id")
     };
     assert_ne!(copy, first, "{slot}");
-    does(&graph, &copy, MessageAction::DeleteForever).await;
-    assert!(
-        graph.fetch_message(&copy).await.unwrap().is_none(),
-        "{slot}"
-    );
-    does(&graph, &copy, MessageAction::DeleteForever).await;
+    forever(slot, &graph, &copy, &folder.id, &inbox).await;
 
     folders(slot, &graph, &folder.id, &name).await;
 }
@@ -192,8 +241,8 @@ async fn folders(slot: LiveTestSlot, graph: &GraphClient<Live>, folder: &FolderI
     assert_eq!(second.parent_id, deleted.parent_id, "{slot}");
     assert_ne!(second.display_name, deleted.display_name, "{slot}");
     for id in [&twin.id, folder] {
-        graph.delete_folder_forever(id).await.unwrap();
-        graph.delete_folder_forever(id).await.unwrap();
+        assert!(erase_folder(graph, id).await, "{slot}");
+        assert!(!erase_folder(graph, id).await, "{slot}: it is gone");
     }
 }
 
@@ -284,7 +333,7 @@ async fn writing(slot: LiveTestSlot) {
     assert!(again.is_err(), "{slot}: a sent message was sent again");
 
     answers(slot, &raw, &graph, &subject).await;
-    does(&graph, &id, MessageAction::DeleteForever).await;
+    erase(&graph, &id).await;
 }
 
 /// Waits for the mail in the Inbox and answers it with drafts that are not sent.
@@ -317,9 +366,9 @@ async fn answers(slot: LiveTestSlot, raw: &Raw, graph: &GraphClient<Live>, subje
             "{slot}: {kind:?} quotes the original"
         );
         graph.discard_draft(&answer.message.id).await.unwrap();
-        does(graph, &answer.message.id, MessageAction::DeleteForever).await;
+        erase(graph, &answer.message.id).await;
     }
-    does(graph, &arrived, MessageAction::DeleteForever).await;
+    erase(graph, &arrived).await;
 }
 
 /// The category list, a sender's instruction and the automatic replies.

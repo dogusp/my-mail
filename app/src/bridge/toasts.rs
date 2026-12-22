@@ -8,11 +8,16 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use my_mail_core::{AccountId, Event};
+use my_mail_core::writing::DraftId;
+use my_mail_core::{AccountId, Command, Event};
 
+use super::acting;
+use super::desktop::ffi::copy_to_clipboard;
 use super::hub;
+use super::reading_view::{Notice, Offer};
 use super::sign_in::send;
 use super::toast_view::{Outcome, ToastView, Toasts};
+use super::writing_desk::Told;
 use crate::context;
 use crate::dispatch::Delivery;
 
@@ -31,15 +36,23 @@ pub mod qobject {
         #[qml_singleton]
         #[qproperty(QString, message, READ, NOTIFY)]
         #[qproperty(QString, action_text, READ, NOTIFY)]
+        #[qproperty(QString, second_action_text, READ, NOTIFY)]
         #[qproperty(bool, error, READ, NOTIFY)]
         #[qproperty(bool, undoable, READ, NOTIFY)]
         #[qproperty(bool, showing, READ, NOTIFY)]
         #[qproperty(i32, serial, READ, NOTIFY)]
+        #[qproperty(QString, kind, READ, NOTIFY)]
+        #[qproperty(QString, spoken, READ, NOTIFY)]
+        #[qproperty(bool, held, READ, NOTIFY)]
         type Toasts = super::ToastsRust;
 
         /// The toast's action was chosen (Undo).
         #[qinvokable]
         fn act(self: Pin<&mut Toasts>);
+
+        /// The action before it was chosen.
+        #[qinvokable]
+        fn act_second(self: Pin<&mut Toasts>);
 
         /// The toast was dismissed.
         #[qinvokable]
@@ -59,10 +72,14 @@ pub mod qobject {
 pub struct ToastsRust {
     message: QString,
     action_text: QString,
+    second_action_text: QString,
     error: bool,
     undoable: bool,
     showing: bool,
     serial: i32,
+    kind: QString,
+    spoken: QString,
+    held: bool,
     toasts: Toasts,
     /// The accounts in the core's last list, to word a failed removal.
     listed: Vec<AccountId>,
@@ -71,6 +88,7 @@ pub struct ToastsRust {
 impl cxx_qt::Initialize for qobject::Toasts {
     fn initialize(self: Pin<&mut Self>) {
         let thread = self.qt_thread();
+        hub::attach_toasts(thread.clone());
         let Some(context) = context::get() else {
             tracing::error!("Toasts created without an application context; it stays empty");
             return;
@@ -130,8 +148,50 @@ impl qobject::Toasts {
         }
     }
 
-    fn act(self: Pin<&mut Self>) {
+    /// Something the reading pane has to say.
+    pub(crate) fn tell(self: Pin<&mut Self>, notice: Notice) {
+        self.tell_with(notice, None);
+    }
+
+    /// The same, with a second button.
+    pub(crate) fn tell_with(
+        mut self: Pin<&mut Self>,
+        notice: Notice,
+        second: Option<(&'static str, Offer)>,
+    ) {
+        let command = self.as_mut().rust_mut().toasts.tell_with(notice, second);
+        self.told(command);
+    }
+
+    /// Something about a mail that was written.
+    pub(crate) fn tell_writing(mut self: Pin<&mut Self>, told: Told) {
+        let command = self.as_mut().rust_mut().toasts.tell_writing(told);
+        self.told(command);
+    }
+
+    /// The message is not being sent any more.
+    pub(crate) fn sending_over(mut self: Pin<&mut Self>, draft: DraftId) {
+        if self.as_mut().rust_mut().toasts.sending_over(draft) {
+            self.told(None);
+        }
+    }
+
+    /// Another toast shows, and `command` follows from the one before.
+    fn told(mut self: Pin<&mut Self>, command: Option<Command>) {
+        let pending = self.toasts.removal_pending();
+        hub::change(|shared| shared.set_removal_pending(pending));
+        self.as_mut().refresh();
+        if let Some(command) = command {
+            send(command);
+        }
+    }
+
+    pub(crate) fn act(self: Pin<&mut Self>) {
         self.finish(Outcome::Act);
+    }
+
+    fn act_second(self: Pin<&mut Self>) {
+        self.finish(Outcome::ActSecond);
     }
 
     fn dismiss(self: Pin<&mut Self>) {
@@ -143,25 +203,40 @@ impl qobject::Toasts {
     }
 
     fn finish(mut self: Pin<&mut Self>, outcome: Outcome) {
-        let command = self.as_mut().rust_mut().toasts.outcome(outcome);
+        let offer = self.as_mut().rust_mut().toasts.outcome(outcome);
         let pending = self.toasts.removal_pending();
         hub::change(|shared| shared.set_removal_pending(pending));
         self.as_mut().refresh();
-        if let Some(command) = command {
-            send(command);
+        match offer {
+            Some(Offer::Send(command)) => send(command),
+            Some(Offer::Copy(text)) => copy_to_clipboard(&QString::from(&text)),
+            Some(Offer::OpenDrafts(drafts, at)) => {
+                super::compose::run(|desk| desk.open_again(drafts, at));
+            }
+            Some(Offer::Outbox(draft)) => hub::open_outbox(Some(draft)),
+            None => {}
         }
     }
 
     /// Copies the toast into the properties and notifies those that changed; the serial last,
     /// so a view that restarts on it sees the new words.
     fn refresh(mut self: Pin<&mut Self>) {
+        // `Ctrl+Z` takes back what only the toast can: a removed account, a message being sent.
+        let undo = self.toasts.offers_own_undo();
+        if acting::with(|acting| std::mem::replace(&mut acting.toast_undo, undo) != undo) {
+            hub::acting_changed();
+        }
         let ToastView {
             message,
             action_text,
+            second_action_text,
             error,
             undoable,
             showing,
             serial,
+            kind,
+            spoken,
+            held,
         } = self.toasts.view.clone();
         if self.message.to_string() != message {
             self.as_mut().rust_mut().message = QString::from(&message);
@@ -171,6 +246,10 @@ impl qobject::Toasts {
             self.as_mut().rust_mut().action_text = QString::from(&action_text);
             self.as_mut().action_text_changed();
         }
+        if self.second_action_text.to_string() != second_action_text {
+            self.as_mut().rust_mut().second_action_text = QString::from(&second_action_text);
+            self.as_mut().second_action_text_changed();
+        }
         if self.error != error {
             self.as_mut().rust_mut().error = error;
             self.as_mut().error_changed();
@@ -179,10 +258,22 @@ impl qobject::Toasts {
             self.as_mut().rust_mut().undoable = undoable;
             self.as_mut().undoable_changed();
         }
+        if self.kind.to_string() != kind {
+            self.as_mut().rust_mut().kind = QString::from(kind);
+            self.as_mut().kind_changed();
+        }
+        if self.spoken.to_string() != spoken {
+            self.as_mut().rust_mut().spoken = QString::from(&spoken);
+            self.as_mut().spoken_changed();
+        }
+        if self.held != held {
+            self.as_mut().rust_mut().held = held;
+            self.as_mut().held_changed();
+        }
         if self.serial != serial {
             self.as_mut().rust_mut().serial = serial;
             self.as_mut().serial_changed();
-            tracing::debug!(serial, error, undoable, "toast shown");
+            tracing::debug!(serial, error, undoable, kind, "toast shown");
         }
         if self.showing != showing {
             self.as_mut().rust_mut().showing = showing;

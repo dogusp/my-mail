@@ -5,7 +5,8 @@ import MyMail
 // it: its action, Dismiss, or its time running out. One at a time: a newer toast replaces the one
 // showing and restarts its time.
 //
-// Keys: Ctrl+Z runs the toast's Undo from anywhere while it shows; F6 moves the focus into the
+// Keys: Ctrl+Z runs the toast's Undo while it shows, on the screens and dialogs that have no undo of
+// their own (on the main screen it is the command `undo`, which knows the toast); F6 moves the focus into the
 // toast (its action, else Dismiss) and, pressed again there, back to where it came from. When
 // the toast goes while it holds the focus, the focus goes back there too.
 Item {
@@ -13,6 +14,9 @@ Item {
 
     required property var toasts
     readonly property alias toast: shownToast
+    // Whether F6 is the main window's, which goes round its panes and this toast (DESIGN §4.1);
+    // on the screens without panes the toast answers it itself.
+    property bool inPaneCycle: false
     // Where the focus was before F6 brought it into the shownToast.
     property Item returnFocusTo: null
 
@@ -39,12 +43,17 @@ Item {
         objectName: "toast"
         message: host.toasts.message
         actionText: host.toasts.actionText
+        secondActionText: host.toasts.secondActionText
         error: host.toasts.error
         undoable: host.toasts.undoable
+        kind: host.toasts.kind
+        spoken: host.toasts.spoken
+        held: host.toasts.held
         serial: host.toasts.serial
         visible: host.toasts.showing
 
         onActionTriggered: host.toasts.act()
+        onSecondActionTriggered: host.toasts.actSecond()
         onDismissed: host.toasts.dismiss()
         onExpired: host.toasts.expire()
         onAboutToHide: {
@@ -54,7 +63,7 @@ Item {
 
         Shortcut {
             sequence: "F6"
-            enabled: shownToast.holdsFocus
+            enabled: shownToast.holdsFocus && !host.inPaneCycle
             context: Qt.ApplicationShortcut
             onActivated: host.leaveToast()
         }
@@ -62,14 +71,14 @@ Item {
 
     Shortcut {
         sequence: "Ctrl+Z"
-        enabled: host.toasts.showing && host.toasts.undoable
+        enabled: host.toasts.showing && host.toasts.undoable && !host.inPaneCycle
         context: Qt.ApplicationShortcut
         onActivated: host.toasts.act()
     }
 
     Shortcut {
         sequence: "F6"
-        enabled: shownToast.opened && !shownToast.holdsFocus
+        enabled: shownToast.opened && !shownToast.holdsFocus && !host.inPaneCycle
         context: Qt.ApplicationShortcut
         onActivated: host.focusToast()
     }

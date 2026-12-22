@@ -79,6 +79,8 @@ const BEST_FIRST: &str =
 pub enum Body<'a> {
     /// It is not here yet; the message is found by the rest until it is indexed again with it.
     Missing,
+    /// It is not here yet, but its beginning is: what the list shows of it is found.
+    Preview(&'a str),
     /// Plain text.
     Text(&'a str),
     /// HTML, as it came: only the text it shows is indexed.
@@ -184,7 +186,9 @@ fn index_one(connection: &Connection, document: &Document<'_>) -> Result<(), Sea
     let docid = free_docid(connection, document.received_at)?;
     let body = match document.body {
         Body::Missing => String::new(),
-        Body::Text(text) => fold(&text[..text.floor_char_boundary(MAX_BODY_BYTES)]),
+        Body::Preview(text) | Body::Text(text) => {
+            fold(&text[..text.floor_char_boundary(MAX_BODY_BYTES)])
+        }
         Body::Html(html) => {
             let limits = Limits {
                 max_output_bytes: MAX_BODY_BYTES,
@@ -206,7 +210,7 @@ fn index_one(connection: &Connection, document: &Document<'_>) -> Result<(), Sea
             docid,
             document.message.raw(),
             document.received_at.unix_millis(),
-            !matches!(document.body, Body::Missing)
+            !matches!(document.body, Body::Missing | Body::Preview(_))
         ])?;
     connection
         .prepare_cached(
@@ -515,8 +519,8 @@ mod tests {
     use super::*;
     use crate::{Calendar, Places, Query, Weekday};
 
-    /// Every search reads in the order of docids: nothing is sorted, and `messages` is looked up by
-    /// its key.
+    /// Every search reads in the order of docids: nothing is sorted, and what `messages` says is read
+    /// from its indexes, never from its rows, which are scattered over the disk.
     #[test]
     fn the_newest_come_without_sorting() {
         let connection = Connection::open_in_memory().unwrap();
@@ -524,6 +528,7 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE messages (id INTEGER PRIMARY KEY, folder_id INTEGER, received_at INTEGER,
                                         is_read INTEGER);
+                 CREATE INDEX by_date ON messages (folder_id, received_at);
                  CREATE INDEX unread ON messages (folder_id, received_at) WHERE is_read = 0;",
             )
             .unwrap();
@@ -564,9 +569,17 @@ mod tests {
                 .collect();
             let plan = steps.join("\n");
             assert!(!plan.contains("TEMP B-TREE"), "{text}: {plan}");
-            assert!(!plan.contains("SCAN m"), "{text}: {plan}");
-            let looks_up = plan.contains("SEARCH m USING INTEGER PRIMARY KEY");
-            assert_eq!(looks_up, text.contains("is:"), "{text}: {plan}");
+            assert!(!plan.contains("SEARCH m "), "{text}: {plan}");
+            let mut of_messages = steps.iter().filter(|step| step.contains(" messages"));
+            assert!(
+                of_messages.all(|step| step.contains("USING COVERING INDEX")),
+                "{text}: {plan}"
+            );
+            assert_eq!(
+                plan.contains("COVERING INDEX unread"),
+                text.contains("is:"),
+                "{text}: {plan}"
+            );
         }
     }
 }

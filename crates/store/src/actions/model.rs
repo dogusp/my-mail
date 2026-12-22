@@ -390,7 +390,9 @@ impl World {
                     let there = self.look(&one.server_id);
                     let result = match &there {
                         Answer::Gone => DeletionResult::Gone,
-                        Answer::There(_, folder) if !one.folders.contains(folder) => {
+                        Answer::There(_, folder)
+                            if one.folders.iter().all(|seen| seen.folder != *folder) =>
+                        {
                             DeletionResult::MovedElsewhere(there)
                         }
                         Answer::There(..) if fate == Fate::Refused => {

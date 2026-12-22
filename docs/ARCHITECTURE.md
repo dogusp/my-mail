@@ -190,7 +190,7 @@ stays off: the authorisation code flow with PKCE does not need it (only device c
   was cancelled or replaced is dropped.
 - *Commands and events* (`Command`, `Event` in `crates/core`): `StartSignIn` (ours, or an
   organisation's client id and tenant, checked first with `check_registration`), `SignInAgain`,
-  `OpenSignInPage`, `CancelSignIn`, `ContinueSignIn`, `MoveAccount`, `RemoveAccount`,
+  `OpenSignInPage`, `CancelSignIn`, `ContinueSignIn`, `MoveAccount`, `DescribeRemoval`, `RemoveAccount`,
   `UndoRemoveAccount`, `FinishRemovingAccount`, `QueryAccounts`. The core answers with
   `Accounts` (the visible list, after the first status and after every change), `SignIn` (the
   state of DESIGN §3.3: `Idle`, `WaitingForBrowser{url}`, `BrowserNotOpened{url}`, `Finishing`,
@@ -409,13 +409,28 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
 Microsoft's pages for each call below; no live run yet (`tests/live_write.rs` waits for the test
 accounts).
 - *Nothing happens twice because an answer was lost.* Every changing request says whether repeating
-  it is harmless. Harmless ones (`PATCH`, `DELETE`, moving, permanent delete, setting a
+  it is harmless. Harmless ones (`PATCH`, `DELETE`, moving, setting a
   sender's instruction, opening an upload session) are retried like reads. The others (sending,
   copying, creating a draft, an answer, a folder or a category, attaching in one request) are sent
   again only after `429`, `509` or `401`, which say that nothing was done. After `408`, any other `5xx`
   (`507` too, whose quota code is in the cause), a broken connection or no answer in time they end with
   `GraphError::OutcomeUnknown`, which carries the cause. Only a connection that was never made says
   "not sent" (offline, or TLS that could not start); TLS that breaks later does not.
+- *Deleting for good is sent once* (`Repeat::Checked`), one message or empty folder at a time (`deletion.rs`:
+  `delete_message_forever`, `delete_folder_forever`). It is right only because the server has just said where
+  the thing is, and a throttled client would repeat it minutes later. So the caller names the moment until
+  which its look is good; the client sends nothing after that (a pause, no free slot, a token to renew: then
+  `GraphError::CheckAgain`), waits for no answer longer than that, and never sends it again by itself: the
+  caller looks again first. Everything else that is `Checked` has 15 s.
+  The request is the last of a `$batch` whose parts run one after the other (`dependsOn`; a part whose
+  predecessor failed is answered `424` and not run). Before it, each step of the way the caller saw is asked for
+  once more through its parent: `GET /mailFolders/{bin}/childFolders/{folder}`, …,
+  `GET /mailFolders/{folder}/messages/{id}`, then `POST` of the same address with `/permanentDelete`. So a
+  message, or a folder above it, that has gone somewhere else since the look is not deleted.
+  **The live run has to confirm one assumption** (`crates/graph/tests/live_write.rs`): that such an address
+  answers `404` once the thing is in another folder. Microsoft documents the addresses and `dependsOn`, but
+  not that. If it is wrong the batch protects nothing, and what protects is the look right before it (§5, "Deleting
+  for good"); the engine's tests run with a mailbox of either kind.
 - *Finding out.* **Sent?** A message keeps its immutable id when it is sent, so `settle_send` asks
   for the draft's id until `isDraft` is `false` (sent), for 2 minutes at most, because Microsoft
   says the copy in Sent Items "might take time". Still a draft after that means it was very probably
@@ -428,12 +443,11 @@ accounts).
   minute). 20 go in a `$batch`; a part turned away with `429` or `5xx` goes again without the rest,
   after its own `Retry-After`. Two actions on one message never share a batch, because Graph answers
   a batch in any order, and what follows a failed one on the same message is not tried (`Skipped`):
-  "copy, then delete for good" must not delete what was not copied. Graph runs up to 4 parts of a batch at once, which is the mailbox's whole
+  "copy, then delete" must not delete what was not copied. Graph runs up to 4 parts of a batch at once, which is the mailbox's whole
   limit: a batch takes all 4 slots and batches run one after the other; while an attachment is
   downloading, batches shrink to the free slots instead of waiting for it.
 - *Deleting* is a move to Deleted Items. The page of `DELETE /me/messages/{id}` does not say where
-  the message goes, so it is not used; `permanentDelete` is for deleting for good. What is gone
-  already counts as deleted. A folder whose name is taken in Deleted Items gets "name (2)", as
+  the message goes, so it is not used; `permanentDelete` is for deleting for good. A folder whose name is taken in Deleted Items gets "name (2)", as
   Exchange refuses two of the same name; when it cannot be moved after all, it gets its own name back.
 - *Junk* and *not junk* are plain moves to Junk Email and to the Inbox, as the approved board says.
   Graph's `reportMessage` would also tell Microsoft about the message, so it is not used.
@@ -477,9 +491,20 @@ actions, undo, pages, failures and restarts that must end with both sides equal.
   round of that folder ends without it, it is asked for, because it went on from there in between.
 - *Deleting for good* (`message_deletions`) is only ever what the user said yes to, message by message.
   Right before each one the server is asked where it is: moved anywhere else, by anybody, it is not deleted
-  and comes back here. A folder is deleted for good only when the server says it is empty. Between that
-  answer and the deletion a moment is left in which another client could move the message; Graph has no
-  condition for it.
+  and comes back here. The folder can have been taken out too, with the message still in it: whatever
+  lay in Deleted Items or Junk Email when the user was asked (its *bin*, kept with the deletion) has to lie there
+  still, here when the user says yes and on the server right before, where the parents are followed up to
+  the bin. When it left, the deletion is called off (`MovedElsewhere`) and what it was about is shown again.
+  What was moved here between the question and the yes is not deleted either, and counts as failed for that reason.
+  Where the server had the message before the user's own move counts as well, but only when that move was
+  never sent; after a lost answer nobody can say whether somebody put it back. A folder is deleted
+  for good only when the server says that it is empty and still in its bin, and only after everything the user
+  moved out of it. Each message is looked at and deleted by itself, so none waits while another is looked
+  at; the folders above are asked for first and the thing itself last. All of it has 5 s
+  (`CHECK_HOLDS` in `changes.rs`), or nothing is deleted and it is tried again later. What moves between that look
+  and the deletion is caught by the batch the deletion goes in, if Microsoft's addresses work as assumed (above, "How
+  the Graph client writes"); if not, what is left is the time between two requests that follow each other. For mail that comes into
+  a folder right then there is no condition in either case: that it is empty is read last, one request before.
 - *Emptying* and deleting a folder need its whole content, so while it is still being read for the first
   time they are refused with a reason. "Mark all as read" is not: what comes in of the mail received until
   the click is marked as it comes.
@@ -489,8 +514,17 @@ actions, undo, pages, failures and restarts that must end with both sides equal.
   days if need be. A server fault is tried again with growing pauses (30 s first) and given up after a while,
   except where the outcome is unknown: then it is asked for as long as it takes. A refusal
   (`FailureReason`) takes the change back. The step tells it once, when nothing of it is on its way.
+- *Try again* does each part again whose own reason can pass, whatever the step's most common one is, and
+  tells the others again. A deletion for good is tried again only on what is still in the folder, and that
+  in the bin, the user saw when they said yes (`step_changes.seen_in`, `seen_bin`): a message that was moved
+  since, by anybody, was rescued.
 - *Undo* (20 steps of this run) is a step of its own that sets the values from before, on what still is as
-  the step left it. Deleting for good is not in it: it asks first.
+  the step left it. Deleting for good is not in it: it asks first. Undoing a new folder takes the messages out
+  that the step had moved into it. The folder itself goes (to Deleted Items) only when it is empty and the server had
+  said that our request made it (`folders.made_here`): one of that name that was there already, made on
+  another device, became ours only by name, and after a lost answer nobody can tell the two apart. Taking it away is
+  a step of its own ("delete the folder"), so when it stays, or the server refuses, that is told like any
+  failure (`NotEmpty`, `NotMadeHere`), and `Undone` is told only when messages came back.
 - *Many at once.* Archiving 100 000 messages is one step and one transaction; `bulk.rs` changes the
   messages nobody is changing yet with a few statements (about 5 s of processor time for 100 000, 0.05 s for
   1000, `cargo bench -p my-mail-store --bench actions`), and the server gets them 100 at a time.
@@ -607,7 +641,8 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
   file whole in base64. `contentId`, by which the body names its pictures, belongs to the derived
   `fileAttachment` and is selected as `microsoft.graph.fileAttachment/contentId`: OData's form, which
   Microsoft's pages do not show, so the live test checks it. `hasAttachments` leaves inline
-  attachments out: ask for the list also when the body has `cid:` parts. A file shared as a link
+  attachments out, and not each of them is in the text: a sender can call a contract inline. So the core asks for the
+  list of every message, together with its body (`reading/load.rs`). A file shared as a link
   (`referenceAttachment`) has no content (`405`) and v1.0 does not give its address; the way to it is
   the message's `webLink`, in Outlook on the web.
 - *Content* (`download_attachment`, `download_message` for ".eml" and "View source"): `/$value`, written to
@@ -666,6 +701,12 @@ promises that hold whatever fails and whenever my-mail ends:
   succeeded. When the disk refuses it, Microsoft is asked to keep it (a mail with files stays open, since
   they would be missing); when that fails too the window stays and says so. The most a crash or a power
   cut can take is what was typed since the last writing.
+  *A text that is too long to be sent* (over 8 MiB of the editor's HTML) is written down like any other, up to 24 MiB, and Send says why it
+  does not go. It comes back whole: the limits for mail from outside (elements, lines, work) are not for what was written
+  here (`SavedBody::read_own`). A longer one is said to be kept nowhere (`CannotKeep`) while it is still in the editor, and what
+  was kept before stays. Should a stored text ever not be readable whole, it is not opened, since the next saving would write the
+  rest over it. *A file* has its place in the stored draft before it is copied, so whatever ends my-mail, the
+  draft shows it as one to attach again; a disk that refuses even that says so on the file's row at once.
 - **No message is sent twice by itself.** An attempt is in the database before the request is made, and is
   not made when it cannot be written there. One without an answer is only looked for (`settle_send`, once by
   itself): found sent, it is done; still a draft, gone or not to be told, it waits under "Needs you".
@@ -676,8 +717,16 @@ promises that hold whatever fails and whenever my-mail ends:
 `tests/steps.rs` ends the hub, and fails a request, at each request of a sending in turn, whether the
 server did it or not.
 
+- **What goes out is what is here.** `/send` sends whatever the server has, so right before each attempt all of it is
+  read once more (`Courier::check`): text, people, files, and the folder it is in. The date is not enough to go by, it has only
+  seconds. Changed on another device: ours becomes a draft of its own and that one is sent; theirs stays in Drafts and a toast says so (after four times
+  in a row it is given up, so that it leaves no drafts for ever). **Deleted there** (Deleted Items, a folder in it, Recoverable
+  Items, or gone for 30 s): it is not sent and waits under "Needs you" until the user says that it goes all the same. **Sent there**:
+  it waits there too, and there is no way to send it again, only to open what is written here as a new draft. Between this
+  look and the request there is only the writing down of the attempt.
 - **What is next follows from what is stored** (`parcels.rs`), so it makes no difference where my-mail
-  ended: throw away on the server, look for, save the text, upload or remove files, send. Text and files go side by
+  ended: throw away on the server, look for, save the text, upload or remove files, compare, send. When the
+  accounts or the drafts cannot be read at the start they are read again every 15 s, since nothing would go on without them. Text and files go side by
   side; a message is sent only when the server has all of it.
 - *Drafts are real server drafts* (`POST /me/messages`, then `PATCH`), so they appear in Outlook on the
   web and on the phone. An answer is made by `createReply`, `createReplyAll` or `createForward`, which keeps it in its
@@ -685,15 +734,23 @@ server did it or not.
   account, it is a new mail. The first saving of a draft notes that it was asked for, so that after a
   crash the draft is looked up by its key and not made twice. An answer has no such key: one spare empty draft can be
   left behind.
-- *Changed on another device.* Graph has no "only if unchanged" for a message. The draft is read before it
-  is written, and compared (a hash of subject, people and text) with how it was after our last writing. If it says something else, **both
+- *Changed on another device.* Graph documents no "only if unchanged" for a message (§9.12, "To try in the live run"). The draft is read before it
+  is written, and compared (a hash of subject, people and text) with how our last writing left it, which the answer to that writing says and
+  not a later look (§9.12, "Which answer proves what"). If it says something else, **both
   are kept**: ours becomes a draft of its own and a toast says so. Merging would guess, and asking would interrupt the writing. Between that look and the
-  writing a change can still be written over. A draft nobody changed here is read again from the server when it is opened.
+  writing a change can still be written over. A draft that was deleted there and is written on here becomes a new one in Drafts, without a word: what was
+  written must not end in Deleted Items, which is emptied one day. A draft nobody changed here is read again from the server when it is opened; the newer one takes its
+  place only if nobody opened or changed the one that is here while the server was asked.
+- *A conflict* (409 or 412: something else was changing it at that moment) is tried again four times before it counts as refused.
 - *From another account*: the draft moves, and the one in the old account goes to its Deleted Items. Files
   that were not on this computer are fetched from there.
 - *Files* are copied beside the database at once (`drafts/`, §6), so that what is sent is what was
-  attached, whatever happens to the file. A file whose upload got no answer is looked for in the draft's list first.
-  One that cannot be uploaded holds the message: it is never left out without a word.
+  attached, whatever happens to the file. A file whose upload got no answer is looked for in the draft's list first,
+  each time before it is sent again; when it arrives even later, the second copy is taken out before the message goes.
+  One that cannot be uploaded holds the message: it is never left out without a word. Neither is one added without a word: what a sender or another
+  program calls a picture of the text, and the text does not show, is a file in the list, and what `createForward` adds beyond that list is taken out.
+- *Quitting while a file is copied* waits for it as long as for a message (2.5 s). One that is not whole by then stays in its draft as a file to attach
+  again, which holds the mail. A text too long to be sent (over 8 MiB, up to 24) is written down all the same.
 - *Pictures of the text* that the user deleted stay with the draft (undoing brings them back) and are taken out when it is
   sent.
 - **Undo send** (10 s, a setting) begins when the last file is uploaded. Nothing is sent before it is over, so the
@@ -723,12 +780,20 @@ server did it or not.
   pointed the store at keeps its mode (the store changes no permission it did not set). The
   directory and the database must belong to the user running my-mail (the effective uid), and the
   database and its side files are never symbolic links (`O_NOFOLLOW`, `SQLITE_OPEN_NOFOLLOW`);
-  both are typed errors and nothing is changed. Each file is checked and tightened through the
+  both are typed errors and nothing is changed. The directory, or one above it, may be a link (a home on
+  another disk): it is resolved once when the store opens, and the database, its side files and the
+  store's other files are opened below the resolved one, because SQLite refuses a link anywhere in a path. Errors
+  and `Store::path` keep naming the directory as it was given. Each file is checked and tightened through the
   one descriptor it was opened with (`fstat`, `fchmod`), never by path twice; a side file that is
   not a plain file or is someone else's is refused too. Logs never carry the database's path. The
-  connection runs in WAL mode with `synchronous=NORMAL`, except the account writes that go with a
-  keyring write (adding, confirming, marking or unmarking a removal, deleting), which run with
-  `FULL` so a power cut cannot undo one and keep the other; foreign keys on, a 5 s busy timeout,
+  connection runs in WAL mode with `synchronous=NORMAL`: a power cut may lose the last transactions, which is
+  right only for what the server can be asked for again (a sync's pages, its answers) and for small choices of
+  how things are shown. These run with `FULL` and are on the disk when they are answered: what the user did
+  (every step, Undo, a time to snooze to or that has come), the work handed out to be sent (so that after a
+  power cut it is asked about, not repeated), what is being written, answers to invitations and
+  automatic replies that are not on the server yet, and the account writes that go with a keyring write (adding,
+  confirming, marking or unmarking a removal, deleting), so that one cannot be undone and the other
+  kept; foreign keys on, a 5 s busy timeout,
   SQLite's defensive mode and an untrusted schema. The schema version is `PRAGMA user_version`
   and `PRAGMA application_id` marks the file as ours ("myML"); each migration runs in its own
   transaction with the version it sets. A file that is not SQLite or is damaged, another
@@ -816,6 +881,8 @@ server did it or not.
   "Try again" and the failures; `read_marks`, `snoozes` (by Graph id, so a row that comes back is still
   snoozed), `snoozed_folders`, `recent_folders`. `messages` got the days of its flag and `message_categories`,
   which nothing had asked for before, so the migration opens a full pass in every folder that was synced.
+  Migration 12 added what a deletion for good rests on (`bin`, `was_bin`, `seen_in`, `seen_bin`) and
+  `folders.made_here`; deletions waiting from before it are called off, because nobody had noted it.
 - **Counts.** A folder's counts are counted here (from `messages`) once its messages are synced
   (a round has ended and no full pass is open); before, the server's counts from the folder list
   are shown (`FolderCounts::from_server`). The collapsed account shows its Inbox's unread count
@@ -980,11 +1047,13 @@ FTS5 is fast enough, so Tantivy is not needed.
 | --- | --- |
 | Triggers note a message in `search_queue`, in the transaction of the change; `Store::index_waiting` indexes the queue in pieces | A sync does not wait for the index, a crash forgets nothing, and mail from before the index gets in the same way (the migration queues all of it). |
 | What leaves (a deletion, a removed account) is out of the index in the same transaction; moves and flags are conditions on `messages` | A search never finds what is gone, and most changes cost the index nothing. |
+| While a text is not here the preview is indexed in its place | It is what the list shows of the message: not finding a word that stands there looks broken. |
 | `news` counts what happened to a queued message, and a piece takes out only what it read | What changes while it is being indexed is indexed again. |
 | `search_prints` keeps a hash of what was indexed | The sync writes recipients and categories again with every change. Without it, reading a message would index it again. |
 | A piece: at most 200 messages or 64 KB of text, the newest first; files are read and HTML made plain on the blocking pool | The store's thread serves lists in between. |
 | A text that is no longer kept leaves the index | "Keep 3 months" says what is on this computer, the index included. |
 | Searches run on a second connection, only for reading, with a thread of its own (`reader.rs`) | The slowest take hundreds of milliseconds; in WAL mode the lists and the sync do not wait for them. A search whose future is dropped is interrupted. |
+| Filters (`is:unread`, `is:flagged`, `in:`, `has:attachment`) are sets of ids read from an index of `messages` (`d.message_id IN (SELECT id …)`), not a look at the row of each match | See "The ten seconds" below. `account:`, `larger:` and `smaller:` still look each match up: no small index has them. |
 | `Store::written` changes after every write | The index and open results follow the mail without every writer telling them. |
 | At most 10 000 results (`MAX_FOUND`) | Nobody reads further, and "more than 10,000" says as much. |
 
@@ -998,13 +1067,27 @@ all ids (up to 10 000) and the first 20 rows with their snippets.
 | three letters | 46, 113, 129 |
 | four letters | 16 to 38 |
 | two common words | 34 |
-| a word and `is:unread` | 59 (one run took 10 s) |
+| a word and `is:unread` | 59 (one run took 10 s: see below) |
 | a sender; people for a word | 3; 2 to 6 |
 | best match, a very common word and another | 448, 73 (ids only) |
 
 The target, first results within 50 ms on a quiet machine, holds here for all but three letters of common words and a
 word with `is:unread`. `prefix='1 2 3'` would make three letters as fast as two, for an index about 40 % larger; it is not taken before a quiet
 run says that it is needed.
+
+**The ten seconds** (found and mended the same day). The run above looked up every match in `messages` by its key. A row there is about a
+kilobyte and the matches are scattered, so a common word with a rare condition, which never fills the 10 000, reads the whole table.
+In memory that is 0.1 s; from the disk it is seconds. It waited for no lock: searches have a connection of their own in WAL mode, and nothing
+wrote while the words were typed. Tried with SQLite 3.54 on a copy of the schema with 100 000 made-up messages, the most common word and
+`is:unread`, on the same loaded machine, three times each:
+
+| | The file not in memory | in memory |
+| --- | --- | --- |
+| each match looked up | 6.7 to 8.8 s, 330 to 390 MB read | 0.11 to 0.25 s (3.9 s at first) |
+| the unread as a set | 1.3 to 2.2 s, 67 to 72 MB read | 0.14 to 0.16 s |
+
+A rare word with a filter that is true of most mail pays for the set: 47 ms instead of 5 to 7 with everything in one folder. That is taken for
+never reading the table. The benchmark itself was not run again.
 
 While the index is filled the list waits for a piece. Of 10 000 messages, at a load of 110 to 130, 95 of 100 windows came within:
 
@@ -1118,7 +1201,7 @@ target holds there: none of the messages made to be slow takes more than about t
 Time and memory follow the size because of what the parser is not given: tags nested too deep, all but
 the first 256 attributes of a tag and those nobody reads, comments, and end tags that end nothing (for
 each, html5ever would look through every open element; a test compares the trees with and without
-them). What is left is counted: the tree builder has 40 million steps for all rounds together; a thread
+them). What is left is counted: the tree builder has 40 million steps for all rounds together (`Limits::max_work`; only our own stored drafts have no limit); a thread
 of 1500 replies takes about a twentieth of them in each of its two or three rounds. A message that needs more is shown as text, which is
 taken from its tokens without building a tree. ammonia puts text together in quadratic time when it
 comes in many pieces (a message full of `&` or of short lines), so it is shown the text in one piece.
@@ -1436,6 +1519,7 @@ other accounts in it (one added or removed meanwhile) is shown at once.
 | --- | --- | --- |
 | `count` | property | The number of accounts shown (a hidden, removed account is not counted). |
 | `moveAccount(from, to)` | invokable | Reorders at once (`beginMoveRows`) and sends `MoveAccount`; the core's `AccountMoved` becomes `announcement("Moved Sam Lee to position 1 of 3")`. Out-of-range or equal indexes do nothing. A move the core could not save comes back as the old order and an error toast. |
+| *(to be built)* the question before a removal | - | See "Asking before an account is removed", below. |
 | `removeAccount(row)` | invokable | Removes the row at once and sends `RemoveAccount`; the core's `AccountRemoved` raises the removal toast on `Toasts`. The data is deleted only when that toast goes without Undo (DESIGN §3.10). |
 | `announcement(text)` | signal | Words for screen readers; the view calls `Accessible.announce`. |
 
@@ -1478,9 +1562,27 @@ removed."
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
-| `sections` | `QStringList` | The titles of the sections that are built, in order: today only "Accounts". The navigation lists exactly these. |
-| `section` | `int` | The section shown; kept between openings. With one section there is nothing to keep between runs; the setting is stored with the others when the second section is built (in the core's settings, §6). |
+| `sections` | `QStringList` | The titles of the sections, in order (DESIGN §3.9). The palette finds them and their settings: `SettingPlace::id` is the section, or the section and the row ("Mail/keep"). |
+| `section` | `int` | The section shown; kept between openings while my-mail runs. |
 | `showSection(index)` | invokable | Shows that section (out of range does nothing). |
+
+**Asking before an account is removed** (the owner's decision, 2026-12-22; the core has it, the interface is to be
+built). What only this computer has of an account is lost with it, so the interface asks first:
+
+1. "Remove" sends `Command::DescribeRemoval{account}` instead of `RemoveAccount`. It changes nothing.
+2. The core answers once with `Event::Removal(RemovalFacts)`: the `account`, `changes` (what the user did that
+   the server does not have yet, counted in steps like `WaitingChanges`, but only of this account) and `unsent`
+   (the mails in the Outbox, those that failed or may have been sent included). When the database cannot say, it
+   answers `Accounts` and `AccountsProblem{action: Remove}`, like a removal that failed; for an account that
+   is not in the list (any more), only `Accounts`.
+3. `loses_nothing()`: send `RemoveAccount` at once, as before. Otherwise the approved confirmation dialog shows the
+   numbers that are not 0, with "Remove anyway", which sends `RemoveAccount`, and "Cancel", which sends nothing.
+   The numbers are those of the moment of the question; changes go on being sent while the dialog is open.
+
+`RemoveAccount` itself asks nothing and is unchanged. While its Undo is offered the account's engine is stopped and
+its mailbox closed: nothing of it is sent, neither changes nor mail, and `WaitingChanges` leaves it out. All of it stays
+in the database, so after Undo it goes on where it was. When the toast has gone without Undo, the row goes
+and all of that with it; nothing is sent.
 
 **The tests' identity platform.** Builds with the app's `test-endpoints` feature (turned on only
 by the app's own dev-dependency on itself, so only for `cargo test`) read
@@ -1530,7 +1632,7 @@ so the keys and the scroll position stay.
 | --- | --- | --- |
 | `currentRow` | `int` property | The row with `current`, -1 when it is not shown. |
 | `hasFavourites` | `bool` property | The "Favourites" heading shows. |
-| `openRow(row)` | invokable | Opens a favourite or a folder: `OpenList` with its scope, the filter back to All. |
+| `openRow(row)` | invokable | Opens a favourite or a folder: `OpenList` with its scope, the filter back to All. The Outbox, a favourite while messages wait in it (§9.7), is shown in the list's place instead. |
 | `setExpanded(row, expanded)` | invokable | Opens or closes an account or a folder with subfolders. |
 | `favouriteAction(row)` | invokable, `QString` | What the menu offers: `add`, `remove`, or empty when it can be neither (All inboxes, Flagged and Drafts are always there). |
 | `setFavourite(row, favourite)` | invokable | Adds the folder to the favourites or removes it. |
@@ -1568,6 +1670,7 @@ first row of its section, so each window is read with one row before it.
 | `categoryOthers` | `int` | How many categories it has besides. |
 | `dueText` | `QString` | "Due Fri", "Overdue": only in Flagged. |
 | `overdue` | `bool` | Its date is gone by. |
+| `moreText` | `QString` | "Show 29 more" under the last message shown of a long conversation (DESIGN §3.25), else empty. |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
@@ -1585,7 +1688,9 @@ first row of its section, so each window is read with one row before it.
 | `signInText`, `signInAccount` | `QString` properties | The bar over the list, empty for none, and the account it signs in. |
 | `showRows(first, last)` | invokable | The rows on screen. |
 | `selectRow(row)` | invokable | Selects it. |
+| `openDraft(row)` | invokable, `bool` | Goes on writing the message of this row; false when it is no draft. Enter and a double click ask first. |
 | `setExpanded(row, expanded)` | invokable | Opens or closes a conversation: its messages are inserted under it or removed. A selection inside moves to the conversation. |
+| `showMore(row)` | invokable | Shows the rest of the conversation that ends in this row (`moreText`). |
 | `conversationRow(row)` | invokable, `int` | The conversation a `child` row is in. |
 | `setFilter(name)`, `setFocus(name)`, `sortBy(name)`, `setReversed(reversed)`, `setConversations(on)` | invokables | Another list of the same folder (`OpenList`). |
 | `runEmptyAction()` | invokable | "Show all", or the way to Other. |
@@ -1622,7 +1727,8 @@ read completely; until then its list is whole.
 | `text` | `QString` property | What it says; empty before the core has answered (no dot then). |
 | `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. While the agenda is shown: "Today · 5 meetings, next in 12 min". |
 | `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. |
-| `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown; "Press ? for keyboard shortcuts", from the milestone in which `?` works; empty otherwise. |
+| `outboxText` | `QString` property | "2 messages waiting to send · 2 need you", empty for none: a link to the outbox (§9.7). |
+| `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown, else "Press ? for keyboard shortcuts". |
 | `signInAccount` | `QString` property | The account the "Sign in" link signs in; empty for no link. |
 | `announcement(text)` | signal | A state worth saying aloud, at most once in 10 s for the same one. |
 
@@ -1837,7 +1943,7 @@ have a stand-in that records what it was asked.
 
 **Slots.** `ReadingPane.replySlot` (a component, empty until M5) is the reply written above the messages: as
 wide as they are and as high as its `implicitHeight`; while it has the focus the pane leaves its keys alone.
-`ReadingPane.menuSlot` (empty until M4) holds the menus of the toolbar's actions;
+`ReadingPane.menuSlot` holds menus a window of its own brings (the main window's are in `ActionsHost`);
 `ReadingPane.toolbar.buttonOf(command)` is the button to open one under.
 
 ### 9.6 Actions, undo and the palette (M4)
@@ -1906,7 +2012,8 @@ touched, so mail the user has not seen is never archived or deleted by a selecti
   (in the Snoozed folder) and `woken_at` (it came back; `listed_at()` is the time it stands at in the list).
   `AccountFolders::snoozed` is the account's Snoozed folder, and `recent` the folders last moved to.
 - **The history** has 20 steps of this run, single and bulk. Undo changes only what still is as the step
-  left it: a message that was moved elsewhere since stays there. A step whose undo fails is `Failed` like
+  left it: a message that was moved elsewhere since stays there, and a created folder stays when it may
+  have been there before or something is in it. A step whose undo fails is `Failed` like
   any other.
 - **Failures come once per step**, when nothing of it is on its way any more, so "2 of 12" is the final
   number. No connection, throttling and a sign-in that has to be renewed are not failures: the change
@@ -1963,6 +2070,7 @@ it is what commands act on until the search is over.
 | `severalText`, `severalNote`, `severalActions` | `QString`s and an array | The reading pane for several: `command`, `text`, `keys`, `icon` of each button. |
 | `asking`, `questionTitle`, `questionText`, `questionAction` | `bool` and `QString` properties | The question before something final. |
 | `editRow`, `editText`, `editProblem` | `int` and `QString` properties | The row of `Folders` whose name is typed (-1: none), what stands there first, why the last one was refused. |
+| `notes`, `removeCategory(name)` | an object, invokable | Over the message that is read: `junk`, `flag` ("Flagged · due Friday 18 December"), `snooze` ("Back in Inbox tomorrow at 08:00") and `categories` (`name`, `colour`). |
 | `dragText` | `QString` property | The label of a drag no folder takes. |
 | `messageEntries()`, `moreEntries()`, `folderEntries(row)`, `quickActions(row)` | invokables, arrays | Lines: `group`, `command`, `text`, `keys`, `icon`, `destructive`, `available`, `on`. Row -1 is the space under the folders. |
 | `runOnRow(command, row)`, `runOnFolder(command, row)` | invokables | To this row, whatever is selected. |
@@ -1970,7 +2078,8 @@ it is what commands act on until the search is over.
 | `answer(yes)` | invokable | |
 | `acceptEdit(name)`, `cancelEdit()` | invokables | |
 | `beginDrag()`, `endDrag()`, `canDrop(row)`, `dropText(row)`, `dropMarks(row)`, `dropOn(row)` | invokables | Rows of `Folders`. |
-| `accountRequested(command, accountId)` | signal | `sign-in-again` or `account-settings`: the window does it. |
+| `accountRequested(command, accountId)` | signal | `automatic-replies`, `sign-in-again` or `account-settings`: the window does it. |
+| `takenBack()` | signal | An action was undone or refused: a list that had become empty takes the keyboard again with its rows. |
 
 **`FolderPicker`** (`QAbstractListModel`; roles `heading`, `name`, `marks`, `place`, `depth`, `spokenName`): "Move to…" (`open("move")`) and
 "Go to folder…" (`open("go-to")`); `page` is the list, the new folder or where it goes. `choose(row)`, `create(name)` and `finished()`.
@@ -1989,11 +2098,20 @@ it is what commands act on until the search is over.
 
 ### 9.7 Writing and sending (M5)
 
-Written on 2026-12-22 from the approved boards (M5Compose, M5Sending; DESIGN §3.2, §3.8, §3.9), before the
-bridge. The stand-ins in `app/qml/tests/mock/` have exactly this, `tests/qml.rs`
+Written on 2026-12-22 from the approved boards (M5Compose, M5Sending; DESIGN §3.2, §3.8, §3.9). The
+stand-ins in `app/qml/tests/mock/` have exactly this, `tests/qml.rs`
 (`the_writing_contract_is_kept`) compares these tables with them and with the views that draw the rows, and
-`tst_Compose`, `tst_Outbox` and `tst_SettingsWriting` define the behaviour the bridge keeps. `Editor` is
-real (`app/src/bridge/editor.rs`); when the others exist they join `the_stand_ins_match_the_real_objects`.
+`tst_Compose`, `tst_Outbox` and `tst_SettingsWriting` define the behaviour the bridge keeps;
+`the_stand_ins_match_the_real_objects` compares the stand-ins with the real objects too.
+
+**The bridge.** The objects of a draft hold nothing of their own: all of them, and `Compose`, read one
+value on Qt's thread, the desk (`app/src/bridge/writing_desk.rs`). It knows every mail that is written, what
+the core said of it, what the user changed that the core has not answered yet (that counts at once: an answer
+to an older state never undoes it), and where it is shown. Two rules keep what is written: a mail that is
+about to leave the screen is asked for its texts first (`settleWanted`), and everything that depends on them
+comes after. A reply is written above what is read and stays with that: while another message is read it is
+hidden, not closed, unless nothing was written in it. The main window is closed only when the replies in it
+are kept (`leave`, `left`); windows of their own stay open, and quitting keeps them all without asking.
 
 `Compose`, `Outbox` and `Writing` are singletons. The others are QML elements, one set for each open draft,
 bound to it by their `draftId`; the views take a set as `ComposeParts`:
@@ -2012,7 +2130,7 @@ Component {
         files: DraftFiles { draftId: set.draftId }
     }
 }
-ComposeWindows { compose: Compose; partsOf: (id) => parts.createObject(null, { draftId: id }) }
+ComposeWindows { compose: Compose; partsOf: (id, owner) => parts.createObject(owner, { draftId: id }) }
 ```
 
 What is checked, saved and sent, and every sentence shown, is decided in Rust (§8). Invokables given a row
@@ -2029,7 +2147,8 @@ opening a draft are commands (§9.3).
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `inlineDraft` | `QString` property | The reply written in the reading pane, empty for none. |
-| `raiseRequested(draftId)` | signal | The draft has a window already: it comes to the front. |
+| `raiseRequested(draftId)` | signal | It is written already, or just now in the reading pane: it gets the keyboard, a window comes to the front. |
+| `leave()`, `left()` | invokable (`bool`), signal | The main window is to close: true when no reply is written in it. Otherwise the replies are kept and closed first, and `left` says that it may close. |
 
 **`Draft`** (`QObject`): one mail being written.
 
@@ -2045,12 +2164,13 @@ opening a draft are commands (§9.3).
 | `bodyHtml`, `signatureHtml`, `quoteHtml` | `QString` properties | What the three editors start with: `Fragment::for_editor`, never anything else. |
 | `contentReplaced(part)` | signal | `body`, `signature` or `quote` is to be read again. Never while the user's own changes to it are not saved. |
 | `contentWanted()` | signal | The core wants the text (2 s after the last `edited`): the view answers with `setContent`. |
+| `settleWanted()` | signal | The mail is about to leave the screen: the view hands over everything at once, the subject and what is typed in the recipient fields too. |
 | `setContent(body, signature, quote)` | invokable | The three texts as Qt writes them; the core reads them with `Fragment::from_editor`. Also called before `send`, `save`, `close`, `popOut` and `answerAsk(true)`. |
-| `edited()` | invokable | The user changed the text. |
+| `edited(part)` | invokable | The user changed this text: `body`, `signature` or `quote`. A signature or a quote that was not changed is not read back from the editor. |
 | `mentionFound(words)` | signal | The words that speak of a file while there is none ("attached"), to be underlined; empty for none. |
 | `saveState`, `saveText`, `saveShort` | `QString` properties | `saving`, `saved`, `local`, `warning` or `error`, the sentence and its short form ("Saved 09:51"). |
 | `problemField`, `problemText` | `QString` properties | What stops the sending: the field to go to and the sentence under it. |
-| `askKind`, `askText`, `askAction`, `answerAsk(anyway)` | `QString` properties, invokable | A question above the text: `files`, `subject`, `both` or `people`, its words and its button. `answerAsk(false)` does what the button says, except for `subject`, where the view goes to the field; `true` sends as it is. |
+| `askKind`, `askText`, `askAction`, `answerAsk(anyway)` | `QString` properties, invokable | A question above the text: `files`, `subject`, `both` or `people`, its words and its button; or what stops the sending and is no field: `file` (one could not be uploaded; "Remove the file") and `stopped` (no button). Only the first three can be sent anyway. `answerAsk(false)` does what the button says, except for `subject`, where the view goes to the field; `true` sends as it is. |
 | `attachFiles()`, `choosePicture()` | invokables | Through the portal's file chooser. |
 | `attachUrls(urls, inText)` | invokable | Files that were dropped; with `inText`, pictures for the text. |
 | `takeClipboard(primary)` | invokable | Files or a picture on the clipboard: attached, or put in the text. |
@@ -2071,6 +2191,7 @@ opening a draft are commands (§9.3).
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `draftId`, `field` | `QString` properties, set by QML | |
+| `count` | `int` property | How many there are: none, and writing starts in "To". |
 | `typed(text)` | invokable, `QString` | Takes the complete entries out of what is typed or pasted and returns what is left. |
 | `commit(text)` | invokable | Takes all of it. |
 | `removeRow(row)`, `takeBack(row)` | invokables | `takeBack` returns the entry as text, to be edited. |
@@ -2100,6 +2221,7 @@ opening a draft are commands (§9.3).
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `draftId` | `QString` property, set by QML | |
+| `count` | `int` property | The cards are shown while there are any. |
 | `removeRow(row)`, `tryAgain(row)` | invokables | Removing one that is uploading stops it. |
 
 **`Outbox`** (`QAbstractListModel`): what waits to go out, for all accounts, those that need the user first.
@@ -2113,6 +2235,7 @@ opening a draft are commands (§9.3).
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
+| `shown`, `open()` | `bool` property, invokable | The outbox stands in the list's place; its row in the folder pane and the status bar open it. Opening a folder, or the last message going out, ends it. |
 | `countText` | `QString` property | "4 messages". |
 | `currentRow`, `selectRow(row)` | `int` property, invokable | -1 for none. The members below are of the current row. |
 | `kind`, `subject`, `sender`, `address`, `initials`, `recipients`, `bodyText` | `QString` properties | `recipients`: "to Sam Lee · Today 09:51". `bodyText` is the plain text it is sent with. |
@@ -2126,6 +2249,7 @@ opening a draft are commands (§9.3).
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `signatureNames`, `current`, `select(index)` | `QStringList` property, `int` property, invokable | |
+| `open()` | invokable | An editor was made: the pictures of the signatures are sent again. |
 | `add()`, `rename(name)`, `removeCurrent()` | invokables | An empty name is not taken. Removing shows Undo. |
 | `html`, `contentReplaced()`, `setHtml(text)` | `QString` property, signal, invokable | The current signature, as `bodyHtml` above. |
 | `choosePicture()`, `takeClipboard(primary)`, `pictureReady(name, bytes, place)` | invokables, signal | As in `Draft`. |
@@ -2184,7 +2308,7 @@ pages (§7.2) and never judges a link, a file or a sender itself.
   anyway", "Couldn't open your browser." with "Copy the link", an answer with "Undo", what could not be saved. An
   answer that failed is said wherever the user is by then. Letting the toast go does nothing: a link stays closed.
 - **Saving** asks `Command::ChooseFile { request, choice, window }`, the portal's file chooser, one at a time;
-  `Event::FileChosen { request, chosen }` brings the path, "cancelled" or "failed". The core never saves to a path
+  `Event::FileChosen { request, chosen }` brings the path, "cancelled" or "failed" (`FileChoice::Open`, files to attach, brings `Files` with any number of them). The core never saves to a path
   that did not come from there. "Try again" saves to the same place again.
 - **Zoom** goes by the browsers' steps, 50 to 200 %, holds for every message and is a setting (`body_zoom`).
 - **Long conversations**: only the folded lines within a screen of what is seen are built; the others are empty
@@ -2550,6 +2674,7 @@ another account, or after `Discard` (`revision` is another number then).
 | `TryMailLink { window }` | "Try a mail link": the desktop is asked to open one, as a browser would. When it chooses my-mail, `Write` comes; `TryMailLinkFailed` when it cannot be asked. |
 | `MailLinksAnswered` | "Show me how" or × in the bar. It never comes again. |
 | `ShortcutUsed(TaughtKey)`, `GotIt` | The five keys of the first days. |
+| `OpenLink { url, window }` | A link in a mail being written (§9.7): a web page opens in the browser, a mail address in a new mail (`Write`). Anything else is refused, and what did not open is told by `LinkFailed`. |
 | `QueryDetails { qt, window_system }` | `Details(String)`: the text of "Copy details". |
 
 | Event | Meaning |
@@ -2609,18 +2734,19 @@ stands on them; every field is documented there in Rust. A mail that is open has
 opening, so that what is said late of an earlier one is ignored. What is kept of it has a `DraftId`, which stays: toasts, the
 outbox and the note for a crash (§9.11) use that one.
 
-**A mail.** `Open` with what to write (`Start`: new, filled in from a mail link, an answer, a message in Drafts, a draft of this computer)
+**A mail.** `Open` with what to write (`Start`: new, filled in from a mail link, an answer, a message in Drafts, a draft of this computer, what another device made of it)
 is answered by `Opened(Content)` with the texts for the three editors, then `State` and the pictures; or by `NotOpened`, or by `Raise` when it is open already.
 
 | Command | |
 | --- | --- |
 | `Edited`, `Content { body, signature, quote }` | `Edited` with every change of the user's. `Content` when `ContentWanted` asks for it, and before `Send`, `Save`, `Close`, `Discard` and quitting. `signature` and `quote` are `None` unless the user changed them. |
-| `SetSubject`, `SetAccount`, `SetSignature`, `RemoveQuote` | A new signature comes back as `SignatureReplaced`; it follows the account until the user chose one. |
+| `SetSubject`, `SetAccount`, `SetSignature`, `RemoveQuote` | A new signature comes back as `SignatureReplaced`; it follows the account until the user chose one. A forward starts with the one for "Replies and forwards", as drawn (M5Sending). |
 | `AddRecipients { field, text }`, `RemoveRecipient`, `ReplyToSenderOnly` | `split_recipients` tells what of the typed or pasted text is ended (by a separator, or by the bracket after an address) and what is still being typed. An entry as text is what `takeBack` gives. |
 | `Suggest` | Answered by `Suggestions`, with the bytes that matched. |
 | `AttachFiles`, `AttachPicture`, `PictureAsFile`, `RemoveFile`, `TryFileAgain` | Pictures for the text come back as `Picture { place: true }`. |
 | `Send { anyway }` | `Closed(Sending)`, or `Blocked` with what has to be put right, or `Asked` (a file or a subject may be missing). While files are still being copied it waits for them. |
-| `Save`, `Close { lose }`, `Discard`, `UndoDiscard` | `Closed` says what became of it; `CannotKeep` that it can be kept nowhere, and then only `lose` closes it. |
+| `DropOtherVersion { draft }` | After `ChangedElsewhere` with `still_draft`: this computer's draft stays and the other device's is deleted; `Notice::OtherNotDeleted` when that failed. `Start::OtherVersion` opens the other one as a mail of its own instead. |
+| `Save`, `Close { lose }`, `Discard`, `UndoDiscard` | `Closed` says what became of it; `CannotKeep` that it can be kept nowhere, and then only `lose` closes it. It also comes unasked, as soon as a text is longer than what can be kept (24 MiB). |
 
 `State(DraftState)` is everything but the texts, sent whole whenever some of it changed: the people, the files with their progress, and
 `SaveState`: nothing, saving, saved, on this computer only (offline), a warning (Microsoft did not take it), an error (this computer did not) or
@@ -2628,14 +2754,53 @@ too long. `Mention` has the words that speak of a file.
 
 **The outbox.** `Outbox` has every message, those that need the user first (`needs_you`: unsure, failed, sign-in), sent whole when it changed.
 `TakeBack` (Undo, "Open draft"), `Look`, `SendAgain`, `WasSent`, `SendWithoutFiles`, `DeleteUnsent` are the buttons; `QueryOutboxText`
-gives the text. `Notice` is what toasts say: `Sending { left }` each second, `WaitsForFiles`, `WaitsForConnection`, `Sent`, `Failed`, `Unsure`, `TooLate`
-and `ChangedElsewhere`. The number that needs the user goes to the notifications by itself (§9.9).
+gives the text. Two states are about what another device did while the message waited, both among those that need the user:
+
+| `OutboxState` and `Notice` | What happened | What helps |
+| --- | --- | --- |
+| `AlreadySent` | It was sent there, perhaps with another text. Also when an attempt of ours had no answer and what went out is not what is written here. | `WasSent` ("It was sent, remove it"); `TakeBack` opens what is written here as a new draft. `SendAgain` does nothing: the recipients would have it twice. |
+| `DeletedElsewhere` | It was deleted there, so it was not sent. | `SendAgain` ("Send anyway"), `TakeBack`, `DeleteUnsent`. |
+
+They look like the other rows of "Needs you" and have a sentence of their own: "Already sent from another device" and "Deleted on another device, not
+sent". A file with `FileFault::CutOff` was still being copied when my-mail was closed: "my-mail was closed before this was copied. Attach it again."
+What is unsent in an account, for the question before it is removed, is the rows of `Outbox` with that `account`; drafts and changes that wait for the server are not counted
+there. `Notice` is what toasts say: `Sending { left }` each second, `WaitsForFiles`, `WaitsForConnection`, `Sent`, `Failed`, `Unsure`, `TooLate`
+and `ChangedElsewhere` (with when, and whether the other device still has a draft). The number that needs the user goes to the notifications by itself (§9.9).
 
 **Signatures.** `QuerySignatures`, then `Signatures` after each change; `Add`, `Rename`, `Change`, `Remove` (with `UndoRemoveSignature`), `Choose` and
 `AttachSignaturePicture`. The undo time is the setting `SettingChange::UndoSend`.
 
 **Pictures in the editors** are named by `picture_name` (`image://compose/part/<Content-ID>`, or `…/remote/<address>` for one from the web, which is not fetched).
 The core reads only such names back; any other picture in the editor's HTML is left out.
+
+**Which answer proves what.** A request says what we wanted; only an answer, or a look, says what the server holds. Every step of
+the way out goes by this table, and `courier.rs` and `parcels.rs` do nothing that is not in it. *Words* are the subject, the people and the
+text with its links and pictures, whatever the markup around them (`record::words`); *form* is the exact answer (`record::seen`).
+
+| Request | Success proves | A refusal proves | No answer (lost, `408`, `5xx`, killed) proves |
+| --- | --- | --- | --- |
+| `POST` a new draft | It is there, and the answer is how it was at that moment. | `429`, `401`, `4xx`: nothing was made. | Nothing. It is looked for by its key. One that is found is ours only when it has the words we sent; otherwise somebody changed it since. |
+| `POST createReply…` | As above; what Exchange put into it is in the answer. | As above. | Nothing, and it has no key: a second one is made, and the first may stay in Drafts. |
+| `PATCH` the text | The answer is the draft as **our** write left it: what every later look is compared with. | `429`, `401`, `4xx`: not written. | Nothing. The words were noted before the request. A draft that has them later is ours; one that is as before was not written; anything else is somebody's. |
+| The look after it | How the draft is **now**, which may be somebody's change already. It only says in which form our words are read back: it replaces the answer to the `PATCH` when the words are the same. | - | Nothing. The answer to the `PATCH` stays what is compared with. |
+| `POST` a file | It is there, under the id in the answer. | Not there. | Nothing. A file of that name in the list is ours only when its content is. |
+| The last range of a large file | It is there. The id in `Location` need not have the form of the list, so the list gives it. | Not there. | As above. |
+| `DELETE` a file | It is gone. | `404`: gone. Otherwise it is there. | Nothing; doing it again is harmless. |
+| The list of files | What is there now. A second one like ours is ours only when its content is; one whose content cannot be read is never deleted. | - | Nothing, and the message waits. |
+| `POST send` | It was sent. | `429`, `401`: not sent, and what was compared before is too old: it is compared again. `4xx`: not sent **by this request**. | Nothing. It is only looked at; the user decides. |
+| "It is no draft any more" | *Somebody* sent it. It is what we sent only when an attempt of ours had **no answer** and it has our words and files. Otherwise what is written here stays here (`AlreadySent`). | - | Nothing; it is looked at again. |
+| "It is nowhere" | Nothing while it may be on its way; after a patient look without an attempt of ours in doubt, it was deleted. | - | As above. |
+| Moving it to Deleted Items | It is there. | Not moved. | Nothing. It is looked at again first: a message that was sent meanwhile stays in Sent Items. |
+
+A check is worth what it says for the one request that follows it. The client therefore never repeats `send` or the move to Deleted
+Items by itself, and neither goes out later than 15 seconds after it was asked for (`Repeat::Checked`).
+
+**To try in the live run.** Three answers of Microsoft Graph are not in its documentation, and the core is written so that none of them can do harm:
+- *Sending a message that was sent already.* Assumed is a refusal (400, 403, 404 or 409); after any refusal the message is looked for, and only one that is still a draft
+  counts as refused. Should Graph take it (202), only the moment between the last look and the request is left for it.
+- *`If-Match` on `PATCH`* with the message's `@odata.etag` or `changeKey`: Microsoft's page about updating a message does not mention it. If Graph honours it (412), it
+  closes the gap between the look and the write; the core treats a 412 as a conflict already.
+- *Whether a body reads back the same* each time, and whether an attachment changes `lastModifiedDateTime`: the comparison goes by the content and needs the first.
 
 In §9.7 only the form of these names changed; everything else there is served as it was written.
 
@@ -2661,11 +2826,12 @@ untrusted, plain text. Invokables given a row or a place that does not exist do 
 | `density`, `setDensity(index)` | `int` property, invokable | Comfortable, Compact. The same setting as in Sort and view. |
 | `textSizeText`, `canTextShrink`, `canTextGrow`, `stepTextSize(step)` | `QString` and `bool` properties, invokable | "100%", in steps of 10 from 90 to 150. |
 | `motion`, `setMotion(index)` | `int` property, invokable | As the desktop, Reduced, Full. |
-| `desktopTitleBar`, `setDesktopTitleBar(on)` | `bool` property, invokable | |
+| `desktopTitleBar`, `canUseDesktopTitleBar`, `setDesktopTitleBar(on)` | `bool` properties, invokable | Offered on X11, and on Wayland where the compositor has `zxdg_decoration_manager_v1` (`app/src/decorations.rs` asks once). `Session.ownTitleBar` is what the windows follow. |
+| `open()`, `close()` | invokables | The Mail page is seen: the space is counted then, and what is free. |
 | `conversations`, `setConversations(on)`, `previews`, `setPreviews(on)` | `bool` properties, invokables | The same settings as in Sort and view. |
 | `markRead`, `setMarkRead(index)` | `int` property, invokable | When it is opened, after 3 seconds, never by itself. |
 | `afterMove`, `setAfterMove(index)` | `int` property, invokable | The next message, the one before, the list. |
-| `focusedAccounts`, `focusedAddresses`, `focusedOn`, `focusedWaiting`, `setFocused(account, on)` | lists, one entry for each account that can have it, invokable | `focusedWaiting` is why it cannot be changed now ("Needs a connection"), else empty. |
+| `focusedAccounts`, `focusedAddresses`, `focusedOn`, `setFocused(account, on)` | lists, one entry for each account that can have it, invokable | It is a setting of my-mail, so it never waits for a connection. |
 | `sendersText` | `QString` property | "3 people or addresses". |
 | `keepFor`, `setKeepFor(index)` | `int` property, invokable | 1 month, 3 months, 1 year, everything. |
 | `spaceText`, `spaceWarning`, `canFreeSpace`, `freeSpace()` | `QString` properties, `bool` property, invokable | What each account takes and what is free; the warning when little is left. |
@@ -2674,8 +2840,8 @@ untrusted, plain text. Invokables given a row or a place that does not exist do 
 
 | Role | Type | Meaning |
 | --- | --- | --- |
-| `name`, `initials`, `address` | `QString` | The name may be empty. |
-| `whenText` | `QString` | "Allowed on 3 December". |
+| `name`, `initials`, `address` | `QString` | Without a name the address stands in its place, and "No name in the message" in that of the address. |
+| `whenText` | `QString` | "Allowed 3 December". |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
@@ -2697,7 +2863,7 @@ untrusted, plain text. Invokables given a row or a place that does not exist do 
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `versionText`, `sourceText`, `madeWithText` | `QString` properties | "Version 1.0.0 · Flatpak from Flathub"; the address without "https://"; "Qt, SQLite, Ubuntu Sans and 214 Rust libraries". |
-| `copyDetails()` | invokable | `AppCommand::QueryDetails`, onto the clipboard, and the toast. |
+| `copyDetails()` | invokable | `AppCommand::QueryDetails`, onto the clipboard. |
 | `openSource()`, `openReport()` | invokables | In the browser; the report carries nothing but the empty form. |
 
 **`Licences`** (`QAbstractListModel`): my-mail's own licence and those of what it is made with.
@@ -2724,7 +2890,7 @@ untrusted, plain text. Invokables given a row or a place that does not exist do 
 | `mode`, `setMode(index)`, `modeNote` | `int` property, invokable, `QString` property | Off, On, Between two dates. |
 | `fromDay`, `fromTime`, `untilDay`, `untilTime`, `zoneText`, `dateProblem` | `QString` properties | As written on the buttons, and what is wrong with them. |
 | `day`, `times`, `zones` | objects | `RepliesDay`, `RepliesTimes`, `RepliesZones`. |
-| `textNames`, `text`, `selectText(index)` | `QStringList` property, `int` property, invokable | Whose text is edited: one name for a personal account. |
+| `textNames`, `text`, `selectText(index)` | `QStringList` property, `int` property, invokable | Whose text is edited: none for a personal account, which has one text. |
 | `html`, `setHtml(text)`, `contentReplaced()` | `QString` property, invokable, signal | The text. The editor loads it when `contentReplaced` says so and never after its own change. |
 | `audience`, `setAudience(index)`, `unheardText` | `int` property, invokable, `QString` property | Anyone, only contacts, nobody; the sentence in place of the text when nobody gets it. |
 | `canCopyOther`, `copyOther()` | `bool` property, invokable | The organisation's text for everyone else. |
@@ -2776,15 +2942,17 @@ chosen.
 | --- | --- | --- |
 | `repliesText`, `repliesAction`, `actOnReplies()` | `QString` properties, invokable | "Automatic replies on until Thu 08:00" and "Turn off"; with several accounts "Automatic replies are on in Work and Personal." and "Show". Empty: no bar. |
 | `showReplies()`, `repliesPageRequested()` | invokable, signal | The words, and "Show": the core chooses the account and the window opens Settings there. |
+| `mainWindow` | `bool` property | The main window is wanted: not while only a mail link's writing window is, which started my-mail. |
 | `askMailLinks`, `answerMailLinks()` | `bool` property, invokable | The question; "Show me how" and × both answer it for good. |
 | `linkCommand`, `copyLinkCommand()`, `tryMailLink()` | `QString` property, invokables | |
 | `waitingText` | `QString` property | "Your message to … opens when an account is added.", empty when no link waits. |
-| `teachKeys`, `taughtKeys`, `gotIt()` | `bool` property, list of `name` and `keys`, invokable | |
+| `teachKeys`, `taughtKeys`, `keyUsed(commandId)`, `gotIt()` | `bool` property, list of `name` and `keys`, invokables | The window tells which command's key was pressed; the core counts them. |
 
 **`DraftNotes`** (`QObject`, one for each draft): what its writing window says over the text (`ComposeRecovery`).
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
+| `draftId` | `QString` property | The draft, set by the window as in §9.7. |
 | `recoveredText`, `dismissRecovered()` | `QString` property, invokable | After a crash. It also goes when typing goes on. |
 | `otherVersionText`, `showOtherVersion()`, `keepThisVersion()` | `QString` property, invokables | Changed on another device too. It stays until one is chosen. |
 | `linkText`, `dismissLink()` | `QString` property, invokable | The link wanted to attach a file. |
@@ -2793,11 +2961,14 @@ chosen.
 
 | Role | Type | Meaning |
 | --- | --- | --- |
-| `windowId` | `QString` | Its window. Each has its own `Reading` (§9.5) and `Commands` (§9.3), given to `MessageWindows.qml` by `partsOf`. |
+| `windowId` | `QString` | Its window. |
+| `reading` | object | Its own `Reading` (§9.5), which lives as long as the row. |
+| `replyDraft` | `QString` | The answer written in it (§9.7), empty for none. |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `close(windowId)` | invokable | The user closed it. The core also removes the row after Archive, Delete and Move, and leaves it when that happened elsewhere. |
+| `setActive(windowId, active)` | invokable | It came to the front, or left it. `Commands`, `Actions` and the pickers are the main window's: they act on the message of the window in front, and their windows listen only then. |
 | `raiseRequested(windowId)` | signal | The message has a window already. |
 | `windowWidth`, `windowHeight`, `keepSize(width, height)` | `int` properties, invokable | The size of the last one that was changed, kept over a restart; 0 before there is one. |
 
@@ -2805,7 +2976,7 @@ chosen.
 empty space under the folders (-1), and an entry may have `available: false`: it is shown and cannot be used now. For a long conversation
 (`Shown::folded`, §9.11) `Reading` has the sentence of `ConversationLine`, a row for `ConversationMore` and the sentence of
 `ConversationMissing` (§9.5: `countText`, `moreText`, `missingText`). It still needs `orderText` with the call that turns the order round, and the
-date headings; `Messages` needs a row kind for `ConversationListMore`.
+date headings. `Messages` has `moreText` and `showMore(row)` (§9.3) for `ConversationListMore`, which stands under the last message shown.
 
 ## 10. Packaging
 

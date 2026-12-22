@@ -1,0 +1,564 @@
+use my_mail_core::{AccountKind, Problem, ProblemReason, ReminderOf, RepliesMistake, Timestamp};
+
+use super::super::mail_data::tests::account;
+use super::super::when::tests::{NOW, calendar};
+use super::*;
+
+fn minute(year: u16, month: u8, day: u8, hour: u8) -> LocalMinute {
+    LocalMinute {
+        year,
+        month,
+        day,
+        hour,
+        minute: 0,
+    }
+}
+
+fn form(mode: RepliesMode) -> RepliesForm {
+    RepliesForm {
+        mode,
+        from: minute(2026, 12, 18, 17),
+        until: minute(2027, 1, 4, 8),
+        zone: "Europe/Berlin".to_owned(),
+        outside: Outside::Anyone,
+        organisation: "for colleagues".to_owned(),
+        everyone_else: "for the rest".to_owned(),
+    }
+}
+
+fn page(account: AccountId, mode: RepliesMode) -> RepliesPage {
+    RepliesPage {
+        account,
+        state: RepliesState::Current,
+        form: Some(form(mode)),
+        revision: 1,
+        on: match mode {
+            RepliesMode::Off => RepliesOn::Off,
+            _ => RepliesOn::On { since: None },
+        },
+        changed: false,
+        saving: false,
+        problem: None,
+        mistake: None,
+        one_text: false,
+        outside_refused: false,
+    }
+}
+
+fn problem(reason: ProblemReason) -> Problem {
+    Problem {
+        reason,
+        details: "503".to_owned(),
+    }
+}
+
+/// The page of the first of two accounts, seen, as the core tells it.
+struct Bench {
+    view: RepliesView,
+    work: AccountId,
+    own: AccountId,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let work = account(AccountKind::WorkOrSchool, "alex@example.com");
+        let own = account(AccountKind::Personal, "alex@example.org");
+        let mut bench = Self {
+            view: RepliesView::default(),
+            work: work.id,
+            own: own.id,
+        };
+        bench.event(&Event::Accounts(vec![work, own]));
+        bench.view.open();
+        bench
+    }
+
+    fn with(mode: RepliesMode) -> Self {
+        let mut bench = Self::new();
+        let effects = bench.told(page(bench.work, mode));
+        assert_eq!(effects, [Effect::ContentReplaced]);
+        bench
+    }
+
+    fn event(&mut self, event: &Event) -> Vec<Effect> {
+        self.view
+            .apply(event, &calendar(NOW))
+            .expect("an event of the page")
+    }
+
+    fn told(&mut self, page: RepliesPage) -> Vec<Effect> {
+        self.event(&Event::Replies(RepliesEvent::Page(Box::new(page))))
+    }
+
+    fn page(&self) -> RepliesPage {
+        self.view.page.clone().expect("a page")
+    }
+
+    fn face(&self) -> Face {
+        self.view.face(&calendar(NOW))
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut RepliesForm)) -> Effect {
+        let mut form = self.view.form.clone().expect("a form");
+        change(&mut form);
+        send(RepliesCommand::Edit {
+            account: self.work,
+            form,
+        })
+    }
+}
+
+#[test]
+fn the_page_is_read_when_it_is_seen() {
+    let work = account(AccountKind::WorkOrSchool, "alex@example.com");
+    let id = work.id;
+    let mut view = RepliesView::default();
+    let told = view.apply(&Event::Accounts(vec![work]), &calendar(NOW));
+    assert_eq!(told, Some(Vec::new()), "nobody looks at it");
+    let open = send(RepliesCommand::Open { account: id });
+    assert_eq!(view.open(), [open.clone()]);
+    let face = view.face(&calendar(NOW));
+    assert_eq!(face.state, "loading");
+    assert_eq!(face.page_title, "Getting the automatic replies of Work");
+    assert_eq!(face.account_titles, ["Work"]);
+    assert_eq!(view.close(), [send(RepliesCommand::Close)]);
+    assert_eq!(view.open(), [open], "at the same account");
+}
+
+#[test]
+fn an_account_is_chosen_by_its_place() {
+    let mut bench = Bench::with(RepliesMode::Off);
+    let own = bench.own;
+    let on = ReminderOf {
+        account: own,
+        until: None,
+    };
+    bench.event(&Event::Replies(RepliesEvent::On(vec![on])));
+    assert_eq!(bench.face().accounts_on, Switches(vec![false, true]));
+    assert!(bench.view.select_account(0).is_empty(), "it is that one");
+    assert!(bench.view.select_account(2).is_empty());
+    assert!(bench.view.select_account(-1).is_empty());
+    let open = send(RepliesCommand::Open { account: own });
+    assert_eq!(bench.view.select_account(1), [open.clone()]);
+    assert_eq!(bench.face().account, 1);
+    assert_eq!(bench.face().state, "loading");
+    // The other account's page comes late.
+    let late = Event::Replies(RepliesEvent::Page(Box::new(page(
+        bench.work,
+        RepliesMode::On,
+    ))));
+    assert_eq!(bench.view.apply(&late, &calendar(NOW)), None);
+    bench.view.select_account(0);
+    assert_eq!(bench.view.show_on(), [open], "the reminder leads there");
+}
+
+#[test]
+fn an_account_removed_while_its_page_is_open_makes_room_for_the_next() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let left = account(AccountKind::Personal, "alex@example.org");
+    let left = my_mail_core::AccountSummary {
+        id: bench.own,
+        ..left
+    };
+    let own = bench.own;
+    assert_eq!(
+        bench.event(&Event::Accounts(vec![left])),
+        [send(RepliesCommand::Open { account: own })]
+    );
+    assert_eq!(bench.face().state, "loading");
+    assert_eq!(bench.view.html(), "");
+    assert!(bench.event(&Event::Accounts(Vec::new())).is_empty());
+    assert!(bench.view.save().is_empty());
+    assert!(bench.view.act(ParentWindow::none()).is_empty());
+    assert!(bench.view.set_mode(1).is_empty());
+}
+
+#[test]
+fn what_is_off_is_turned_on() {
+    let mut bench = Bench::with(RepliesMode::Off);
+    let face = bench.face();
+    assert_eq!((face.state, face.mode), ("form", 0));
+    assert_eq!(
+        face.mode_note,
+        "Nobody gets an automatic reply. Your last text is kept for the next time."
+    );
+    assert_eq!((face.save_text, face.can_save), ("", false));
+    assert_eq!(face.foot_text, "Changes here are the same in Outlook.");
+    assert_eq!(face.text_names, ["Your organisation", "Everyone else"]);
+    assert!(bench.view.save().is_empty());
+
+    let edit = bench.edit(|form| form.mode = RepliesMode::On);
+    assert_eq!(bench.view.set_mode(1), [edit]);
+    assert!(bench.view.set_mode(1).is_empty(), "it is so");
+    assert!(bench.view.set_mode(3).is_empty());
+    let face = bench.face();
+    assert_eq!((face.save_text, face.can_save), ("Turn on", true));
+    assert_eq!(
+        face.foot_text,
+        "Each person gets it once, however often they write."
+    );
+    let work = bench.work;
+    assert_eq!(
+        bench.view.save(),
+        [send(RepliesCommand::Save { account: work })]
+    );
+    let mut saving = page(work, RepliesMode::On);
+    saving.on = RepliesOn::Off;
+    saving.changed = true;
+    saving.saving = true;
+    assert!(bench.told(saving).is_empty());
+    let face = bench.face();
+    assert!(face.saving && !face.can_save && !face.can_discard);
+    assert!(bench.view.set_html("late".to_owned()).is_empty());
+    let mut on = page(work, RepliesMode::On);
+    on.on = RepliesOn::On {
+        since: Some(Timestamp::from_unix_millis(NOW)),
+    };
+    assert_eq!(
+        bench.told(on),
+        [Effect::Announce("On since today 10:00".to_owned())]
+    );
+    let face = bench.face();
+    assert_eq!((face.save_text, face.can_save), ("Save changes", false));
+    assert_eq!(
+        (&*face.foot_text, face.foot_kind),
+        ("On since today 10:00", "on")
+    );
+}
+
+#[test]
+fn a_change_of_what_is_on_waits_for_save() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let edit = bench.edit(|form| form.organisation = "new".to_owned());
+    assert_eq!(bench.view.set_html("new".to_owned()), [edit]);
+    assert!(bench.view.set_html("new".to_owned()).is_empty());
+    assert_eq!(bench.view.html(), "new");
+    let mut changed = bench.page();
+    changed.changed = true;
+    // The form in the answer may be older than what is typed since; the editor keeps its text.
+    assert!(bench.told(changed).is_empty());
+    assert_eq!(bench.view.html(), "new");
+    let face = bench.face();
+    assert!(face.can_save && face.can_discard);
+    assert_eq!(face.foot_text, "People still get the text from before.");
+    assert_eq!(face.foot_kind, "note");
+
+    let work = bench.work;
+    assert_eq!(
+        bench.view.discard(),
+        [send(RepliesCommand::Discard { account: work })]
+    );
+    let mut before = page(work, RepliesMode::On);
+    before.revision = 2;
+    assert_eq!(bench.told(before), [Effect::ContentReplaced]);
+    assert_eq!(bench.view.html(), "for colleagues");
+}
+
+#[test]
+fn off_goes_out_at_once_and_comes_back_when_it_did_not_arrive() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let account = bench.work;
+    let edit = bench.edit(|form| form.mode = RepliesMode::Off);
+    let off = send(RepliesCommand::TurnOff { account });
+    assert_eq!(bench.view.set_mode(0), [edit.clone(), off.clone()]);
+    assert_eq!(bench.face().mode, 0);
+    let failed = Event::Replies(RepliesEvent::TurnOffFailed {
+        account,
+        problem: problem(ProblemReason::NoAnswer),
+    });
+    let back = bench.edit(|form| form.mode = RepliesMode::On);
+    assert_eq!(bench.event(&failed), [back]);
+    assert_eq!(bench.face().mode, 1);
+    assert_eq!(
+        bench.view.apply(&failed, &calendar(NOW)),
+        None,
+        "from the reminder"
+    );
+
+    bench.view.set_mode(0);
+    bench.event(&Event::Replies(RepliesEvent::TurnedOff { account }));
+    let mut off = page(account, RepliesMode::Off);
+    off.revision = 2;
+    bench.told(off);
+    assert_eq!((bench.face().mode, bench.face().save_text), (0, ""));
+}
+
+#[test]
+fn the_two_texts_are_edited_one_after_the_other() {
+    let mut bench = Bench::with(RepliesMode::On);
+    assert!(!bench.face().can_copy_other);
+    assert!(bench.view.copy_other().is_empty(), "it is the other");
+    assert!(bench.view.select_text(0).is_empty());
+    assert!(bench.view.select_text(2).is_empty());
+    assert_eq!(bench.view.select_text(1), [Effect::ContentReplaced]);
+    assert_eq!(bench.view.html(), "for the rest");
+    assert!(bench.face().can_copy_other);
+    let edit = bench.edit(|form| form.everyone_else = "for colleagues".to_owned());
+    assert_eq!(bench.view.copy_other(), [edit, Effect::ContentReplaced]);
+    assert!(bench.view.copy_other().is_empty(), "it is the same");
+    let edit = bench.edit(|form| form.outside = Outside::Nobody);
+    assert_eq!(bench.view.set_audience(2), [edit]);
+    assert!(bench.view.set_audience(3).is_empty());
+    let face = bench.face();
+    assert_eq!((face.audience, face.text), (2, 1));
+    assert_eq!(
+        face.unheard_text,
+        "People outside your organisation get no automatic reply."
+    );
+    bench.view.select_text(0);
+    assert_eq!(bench.face().unheard_text, "", "colleagues do");
+}
+
+#[test]
+fn a_personal_account_has_one_text() {
+    let mut bench = Bench::with(RepliesMode::On);
+    bench.view.select_text(1);
+    bench.view.select_account(1);
+    let mut own = page(bench.own, RepliesMode::On);
+    own.one_text = true;
+    bench.told(own);
+    assert!(bench.face().text_names.is_empty());
+    assert!(bench.view.select_text(1).is_empty());
+    assert_eq!(bench.view.html(), "for colleagues");
+}
+
+#[test]
+fn the_dates_are_changed_on_the_forms_clock() {
+    let mut bench = Bench::with(RepliesMode::Between);
+    let face = bench.face();
+    assert_eq!(face.from_day, "Fri 18 December 2026");
+    assert_eq!(face.from_time, "17:00");
+    assert_eq!(face.until_day, "Mon 4 January 2027");
+    assert_eq!(face.until_time, "08:00");
+    assert_eq!(face.zone_text, "Berlin time (UTC+1)");
+    let day = Day::new(2026, 12, 20).expect("a day");
+    let edit = bench.edit(|form| form.from.day = 20);
+    assert_eq!(bench.view.set_day(End::From, day), [edit]);
+    let edit = bench.edit(|form| (form.until.hour, form.until.minute) = (9, 15));
+    assert_eq!(bench.view.set_time(End::Until, (9, 15)), [edit]);
+    let edit = bench.edit(|form| form.zone = "Europe/Lisbon".to_owned());
+    assert_eq!(bench.view.set_zone("Europe/Lisbon"), [edit]);
+    let face = bench.face();
+    assert_eq!(face.from_day, "Sun 20 December 2026");
+    assert_eq!(face.until_time, "09:15");
+    assert_eq!(face.zone_text, "Lisbon time (UTC+0)");
+    bench.view.set_zone("Nowhere/Atall");
+    assert_eq!(bench.face().zone_text, "Nowhere/Atall");
+    assert_eq!(End::of("from"), Some(End::From));
+    assert_eq!(End::of("until"), Some(End::Until));
+    assert_eq!(End::of("never"), None);
+}
+
+#[test]
+fn wrong_dates_get_the_focus_once() {
+    let mut bench = Bench::with(RepliesMode::Between);
+    let mut changed = bench.page();
+    changed.changed = true;
+    bench.told(changed.clone());
+    bench.view.save();
+    let mut wrong = changed.clone();
+    wrong.mistake = Some(RepliesMistake::EndBeforeStart);
+    assert_eq!(bench.told(wrong.clone()), [Effect::DatesRefused]);
+    assert_eq!(bench.face().date_problem, "The end is before the start.");
+    assert!(bench.told(wrong.clone()).is_empty());
+    wrong.mistake = Some(RepliesMistake::Over);
+    bench.told(wrong);
+    assert_eq!(bench.face().date_problem, "The end is already over.");
+}
+
+#[test]
+fn what_could_not_be_saved_is_kept_and_tried_again() {
+    let mut bench = Bench::with(RepliesMode::Off);
+    let account = bench.work;
+    bench.view.set_mode(1);
+    bench.view.save();
+    let mut failed = page(account, RepliesMode::On);
+    failed.on = RepliesOn::Off;
+    failed.changed = true;
+    failed.problem = Some(problem(ProblemReason::NoAnswer));
+    let words = "Couldn't turn on the automatic replies. Microsoft didn't answer as expected; nobody \
+                 gets a reply yet.";
+    assert_eq!(bench.told(failed), [Effect::Announce(words.to_owned())]);
+    let face = bench.face();
+    assert_eq!(face.notice, words);
+    assert_eq!(
+        (face.notice_kind, face.notice_action),
+        ("error", "Try again")
+    );
+    assert_eq!(face.foot_text, "Your text is kept.");
+    assert_eq!(
+        bench.view.act(ParentWindow::none()),
+        [send(RepliesCommand::TryAgain { account })]
+    );
+    assert!(bench.view.asked, "its answer is told, too");
+}
+
+#[test]
+fn an_organisation_can_keep_them_inside() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let mut inside = bench.page();
+    inside.outside_refused = true;
+    bench.told(inside);
+    let face = bench.face();
+    assert_eq!(face.notice_kind, "warning");
+    assert!(face.notice.starts_with("Your organisation doesn't allow"));
+    assert_eq!(face.notice_action, "");
+    assert!(bench.view.act(ParentWindow::none()).is_empty());
+}
+
+#[test]
+fn offline_the_form_rests() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let mut fixed = bench.page();
+    fixed.state = RepliesState::AsOf {
+        read_at: Timestamp::from_unix_millis(NOW - 90 * 60_000),
+    };
+    bench.told(fixed);
+    let face = bench.face();
+    assert_eq!(face.state, "fixed");
+    assert_eq!(
+        face.notice,
+        "You're offline. This is how it was at 08:30; it can be changed when you're back online."
+    );
+    assert_eq!(face.notice_kind, "offline");
+    assert_eq!(
+        (face.save_text, &*face.foot_text, face.mode_note),
+        ("", "", "")
+    );
+    assert!(bench.view.set_mode(0).is_empty());
+    assert!(bench.view.set_html("new".to_owned()).is_empty());
+    assert!(bench.view.save().is_empty());
+    assert!(bench.view.discard().is_empty());
+}
+
+#[test]
+fn what_cannot_be_read_is_never_a_form() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let account = bench.work;
+    let mut failed = bench.page();
+    failed.form = None;
+    failed.state = RepliesState::Unavailable(problem(ProblemReason::NoAnswer));
+    bench.told(failed.clone());
+    let face = bench.face();
+    assert_eq!(face.state, "failed");
+    assert_eq!(
+        face.page_title,
+        "Couldn't get the automatic replies of Work"
+    );
+    assert_eq!(
+        face.page_note,
+        "Microsoft didn't answer as expected. Trying again usually helps."
+    );
+    assert_eq!(face.page_action, "Try again");
+    assert_eq!(
+        bench.view.act(ParentWindow::none()),
+        [send(RepliesCommand::TryAgain { account })]
+    );
+    failed.state = RepliesState::NotAllowed;
+    bench.told(failed);
+    let face = bench.face();
+    assert_eq!(face.state, "not-allowed");
+    assert_eq!(face.page_title, "Work doesn't let my-mail change this");
+    assert_eq!(face.page_action, "Open Outlook on the web");
+    let window = ParentWindow::none();
+    assert_eq!(
+        bench.view.act(window.clone()),
+        [send(RepliesCommand::OpenOutlook { account, window })]
+    );
+    let url = "https://outlook.office.com/mail/".to_owned();
+    let effects = bench.event(&Event::Replies(RepliesEvent::LinkFailed {
+        url: url.clone(),
+    }));
+    assert!(matches!(
+        &effects[..],
+        [Effect::Tell(Notice { error: true, offer: Some(("Copy the link", Offer::Copy(link))), .. })]
+            if *link == url
+    ));
+    // The form comes back with its text.
+    let back = page(account, RepliesMode::On);
+    assert_eq!(bench.told(back), [Effect::ContentReplaced]);
+}
+
+#[test]
+fn a_time_is_chosen_or_typed() {
+    let calendar = calendar(NOW);
+    let rows = TimesView::rows(&calendar);
+    assert_eq!(rows.len(), 48);
+    assert_eq!(
+        (&*rows[0], &*rows[17], &*rows[47]),
+        ("00:00", "08:30", "23:30")
+    );
+    let mut view = TimesView::default();
+    view.open(End::Until, (9, 15));
+    let face = view.face(&calendar);
+    assert_eq!(
+        (&*face.value, face.marked_row, face.problem),
+        ("09:15", 18, "")
+    );
+    assert_eq!(view.take(), Some((End::Until, (9, 15))));
+    view.move_mark(1);
+    assert_eq!(view.face(&calendar).value, "09:30");
+    view.move_mark(-100);
+    assert_eq!(view.face(&calendar).marked_text, "00:00");
+    view.move_mark(i32::MAX);
+    assert_eq!(view.take(), Some((End::Until, (23, 30))));
+    view.typed("8:");
+    assert_eq!(view.face(&calendar).problem, "Write a time like 8:00");
+    assert_eq!(view.take(), None);
+    view.typed("7");
+    assert_eq!(view.take(), Some((End::Until, (7, 0))));
+    assert_eq!(view.choose(16), Some((End::Until, (8, 0))));
+    assert_eq!(view.choose(48), None);
+    assert_eq!(view.choose(-1), None);
+}
+
+#[test]
+fn the_zones_that_match_stand_over_ones_own() {
+    let zone = |city: &str, offset_minutes, is_computers, is_mailboxes| Zone {
+        id: format!("Europe/{city}"),
+        city: city.to_owned(),
+        offset_minutes,
+        is_computers,
+        is_mailboxes,
+    };
+    let berlin = || zone("Berlin", 60, true, false);
+    let london = || zone("London", 0, false, true);
+    let mut view = ZonesView::default();
+    let find = |text: &str| {
+        Command::Replies(RepliesCommand::FindZone {
+            text: text.to_owned(),
+        })
+    };
+    assert_eq!(view.face().marked_row, -1);
+    assert_eq!(view.search(""), find(""));
+    view.told(&[berlin(), london()]);
+    assert!(view.rows().iter().all(|row| row.heading.is_empty()));
+    assert_eq!(view.face().empty_text, "");
+    assert_eq!(view.face().marked_text, "Berlin, this computer · UTC+1");
+
+    assert_eq!(view.search(" lis "), find("lis"));
+    view.told(&[berlin(), london(), zone("Lisbon", 0, false, false)]);
+    let rows = view.rows();
+    assert_eq!(rows[0].city, "Lisbon");
+    assert_eq!(rows[0].marks, "0+3");
+    assert_eq!((rows[0].heading, rows[0].separated), ("Matches", false));
+    assert_eq!((rows[1].heading, rows[1].separated), ("", true));
+    assert!(!rows[2].separated);
+    view.move_mark(2);
+    assert_eq!(view.face().marked_row, 2);
+    view.move_mark(5);
+    assert_eq!(view.face().marked_row, 2);
+    assert_eq!(view.choose(0), Some("Europe/Lisbon"));
+    assert_eq!(view.choose(3), None);
+    assert_eq!(view.choose(-1), None);
+
+    view.search("nowhere");
+    view.told(&[berlin(), london()]);
+    assert_eq!(
+        view.face().empty_text,
+        "No city or time zone matches “nowhere”."
+    );
+    view.search("berl");
+    view.told(&[berlin(), london()]);
+    assert_eq!(view.face().empty_text, "", "one's own matches");
+}

@@ -17,6 +17,9 @@ use crate::write_text;
 /// The most HTML the editor may give, in bytes: what the sanitiser reads of a message.
 pub const MAX_EDITOR_BYTES: usize = 8 * 1024 * 1024;
 
+/// The longest HTML that is still kept when it is too long to be sent.
+pub const MAX_KEPT_BYTES: usize = 24 * 1024 * 1024;
+
 /// How wide a picture is at most when nobody chose its size, in pixels: a line of mail in a reading
 /// pane of the usual width.
 pub const MAX_PICTURE_WIDTH: u32 = 640;
@@ -75,7 +78,28 @@ impl Fragment {
         html: &str,
         pictures: impl Fn(&str) -> Option<PictureSource>,
     ) -> Result<Converted, TextTooLong> {
-        if html.len() > MAX_EDITOR_BYTES {
+        Self::within(MAX_EDITOR_BYTES, html, pictures)
+    }
+
+    /// The same for a text that is only kept on this computer: up to [`MAX_KEPT_BYTES`]. A mail with it
+    /// may be too long to be sent, but nothing of it is lost: [`SavedBody::read_own`](crate::SavedBody::read_own)
+    /// gives it back whole.
+    ///
+    /// # Errors
+    /// When it is longer than that.
+    pub fn from_editor_to_keep(
+        html: &str,
+        pictures: impl Fn(&str) -> Option<PictureSource>,
+    ) -> Result<Converted, TextTooLong> {
+        Self::within(MAX_KEPT_BYTES, html, pictures)
+    }
+
+    fn within(
+        limit: usize,
+        html: &str,
+        pictures: impl Fn(&str) -> Option<PictureSource>,
+    ) -> Result<Converted, TextTooLong> {
+        if html.len() > limit {
             return Err(TextTooLong);
         }
         let read = document::read_editor(html, &pictures);
@@ -143,7 +167,9 @@ impl Fragment {
     fn document(&self) -> Document {
         let tree = Tree::parse(&self.html);
         let pictures = &PictureSource::from_url;
-        document::read(&tree, ROOT, Source::Mail, &Rules::default(), pictures).document
+        let rules = Rules::default();
+        // It is as long as it is.
+        document::read_up_to(usize::MAX, &tree, ROOT, Source::Mail, &rules, pictures).document
     }
 
     /// The same with a width on every picture that has no size: `width_of` gives the width the

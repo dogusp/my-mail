@@ -1,15 +1,15 @@
 //! Opening the database: the file, the connection's settings, and the schema.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, MAIN_DB, OpenFlags};
+use rusqlite::{Connection, Error, ErrorCode, MAIN_DB, OpenFlags};
 use tracing::{debug, warn};
 
-use crate::schema;
-use crate::{StoreError, files};
+use crate::files::{self, DataDirectory};
+use crate::{StoreError, schema};
 
 /// How long a statement waits for another process's lock before it fails with
 /// [`StoreError::Busy`]. Writes are short; five seconds only passes when something is wrong.
@@ -24,9 +24,11 @@ const STATEMENT_CACHE: usize = 256;
 /// Settings, every connection:
 /// - WAL journal: readers never wait for the writer, and a write is one append to the log;
 /// - `synchronous = NORMAL`: in WAL mode this never corrupts the database; a power cut may lose
-///   the last transactions, which the next sync fetches again. The account writes that go with a
-///   keyring write (adding, marking or unmarking a removal, deleting) run with `FULL` instead, so
-///   a power cut cannot separate the two;
+///   the last transactions. That is right only for what the server can be asked for again (the pages of
+///   a sync and its answers) and for small choices of how things are shown. What nobody else could say
+///   again runs with `FULL` (`accounts::durably`), and is on the disk when it returns: what the
+///   user did and what is about to be sent (`Store::durable_step`, `answers.rs`, `replies.rs`), what is
+///   being written (`writing.rs`), and the account writes that go with a keyring write;
 /// - foreign keys enforced (SQLite leaves them off by default);
 /// - a busy timeout ([`BUSY_TIMEOUT`]);
 /// - SQLite's defensive mode and an untrusted schema: the database cannot be damaged through SQL
@@ -34,20 +36,22 @@ const STATEMENT_CACHE: usize = 256;
 pub(crate) fn open(
     directory: &Path,
     migrations: &[&str],
-) -> Result<(Connection, PathBuf), StoreError> {
-    let path = files::prepare(directory)?;
+) -> Result<(Connection, DataDirectory), StoreError> {
+    let data = files::prepare(directory)?;
+    let path = data.given_database();
     // Never the path: it names the user's home folder.
     debug!("opening the mail database");
     let sqlite = |error| StoreError::from_sqlite(&path, error);
 
     // No URI parsing (a path is a path), no SQLite mutexes (the connection has one thread), and
     // no symbolic link for the database (`files::prepare` refused one; this keeps SQLite from
-    // following one put there since).
+    // following one put there since; it refuses one anywhere in the path, so it is given the resolved
+    // one).
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut connection = Connection::open_with_flags(&path, flags).map_err(sqlite)?;
+    let mut connection = connect(&data, flags)?;
     if connection.is_readonly(MAIN_DB).map_err(sqlite)? {
         return Err(StoreError::ReadOnly {
             source: "SQLite could open the database only for reading".into(),
@@ -91,17 +95,30 @@ pub(crate) fn open(
 
     let version = schema::migrate(&mut connection, &path, migrations)?;
     debug!(version, "the mail database is open");
-    Ok((connection, path))
+    Ok((connection, data))
 }
 
-/// Opens the database at `path`, which [`open`] has made ready, a second time and only for reading:
+/// Opens the database in `data`. rusqlite adds the path it was given to SQLite's words: that is the resolved
+/// one, which no error names, so the words are left out and the code says what it was.
+fn connect(data: &DataDirectory, flags: OpenFlags) -> Result<Connection, StoreError> {
+    Connection::open_with_flags(data.database(), flags).map_err(|error| {
+        let error = match error {
+            Error::SqliteFailure(code, _) => Error::SqliteFailure(code, None),
+            other => other,
+        };
+        StoreError::from_sqlite(&data.given_database(), error)
+    })
+}
+
+/// Opens the database in `data`, which [`open`] has made ready, a second time and only for reading:
 /// searches run beside everything else on it.
-pub(crate) fn open_to_read(path: &Path) -> Result<Connection, StoreError> {
-    let sqlite = |error| StoreError::from_sqlite(path, error);
+pub(crate) fn open_to_read(data: &DataDirectory) -> Result<Connection, StoreError> {
+    let path = data.given_database();
+    let sqlite = |error| StoreError::from_sqlite(&path, error);
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let connection = Connection::open_with_flags(path, flags).map_err(sqlite)?;
+    let connection = connect(data, flags)?;
     connection.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
@@ -158,8 +175,8 @@ mod tests {
     #[test]
     fn a_new_database_has_every_setting() {
         let directory = tempfile::tempdir().unwrap();
-        let (connection, path) = open(directory.path(), schema::MIGRATIONS).unwrap();
-        assert_eq!(path, directory.path().join("mail.db"));
+        let (connection, data) = open(directory.path(), schema::MIGRATIONS).unwrap();
+        assert_eq!(data.given_database(), directory.path().join("mail.db"));
         let text = |pragma: &str| -> String {
             connection
                 .pragma_query_value(None, pragma, |row| row.get::<_, rusqlite::types::Value>(0))
@@ -197,6 +214,20 @@ mod tests {
             "{refused}"
         );
         assert_eq!(count(), before);
+    }
+
+    #[test]
+    fn an_open_that_fails_does_not_say_where_a_link_leads() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("private-disk")).unwrap();
+        let given = root.path().join("given");
+        std::os::unix::fs::symlink("private-disk", &given).unwrap();
+        let data = DataDirectory::resolve(&given).unwrap();
+        // There is no database, and a reader makes none.
+        let error = open_to_read(&data).unwrap_err();
+        assert_eq!(error.path(), Some(given.join("mail.db").as_path()));
+        assert!(matches!(error, StoreError::Sqlite { .. }), "{error:?}");
+        assert!(!format!("{error:?}").contains("private-disk"), "{error:?}");
     }
 
     #[test]

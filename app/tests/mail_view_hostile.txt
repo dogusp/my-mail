@@ -1,0 +1,35 @@
+## What a message could make an engine do besides loading what is in it (tests/mail_view.rs). Written as
+## crates/sanitize's corpus is; @FILE@ is a file nobody may open.
+<link rel=preconnect href="http://example.com/"><link rel=preconnect href="https://example.com/" crossorigin>
+<link rel=dns-prefetch href="//example.com/"><a href="http://example.com/">x</a>
+<link rel=prefetch href="http://example.com/a"><link rel=prerender href="http://example.com/b">
+<link rel=preload as=image href="http://example.com/a.png"><link rel=modulepreload href="http://example.com/a.js">
+<link rel=icon href="http://example.com/a.ico"><link rel=apple-touch-icon href="http://example.com/a.png">
+<link rel=manifest href="http://example.com/a.json"><link rel=search type=application/opensearchdescription+xml href="http://example.com/a.xml">
+<meta http-equiv=refresh content="0;url=http://example.com/">
+<meta http-equiv=refresh content="0;url=file://@FILE@">
+<meta http-equiv=x-dns-prefetch-control content=on><a href="http://example.com/">x</a>
+<meta http-equiv=set-cookie content="a=b"><meta http-equiv=accept-ch content="sec-ch-ua-model">
+<base href="http://example.com/"><img src=a.png><link rel=stylesheet href=a.css>
+<iframe src="http://example.com/"></iframe><frameset><frame src="http://example.com/"></frameset>
+<iframe src="file://@FILE@"></iframe><img src="file://@FILE@">
+<iframe srcdoc="<img src=http://example.com/a.png><script src=http://example.com/a.js></script>"></iframe>
+<object data="http://example.com/a.pdf" type=application/pdf></object><embed src="http://example.com/a.swf">
+<object data="file://@FILE@"></object><embed src="file://@FILE@">
+<video src="http://example.com/a.mp4" poster="http://example.com/a.png" autoplay muted preload=auto></video>
+<audio src="http://example.com/a.ogg" autoplay preload=auto></audio><video autoplay><source src="http://example.com/a.webm"><track default src="http://example.com/a.vtt"></video>
+<script src="http://example.com/a.js"></script><script type=module>import "http://example.com/a.js"</script>
+<script>fetch("http://example.com/");navigator.sendBeacon("http://example.com/")</script><script>new WebSocket("ws://example.com/")</script>
+<script>location="http://example.com/"</script><script>open("http://example.com/")</script>
+<script>new RTCPeerConnection({iceServers:[{urls:"stun:example.com"}]}).createDataChannel("x")</script>
+<script type=speculationrules>{"prerender":[{"source":"list","urls":["http://example.com/"]}]}</script>
+<form action="http://example.com/"><input autofocus onfocus="this.form.submit()"></form><svg onload="location='http://example.com/'">
+<a ping="http://example.com/ping" href="http://example.com/">x</a><portal src="http://example.com/"></portal>
+<style>@font-face{font-family:a;src:url(http://example.com/a.woff2)}p{font-family:a}</style><p>x
+<style>@import "http://example.com/a.css";p{background:url(file://@FILE@)}</style><p>x
+<style>p::before{content:url(http://example.com/a.png)}p{cursor:url(http://example.com/a.cur),auto;shape-outside:url(http://example.com/a.png);float:left}</style><p>x
+<svg><use href="http://example.com/a.svg#x"/><image href="http://example.com/a.png"/><feImage href="http://example.com/a.png"/></svg>
+<img src="blob:http://example.com/a"><img src="filesystem:http://example.com/a"><img src="view-source:http://example.com/a"><img src="chrome://favicon/http://example.com/">
+<iframe src="my-mail-message://l1/"></iframe><iframe src="my-mail-cid:logo@example.com"></iframe><img src="my-mail-cid:?picture=1">
+<img src="qrc:/qt/qml/MyMail/resources/icons/mail.svg"><iframe src="qrc:/qt/qml/MyMail/qml/Main.qml"></iframe>
+<iframe src="data:text/html,<img src=http://example.com/a.png>"></iframe><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><image href='http://example.com/a.png'/></svg>">

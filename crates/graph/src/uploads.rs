@@ -20,6 +20,11 @@
 //! last range (and the single `POST`) makes the attachment: when its answer is lost and the server
 //! does not confirm it, the outcome is unknown, and the draft's attachments say
 //! ([`GraphClient::attachments`]).
+//!
+//! **Which attachment it became.** The single `POST` answers with the attachment. The last range only
+//! has an address with an id in it (`Location`), made by another server, and nothing says that this id
+//! has the form the message's list gives. It is good for removing what was just attached and is not
+//! handed out; the list says.
 
 use std::fmt;
 use std::future::Future;
@@ -240,7 +245,8 @@ enum RangeAnswer {
 
 impl<T: AccessTokens> GraphClient<T> {
     /// Attaches a file to its draft, reading it from `source`, and returns the attachment's id
-    /// when the server gives it.
+    /// as [`GraphClient::attachments`] gives it, or `None` when that list has to be asked: a file
+    /// that went up in ranges is attached under an id that may be written in another form.
     ///
     /// `progress` is told how many bytes the server has, after each range. When `cancel` ends, so
     /// does the upload: the session is deleted, and an attachment that was made in that moment is
@@ -309,7 +315,8 @@ impl<T: AccessTokens> GraphClient<T> {
                     .upload_ranges(upload, source, &mut progress, &mut cancel)
                     .await?
                 {
-                    Some(attached) => return Ok(attached),
+                    // Its id is one of the other server's.
+                    Some(_) => return Ok(None),
                     // The session ended early (it expires): another one, from the start.
                     None => upload.session = None,
                 }

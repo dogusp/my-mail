@@ -82,7 +82,7 @@ async fn killed_at(step: Option<usize>, fault: Fault, is_large: bool) {
     }
     compose_and_send(&mut bench, is_large).await;
     let struck = tokio::select! {
-        () = bench.graph.struck() => true,
+        () = bench.graph.struck("") => true,
         () = bench.until("it is sent", async || {
             bench.store.drafts().await.unwrap().is_empty()
         }) => false,

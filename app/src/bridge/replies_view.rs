@@ -1,0 +1,739 @@
+//! Settings → Automatic replies (DESIGN §3.22): the page of one account, with its form. Plain Rust, tested
+//! without Qt. The core keeps what is changed, sends it and says what is true; the form here is that of the
+//! core with what was changed since.
+
+use my_mail_core::{
+    AccountId, Command, Day, Event, LocalMinute, Outside, ParentWindow, RepliesCommand,
+    RepliesEvent, RepliesForm, RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone, times,
+};
+
+use super::mail_data::MailData;
+use super::reading_text::reason;
+use super::reading_view::{Notice, Offer};
+use super::replies_text as words;
+use super::values::Switches;
+use super::when::Calendar;
+
+/// What the object shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)] // one flag per property
+pub(crate) struct Face {
+    pub(crate) account_titles: Vec<String>,
+    pub(crate) accounts_on: Switches,
+    pub(crate) account: i32,
+    pub(crate) state: &'static str,
+    pub(crate) page_title: String,
+    pub(crate) page_note: String,
+    pub(crate) page_action: &'static str,
+    pub(crate) notice: String,
+    pub(crate) notice_kind: &'static str,
+    pub(crate) notice_action: &'static str,
+    pub(crate) mode: i32,
+    pub(crate) mode_note: &'static str,
+    pub(crate) from_day: String,
+    pub(crate) from_time: String,
+    pub(crate) until_day: String,
+    pub(crate) until_time: String,
+    pub(crate) date_problem: &'static str,
+    pub(crate) zone_text: String,
+    pub(crate) text_names: Vec<&'static str>,
+    pub(crate) text: i32,
+    pub(crate) audience: i32,
+    pub(crate) unheard_text: &'static str,
+    pub(crate) can_copy_other: bool,
+    pub(crate) save_text: &'static str,
+    pub(crate) can_save: bool,
+    pub(crate) can_discard: bool,
+    pub(crate) saving: bool,
+    pub(crate) foot_text: String,
+    pub(crate) foot_kind: &'static str,
+}
+
+/// What the object does after a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Send(Command),
+    /// The editor loads the text anew.
+    ContentReplaced,
+    /// The dates are wrong: the focus goes to them.
+    DatesRefused,
+    Announce(String),
+    Tell(Notice),
+}
+
+/// One end of the time between two dates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum End {
+    #[default]
+    From,
+    Until,
+}
+
+impl End {
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        match name {
+            "from" => Some(Self::From),
+            "until" => Some(Self::Until),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RepliesView {
+    mail: MailData,
+    on: Vec<AccountId>,
+    seen: bool,
+    account: Option<AccountId>,
+    page: Option<RepliesPage>,
+    /// The core's form with what was changed here.
+    form: Option<RepliesForm>,
+    /// The text for everyone else is edited.
+    everyone_else: bool,
+    /// "Save" waits for its answer.
+    asked: bool,
+    /// They are being turned off; what the form said before.
+    turning_off: Option<RepliesMode>,
+}
+
+const MODES: [RepliesMode; 3] = [RepliesMode::Off, RepliesMode::On, RepliesMode::Between];
+const AUDIENCES: [Outside; 3] = [Outside::Anyone, Outside::Contacts, Outside::Nobody];
+
+fn index<T: PartialEq>(all: &[T], value: &T) -> i32 {
+    let at = all.iter().position(|one| one == value);
+    at.and_then(|at| i32::try_from(at).ok()).unwrap_or(0)
+}
+
+fn at<T: Copy>(all: &[T], index: i32) -> Option<T> {
+    all.get(usize::try_from(index).ok()?).copied()
+}
+
+fn send(command: RepliesCommand) -> Effect {
+    Effect::Send(Command::Replies(command))
+}
+
+impl RepliesView {
+    // ----- What the core says -----
+
+    /// Takes in `event`; `None` when it says nothing of this.
+    pub(crate) fn apply(&mut self, event: &Event, calendar: &Calendar) -> Option<Vec<Effect>> {
+        match event {
+            Event::Accounts(_) => {
+                self.mail.apply(event);
+                Some(self.follow_accounts())
+            }
+            Event::Replies(RepliesEvent::On(on)) => {
+                self.on = on.iter().map(|one| one.account).collect();
+                Some(Vec::new())
+            }
+            Event::Replies(RepliesEvent::Page(page)) if self.account == Some(page.account) => {
+                Some(self.told(page, calendar))
+            }
+            Event::Replies(RepliesEvent::TurnedOff { account })
+                if self.account == Some(*account) =>
+            {
+                self.turning_off = None;
+                Some(Vec::new())
+            }
+            Event::Replies(RepliesEvent::TurnOffFailed { account, .. })
+                if self.account == Some(*account) =>
+            {
+                // They are still on, and so says the form. The toast tells why.
+                let before = self.turning_off.take()?;
+                Some(self.edit(|form| form.mode = before))
+            }
+            Event::Replies(RepliesEvent::LinkFailed { url }) => Some(vec![Effect::Tell(Notice {
+                text: "Couldn't open your browser.".to_owned(),
+                offer: Some(("Copy the link", Offer::Copy(url.clone()))),
+                error: true,
+                undoable: false,
+            })]),
+            _ => None,
+        }
+    }
+
+    /// The account of the page may have left.
+    fn follow_accounts(&mut self) -> Vec<Effect> {
+        let here = |id| self.mail.account(id).is_some();
+        if self.account.is_some_and(here) {
+            return Vec::new();
+        }
+        self.forget();
+        self.account = self.mail.accounts().first().map(|account| account.id);
+        self.ask()
+    }
+
+    fn forget(&mut self) {
+        self.page = None;
+        self.form = None;
+        self.everyone_else = false;
+        self.asked = false;
+        self.turning_off = None;
+    }
+
+    /// Has the core read the page, when it is seen.
+    fn ask(&self) -> Vec<Effect> {
+        let account = self.account.filter(|_| self.seen);
+        let open = account.map(|account| send(RepliesCommand::Open { account }));
+        open.into_iter().collect()
+    }
+
+    fn told(&mut self, page: &RepliesPage, calendar: &Calendar) -> Vec<Effect> {
+        let before = self.page.replace(page.clone());
+        let mut effects = Vec::new();
+        match &page.form {
+            None => self.form = None,
+            // What was changed here is on its way to the core, or has come back.
+            Some(_)
+                if self.form.is_some()
+                    && before.as_ref().map(|page| page.revision) == Some(page.revision) => {}
+            Some(form) => {
+                self.form = Some(form.clone());
+                if page.one_text {
+                    self.everyone_else = false;
+                }
+                effects.push(Effect::ContentReplaced);
+            }
+        }
+        if !self.asked || page.saving {
+            return effects;
+        }
+        if page.mistake.is_some() {
+            self.asked = false;
+            effects.push(Effect::DatesRefused);
+        } else if let Some(problem) = &page.problem {
+            self.asked = false;
+            effects.push(Effect::Announce(words::not_saved(problem, &page.on)));
+        } else if before.is_some_and(|before| before.saving) {
+            self.asked = false;
+            effects.push(Effect::Announce(words::state(calendar, &page.on)));
+        }
+        effects
+    }
+
+    // ----- What the user does -----
+
+    /// The page is seen; at the account it was left at.
+    pub(crate) fn open(&mut self) -> Vec<Effect> {
+        self.seen = true;
+        self.ask()
+    }
+
+    pub(crate) fn close(&mut self) -> Vec<Effect> {
+        self.seen = false;
+        // What Microsoft has then is read when it is seen again.
+        self.forget();
+        vec![send(RepliesCommand::Close)]
+    }
+
+    /// The reminder leads here, to the first account that has them on.
+    pub(crate) fn show_on(&mut self) -> Vec<Effect> {
+        match self.on.first() {
+            Some(account) => self.show(*account),
+            None => Vec::new(),
+        }
+    }
+
+    pub(crate) fn show(&mut self, account: AccountId) -> Vec<Effect> {
+        if self.account == Some(account) || self.mail.account(account).is_none() {
+            return Vec::new();
+        }
+        self.forget();
+        self.account = Some(account);
+        self.ask()
+    }
+
+    pub(crate) fn select_account(&mut self, index: i32) -> Vec<Effect> {
+        let accounts = self.mail.accounts();
+        let account = usize::try_from(index).ok().and_then(|at| accounts.get(at));
+        let account = account.map(|account| account.id);
+        account.map_or_else(Vec::new, |account| self.show(account))
+    }
+
+    /// The page's button or the bar's.
+    pub(crate) fn act(&mut self, window: ParentWindow) -> Vec<Effect> {
+        let (Some(page), Some(account)) = (&self.page, self.account) else {
+            return Vec::new();
+        };
+        match page.state {
+            RepliesState::NotAllowed => {
+                vec![send(RepliesCommand::OpenOutlook { account, window })]
+            }
+            RepliesState::Unavailable(_) => vec![send(RepliesCommand::TryAgain { account })],
+            RepliesState::Current if page.problem.is_some() => {
+                self.asked = true;
+                vec![send(RepliesCommand::TryAgain { account })]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the form can be changed now.
+    fn open_to_change(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| page.state == RepliesState::Current && !page.saving)
+    }
+
+    /// Changes the form and has the core keep it.
+    fn edit(&mut self, change: impl FnOnce(&mut RepliesForm)) -> Vec<Effect> {
+        if !self.open_to_change() {
+            return Vec::new();
+        }
+        let (Some(form), Some(account)) = (&mut self.form, self.account) else {
+            return Vec::new();
+        };
+        let before = form.clone();
+        change(form);
+        if *form == before {
+            return Vec::new();
+        }
+        let form = form.clone();
+        vec![send(RepliesCommand::Edit { account, form })]
+    }
+
+    fn is_on(&self) -> bool {
+        let page = self.page.as_ref();
+        page.is_some_and(|page| page.on != RepliesOn::Off)
+    }
+
+    /// Off goes to Microsoft at once, as the reminder's button does; the rest waits for "Turn on".
+    pub(crate) fn set_mode(&mut self, index: i32) -> Vec<Effect> {
+        let Some(mode) = at(&MODES, index) else {
+            return Vec::new();
+        };
+        let Some(before) = self.form.as_ref().map(|form| form.mode) else {
+            return Vec::new();
+        };
+        let mut effects = self.edit(|form| form.mode = mode);
+        if mode == RepliesMode::Off
+            && !effects.is_empty()
+            && self.is_on()
+            && let Some(account) = self.account
+        {
+            self.turning_off = Some(before);
+            effects.push(send(RepliesCommand::TurnOff { account }));
+        }
+        effects
+    }
+
+    pub(crate) fn select_text(&mut self, index: i32) -> Vec<Effect> {
+        let one_text = self.page.as_ref().is_none_or(|page| page.one_text);
+        let everyone_else = match index {
+            0 => false,
+            1 if !one_text => true,
+            _ => return Vec::new(),
+        };
+        if std::mem::replace(&mut self.everyone_else, everyone_else) == everyone_else {
+            return Vec::new();
+        }
+        vec![Effect::ContentReplaced]
+    }
+
+    /// The text that is edited.
+    pub(crate) fn html(&self) -> &str {
+        self.form.as_ref().map_or("", |form| {
+            if self.everyone_else {
+                &form.everyone_else
+            } else {
+                &form.organisation
+            }
+        })
+    }
+
+    pub(crate) fn set_html(&mut self, html: String) -> Vec<Effect> {
+        let everyone_else = self.everyone_else;
+        self.edit(|form| {
+            if everyone_else {
+                form.everyone_else = html;
+            } else {
+                form.organisation = html;
+            }
+        })
+    }
+
+    pub(crate) fn set_audience(&mut self, index: i32) -> Vec<Effect> {
+        match at(&AUDIENCES, index) {
+            Some(outside) => self.edit(|form| form.outside = outside),
+            None => Vec::new(),
+        }
+    }
+
+    pub(crate) fn copy_other(&mut self) -> Vec<Effect> {
+        if !self.everyone_else {
+            return Vec::new();
+        }
+        let mut effects = self.edit(|form| form.everyone_else.clone_from(&form.organisation));
+        if !effects.is_empty() {
+            effects.push(Effect::ContentReplaced);
+        }
+        effects
+    }
+
+    pub(crate) fn save(&mut self) -> Vec<Effect> {
+        if !self.can_save() {
+            return Vec::new();
+        }
+        self.asked = true;
+        let account = self.account;
+        let save = account.map(|account| send(RepliesCommand::Save { account }));
+        save.into_iter().collect()
+    }
+
+    pub(crate) fn discard(&mut self) -> Vec<Effect> {
+        if !self.open_to_change() {
+            return Vec::new();
+        }
+        // The core sends its form with a new revision.
+        let account = self.account;
+        let discard = account.map(|account| send(RepliesCommand::Discard { account }));
+        discard.into_iter().collect()
+    }
+
+    // ----- The dates -----
+
+    /// An end of the time, as its picker starts.
+    pub(crate) fn end(&self, end: End) -> Option<LocalMinute> {
+        self.form.as_ref().map(|form| match end {
+            End::From => form.from,
+            End::Until => form.until,
+        })
+    }
+
+    fn change_end(&mut self, end: End, change: impl FnOnce(&mut LocalMinute)) -> Vec<Effect> {
+        self.edit(|form| {
+            change(match end {
+                End::From => &mut form.from,
+                End::Until => &mut form.until,
+            });
+        })
+    }
+
+    pub(crate) fn set_day(&mut self, end: End, day: Day) -> Vec<Effect> {
+        let (year, month, date) = day.date();
+        self.change_end(end, |minute| {
+            (minute.year, minute.month, minute.day) = (year, month, date);
+        })
+    }
+
+    pub(crate) fn set_time(&mut self, end: End, (hour, minute): (u8, u8)) -> Vec<Effect> {
+        self.change_end(end, |at| (at.hour, at.minute) = (hour, minute))
+    }
+
+    pub(crate) fn set_zone(&mut self, zone: &str) -> Vec<Effect> {
+        self.edit(|form| zone.clone_into(&mut form.zone))
+    }
+
+    // ----- What is shown -----
+
+    fn can_save(&self) -> bool {
+        let speaks = |form: &RepliesForm| form.mode != RepliesMode::Off;
+        self.open_to_change()
+            && self.turning_off.is_none()
+            && self.form.as_ref().is_some_and(speaks)
+            && (!self.is_on() || self.page.as_ref().is_some_and(|page| page.changed))
+    }
+
+    pub(crate) fn face(&self, calendar: &Calendar) -> Face {
+        let accounts = self.mail.accounts();
+        let current = accounts
+            .iter()
+            .position(|account| Some(account.id) == self.account);
+        let mut face = Face {
+            account_titles: accounts
+                .iter()
+                .map(|account| self.mail.name(account.id).to_owned())
+                .collect(),
+            accounts_on: Switches(
+                accounts
+                    .iter()
+                    .map(|account| self.on.contains(&account.id))
+                    .collect(),
+            ),
+            account: current.and_then(|at| i32::try_from(at).ok()).unwrap_or(0),
+            notice_kind: "info",
+            ..Face::default()
+        };
+        let name = self.account.map_or("", |id| self.mail.name(id));
+        match self.page.as_ref().map(|page| &page.state) {
+            None | Some(RepliesState::Loading) => {
+                face.state = "loading";
+                face.page_title = format!("Getting the automatic replies of {name}");
+            }
+            Some(RepliesState::Unavailable(problem)) => {
+                face.state = "failed";
+                face.page_title = format!("Couldn't get the automatic replies of {name}");
+                reason(problem.reason).clone_into(&mut face.page_note);
+                face.page_action = "Try again";
+            }
+            Some(RepliesState::NotAllowed) => {
+                face.state = "not-allowed";
+                face.page_title = format!("{name} doesn't let my-mail change this");
+                "Your organisation decides that. You can set automatic replies\nin Outlook on the web."
+                    .clone_into(&mut face.page_note);
+                face.page_action = "Open Outlook on the web";
+            }
+            Some(RepliesState::Current | RepliesState::AsOf { .. }) => {
+                if let (Some(page), Some(form)) = (&self.page, &self.form) {
+                    self.form_face(&mut face, page, form, calendar);
+                }
+            }
+        }
+        face
+    }
+
+    fn form_face(
+        &self,
+        face: &mut Face,
+        page: &RepliesPage,
+        form: &RepliesForm,
+        calendar: &Calendar,
+    ) {
+        face.mode = index(&MODES, &form.mode);
+        let day = |minute: LocalMinute| minute.date().map(|day| calendar.whole(day));
+        face.from_day = day(form.from).unwrap_or_default();
+        face.until_day = day(form.until).unwrap_or_default();
+        face.from_time = calendar.hour(form.from.hour, form.from.minute);
+        face.until_time = calendar.hour(form.until.hour, form.until.minute);
+        face.zone_text = form
+            .clock()
+            .map(|(city, offset)| words::clock(&city, offset))
+            .unwrap_or_else(|| form.zone.clone());
+        if !page.one_text {
+            face.text_names = vec!["Your organisation", "Everyone else"];
+        }
+        face.text = i32::from(self.everyone_else);
+        face.audience = index(&AUDIENCES, &form.outside);
+        if let RepliesState::AsOf { read_at } = page.state {
+            face.state = "fixed";
+            face.notice = words::as_of(calendar, read_at);
+            face.notice_kind = "offline";
+            return;
+        }
+        face.state = "form";
+        face.saving = page.saving;
+        face.date_problem = page.mistake.map_or("", words::mistake);
+        face.mode_note = match form.mode {
+            RepliesMode::Off => {
+                "Nobody gets an automatic reply. Your last text is kept for the next time."
+            }
+            RepliesMode::On => "On until you turn it off. my-mail reminds you in the main window.",
+            RepliesMode::Between => "",
+        };
+        let unheard = self.everyone_else && form.outside == Outside::Nobody;
+        if unheard {
+            face.unheard_text = "People outside your organisation get no automatic reply.";
+        }
+        face.can_copy_other = self.everyone_else && !form.organisation.is_empty();
+        if let Some(problem) = &page.problem {
+            face.notice = words::not_saved(problem, &page.on);
+            face.notice_kind = "error";
+            face.notice_action = "Try again";
+        } else if page.outside_refused {
+            "Your organisation doesn't allow automatic replies to people outside it. Colleagues get yours."
+                .clone_into(&mut face.notice);
+            face.notice_kind = "warning";
+        }
+        let on = self.is_on();
+        let speaks = form.mode != RepliesMode::Off;
+        face.save_text = match (speaks, on) {
+            (false, _) => "",
+            (true, true) => "Save changes",
+            (true, false) => "Turn on",
+        };
+        face.can_save = self.can_save();
+        face.can_discard = speaks && page.changed && !page.saving;
+        (face.foot_text, face.foot_kind) = if page.problem.is_some() {
+            ("Your text is kept.".to_owned(), "")
+        } else if !speaks {
+            ("Changes here are the same in Outlook.".to_owned(), "")
+        } else if !on {
+            let once = "Each person gets it once, however often they write.";
+            (once.to_owned(), "")
+        } else if page.changed {
+            ("People still get the text from before.".to_owned(), "note")
+        } else {
+            (words::state(calendar, &page.on), "on")
+        };
+    }
+}
+
+/// The half hours of a day, and any other time that is typed.
+#[derive(Debug, Default)]
+pub(crate) struct TimesView {
+    end: End,
+    time: (u8, u8),
+    marked: usize,
+    unread: bool,
+}
+
+const HALF_HOURS: usize = 48;
+
+fn half_hour(row: usize) -> (u8, u8) {
+    let hour = u8::try_from(row / 2).unwrap_or(23);
+    (hour, if row.is_multiple_of(2) { 0 } else { 30 })
+}
+
+impl TimesView {
+    pub(crate) fn rows(calendar: &Calendar) -> Vec<String> {
+        let rows = (0..HALF_HOURS).map(half_hour);
+        rows.map(|(hour, minute)| calendar.hour(hour, minute))
+            .collect()
+    }
+
+    /// Starts at `time`, with the half hour it is in marked.
+    pub(crate) fn open(&mut self, end: End, time: (u8, u8)) {
+        self.end = end;
+        self.unread = false;
+        self.set(time);
+    }
+
+    fn set(&mut self, time: (u8, u8)) {
+        self.time = time;
+        self.marked = usize::from(time.0) * 2 + usize::from(time.1 >= 30);
+    }
+
+    pub(crate) fn move_mark(&mut self, step: i32) {
+        let last = i32::try_from(HALF_HOURS - 1).unwrap_or(0);
+        let at = i32::try_from(self.marked).unwrap_or(0);
+        let next = at.saturating_add(step).clamp(0, last);
+        self.unread = false;
+        self.set(half_hour(usize::try_from(next).unwrap_or(0)));
+    }
+
+    pub(crate) fn typed(&mut self, text: &str) {
+        match times::parse_time(text) {
+            Some(time) => {
+                self.unread = false;
+                self.set(time);
+            }
+            None => self.unread = true,
+        }
+    }
+
+    /// The time of a row.
+    pub(crate) fn choose(&self, row: i32) -> Option<(End, (u8, u8))> {
+        let row = usize::try_from(row).ok().filter(|row| *row < HALF_HOURS)?;
+        Some((self.end, half_hour(row)))
+    }
+
+    /// The time in the field; `None` when it is none.
+    pub(crate) fn take(&self) -> Option<(End, (u8, u8))> {
+        (!self.unread).then_some((self.end, self.time))
+    }
+
+    pub(crate) fn face(&self, calendar: &Calendar) -> TimesFace {
+        TimesFace {
+            value: calendar.hour(self.time.0, self.time.1),
+            problem: if self.unread {
+                "Write a time like 8:00"
+            } else {
+                ""
+            },
+            marked_row: i32::try_from(self.marked).unwrap_or(0),
+            marked_text: calendar.hour(self.time.0, self.time.1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct TimesFace {
+    pub(crate) value: String,
+    pub(crate) problem: &'static str,
+    pub(crate) marked_row: i32,
+    pub(crate) marked_text: String,
+}
+
+/// A time zone in the list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ZoneRow {
+    id: String,
+    pub(crate) heading: &'static str,
+    pub(crate) separated: bool,
+    pub(crate) city: String,
+    pub(crate) marks: String,
+    pub(crate) note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ZonesFace {
+    pub(crate) empty_text: String,
+    pub(crate) marked_row: i32,
+    pub(crate) marked_text: String,
+}
+
+/// The time zones that match, then always this computer's and the mailbox's.
+#[derive(Debug, Default)]
+pub(crate) struct ZonesView {
+    query: String,
+    rows: Vec<ZoneRow>,
+    found: bool,
+    marked: usize,
+}
+
+impl ZonesView {
+    pub(crate) fn search(&mut self, text: &str) -> Command {
+        text.trim().clone_into(&mut self.query);
+        let text = self.query.clone();
+        Command::Replies(RepliesCommand::FindZone { text })
+    }
+
+    pub(crate) fn told(&mut self, zones: &[Zone]) {
+        let here = zones.iter().find(|zone| zone.is_computers);
+        let here = here.map(|zone| zone.offset_minutes);
+        let is_own = |zone: &&Zone| zone.is_computers || zone.is_mailboxes;
+        let row = |zone: &Zone| ZoneRow {
+            id: zone.id.clone(),
+            city: zone.city.clone(),
+            marks: super::shortcuts_view::marks(&zone.city, &self.query),
+            note: words::zone(zone, here),
+            ..ZoneRow::default()
+        };
+        let mut rows: Vec<ZoneRow> = zones.iter().filter(|zone| !is_own(zone)).map(row).collect();
+        let matches = rows.len();
+        rows.extend(zones.iter().filter(is_own).map(row));
+        if matches > 0 {
+            rows[0].heading = "Matches";
+            if let Some(first) = rows.get_mut(matches) {
+                first.separated = true;
+            }
+        }
+        self.found = matches > 0 || rows.iter().any(|row| !row.marks.is_empty());
+        self.rows = rows;
+        self.marked = 0;
+    }
+
+    pub(crate) fn rows(&self) -> &[ZoneRow] {
+        &self.rows
+    }
+
+    pub(crate) fn move_mark(&mut self, step: i32) {
+        let last = i32::try_from(self.rows.len()).unwrap_or(i32::MAX) - 1;
+        let at = i32::try_from(self.marked).unwrap_or(0);
+        let next = at.saturating_add(step).min(last).max(0);
+        self.marked = usize::try_from(next).unwrap_or(0);
+    }
+
+    pub(crate) fn choose(&self, row: i32) -> Option<&str> {
+        let row = self.rows.get(usize::try_from(row).ok()?)?;
+        Some(&row.id)
+    }
+
+    pub(crate) fn face(&self) -> ZonesFace {
+        let marked = self.rows.get(self.marked);
+        ZonesFace {
+            empty_text: if self.query.is_empty() || self.found || self.rows.is_empty() {
+                String::new()
+            } else {
+                format!("No city or time zone matches “{}”.", self.query)
+            },
+            marked_row: marked.map_or(-1, |_| i32::try_from(self.marked).unwrap_or(-1)),
+            marked_text: marked
+                .map_or_else(String::new, |row| format!("{}, {}", row.city, row.note)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "replies_view_tests.rs"]
+mod tests;

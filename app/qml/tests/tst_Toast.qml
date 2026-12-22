@@ -334,4 +334,40 @@ TestCase {
         keyClick(Qt.Key_F6)
         verify(h.field.activeFocus)
     }
+
+    function test_what_became_of_a_message_data() {
+        return [{ tag: "success", icon: "check", ink: Theme.positive },
+                { tag: "offline", icon: "offline", ink: Theme.muted },
+                { tag: "warning", icon: "warning", ink: Theme.warning }]
+    }
+
+    function test_what_became_of_a_message(data) {
+        const toast = makeToast({ message: "Sent", actionText: "", undoable: false, kind: data.tag })
+        toast.open()
+        tryVerify(() => toast.opened)
+        const icon = findChild(toast.contentItem, "errorIcon")
+        compare(icon.glyph, data.icon)
+        verify(Qt.colorEqual(icon.color, data.ink))
+        // In the narrowest toast Dismiss stays at the edge.
+        compare(toast.width, Theme.toastMinWidth)
+        const button = toast.dismissButton
+        compare(button.mapToItem(toast.contentItem, button.width, 0).x, toast.availableWidth)
+    }
+
+    function test_a_countdown_is_said_once_and_ends_with_the_core() {
+        const toast = makeToast({ message: "Sending “Plan” in 10 s", held: true,
+                                  spoken: "Sending in 10 seconds. Press Control Z to undo." })
+        const said = []
+        toast.announced.connect(words => said.push(words))
+        toast.open()
+        tryVerify(() => toast.opened)
+        for (const left of [9, 8, 7])
+            toast.message = "Sending “Plan” in " + left + " s"
+        compare(said, ["Sending in 10 seconds. Press Control Z to undo."])
+        compare(toast.contentItem.Accessible.name, said[0])
+        verify(!toast.counting)
+        // Then it is a toast like any other.
+        toast.held = false
+        tryVerify(() => toast.counting || toast.paused)
+    }
 }

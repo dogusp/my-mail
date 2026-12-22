@@ -1,0 +1,1090 @@
+import QtQuick
+import QtTest
+import MyMail
+import "mock" as Core
+import "mock/singletons" as Singletons
+
+// The reading pane (DESIGN §3.1) in every state of the approved boards, and what it asks the core for
+// (ARCHITECTURE §9.5).
+TestCase {
+    id: testCase
+
+    name: "Reading"
+    width: 900
+    height: 900
+    visible: true
+    when: windowShown
+
+    // What the web view's stand-in begins with.
+    property string engineState: "shown"
+
+    function init() {
+        engineState = "shown"
+    }
+
+    readonly property list<string> laterCommands: ["reply", "reply-all", "forward", "archive", "delete", "move",
+        "snooze", "toggle-flag", "mark-read", "mark-unread"]
+
+    // Stands for the web view: as high as it is told, with the members the pane uses.
+    Component {
+        id: htmlComponent
+
+        Item {
+            property string page
+            property bool paper
+            property real zoom
+            property real pageHeight: 120
+            property string bodyState: testCase.engineState
+            // One higher than `most` scrolls in here.
+            property real most: 1000
+            property real position: 0
+            readonly property bool scrolls: pageHeight > most
+            readonly property real contentHeight: pageHeight
+
+            function scrollPage(distance: real): bool {
+                const before = position
+                position = Math.max(0, Math.min(pageHeight - most, position + distance))
+                return position !== before
+            }
+
+            signal linkActivated(string url)
+            signal linkPointed(string url)
+
+            objectName: "htmlStandIn"
+            implicitHeight: Math.min(pageHeight, most)
+        }
+    }
+
+    Component {
+        id: hostComponent
+
+        FocusScope {
+            property alias reading: reading
+            property alias commands: commands
+            property alias pane: pane
+            property alias before: before
+
+            width: 640
+            height: 600
+
+            Core.Reading { id: reading }
+            Core.Commands { id: commands }
+            Item { id: before; activeFocusOnTab: true }
+            ReadingPane {
+                id: pane
+
+                anchors.fill: parent
+                reading: reading
+                commands: commands
+                htmlView: htmlComponent
+            }
+        }
+    }
+    Component { id: spyComponent; SignalSpy {} }
+    Component {
+        id: replyComponent
+
+        FocusScope {
+            objectName: "replyStandIn"
+            implicitHeight: 150
+
+            Item { objectName: "replyField"; focus: true; anchors.fill: parent }
+        }
+    }
+    Component { id: menuComponent; Item { objectName: "menuStandIn" } }
+
+    function cleanup() {
+        Session.reset()
+    }
+
+    function make(kind, properties) {
+        const host = createTemporaryObject(hostComponent, testCase, properties ?? {})
+        host.reading.fill(kind)
+        waitForRendering(host)
+        return host
+    }
+
+    function find(host, name) {
+        const found = findChild(host, name)
+        verify(found, name)
+        return found
+    }
+
+    function spy(target, name) {
+        return createTemporaryObject(spyComponent, testCase, { target: target, signalName: name })
+    }
+
+    // The children of `item` called `name`, in order.
+    function all(item, name) {
+        let found = item.objectName === name ? [item] : []
+        for (const child of item.children)
+            found = found.concat(all(child, name))
+        return found
+    }
+
+    function shown(host, name) {
+        const item = findChild(host, name)
+        return item !== null && item.visible
+    }
+
+    // Tab from `host.before` until the end of the pane: the names of what takes the focus.
+    function walk(host, most) {
+        const names = []
+        host.before.forceActiveFocus(Qt.TabFocusReason)
+        for (let step = 0; step < most; ++step) {
+            keyClick(Qt.Key_Tab)
+            const item = host.Window.activeFocusItem
+            if (item === host.before)
+                break
+            names.push(item.objectName)
+        }
+        return names
+    }
+
+    // --- Without a message ---------------------------------------------------------------------------
+
+    function test_nothing_selected() {
+        const host = make("none")
+        verify(shown(host, "nothingTitle"))
+        compare(find(host, "nothingTitle").text, "Select a message to read it")
+        compare(find(host, "nothingCounts").text, "214 messages, 7 unread")
+        verify(!find(host, "severalActions").visible)
+        verify(!find(host, "readingScroller").visible)
+        host.commands.available = laterCommands
+        for (const name of ["reply", "replyAll", "forward", "archive", "delete", "move", "snooze", "flag", "markRead", "moreActions"])
+            verify(!find(host, name).enabled, name)
+        verify(!host.pane.pageBy(1))
+    }
+
+    function test_several_selected() {
+        const host = make("several")
+        compare(find(host, "severalTitle").text, "3 messages selected")
+        verify(!find(host, "nothingTitle").visible)
+        const actions = find(host, "severalActions")
+        const names = ["archive", "delete", "move", "mark-read", "toggle-flag", "snooze"]
+        for (const name of names)
+            verify(!find(actions, name).enabled, name)
+        host.commands.available = laterCommands
+        for (const name of names) {
+            const button = find(actions, name)
+            compare(button.height, 40)
+            mouseClick(button)
+        }
+        compare(host.commands.calls, names)
+        // No line of buttons is wider than 420, and in a narrow pane none sticks out.
+        host.width = 420
+        for (const name of names) {
+            const button = find(actions, name)
+            const x = button.mapToItem(host, 0, 0).x
+            verify(x >= 0 && x + button.width <= host.width, name)
+        }
+        host.reading.unread = false
+        verify(find(actions, "mark-unread"))
+    }
+
+    // --- The header ----------------------------------------------------------------------------------
+
+    function test_header_data() {
+        return [{ tag: "light", dark: false }, { tag: "dark", dark: true }]
+    }
+
+    function test_header(data) {
+        Session.dark = data.dark
+        const host = make("plain")
+        compare(find(host, "readingSubject").text, "Design review notes")
+        verify(!find(host, "conversationCount").visible)
+        const name = find(host, "senderName")
+        const address = find(host, "senderAddress")
+        compare(name.text, "Aiko Kimura")
+        compare(address.text, "<aiko.kimura@example.com>")
+        compare(address.y, name.y)
+        verify(address.x > name.width)
+        compare(find(host, "senderSummary").text, "to you · Today 08:05")
+        compare(find(host, "senderAvatar").width, 38)
+        verify(Qt.colorEqual(find(host, "senderAvatar").textColor, Theme.muted))
+        verify(!find(host, "nameMismatch").visible)
+        host.reading.setProperty(0, "unread", true)
+        verify(Qt.colorEqual(find(host, "senderAvatar").textColor, Theme.accent))
+        compare(find(host, "senderRow").Accessible.name, "Aiko Kimura, aiko.kimura@example.com, to you · Today 08:05")
+    }
+
+    function test_an_address_is_never_cut_data() {
+        return [{ tag: "narrow", width: 420, scale: 1 }, { tag: "narrow, large text", width: 420, scale: 1.5 }]
+    }
+
+    function test_an_address_is_never_cut(data) {
+        Session.textScale = data.scale
+        const host = make("plain", { width: data.width })
+        host.reading.setProperty(0, "sender", "Somebody with a name that takes up all of the line and more")
+        host.reading.setProperty(0, "address", "a.very.long.address.that.goes.on.and.on@mail.department.example.com")
+        const name = find(host, "senderName")
+        const address = find(host, "senderAddress")
+        tryVerify(() => address.lineCount > 1)
+        verify(!address.truncated)
+        verify(name.truncated)
+        verify(address.y >= name.height)
+        verify(find(host, "senderSummary").y >= address.y + address.height)
+        verify(address.contentWidth <= address.width + 0.5)
+    }
+
+    function test_no_name_and_no_address() {
+        const host = make("plain")
+        host.reading.setProperty(0, "sender", "")
+        compare(find(host, "senderAddress").x, 0)
+        compare(find(host, "senderAddress").y, 0)
+        host.reading.setProperty(0, "sender", "Mail Delivery")
+        host.reading.setProperty(0, "address", "")
+        compare(find(host, "senderAddress").text, "")
+        compare(find(host, "senderSummary").y, find(host, "senderName").height)
+    }
+
+    function test_details() {
+        const host = make("plain")
+        const row = find(host, "senderRow")
+        verify(!shown(host, "senderDetails"))
+        mouseClick(row)
+        verify(shown(host, "senderDetails"))
+        waitForRendering(host)
+        verify(row.Accessible.checked)
+        const people = all(find(host, "senderDetails"), "detailsWho").map(label => label.text)
+        compare(people, ["Aiko Kimura <aiko.kimura@example.com>", "You <you@example.com>",
+                         "Sam Lee <sam.lee@example.org>", "Tuesday 15 December 2026, 08:05"])
+        const copies = all(find(host, "senderDetails"), "detailsCopy")
+        compare(copies.map(copy => copy.visible), [true, true, true, false])
+        compare(copies[2].Accessible.name, "Copy sam.lee@example.org")
+        mouseClick(copies[2])
+        compare(host.reading.calls, ["copyAddress 0 2"])
+        compare(copies[2].text, "Copied")
+        compare(copies[1].text, "Copy")
+        tryCompare(copies[2], "text", "Copy", 3000)
+        mouseClick(row)
+        verify(!shown(host, "senderDetails"))
+        // Another message starts with its details closed.
+        mouseClick(row)
+        host.reading.fill("plain")
+        verify(!shown(host, "senderDetails"))
+    }
+
+    function test_a_name_that_hides_another_address() {
+        const host = make("mismatch")
+        verify(find(host, "nameMismatch").visible)
+        compare(find(host, "senderAddress").text, "<alerts@login-check.example>")
+    }
+
+    function test_markup_is_shown_as_it_is() {
+        const host = make("plain")
+        const hostile = "<img src=\"https://example.com/x.png\"><b>Aiko</b>"
+        host.reading.subject = hostile
+        host.reading.setProperty(0, "sender", hostile)
+        host.reading.setProperty(0, "bodyText", hostile)
+        for (const name of ["readingSubject", "senderName", "bodyText"]) {
+            compare(find(host, name).text, hostile)
+            compare(find(host, name).textFormat, Text.PlainText)
+        }
+    }
+
+    // --- The toolbar ---------------------------------------------------------------------------------
+
+    function test_toolbar_works_with_the_core() {
+        const host = make("plain")
+        for (const name of ["reply", "replyAll", "forward", "archive", "delete", "move", "snooze", "flag", "markRead"])
+            verify(!find(host, name).enabled, name)
+        host.commands.available = laterCommands
+        for (const name of ["reply", "replyAll", "forward", "archive", "delete", "move", "snooze", "flag", "markRead"])
+            mouseClick(find(host, name))
+        compare(host.commands.calls, ["reply", "reply-all", "forward", "archive", "delete", "move", "snooze",
+                                      "toggle-flag", "mark-unread"])
+        compare(find(host, "flag").text, "Flag")
+        host.reading.flagged = true
+        compare(find(host, "flag").text, "Clear flag")
+        verify(Qt.colorEqual(find(host, "flag").idleColor, Theme.warning))
+        compare(find(host, "markRead").text, "Mark as unread")
+        host.reading.unread = true
+        compare(find(host, "markRead").text, "Mark as read")
+        mouseClick(find(host, "markRead"))
+        compare(host.commands.calls[9], "mark-read")
+    }
+
+    function test_toolbar_narrow() {
+        const host = make("plain", { width: 559 })
+        verify(!find(host, "reply").visible)
+        verify(find(host, "replyIcon").visible)
+        compare(find(host, "replyIcon").Accessible.name, "Reply")
+        host.width = 560
+        verify(find(host, "reply").visible)
+        verify(!find(host, "replyIcon").visible)
+        // With large text the buttons go on a second line, and none is out of sight.
+        Session.textScale = 1.5
+        host.width = 420
+        const bar = find(host, "readingToolbar")
+        tryVerify(() => bar.height > 48)
+        for (const button of bar.buttons.filter(button => button.visible)) {
+            const at = button.mapToItem(bar, 0, 0)
+            verify(at.x >= 0 && at.x + button.width <= bar.width && at.y >= 0 && at.y + button.height <= bar.height,
+                   button.objectName)
+        }
+    }
+
+    function test_toolbar_keys() {
+        const host = make("plain")
+        host.commands.available = ["reply", "forward", "delete"]
+        host.before.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Tab)
+        verify(find(host, "reply").visualFocus)
+        // The ones that do not work are passed over.
+        keyClick(Qt.Key_Right)
+        verify(find(host, "forward").activeFocus)
+        keyClick(Qt.Key_End)
+        verify(find(host, "moreActions").activeFocus)
+        keyClick(Qt.Key_Right)
+        verify(find(host, "moreActions").activeFocus)
+        keyClick(Qt.Key_Left)
+        verify(find(host, "delete").activeFocus)
+        // One Tab stop, which remembers where it was.
+        keyClick(Qt.Key_Tab)
+        verify(find(host, "senderRow").activeFocus)
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(find(host, "delete").activeFocus)
+        keyClick(Qt.Key_Home)
+        verify(find(host, "reply").activeFocus)
+        keyClick(Qt.Key_Left)
+        verify(find(host, "reply").activeFocus)
+        keyClick(Qt.Key_Return)
+        tryCompare(host.commands, "calls", ["reply"])
+        // What it stands on stops working: Tab finds the next that does.
+        host.commands.available = ["forward"]
+        compare(find(host, "readingToolbar").stop, find(host, "forward"))
+    }
+
+    function test_more_menu() {
+        const host = make("html")
+        const more = find(host, "moreActions")
+        // The window opens the core's menu under the button.
+        const asked = createTemporaryObject(spyComponent, testCase, { target: host.pane, signalName: "moreRequested" })
+        mouseClick(more)
+        compare(asked.count, 1)
+        compare(asked.signalArguments[0][1], false)
+        more.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(asked.signalArguments[1][1], true)
+        const dates = createTemporaryObject(spyComponent, testCase, { target: host.pane, signalName: "datesRequested" })
+        host.commands.available = ["toggle-flag"]
+        mouseClick(find(host, "flag"), 10, 10, Qt.RightButton)
+        tryCompare(dates, "count", 1)
+    }
+
+    // --- Pictures ------------------------------------------------------------------------------------
+
+    function test_pictures() {
+        const host = make("html")
+        const bar = find(host, "picturesBar")
+        verify(bar.visible)
+        compare(find(host, "picturesText").text, "Pictures blocked to protect your privacy.")
+        compare(find(host, "picturesAlways").text, "Always for Shop")
+        compare(bar.height, 40)
+        verify(!bar.stacked)
+        mouseClick(find(host, "picturesOnce"))
+        compare(host.reading.calls, ["showPictures 0"])
+        verify(!bar.visible)
+    }
+
+    // A sender who may be somebody else is not offered "Always".
+    function test_pictures_only_this_once() {
+        const host = make("html")
+        host.reading.setProperty(0, "picturesFrom", "")
+        const bar = find(host, "picturesBar")
+        verify(!find(host, "picturesAlways").visible)
+        waitForRendering(host)
+        const once = find(host, "picturesOnce")
+        compare(once.mapToItem(bar, once.width, 0).x, bar.width - Theme.space4)
+        mouseClick(once)
+        compare(host.reading.calls, ["showPictures 0"])
+    }
+
+    function test_pictures_narrow_with_a_long_address() {
+        const host = make("html", { width: 420 })
+        host.reading.setProperty(0, "picturesFrom", "a.very.long.address.that.goes.on.and.on.and.on@mail.example.com")
+        const bar = find(host, "picturesBar")
+        tryCompare(bar, "stacked", true)
+        waitForRendering(host)
+        for (const name of ["picturesText", "picturesOnce", "picturesAlways"]) {
+            const item = find(host, name)
+            const at = item.mapToItem(bar, 0, 0)
+            verify(at.x >= 0 && at.x + item.width <= bar.width, name)
+            verify(at.y >= 0 && at.y + item.height <= bar.height, name)
+        }
+    }
+
+    // --- The invitation ------------------------------------------------------------------------------
+
+    function test_invitation() {
+        const host = make("invitation")
+        compare(find(host, "invitationTitle").text, "Q1 planning")
+        compare(find(host, "invitationWhen").text, "Thursday 17 December, 14:00–15:00 · Room 4 and online")
+        compare(find(host, "invitationAvailability").text, "You are free then")
+        verify(Qt.colorEqual(find(host, "availabilityIcon").color, Theme.positive))
+        verify(find(host, "invitationActions").visible)
+        verify(!find(host, "invitationOutcome").visible)
+        mouseClick(find(host, "maybeButton"))
+        waitForRendering(host)
+        compare(host.reading.calls, ["answerInvitation 0 tentative"])
+        verify(!find(host, "invitationActions").visible)
+        compare(find(host, "invitationOutcomeText").text, "You said maybe")
+        // Change brings the answers back; the answer it had is still the core's until another is given.
+        mouseClick(find(host, "changeAnswer"))
+        waitForRendering(host)
+        verify(find(host, "invitationActions").visible)
+        mouseClick(find(host, "declineButton"))
+        compare(host.reading.calls, ["answerInvitation 0 tentative", "answerInvitation 0 declined"])
+        compare(find(host, "invitationOutcomeText").text, "You declined")
+    }
+
+    function test_invitation_with_the_keyboard() {
+        const host = make("invitation")
+        find(host, "acceptButton").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(host.reading, "calls", ["answerInvitation 0 accepted"])
+        verify(find(host, "changeAnswer").activeFocus)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => find(host, "acceptButton").activeFocus)
+    }
+
+    function test_invitation_conflict_and_unknown() {
+        const host = make("invitation")
+        const invitation = host.reading.get(0).invitation
+        invitation.setProperty(0, "availability", "conflict")
+        invitation.setProperty(0, "availabilityText", "Conflicts with Platform stand-up")
+        verify(Qt.colorEqual(find(host, "availabilityIcon").color, Theme.warning))
+        verify(Qt.colorEqual(find(host, "invitationAvailability").color, Theme.textSoft))
+        invitation.setProperty(0, "availability", "")
+        invitation.setProperty(0, "availabilityText", "")
+        verify(!find(host, "invitationAvailability").visible)
+    }
+
+    function test_invitation_propose() {
+        const host = make("invitation")
+        const button = find(host, "proposeButton")
+        verify(button.visible)
+        verify(!button.enabled)
+        host.commands.available = ["propose-time"]
+        verify(button.enabled)
+        const asked = spy(host.pane, "proposeRequested")
+        mouseClick(button)
+        compare(asked.count, 1)
+        compare(asked.signalArguments[0][0], 0)
+        host.reading.get(0).invitation.setProperty(0, "canPropose", false)
+        verify(!button.visible)
+    }
+
+    function test_invitation_cancelled() {
+        const host = make("cancelled")
+        compare(find(host, "invitationOutcomeText").text, "This meeting was cancelled")
+        verify(!find(host, "invitationActions").visible)
+        verify(!find(host, "invitationAvailability").visible)
+        verify(!find(host, "changeAnswer").visible)
+        mouseClick(find(host, "removeFromCalendar"))
+        compare(host.reading.calls, ["removeFromCalendar 0"])
+        // It is not in the calendar any more.
+        host.reading.get(0).invitation.setProperty(0, "canRemove", false)
+        verify(!find(host, "removeFromCalendar").visible)
+        verify(find(host, "invitationOutcomeText").visible)
+    }
+
+    // One's own meeting: nothing to answer and nothing answered.
+    function test_invitation_without_answers() {
+        const host = make("invitation")
+        host.reading.get(0).invitation.setProperty(0, "canAnswer", false)
+        verify(!find(host, "invitationActions").visible)
+        verify(!find(host, "invitationOutcome").visible)
+    }
+
+    // --- Attachments ---------------------------------------------------------------------------------
+
+    function test_attachments() {
+        const host = make("attachments")
+        const cards = all(host, "attachmentCard")
+        compare(cards.length, 4)
+        compare(cards[0].width, 280)
+        // Two in a row are as high as the higher.
+        compare(cards[2].height, cards[3].height)
+        const button = index => find(cards[index], "attachmentAction")
+        mouseClick(cards[0], 40, cards[0].height / 2)
+        mouseClick(button(0))
+        compare(host.reading.calls, ["openAttachment 0 0", "saveAttachment 0 0"])
+        compare(button(0).Accessible.name, "Save notes-tuesday.pdf")
+        host.reading.calls = []
+
+        verify(find(cards[1], "attachmentProgress").visible)
+        verify(!find(cards[0], "attachmentProgress").visible)
+        const bar = find(cards[1], "attachmentProgress")
+        compare(find(bar, "progressFill").width, Math.round(bar.width * 0.34))
+        host.reading.get(0).attachments.setProperty(1, "progress", 7)
+        compare(find(bar, "progressFill").width, bar.width)
+
+        verify(Qt.colorEqual(find(cards[2], "attachmentNote").color, Theme.negative))
+        compare(button(2).text, "Try again")
+        mouseClick(button(2))
+        mouseClick(cards[2], 40, cards[2].height / 2)
+        compare(host.reading.calls, ["tryAttachmentAgain 0 2", "tryAttachmentAgain 0 2"])
+        host.reading.calls = []
+
+        // A program is never opened, whatever is pressed, and the keyboard goes to Save only.
+        mouseClick(cards[3], 40, cards[3].height / 2)
+        compare(host.reading.calls, [])
+        compare(cards[3].focusPolicy, Qt.NoFocus)
+        mouseClick(button(3))
+        compare(host.reading.calls, ["saveAttachment 0 3"])
+        mouseClick(find(host, "saveAll"))
+        compare(host.reading.calls[1], "saveAllAttachments 0")
+    }
+
+    // A file in the cloud opens in the browser: there is nothing to save.
+    function test_a_link_to_a_file() {
+        const host = make("none")
+        host.reading.show("Shared", [{ attachments: [host.reading.file("plan.docx", "Link to a file", "link", 0)] }])
+        waitForRendering(host)
+        const card = find(host, "attachmentCard")
+        verify(!find(card, "attachmentAction").visible)
+        card.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(host.reading, "calls", ["openAttachment 0 0"])
+        keyClick(Qt.Key_Tab)
+        verify(find(host, "bodyText").activeFocus || !card.activeFocus)
+    }
+
+    function test_save_all_needs_more_than_three() {
+        const host = make("attachments")
+        host.reading.get(0).attachments.remove(3)
+        verify(!find(host, "saveAll").visible)
+        host.reading.get(0).attachments.clear()
+        verify(!find(host, "attachments").visible)
+    }
+
+    // --- The body ------------------------------------------------------------------------------------
+
+    function test_loading() {
+        const host = make("loading")
+        verify(!shown(host, "bodyPlaceholder"))
+        tryVerify(() => shown(host, "bodyPlaceholder"), 1000)
+        const placeholder = find(host, "bodyPlaceholder")
+        const bars = placeholder.children.filter(child => child.height === 12)
+        compare(bars.map(bar => bar.width), [537, 496, 514, 350])
+        host.reading.setProperty(0, "bodyText", "Here")
+        host.reading.setProperty(0, "bodyState", "text")
+        verify(!shown(host, "bodyPlaceholder"))
+        compare(find(host, "bodyText").text, "Here")
+        // Waiting again starts without the bars again.
+        host.reading.setProperty(0, "bodyState", "loading")
+        verify(!shown(host, "bodyPlaceholder"))
+    }
+
+    function test_offline() {
+        const host = make("offline")
+        verify(shown(host, "bodyOffline"))
+        mouseClick(find(host, "bodyRetry"))
+        compare(host.reading.calls, ["tryAgain 0"])
+    }
+
+    function test_error() {
+        const host = make("error")
+        compare(find(host, "bodyErrorReason").text, "Microsoft didn't answer as expected. Trying again usually helps.")
+        verify(!find(host, "bodyDetails").visible)
+        mouseClick(find(host, "bodyDetailsButton"))
+        verify(find(host, "bodyDetails").visible)
+        waitForRendering(host)
+        verify(find(host, "bodyDetails").text.includes("HTTP 503"))
+        mouseClick(find(host, "copyBoxButton"))
+        mouseClick(find(host, "bodyRetry"))
+        compare(host.reading.calls, ["copyErrorDetails 0", "tryAgain 0"])
+        host.reading.setProperty(0, "errorDetails", "")
+        verify(!find(host, "bodyDetailsButton").visible)
+        verify(!find(host, "bodyDetails").visible)
+    }
+
+    function test_gone() {
+        const host = make("gone")
+        compare(find(host, "bodyGone").text, "This message was moved or deleted in another app.")
+    }
+
+    function test_html() {
+        const host = make("html")
+        const view = find(host, "htmlStandIn")
+        const paper = find(host, "bodyPaper")
+        compare(view.page, "page-1")
+        compare(view.paper, true)
+        verify(Qt.colorEqual(paper.color, "#ffffff"))
+        compare(paper.height, 120 + 40)
+        compare(view.width, paper.width - 48)
+        host.width = 860
+        compare(paper.width, 600)
+        view.most = 5000
+        view.pageHeight = 3000
+        compare(paper.height, 3040)
+        tryVerify(() => find(host, "readingScroller").contentHeight > 3040)
+        host.reading.zoom = 1.5
+        compare(view.zoom, 1.5)
+        view.linkPointed("https://example.com/")
+        view.linkActivated("https://example.com/")
+        compare(host.reading.calls, ["pointAtLink https://example.com/", "openLink 0 https://example.com/"])
+        // Without colours of its own it stands on the pane, as wide as it.
+        host.reading.setProperty(0, "paper", false)
+        compare(paper.width, 860 - 56)
+        compare(view.width, paper.width)
+        verify(Qt.colorEqual(paper.color, Theme.none))
+    }
+
+    // The engine takes a moment to start: the bars show, and no empty paper.
+    function test_a_page_that_is_not_drawn_yet() {
+        const host = make("html")
+        const reading = host.reading
+        reading.setProperty(0, "bodyState", "loading")
+        tryVerify(() => shown(host, "bodyPlaceholder"), 1000)
+        engineState = "loading"
+        reading.setProperty(0, "bodyState", "html")
+        // It has waited already: the bars stay.
+        verify(shown(host, "bodyPlaceholder"))
+        verify(shown(host, "bodyCover"))
+        const page = find(host, "htmlStandIn")
+        page.bodyState = "shown"
+        verify(!shown(host, "bodyPlaceholder"))
+        verify(!shown(host, "bodyCover"))
+        // The next page, with its pictures, takes the place of the one that is there.
+        page.bodyState = "loading"
+        verify(!shown(host, "bodyCover"))
+        // One that comes at once shows no bars, and one that cannot be shown says so.
+        reading.setProperty(0, "bodyState", "text")
+        reading.setProperty(0, "bodyState", "html")
+        verify(shown(host, "bodyCover"))
+        verify(!shown(host, "bodyPlaceholder"))
+        find(host, "htmlStandIn").bodyState = "failed"
+        verify(!shown(host, "bodyCover"))
+    }
+
+    function test_a_page_that_cannot_be_shown_is_not_on_paper() {
+        const host = make("html")
+        const paper = find(host, "bodyPaper")
+        verify(Qt.colorEqual(paper.color, "#ffffff"))
+        find(host, "htmlStandIn").bodyState = "failed"
+        verify(Qt.colorEqual(paper.color, Theme.none))
+        compare(paper.width, host.width - 56)
+    }
+
+    // A page higher than the window scrolls in its view: the keys read all of it, in order, as one.
+    function test_a_page_higher_than_the_window() {
+        const host = make("html")
+        const page = find(host, "htmlStandIn")
+        const view = find(host, "readingScroller")
+        page.pageHeight = 2500
+        tryVerify(() => view.contentHeight > 1000)
+        const top = page.mapToItem(view.contentItem, 0, 0).y
+        host.pane.focusReading(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(view.contentY, top)
+        compare(page.position, 0)
+        for (let presses = 0; page.position < 1500 && presses < 20; ++presses) {
+            keyClick(Qt.Key_Space)
+            compare(view.contentY, top)
+        }
+        compare(page.position, 1500)
+        keyClick(Qt.Key_Space)
+        verify(view.contentY > top)
+        // And back the same way.
+        keyClick(Qt.Key_End)
+        compare(view.contentY, view.contentHeight - view.height)
+        for (let presses = 0; page.position > 0 && presses < 20; ++presses) {
+            keyClick(Qt.Key_Space, Qt.ShiftModifier)
+            verify(page.position === 1500 || view.contentY === top + 1000 - view.height)
+        }
+        compare(page.position, 0)
+        keyClick(Qt.Key_End)
+        compare(page.position, 1500)
+        keyClick(Qt.Key_Home)
+        compare(page.position, 0)
+        compare(view.contentY, 0)
+    }
+
+    function test_plain_text() {
+        const host = make("plain")
+        const text = find(host, "bodyText")
+        compare(text.text, host.reading.notes)
+        verify(text.readOnly)
+        compare(text.font.pixelSize, 15)
+        host.width = 860
+        compare(text.width, 600)
+        host.reading.zoom = 2
+        compare(text.font.pixelSize, 30)
+        const last = BodyText.calls.length
+        tryVerify(() => BodyText.calls.length > last || BodyText.calls[last - 1].lineHeight === 48)
+        tryVerify(() => BodyText.calls[BodyText.calls.length - 1].lineHeight === 48)
+        // It is selected with the mouse and copied with the keyboard.
+        mouseDoubleClickSequence(text, 30, text.font.pixelSize / 2)
+        verify(text.selectedText.length > 0)
+        verify(text.activeFocus)
+    }
+
+    function test_quotes_and_links() {
+        const host = make("links")
+        const text = find(host, "bodyText")
+        const url = "https://example.com/plan"
+        const start = text.text.indexOf(url)
+        tryVerify(() => BodyText.calls.length > 0 && BodyText.calls[BodyText.calls.length - 1].links.length === 4)
+        const asked = BodyText.calls[BodyText.calls.length - 1]
+        compare(asked.links.slice(0, 2), [start, url.length])
+        compare(asked.quotes.length, 6)
+        compare([asked.quotes[1], asked.quotes[2], asked.quotes[5]], [30, 1, 2])
+        verify(Qt.colorEqual(asked.linkColour, Theme.link))
+        compare(asked.quoteIndent, 12)
+        // One bar for the first level, two for the second, each as high as its lines.
+        const bars = all(host, "quoteBar")
+        compare(bars.length, 3)
+        verify(bars[0].height > bars[1].height)
+        compare(bars[2].x, 12)
+
+        const middle = text.positionToRectangle(start + 10)
+        mouseMove(text, middle.x, middle.y + middle.height / 2)
+        compare(host.reading.calls, ["pointAtLink " + url])
+        mouseClick(text, middle.x, middle.y + middle.height / 2)
+        compare(host.reading.calls[1], "openLink 0 " + url)
+        mouseMove(text, 5, 5)
+        compare(host.reading.calls[2], "pointAtLink ")
+        // Beside the words is not on the link.
+        const end = text.positionToRectangle(text.text.length)
+        mouseClick(text, end.x + 100, end.y + end.height / 2)
+        compare(host.reading.calls.length, 3)
+    }
+
+    function test_links_with_the_keyboard() {
+        const host = make("links")
+        find(host, "senderRow").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Tab)
+        const link = host.Window.activeFocusItem
+        compare(link.objectName, "textLink")
+        compare(link.Accessible.role, Accessible.Link)
+        compare(link.Accessible.name, "https://example.com/plan")
+        compare(host.reading.calls, ["pointAtLink https://example.com/plan"])
+        keyClick(Qt.Key_Return)
+        compare(host.reading.calls[1], "openLink 0 https://example.com/plan")
+        keyClick(Qt.Key_Tab)
+        compare(host.reading.calls.slice(-1), ["pointAtLink https://example.org/room"])
+        // The message goes away while one is pointed at: the status bar is told.
+        host.reading.fill("none")
+        tryVerify(() => host.reading.calls.slice(-1)[0] === "pointAtLink ")
+    }
+
+    // --- Conversations -------------------------------------------------------------------------------
+
+    function test_conversation() {
+        const host = make("conversation")
+        compare(find(host, "conversationCount").text, "3 messages")
+        const messages = all(host, "readingMessage")
+        compare(messages.length, 3)
+        verify(find(messages[0], "senderRow").card)
+        compare(find(messages[0], "senderAvatar").width, 28)
+        verify(!findChild(messages[0], "foldedMessage"))
+        const folded = find(messages[1], "foldedMessage")
+        compare(folded.height, 50)
+        compare(find(folded, "foldedSender").text, "Mara Lindqvist")
+        compare(find(folded, "foldedTime").text, "08:47")
+        compare(folded.Accessible.name, "Mara Lindqvist. One more thing: the changelog still says 2.3 in the header. 08:47.")
+        mouseClick(folded)
+        compare(host.reading.calls, ["setOpen 1 true"])
+        verify(shown(messages[1], "senderRow"))
+        verify(!shown(messages[2], "senderRow"))
+        // Its own body, invitation and files belong to its own row.
+        host.reading.setProperty(1, "bodyState", "offline")
+        waitForRendering(host)
+        mouseClick(find(messages[1], "bodyRetry"))
+        compare(host.reading.calls[1], "tryAgain 1")
+    }
+
+    function test_conversation_with_the_keyboard() {
+        const host = make("conversation")
+        const messages = all(host, "readingMessage")
+        find(messages[1], "foldedMessage").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Right)
+        verify(find(messages[1], "senderRow").visualFocus)
+        keyClick(Qt.Key_Left)
+        compare(host.reading.calls, ["setOpen 1 true", "setOpen 1 false"])
+        verify(find(messages[1], "foldedMessage").visualFocus)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => shown(messages[1], "senderRow"))
+        verify(find(messages[1], "senderRow").visualFocus)
+    }
+
+    function test_a_long_conversation_builds_only_what_is_open() {
+        const host = make("none")
+        const many = []
+        for (let at = 0; at < 300; ++at)
+            many.push({ open: at === 0, sender: "Sender " + at })
+        const start = Date.now()
+        host.reading.show("Re: Long", many)
+        waitForRendering(host)
+        const took = Date.now() - start
+        console.info("300 messages in " + took + " ms")
+        // How long that is depends on the machine; what keeps it short is that a folded message is
+        // only its line, and only near the screen: here at most three screens of them, and the last.
+        const built = all(host, "foldedMessage").length
+        verify(built > 5 && built < 45, built + " lines")
+        compare(all(host, "readingMessage").length, 300)
+        compare(all(host, "senderRow").length, 1)
+        compare(all(host, "bodyText").length, 1)
+        // Each has its place already.
+        const scroller = find(host, "readingScroller")
+        verify(scroller.contentHeight > 299 * 50)
+
+        // Wherever it is scrolled to, what is seen is there.
+        function visibleLines() {
+            for (const message of all(host, "readingMessage").slice(1)) {
+                const top = message.mapToItem(scroller, 0, 0).y
+                if (top + message.height > 0 && top < scroller.height)
+                    verify(findChild(message, "foldedMessage"), "row " + message.index)
+            }
+        }
+        for (const place of [0.31, 0.77, 0.5, 1]) {
+            scroller.contentY = place * scroller.end
+            visibleLines()
+        }
+        // Tab goes on from line to line, however many were never built.
+        const messages = all(host, "readingMessage")
+        scroller.contentY = 0
+        find(messages[1], "foldedMessage").forceActiveFocus(Qt.TabFocusReason)
+        for (let row = 2; row < 60; ++row) {
+            keyClick(Qt.Key_Tab)
+            verify(findChild(messages[row], "foldedMessage")?.activeFocus, "row " + row)
+        }
+        // A row the core asks for comes on screen.
+        host.reading.revealRequested(200)
+        verify(findChild(messages[200], "foldedMessage"))
+        // Shift+Tab from behind the pane finds the last one.
+        find(messages[299], "foldedMessage")
+    }
+
+    // From ten messages on a line stands for the ones in the middle.
+    function test_folded_messages_come_in_the_place_of_their_line() {
+        const host = make("none")
+        const words = "Show 2 more messages, 24 November to 13 December"
+        host.reading.answersMore = false
+        host.reading.show("Re: Long", [{}, { moreText: words, open: false }, { open: false, sender: "First" }])
+        host.reading.countText = "34 messages · 2 unread · Jonas, Mara, Priya and 5 more"
+        waitForRendering(host)
+        const messages = all(host, "readingMessage")
+        const line = find(messages[1], "moreMessages")
+        compare(line.text, words)
+        verify(!findChild(messages[1], "foldedMessage"))
+        verify(!find(messages[1], "messageCard").visible)
+        compare(messages[1].height, line.height)
+        verify(!find(host, "conversationMissing").visible)
+        host.reading.missingText = "12 of them aren't on this computer yet. They load when you're back online."
+        verify(find(host, "conversationMissing").visible)
+
+        mouseClick(line)
+        compare(host.reading.calls, ["showMore 1"])
+        line.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        compare(host.reading.calls, ["showMore 1", "showMore 1"])
+        // The core answers later, with other rows in the place of the line: the keyboard goes on there.
+        host.reading.remove(1)
+        host.reading.insert(1, host.reading.message({ open: false, sender: "Older" }))
+        host.reading.insert(1, host.reading.message({ open: false, sender: "Newer" }))
+        const newer = () => all(host, "readingMessage").find((message) => message.sender === "Newer")
+        tryVerify(() => findChild(newer(), "foldedMessage")?.activeFocus ?? false)
+    }
+
+    // A message that comes above what is being read does not move it.
+    function test_new_mail_keeps_the_place() {
+        const host = make("none")
+        const many = []
+        for (let at = 0; at < 40; ++at)
+            many.push({ open: at === 0, sender: "Sender " + at })
+        host.reading.show("Re: Long", many)
+        waitForRendering(host)
+        const scroller = find(host, "readingScroller")
+        scroller.contentY = 900
+        waitForRendering(host)
+        const message = all(host, "readingMessage")[20]
+        const at = message.mapToItem(scroller, 0, 0).y
+        host.reading.insert(0, host.reading.message({ sender: "New", open: false }))
+        tryVerify(() => scroller.contentY > 900)
+        fuzzyCompare(message.mapToItem(scroller, 0, 0).y, at, 1)
+        host.reading.remove(0, 1)
+        tryVerify(() => scroller.contentY < 901)
+        fuzzyCompare(message.mapToItem(scroller, 0, 0).y, at, 1)
+        // At the top the new one shows.
+        scroller.contentY = 0
+        host.reading.insert(0, host.reading.message({ sender: "New", open: false }))
+        waitForRendering(host)
+        compare(scroller.contentY, 0)
+    }
+
+    // --- Focus, keys and scrolling -------------------------------------------------------------------
+
+    function test_tab_order() {
+        const host = make("invitation")
+        host.commands.available = ["reply", "propose-time"]
+        compare(walk(host, 20), ["reply", "senderRow", "acceptButton", "maybeButton", "declineButton", "proposeButton",
+                                 "picturesOnce", "picturesAlways", "attachmentCard", "attachmentAction"])
+    }
+
+    function test_every_stop_says_what_it_is_data() {
+        return ["error", "html", "attachments", "conversation", "invitation", "answered", "cancelled", "links"]
+            .map(kind => ({ tag: kind }))
+    }
+
+    function test_every_stop_says_what_it_is(data) {
+        const host = make(data.tag)
+        host.commands.available = laterCommands
+        host.before.forceActiveFocus(Qt.TabFocusReason)
+        let stops = 0
+        for (; stops < 40; ++stops) {
+            keyClick(Qt.Key_Tab)
+            const item = host.Window.activeFocusItem
+            if (item === host.before)
+                break
+            verify(item.Accessible.name.length > 0, item.objectName + " has a name")
+            verify(item.Accessible.role !== Accessible.NoRole, item.objectName + " has a role")
+            verify(item.Accessible.focusable, item.objectName + " is focusable")
+        }
+        verify(stops > 1 && stops < 40)
+    }
+
+    function test_reduced_motion() {
+        Session.reduceMotion = true
+        const host = make("plain")
+        host.reading.setProperty(0, "bodyText", "A line\n".repeat(200))
+        const view = find(host, "readingScroller")
+        tryVerify(() => view.contentHeight > 2000)
+        host.pane.focusReading(Qt.TabFocusReason)
+        keyClick(Qt.Key_PageDown)
+        // At once, without a frame between.
+        compare(view.contentY, view.height - 48)
+    }
+
+    function test_enter_from_the_list_then_tab() {
+        const host = make("invitation")
+        host.commands.available = ["reply"]
+        host.pane.focusReading(Qt.TabFocusReason)
+        verify(find(host, "readingScroller").activeFocus)
+        verify(find(host, "readingFocus").visible)
+        keyClick(Qt.Key_Tab)
+        verify(find(host, "senderRow").activeFocus)
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(find(host, "reply").activeFocus)
+        // The text that was clicked is no stop either: Tab goes on after it.
+        const scroller = find(host, "readingScroller")
+        scroller.contentY = scroller.contentHeight - scroller.height
+        waitForRendering(host)
+        mouseClick(find(host, "bodyText"), 10, 10)
+        verify(find(host, "bodyText").activeFocus)
+        keyClick(Qt.Key_Backtab, Qt.ShiftModifier)
+        verify(find(host, "attachmentAction").activeFocus)
+        mouseClick(find(host, "bodyText"), 10, 10)
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(find(host, "attachmentAction").activeFocus)
+        host.pane.focusReading(Qt.MouseFocusReason)
+        verify(!find(host, "readingFocus").visible)
+    }
+
+    function test_scrolling() {
+        const host = make("plain")
+        host.reading.setProperty(0, "bodyText", "A line\n".repeat(200))
+        const view = find(host, "readingScroller")
+        tryVerify(() => view.contentHeight > 2000)
+        host.pane.focusReading(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        compare(view.contentY, 48)
+        keyClick(Qt.Key_Up)
+        compare(view.contentY, 0)
+        keyClick(Qt.Key_Space)
+        compare(view.contentY, view.height - 48)
+        keyClick(Qt.Key_Space, Qt.ShiftModifier)
+        compare(view.contentY, 0)
+        keyClick(Qt.Key_PageDown)
+        verify(view.contentY > 0)
+        keyClick(Qt.Key_End)
+        compare(view.contentY, view.contentHeight - view.height)
+        verify(!host.pane.pageBy(1))
+        verify(host.pane.pageBy(-1))
+        keyClick(Qt.Key_Home)
+        compare(view.contentY, 0)
+        // Keys with Ctrl or Alt are the window's.
+        keyClick(Qt.Key_End, Qt.ControlModifier)
+        compare(view.contentY, 0)
+        // Another message starts at its top, and a shorter one leaves nothing scrolled away.
+        keyClick(Qt.Key_End)
+        host.reading.fill("plain")
+        compare(view.contentY, 0)
+    }
+
+    function test_what_has_the_focus_is_on_screen() {
+        const host = make("conversation", { height: 260 })
+        const view = find(host, "readingScroller")
+        const last = all(host, "foldedMessage")[1]
+        last.forceActiveFocus(Qt.TabFocusReason)
+        const y = last.mapToItem(view, 0, 0).y
+        verify(y >= 0 && y + last.height <= view.height)
+        host.reading.revealRequested(-1)
+        compare(view.contentY, 0)
+        host.reading.revealRequested(2)
+        verify(view.contentY > 0)
+        host.reading.revealRequested(99)
+    }
+
+    function test_escape_leaves() {
+        const host = make("plain")
+        const left = spy(host.pane, "leaveRequested")
+        find(host, "senderRow").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Escape)
+        compare(left.count, 1)
+    }
+
+    function test_the_slots_of_later_milestones() {
+        const host = make("plain")
+        const slot = find(host, "replySlot")
+        verify(!slot.visible)
+        const sender = find(host, "readingMessage").y
+        host.pane.replySlot = replyComponent
+        host.pane.menuSlot = menuComponent
+        verify(find(host, "menuStandIn"))
+        tryCompare(slot, "height", 150)
+        compare(find(host, "replyStandIn").width, 640 - 56)
+        tryCompare(find(host, "readingMessage"), "y", sender + 150 + 14)
+        // While it has the keyboard, the pane's keys are its own.
+        const left = spy(host.pane, "leaveRequested")
+        find(host, "replyField").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Escape)
+        compare(left.count, 0)
+        host.pane.replySlot = null
+        tryCompare(find(host, "readingMessage"), "y", sender)
+        compare(host.pane.toolbar.buttonOf("move"), find(host, "move"))
+        compare(host.pane.toolbar.buttonOf("nothing"), null)
+        host.width = 420
+        compare(host.pane.toolbar.buttonOf("reply"), find(host, "replyIcon"))
+    }
+
+    // Nothing in the pane moves or fades by itself, so reduced motion has nothing to change but the
+    // controls' own fades.
+    function test_large_text_and_long_words_stay_inside_data() {
+        const rows = []
+        for (const kind of ["error", "html", "attachments", "conversation", "invitation", "answered", "cancelled", "mismatch"])
+            rows.push({ tag: kind, kind: kind })
+        return rows
+    }
+
+    function test_large_text_and_long_words_stay_inside(data) {
+        Session.textScale = 1.5
+        const host = make(data.kind, { width: 420 })
+        mouseClick(find(host, "senderRow"))
+        const content = find(host, "readingSubject").parent
+        function check(item) {
+            if (!item.visible || item.objectName === "stateOverlay" || item.objectName === "focusRing" || item.clip)
+                return
+            const x = item.mapToItem(content, 0, 0).x
+            // Text buttons and overlays reach out by their padding.
+            verify(x >= -Theme.space12 && x + item.width <= content.width + Theme.space12,
+                   (item.objectName || item) + " " + x + " " + item.width)
+            for (const child of item.children)
+                check(child)
+        }
+        check(content)
+    }
+}

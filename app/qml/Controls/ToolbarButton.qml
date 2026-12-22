@@ -1,0 +1,80 @@
+import QtQuick
+import QtQuick.Templates as T
+import MyMail
+
+// A flat button of a toolbar or a bar (DESIGN §3.1, the boards' `tb`): 32 tall, padding 0 10, a
+// 16 px icon (when it has one) and 13/500 `textSoft` words, `text` under the pointer. A click acts
+// without taking the focus (§4.3).
+T.Button {
+    id: control
+
+    property string iconName
+    property string shortcut
+
+    readonly property color inkColor: !enabled ? Theme.faint
+                                    : hovered || down || visualFocus ? Theme.text : Theme.textSoft
+
+    implicitWidth: implicitContentWidth + leftPadding + rightPadding
+    implicitHeight: Theme.control
+    leftPadding: Theme.space10
+    rightPadding: Theme.space10
+    topPadding: 0
+    bottomPadding: 0
+    spacing: Theme.space6
+    focusPolicy: Qt.TabFocus
+    hoverEnabled: enabled
+    font.family: Theme.fontFamily
+    font.pixelSize: Theme.textMd
+    font.weight: Theme.weightMedium
+
+    contentItem: Item {
+        implicitWidth: label.x + label.implicitWidth
+        implicitHeight: label.implicitHeight
+
+        Icon {
+            id: icon
+
+            objectName: "icon"
+            anchors.verticalCenter: parent.verticalCenter
+            glyph: control.iconName
+            color: control.inkColor
+        }
+
+        Text {
+            id: label
+
+            x: icon.visible ? icon.width + control.spacing : 0
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, parent.width - x)
+            text: control.text
+            textFormat: Text.PlainText
+            font: control.font
+            color: control.inkColor
+            elide: Text.ElideRight
+        }
+    }
+
+    background: Rectangle {
+        radius: Theme.radiusControl
+        color: !control.enabled ? Theme.none
+             : control.down ? Theme.press : control.hovered ? Theme.hover : Theme.none
+
+        Behavior on color {
+            ColorAnimation { duration: Theme.durationFast }
+        }
+
+        FocusRing {
+            shown: control.visualFocus
+            targetRadius: Theme.radiusControl
+        }
+    }
+
+    Keys.onReturnPressed: (event) => { control.animateClick(); event.accepted = true }
+    Keys.onEnterPressed: (event) => { control.animateClick(); event.accepted = true }
+
+    Accessible.role: Accessible.Button
+    Accessible.name: text
+    Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
+    Accessible.focusable: true
+    Accessible.onPressAction: control.click()
+}

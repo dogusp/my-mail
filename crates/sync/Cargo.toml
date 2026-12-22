@@ -35,6 +35,8 @@ my-mail-graph = { workspace = true, features = ["test-endpoints"] }
 proptest.workspace = true
 # The live tests create and delete their own messages.
 reqwest = { workspace = true, features = ["rustls"] }
+# The history test lets time pass for what the store has put off.
+rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

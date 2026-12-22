@@ -15,7 +15,8 @@
 //!
 //! **Order.** The requests of one batch run side by side. Two that concern the same thing (their
 //! [`Part::lane`]) are never in one batch; the later one goes after the earlier one is done, and not
-//! at all when that failed.
+//! at all when that failed. [`GraphClient::in_turn`] is the other kind of batch: a few requests that
+//! Graph itself runs one after the other, each only if the one before was done.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
@@ -24,6 +25,7 @@ use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use tokio::sync::SemaphorePermit;
+use tokio::time::Instant;
 
 use crate::challenge;
 use crate::client::{Call, GraphClient, Repeat};
@@ -32,7 +34,7 @@ use crate::retry;
 use crate::tokens::AccessTokens;
 
 /// The most requests in one batch.
-const MAX_PARTS: usize = 20;
+pub(crate) const MAX_PARTS: usize = 20;
 /// The most requests of one batch Microsoft Graph runs at a time.
 const PARALLEL_PARTS: usize = 4;
 
@@ -146,8 +148,7 @@ impl<T: AccessTokens> GraphClient<T> {
             }) if !run.refreshed => {
                 tracing::debug!(%error, "Microsoft Graph refused the token inside a batch");
                 run.refreshed = true;
-                let token = self.inner.tokens.access_token().await?;
-                self.inner.tokens.reject(&token).await;
+                self.replace_token().await?;
             }
             Some(error) => return Err(error),
             None => {}
@@ -156,6 +157,65 @@ impl<T: AccessTokens> GraphClient<T> {
             tokio::time::sleep(wait).await;
         }
         Ok(())
+    }
+
+    /// The token was refused inside a batch: the next request takes a new one.
+    async fn replace_token(&self) -> Result<(), GraphError> {
+        let token = self.inner.tokens.access_token().await?;
+        self.inner.tokens.reject(&token).await;
+        Ok(())
+    }
+
+    /// Sends `parts` (all of them [`Repeat::Checked`], twenty at most) as one batch in which each
+    /// request runs after the one before it, and only if that was done. Sent once, and not after `latest`.
+    ///
+    /// The error is that of the first request that was not done, and then the last one was not done
+    /// either, unless the error says that the answer was lost.
+    pub(crate) async fn in_turn(
+        &self,
+        parts: &[Part<'_>],
+        latest: Instant,
+    ) -> Result<(), GraphError> {
+        // Graph runs one of them at a time, so it counts as one.
+        let call = Call::post(self.inner.config.endpoint.batch(), Repeat::Checked)
+            .json(&request_in_turn(parts))
+            .not_after(latest);
+        let body = self.call(&call).await?;
+        let mut answers = parse_answer(&body.bytes)
+            .map_err(|problem| crate::client::unexpected(body.status, problem))?;
+        let last = parts.len().saturating_sub(1);
+        if answers
+            .get(&last)
+            .is_some_and(|answer| answer.status.is_success())
+        {
+            return Ok(());
+        }
+        for (index, part) in parts.iter().enumerate() {
+            let Some(answer) = answers.remove(&index) else {
+                return Err(no_answer(part.repeat));
+            };
+            match self.judge(answer, part, 0) {
+                Verdict::Outcome(PartOutcome::Failed(error)) | Verdict::Stop(error) => {
+                    return Err(error);
+                }
+                Verdict::Outcome(_) => {}
+                Verdict::Unauthorized {
+                    error,
+                    claims: None,
+                } => {
+                    tracing::debug!(%error, "Microsoft Graph refused the token inside a batch");
+                    self.replace_token().await?;
+                    return Err(GraphError::CheckAgain);
+                }
+                Verdict::Unauthorized { error, claims } => {
+                    return Err(GraphError::Unauthorized { error, claims });
+                }
+                // Not of a request that is sent once.
+                Verdict::Again(_) => return Err(GraphError::CheckAgain),
+            }
+        }
+        // Every request was done but, as the first look at its answer said, the last: not both.
+        Err(no_answer(Repeat::Checked))
     }
 
     /// How many requests the next batch may hold, and, while no download runs, the hold that keeps
@@ -207,7 +267,8 @@ impl<T: AccessTokens> GraphClient<T> {
         if in_doubt {
             return Verdict::Outcome(PartOutcome::Failed(GraphError::unknown(error)));
         }
-        if attempts >= policy.max_retries || wait > policy.max_delay {
+        let last = part.repeat == Repeat::Checked || attempts >= policy.max_retries;
+        if last || wait > policy.max_delay {
             // A mailbox that is held back is held back for the rest too; a server that fails one
             // request may do the others.
             return if throttled || asked.is_some() {
@@ -289,7 +350,7 @@ impl Run<'_> {
     fn repeat(&self, sent: &[usize]) -> Repeat {
         if sent
             .iter()
-            .any(|&index| self.parts[index].repeat == Repeat::Never)
+            .any(|&index| self.parts[index].repeat != Repeat::Harmless)
         {
             Repeat::Never
         } else {
@@ -301,22 +362,7 @@ impl Run<'_> {
     fn request(&self, sent: &[usize]) -> Value {
         let requests: Vec<Value> = sent
             .iter()
-            .map(|&index| {
-                let part = &self.parts[index];
-                let mut headers = json!({ "Prefer": part.prefer });
-                let mut request = json!({
-                    "id": index.to_string(),
-                    "method": part.method,
-                    "url": part.url,
-                });
-                if let Some(body) = &part.body {
-                    // "When the body is supplied, a Content-Type header must be included."
-                    headers["Content-Type"] = json!("application/json");
-                    request["body"] = body.clone();
-                }
-                request["headers"] = headers;
-                request
-            })
+            .map(|&index| request(index, &self.parts[index]))
             .collect();
         json!({ "requests": requests })
     }
@@ -337,12 +383,45 @@ impl Run<'_> {
     }
 }
 
+/// One request in the JSON of a batch, under its number.
+fn request(index: usize, part: &Part<'_>) -> Value {
+    let mut headers = json!({ "Prefer": part.prefer });
+    let mut request = json!({
+        "id": index.to_string(),
+        "method": part.method,
+        "url": part.url,
+    });
+    if let Some(body) = &part.body {
+        // "When the body is supplied, a Content-Type header must be included."
+        headers["Content-Type"] = json!("application/json");
+        request["body"] = body.clone();
+    }
+    request["headers"] = headers;
+    request
+}
+
+/// The JSON of a batch in which each request depends on the one before it.
+fn request_in_turn(parts: &[Part<'_>]) -> Value {
+    let requests: Vec<Value> = parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let mut request = request(index, part);
+            if let Some(before) = index.checked_sub(1) {
+                request["dependsOn"] = json!([before.to_string()]);
+            }
+            request
+        })
+        .collect();
+    json!({ "requests": requests })
+}
+
 /// The error of a request the answer leaves out.
 fn no_answer(repeat: Repeat) -> GraphError {
     let error = crate::client::unexpected(200, "the batch answer leaves out a request");
     match repeat {
         Repeat::Never => GraphError::unknown(error),
-        Repeat::Harmless => error,
+        Repeat::Harmless | Repeat::Checked => error,
     }
 }
 

@@ -67,6 +67,10 @@ async fn a_message_is_held_for_undo_and_then_sent() {
 #[tokio::test]
 async fn quitting_sends_what_is_held() {
     let mut bench = Bench::new().await;
+    // It ends as soon as nothing is under way; how long that may take is not what this is about.
+    bench.stop().await;
+    bench.config.quit_patience = Duration::from_secs(15);
+    bench.start();
     with_undo(&bench);
     let compose = bench.written("bye").await;
     bench.attach(compose, "a.txt", b"aaa");
@@ -88,6 +92,7 @@ async fn quitting_keeps_what_is_open_and_does_not_wait_for_ever() {
     bench.write(compose, "half a sentence");
     bench.graph.fail("PATCH", Fault::Silent);
     bench.stop().await;
+    bench.graph.forgive();
     let rows = bench.store.drafts().await.unwrap();
     let (_, body) = bench.store.whole_draft(rows[0].id).await.unwrap().unwrap();
     assert!(body.contains("half a sentence"));
@@ -97,7 +102,7 @@ async fn quitting_keeps_what_is_open_and_does_not_wait_for_ever() {
     bench.saved(compose).await;
     bench.graph.fail("/send", Fault::DoneAndSilent);
     bench.sends(compose).await;
-    bench.graph.struck().await;
+    bench.graph.struck("/send").await;
     bench.stop().await;
     assert_eq!(bench.store.drafts().await.unwrap().len(), 2);
     bench.start();
@@ -125,7 +130,7 @@ async fn the_time_to_undo_begins_when_the_files_are_there() {
         .await;
     assert!(!message.needs_you());
     // Killed: the file goes on at the next start, and nothing is held any more.
-    bench.graph.struck().await;
+    bench.graph.struck("PUT").await;
     bench.kill().await;
     bench.start();
     bench
@@ -460,7 +465,7 @@ async fn send_again_counts_while_the_text_is_still_on_its_way() {
     bench
         .outbox(|state| matches!(state, OutboxState::Failed { .. }))
         .await;
-    bench.graph.struck().await;
+    bench.graph.struck("PATCH").await;
     bench.send(WritingCommand::SendAgain { draft });
     bench
         .outbox(|state| !matches!(state, OutboxState::Failed { .. }))
@@ -476,4 +481,102 @@ async fn send_again_counts_while_the_text_is_still_on_its_way() {
     assert_eq!((sent.len(), sent[0].files.len()), (1, 1));
     assert!(sent[0].html.contains("second"));
     bench.stop().await;
+}
+
+/// Puts a message in the outbox while there is no connection, and ends the hub.
+async fn queued_and_stopped(bench: &mut Bench) -> DraftId {
+    bench.network.send_replace(Connectivity::Offline);
+    let compose = bench.written("cut off").await;
+    let draft = bench.sends(compose).await;
+    bench.outbox(|state| *state == OutboxState::Offline).await;
+    bench.stop().await;
+    bench.network.send_replace(Connectivity::Online);
+    draft
+}
+
+/// Writes into the store that an attempt began, as it is when my-mail ends right after that.
+async fn attempt_was_stored(bench: &Bench, draft: DraftId) {
+    let row = bench.store.draft(draft).await.unwrap().unwrap();
+    let mut outbox = row.outbox.unwrap();
+    outbox.state = "sending:1".to_owned();
+    outbox.attempts = 1;
+    outbox.uploads_pending = false;
+    assert!(bench.store.write_outbox(draft, outbox).await.unwrap());
+}
+
+#[tokio::test]
+async fn stopped_before_the_attempt_was_stored_it_is_sent_at_the_next_start() {
+    let mut bench = Bench::new().await;
+    queued_and_stopped(&mut bench).await;
+    assert_eq!(bench.graph.count("/send"), 0);
+    // The first request to send it is made now, and is cut off in its turn.
+    bench.graph.fail("/send", Fault::DoneAndSilent);
+    bench.start();
+    bench.graph.struck("/send").await;
+    bench.kill().await;
+    bench.start();
+    bench
+        .until("it is found to be sent", async || {
+            bench.store.drafts().await.unwrap().is_empty()
+        })
+        .await;
+    assert_eq!(
+        (bench.graph.count("/send"), bench.graph.sent().len()),
+        (1, 1)
+    );
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn stopped_after_the_attempt_was_stored_it_is_looked_for_and_not_sent() {
+    let mut bench = Bench::new().await;
+    // Its draft is on the server, and the request to send it never left.
+    let compose = bench.written("cut off").await;
+    bench.saved(compose).await;
+    bench.network.send_replace(Connectivity::Offline);
+    let draft = bench.sends(compose).await;
+    bench.stop().await;
+    attempt_was_stored(&bench, draft).await;
+    bench.network.send_replace(Connectivity::Online);
+    let before = bench.graph.asked().len();
+    bench.start();
+    bench
+        .notice(|notice| matches!(notice, Notice::Unsure { .. }))
+        .await;
+    let asked = bench.graph.asked().split_off(before);
+    assert!(
+        asked.iter().any(|line| line.starts_with("GET")),
+        "{asked:?}"
+    );
+    assert_eq!(bench.graph.count("/send"), 0);
+    // It was under way all the time and arrives after everybody looked: the next look finds it.
+    bench.graph.elsewhere(|mails| {
+        for mail in mails.values_mut() {
+            mail.is_draft = false;
+        }
+    });
+    bench.send(WritingCommand::Look { draft });
+    bench
+        .notice(|notice| *notice == Notice::Sent { draft })
+        .await;
+    assert_eq!(bench.graph.count("/send"), 0);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_be_read_at_the_start_is_read_again() {
+    for (table, column) in [("accounts", "position"), ("drafts", "changed_at")] {
+        let mut bench = Bench::new().await;
+        let draft = queued_and_stopped(&mut bench).await;
+        bench.rename(table, column, "elsewhere");
+        bench.start();
+        // More than one reading fails.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(bench.graph.count("/send"), 0, "{table}");
+        bench.rename(table, "elsewhere", column);
+        bench
+            .notice(|notice| *notice == Notice::Sent { draft })
+            .await;
+        bench.stop().await;
+    }
 }
