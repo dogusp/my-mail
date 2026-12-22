@@ -12,6 +12,8 @@ use crate::accounts::AccountSummary;
 use crate::accounts::manager::Input;
 use crate::command::Message;
 use crate::event::EventSink;
+use crate::mail;
+use crate::settings::Keeper;
 use crate::status::StatusCell;
 use crate::{Command, Event, Phase};
 
@@ -52,6 +54,8 @@ pub(crate) struct AccountsLink {
     pub(crate) initial: Vec<AccountSummary>,
     /// The account manager, until it is started.
     pub(crate) run: Option<Work>,
+    /// Where mail commands go, when mail is read.
+    pub(crate) mail: Option<mpsc::UnboundedSender<mail::Input>>,
 }
 
 /// The core's real behaviour.
@@ -59,12 +63,14 @@ pub(crate) struct AccountsLink {
 pub(crate) struct MailCore {
     status: StatusCell,
     accounts: Option<AccountsLink>,
+    settings: Keeper,
 }
 
 impl std::fmt::Debug for MailCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MailCore")
             .field("status", &self.status.get())
+            .field("settings", &self.settings)
             .field("accounts", &self.accounts.is_some())
             .finish()
     }
@@ -77,7 +83,14 @@ impl MailCore {
         Self {
             status,
             accounts: Some(accounts),
+            settings: Keeper::default(),
         }
+    }
+
+    /// The same, with these settings.
+    pub(crate) fn with_settings(mut self, settings: Keeper) -> Self {
+        self.settings = settings;
+        self
     }
 }
 
@@ -101,6 +114,22 @@ impl Handler for MailCore {
             Command::QueryAccounts if self.accounts.is_none() => {
                 events.emit(Event::Accounts(Vec::new()));
             }
+            Command::QuerySettings => events.emit(Event::Settings(self.settings.current())),
+            Command::ChangeSetting(change) => {
+                if let Some(settings) = self.settings.change(change) {
+                    events.emit(Event::Settings(settings));
+                }
+            }
+            Command::Mail(command) => {
+                match self.accounts.as_ref().and_then(|link| link.mail.as_ref()) {
+                    Some(hub) => {
+                        if hub.send(mail::Input::Command(command)).is_err() {
+                            tracing::error!("the mail hub has stopped; the command is dropped");
+                        }
+                    }
+                    None => mail::answer_without_mail(&command, events),
+                }
+            }
             command => match &self.accounts {
                 Some(accounts) => {
                     if accounts.inputs.send(Input::Command(command)).is_err() {
@@ -116,14 +145,33 @@ impl Handler for MailCore {
     }
 
     fn shutdown(&mut self) -> Option<Work> {
-        let accounts = self.accounts.as_ref()?;
-        let (reply, done) = oneshot::channel();
-        if accounts.inputs.send(Input::Shutdown(reply)).is_err() {
-            return None;
-        }
+        let settings = self.settings.stop();
+        let Some(accounts) = &self.accounts else {
+            return settings;
+        };
+        let (mail, inputs) = (accounts.mail.clone(), accounts.inputs.clone());
+        let accounts = async move {
+            // The sync engines first: the manager closes the database they write to. An error
+            // anywhere here means that part is gone already; either way it has stopped.
+            if let Some(mail) = mail {
+                let (reply, done) = oneshot::channel();
+                if mail.send(mail::Input::Shutdown(reply)).is_ok() {
+                    let _ = done.await;
+                }
+            }
+            let (reply, done) = oneshot::channel();
+            if inputs.send(Input::Shutdown(reply)).is_ok() {
+                let _ = done.await;
+            }
+        };
         Some(Box::pin(async move {
-            // An error means the manager is gone already; either way it has stopped.
-            let _ = done.await;
+            // Side by side: neither waits for the other's disk.
+            match settings {
+                Some(settings) => {
+                    tokio::join!(settings, accounts);
+                }
+                None => accounts.await,
+            }
         }))
     }
 
@@ -220,7 +268,11 @@ mod tests {
 
     use super::*;
     use crate::command::CommandSender;
-    use crate::{CoreError, Events, Status};
+    use crate::{
+        ConversationAnswer, ConversationKey, CoreError, Events, FolderId, ListClosed, ListId,
+        ListScope, ListView, MailCommand, MailEvent, PaneRow, Status, WindowAnswer, WindowProblem,
+        WindowStart,
+    };
 
     /// What a handler was asked to do, in order.
     #[derive(Clone, Default)]
@@ -395,6 +447,7 @@ mod tests {
             inputs,
             initial: Vec::new(),
             run: Some(Box::pin(async {})),
+            mail: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         assert!(core.background().is_some());
@@ -436,6 +489,7 @@ mod tests {
             inputs,
             initial: Vec::new(),
             run: None,
+            mail: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -444,7 +498,123 @@ mod tests {
             core.handle(Command::CancelSignIn, &EventSink::new(event_tx))
                 .is_none()
         );
-        assert!(core.shutdown().is_none());
+        block_on(core.shutdown().unwrap());
+    }
+
+    #[test]
+    fn mail_commands_go_to_the_hub_which_stops_before_the_manager() {
+        let (inputs, mut manager) = mpsc::unbounded_channel();
+        let (mail, mut hub) = mpsc::unbounded_channel();
+        let link = AccountsLink {
+            inputs,
+            initial: Vec::new(),
+            run: None,
+            mail: Some(mail),
+        };
+        let mut core = MailCore::with_accounts(StatusCell::default(), link);
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let events = EventSink::new(event_tx);
+        assert!(
+            core.handle(Command::Mail(MailCommand::Refresh), &events)
+                .is_none()
+        );
+        let stop = core.shutdown().unwrap();
+        block_on(async {
+            let stopping = tokio::spawn(stop);
+            assert!(matches!(
+                hub.recv().await,
+                Some(mail::Input::Command(MailCommand::Refresh))
+            ));
+            let Some(mail::Input::Shutdown(reply)) = hub.recv().await else {
+                panic!("the hub is told to stop");
+            };
+            tokio::task::yield_now().await;
+            assert!(manager.is_empty(), "the manager waits for the hub");
+            reply.send(()).unwrap();
+            let Some(Input::Shutdown(reply)) = manager.recv().await else {
+                panic!("the manager is told to stop");
+            };
+            reply.send(()).unwrap();
+            stopping.await.unwrap();
+            // A hub that is gone does not hold anything up.
+            drop(hub);
+            drop(manager);
+            assert!(
+                core.handle(Command::Mail(MailCommand::Refresh), &events)
+                    .is_none()
+            );
+            core.shutdown().unwrap().await;
+        });
+    }
+
+    #[test]
+    fn a_core_without_mail_answers_what_waits_for_an_answer() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let events = EventSink::new(tx);
+        let mut core = MailCore::default();
+        let list = ListId(4);
+        let conversation = ConversationKey {
+            folder: FolderId::from_raw(1).unwrap(),
+            conversation: "talk".parse().unwrap(),
+        };
+        for command in [
+            MailCommand::Query,
+            MailCommand::Refresh,
+            MailCommand::CloseList { list },
+            MailCommand::OpenList {
+                list,
+                view: ListView::new(ListScope::AllInboxes),
+            },
+            MailCommand::RequestWindow {
+                list,
+                request: 9,
+                start: WindowStart::Offset(0),
+                limit: 10,
+            },
+            MailCommand::RequestConversation {
+                list,
+                request: 10,
+                conversation: conversation.clone(),
+                start: WindowStart::Offset(0),
+                limit: 10,
+            },
+            MailCommand::SetFavourite {
+                folder: conversation.folder,
+                favourite: true,
+            },
+            MailCommand::SetCollapsed {
+                row: PaneRow::Folder(conversation.folder),
+                collapsed: true,
+            },
+        ] {
+            assert!(core.handle(Command::Mail(command), &events).is_none());
+        }
+        let mut events = Events::new(rx);
+        assert_eq!(
+            events.try_recv(),
+            Some(Event::Mail(MailEvent::ListClosed {
+                list,
+                reason: ListClosed::FolderGone
+            }))
+        );
+        assert_eq!(
+            events.try_recv(),
+            Some(Event::Mail(MailEvent::Window(WindowAnswer {
+                list,
+                request: 9,
+                result: Err(WindowProblem::ListClosed)
+            })))
+        );
+        assert_eq!(
+            events.try_recv(),
+            Some(Event::Mail(MailEvent::Conversation(ConversationAnswer {
+                list,
+                request: 10,
+                conversation,
+                result: Err(WindowProblem::ListClosed)
+            })))
+        );
+        assert_eq!(events.try_recv(), None);
     }
 
     /// Each command's work waits for a gate, then records that it finished.

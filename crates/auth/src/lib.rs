@@ -42,6 +42,8 @@
 mod aadsts;
 mod callback;
 mod error;
+#[cfg(feature = "test-endpoints")]
+pub mod guard;
 mod id_token;
 mod ids;
 mod keyring;

@@ -16,9 +16,15 @@ my-mail-auth.workspace = true
 my-mail-model.workspace = true
 # The local database: the accounts, and a removal waiting for its undo window.
 my-mail-store.workspace = true
+# Microsoft Graph's client, which the accounts' token services give access tokens.
+my-mail-graph.workspace = true
+# One sync engine per account.
+my-mail-sync.workspace = true
 # Only to report a keyring bus that cannot be reached in auth's own error type (the same features
 # as auth, so nothing more is built).
 oo7 = { workspace = true, features = ["tokio", "native_crypto"] }
+# The settings file.
+serde_json.workspace = true
 signal-hook.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
@@ -35,10 +41,13 @@ workspace = true
 base64.workspace = true
 # The tests' identity platform is a fake one on this computer, which auth accepts only with this.
 my-mail-auth = { workspace = true, features = ["test-endpoints"] }
+# The same for the tests' Microsoft Graph.
+my-mail-graph = { workspace = true, features = ["test-endpoints"] }
 proptest.workspace = true
+# The tests break the database behind the store's back.
+rusqlite.workspace = true
 # The tests' browser: it follows Microsoft's redirect to the loopback listener.
 reqwest = { workspace = true, features = ["rustls"] }
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
 url.workspace = true

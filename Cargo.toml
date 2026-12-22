@@ -13,8 +13,10 @@ publish = false
 [workspace.dependencies]
 my-mail-core = { path = "crates/core" }
 my-mail-auth = { path = "crates/auth" }
+my-mail-graph = { path = "crates/graph" }
 my-mail-model = { path = "crates/mail-model" }
 my-mail-store = { path = "crates/store" }
+my-mail-sync = { path = "crates/sync" }
 
 cxx = "1.0.206"
 cxx-qt = "0.10.0"

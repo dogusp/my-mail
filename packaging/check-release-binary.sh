@@ -19,8 +19,8 @@
 set -eu
 
 # Every environment variable that only test builds read. Keep in step with the `test-endpoints`
-# code in app/src/lib.rs.
-FORBIDDEN='MY_MAIL_TEST_IDENTITY_PLATFORM'
+# code in app/src/lib.rs and crates/auth/src/guard.rs.
+FORBIDDEN='MY_MAIL_TEST_IDENTITY_PLATFORM MY_MAIL_LIVE'
 
 if [ "$#" -ne 1 ]; then
     echo "usage: $0 <path to the my-mail binary>" >&2

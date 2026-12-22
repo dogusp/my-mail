@@ -117,7 +117,9 @@ push. `cargo test --workspace` runs everything, headless (no display is needed):
 | `crates/core` unit and `tests/lifecycle.rs`, `tests/signals.rs` | the core's start, commands, events, shutdown (pending work, timeouts, a failing driver) and signals |
 | `crates/core` unit tests under `src/accounts/tests/` | the account manager: every sign-in state and failure, adding, signing in again, moving, removing with Undo, finishing removals at start and quit (and quitting within 3 s when the keyring never answers), the token services, overlapping work (a refresh racing a new sign-in, a removal during its own sign-in, an account added back while its removal fails), state 6's retry when the network comes back (`offline.rs`, the network monitor as a channel the test sets); a fake identity platform (`wiremock`, which a test can take offline and bring back), a keyring in memory and the real store in a temporary folder, each failing where a test says; property tests of any sequence of moves, removals and Undos, and of sign-ins mixed with them (new, back in the Undo window, replaced, already here, cancelled while saved), against a model |
 | `crates/core` unit tests in `src/accounts/network.rs` | the `NetworkMonitor` portal: a fake portal on a private `dbus-daemon` read, followed, old (availability only), absent, and gone with its bus |
-| `crates/core/tests/accounts.rs` | accounts through a whole core: `gnome-keyring-daemon` and fake `OpenURI` and `NetworkMonitor` portals on a private `dbus-daemon`, a fake identity platform, the store in the test's folder; a crash in the Undo window (a child process that aborts) finished at the next start; a sign-in offline started again when the network monitor says the network is back. Needs the `dbus-daemon` and `gnome-keyring` packages |
+| `crates/core/tests/accounts.rs` | accounts through a whole core: `gnome-keyring-daemon` and fake `OpenURI` and `NetworkMonitor` portals on a private `dbus-daemon`, a fake identity platform, the store in the test's folder; mail read from a fake Microsoft Graph for a new account, after a refused sign-in, offline, and with the account removed and brought back; a crash in the Undo window (a child process that aborts) finished at the next start; a sign-in offline started again when the network monitor says the network is back. Needs the `dbus-daemon` and `gnome-keyring` packages |
+| `crates/core` unit tests in `src/settings/`, `tests/settings.rs` | the settings file: every value read as written, nonsense and unknown values, a file that is not one, links, permissions, places that cannot be written, writing once for many changes and before stopping; and the settings through a running core |
+| `crates/core/tests/guard.rs` | that no test can reach a real server (below) |
 | `crates/core/tests/start_failures.rs` | starting the core with no file descriptors or no threads left (child processes limited with `prlimit`): a `CoreError::Runtime`, never a panic |
 | `crates/mail-model` unit tests | the model's types: ids and delta links (limits, visible ASCII, `Debug` showing a link's length only), the text cleaners (one line, invisible characters, limits), subjects' `Re:`/`Fw:` markers in 17 languages, the folder tree (roles first, names, cycles and unknown parents, a 50 000-deep chain), list views; property tests of every parser and cleaner |
 | `crates/store` unit tests | migrations (every table `STRICT`, migration 2 keeping the accounts and filing their addresses), the sync state and its passes, folders and messages read back (values my-mail never writes are `InvalidRow`, stored text cleaned again), the account purge in chunks; the list's query plans (`EXPLAIN QUERY PLAN` of every view and start: no temporary B-tree, seeks for keys, one index for whole-list counts); a property test of random mailboxes (three accounts, one pending removal, aliases, ties) where every count, window, key walk in both directions and conversation summary must match a model written in Rust |
@@ -125,22 +127,43 @@ push. `cargo test --workspace` runs everything, headless (no display is needed):
 | `crates/store/tests/crash.rs` | a child process syncs mail, marks a removal pending, starts a full pass and aborts; the parent finds the account hidden, resumes the pass where it stopped and finishes the removal |
 | `crates/graph` unit tests | Microsoft Graph's answers read field by field: folders and messages (every field, `null`, left out, wrong forms, text cleaned and cut, `Debug` without names, subjects or addresses), delta frames and links, error bodies and the code table, `Retry-After`, back-off and jitter, the mailbox limiter (paused time), the endpoint and link checks, Graph's dates; property tests of the date parser and the one-line cleaner |
 | `crates/graph/tests/folders.rs`, `messages.rs`, `requests.rs` | the client against a fake Microsoft Graph (`wiremock`) answering with Graph's response shapes (synthetic fixtures in `tests/fixtures/`, `example.com` only): whole folder rounds over several pages (an empty one among them), the next round's changes and removals from a stored link, well-known folders, the list's `$select`, order, window and `Prefer` headers, expired delta links (`410`, `syncStateNotFound`, `ErrorInvalidSyncStateData`), links outside Graph never followed, answers too large or not a page; the `401` contract, throttling (`Retry-After` obeyed, too long a wait reported, the whole mailbox paused), back-off and its end, refusals not retried, never more than four requests at once, offline and timeouts |
+| `crates/sync` unit tests | the mapping of Graph's records, with every missing and unknown value; the agenda with a clock moved by hand: the order of a first sync, every interval, an opened folder, moved counts, a refresh, throttling, back-off, failing folders and a failing server, offline with and without the portal, starting over, the first load's progress; the intervals against Outlook's limit |
+| `crates/sync/tests/engine.rs`, `trouble.rs` | whole engines against a fake mailbox (`tests/common/fake.rs`: a `wiremock` server that keeps folders and messages and answers delta rounds by Microsoft's rules) and a store in the test's folder, in real time with short waits: first sync, later rounds, moves in both orders, half messages and folders, expired and endless rounds, the order, stopping and going on; throttling, 5xx, offline, refused sign-ins, a locked keyring, one of two accounts failing |
+| `crates/sync/tests/history.rs` | a property test: a random history of a mailbox (mail, moves, folders, expired links) with refreshes and restarts anywhere in it; the store must end up holding what the mailbox holds |
+| `crates/core` unit tests in `src/mail/` | the mail hub over the same fake mailbox: the folder tree, favourites, lists and what changed in them, windows, expanded conversations, favourite folders, collapsed rows, a database that fails, removal and Undo in the middle of a sync, signing in again, no flood of events during a long first sync, stopping during a request |
+| `crates/sanitize` unit tests | the sanitiser's parts: the tree, the attribute bound and the token filter, CSS values, selectors, media queries and sheets, addresses (links, remote pictures, `cid:`, `data:`), what a link's text claims, the page and its policy |
+| `crates/sanitize/tests/hostile.rs`, `mail.rs`, `limits.rs`, `properties.rs` | whole messages: the hostile corpus (`tests/corpus/hostile`, every line alone and inside eleven other contexts), mail as Outlook, Gmail and a newsletter write it, every limit and the shapes built to be expensive, random markup. An independent checker (`tests/common`), which shares nothing with the sanitiser but the parsers, reads every result, and sanitising it again must change nothing |
+| `crates/sanitize/tests/rendering.rs` | the page in a real browser: the message's rules win, nothing around it is reached, nothing unseen lies over a link. It needs Chrome or Chromium in `PATH`; without one it prints `SKIPPED` and checks nothing (CI's container has none) |
 | `app` unit tests | the command line, the event dispatcher, the bridge's view of the core's status |
-| `app/tests/qml.rs` | `qmltestrunner` on `app/qml/tests/` with `QT_QPA_PLATFORM=offscreen`, and `qmllint` on the module. **Any QML warning fails it.** |
+| `app/tests/qml.rs` | `qmltestrunner` on `app/qml/tests/` with `QT_QPA_PLATFORM=offscreen`, and `qmllint` on the module. **Any QML warning fails it.** The main window's views run against stand-ins of objects the bridge does not have yet; `the_main_window_s_contract_is_kept` keeps those the same as ARCHITECTURE §9.3. `tst_MessageList` scrolls and jumps in 100 000 rows, with a bound on the time and on the rows alive |
 | `app/tests/accounts.rs` | the built binary (with the `test-endpoints` feature) end to end, typed on with the keyboard only (XTEST) on an X server of its own (`Xvfb`, or a rootful `Xwayland` inside `kwin_wayland --virtual`): `gnome-keyring-daemon` and a fake `OpenURI` portal (it plays the browser) on a private `dbus-daemon`, a fake identity platform, `XDG_DATA_HOME` and `HOME` in the test's folder. A full sign-in from first start (the portal gets `x11:<window>`), adding the same account again, Cancel (the loopback listener closes), a locked keyring then Continue, Delete then Undo, Delete then the toast's time running out (the row and the keyring item are deleted), and a restart keeping the list and its order. It follows the app's debug log (`sign-in shown`, `accounts shown`, `focus moved`, …) and reads the keyring and the database directly |
 | `app/tests/app.rs` | the built binary, offscreen: it opens without a single Qt or QML warning, shows the core's status, and exits 0 on `SIGTERM` and `SIGINT` (also during start-up and twice); `--help`, `--version`, bad `--theme`, Qt's own options, output to a full device, a core that cannot start |
 
-Property tests (`proptest`) run inside these with 256 cases each; `PROPTEST_CASES=10000 cargo test
+Property tests (`proptest`) run inside these with 256 cases each (32 whole mailboxes in
+`crates/sync/tests/history.rs`); `PROPTEST_CASES=10000 cargo test
 --workspace` runs more. A failing case is saved under `proptest-regressions/` next to the crate and
 replayed first on every later run; those files are committed. The tests also use `kill` and
 `prlimit` (util-linux), which every Linux system has.
 
+**No test reaches a real server.** The `test-endpoints` feature, which every crate that makes
+requests turns on for its tests, builds a guard into my-mail's clients (`my_mail_auth::guard`): a
+request to anything but this computer (or a name under `.invalid`, which no server can have) ends the
+process with status 101 and says which host was asked, unless `MY_MAIL_LIVE=1`. The tests' own HTTP clients call it too. `crates/core/tests/guard.rs` fails
+when a crate's tests are built without it or a file sends requests around it. A `target/debug/my-mail`
+left by `cargo test` therefore refuses to sign in to Microsoft; `cargo run -p my-mail` builds the one
+that does.
+
+`app/tests/accounts.rs` uses fixed folders under `target/tmp`, so do not run the app's tests twice at
+the same time in one checkout.
+
 Fuzz targets are not part of `cargo test`: they need the nightly toolchain and live in their own
 crates outside the workspace. `crates/graph/fuzz` has `delta_page`, `delta_item`,
 `service_error`, `retry_after` and `timestamp` (Graph's answers as any bytes never panic and keep
-every promise of the records); `crates/mail-model/fuzz` has `guid`, `email_address`, `display_name`,
+every promise of the records; `delta_item` also reads an item as the profile's addresses); `crates/mail-model/fuzz` has `guid`, `email_address`, `display_name`,
 `server_id` (ids and delta links), `message_text` (subjects, previews, folder names, claimed
-addresses and their sort keys) and `folder_tree` (any parent graph, cycles included). Run one
+addresses and their sort keys) and `folder_tree` (any parent graph, cycles included);
+`crates/sanitize/fuzz` has `html` (any message is safe and stable), `style` (any style sheet and
+`style` attribute) and `limits` (small limits hold); `fuzz/seed.sh` there fills the corpus. Run one
 from its crate with `cargo +nightly fuzz run <target> -- -max_total_time=120`.
 
 The message list's benchmark is not part of `cargo test` either: `cargo bench -p my-mail-store
@@ -201,6 +224,7 @@ MY_MAIL_LIVE=1 cargo test --workspace -- --ignored
 MY_MAIL_LIVE=1 cargo test -p my-mail-auth --test live -- --ignored    # sign-in only
 MY_MAIL_LIVE=1 cargo test -p my-mail-core --lib live -- --ignored      # the core's accounts only
 MY_MAIL_LIVE=1 cargo test -p my-mail-graph --test live -- --ignored    # Microsoft Graph only
+MY_MAIL_LIVE=1 cargo test -p my-mail-sync --test live -- --ignored     # the sync engine only
 ```
 
 | Test | Needs | Checks |
@@ -212,6 +236,7 @@ MY_MAIL_LIVE=1 cargo test -p my-mail-graph --test live -- --ignored    # Microso
 | `live_core_a_refused_refresh_token_needs_a_new_sign_in` | the internet | Microsoft's real refusal of an unknown refresh token marks the account "needs sign-in again" and the list says so |
 | `live_folders_work`, `live_folders_personal` | `live-sign-in work` / `personal` | every documented well-known folder asked for (the ones a mail client needs must exist; the others are reported); a whole folder round whose every folder's parent is the root or another folder of the round; a folder the test makes two levels under the Inbox (and a hidden one) reaching the next rounds with the right parents, its deletion reaching them too; a made-up delta token read as "delta expired". Leftovers of a crashed run (folders named `my-mail live test …` under the Inbox) are deleted first |
 | `live_messages_work`, `live_messages_personal` | `live-sign-in work` / `personal` | the Inbox's first page (every field present, newest first); a draft the test makes read through a whole round of Drafts (subject, draft, recipient, no sent time), a flag set elsewhere arriving in the next round, the draft's deletion arriving as a removal, then the draft deleted for good; a made-up delta token read as "delta expired". Leftover test drafts are deleted first |
+| `a_work_mailbox_is_synced`, `a_personal_mailbox_is_synced` | `live-sign-in work` / `personal` | the sync engine reads the whole test mailbox into a temporary store (every well-known role once, every shown folder complete), then a folder with a subfolder and a draft that the test makes, flags, moves and deletes for good reach the store. Leftovers of a crashed run are deleted first |
 
 A test whose credential is missing fails with "no work live-test credential: run `cargo run -p
 my-mail-auth --example live-sign-in -- work` first". Nothing the live tests or `live-sign-in` print
@@ -324,7 +349,8 @@ and connection): `Cargo.lock` already has every crate's checksum. To update thos
 **The release binary has no test hooks.** Test builds of the app are built with the
 `test-endpoints` feature, which the app's own dev-dependencies turn on, so every `cargo test` and
 `cargo build --all-targets` binary has it. Such a binary reads test-only settings from the
-environment (`MY_MAIL_TEST_IDENTITY_PLATFORM`, a fake identity platform and sign-in address), and a
+environment (`MY_MAIL_TEST_IDENTITY_PLATFORM`, a fake identity platform, sign-in address and
+Microsoft Graph), and a
 release must never ship one. `cargo build --release -p my-mail`, which the manifest runs, does not
 enable the feature, and `packaging/check-release-binary.sh` proves it on the binary itself: it exits
 0 when the binary is clean, 1 when it contains a test hook, and 2 when the path is missing, empty,

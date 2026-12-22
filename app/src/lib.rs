@@ -203,6 +203,7 @@ fn run_app(options: &Options) -> Result<(), RunError> {
         theme: options.theme,
         appearance: AppearanceSource::SessionBus,
         accounts: Some(accounts_config()?),
+        settings: my_mail_core::default_settings_directory(),
         ..CoreConfig::default()
     };
     let (core, events) = Core::start(config).map_err(RunError::CoreStart)?;
@@ -245,8 +246,9 @@ fn accounts_config() -> Result<AccountsConfig, RunError> {
 #[cfg(feature = "test-endpoints")]
 pub const TEST_PLATFORM_VAR: &str = "MY_MAIL_TEST_IDENTITY_PLATFORM";
 
-/// `config` with the fake platform at `base`; unchanged without `base`. An address that is set
-/// but unusable is an error: a test never falls back to Microsoft.
+/// `config` with the fake platform at `base`, which is Microsoft Graph too (under `/v1.0`);
+/// unchanged without `base`. An address that is set but unusable is an error: a test never falls
+/// back to Microsoft.
 #[cfg(feature = "test-endpoints")]
 fn test_platform(
     config: AccountsConfig,
@@ -255,13 +257,21 @@ fn test_platform(
     let Some(base) = base else {
         return Ok(config);
     };
-    let platform = base
+    let base = base
         .to_str()
         .and_then(|base| url::Url::parse(base).ok())
-        .and_then(|base| my_mail_core::IdentityPlatform::at(base).ok())
         .ok_or(RunError::TestPlatform)?;
+    let graph = base
+        .join("/v1.0")
+        .ok()
+        .and_then(|graph| my_mail_core::GraphEndpoint::at(graph).ok())
+        .ok_or(RunError::TestPlatform)?;
+    let platform = my_mail_core::IdentityPlatform::at(base).map_err(|_| RunError::TestPlatform)?;
     tracing::warn!("signing in against a test identity platform");
-    Ok(config.with_auth(my_mail_core::AuthConfig::default().with_platform(platform)))
+    let graph = my_mail_core::GraphConfig::default().with_endpoint(graph);
+    Ok(config
+        .with_auth(my_mail_core::AuthConfig::default().with_platform(platform))
+        .with_mail(my_mail_core::MailConfig::default().with_graph(graph)))
 }
 
 /// Creates the Qt application, loads the window and runs the event loop until the window closes.
@@ -455,8 +465,11 @@ mod tests {
         let config = super::test_platform(
             my_mail_core::AccountsConfig::system(),
             Some(OsString::from("http://127.0.0.1:9/")),
-        );
-        assert!(config.is_ok());
+        )
+        .unwrap();
+        // Everything goes there, the mail too.
+        let graph = config.mail.unwrap().graph;
+        assert_eq!(graph.endpoint.base().host_str(), Some("127.0.0.1"));
     }
 
     #[test]

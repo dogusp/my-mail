@@ -202,12 +202,14 @@ async fn follow(authorize_url: &str) {
         .append_pair("code", "fake-code")
         .append_pair("state", &query["state"])
         .finish();
+    let back = Url::parse(&format!("{}/?{answer}", query["redirect_uri"])).unwrap();
+    my_mail_auth::guard::local_only(&back);
     let _ = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
-        .get(format!("{}/?{answer}", query["redirect_uri"]))
+        .get(back)
         .send()
         .await;
 }
@@ -1126,7 +1128,16 @@ fn removing_an_account_undo_and_after_the_toast() {
     app.expect("toast gone");
     app.expect("accounts shown count=1");
     assert_eq!(desk.rows(), [(PEOPLE[0].address.to_owned(), false)]);
-    assert_eq!(desk.token(0).as_deref(), Some("FAKE-REFRESH-TOKEN-1"));
+    // The sign-in is still there: the one of before, or the one Microsoft gave for it when the
+    // account's sync, which Undo starts again, asked for an access token.
+    let token = desk.token(0);
+    assert!(
+        matches!(
+            token.as_deref(),
+            Some("FAKE-REFRESH-TOKEN-1" | "FAKE-REFRESH-TOKEN-2")
+        ),
+        "{token:?}"
+    );
     app.drain();
     assert!(
         !app.seen[mark..]

@@ -5,8 +5,10 @@
 use std::time::Duration;
 
 use my_mail_auth::CredentialStoreError;
+use my_mail_graph::{AccessTokens, TokenProblem};
+use my_mail_model::AccountId;
 
-use super::support::{Bench, Op, Person, Refresh};
+use super::support::{Bench, Op, Person, Refresh, unavailable};
 use crate::accounts::tokens::TokenError;
 use crate::accounts::{AccountSummary, ParentWindow, SignInState};
 use crate::{Command, Event};
@@ -236,4 +238,94 @@ async fn token_errors_say_what_happened_and_debug_names_no_one() {
     assert!(!text.contains("example.com"), "{text}");
     assert!(!text.contains("FAKE"), "{text}");
     bench.stop().await;
+}
+
+/// What Microsoft Graph's client is told for each thing that can be wrong.
+#[tokio::test]
+async fn graph_is_told_what_is_wrong_in_its_own_words() {
+    let (bench, account, _) = restarted().await;
+    let tokens = bench.tokens(account.id);
+    let problem = async || {
+        AccessTokens::access_token(&tokens)
+            .await
+            .unwrap_err()
+            .problem()
+    };
+    bench.vault.fail(Op::Load, CredentialStoreError::Locked);
+    assert_eq!(problem().await, TokenProblem::KeyringLocked);
+    bench.vault.fail(Op::Load, CredentialStoreError::Dismissed);
+    assert_eq!(problem().await, TokenProblem::KeyringLocked);
+    bench.vault.fail(Op::Load, unavailable());
+    assert_eq!(problem().await, TokenProblem::Other);
+    bench.platform.refreshes(Refresh::Unavailable);
+    assert_eq!(problem().await, TokenProblem::Other);
+    bench.platform.refreshes(Refresh::Rotate);
+    let token = AccessTokens::access_token(&tokens).await.unwrap();
+    AccessTokens::reject(&tokens, &token).await;
+    let next = AccessTokens::access_token(&tokens).await.unwrap();
+    assert_ne!(token.expose_secret(), next.expose_secret());
+    AccessTokens::reject(&tokens, &next).await;
+    bench.platform.refreshes(Refresh::Refuse);
+    assert_eq!(problem().await, TokenProblem::SignInAgain);
+    // A retired service gives no answer: whoever asks is stopped.
+    tokens.retire();
+    let silence = tokio::time::timeout(
+        Duration::from_millis(50),
+        AccessTokens::access_token(&tokens),
+    );
+    assert!(silence.await.is_err());
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_refusal_by_graph_marks_the_account_and_keeps_what_was_asked_for() {
+    let (mut bench, account, _) = restarted().await;
+    let tokens = bench.tokens(account.id);
+    assert_eq!(tokens.claims(), None);
+    tokens.refused(Some("e30=".to_owned()));
+    assert!(bench.list().await[0].needs_sign_in);
+    // A second refusal without claims forgets nothing and is not told again.
+    tokens.refused(None);
+    assert_eq!(tokens.claims().as_deref(), Some("e30="));
+    bench.quiet().await;
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn the_mailboxes_follow_the_accounts() {
+    let (bench, account, _) = restarted().await;
+    let mut mailboxes = bench.shared.mailboxes();
+    let first = mailboxes.borrow_and_update().clone();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].1.is_same(&bench.tokens(account.id)));
+    bench.send(Command::RemoveAccount {
+        account: account.id,
+    });
+    mailboxes.changed().await.unwrap();
+    assert_eq!(mailboxes.borrow_and_update().len(), 0);
+    bench.send(Command::UndoRemoveAccount {
+        account: account.id,
+    });
+    mailboxes.changed().await.unwrap();
+    let back = mailboxes.borrow_and_update().clone();
+    assert_eq!(back[0].0, account.id);
+    assert!(!back[0].1.is_same(&first[0].1), "a new service");
+    // What changes nothing about them is not told.
+    bench.send(Command::MoveAccount {
+        account: account.id,
+        position: 0,
+    });
+    bench.send(Command::RemoveAccount {
+        account: AccountId::random(),
+    });
+    // The manager answers within milliseconds.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!mailboxes.has_changed().unwrap());
+    let shared = std::sync::Arc::clone(&bench.shared);
+    bench.stop().await;
+    assert_eq!(
+        shared.mailboxes().borrow().len(),
+        0,
+        "nothing is held on to"
+    );
 }

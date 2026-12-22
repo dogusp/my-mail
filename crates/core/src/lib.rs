@@ -21,6 +21,13 @@
 //! ([`Event::Accounts`], [`Event::SignIn`]) and keeps every account's access tokens fresh
 //! (`docs/ARCHITECTURE.md` §5, "Accounts in the core").
 //!
+//! Every account's mail is kept in the local database by a sync engine of its own. The interface
+//! shows what is stored: it opens a list and reads it in windows ([`MailCommand`]), and hears
+//! what changed ([`MailEvent`]; `docs/ARCHITECTURE.md` §9.4).
+//!
+//! What the user chose about the window (pane widths, density, …) is a [`Settings`], changed with
+//! [`Command::ChangeSetting`] and kept in a file of the user's.
+//!
 //! The core also tells the interface how to look ([`Appearance`]): the user's theme choice
 //! resolved against the desktop's preferences, which it reads from the freedesktop Settings
 //! portal. This crate knows nothing about Qt or pixels; it builds and tests without a display.
@@ -31,6 +38,7 @@ mod command;
 mod driver;
 mod error;
 mod event;
+mod mail;
 mod runtime;
 mod settings;
 mod signals;
@@ -39,7 +47,7 @@ mod status;
 pub use accounts::{
     AccountAction, AccountSummary, AccountsConfig, AccountsError, AccountsProblem, Bus,
     LocalProblem, ParentWindow, RegistrationProblems, SignInFailure, SignInState, SignInTarget,
-    check_registration,
+    check_registration, initials,
 };
 pub use appearance::{
     Appearance, AppearanceReader, AppearanceSource, ColorScheme, Contrast, Motion, SystemAppearance,
@@ -47,15 +55,32 @@ pub use appearance::{
 pub use command::{Command, CommandSender};
 pub use error::CoreError;
 pub use event::{Event, Events, QuitReason};
+pub use mail::{
+    AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
+    ListChange, ListClosed, ListId, ListState, ListUpdate, MailCommand, MailConfig, MailEvent,
+    WindowAnswer, WindowProblem,
+};
 pub use runtime::{Core, CoreConfig, MAX_WORKER_THREADS};
-pub use settings::{ParseThemePreferenceError, ThemePreference};
+pub use settings::{
+    Density, ParseThemePreferenceError, SettingChange, Settings, ThemePreference,
+    default_settings_directory,
+};
 pub use status::{Phase, Status};
 
-/// The account types the commands and events carry, and what configures sign-in, from the crates
-/// that define them, so the interface needs no other dependency.
+/// The types the commands and events carry, and what configures sign-in and the sync, from the
+/// crates that define them, so the interface needs no other dependency.
 pub use my_mail_auth::{AuthConfig, IdentityPlatform, OUR_CLIENT_ID, RetryPolicy};
-pub use my_mail_model::{AccountId, AccountKind};
-pub use my_mail_store::StoreError;
+pub use my_mail_graph::{GraphConfig, GraphEndpoint};
+pub use my_mail_model::{
+    AccountId, AccountKind, Classification, ConversationId, ConversationKey, ConversationSummary,
+    CountShown, FlagStatus, FolderId, FolderName, FolderRole, Grouping, Importance, ListFilter,
+    ListScope, ListView, Mailbox, MessageId, MessageSummary, SortBy, Timestamp,
+};
+pub use my_mail_store::{
+    ConversationRow, ConversationWindow, FavouriteCounts, ListRow, MAX_WINDOW, PaneRow, RowKey,
+    StoreError, Window, WindowStart,
+};
+pub use my_mail_sync::{Activity, Backoff, FirstLoad, ProblemKind, SyncConfig, SyncStatus};
 
 /// The version of my-mail, shared by every crate of the workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

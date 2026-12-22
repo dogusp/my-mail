@@ -41,7 +41,7 @@ pub use ids::{
     ConversationId, DeltaCursor, DeltaLink, FolderId, MAX_DELTA_LINK_LEN, MAX_SERVER_ID_LEN,
     MessageId, ParseIdError, ServerId,
 };
-pub use list::{Grouping, ListFilter, ListScope, ListView, SortBy};
+pub use list::{ConversationKey, Grouping, ListFilter, ListScope, ListView, SortBy};
 pub use message::{
     CONVERSATION_PARTICIPANTS, ClaimedAddress, Classification, ConversationSummary, FlagStatus,
     Importance, MAX_CLAIMED_ADDRESS_CHARS, MAX_PREVIEW_CHARS, MAX_RECIPIENTS, MAX_SUBJECT_CHARS,

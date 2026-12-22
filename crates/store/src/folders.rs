@@ -186,7 +186,7 @@ pub(crate) fn require(
 }
 
 /// Fails with [`StoreError::NotFound`] when there is no account `account`.
-fn require_account(
+pub(crate) fn require_account(
     connection: &Connection,
     path: &Path,
     account: AccountId,

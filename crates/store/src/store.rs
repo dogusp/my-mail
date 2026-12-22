@@ -13,18 +13,20 @@ use std::sync::Arc;
 use std::thread;
 
 use my_mail_model::{
-    Account, AccountId, DisplayName, EmailAddress, Folder, FolderId, ListView, MessageId,
-    MessageSummary, NewAccount, ServerId, Timestamp,
+    Account, AccountId, ConversationKey, DisplayName, EmailAddress, Folder, FolderId, ListView,
+    MessageId, MessageSummary, NewAccount, ServerId, Timestamp,
 };
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
 use crate::folders::{FolderPage, FoldersApplied};
-use crate::list::{AccountCounts, FavouriteCounts, Window, WindowStart};
+use crate::list::{AccountCounts, ConversationWindow, FavouriteCounts, Window, WindowStart};
 use crate::messages::{MessagePage, MessagesApplied};
+use crate::missing::{self, MissingMessage};
+use crate::pane::{Collapsed, PaneRow};
 use crate::sync::SyncState;
-use crate::{StoreError, accounts, database, folders, list, messages, paths, schema};
+use crate::{StoreError, accounts, database, folders, list, messages, pane, paths, schema};
 
 /// How many requests may wait for the store's thread before callers wait to send theirs.
 const QUEUE_LENGTH: usize = 64;
@@ -353,20 +355,21 @@ impl Store {
             .await
     }
 
-    /// Which of `server_ids` the account `account` holds, in any folder: the sync engine asks
-    /// before it stores a page, so an update of a message it does not hold is fetched whole
-    /// instead ([`MessageChange::Update`](crate::MessageChange::Update) never stores half a
-    /// message).
+    /// Which of `server_ids` are in `folder` here: the sync engine asks before it stores a page
+    /// of the folder, so an update of any other message is fetched whole instead
+    /// ([`MessageChange::Update`](crate::MessageChange::Update) never stores half a message). One
+    /// that is here in another folder is not among them: what changed in it over there is not in
+    /// the update.
     ///
     /// # Errors
     ///
     /// The read errors of [`Store::accounts`].
     pub async fn known_messages(
         &self,
-        account: AccountId,
+        folder: FolderId,
         server_ids: Vec<ServerId>,
     ) -> Result<Vec<ServerId>, StoreError> {
-        self.call(move |connection, path| messages::known(connection, path, account, &server_ids))
+        self.call(move |connection, path| messages::known(connection, path, folder, &server_ids))
             .await
     }
 
@@ -388,6 +391,23 @@ impl Store {
             messages::apply(connection, path, folder, page, Timestamp::now())
         })
         .await
+    }
+
+    /// The messages of `folder` that are missing (see
+    /// [`MessageChange::Missing`](crate::MessageChange::Missing)) and due to be asked for again at `now`, the longest
+    /// waiting first, at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn missing_messages(
+        &self,
+        folder: FolderId,
+        now: Timestamp,
+        limit: usize,
+    ) -> Result<Vec<MissingMessage>, StoreError> {
+        self.call(move |connection, path| missing::due(connection, path, folder, now, limit))
+            .await
     }
 
     /// Starts the message sync of `folder` over (see [`Store::restart_folder_sync`]): messages
@@ -441,6 +461,82 @@ impl Store {
         limit: usize,
     ) -> Result<Window, StoreError> {
         self.call(move |connection, path| list::window(connection, path, &view, &start, limit))
+            .await
+    }
+
+    /// A window of the messages behind one row of the list `view`: those of `conversation` that
+    /// the list holds (its folder, filter and Focused/Other), in the list's order, the row's own
+    /// message among them. Empty when the conversation is not in the list (any more), or when
+    /// the list shows messages.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::list_window`].
+    pub async fn conversation_window(
+        &self,
+        view: ListView,
+        conversation: ConversationKey,
+        start: WindowStart,
+        limit: usize,
+    ) -> Result<ConversationWindow, StoreError> {
+        self.call(move |connection, path| {
+            list::conversation_window(connection, path, &view, &conversation, &start, limit)
+        })
+        .await
+    }
+
+    /// The conversations `messages` are in now, each once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::message`].
+    pub async fn conversations_of(
+        &self,
+        messages: Vec<MessageId>,
+    ) -> Result<Vec<ConversationKey>, StoreError> {
+        self.call(move |connection, path| list::conversations_of(connection, path, &messages))
+            .await
+    }
+
+    /// The folders the user put among the favourites, in the order they were added.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn favourites(&self) -> Result<Vec<FolderId>, StoreError> {
+        self.call(|connection, path| pane::favourites(connection, path))
+            .await
+    }
+
+    /// Puts `folder` after the other favourites, or takes it out of them. Doing it again changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::FolderNotFound`], and the errors of [`Store::add_account`].
+    pub async fn set_favourite(&self, folder: FolderId, favourite: bool) -> Result<(), StoreError> {
+        self.call(move |connection, path| pane::set_favourite(connection, path, folder, favourite))
+            .await
+    }
+
+    /// The accounts and folders the user collapsed in the folder pane.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accounts`].
+    pub async fn collapsed(&self) -> Result<Collapsed, StoreError> {
+        self.call(|connection, path| pane::collapsed(connection, path))
+            .await
+    }
+
+    /// Collapses or expands a row of the folder pane.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] or [`StoreError::FolderNotFound`] when the row is gone, and the
+    /// errors of [`Store::add_account`].
+    pub async fn set_collapsed(&self, row: PaneRow, collapsed: bool) -> Result<(), StoreError> {
+        self.call(move |connection, path| pane::set_collapsed(connection, path, row, collapsed))
             .await
     }
 

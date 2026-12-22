@@ -35,11 +35,11 @@ use my_mail_auth::{
 };
 use my_mail_model::{Account, AccountId, ClientId, DisplayName, NewAccount};
 use my_mail_store::StoreError;
+use my_mail_sync::Connectivity;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::failure::{error_details, sign_in_failure};
-use super::network::Connectivity;
 use super::portal::BrowserError;
 use super::ports::{Browser, Records, Vault};
 use super::tokens::{Shared, TokenService};
@@ -352,6 +352,8 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 ),
             );
         }
+        drop(services);
+        self.shared.publish_mailboxes();
     }
 
     /// Tells the interface the list (and the status, when the count changed).
@@ -487,7 +489,11 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     self.commit(account);
                 }
             }
-            Command::QueryStatus => {}
+            // The command loop answers these, or sends them to the mail hub.
+            Command::QueryStatus
+            | Command::QuerySettings
+            | Command::ChangeSetting(_)
+            | Command::Mail(_) => {}
         }
     }
 
@@ -544,8 +550,11 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             self.sign_in_state(SignInState::Failed(SignInFailure::AccountGone));
             return;
         };
-        let request = SignInRequest::new(SignInRegistration::from(&account.registration))
+        let mut request = SignInRequest::new(SignInRegistration::from(&account.registration))
             .with_login_hint(account.address.as_str());
+        if let Some(claims) = self.shared.tokens(id).and_then(|tokens| tokens.claims()) {
+            request = request.with_claims(claims);
+        }
         self.begin(request, Purpose::Again(id), window, retry).await;
     }
 
@@ -932,9 +941,11 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             return;
         }
         let service = TokenService::signed_in(id, signed_in, Arc::clone(&self.shared));
-        if let Some(old) = self.shared.services().insert(id, service) {
+        let old = self.shared.services().insert(id, service);
+        if let Some(old) = old {
             old.retire();
         }
+        self.shared.publish_mailboxes();
     }
 
     // ----- The list -----
@@ -1147,6 +1158,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         for (_, tokens) in self.shared.services().drain() {
             tokens.retire();
         }
+        self.shared.publish_mailboxes();
         if let Err(error) = self.records.clone().close().await {
             tracing::warn!(%error, "the mail database did not close cleanly");
         }

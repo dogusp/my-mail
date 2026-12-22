@@ -3,7 +3,8 @@
 //! This crate owns everything my-mail keeps on disk in its database (`$XDG_DATA_HOME/my-mail/
 //! mail.db`): where the file lives, its permissions, the connection's settings, the numbered
 //! migrations of its schema, and the queries. Today that is the accounts (milestone M1), and the
-//! folders, the message list and where each sync stands (M2); the search index joins it later.
+//! folders, the message list, where each sync stands and the folder pane's favourites and collapsed
+//! rows (M2); the search index joins it later.
 //! No secret is ever stored here: refresh tokens belong to the system keyring.
 //!
 //! [`Store`] is the whole interface: open it, then call its async methods from any task.
@@ -29,6 +30,8 @@ mod files;
 mod folders;
 mod list;
 mod messages;
+mod missing;
+mod pane;
 mod paths;
 mod schema;
 mod store;
@@ -39,9 +42,12 @@ mod testing;
 pub use error::{Cause, StoreError};
 pub use folders::{FolderChange, FolderPage, FoldersApplied};
 pub use list::{
-    AccountCounts, FavouriteCounts, FolderCounts, ListRow, MAX_WINDOW, RowKey, Window, WindowStart,
+    AccountCounts, ConversationRow, ConversationWindow, FavouriteCounts, FolderCounts, ListRow,
+    MAX_WINDOW, RowKey, Window, WindowStart,
 };
 pub use messages::{MessageChange, MessagePage, MessagesApplied};
+pub use missing::MissingMessage;
+pub use pane::{Collapsed, PaneRow};
 pub use paths::{
     DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, data_directory_from, default_data_directory,
 };

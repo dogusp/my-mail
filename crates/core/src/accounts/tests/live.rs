@@ -121,7 +121,7 @@ async fn manager<V: Vault>(
         Arc::clone(&shared),
         needs_rx,
         FakeBrowser::default(),
-        tokio::sync::watch::channel(crate::accounts::network::Connectivity::Unknown).1,
+        tokio::sync::watch::channel(my_mail_sync::Connectivity::Unknown).1,
         EventSink::new(event_tx),
         StatusCell::default(),
     )

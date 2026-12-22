@@ -2,17 +2,19 @@
 //! (`org.freedesktop.portal.NetworkMonitor`), which every desktop that follows the freedesktop
 //! standards offers, inside Flatpak and outside.
 //!
-//! The account manager uses it for one promise of `docs/DESIGN.md` §3.3, state 6 ("You're
-//! offline"): a sign-in that could not reach Microsoft is tried again by itself when the
-//! connection is back. The follower here reads the portal's connectivity once, then again at each
+//! Two parts of the core use it. The account manager keeps a promise of `docs/DESIGN.md` §3.3,
+//! state 6 ("You're offline"): a sign-in that could not reach Microsoft is tried again by itself
+//! when the connection is back. The sync engines stop asking while there is no network and go on
+//! when it is back. The follower here reads the portal's connectivity once, then again at each
 //! `changed` signal, and publishes it on a [`watch`] channel. Without a bus or a portal (or once
-//! it goes away) the state is [`Connectivity::Unknown`], and nothing is retried by itself; the
-//! interface says so.
+//! it goes away) the state is [`Connectivity::Unknown`]: a sign-in is not retried by itself, which
+//! the interface says, and the engines find out by trying.
 //!
 //! Only "full network" counts as online: a captive portal, a limited or a local-only network
 //! cannot reach Microsoft either.
 
 use futures_util::StreamExt as _;
+use my_mail_sync::Connectivity;
 use tokio::sync::watch;
 
 use super::Bus;
@@ -34,27 +36,12 @@ trait NetworkMonitor {
 /// The portal's value for "full network".
 const FULL_NETWORK: u32 = 4;
 
-/// What the computer's connection is, as far as the core knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Connectivity {
-    /// No portal tells: no bus, no `NetworkMonitor` portal, or it went away. Nothing is retried
-    /// by itself.
-    #[default]
-    Unknown,
-    /// The portal says there is no full network.
-    Offline,
-    /// The portal says there is a full network.
-    Online,
-}
-
-impl Connectivity {
-    /// What the portal's connectivity value means.
-    fn from_portal(value: u32) -> Self {
-        if value == FULL_NETWORK {
-            Self::Online
-        } else {
-            Self::Offline
-        }
+/// What the portal's connectivity value means.
+fn from_portal(value: u32) -> Connectivity {
+    if value == FULL_NETWORK {
+        Connectivity::Online
+    } else {
+        Connectivity::Offline
     }
 }
 
@@ -111,7 +98,7 @@ async fn follow_on(
 /// The portal's connectivity, or its availability where it has no connectivity.
 async fn read(portal: &NetworkMonitorProxy<'_>) -> zbus::Result<Connectivity> {
     match portal.get_connectivity().await {
-        Ok(value) => Ok(Connectivity::from_portal(value)),
+        Ok(value) => Ok(from_portal(value)),
         Err(zbus::Error::MethodError(..) | zbus::Error::FDO(_)) => {
             Ok(if portal.get_available().await? {
                 Connectivity::Online
@@ -159,7 +146,7 @@ mod tests {
             (5, Connectivity::Offline),
             (u32::MAX, Connectivity::Offline),
         ] {
-            assert_eq!(Connectivity::from_portal(value), expected, "{value}");
+            assert_eq!(from_portal(value), expected, "{value}");
         }
     }
 

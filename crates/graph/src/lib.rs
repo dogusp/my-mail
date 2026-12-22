@@ -14,6 +14,7 @@
 //!   `GET /me/mailFolders/{id}/messages/delta` with the list's fields, newest first, with
 //!   immutable ids; the caller stores each page and follows [`PageNext::More`] until
 //!   [`PageNext::Done`] hands it the link of the next round.
+//! - **The user's addresses**: [`GraphClient::mailbox_addresses`], for the "To me" filter.
 //! - **Throttling** is normal: `429` and `503` are retried after their `Retry-After` (never
 //!   sooner), other transient failures after a back-off with jitter, at most four requests run
 //!   at once per mailbox, and a throttled answer holds the whole mailbox back.
@@ -62,6 +63,7 @@ mod error;
 mod folders;
 mod limiter;
 mod messages;
+mod profile;
 mod retry;
 mod text;
 mod tokens;

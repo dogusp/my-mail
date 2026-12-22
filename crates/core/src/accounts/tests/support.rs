@@ -23,7 +23,6 @@ use url::Url;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers};
 
 use crate::accounts::manager::{Input, writes_lock};
-use crate::accounts::network::Connectivity;
 use crate::accounts::portal::BrowserError;
 use crate::accounts::ports::{Browser, Records, Vault};
 use crate::accounts::tokens::{Shared, TokenService};
@@ -31,6 +30,7 @@ use crate::accounts::{AccountSummary, ParentWindow, SignInState, assemble};
 use crate::event::{EventSink, Events};
 use crate::status::StatusCell;
 use crate::{Command, Event};
+use my_mail_sync::Connectivity;
 
 /// An organisation's app registration in the fake directory.
 pub(super) const CLIENT: &str = "00001111-aaaa-2222-bbbb-3333cccc4444";
@@ -117,6 +117,9 @@ pub(super) struct Platform {
     pub(super) script: Arc<Mutex<Script>>,
     /// Where the authenticator is sent: the fake platform, or nowhere.
     base: Url,
+    /// While offline: holds the port of `base` without listening on it, so that connections are
+    /// refused and no other test can be given the port.
+    closed: Mutex<Option<tokio::net::TcpSocket>>,
 }
 
 impl Platform {
@@ -141,25 +144,25 @@ impl Platform {
             server,
             script,
             base,
+            closed: Mutex::new(None),
         }
     }
 
     /// A platform nobody can reach: its port refuses connections, until [`Self::come_online`].
     pub(super) async fn offline() -> Self {
         let mut platform = Self::start().await;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        *platform.closed.lock().unwrap() = Some(closed);
         platform.base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         platform
     }
 
     /// An offline platform becomes reachable: its port forwards to the fake platform from now on.
-    pub(super) async fn come_online(&self) {
-        let port = self.base.port().unwrap();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+    pub(super) fn come_online(&self) {
+        let closed = self.closed.lock().unwrap().take();
+        let listener = closed.expect("the platform is offline").listen(64).unwrap();
         let target = *self.server.address();
         tokio::spawn(async move {
             while let Ok((mut incoming, _)) = listener.accept().await {
@@ -450,8 +453,10 @@ pub(super) async fn follow(authorize_url: &str, fields: &[(&str, &str)]) -> Opti
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    let back = Url::parse(&format!("{}/?{answer}", query["redirect_uri"])).unwrap();
+    my_mail_auth::guard::local_only(&back);
     client
-        .get(format!("{}/?{answer}", query["redirect_uri"]))
+        .get(back)
         .send()
         .await
         .ok()

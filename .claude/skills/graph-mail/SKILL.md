@@ -16,7 +16,8 @@ clear words for the user.
 
 ## Reading
 `crates/graph` (`my-mail-graph`) does all of this; ARCHITECTURE §5 "How the Graph client is built"
-has the reasons and the documentation pages behind them.
+has the reasons and the documentation pages behind them. `crates/sync` (`my-mail-sync`) decides what
+to ask and when; "The sync engine" there has the intervals, the order and what each failure leads to.
 - Folders: `GET /me/mailFolders/delta`, which covers the whole mailbox flattened (build the tree
   from `parentFolderId`; the top level's parent is `msgfolderroot`). Listing `/me/mailFolders`
   returns only the root's children. Well-known names (`msgfolderroot`, `inbox`, `drafts`,

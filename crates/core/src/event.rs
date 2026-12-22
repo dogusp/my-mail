@@ -3,7 +3,8 @@
 use tokio::sync::mpsc;
 
 use crate::accounts::{AccountSummary, AccountsProblem, SignInState};
-use crate::{Appearance, Status};
+use crate::mail::MailEvent;
+use crate::{Appearance, Settings, Status};
 
 /// A notice from the core to the interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,12 @@ pub enum Event {
     },
     /// An action on an account failed; the list is as the database has it.
     AccountsProblem(AccountsProblem),
+    /// The settings changed, or were asked for
+    /// ([`Command::QuerySettings`](crate::Command::QuerySettings)). Those at start are
+    /// [`Core::settings`](crate::Core::settings), before the first event.
+    Settings(Settings),
+    /// Something about mail: folders, the open message list, how the sync stands.
+    Mail(MailEvent),
 }
 
 impl Event {
@@ -60,6 +67,8 @@ impl Event {
             Self::AccountRemoved(_) => "AccountRemoved",
             Self::AccountMoved { .. } => "AccountMoved",
             Self::AccountsProblem(_) => "AccountsProblem",
+            Self::Settings(_) => "Settings",
+            Self::Mail(event) => event.kind(),
         }
     }
 }

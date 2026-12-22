@@ -7,7 +7,7 @@
 //! (`moc.elpmaxe` read as `example.com`). Other invisible characters are kept: the zero-width
 //! joiner builds emoji and the zero-width non-joiner is part of Persian spelling.
 
-use my_mail_model::{Timestamp, is_bidi_control};
+use my_mail_model::{Timestamp, is_bidi_control, is_default_ignorable};
 
 /// Text for one line of the interface: control characters (line breaks and tabs too) become one
 /// space, bidirectional controls are removed, runs of white space collapse, the ends are
@@ -39,6 +39,18 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
         count += 1;
     }
     out
+}
+
+/// An address as Microsoft sent it, trimmed; `None` when it is empty, longer than `max_bytes`, or
+/// holds a control character or an invisible one, which can make it look like another address.
+pub(crate) fn address(text: &str, max_bytes: usize) -> Option<&str> {
+    let address = text.trim();
+    let usable = !address.is_empty()
+        && address.len() <= max_bytes
+        && !address
+            .chars()
+            .any(|c| c.is_control() || is_default_ignorable(c) || is_bidi_control(c));
+    usable.then_some(address)
 }
 
 /// An identifier Microsoft Graph gives (a folder, message or conversation id): opaque, but never

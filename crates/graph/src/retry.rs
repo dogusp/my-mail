@@ -4,7 +4,8 @@
 //! If the request fails again with a 429 error code, you're still being throttled. Continue to
 //! use the recommended Retry-After delay" and, without the header, "an exponential backoff retry
 //! policy" (<https://learn.microsoft.com/graph/throttling>). A request is never sent again sooner
-//! than the answer asked: when the wait asked for is longer than [`RetryPolicy::max_delay`], the
+//! than the answer asked, nor sooner than our own back-off (a `Retry-After` of nothing is no leave
+//! to ask in a loop): when the wait asked for is longer than [`RetryPolicy::max_delay`], the
 //! client stops and reports it ([`GraphError::Throttled`](crate::GraphError::Throttled)), so the
 //! caller can come back after it instead of holding a task for minutes.
 

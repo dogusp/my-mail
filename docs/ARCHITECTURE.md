@@ -45,8 +45,10 @@ crates/
   store/                   SQLite cache (schema, migrations), message bodies on disk, FTS5 index
                            (built: accounts, folders, message lists, sync state; the rest comes with
                            M3 and M7)
-  sync/                    the sync engine: per-folder delta, outbox, retries, offline queue
-  sanitize/                HTML sanitising and the remote-content policy
+  sync/                    the sync engine: per-folder delta, outbox, retries, offline queue (built:
+                           folders and message lists, reading only; the outbox and the queue of
+                           changes come with M4 and M5)
+  sanitize/                HTML sanitising and the remote-content policy (built, §7.1)
   core/                    the facade the bridge talks to: commands in, events out
 app/
   src/                     main.rs, cxx-qt bridge objects and models
@@ -65,9 +67,9 @@ without a display.
 
 - **Qt's main thread** runs the interface.
 - **A Tokio runtime** on its own threads runs all I/O: network, disk, the index.
-- The interface sends **commands** to the core over a channel (`SelectFolder`, `MarkRead(ids)`,
-  `Send(draft)`…). The core answers with **events** (`FolderChanged`, `MessagesInserted`,
-  `SyncError`…), delivered to the Qt thread with `cxx-qt`'s `qt_thread().queue`.
+- The interface sends **commands** to the core over a channel (`OpenList`, `MarkRead(ids)`,
+  `Send(draft)`…). The core answers with **events** (`Folders`, `ListChanged`, `Sync`…), delivered
+  to the Qt thread with `cxx-qt`'s `qt_thread().queue`.
 - Models are **windowed**: the message list model holds the rows the view needs plus a margin and asks
   the store for more as the user scrolls. It never loads a whole folder.
 - Every user action is applied **locally first** (the row changes at once) and queued for the
@@ -247,7 +249,11 @@ stays off: the authorisation code flow with PKCE does not need it (only device c
   its kin, or an ID token for someone else), or no usable entry in the keyring, marks the account
   "needs sign-in again" once, re-sends the list, and from then on answers at once without asking
   Microsoft, until a new sign-in replaces the service. A locked keyring or an unreachable Microsoft
-  marks nothing. Microsoft Graph's client (M2) is the first caller.
+  marks nothing. Each account's sync engine is the caller ("The sync engine", below): the manager
+  publishes the visible accounts with their services, and an engine runs for each. A retired
+  service (its account removed, or being signed in anew) gives a waiting engine no answer at all,
+  because that engine is about to be stopped or replaced and an error would show a problem that is
+  not one.
 - *Not yet*: the core cannot list the keyring's my-mail entries (auth's credential store has no
   search), so an entry whose database row was lost outside my-mail (the database deleted by hand)
   stays in the keyring; every path through my-mail itself is covered by the pending row.
@@ -266,12 +272,13 @@ immutable ids). The live tests that settle what the documentation leaves open wa
 mailboxes (ROADMAP, "Things the owner has to do by hand").
 - *One client per mailbox* (`GraphClient`), cloned where needed; the clones share the connection
   pool, the token source and the mailbox's limit. Tokens come from an `AccessTokens` source: auth's
-  `Session` implements it, and so will the core's token service (its `TokenError` maps onto
-  `TokenProblem`: sign in again, offline, other). A `401` follows auth's contract: reject the token,
+  `Session` implements it, and so does the core's token service (its `TokenError` maps onto
+  `TokenProblem`: sign in again, offline, keyring locked, other). A `401` follows auth's contract: reject the token,
   take a new one, send once more, report a second refusal (`ErrorKind::SignInAgain`). A
   Conditional Access claims challenge (`401` with `insufficient_claims`) is reported at once,
   without spending a refresh: answering it needs an interactive sign-in, which is the user's "Sign
-  in again". The error keeps the challenge's `claims`, for that sign-in to send.
+  in again". The error keeps the challenge's `claims`; the token service holds them until that
+  sign-in, whose authorisation request repeats them (`SignInRequest::with_claims`).
 - *HTTP* as auth does it: `reqwest` with rustls and the platform's verifier, HTTPS only (plain
   `http` to a loopback address exists only behind the `test-endpoints` feature, for the tests'
   fake Graph), no redirects at all, gzip asked for (Microsoft's SDKs do; a first sync of a large
@@ -367,6 +374,12 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   asked for (at least 1 000) is refused. Ids are visible ASCII of at most 1024
   bytes. `Debug` prints ids, states and times, never a subject, a preview, a name, an address or a
   category. Answers are read up to 32 MiB (64 KiB for errors).
+- *The account's addresses* (`mailbox_addresses`): `GET /me?$select=mail,proxyAddresses`, which
+  `User.Read` allows for work and personal accounts. `proxyAddresses` holds every address the
+  mailbox receives mail at (`SMTP:` the primary one, `smtp:` the others); other kinds (`x500:`,
+  `sip:`) are left out, and so is `otherMails`, which are addresses of the person elsewhere. Whether
+  a personal account's aliases come this way is not documented and not verified yet; if they do
+  not, "To me" knows only the account's own address there.
 - *Fuzzing*: the delta page and item parsers, the error answer, `Retry-After`, the
   claims challenge, the link check and the date parser have cargo-fuzz targets in `crates/graph/fuzz`, outside the workspace.
 - Changes made here go out as Graph calls (`PATCH` for read/flag/categories, `POST …/move`,
@@ -375,7 +388,8 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   Outlook also limits concurrent requests per mailbox, so the client keeps a small per-mailbox
   concurrency limit (4).
 - No push: Graph change notifications need a public HTTPS endpoint, which a desktop app does not have.
-  The client polls delta, often for the open folder and the Inbox, rarely for the rest.
+  The client polls delta, often for the open folder and the Inbox, rarely for the rest (how often is
+  in "The sync engine", below).
 - **Focused and Other** come from each message's `inferenceClassification`; moving a message between
   them updates it on the server, so Outlook learns from it too.
 - **Conversations** group by `conversationId`; the list shows one row per conversation by default.
@@ -384,6 +398,98 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   single-value extended property on the message. At the due time (or at the next start, if the app
   was closed) it moves the message back and marks it unread. Another my-mail install reads the same
   property, so either can wake it.
+
+**The sync engine** (`crates/sync`, `my-mail-sync`, 2026-12-22; M2: folders and message lists, read
+only). One `Engine` per account keeps the store current; the interface reads the store and never
+waits for an engine. The engine has two halves: the *agenda* decides what to do next, when, and what
+the status is (no I/O, tested with a clock moved by hand), and the *worker* does it.
+
+- *One job at a time per account*, one page each, stored with its cursor in one transaction before
+  the next request. Pages are so applied in the order the server made them: an old page read beside
+  a newer one could otherwise undo a move. It also leaves the other three of the mailbox's four
+  requests to what the user asks for. Only the messages a page half describes are fetched together,
+  four at a time. Accounts are independent of each other.
+- *Folders.* A folder round is a delta round into the store. The roles come from the well-known
+  names, asked once and kept in the store; only roles still missing are asked for again, when the
+  engine starts or a new folder appears (an account gets its Archive the first time it uses it).
+  Search folders are not stored. Hidden folders are stored, so that their subfolders are known to be
+  hidden too, but their messages are not read. An update that carries only some fields is merged into
+  the stored folder; for a folder that is not stored the whole one is fetched.
+- *Messages.* The first pass goes page by page from the newest message; the next rounds start from
+  the saved delta link. A stopped or crashed engine goes on at the page it was at. An update for a
+  message that is stored in the folder writes only the fields it carries. Any other is fetched
+  whole, and left out if it is gone or in another folder by now: half a message is never stored. That
+  includes one that is stored in another folder, because a change made there before it moved would
+  be lost: that folder's round now only says that it left. A page may speak of a message more than
+  once. In the store an update applies only to a message in the page's own folder and moves none.
+- *Something the server does not give* (2026-12-22). A message that has to be fetched whole and keeps
+  failing (a lasting `500` or `403` on it alone) must not keep the rest of its folder out. The page
+  fails twice, with the usual back-off; the third time it is stored without the message, which is
+  noted in the store (`missing_messages`) and asked for again with later rounds, after 5 minutes
+  doubling to a day, until it is read or gone. Throttling, no connection and a refused sign-in still
+  fail the page: they are not about the message. For the folder list the same: a folder that cannot
+  be read is left out the third time, and the next round reads the whole list again.
+- *Starting over.* An expired link starts a full pass; what is stored stays, and is shown, until the
+  pass ends, which then removes what it did not meet. The first time is immediate; a server that keeps
+  refusing its own links is asked with a growing pause. A round whose next link repeats, or that has
+  more than 1 000 pages plus one per message the server counts, is given up and started over the same
+  way; only a round that ends clears the growing pause, not its good pages.
+- *Odd values.* A message without a received time takes its sent time, then its last change, then
+  1970, so it is at the end of the list and not missing from it. Everything else has the model's
+  "nothing" (no sender, no subject, normal importance, not flagged).
+
+| How often | Default | Why |
+| --- | --- | --- |
+| The open folder and the Inbox | 30 s | New mail shows within half a minute; two small requests that nearly always answer "nothing". |
+| The folder list | 1 min | One request shows, by the counts it brings, every folder something happened in; those are checked at once. So a filed or read message elsewhere shows after a minute without asking each folder. |
+| Every other folder | 15 min | What the counts do not show (a flag, an edit, one in and one out). |
+| The account's addresses | 24 h | They change when an administrator changes them. |
+| On demand | at once | A refresh checks everything. Opening a list checks its folders, unless that was within 10 s. |
+
+An account with 50 folders so makes about 500 requests an hour; Outlook's limit is 10 000 in ten
+minutes.
+
+*Order.* The folder list; then checks of the watched folders that are due; then, for what was never
+read in full: the Inbox's newest page, the folder the user opened, the rest of the Inbox, the
+addresses, the stored folders whose counts moved (mail filed there shows although the first load of
+the others goes on), the other folders. So the first screen fills first, and a folder opened during a long first
+sync is read next.
+
+| What fails | What the engine does | What the status says |
+| --- | --- | --- |
+| Throttled, or the mailbox paused | Asks nothing for as long as Microsoft said, whatever the user does; without a time, 30 s doubling to 15 min, with jitter. The longer of the two counts, so "0 seconds" or a date in the past is no loop; the client's own retries keep to the same rule | *Slow* once it has lasted 2 min, with the time of the next try |
+| 5xx, no answer in time | That job waits (the same back-off) and the others go on; after 3 failing jobs in a row the account waits | *Slow* after 2 min; a problem if one watched folder failed 3 times |
+| Offline | With the portal: waits for it. Without: 5 s doubling to 5 min. When the network is back, a request still on the old connection is sent again | *Offline* |
+| Sign-in refused | Stops; a new sign-in brings a new engine | *Needs sign-in*, and the account is marked |
+| Access denied, over quota, no mailbox | For the folder list, or the whole account: it waits and tries again. For one folder: only that folder waits | A typed problem; one folder's only while the user looks at it |
+| Keyring locked | Waits for a refresh: each try would show the unlock prompt. The network going and coming back does not end this wait | A typed problem |
+| The store fails | Waits and tries again | A typed problem |
+| The folder is gone | The folder list is read | nothing |
+
+*The status* has when the account was last found up to date (kept between runs), what it is doing, and
+during the first load how many folders and messages are in. Regular checks do not show as syncing
+unless they find more than a page, so the status bar stays calm; the first look after a start, after
+being offline and after a refresh does, because "up to date" is not known before it.
+
+*The "To me" filter* needs every address of the account. They come from the profile (above), which the
+app's `User.Read` covers, and the sign-in's address is always one of them. If the profile cannot be
+read, that one is used until the next day.
+
+**Mail in the core** (`crates/core/src/mail`, the same day). The *mail hub* is one task beside the
+account manager. It starts an engine for each visible account and stops it when the account's removal
+starts; Undo starts a new one, which goes on from what is stored, and signing in again replaces it.
+The hub holds the open list and turns what the engines say into events (§9.4). At quit the engines
+stop first (at once, without waiting for the server; at most 1 s if the disk is stuck), then the
+manager closes the store, all inside the core's shutdown timeout.
+
+- *Events are gathered.* What the engines say only marks what is out of date; it is read from the
+  store and told together 30 ms after the first change and then at most every 250 ms, or four times
+  as long as the last reading took if that is more. A first sync of 100 000 messages is a thousand
+  pages and a few events per second. Nothing is told twice.
+- *What cannot be read is not forgotten.* When the store fails while something is read to be told, it
+  stays marked and is tried again after 1 s, doubling to a minute.
+- *The order can be trusted.* The hub does one thing at a time. A window that was read before a change
+  is answered before the change is told, so the newest thing the interface heard is always right.
 
 **Calendar in phase 1**
 - An invitation (`eventMessage` with `meetingMessageType` `meetingRequest`) is answered through its
@@ -445,6 +551,16 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   writes, read-only connections can be added beside it (WAL lets them read during a write).
   The connection caches up to 256 prepared statements: the list's queries differ by view, and each
   is prepared once.
+- **Settings** (2026-12-22, `crates/core/src/settings`) are one JSON file a person can read,
+  `$XDG_CONFIG_HOME/my-mail/settings.json`: `folder_pane_width` and `list_pane_width` (left out: the
+  design's), `folder_pane_shown`, `density` (`comfortable`, `compact`), `previews`, `conversations`.
+  It is read before the first frame, forgivingly: a value that is missing or makes no sense is the
+  default, and an unknown one is kept when the file is written, so an older my-mail does not lose a
+  newer one's. A change is written half a second later (dragging a pane writes once) and at the
+  latest when the core stops, to a new file renamed over the old one; a symbolic link stays a link.
+  A file that cannot be read, or is not a JSON object, is kept as `settings.json.old`. No fault here stops my-mail: it is
+  logged without the path, and the settings last until the core stops. The sort of a list is not
+  kept: DESIGN asks for it nowhere, so every list opens newest first.
 - **Folders and messages** (migration 2, 2026-12-15). Every new table is `STRICT`; everything an
   account has goes with it (`ON DELETE CASCADE`).
   - `folders`: our id (`INTEGER PRIMARY KEY AUTOINCREMENT`, so an id is never reused and a list or
@@ -463,6 +579,11 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
     Outlook does) and the subject without its `Re:`/`Fw:` markers in 17 languages. A message is
     unique by account and Graph id: Graph's immutable ids (§5) keep a message's id when it moves,
     so an upsert of a known id in another folder *moves* the row and it keeps our id.
+  - The folder pane (migration 3, 2026-12-22): `favourite_folders` (a folder and its position; an
+    added one goes to the end), `collapsed_accounts` and `collapsed_folders`. They are in the
+    database and not in the settings file because they name folders by our ids and go with them.
+  - `missing_messages` (migration 4, 2026-12-22): the messages a folder's sync heard of and could not
+    read, with how often they were given up and when to ask again (§5).
   - `recipients`: To and Cc, in order, at most 1000 of each a message (`MAX_RECIPIENTS`), with a
     lowercased address key. The list shows the first three To and the count.
   - `account_addresses`: the account's own addresses (its primary address when added; aliases
@@ -569,6 +690,71 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   D-Bus, so no process inherits anything; a command the application ever has to spawn calls
   `LaunchEnvironment::restore_for` on it, so a browser or viewer it opens does not run with
   Qt's generic theme. Nothing is spawned today.
+
+### 7.1 The sanitiser
+
+`my_mail_sanitize::sanitize(html, policy)` returns the message's HTML, its style sheet and a typed
+report. It never fails and does no I/O; it is CPU work, so the caller runs it in `spawn_blocking`.
+
+**How it works.** html5ever builds the tree a browser would build. Our writer walks it and writes
+only what is on the allow-lists; every value (addresses, CSS, classes) is read, checked and written
+anew, never copied. The result is then parsed and written again until nothing changes, and ammonia,
+with the same allow-list, must leave it unchanged too. So the viewer's parser sees the tree that was
+checked, and markup that means something else when it is parsed a second time (mutation XSS) does not
+survive. From the fifth round on, a value that still changes is left out, so one bad address costs
+itself and not the message. Should the markup not settle in eight rounds, or take too much work, only
+the text is shown.
+
+**The viewer's part** (M3): load `Sanitized::page` (it carries its own Content-Security-Policy),
+answer `my-mail-cid:` URLs (`content_id_of`) from the parts of the message shown and nothing else, let
+the request interceptor refuse everything but that scheme, `data:` pictures and, when allowed,
+`https:`, and treat every navigation as a request to open the link in the browser. The page's policy
+alone is not enough for the last two (checked in Chrome): under it a `<meta http-equiv="refresh">` still
+navigates and the host of an `<iframe>` still gets as far as setting up a connection. The sanitiser
+removes both elements; the interceptor and the navigation handler must refuse them as well, so that
+neither depends on the other.
+
+| Decision | Why |
+| --- | --- |
+| Our own writer, ammonia second | ammonia cannot clean `<style>` elements, count what it blocked, list links or limit work; as a second opinion it guards against our mistakes. |
+| SVG and MathML are removed whole, wherever they are | They have scripts, links and animation of their own, and nearly every published sanitiser bypass needs them. Mail shows pictures with `img`. |
+| `position` and its offsets, `z-index`, `transform` and negative margins are removed; `text-indent` may go 200 px and letter spacing 5 px below zero | A message cannot place one part over another at will (a false button over a real one). Outlook's lists need hanging indents. The interface itself is not in the page, so it cannot be covered. |
+| A box lower than 10 px cuts off what does not fit (`overflow: hidden` is added, `visible` removed); `opacity` below 0.1 becomes `visibility: hidden` and any other is removed; text colours that cover less than a tenth are removed | An unseen link must not lie over what follows it. Not covered: taller boxes with too much in them, zero widths and line heights still let content spill over its neighbours, as in every browser. So the interface must show a link's real target before it opens. |
+| `body` becomes the element `my-mail-body`; in the page every selector of the message ends in `:where(my-mail-body, my-mail-body *)`; ids and classes that start with `my-mail-` are removed | A message cannot style or name anything of ours. `:where` adds nothing to a selector's weight, so the message's rules win over each other and over the page's own (`:where(:any-link)`) as they should. `@scope` was tried first: in `@scope (my-mail-body)` a rule for `body` matches nothing, and in `@scope (body)` the message reaches our `<body>`. `:where` also needs no recent Chromium (88; Qt 6.12 has 140). |
+| Rules for `prefers-color-scheme` are removed | A message with colours of its own is shown on white paper in both themes (DESIGN §3.1). |
+| Allowed pictures load over HTTPS only; `http:` addresses are asked for over HTTPS | Everyone on the way could see what is read and change it. Browsers do the same with pictures in secure pages. A server without HTTPS shows nothing. |
+| Pictures on the user's own machine or network (`localhost`, private addresses, `.local`…) never load | A message must not send requests to the user's router. |
+| Tracking pixels (at most 1 × 1, or hidden) are counted as remote content and never load, even when pictures are allowed. Size and visibility are read from attributes, `style`, rules for one name, class or id, and hidden elements around the picture; backgrounds of 1 × 1 boxes count too | They show nothing; their only use is to report the reader. Not recognised: pixels sized by longer selectors or `@media`, pixels stretched to a visible size, and hidden pictures in a message that has a rule to show something (`display: block`), since they can be its variant for narrow windows. |
+| No picture and no `display` in `:hover`, `:visited`, `:active` and `:focus` rules, no rules for print (`screen` becomes `all`), no `<details>` | They would load a picture when the reader does something, and tell the sender. A message is printed as it is shown. Remaining: a rule for another width can show a picture when the window is resized or the paper is narrower; messages that adapt to their width need these. |
+| No rules that ask for the height or orientation of the window | The view is as high as the message, so such a rule could change what it asks about, back and forth. |
+| `srcset` and `<picture>` are reduced to one address | Fewer requests; the same picture. |
+| `cid:` becomes `my-mail-cid:` | A scheme that only our handler answers; `cid:` is left to nobody. |
+| `data:` only for PNG, JPEG, GIF and WebP whose bytes start as that format does, up to 2 MiB | An SVG is a document. Larger pictures belong in an attached part. |
+| Links keep `http`, `https`, `mailto` and `#place`; not `tel:`, `cid:` or relative ones | Nothing here answers the others, and mail has no base address. |
+| A link's name and password (`https://bank.example@evil.example/`) are removed; `mailto:` keeps only the recipients, subject and text, and `mailto://…` is no address | The first exists to be misread; `attach` would add the user's files. |
+| Links inside a link (in a table, say) stay and are all in the report; text belongs to the innermost | That is where a click goes, and leaving the inner one out would send the click elsewhere. |
+| `Link::claims` tells when any word of a link's text shows another place than the one it goes to: a web address, or a word that ends in a known public suffix. Hosts of one owner are the same place (`shop.example.com`, `www.example.com`), by the public suffix list (the `psl` crate, compiled in: `a.github.io` and `b.github.io` are two owners). Targets are ASCII (`xn--`) | The interface can show the difference, and no look-alike letter hides in an address. Text the message hides is left out of `Link::text`, and both readings are checked. A sentence without its space ("Yes.No") can be reported too: better told than not. Not recognised: text hidden or joined by longer selectors, by layout (floats, flex) or by its colour, and addresses in pictures. The list is as old as the crate, so `cargo update` keeps it current. |
+| Directional overrides (U+202D, U+202E) and `<bdo>` are removed; marks and embeddings stay | They show text backwards. Right-to-left mail does not need them. |
+| `role` and `aria-*` are removed, except `role="presentation"`/`"none"` and `aria-hidden="true"` | A message must not tell a screen reader something other than what is on the screen. |
+
+**Limits** (`Limits`): 8 MiB of HTML, 6 MiB of result, 100 000 elements, 256 levels, 512 KiB of style
+sheets, 256 attributes in a tag. Beyond them the message is cut or loses markup, and
+`Report::limits` says which one was reached, so the interface can tell the reader that text is
+missing. The size stays at 8 MiB because pictures inside the HTML make honest mail that large, and the
+target holds there: none of the messages made to be slow takes more than about two seconds.
+
+Time and memory follow the size because of what the parser is not given: tags nested too deep, all but
+the first 256 attributes of a tag and those nobody reads, comments, and end tags that end nothing (for
+each, html5ever would look through every open element; a test compares the trees with and without
+them). What is left is counted: the tree builder has 40 million steps for all rounds together; a thread
+of 1500 replies takes about a twentieth of them in each of its two or three rounds. A message that needs more is shown as text, which is
+taken from its tokens without building a tree. ammonia puts text together in quadratic time when it
+comes in many pieces (a message full of `&` or of short lines), so it is shown the text in one piece.
+Ordinary mail takes milliseconds and the slowest messages made to be slow one to two seconds, with
+about 110 MB at most: one more reason for `spawn_blocking`. `cargo bench -p my-mail-sanitize` has the
+numbers.
+
+**Plain-text bodies** do not come here: they are shown as text by the interface, without the web view.
 
 ## 8. Writing mail
 
@@ -678,71 +864,6 @@ for every later one.
 | `details` | `QString` | States 8, 13, 14: the technical lines, `\n`-separated: endpoint and HTTP status, OAuth error, AADSTS code and message, trace and correlation ids, UTC time; the keyring's or the database's error. No token, code or secret ever. |
 | `accountName`, `accountAddress`, `accountInitials`, `accountKind` | `QString` | The account a state is about: state 3 (signed in), 5 (already here), 11 (the account the sign-in was for), 12 (the account "Sign in again" was started for; empty after an add or a held sign-in that met a removal, and the card then says "This account"); `accountKind` is "Work" or "Personal". Shown as plain text: state 3 draws "Signed in as", the name (500 `text`) and "<address>." as separate plain runs; nothing the server sends is ever markup. |
 | `clientId` | `QString` | The application (client) id the administrator approves in the consent card: the one the core's `AdminApprovalNeeded` names, which is my-mail's own or the organisation's own registration. my-mail's own before any. |
-### 7.1 The sanitiser
-
-`my_mail_sanitize::sanitize(html, policy)` returns the message's HTML, its style sheet and a typed
-report. It never fails and does no I/O; it is CPU work, so the caller runs it in `spawn_blocking`.
-
-**How it works.** html5ever builds the tree a browser would build. Our writer walks it and writes
-only what is on the allow-lists; every value (addresses, CSS, classes) is read, checked and written
-anew, never copied. The result is then parsed and written again until nothing changes, and ammonia,
-with the same allow-list, must leave it unchanged too. So the viewer's parser sees the tree that was
-checked, and markup that means something else when it is parsed a second time (mutation XSS) does not
-survive. From the fifth round on, a value that still changes is left out, so one bad address costs
-itself and not the message. Should the markup not settle in eight rounds, or take too much work, only
-the text is shown.
-
-**The viewer's part** (M3): load `Sanitized::page` (it carries its own Content-Security-Policy),
-answer `my-mail-cid:` URLs (`content_id_of`) from the parts of the message shown and nothing else, let
-the request interceptor refuse everything but that scheme, `data:` pictures and, when allowed,
-`https:`, and treat every navigation as a request to open the link in the browser. The page's policy
-alone is not enough for the last two (checked in Chrome): under it a `<meta http-equiv="refresh">` still
-navigates and the host of an `<iframe>` still gets as far as setting up a connection. The sanitiser
-removes both elements; the interceptor and the navigation handler must refuse them as well, so that
-neither depends on the other.
-
-| Decision | Why |
-| --- | --- |
-| Our own writer, ammonia second | ammonia cannot clean `<style>` elements, count what it blocked, list links or limit work; as a second opinion it guards against our mistakes. |
-| SVG and MathML are removed whole, wherever they are | They have scripts, links and animation of their own, and nearly every published sanitiser bypass needs them. Mail shows pictures with `img`. |
-| `position` and its offsets, `z-index`, `transform` and negative margins are removed; `text-indent` may go 200 px and letter spacing 5 px below zero | A message cannot place one part over another at will (a false button over a real one). Outlook's lists need hanging indents. The interface itself is not in the page, so it cannot be covered. |
-| A box lower than 10 px cuts off what does not fit (`overflow: hidden` is added, `visible` removed); `opacity` below 0.1 becomes `visibility: hidden` and any other is removed; text colours that cover less than a tenth are removed | An unseen link must not lie over what follows it. Not covered: taller boxes with too much in them, zero widths and line heights still let content spill over its neighbours, as in every browser. So the interface must show a link's real target before it opens. |
-| `body` becomes the element `my-mail-body`; in the page every selector of the message ends in `:where(my-mail-body, my-mail-body *)`; ids and classes that start with `my-mail-` are removed | A message cannot style or name anything of ours. `:where` adds nothing to a selector's weight, so the message's rules win over each other and over the page's own (`:where(:any-link)`) as they should. `@scope` was tried first: in `@scope (my-mail-body)` a rule for `body` matches nothing, and in `@scope (body)` the message reaches our `<body>`. `:where` also needs no recent Chromium (88; Qt 6.12 has 140). |
-| Rules for `prefers-color-scheme` are removed | A message with colours of its own is shown on white paper in both themes (DESIGN §3.1). |
-| Allowed pictures load over HTTPS only; `http:` addresses are asked for over HTTPS | Everyone on the way could see what is read and change it. Browsers do the same with pictures in secure pages. A server without HTTPS shows nothing. |
-| Pictures on the user's own machine or network (`localhost`, private addresses, `.local`…) never load | A message must not send requests to the user's router. |
-| Tracking pixels (at most 1 × 1, or hidden) are counted as remote content and never load, even when pictures are allowed. Size and visibility are read from attributes, `style`, rules for one name, class or id, and hidden elements around the picture; backgrounds of 1 × 1 boxes count too | They show nothing; their only use is to report the reader. Not recognised: pixels sized by longer selectors or `@media`, pixels stretched to a visible size, and hidden pictures in a message that has a rule to show something (`display: block`), since they can be its variant for narrow windows. |
-| No picture and no `display` in `:hover`, `:visited`, `:active` and `:focus` rules, no rules for print (`screen` becomes `all`), no `<details>` | They would load a picture when the reader does something, and tell the sender. A message is printed as it is shown. Remaining: a rule for another width can show a picture when the window is resized or the paper is narrower; messages that adapt to their width need these. |
-| No rules that ask for the height or orientation of the window | The view is as high as the message, so such a rule could change what it asks about, back and forth. |
-| `srcset` and `<picture>` are reduced to one address | Fewer requests; the same picture. |
-| `cid:` becomes `my-mail-cid:` | A scheme that only our handler answers; `cid:` is left to nobody. |
-| `data:` only for PNG, JPEG, GIF and WebP whose bytes start as that format does, up to 2 MiB | An SVG is a document. Larger pictures belong in an attached part. |
-| Links keep `http`, `https`, `mailto` and `#place`; not `tel:`, `cid:` or relative ones | Nothing here answers the others, and mail has no base address. |
-| A link's name and password (`https://bank.example@evil.example/`) are removed; `mailto:` keeps only the recipients, subject and text, and `mailto://…` is no address | The first exists to be misread; `attach` would add the user's files. |
-| Links inside a link (in a table, say) stay and are all in the report; text belongs to the innermost | That is where a click goes, and leaving the inner one out would send the click elsewhere. |
-| `Link::claims` tells when any word of a link's text shows another place than the one it goes to: a web address, or a word that ends in a known public suffix. Hosts of one owner are the same place (`shop.example.com`, `www.example.com`), by the public suffix list (the `psl` crate, compiled in: `a.github.io` and `b.github.io` are two owners). Targets are ASCII (`xn--`) | The interface can show the difference, and no look-alike letter hides in an address. Text the message hides is left out of `Link::text`, and both readings are checked. A sentence without its space ("Yes.No") can be reported too: better told than not. Not recognised: text hidden or joined by longer selectors, by layout (floats, flex) or by its colour, and addresses in pictures. The list is as old as the crate, so `cargo update` keeps it current. |
-| Directional overrides (U+202D, U+202E) and `<bdo>` are removed; marks and embeddings stay | They show text backwards. Right-to-left mail does not need them. |
-| `role` and `aria-*` are removed, except `role="presentation"`/`"none"` and `aria-hidden="true"` | A message must not tell a screen reader something other than what is on the screen. |
-
-**Limits** (`Limits`): 8 MiB of HTML, 6 MiB of result, 100 000 elements, 256 levels, 512 KiB of style
-sheets, 256 attributes in a tag. Beyond them the message is cut or loses markup, and
-`Report::limits` says which one was reached, so the interface can tell the reader that text is
-missing. The size stays at 8 MiB because pictures inside the HTML make honest mail that large, and the
-target holds there: none of the messages made to be slow takes more than about two seconds.
-
-Time and memory follow the size because of what the parser is not given: tags nested too deep, all but
-the first 256 attributes of a tag and those nobody reads, comments, and end tags that end nothing (for
-each, html5ever would look through every open element; a test compares the trees with and without
-them). What is left is counted: the tree builder has 40 million steps for all rounds together; a thread
-of 1500 replies takes about a twentieth of them in each of its two or three rounds. A message that needs more is shown as text, which is
-taken from its tokens without building a tree. ammonia puts text together in quadratic time when it
-comes in many pieces (a message full of `&` or of short lines), so it is shown the text in one piece.
-Ordinary mail takes milliseconds and the slowest messages made to be slow one to two seconds, with
-about 110 MB at most: one more reason for `spawn_blocking`. `cargo bench -p my-mail-sanitize` has the
-numbers.
-
-**Plain-text bodies** do not come here: they are shown as text by the interface, without the web view.
-
 | `consentMessage` | `QString` | The message for the IT team with `clientId` (DESIGN §3.3), what `copyMessage` copies. |
 | `consentLead`, `consentIdLabel`, `consentClose` | `QString`, constant | The message's fixed parts, so the card draws the same words with the id in `mono` between them: `consentLead + "\n" + consentIdLabel + clientId + "\n" + consentClose` is `consentMessage` (the words are written once, in Rust; `tst_SignInCard` checks shown = copied). |
 | `finished(accountId)` | signal | The sign-in shown is over, decided by the core's states: signed in (the account), "Go to it" (the account already here), or back to `first-start` from any other state (empty). The sign-in dialog closes on it; with an account, the window (`Main.qml`, its only handler) opens Settings → Accounts with that account the current row (until M2, where the main window shows it). |
@@ -826,13 +947,14 @@ removed."
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `sections` | `QStringList` | The titles of the sections that are built, in order: today only "Accounts". The navigation lists exactly these. |
-| `section` | `int` | The section shown; kept between openings. With one section there is nothing to keep between runs; the setting is stored with the others when the second section is built (the core has no settings store yet). |
+| `section` | `int` | The section shown; kept between openings. With one section there is nothing to keep between runs; the setting is stored with the others when the second section is built (in the core's settings, §6). |
 | `showSection(index)` | invokable | Shows that section (out of range does nothing). |
 
 **The tests' identity platform.** Builds with the app's `test-endpoints` feature (turned on only
 by the app's own dev-dependency on itself, so only for `cargo test`) read
-`MY_MAIL_TEST_IDENTITY_PLATFORM` and accept plain `http` on a loopback address for it (auth's
-feature of the same name); no shipped build has the code. A value that is set but not usable
+`MY_MAIL_TEST_IDENTITY_PLATFORM` and accept plain `http` on a loopback address for it (auth's and
+graph's features of the same name); it is their Microsoft Graph too, under `/v1.0`. No shipped
+build has the code. A value that is set but not usable
 stops the app with an error before anything starts: a test never falls back to Microsoft.
 
 **Logging.** `MY_MAIL_DEBUG=1` turns on debug lines for my-mail's own code only (every `my_mail*`
@@ -840,6 +962,192 @@ target) and keeps every other library at warnings, so their debug output (reques
 bodies) never reaches the log. Nothing secret is logged at any level: the end-to-end test checks
 every app's log for tokens, the authorisation code, ID tokens (`eyJ`) and the people's names and
 addresses.
+
+### 9.3 The main window's contract (folders, list, status, commands)
+
+Written on 2026-12-22 from the approved drawings (DESIGN §3.1, §3.6, §3.7), before the bridge: the
+stand-ins in `app/qml/tests/mock/` have exactly this, `tests/qml.rs` (`the_main_window_s_contract_is_kept`)
+compares these tables with them and with the views' rows, and the views' tests (`tst_FolderPane`,
+`tst_MessageList`, `tst_StatusBar`, `tst_MainScreen`) define the behaviour the bridge keeps. When the
+objects exist they join `the_stand_ins_match_the_real_objects` and `mock/singletons/`, and `Main.qml`
+shows `MainScreen` for `Session.screen` `accounts`; until then the running app is as in §9.2.
+
+Everything here is on Qt's thread and answers at once from what the bridge holds. What needs the core
+is a `MailCommand`, and its events change the models later; no invokable waits. Invokables given a
+row that does not exist do nothing.
+
+**`Folders`** (`QAbstractListModel`): the folder pane's rows in order: the favourites, then each account
+with its folders, without what is collapsed. It is built from `MailEvent::Folders`, `Favourites` and
+`Sync` and the accounts list. Changes are replayed as inserts, removals and changes, never as a reset,
+so the keys and the scroll position stay.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `kind` | `QString` | `favourite`, `account`, `folder`, or `loading` (the three bars of an account whose folders are not here yet; the keys pass over it). |
+| `name` | `QString` | The folder's name as the server gives it, or the account's. |
+| `provider` | `QString` | An account's "Microsoft 365" or "Outlook.com". |
+| `depth` | `int` | A folder's level: 0 at the top. |
+| `count` | `QString` | The count as shown, empty for none; on a collapsed account its `collapsed_unread`. |
+| `countUnread` | `bool` | An unread count (accent, 600) rather than a total. |
+| `expandable`, `expanded` | `bool` | It has rows under it; they are shown. What is collapsed is kept between runs. |
+| `needsSignIn` | `bool` | An account whose sign-in no longer works. |
+| `current` | `bool` | The folder whose list is open: one row at most. |
+| `spokenName` | `QString` | The row's sentence for screen readers. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `currentRow` | `int` property | The row with `current`, -1 when it is not shown. |
+| `hasFavourites` | `bool` property | The "Favourites" heading shows. |
+| `openRow(row)` | invokable | Opens a favourite or a folder: `OpenList` with its scope, the filter back to All. |
+| `setExpanded(row, expanded)` | invokable | Opens or closes an account or a folder with subfolders. |
+| `favouriteAction(row)` | invokable, `QString` | What the menu offers: `add`, `remove`, or empty when it can be neither. |
+| `setFavourite(row, favourite)` | invokable | Adds the folder to the favourites or removes it. |
+| `accountOf(row)` | invokable, `QString` | The account's id, for `SignIn.signInAgain`. |
+| `parentRow(row)` | invokable, `int` | The row it is under, -1 for none (`Left`). |
+| `nextRow(row, step)` | invokable, `int` | The next row the keys can stand on, up (`step` -1) or down (1), -1 for none. |
+| `revealRequested(row)` | signal | The core opened a folder by itself ("Go to Inbox"): the keys go there. |
+
+**`Messages`** (`QAbstractListModel`): the open list. It has a row for **every** row of the list
+(`ListState::rows`, and the messages inside expanded conversations), and holds the data of those near
+the ones shown; the others say `loaded` false and are drawn as placeholders of the same height. The
+view reports what is on screen with `showRows`, once per change; the bridge then asks for the windows
+that are missing (`RequestWindow`), with some rows around them: `WindowStart::After` or `Before` a row it
+holds while scrolling, `Offset` after a jump. It drops what is far away. A date heading is on the
+first row of its section, so each window is read with one row before it.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `loaded` | `bool` | The row's data is here; when false every other role is empty. |
+| `section` | `QString` | The date section it is in ("Today"); empty when the list is not by date. |
+| `sectionStart` | `bool` | It is the first of its section and carries the heading. |
+| `child` | `bool` | A message inside an expanded conversation. |
+| `unread`, `selected` | `bool` | |
+| `sender` | `QString` | The sender, "To: name" in Sent Items and Drafts, the participants of a conversation, "You" for one's own message inside one. |
+| `initials` | `QString` | For the avatar. |
+| `time`, `subject`, `preview` | `QString` | As shown (DESIGN §3.1, "Time format"). One line each. |
+| `draft` | `bool` | |
+| `conversationCount` | `int` | How many messages the row stands for; 1 for one. |
+| `expanded` | `bool` | Its messages are shown under it. |
+| `importance`, `invitation`, `attachments`, `flagged` | `bool` | The marks. |
+| `spokenName` | `QString` | The row's sentence (DESIGN §5); the preview is its description. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `title`, `account` | `QString` properties | The folder's name and its account's ("All accounts" for a favourite). |
+| `state` | `QString` property | `loading` (the first load: `ListState::loading` and no rows), `rows` or `empty`. |
+| `emptyKind` | `QString` property | `inbox`, `folder`, `filter` or `focused`: the picture, and how the action looks. |
+| `emptyTitle`, `emptyNote`, `emptyAction` | `QString` properties | The words of the empty state; the note and the action may be empty. |
+| `currentRow` | `int` property | The selected row, -1 for none. It follows its message when rows come or go. |
+| `focus` | `QString` property | `focused` or `other`; empty when the list has no tabs. |
+| `otherLabel` | `QString` property | "Other" or "Other · 3". |
+| `filter` | `QString` property | `all`, `unread`, `flagged`, `to-me` or `has-files`. |
+| `sort` | `QString` property | `date`, `from`, `subject` or `size`. |
+| `reversed` | `bool` property | Not the sort's first direction (oldest first, Z to A, smallest first). |
+| `conversations`, `canGroup` | `bool` properties | The setting, and whether this list can be grouped (`ListView::groups_conversations`). |
+| `signInText`, `signInAccount` | `QString` properties | The bar over the list, empty for none, and the account it signs in. |
+| `showRows(first, last)` | invokable | The rows on screen. |
+| `selectRow(row)` | invokable | Selects it. |
+| `setExpanded(row, expanded)` | invokable | Opens or closes a conversation: its messages are inserted under it or removed. A selection inside moves to the conversation. |
+| `conversationRow(row)` | invokable, `int` | The conversation a `child` row is in. |
+| `setFilter(name)`, `setFocus(name)`, `sortBy(name)`, `setReversed(reversed)`, `setConversations(on)` | invokables | Another list of the same folder (`OpenList`). |
+| `runEmptyAction()` | invokable | "Show all", or the way to Other. |
+| `revealRequested(row)` | signal | Bring the row on screen; -1: another list, start at its top. |
+| `announcement(text)` | signal | Words for screen readers. |
+
+Rows are inserted, removed and changed one by one where the bridge knows where they are, and the view
+then keeps what is on screen in its place. After `ListChange::Everything` the rows keep their identity
+by message id.
+
+**`MailStatus`** (QObject): the status bar, from every account's `MailEvent::Sync`.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString` property | `synced`, `syncing`, `offline`, `slow`, `needs-sign-in` or `first-load`: the dot's colour. |
+| `text` | `QString` property | What it says; empty before the core has answered (no dot then). |
+| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. |
+| `hint` | `QString` property | "Press ? for keyboard shortcuts", from the milestone in which `?` works; empty before. |
+| `signInAccount` | `QString` property | The account the "Sign in" link signs in; empty for no link. |
+| `announcement(text)` | signal | A state worth saying aloud, at most once in 10 s for the same one. |
+
+**`Commands`** (`QAbstractListModel`): the core's command list (§9.1), one row for each key of each
+command that exists. A command of a later milestone is not in it, and its button in the window is
+disabled.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `commandId` | `QString` | M2: `toggle-folders`, `next-pane`, `previous-pane`, `sync-now`, `next-tab`, `previous-tab`, `go-to-inbox`, `next-message`, `previous-message`, `open-settings`, `show-mail`. Later: `new-mail`, `search`, `select-messages`, `show-calendar`. |
+| `keys` | `QString` | One key sequence, as DESIGN §4.1 writes it. |
+| `ready` | `bool` | It can run now. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `available` | `QStringList` property | The commands that exist. |
+| `keysOf(commandId)` | invokable, `QString` | Its first key, for tooltips and screen readers; empty for none. |
+| `run(commandId)` | invokable | Does it, from a key, a button or later the palette. |
+| `requested(commandId)` | signal | The effect is the window's: `toggle-folders`, `next-pane`, `previous-pane`, `open-settings`. |
+
+**`MainView`** (QObject): how the window is laid out, kept between runs with the settings.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `folderPaneWidth`, `listPaneWidth` | `int` properties | The widths the user chose; the view fits them to the window. |
+| `folderPaneShown` | `bool` property | Shown in a window wide enough for it. |
+| `previews` | `bool` property | Rows show previews. |
+| `setFolderPaneWidth(width)`, `setListPaneWidth(width)`, `setFolderPaneShown(shown)`, `setPreviews(shown)` | invokables | |
+| `setCompact(compact)` | invokable | The density setting, read back through `Session.compactDensity` as every token's. |
+
+Signing in again from the pane, the bar or the status bar calls `SignIn.signInAgain(account)` first and
+then asks the window for the sign-in dialog, as Settings does (§9.2).
+
+### 9.4 Mail commands and events
+
+What the objects of §9.3 use to talk to the core: `Command::Mail(MailCommand)` and
+`Event::Mail(MailEvent)` (`crates/core/src/mail/view.rs`; the types they carry are re-exported by the
+core).
+
+| Command | Meaning |
+| --- | --- |
+| `OpenList{list, view}` | Shows a list and closes the one before. `list` is a `ListId` the interface chooses, a new number each time; `view` is a `ListView` (folder or favourite, filter, Focused/Other, sort, reversed, grouping). Another filter or sort is another list. Answered with `ListChanged` or `ListClosed`. |
+| `RequestWindow{list, request, start, limit}` | Rows of the open list: from an offset (from the top or the end), or after or before a row's `RowKey`. At most 1 000. Always answered with `Window`, which repeats `list` and `request`. |
+| `RequestConversation{list, request, conversation, start, limit}` | The messages of a conversation the open list shows as one row, for showing them under it. `conversation` is a `ConversationKey`: the `folder` and `conversation` of the row's message. They are those the list holds (its filter and Focused/Other tab), in the list's order, the row's own message among them, so as many as the row's `count`. Windows work as above. Always answered with `Conversation`. |
+| `CloseList{list}` | The list is no longer shown. |
+| `SetCollapsed{row, collapsed}` | An account or a folder (`PaneRow`) of the pane, kept between runs. Answered with `Folders`. |
+| `SetFavourite{folder, favourite}` | Puts a folder at the end of the favourites or takes it out, kept between runs. Answered with `Favourites`. |
+| `Refresh` | "Sync now", every account. |
+| `Query` | Everything but the list again: folders, favourites, sync. |
+
+| Event | Meaning |
+| --- | --- |
+| `Folders(AccountFolders)` | An account's whole tree: rows in the pane's order (`id`, `name`, `role`, `depth`, `has_children`, `collapsed`, `unread`, `total`, `loaded`), the account's own `collapsed`, and `collapsed_unread`. Rows under a collapsed one are in it too. No rows: the folder list has not been read yet. |
+| `Favourites(Favourites)` | `counts`: unread in all inboxes, flagged, drafts. `folders`: the ones the user added, in order (`id`, `account`, `name`, `role`, `unread`, `total`, the same as in `Folders`). All inboxes, Flagged and Drafts are always there and cannot be removed: no row is left from which they could be added again. |
+| `ListChanged(ListUpdate)` | `state`: `rows` of this list; `messages` and `unread` of its folders, whatever the filter; `other_unread` with a Focused/Other tab; `loading` during a first load. `change`: `Everything`, or the ids of the messages `added`, `changed` and `removed`. `conversations`: in a list of conversations, those the added and changed messages are in. |
+| `ListClosed{list, reason}` | The folder is gone (or its account was removed), or the database failed. |
+| `Window(WindowAnswer)` | `Window{rows, more_before, more_after}`, or `ListClosed`, `BadStart` (a row key of another sort) or `Storage{details}`. |
+| `Conversation(ConversationAnswer)` | The conversation asked for, and a `ConversationWindow{rows, more_before, more_after}` or the same problems as `Window`. A row has its `key`, the `message`, and `own`: it is from one of the account's addresses ("You"). No rows: the conversation is not in the list any more. |
+| `Sync(AccountSync)` | An account's `SyncStatus`: `activity` (`UpToDate`, `Syncing`, `Offline`, `Slow`, `NeedsSignIn`, `Problem{kind, details, retry_at}`), `synced_at`, `first_load` (folders and messages, done and in all). |
+
+- **A list keeps its place.** The ids in `change` say which rows may be different; the rows
+  themselves come from windows. A window asked for from a row that is shown (`After`, `Before`) stays
+  right when mail arrives above it, also when that row itself is gone. More than 1 000 ids between two
+  events, and anything that changes a favourite as a whole, is `Everything`.
+- **No event carries a list.** `ListChanged` has counts and at most 1 000 ids, and rows only ever
+  come in the windows that were asked for, so a first sync of 100 000 messages costs the interface
+  no more than a small one. The bridge must not make 100 000 rows one at a time either: it inserts
+  and removes them as ranges.
+- **An expanded conversation is read again** when `conversations` names it, when a message shown in
+  it is among `changed` or `removed`, when its row's `count` is no longer the number of its messages,
+  and after `Everything`.
+- **What starts by itself.** After `Status` and `Accounts` the core sends `Folders` of each account
+  and `Favourites` from the store, before anything is asked of the server, so the window is full at
+  once, also offline. A removed account has no event of its own here: it is gone from `Accounts`.
+- A core without accounts answers `OpenList`, `RequestWindow` and `RequestConversation` with "closed"
+  and ignores the rest.
+
+**The settings** (§6), behind `MainView` and `Session.compactDensity`: `Core::settings()` gives a
+`Settings` before the first frame; `Command::ChangeSetting(SettingChange)` changes one value
+(`FolderPaneWidth`, `ListPaneWidth`, `FolderPaneShown`, `Density`, `Previews`, `Conversations`) and
+is answered with `Event::Settings(Settings)` when something changed; `Command::QuerySettings` asks
+for them again. A width of `None` is the design's.
 
 ## 10. Packaging
 

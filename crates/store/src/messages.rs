@@ -26,6 +26,7 @@ use tracing::debug;
 
 use crate::StoreError;
 use crate::folders;
+use crate::missing;
 use crate::sync::{self, Scope, SyncState};
 
 const TABLE: &str = "messages";
@@ -42,9 +43,10 @@ pub enum MessageChange {
     /// The message is new in the folder, or changed: it is written as given (and moved here if
     /// the account held it in another folder).
     Upsert(RemoteMessage),
-    /// The message changed: the fields the patch carries are written over the stored ones (and
-    /// it is moved here if the account held it in another folder). A message the account does
-    /// not hold is skipped ([`MessagesApplied::skipped`]): a patch is never a whole message.
+    /// The message changed: the fields the patch carries are written over the stored ones. Only
+    /// for a message stored in this folder. Any other is skipped ([`MessagesApplied::skipped`]):
+    /// a patch is never a whole message, and it does not move one either, because what changed
+    /// in the message in its other folder is not in the patch.
     Update {
         /// The server's id of the message.
         server_id: ServerId,
@@ -53,6 +55,16 @@ pub enum MessageChange {
     },
     /// The message left the folder (deleted, or moved away): its row in this folder is removed.
     Remove(ServerId),
+    /// The message is in the folder, and the server fails to give it. It is noted, and
+    /// [`Store::missing_messages`](crate::Store::missing_messages) names it from `retry_at` on,
+    /// until it is written or removed. If the account has it in another folder it stays there
+    /// meanwhile.
+    Missing {
+        /// The server's id of the message.
+        server_id: ServerId,
+        /// When to ask for it again.
+        retry_at: Timestamp,
+    },
 }
 
 /// A page of a folder's message delta, in the server's order.
@@ -332,20 +344,25 @@ pub(crate) fn summary(
 }
 
 /// The message `server_id` of the account keyed `account` as the server last described it,
-/// with every stored recipient; `None` when the account does not hold it.
+/// with every stored recipient; `None` when it is not in `folder`.
 fn stored_remote(
     connection: &Connection,
     path: &Path,
     account: &str,
+    folder: FolderId,
     server_id: &ServerId,
 ) -> Result<Option<RemoteMessage>, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let raw = connection
         .prepare_cached(&format!(
-            "SELECT {SUMMARY_COLUMNS} FROM messages m WHERE m.account_id = ?1 AND m.server_id = ?2"
+            "SELECT {SUMMARY_COLUMNS} FROM messages m \
+             WHERE m.account_id = ?1 AND m.server_id = ?2 AND m.folder_id = ?3"
         ))
         .map_err(sqlite)?
-        .query_row(params![account, server_id.as_str()], RawRow::read)
+        .query_row(
+            params![account, server_id.as_str(), folder.raw()],
+            RawRow::read,
+        )
         .optional()
         .map_err(sqlite)?;
     let Some(raw) = raw else {
@@ -409,28 +426,48 @@ fn stored_remote(
     }))
 }
 
-/// Which of `server_ids` the account `account` holds, in any folder.
+/// Which of `server_ids` are in `folder`.
 pub(crate) fn known(
     connection: &Connection,
     path: &Path,
-    account: AccountId,
+    folder: FolderId,
     server_ids: &[ServerId],
 ) -> Result<Vec<ServerId>, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let mut statement = connection
-        .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND server_id = ?2")
+        .prepare_cached(
+            "SELECT 1 FROM messages \
+             WHERE account_id = (SELECT account_id FROM folders WHERE id = ?1) \
+               AND server_id = ?2 AND folder_id = ?1",
+        )
         .map_err(sqlite)?;
-    let account = account.to_string();
     let mut found = Vec::new();
     for server_id in server_ids {
         if statement
-            .exists(params![account, server_id.as_str()])
+            .exists(params![folder.raw(), server_id.as_str()])
             .map_err(sqlite)?
         {
             found.push(server_id.clone());
         }
     }
     Ok(found)
+}
+
+/// Takes `server_id` out of `folder`, if it is there.
+fn remove(
+    connection: &Connection,
+    path: &Path,
+    folder: FolderId,
+    server_id: &ServerId,
+) -> Result<Option<MessageId>, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let removed: Option<i64> = connection
+        .prepare_cached("DELETE FROM messages WHERE folder_id = ?1 AND server_id = ?2 RETURNING id")
+        .map_err(sqlite)?
+        .query_row(params![folder.raw(), server_id.as_str()], |row| row.get(0))
+        .optional()
+        .map_err(sqlite)?;
+    Ok(removed.and_then(MessageId::from_raw))
 }
 
 /// Where the message sync of `folder` stands.
@@ -482,6 +519,7 @@ pub(crate) fn apply(
     for change in page.changes {
         match change {
             MessageChange::Upsert(message) => {
+                missing::forget(&transaction, path, folder_id, &message.server_id)?;
                 let written = upsert(&transaction, path, &account, &folder, &message, pass)?;
                 match written {
                     Written::Added(id) => applied.added.push(id),
@@ -494,36 +532,25 @@ pub(crate) fn apply(
                 }
             }
             MessageChange::Update { server_id, patch } => {
-                let Some(mut message) = stored_remote(&transaction, path, &account, &server_id)?
-                else {
+                let stored = stored_remote(&transaction, path, &account, folder_id, &server_id)?;
+                let Some(mut message) = stored else {
                     applied.skipped += 1;
                     continue;
                 };
                 patch.apply_to(&mut message);
-                match upsert(&transaction, path, &account, &folder, &message, pass)? {
-                    Written::Added(id) => applied.added.push(id),
-                    Written::Changed(id, from) => {
-                        applied.changed.push(id);
-                        if let Some(from) = from {
-                            moved_from.insert(from);
-                        }
-                    }
-                }
+                let written = upsert(&transaction, path, &account, &folder, &message, pass)?;
+                let (Written::Added(id) | Written::Changed(id, _)) = written;
+                applied.changed.push(id);
             }
+            MessageChange::Missing {
+                server_id,
+                retry_at,
+            } => missing::note(&transaction, path, folder_id, &server_id, retry_at)?,
             MessageChange::Remove(server_id) => {
-                let removed: Option<i64> = transaction
-                    .prepare_cached(
-                        "DELETE FROM messages WHERE folder_id = ?1 AND server_id = ?2 RETURNING id",
-                    )
-                    .map_err(sqlite)?
-                    .query_row(params![folder_id.raw(), server_id.as_str()], |row| {
-                        row.get(0)
-                    })
-                    .optional()
-                    .map_err(sqlite)?;
+                missing::forget(&transaction, path, folder_id, &server_id)?;
                 applied
                     .removed
-                    .extend(removed.and_then(MessageId::from_raw));
+                    .extend(remove(&transaction, path, folder_id, &server_id)?);
             }
         }
     }

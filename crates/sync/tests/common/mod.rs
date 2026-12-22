@@ -1,0 +1,295 @@
+//! Shared pieces of the engine's tests: the fake mailbox, and a bench with an engine over a
+//! temporary store.
+
+#![allow(dead_code, reason = "each test file uses a different part")]
+
+pub(crate) mod fake;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fake::{FakeGraph, FakeTokens};
+use my_mail_graph::GraphClient;
+use my_mail_model::{
+    AccountId, AppRegistration, DisplayName, Folder, FolderId, FolderRole, Grouping, IdentityKey,
+    ListScope, ListView, MessageSummary, NewAccount,
+};
+use my_mail_store::{Store, WindowStart};
+use my_mail_sync::{
+    Activity, Backoff, Connectivity, Engine, Notice, Parts, SyncConfig, SyncStatus,
+};
+use tempfile::TempDir;
+use tokio::sync::{mpsc, watch};
+
+/// Generous: a busy CI machine.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Checks only when asked to (every regular interval is an hour), and short waits after
+/// failures.
+pub(crate) fn on_demand() -> SyncConfig {
+    let mut config = SyncConfig::default();
+    config.watched_every = Duration::from_secs(3600);
+    config.folders_every = Duration::from_secs(3600);
+    config.others_every = Duration::from_secs(3600);
+    config.fresh_for = Duration::ZERO;
+    config.backoff = Backoff {
+        first: Duration::from_millis(40),
+        longest: Duration::from_millis(200),
+    };
+    config.offline_backoff = config.backoff;
+    config.message_backoff = config.backoff;
+    config
+}
+
+/// An account in a store, without an engine.
+pub(crate) async fn account(store: &Store, n: u8) -> AccountId {
+    let guid = |tail: u8| format!("00000000-0000-4000-8000-0000000000{tail:02x}");
+    store
+        .add_account(NewAccount {
+            identity: IdentityKey {
+                tenant_id: guid(0xaa).parse().unwrap(),
+                object_id: guid(n).parse().unwrap(),
+            },
+            address: format!("me{n}@example.com").parse().unwrap(),
+            display_name: DisplayName::new("Test Person"),
+            registration: AppRegistration::MyMail,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+/// One account's engine with everything around it.
+pub(crate) struct Bench {
+    pub(crate) fake: FakeGraph,
+    pub(crate) tokens: Arc<FakeTokens>,
+    pub(crate) store: Store,
+    pub(crate) dir: TempDir,
+    pub(crate) account: AccountId,
+    pub(crate) network: watch::Sender<Connectivity>,
+    pub(crate) config: SyncConfig,
+    pub(crate) opened: Option<ListScope>,
+    engine: Option<Engine>,
+    sender: mpsc::UnboundedSender<(AccountId, Notice)>,
+    notices: mpsc::UnboundedReceiver<(AccountId, Notice)>,
+    /// Every notice taken so far.
+    pub(crate) heard: Vec<Notice>,
+}
+
+impl Bench {
+    /// A mailbox and an empty store; the engine is not started yet.
+    pub(crate) async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let account = account(&store, 1).await;
+        let (sender, notices) = mpsc::unbounded_channel();
+        Self {
+            fake: FakeGraph::start().await,
+            tokens: Arc::default(),
+            store,
+            dir,
+            account,
+            network: watch::Sender::new(Connectivity::Unknown),
+            config: on_demand(),
+            opened: None,
+            engine: None,
+            sender,
+            notices,
+            heard: Vec::new(),
+        }
+    }
+
+    pub(crate) fn start(&mut self) {
+        assert!(self.engine.is_none());
+        self.engine = Some(Engine::start(Parts {
+            account: self.account,
+            graph: GraphClient::new(self.fake.config(), Arc::clone(&self.tokens)).unwrap(),
+            store: self.store.clone(),
+            network: self.network.subscribe(),
+            notices: self.sender.clone(),
+            opened: self.opened,
+            config: self.config,
+        }));
+    }
+
+    pub(crate) fn engine(&self) -> &Engine {
+        self.engine.as_ref().unwrap()
+    }
+
+    pub(crate) async fn stop(&mut self) {
+        self.engine.take().unwrap().stop().await;
+        while let Ok((_, notice)) = self.notices.try_recv() {
+            self.heard.push(notice);
+        }
+    }
+
+    /// The next notice.
+    pub(crate) async fn notice(&mut self) -> Notice {
+        let (account, notice) = tokio::time::timeout(PATIENCE, self.notices.recv())
+            .await
+            .expect("a notice in time")
+            .unwrap();
+        assert_eq!(account, self.account);
+        self.heard.push(notice.clone());
+        notice
+    }
+
+    /// The first notice `wanted` says yes to.
+    pub(crate) async fn until(&mut self, wanted: impl Fn(&Notice) -> bool) -> Notice {
+        loop {
+            let notice = self.notice().await;
+            if wanted(&notice) {
+                return notice;
+            }
+        }
+    }
+
+    /// The first status whose activity `wanted` says yes to.
+    pub(crate) async fn status(&mut self, wanted: impl Fn(&Activity) -> bool) -> SyncStatus {
+        let notice = self
+            .until(|notice| matches!(notice, Notice::Status(status) if wanted(&status.activity)))
+            .await;
+        match notice {
+            Notice::Status(status) => status,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn up_to_date(&mut self) -> SyncStatus {
+        self.status(|activity| *activity == Activity::UpToDate)
+            .await
+    }
+
+    /// Asks for new mail and waits until the account is up to date.
+    pub(crate) async fn refresh(&mut self) -> SyncStatus {
+        self.engine().refresh();
+        self.status(|activity| *activity == Activity::Syncing).await;
+        self.up_to_date().await
+    }
+
+    /// Asserts that no notice comes for a short while.
+    pub(crate) async fn quiet(&mut self) {
+        if let Ok(Some((_, notice))) =
+            tokio::time::timeout(Duration::from_millis(150), self.notices.recv()).await
+        {
+            panic!("expected silence, got {notice:?}");
+        }
+    }
+
+    pub(crate) async fn folders(&self) -> BTreeMap<String, Folder> {
+        self.store
+            .folders(self.account)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|folder| (folder.server_id.to_string(), folder))
+            .collect()
+    }
+
+    pub(crate) async fn folder(&self, server: &str) -> FolderId {
+        self.folders().await[server].id
+    }
+
+    /// The stored messages of a folder, newest first.
+    pub(crate) async fn messages(&self, server: &str) -> Vec<MessageSummary> {
+        messages(&self.store, self.folder(server).await).await
+    }
+
+    pub(crate) async fn ids(&self, server: &str) -> Vec<String> {
+        self.messages(server)
+            .await
+            .iter()
+            .map(|message| message.server_id.to_string())
+            .collect()
+    }
+
+    /// Asserts that the store holds exactly what the mailbox does: the folders with their names,
+    /// places and roles, and the messages of every folder that is shown.
+    pub(crate) async fn assert_same(&self) {
+        let stored = self.folders().await;
+        let (folders, mailbox) = {
+            let mailbox = self.fake.mailbox();
+            (mailbox.folders.clone(), mailbox.messages.clone())
+        };
+        let hidden = |id: &str| {
+            let mut at = id.to_owned();
+            while let Some(folder) = folders.get(&at) {
+                if folder.hidden {
+                    return true;
+                }
+                at.clone_from(&folder.parent);
+            }
+            false
+        };
+        let mail: Vec<&String> = folders
+            .iter()
+            .filter(|(_, folder)| !folder.search)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(stored.keys().collect::<Vec<_>>(), mail);
+        for (id, folder) in &stored {
+            let there = &folders[id];
+            assert_eq!(folder.name.as_str(), there.name, "{id}");
+            assert_eq!(folder.hidden, there.hidden, "{id}");
+            assert_eq!(folder.parent.as_ref().unwrap().as_str(), there.parent);
+            assert_eq!(folder.role, role(id), "{id}");
+            if hidden(id) {
+                continue;
+            }
+            let mut expected: Vec<_> = mailbox
+                .iter()
+                .filter(|(_, message)| message.folder == *id)
+                .map(|(id, message)| {
+                    (
+                        id.clone(),
+                        message.subject.clone(),
+                        message.read,
+                        message.flagged,
+                    )
+                })
+                .collect();
+            expected.sort();
+            let mut found: Vec<_> = messages(&self.store, folder.id)
+                .await
+                .into_iter()
+                .map(|message| {
+                    (
+                        message.server_id.to_string(),
+                        message.subject.to_string(),
+                        message.read,
+                        message.flag == my_mail_model::FlagStatus::Flagged,
+                    )
+                })
+                .collect();
+            found.sort();
+            assert_eq!(found, expected, "the messages of {id}");
+        }
+    }
+}
+
+pub(crate) fn role(server: &str) -> FolderRole {
+    match server {
+        "f-inbox" => FolderRole::Inbox,
+        "f-drafts" => FolderRole::Drafts,
+        "f-sent" => FolderRole::SentItems,
+        "f-deleted" => FolderRole::DeletedItems,
+        "f-junk" => FolderRole::JunkEmail,
+        "f-archive" => FolderRole::Archive,
+        _ => FolderRole::Regular,
+    }
+}
+
+/// Every message of a folder, newest first.
+pub(crate) async fn messages(store: &Store, folder: FolderId) -> Vec<MessageSummary> {
+    let mut view = ListView::new(ListScope::Folder(folder));
+    view.grouping = Grouping::Messages;
+    store
+        .list_window(view, WindowStart::Offset(0), 1000)
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| row.message)
+        .collect()
+}

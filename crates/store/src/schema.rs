@@ -165,10 +165,32 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         synced_at   INTEGER,
         CHECK ((cursor_kind IS NULL) = (cursor IS NULL))
     ) STRICT;",
+    // 3 (M2): what the user made of the folder pane (`pane.rs`): the folders among the
+    // favourites in their order, and what is collapsed. Rows of their own rather than columns of
+    // `accounts` and `folders`, which hold what the server and the sign-in say.
+    "CREATE TABLE favourite_folders (
+        folder_id INTEGER NOT NULL PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+        position  INTEGER NOT NULL UNIQUE
+    ) STRICT;
+    CREATE TABLE collapsed_accounts (
+        account_id TEXT NOT NULL PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE collapsed_folders (
+        folder_id INTEGER NOT NULL PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE
+    ) STRICT;",
+    // 4 (M2): messages a folder's sync heard of and could not read (`missing.rs`). The page that
+    // named them is behind the saved cursor, so without these rows nobody would ask again.
+    "CREATE TABLE missing_messages (
+        folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        server_id TEXT    NOT NULL,
+        tries     INTEGER NOT NULL CHECK (tries > 0),
+        retry_at  INTEGER NOT NULL,
+        PRIMARY KEY (folder_id, server_id)
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 4;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -428,10 +450,14 @@ mod tests {
             [
                 "account_addresses",
                 "accounts",
+                "collapsed_accounts",
+                "collapsed_folders",
+                "favourite_folders",
                 "folder_list_sync",
                 "folders",
                 "message_sync",
                 "messages",
+                "missing_messages",
                 "recipients",
                 "sqlite_sequence",
                 "sync_passes"
@@ -453,7 +479,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap(),
+            migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..2]).unwrap(),
             2
         );
         let account: (String, i64, i64) = connection
@@ -476,6 +502,78 @@ mod tests {
         assert_eq!(pass, 0);
     }
 
+    /// A database an earlier my-mail left, with something in every table it had, keeps all of it.
+    #[test]
+    fn every_version_is_brought_up_to_date_with_its_data() {
+        const ROWS: [&str; 4] = [
+            "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
+                'work_or_school', '11111111-2222-4333-8444-555555555555', \
+                '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
+                7, 0, 0);",
+            "INSERT INTO folders (id, account_id, server_id, name, role, unread_count, total_count, is_hidden, \
+                sync_mark) SELECT 5, id, 'f', 'Folder', 'inbox', 1, 1, 0, 0 FROM accounts;
+             INSERT INTO messages (id, account_id, folder_id, server_id, subject, subject_key, \
+                preview, correspondent_key, received_at, is_read, is_draft, flag, importance, \
+                has_attachments, meeting, classification, size, sync_mark) \
+                SELECT 9, account_id, id, 'm', 'Subject', 'subject', '', '', 3, 0, 0, 0, 1, 0, \
+                0, 0, -1, 0 FROM folders;
+             INSERT INTO recipients VALUES (9, 0, 0, 'You', 'you@example.com', 'you@example.com');
+             INSERT INTO folder_list_sync SELECT id, 'done', 'link', 1, 0, 8 FROM accounts;
+             INSERT INTO message_sync VALUES (5, 'next', 'page', 2, 1, NULL);
+             UPDATE sync_passes SET last = 2;",
+            "INSERT INTO favourite_folders VALUES (5, 0);
+             INSERT INTO collapsed_accounts SELECT id FROM accounts;
+             INSERT INTO collapsed_folders VALUES (5);",
+            "INSERT INTO missing_messages VALUES (5, 'x', 1, 0);",
+        ];
+        let rows = |connection: &Connection| -> Vec<(String, i64)> {
+            let count = |table: String| {
+                let sql = format!("SELECT count(*) FROM {table}");
+                let count = connection.query_row(&sql, [], |row| row.get(0)).unwrap();
+                (table, count)
+            };
+            tables(connection).into_iter().map(count).collect()
+        };
+        assert_eq!(ROWS.len(), MIGRATIONS.len());
+        for version in 1..MIGRATIONS.len() {
+            let mut connection = memory();
+            connection
+                .pragma_update(None, "foreign_keys", true)
+                .unwrap();
+            for (step, data) in ROWS[..version].iter().enumerate() {
+                migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..=step]).unwrap();
+                connection.execute_batch(data).unwrap();
+            }
+            let before = rows(&connection);
+            assert!(before.iter().all(|(_, count)| *count > 0), "{before:?}");
+            migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap();
+            let after = rows(&connection);
+            for table in &before {
+                assert!(
+                    after.contains(table),
+                    "from {version}: {table:?} in {after:?}"
+                );
+            }
+            // What came later takes its rows, and the message is the one it was.
+            for data in &ROWS[version..] {
+                connection.execute_batch(data).unwrap();
+            }
+            let subject: String = connection
+                .query_row("SELECT subject FROM messages WHERE id = 9", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(subject, "Subject");
+            // And it all still hangs off the account.
+            connection.execute("DELETE FROM accounts", []).unwrap();
+            let left: Vec<_> = rows(&connection)
+                .into_iter()
+                .filter(|(table, count)| *count > 0 && !table.starts_with('s'))
+                .collect();
+            assert_eq!(left, []);
+        }
+    }
+
     #[test]
     fn every_new_table_is_strict() {
         let mut connection = memory();
@@ -488,7 +586,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 8);
+        assert_eq!(tables.len(), 12);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

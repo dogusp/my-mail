@@ -2,6 +2,7 @@
 
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use crate::appearance::{self, Appearance, AppearanceReader, AppearanceSource, Pu
 use crate::command::CommandSender;
 use crate::driver::{self, AccountsLink, Handler, MailCore};
 use crate::event::{EventSink, Events};
+use crate::settings::{Keeper, Settings};
 use crate::signals::SignalGuard;
 use crate::status::StatusCell;
 use crate::{CoreError, ThemePreference};
@@ -49,6 +51,10 @@ pub struct CoreConfig {
     /// list is empty and account commands are ignored), as the tests of other parts do. The
     /// application uses [`AccountsConfig::system`].
     pub accounts: Option<AccountsConfig>,
+    /// The directory the settings are kept in; the application passes
+    /// [`default_settings_directory`](crate::default_settings_directory). `None` keeps them only
+    /// until the core stops.
+    pub settings: Option<PathBuf>,
 }
 
 impl Default for CoreConfig {
@@ -67,6 +73,7 @@ impl Default for CoreConfig {
             // keeps the window's first frame from waiting for it noticeably.
             appearance_wait: Duration::from_millis(300),
             accounts: None,
+            settings: None,
         }
     }
 }
@@ -108,6 +115,7 @@ pub struct Core {
     driver: Option<JoinHandle<()>>,
     commands: CommandSender,
     appearance: AppearanceReader,
+    settings: Settings,
     signals: Option<SignalGuard>,
     shutdown_timeout: Duration,
 }
@@ -133,26 +141,44 @@ impl Core {
     /// With `accounts`, the second event is the [`Event::Accounts`](crate::Event::Accounts) list,
     /// and removals left pending by an earlier run (its Undo window, or a crash) are finished in
     /// the background.
-    pub fn start(config: CoreConfig) -> Result<(Self, Events), CoreError> {
-        Self::start_inner(config, |runtime, accounts, events| match accounts {
-            None => Ok(MailCore::default()),
-            Some(accounts) => {
-                let status = StatusCell::default();
-                let opened = on_runtime(
-                    runtime,
-                    accounts::open(accounts, events.clone(), status.clone()),
-                )
-                .map_err(CoreError::Accounts)?;
-                Ok(MailCore::with_accounts(
-                    status,
-                    AccountsLink {
-                        inputs: opened.inputs,
-                        initial: opened.initial,
-                        run: Some(opened.run),
-                    },
-                ))
+    pub fn start(mut config: CoreConfig) -> Result<(Self, Events), CoreError> {
+        let (settings, keep) = Keeper::open(config.settings.take().as_deref());
+        let current = settings.current();
+        let (mut core, events) = Self::start_inner(config, |runtime, accounts, events| {
+            let handler = match accounts {
+                None => MailCore::default(),
+                Some(accounts) => {
+                    let status = StatusCell::default();
+                    let opened = on_runtime(
+                        runtime,
+                        accounts::open(accounts, events.clone(), status.clone()),
+                    )
+                    .map_err(CoreError::Accounts)?;
+                    MailCore::with_accounts(
+                        status,
+                        AccountsLink {
+                            inputs: opened.inputs,
+                            initial: opened.initial,
+                            run: Some(opened.run),
+                            mail: opened.mail,
+                        },
+                    )
+                }
+            };
+            if let Some(keep) = keep {
+                runtime.spawn(keep);
             }
-        })
+            Ok(handler.with_settings(settings))
+        })?;
+        core.settings = current;
+        Ok((core, events))
+    }
+
+    /// The settings the core started with, so the first frame is right. Changes come as
+    /// [`Event::Settings`](crate::Event::Settings).
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.settings
     }
 
     /// Starts a core around a handler made in advance (the tests' handlers).
@@ -222,6 +248,7 @@ impl Core {
                 driver: Some(driver),
                 commands: CommandSender::new(command_tx),
                 appearance: reader,
+                settings: Settings::default(),
                 signals,
                 shutdown_timeout: config.shutdown_timeout,
             },

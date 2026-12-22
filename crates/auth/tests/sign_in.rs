@@ -89,8 +89,7 @@ async fn a_whole_sign_in_through_the_browser() {
     let finish = tokio::spawn(pending.finish());
 
     // The browser asks for a favicon first, and something else probes the port: both ignored.
-    let favicon = common::browser()
-        .get(format!("{redirect_uri}/favicon.ico"))
+    let favicon = common::browser(&format!("{redirect_uri}/favicon.ico"))
         .send()
         .await
         .unwrap();

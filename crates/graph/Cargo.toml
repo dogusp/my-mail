@@ -39,7 +39,7 @@ url.workspace = true
 # resolver (version 2) keeps dev-dependency features out of normal builds. It deliberately has no
 # `compile_error!` without `debug_assertions`: `cargo test --release` builds the tests with it and
 # without debug assertions, and must keep working.
-test-endpoints = []
+test-endpoints = ["my-mail-auth/test-endpoints"]
 # Exposes the parsers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
 fuzzing = []
 

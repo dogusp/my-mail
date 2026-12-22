@@ -6,7 +6,6 @@
 mod common;
 
 use std::future::Future;
-use std::net::TcpListener as StdListener;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -127,12 +126,10 @@ async fn refresh_errors_lead_to_their_states() {
 
 #[tokio::test]
 async fn a_closed_port_is_offline() {
-    // A port that was free a moment ago: the connection is refused.
-    let port = StdListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port that is held and that nothing listens on: the connection is refused.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = closed.local_addr().unwrap().port();
     let platform =
         IdentityPlatform::at(format!("http://127.0.0.1:{port}").parse().unwrap()).unwrap();
     let authenticator = Authenticator::new(&AuthConfig::default().with_platform(platform)).unwrap();
@@ -501,6 +498,7 @@ async fn a_rejected_token_is_refreshed_once() {
 /// session's token; on `401`, reject it and send once more with a new one. Returns the last
 /// status.
 async fn graph_get(session: &Session<MemoryStore>, url: &str) -> u16 {
+    my_mail_auth::guard::local_only(&url.parse().unwrap());
     let http = reqwest::Client::new();
     let send = |token: AccessToken| {
         let request = http.get(url).bearer_auth(token.expose_secret());
@@ -739,4 +737,35 @@ async fn a_session_after_sign_in_starts_with_its_access_token() {
     );
     assert_eq!(count.load(Ordering::SeqCst), 1, "no refresh needed");
     assert!(!session.has_unsaved_refresh_token().await);
+}
+
+/// The tests' guard, from the outside: this test runs itself again as a process of its own,
+/// which asks a real address (one kept for documentation, which nothing answers) and must not live to tell.
+#[tokio::test]
+async fn a_test_that_asks_a_real_server_ends_with_an_error() {
+    const PROBE: &str = "MY_MAIL_GUARD_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        let platform = IdentityPlatform::at("https://192.0.2.1".parse().unwrap()).unwrap();
+        let config = AuthConfig::default().with_platform(platform);
+        let _ = Authenticator::new(&config)
+            .unwrap()
+            .refresh(&registration(), &account(), &old_token())
+            .await;
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_test_that_asks_a_real_server_ends_with_an_error",
+        ])
+        .env(PROBE, "1")
+        .env_remove("MY_MAIL_LIVE")
+        .output()
+        .unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(output.status.code(), Some(101), "{out}{err}");
+    assert!(err.contains("a test build asked 192.0.2.1"), "{err}");
 }

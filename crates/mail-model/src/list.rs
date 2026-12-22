@@ -1,7 +1,7 @@
 //! What the message list shows: which messages, filtered and sorted how, grouped or not
 //! (DESIGN §3.1, "Message list"). The store answers a [`ListView`] in windows of rows.
 
-use crate::{Classification, FolderId};
+use crate::{Classification, ConversationId, FolderId};
 
 /// Where the list's messages come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,6 +61,16 @@ pub enum Grouping {
     Conversations,
     /// One row per message.
     Messages,
+}
+
+/// A conversation as a list shows it: its messages in one folder. It names the conversation
+/// however its messages come and go, while the message its row shows is always the newest one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConversationKey {
+    /// The folder the messages are in.
+    pub folder: FolderId,
+    /// The conversation.
+    pub conversation: ConversationId,
 }
 
 /// A message list, fully described: the store counts it and reads it in windows.

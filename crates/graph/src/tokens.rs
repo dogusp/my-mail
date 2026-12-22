@@ -15,7 +15,10 @@ pub enum TokenProblem {
     SignInAgain,
     /// Microsoft's identity platform could not be reached: try again when online.
     Offline,
-    /// Anything else (a locked keyring, a throttled identity platform): try again later.
+    /// The keyring stayed locked. Asking again would show the user its unlock prompt again, so
+    /// it is left until the user asks for something.
+    KeyringLocked,
+    /// Anything else (no keyring, a throttled identity platform): try again later.
     Other,
 }
 

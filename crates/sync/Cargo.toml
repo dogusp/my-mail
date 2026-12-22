@@ -1,0 +1,43 @@
+[package]
+name = "my-mail-sync"
+description = "my-mail's sync engine: keeps an account's folders and message lists in the local store current with the server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `buffered`: the messages a page only half describes are fetched a few at a time.
+futures-util = { workspace = true, features = ["alloc"] }
+# The jitter of the back-off comes from the operating system's random numbers.
+getrandom = { workspace = true, features = ["std"] }
+# The server: Microsoft Graph's delta rounds.
+my-mail-graph.workspace = true
+# The types both sides are mapped onto.
+my-mail-model.workspace = true
+# Where everything is kept, with the cursor of every sync.
+my-mail-store.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
+# Stopping an engine from its handle.
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The fake token source hands out auth's access tokens; the live tests sign in with it.
+my-mail-auth.workspace = true
+# The tests' Microsoft Graph is a fake one on this computer.
+my-mail-graph = { workspace = true, features = ["test-endpoints"] }
+proptest.workspace = true
+# The live tests create and delete their own messages.
+reqwest = { workspace = true, features = ["rustls"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+url.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

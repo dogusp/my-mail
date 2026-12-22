@@ -349,7 +349,7 @@ impl GraphError {
             Self::Token(token) => match token.problem() {
                 TokenProblem::SignInAgain => ErrorKind::SignInAgain,
                 TokenProblem::Offline => ErrorKind::Offline,
-                TokenProblem::Other => ErrorKind::Other,
+                TokenProblem::KeyringLocked | TokenProblem::Other => ErrorKind::Other,
             },
             Self::Unauthorized { .. } => ErrorKind::SignInAgain,
             Self::Offline(_) | Self::Network(_) => ErrorKind::Offline,

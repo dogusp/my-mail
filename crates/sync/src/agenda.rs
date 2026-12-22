@@ -1,0 +1,859 @@
+//! What an engine does next, and how the account's sync stands: every decision about order, time
+//! and failures, without any I/O. The engine asks [`Agenda::next`] for a job, runs it, and
+//! reports how it went with [`Agenda::finished`]. The time is always given, so the tests move it
+//! as they like.
+//!
+//! **Order.** One job runs at a time. The cheap checks come first (the folder list; the open
+//! folder and the Inbox once they are stored), then the first page of an Inbox never read, so the
+//! newest mail is there at once, then what is left of the open folder, then what is left of the
+//! Inbox, then the stored folders something happened in (mail was filed there), then the other
+//! folders in the folder pane's order, those not yet stored before those only due for a check. A job reads one page, so a folder the user opens waits for one page at
+//! most, however large the folder being read.
+//!
+//! **Failures.** What is wrong with one folder makes only that folder wait. What is wrong with
+//! the account (offline, throttled, refused, no space) holds every job of this account, and only
+//! of this one: every account has its own agenda.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use my_mail_graph as graph;
+use my_mail_model::{FolderId, FolderRole, ListScope, Timestamp};
+use tokio::time::Instant;
+
+use crate::config::{SyncConfig, jitter};
+use crate::status::{Activity, Connectivity, FirstLoad, ProblemKind, SyncStatus};
+
+/// How many jobs in a row the server has to fail before the whole account waits.
+const FAILING_JOBS: u32 = 3;
+/// How many times in a row the server has to fail one job before it counts as a problem of that
+/// folder and not as a passing one.
+const FAILING_TRIES: u32 = 3;
+
+/// The time, on both clocks: the monotonic one decides, the wall clock is what the user is told.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Now {
+    pub(crate) at: Instant,
+    pub(crate) wall: Timestamp,
+}
+
+impl Now {
+    pub(crate) fn read() -> Self {
+        Self {
+            at: Instant::now(),
+            wall: Timestamp::now(),
+        }
+    }
+
+    fn after(self, wait: Duration) -> Self {
+        let millis = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+        Self {
+            at: self.at + wait,
+            wall: Timestamp::from_unix_millis(self.wall.unix_millis().saturating_add(millis)),
+        }
+    }
+}
+
+/// One step of work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Job {
+    /// The folder list's round.
+    Folders,
+    /// One page of a folder's messages.
+    Messages {
+        folder: FolderId,
+        server: graph::FolderId,
+    },
+    /// The account's own addresses.
+    Addresses,
+}
+
+impl Job {
+    /// Its name, for logs.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Folders => "folders",
+            Self::Messages { .. } => "messages",
+            Self::Addresses => "addresses",
+        }
+    }
+}
+
+/// What to do now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Turn {
+    Do(Job),
+    /// Nothing until then; `None` waits for the network, the user or a new sign-in.
+    Wait(Option<Instant>),
+}
+
+/// How a job went.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    /// The folder list is read to its end; these are the folders to keep in sync now.
+    Folders(Vec<Listed>),
+    /// A page is stored.
+    Page {
+        /// How many messages it added.
+        added: usize,
+        /// Whether the round goes on.
+        more: bool,
+    },
+    /// The server asked to start over, and the store is ready to.
+    Restarted,
+    /// The addresses are stored, or cannot be read; either way they wait for their next turn.
+    Addresses,
+    Failed(Fault),
+}
+
+/// Why a job failed, by what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// The account has to sign in again.
+    SignInAgain,
+    /// Microsoft cannot be reached.
+    Offline,
+    /// The server wants no requests from this account for a while: throttled, or it said when to
+    /// come back.
+    Busy { wait: Option<Duration> },
+    /// The server failed for the moment and did not say when to come back. One folder can fail
+    /// this way while the others work, so only the job waits, until several fail in a row.
+    Failing { details: String },
+    /// The account cannot be read. `retries` says whether trying again by itself makes sense.
+    Account {
+        kind: ProblemKind,
+        details: String,
+        retries: bool,
+    },
+    /// Only this job cannot be done.
+    Job { kind: ProblemKind, details: String },
+    /// The folder's round did not end, and starts over.
+    Endless { details: String },
+    /// The folder is gone on the server: the folder list will say so.
+    FolderGone,
+}
+
+/// A folder as the folder list has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listed {
+    pub(crate) id: FolderId,
+    pub(crate) server: graph::FolderId,
+    pub(crate) role: FolderRole,
+    pub(crate) unread: u32,
+    pub(crate) total: u32,
+    /// How much of it is stored; needed for a folder the agenda does not know yet.
+    pub(crate) stored: Stored,
+}
+
+/// How much of a folder is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Stored {
+    /// All of it, as of some moment.
+    pub(crate) whole: bool,
+    /// At least a page of it.
+    pub(crate) started: bool,
+    /// How many of its messages.
+    pub(crate) messages: u32,
+}
+
+/// When something is checked, and what is wrong with it.
+#[derive(Debug, Clone, Default)]
+struct Check {
+    /// Wanted as soon as possible.
+    asap: bool,
+    /// When it was last done.
+    done: Option<Instant>,
+    failures: u32,
+    /// Not before this, after a failure.
+    retry: Option<Now>,
+    problem: Option<(ProblemKind, String)>,
+    /// How often a round was started over since the last whole one, because the server asked for it
+    /// or because the round did not end. Good pages do not count against it.
+    restarts: u32,
+}
+
+impl Check {
+    /// When it is due; `None` is at once.
+    fn due(&self, every: Duration) -> Option<Instant> {
+        let regular = match self.done {
+            Some(done) if !self.asap => Some(done + every),
+            _ => None,
+        };
+        regular.max(self.retry.map(|retry| retry.at))
+    }
+
+    fn is_due(&self, every: Duration, now: Instant) -> bool {
+        self.due(every).is_none_or(|due| due <= now)
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.retry = None;
+        self.problem = None;
+    }
+
+    fn finished(&mut self, now: Now) {
+        self.succeeded();
+        self.asap = false;
+        self.done = Some(now.at);
+        self.restarts = 0;
+    }
+
+    fn wait(&mut self, until: Now) {
+        self.asap = true;
+        self.retry = Some(until);
+    }
+}
+
+/// A folder being kept in sync.
+#[derive(Debug, Clone)]
+struct Item {
+    id: FolderId,
+    server: graph::FolderId,
+    role: FolderRole,
+    unread: u32,
+    total: u32,
+    stored: Stored,
+    /// A round has been read in part.
+    in_round: bool,
+    /// The folder list says that something happened in it since it was read.
+    moved: bool,
+    check: Check,
+}
+
+/// What holds the whole account back, besides the server's own pause.
+#[derive(Debug, Clone)]
+struct Hold {
+    why: Why,
+    /// `None` until something changes.
+    until: Option<Now>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Why {
+    /// Nothing but a new sign-in, and with it a new engine, ends this.
+    SignIn,
+    Offline,
+    Problem(ProblemKind, String),
+}
+
+/// See the module's documentation.
+#[derive(Debug)]
+pub(crate) struct Agenda {
+    config: SyncConfig,
+    /// In the folder pane's order.
+    items: Vec<Item>,
+    folders: Check,
+    /// Whether the folder list is known, from the store or from the server.
+    listed: bool,
+    addresses: Check,
+    opened: Option<ListScope>,
+    network: Connectivity,
+    hold: Option<Hold>,
+    /// How many times in a row the account as a whole failed (offline, busy, a problem).
+    failures: u32,
+    /// The server asked for no requests before this. Nothing shortens it.
+    pause: Option<Now>,
+    /// Since when the server has been slow.
+    slow_since: Option<Instant>,
+    running: Option<(Job, Instant)>,
+    /// The first look since the start, since the network or the account came back, or since the
+    /// user asked for one: what happened meanwhile is not known, so "up to date" is not said
+    /// before it is over.
+    catching_up: bool,
+    first_load: bool,
+    /// How many jobs were done since the account was last found up to date.
+    done: u32,
+    synced_at: Option<Timestamp>,
+}
+
+impl Agenda {
+    /// An agenda with everything to be checked now. `synced_at` is when the account was last
+    /// found up to date in an earlier run.
+    pub(crate) fn new(config: SyncConfig, synced_at: Option<Timestamp>) -> Self {
+        Self {
+            config,
+            items: Vec::new(),
+            folders: Check::default(),
+            listed: false,
+            addresses: Check::default(),
+            opened: None,
+            network: Connectivity::Unknown,
+            hold: None,
+            failures: 0,
+            pause: None,
+            slow_since: None,
+            running: None,
+            catching_up: true,
+            first_load: true,
+            done: 0,
+            synced_at,
+        }
+    }
+
+    // ----- What it is told -----
+
+    /// The folders stored by an earlier run: they can be read before the folder list is checked.
+    pub(crate) fn restore(&mut self, folders: Vec<Listed>) {
+        self.listed = true;
+        self.first_load = folders.iter().any(|folder| !folder.stored.whole);
+        self.list(folders);
+    }
+
+    /// Takes the folder list, in the folder pane's order. A folder whose counts moved is checked
+    /// soon.
+    fn list(&mut self, folders: Vec<Listed>) {
+        let mut known: HashMap<FolderId, Item> = std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|item| (item.id, item))
+            .collect();
+        self.items = folders
+            .into_iter()
+            .map(|listed| match known.remove(&listed.id) {
+                Some(mut item) => {
+                    if (item.unread, item.total) != (listed.unread, listed.total) {
+                        item.check.asap = true;
+                        item.moved = true;
+                    }
+                    item.role = listed.role;
+                    item.unread = listed.unread;
+                    item.total = listed.total;
+                    item
+                }
+                None => Item {
+                    id: listed.id,
+                    server: listed.server,
+                    role: listed.role,
+                    unread: listed.unread,
+                    total: listed.total,
+                    stored: listed.stored,
+                    in_round: false,
+                    moved: false,
+                    check: Check::default(),
+                },
+            })
+            .collect();
+    }
+
+    /// The user opened a list (`None`: closed it). Its folders are checked at once, unless they
+    /// just were.
+    pub(crate) fn open(&mut self, scope: Option<ListScope>, now: Now) {
+        self.opened = scope;
+        let fresh_for = self.config.fresh_for;
+        for index in 0..self.items.len() {
+            let item = &mut self.items[index];
+            if is_open(scope, item)
+                && item
+                    .check
+                    .done
+                    .is_none_or(|done| done + fresh_for <= now.at)
+            {
+                item.check.asap = true;
+            }
+        }
+    }
+
+    /// The user asked for new mail now: everything is checked, and whatever was waiting to be
+    /// tried again is tried now. Only a pause the server asked for still holds.
+    pub(crate) fn refresh(&mut self) {
+        if self.is_signed_out() {
+            return;
+        }
+        self.catching_up = true;
+        self.hold = None;
+        self.failures = 0;
+        self.folders.succeeded();
+        self.folders.asap = true;
+        for item in &mut self.items {
+            item.check.succeeded();
+            item.check.asap = true;
+        }
+    }
+
+    /// The desktop says whether the computer is online.
+    pub(crate) fn network(&mut self, network: Connectivity, now: Now) {
+        if self.network == network {
+            return;
+        }
+        self.network = network;
+        if self.is_signed_out() {
+            return;
+        }
+        let offline = matches!(&self.hold, Some(hold) if hold.why == Why::Offline);
+        match network {
+            // What waits for the user goes on waiting: trying it again when the network is back
+            // would ask them once more (a locked keyring shows its prompt).
+            Connectivity::Offline if self.waits_for_the_user() => self.catching_up = true,
+            Connectivity::Offline => {
+                self.hold = Some(Hold {
+                    why: Why::Offline,
+                    until: None,
+                });
+                self.catching_up = true;
+            }
+            Connectivity::Online => {
+                if offline {
+                    self.hold = None;
+                    self.failures = 0;
+                }
+                // Whatever happened meanwhile is not known: look at what the user looks at.
+                self.folders.asap = true;
+                let opened = self.opened;
+                for item in &mut self.items {
+                    if is_watched(opened, item) {
+                        item.check.asap = true;
+                    }
+                }
+            }
+            Connectivity::Unknown => {
+                if offline && let Some(hold) = &mut self.hold {
+                    hold.until = Some(now);
+                }
+            }
+        }
+    }
+
+    /// A problem that only the user can end, by asking for new mail.
+    fn waits_for_the_user(&self) -> bool {
+        matches!(
+            &self.hold,
+            Some(Hold {
+                why: Why::Problem(..),
+                until: None
+            })
+        )
+    }
+
+    fn is_signed_out(&self) -> bool {
+        matches!(&self.hold, Some(hold) if hold.why == Why::SignIn)
+    }
+
+    // ----- What it decides -----
+
+    /// The job to do now, or how long to wait.
+    pub(crate) fn next(&mut self, now: Now) -> Turn {
+        let paused = self.pause.filter(|pause| pause.at > now.at);
+        if let Some(hold) = &self.hold {
+            match hold.until {
+                None => return Turn::Wait(None),
+                Some(until) if until.at > now.at => {
+                    let until = paused.map_or(until.at, |pause| pause.at.max(until.at));
+                    return Turn::Wait(Some(until));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(pause) = paused {
+            return Turn::Wait(Some(pause.at));
+        }
+        if let Some(job) = self.due(now.at) {
+            return Turn::Do(job);
+        }
+        self.settled(now);
+        Turn::Wait(self.next_due())
+    }
+
+    /// The most pressing job that is due.
+    fn due(&self, now: Instant) -> Option<Job> {
+        if self.folders.is_due(self.config.folders_every, now) {
+            return Some(Job::Folders);
+        }
+        if !self.listed {
+            return None;
+        }
+        let messages = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.check.is_due(self.every(item), now))
+            .map(|(position, item)| {
+                let rank = self.rank(item);
+                ((rank, !is_open(self.opened, item), position), item)
+            })
+            .min_by_key(|(key, _)| *key);
+        let addresses = self.addresses.is_due(self.config.addresses_every, now);
+        match messages {
+            Some(((rank, ..), item)) if !addresses || rank < Rank::Addresses => {
+                Some(Job::Messages {
+                    folder: item.id,
+                    server: item.server.clone(),
+                })
+            }
+            _ => addresses.then_some(Job::Addresses),
+        }
+    }
+
+    fn rank(&self, item: &Item) -> Rank {
+        let open = is_open(self.opened, item);
+        let inbox = item.role == FolderRole::Inbox;
+        match (item.stored.whole, open, inbox) {
+            (true, true, _) | (true, _, true) => Rank::Watched,
+            (false, _, true) if !item.stored.started => Rank::InboxStart,
+            (false, true, _) => Rank::Opened,
+            (false, _, true) => Rank::Inbox,
+            (true, ..) if item.moved => Rank::Moved,
+            (false, ..) => Rank::Rest,
+            (true, ..) => Rank::Regular,
+        }
+    }
+
+    fn every(&self, item: &Item) -> Duration {
+        if is_watched(self.opened, item) {
+            self.config.watched_every
+        } else {
+            self.config.others_every
+        }
+    }
+
+    /// When the next job is due, when none is now.
+    fn next_due(&self) -> Option<Instant> {
+        let folders = self.folders.due(self.config.folders_every);
+        if !self.listed {
+            return folders;
+        }
+        self.items
+            .iter()
+            .map(|item| item.check.due(self.every(item)))
+            .chain([folders, self.addresses.due(self.config.addresses_every)])
+            .flatten()
+            .min()
+    }
+
+    /// Nothing is due: the account is up to date, unless something it watches is failing.
+    fn settled(&mut self, now: Now) {
+        self.catching_up = false;
+        if self.done == 0 {
+            return;
+        }
+        self.done = 0;
+        if self.problem().is_none() {
+            self.synced_at = Some(now.wall);
+        }
+    }
+
+    // ----- How a job goes -----
+
+    /// The job is being done.
+    pub(crate) fn started(&mut self, job: Job, now: Now) {
+        self.running = Some((job, now.at));
+    }
+
+    /// The running job was given up without an answer: it stays due.
+    pub(crate) fn abandoned(&mut self) {
+        if let Some((job, _)) = self.running.take()
+            && let Some(check) = self.check(&job)
+        {
+            check.asap = true;
+        }
+    }
+
+    fn check(&mut self, job: &Job) -> Option<&mut Check> {
+        match job {
+            Job::Folders => Some(&mut self.folders),
+            Job::Addresses => Some(&mut self.addresses),
+            Job::Messages { folder, .. } => self
+                .items
+                .iter_mut()
+                .find(|item| item.id == *folder)
+                .map(|item| &mut item.check),
+        }
+    }
+
+    /// How the running job went.
+    pub(crate) fn finished(&mut self, job: &Job, outcome: Outcome, now: Now) {
+        let started = self.running.take().map_or(now.at, |(_, started)| started);
+        if !matches!(outcome, Outcome::Failed(_)) {
+            // The server answered: nothing holds the account any more.
+            self.hold = None;
+            self.failures = 0;
+            self.slow_since = None;
+            self.done = self.done.saturating_add(1);
+        }
+        match outcome {
+            Outcome::Folders(folders) => {
+                self.listed = true;
+                self.folders.finished(now);
+                self.list(folders);
+            }
+            Outcome::Addresses => self.addresses.finished(now),
+            Outcome::Restarted => self.restarted(job, now),
+            Outcome::Page { added, more } => self.page(job, added, more, now),
+            Outcome::Failed(fault) => self.failed(job, fault, started, now),
+        }
+        // A folder that cannot be read does not keep the rest from being "loaded".
+        let loaded = |item: &Item| item.stored.whole || item.check.problem.is_some();
+        if self.first_load && self.listed && self.items.iter().all(loaded) {
+            self.first_load = false;
+        }
+    }
+
+    fn page(&mut self, job: &Job, added: usize, more: bool, now: Now) {
+        let Job::Messages { folder, .. } = job else {
+            return;
+        };
+        let Some(item) = self.items.iter_mut().find(|item| item.id == *folder) else {
+            return;
+        };
+        item.stored.started = true;
+        item.stored.messages = item
+            .stored
+            .messages
+            .saturating_add(u32::try_from(added).unwrap_or(u32::MAX));
+        item.in_round = more;
+        if more {
+            item.check.succeeded();
+            item.check.asap = true;
+        } else {
+            item.stored.whole = true;
+            item.moved = false;
+            item.check.finished(now);
+        }
+    }
+
+    /// Starting over once is normal and happens at once; a server that keeps asking for it is
+    /// asked less and less often.
+    fn restarted(&mut self, job: &Job, now: Now) {
+        let backoff = self.config.backoff;
+        if let Job::Messages { folder, .. } = job
+            && let Some(item) = self.items.iter_mut().find(|item| item.id == *folder)
+        {
+            item.stored.whole = false;
+            item.in_round = false;
+        }
+        if let Some(check) = self.check(job) {
+            check.asap = true;
+            if check.restarts > 0 {
+                check.wait(now.after(backoff.wait(check.restarts, jitter())));
+            }
+            check.restarts += 1;
+        }
+    }
+
+    fn failed(&mut self, job: &Job, fault: Fault, started: Instant, now: Now) {
+        let config = self.config;
+        if let Some(check) = self.check(job) {
+            check.asap = true;
+        }
+        match fault {
+            Fault::SignInAgain => {
+                self.hold = Some(Hold {
+                    why: Why::SignIn,
+                    until: None,
+                });
+            }
+            Fault::Offline => {
+                self.failures = self.failures.saturating_add(1);
+                self.catching_up = true;
+                let wait = config.offline_backoff.wait(self.failures, jitter());
+                self.hold = Some(Hold {
+                    why: Why::Offline,
+                    // The portal will say when the network is back, if it said that it is gone.
+                    until: (self.network != Connectivity::Offline).then(|| now.after(wait)),
+                });
+            }
+            Fault::Busy { wait } => {
+                self.failures = self.failures.saturating_add(1);
+                let backoff = config.backoff.wait(self.failures, jitter());
+                self.hold = None;
+                self.slow_since.get_or_insert(started);
+                // The longer of the two: a server that says "0 seconds" is not asked in a loop.
+                self.pause_until(now.after(wait.map_or(backoff, |wait| wait.max(backoff))));
+            }
+            Fault::Failing { details } => {
+                self.failures = self.failures.saturating_add(1);
+                self.hold = None;
+                self.slow_since.get_or_insert(started);
+                if self.failures >= FAILING_JOBS {
+                    let failures = self.failures - FAILING_JOBS + 1;
+                    self.pause_until(now.after(config.backoff.wait(failures, jitter())));
+                }
+                if let Some(check) = self.check(job) {
+                    check.failures = check.failures.saturating_add(1);
+                    if check.failures >= FAILING_TRIES {
+                        check.problem = Some((ProblemKind::Unexpected, details));
+                    }
+                    let wait = config.backoff.wait(check.failures, jitter());
+                    check.wait(now.after(wait));
+                }
+            }
+            Fault::Account {
+                kind,
+                details,
+                retries,
+            } => {
+                self.failures = self.failures.saturating_add(1);
+                self.catching_up = true;
+                let wait = config.backoff.wait(self.failures, jitter());
+                self.hold = Some(Hold {
+                    why: Why::Problem(kind, details),
+                    until: retries.then(|| now.after(wait)),
+                });
+            }
+            Fault::Job { kind, details } => {
+                if let Some(check) = self.check(job) {
+                    check.failures = check.failures.saturating_add(1);
+                    check.problem = Some((kind, details));
+                    let wait = config.backoff.wait(check.failures, jitter());
+                    check.wait(now.after(wait));
+                }
+            }
+            Fault::Endless { details } => {
+                self.restarted(job, now);
+                if let Some(check) = self.check(job) {
+                    check.failures = check.failures.saturating_add(1);
+                    check.problem = Some((ProblemKind::Unexpected, details));
+                    // Not even once at once: the pages of the round were read for nothing.
+                    let wait = config.backoff.wait(check.restarts, jitter());
+                    check.wait(now.after(wait));
+                }
+            }
+            Fault::FolderGone => {
+                self.folders.asap = true;
+                if let Some(check) = self.check(job) {
+                    check.failures = check.failures.saturating_add(1);
+                    let wait = config.backoff.wait(check.failures, jitter());
+                    check.wait(now.after(wait));
+                }
+            }
+        }
+    }
+
+    fn pause_until(&mut self, until: Now) {
+        if self.pause.is_none_or(|pause| pause.at < until.at) {
+            self.pause = Some(until);
+        }
+    }
+
+    // ----- What it tells -----
+
+    /// The next moment the status changes by itself: when a slow server has been slow for long
+    /// enough to say so.
+    pub(crate) fn slow_at(&self, now: Instant) -> Option<Instant> {
+        self.slow_from().filter(|at| *at > now)
+    }
+
+    fn slow_from(&self) -> Option<Instant> {
+        self.slow_since
+            .or(self.running.as_ref().map(|(_, started)| *started))
+            .map(|since| since + self.config.slow_after)
+    }
+
+    /// What is wrong with the folder list or a folder the user watches.
+    fn problem(&self) -> Option<(&ProblemKind, &String, Option<Now>)> {
+        self.items
+            .iter()
+            .filter(|item| is_watched(self.opened, item))
+            .map(|item| &item.check)
+            .chain([&self.folders])
+            .find_map(|check| {
+                let (kind, details) = check.problem.as_ref()?;
+                Some((kind, details, check.retry))
+            })
+    }
+
+    /// How the account's sync stands.
+    pub(crate) fn status(&self, now: Now) -> SyncStatus {
+        SyncStatus {
+            activity: self.activity(now),
+            synced_at: self.synced_at,
+            first_load: self.first_load.then(|| self.progress()),
+        }
+    }
+
+    fn activity(&self, now: Now) -> Activity {
+        let ahead = |moment: Option<Now>| {
+            moment
+                .filter(|moment| moment.at > now.at)
+                .map(|moment| moment.wall)
+        };
+        match &self.hold {
+            Some(Hold {
+                why: Why::SignIn, ..
+            }) => return Activity::NeedsSignIn,
+            Some(Hold {
+                why: Why::Problem(kind, details),
+                until,
+            }) => {
+                return Activity::Problem {
+                    kind: *kind,
+                    details: details.clone(),
+                    retry_at: ahead(*until),
+                };
+            }
+            Some(Hold {
+                why: Why::Offline,
+                until,
+            }) => {
+                return Activity::Offline {
+                    retry_at: ahead(*until),
+                };
+            }
+            None => {}
+        }
+        if self.slow_from().is_some_and(|at| at <= now.at) {
+            return Activity::Slow {
+                retry_at: ahead(self.pause),
+            };
+        }
+        if let Some((kind, details, retry)) = self.problem() {
+            return Activity::Problem {
+                kind: *kind,
+                details: details.clone(),
+                retry_at: ahead(retry),
+            };
+        }
+        let reading = |item: &Item| item.in_round && item.check.failures == 0;
+        if self.first_load || self.catching_up || self.items.iter().any(reading) {
+            return Activity::Syncing;
+        }
+        Activity::UpToDate
+    }
+
+    fn progress(&self) -> FirstLoad {
+        let mut load = FirstLoad::default();
+        for item in &self.items {
+            let there = item.total.max(item.stored.messages);
+            let stored = if item.stored.whole {
+                there
+            } else {
+                item.stored.messages
+            };
+            load.folders += 1;
+            load.folders_done += u32::from(item.stored.whole);
+            load.messages = load.messages.saturating_add(there);
+            load.messages_done = load.messages_done.saturating_add(stored);
+        }
+        load
+    }
+}
+
+/// How pressing a folder is (the module's documentation has the order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Watched,
+    InboxStart,
+    Opened,
+    Inbox,
+    Addresses,
+    Moved,
+    Rest,
+    Regular,
+}
+
+fn is_open(opened: Option<ListScope>, item: &Item) -> bool {
+    match opened {
+        Some(ListScope::Folder(id)) => item.id == id,
+        Some(ListScope::AllInboxes) => item.role == FolderRole::Inbox,
+        Some(ListScope::Drafts) => item.role == FolderRole::Drafts,
+        // Flagged messages are in any folder; none of them is more pressing for it.
+        Some(ListScope::Flagged) | None => false,
+    }
+}
+
+fn is_watched(opened: Option<ListScope>, item: &Item) -> bool {
+    item.role == FolderRole::Inbox || is_open(opened, item)
+}
+
+#[cfg(test)]
+#[path = "agenda_tests.rs"]
+mod tests;

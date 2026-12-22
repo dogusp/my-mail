@@ -26,6 +26,8 @@ cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml", "qt_quickcontro
 my-mail-core.workspace = true
 # Only with `test-endpoints`: the identity platform the tests fake on this computer.
 my-mail-auth = { workspace = true, optional = true }
+# The same: that fake platform is their Microsoft Graph too.
+my-mail-graph = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
@@ -35,9 +37,16 @@ x11rb = { workspace = true, features = ["xfixes"] }
 
 [features]
 # The tests' own: the app reads `MY_MAIL_TEST_IDENTITY_PLATFORM` and accepts plain `http` on a
-# loopback address for it (`my-mail-auth`'s feature of the same name). Only the dev-dependency on
-# this package below turns it on, so no build of the app that is shipped has it.
-test-endpoints = ["dep:my-mail-auth", "dep:url", "my-mail-auth/test-endpoints"]
+# loopback address for it (the features of the same name of `my-mail-auth` and `my-mail-graph`).
+# Only the dev-dependency on this package below turns it on, so no build of the app that is shipped
+# has it.
+test-endpoints = [
+    "dep:my-mail-auth",
+    "dep:my-mail-graph",
+    "dep:url",
+    "my-mail-auth/test-endpoints",
+    "my-mail-graph/test-endpoints",
+]
 
 # Qt needs the main thread: this test brings its own `main`.
 [[test]]

@@ -1461,6 +1461,7 @@ dependencies = [
  "my-mail",
  "my-mail-auth",
  "my-mail-core",
+ "my-mail-graph",
  "my-mail-model",
  "my-mail-store",
  "proptest",
@@ -1513,11 +1514,14 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "my-mail-auth",
+ "my-mail-graph",
  "my-mail-model",
  "my-mail-store",
+ "my-mail-sync",
  "oo7",
  "proptest",
  "reqwest",
+ "rusqlite",
  "serde_json",
  "signal-hook",
  "tempfile",
@@ -1588,6 +1592,28 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "my-mail-sync"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "getrandom 0.4.4",
+ "my-mail-auth",
+ "my-mail-graph",
+ "my-mail-model",
+ "my-mail-store",
+ "proptest",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "wiremock",
 ]
 
 [[package]]

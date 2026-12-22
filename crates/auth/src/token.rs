@@ -165,6 +165,8 @@ impl TokenEndpoint {
         let mut retry = 0;
         loop {
             let sent_at = SystemTime::now();
+            #[cfg(feature = "test-endpoints")]
+            crate::guard::local_only(&url);
             let response = self
                 .http
                 .post(url.clone())

@@ -15,7 +15,7 @@ use my_mail_graph::{
     RetryPolicy, TokenProblem, WellKnownFolder,
 };
 use url::Url;
-use wiremock::matchers::{header, method};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn folder_answer(server: &MockServer) -> ResponseTemplate {
@@ -451,10 +451,10 @@ fn graph_at(base: &str, request_timeout: Duration) -> GraphClient<Arc<FakeTokens
 
 #[tokio::test]
 async fn no_connection_is_offline() {
-    // A port nothing listens on.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // A port that is held and that nothing listens on.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = closed.local_addr().unwrap();
     let base = format!("http://{address}/v1.0");
     let graph = graph_at(&base, Duration::from_secs(5));
     let error = inbox(&graph).await.unwrap_err();
@@ -563,4 +563,69 @@ async fn the_clients_debug_shows_no_token() {
     let debug = format!("{graph:?}");
     assert!(debug.contains("[token source]"), "{debug}");
     assert!(!debug.contains("token-1"), "{debug}");
+}
+
+#[tokio::test]
+async fn the_mailboxs_addresses_come_from_the_users_profile() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me"))
+        .and(query_param("$select", "mail,proxyAddresses"))
+        .respond_with(json(
+            200,
+            r#"{"mail": "person@example.com", "proxyAddresses": ["SMTP:person@example.com", "smtp:alias@example.com"]}"#
+                .to_owned(),
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let graph = client(&server);
+    assert_eq!(
+        graph.mailbox_addresses().await.unwrap(),
+        ["person@example.com", "alias@example.com"]
+    );
+    Mock::given(path("/v1.0/me"))
+        .respond_with(json(200, "[]".to_owned()))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        graph.mailbox_addresses().await.unwrap_err().kind(),
+        ErrorKind::Other
+    );
+    Mock::given(path("/v1.0/me"))
+        .respond_with(json(403, fixture("error-access-denied.json", &server)))
+        .mount(&server)
+        .await;
+    assert_eq!(
+        graph.mailbox_addresses().await.unwrap_err().kind(),
+        ErrorKind::AccessDenied
+    );
+}
+
+/// The tests' guard, from the outside: this test runs itself again as a process of its own,
+/// which asks a real address (one kept for documentation, which nothing answers) and must not live to tell.
+#[tokio::test]
+async fn a_test_that_asks_a_real_server_ends_with_an_error() {
+    const PROBE: &str = "MY_MAIL_GUARD_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        let graph = graph_at("https://192.0.2.1/v1.0", Duration::from_secs(5));
+        let _ = inbox(&graph).await;
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_test_that_asks_a_real_server_ends_with_an_error",
+        ])
+        .env(PROBE, "1")
+        .env_remove("MY_MAIL_LIVE")
+        .output()
+        .unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(output.status.code(), Some(101), "{out}{err}");
+    assert!(err.contains("a test build asked 192.0.2.1"), "{err}");
 }

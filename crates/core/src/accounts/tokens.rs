@@ -22,10 +22,12 @@ use my_mail_auth::{
     AccessToken, AccountIdentity, AuthError, AuthErrorKind, Authenticator, CredentialStoreError,
     RefreshToken, RefreshTokenStore, Session, SignInRegistration, SignedIn,
 };
+use my_mail_graph::{AccessTokens, TokenProblem, TokenUnavailable};
 use my_mail_model::AccountId;
-use tokio::sync::{Mutex, OnceCell, mpsc};
+use tokio::sync::{Mutex, OnceCell, mpsc, watch};
 
 use super::ports::Vault;
+use crate::mail::Mailbox;
 
 /// Why no access token could be had.
 #[derive(Debug, thiserror::Error)]
@@ -78,7 +80,12 @@ pub(crate) struct Shared<V> {
     pub(crate) needs_sign_in: mpsc::UnboundedSender<AccountId>,
     /// The token service of every visible account; the manager keeps it current.
     pub(crate) services: std::sync::Mutex<HashMap<AccountId, TokenService<V>>>,
+    /// The same, published for those who follow it (the mail hub runs a sync engine for each).
+    mailboxes: watch::Sender<Mailboxes<TokenService<V>>>,
 }
+
+/// The mailbox of every visible account: whose it is, and what gives it access tokens.
+pub(crate) type Mailboxes<M> = Vec<(AccountId, M)>;
 
 impl<V> Shared<V> {
     /// What the manager and its token services share.
@@ -94,7 +101,35 @@ impl<V> Shared<V> {
             writes,
             needs_sign_in,
             services: std::sync::Mutex::new(HashMap::new()),
+            mailboxes: watch::Sender::new(Vec::new()),
         }
+    }
+
+    /// Follows the visible accounts and their token services: a new account, a removed one, one
+    /// brought back and one signed in again (a new service) all show here.
+    pub(crate) fn mailboxes(&self) -> watch::Receiver<Mailboxes<TokenService<V>>> {
+        self.mailboxes.subscribe()
+    }
+
+    /// Publishes the token services after the manager changed them.
+    pub(crate) fn publish_mailboxes(&self) {
+        let mut now: Mailboxes<TokenService<V>> = self
+            .services()
+            .iter()
+            .map(|(id, service)| (*id, service.clone()))
+            .collect();
+        now.sort_by_key(|(id, _)| *id);
+        self.mailboxes.send_if_modified(|told| {
+            let same = told.len() == now.len()
+                && told
+                    .iter()
+                    .zip(&now)
+                    .all(|((a, old), (b, new))| a == b && old.is_same(new));
+            if !same {
+                *told = now;
+            }
+            !same
+        });
     }
 
     /// The token services, for the manager to change. Held only for a moment, never across an
@@ -118,6 +153,8 @@ struct Inner<V> {
     shared: Arc<Shared<V>>,
     alive: Arc<AtomicBool>,
     needs_sign_in: AtomicBool,
+    /// What a claims challenge of Microsoft Graph asks the next sign-in for.
+    claims: std::sync::Mutex<Option<String>>,
     session: OnceCell<Session<SessionVault<V>>>,
 }
 
@@ -143,6 +180,13 @@ impl<V> fmt::Debug for TokenService<V> {
                 &self.inner.needs_sign_in.load(Ordering::SeqCst),
             )
             .finish_non_exhaustive()
+    }
+}
+
+impl<V> TokenService<V> {
+    /// Whether both are the same service (clones of one).
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
@@ -213,6 +257,7 @@ impl<V: Vault> TokenService<V> {
                 shared,
                 alive,
                 needs_sign_in: AtomicBool::new(false),
+                claims: std::sync::Mutex::new(None),
                 session: OnceCell::new_with(session),
             }),
         }
@@ -221,6 +266,29 @@ impl<V: Vault> TokenService<V> {
     /// Whether the account has to sign in again.
     pub(crate) fn needs_sign_in(&self) -> bool {
         self.inner.needs_sign_in.load(Ordering::SeqCst)
+    }
+
+    /// Microsoft Graph refused the account's sign-in: the account has to sign in again, and the
+    /// interface is told. `claims` is what a claims challenge asked for; the next sign-in repeats
+    /// it ([`TokenService::claims`]).
+    pub(crate) fn refused(&self, claims: Option<String>) {
+        if claims.is_some() {
+            *self.lock_claims() = claims;
+        }
+        self.mark_needs_sign_in();
+    }
+
+    /// What the account's next sign-in has to ask for, after a claims challenge.
+    pub(crate) fn claims(&self) -> Option<String> {
+        self.lock_claims().clone()
+    }
+
+    fn lock_claims(&self) -> MutexGuard<'_, Option<String>> {
+        // Every change is one assignment: a panic cannot leave half of one.
+        self.inner
+            .claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Retires the service: the account was removed or signed in anew. Callers get
@@ -237,13 +305,6 @@ impl<V: Vault> TokenService<V> {
     }
 
     /// An access token good for at least auth's expiry margin.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Microsoft Graph's client (M2) is the first caller; the tests call it now"
-        )
-    )]
     pub(crate) async fn access_token(&self) -> Result<AccessToken, TokenError> {
         if !self.inner.alive.load(Ordering::SeqCst) {
             return Err(TokenError::Retired);
@@ -276,13 +337,6 @@ impl<V: Vault> TokenService<V> {
     }
 
     /// Forgets an access token Microsoft Graph refused, so the next request refreshes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Microsoft Graph's client (M2) is the first caller; the tests call it now"
-        )
-    )]
     pub(crate) async fn reject(&self, refused: &AccessToken) {
         if let Some(session) = self.inner.session.get() {
             session.reject(refused).await;
@@ -319,5 +373,44 @@ impl<V: Vault> TokenService<V> {
             // The manager may have stopped (shutdown); then nobody needs to hear it.
             let _ = self.inner.shared.needs_sign_in.send(self.inner.account);
         }
+    }
+}
+
+/// Where the account's Microsoft Graph client gets its access tokens.
+impl<V: Vault> AccessTokens for TokenService<V> {
+    async fn access_token(&self) -> Result<AccessToken, TokenUnavailable> {
+        let error = match TokenService::access_token(self).await {
+            Ok(token) => return Ok(token),
+            Err(error) => error,
+        };
+        let problem = match &error {
+            TokenError::SignInAgain => TokenProblem::SignInAgain,
+            // The account was removed or is being signed in anew: whoever asks is stopped, or
+            // replaced with the new service, any moment. Until then there is no answer to give:
+            // an error would only show the user a problem that is not one.
+            TokenError::Retired => return std::future::pending().await,
+            TokenError::Keyring(CredentialStoreError::Locked | CredentialStoreError::Dismissed) => {
+                TokenProblem::KeyringLocked
+            }
+            TokenError::Auth(error) if error.kind() == AuthErrorKind::Offline => {
+                TokenProblem::Offline
+            }
+            TokenError::Keyring(_) | TokenError::Auth(_) => TokenProblem::Other,
+        };
+        Err(TokenUnavailable::new(problem, error))
+    }
+
+    async fn reject(&self, refused: &AccessToken) {
+        TokenService::reject(self, refused).await;
+    }
+}
+
+impl<V: Vault> Mailbox for TokenService<V> {
+    fn is_same(&self, other: &Self) -> bool {
+        TokenService::is_same(self, other)
+    }
+
+    fn refused(&self, claims: Option<String>) {
+        TokenService::refused(self, claims);
     }
 }

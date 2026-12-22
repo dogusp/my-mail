@@ -195,14 +195,17 @@ pub(crate) fn s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-/// A browser: plain HTTP, no proxy, no redirects.
-pub(crate) fn browser() -> reqwest::Client {
+/// A browser that opens `url` on this computer: plain HTTP, no proxy, no redirects.
+pub(crate) fn browser(url: &str) -> reqwest::RequestBuilder {
+    let url: url::Url = url.parse().unwrap();
+    my_mail_auth::guard::local_only(&url);
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
+        .get(url)
 }
 
 /// What the browser saw after it followed the redirect.
@@ -214,8 +217,7 @@ pub(crate) struct Page {
 
 /// The browser follows Microsoft's redirect to `redirect_uri` with this query.
 pub(crate) async fn redirect(redirect_uri: &str, query: &str) -> Page {
-    let response = browser()
-        .get(format!("{redirect_uri}/?{query}"))
+    let response = browser(&format!("{redirect_uri}/?{query}"))
         .send()
         .await
         .unwrap();

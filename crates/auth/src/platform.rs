@@ -2,6 +2,8 @@
 
 use std::net::IpAddr;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use url::Url;
 
 use crate::AuthError;
@@ -28,6 +30,9 @@ pub const SCOPES: &[&str] = &[
 
 /// The longest `login_hint` sent: a sign-in name is an address or a phone number.
 const MAX_LOGIN_HINT: usize = 256;
+
+/// The longest claims request sent, in bytes of JSON; Microsoft's are a few hundred.
+const MAX_CLAIMS: usize = 4 * 1024;
 
 /// Where the identity platform is: Microsoft's global one by default. Tests point it at a local
 /// server.
@@ -132,6 +137,23 @@ pub(crate) struct AuthorizeRequest<'a> {
     pub(crate) state: &'a str,
     pub(crate) code_challenge: &'a str,
     pub(crate) login_hint: Option<&'a str>,
+    /// What a claims challenge asked for, base64 as Microsoft sent it.
+    pub(crate) claims: Option<&'a str>,
+}
+
+/// The JSON of a claims challenge, for the `claims` parameter: Microsoft's documentation ("Claims
+/// challenges, claims requests and client capabilities") sends it in base64 and takes it back
+/// decoded. `None` for anything that is not base64 of a JSON object of a sensible size: the
+/// sign-in then goes on without it.
+fn claims_request(challenge: &str) -> Option<String> {
+    let encoded = challenge.trim_end_matches('=');
+    let decoded = STANDARD_NO_PAD
+        .decode(encoded)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let object = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text);
+    (text.len() <= MAX_CLAIMS && object.is_ok()).then_some(text)
 }
 
 /// The URL the browser opens: authorisation code with PKCE (`S256`), the answer in the query.
@@ -139,6 +161,10 @@ pub(crate) struct AuthorizeRequest<'a> {
 /// Without a hint, `prompt=select_account` makes Microsoft show its account picker, so adding a
 /// second account does not silently reuse the browser's session of the first. With a hint (signing
 /// an account in again), Microsoft goes straight to that account.
+///
+/// After a claims challenge (Conditional Access asked for a stronger sign-in, or the session was
+/// revoked), `claims` repeats what the challenge asked for; without it Microsoft could answer
+/// from the browser's session with a token the resource refuses again.
 pub(crate) fn authorization_url(
     platform: &IdentityPlatform,
     request: &AuthorizeRequest<'_>,
@@ -165,6 +191,13 @@ pub(crate) fn authorization_url(
             }
             None => {
                 query.append_pair("prompt", "select_account");
+            }
+        }
+        if let Some(challenge) = request.claims {
+            if let Some(claims) = claims_request(challenge) {
+                query.append_pair("claims", &claims);
+            } else {
+                tracing::debug!("a claims challenge could not be read; signing in without it");
             }
         }
     }
@@ -295,6 +328,7 @@ mod tests {
                 state: "state-value",
                 code_challenge: "challenge-value",
                 login_hint: None,
+                claims: None,
             },
         )
         .unwrap();
@@ -339,6 +373,7 @@ mod tests {
                         state: "s",
                         code_challenge: "c",
                         login_hint: hint,
+                        claims: None,
                     },
                 )
                 .unwrap(),
@@ -367,5 +402,53 @@ mod tests {
         }
         let too_long = "a".repeat(MAX_LOGIN_HINT + 1);
         assert!(!build(Some(&too_long)).contains_key("login_hint"));
+    }
+
+    #[test]
+    fn a_claims_challenge_is_repeated_decoded() {
+        let registration = SignInRegistration::organisation(CLIENT, Tenant::Common);
+        let build = |claims: Option<&str>| {
+            pairs(
+                &authorization_url(
+                    &IdentityPlatform::microsoft(),
+                    &AuthorizeRequest {
+                        registration: &registration,
+                        redirect_uri: "http://localhost:1",
+                        state: "s",
+                        code_challenge: "c",
+                        login_hint: Some("person@example.com"),
+                        claims,
+                    },
+                )
+                .unwrap(),
+            )
+            .remove("claims")
+        };
+        // The example of Microsoft's documentation.
+        let challenge = "eyJhY2Nlc3NfdG9rZW4iOnsibmJmIjp7ImVzc2VudGlhbCI6dHJ1ZSwgInZhbHVlIjoiMTYwNDEwNjY1MSJ9fX0=";
+        assert_eq!(
+            build(Some(challenge)).as_deref(),
+            Some(r#"{"access_token":{"nbf":{"essential":true, "value":"1604106651"}}}"#)
+        );
+        // Both alphabets, with and without padding.
+        let text = r#"{"a":"??>>~~"}"#;
+        for encoded in [
+            base64::engine::general_purpose::STANDARD.encode(text),
+            URL_SAFE_NO_PAD.encode(text),
+        ] {
+            assert_eq!(build(Some(&encoded)).as_deref(), Some(text));
+        }
+        let long = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_CLAIMS));
+        for unusable in [
+            None,
+            Some(String::new()),
+            Some("not base64!".to_owned()),
+            Some(STANDARD_NO_PAD.encode("no JSON")),
+            Some(STANDARD_NO_PAD.encode("[1]")),
+            Some(STANDARD_NO_PAD.encode([0xff, 0xfe])),
+            Some(STANDARD_NO_PAD.encode(long)),
+        ] {
+            assert_eq!(build(unusable.as_deref()), None);
+        }
     }
 }

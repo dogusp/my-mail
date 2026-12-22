@@ -128,6 +128,7 @@ impl fmt::Debug for SignedIn {
 pub struct SignInRequest {
     registration: SignInRegistration,
     login_hint: Option<String>,
+    claims: Option<String>,
 }
 
 impl fmt::Debug for SignInRequest {
@@ -138,6 +139,7 @@ impl fmt::Debug for SignInRequest {
                 "login_hint",
                 &format_args!("{}", ids::redacted(self.login_hint.as_deref())),
             )
+            .field("claims", &self.claims.is_some())
             .finish()
     }
 }
@@ -149,6 +151,7 @@ impl SignInRequest {
         Self {
             registration,
             login_hint: None,
+            claims: None,
         }
     }
 
@@ -156,6 +159,15 @@ impl SignInRequest {
     #[must_use]
     pub fn with_login_hint(mut self, username: impl Into<String>) -> Self {
         self.login_hint = Some(username.into());
+        self
+    }
+
+    /// Asks for what a claims challenge wants (Conditional Access; the `claims` of the
+    /// `WWW-Authenticate` header, base64 as Microsoft sent it), so the tokens of this sign-in are
+    /// not refused for the same reason. A value that cannot be read is left out.
+    #[must_use]
+    pub fn with_claims(mut self, challenge: impl Into<String>) -> Self {
+        self.claims = Some(challenge.into());
         self
     }
 }
@@ -208,6 +220,7 @@ impl Authenticator {
                 state: &state_value,
                 code_challenge: pkce.challenge(),
                 login_hint: request.login_hint.as_deref(),
+                claims: request.claims.as_deref(),
             },
         )?;
         tracing::debug!(port = loopback.port(), "waiting for the browser's answer");

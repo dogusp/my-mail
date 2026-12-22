@@ -17,7 +17,7 @@
 
 use std::fmt;
 
-use my_mail_model::{Timestamp, is_bidi_control, is_default_ignorable};
+use my_mail_model::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::delta::RemovalReason;
@@ -578,13 +578,7 @@ fn mailbox(value: &Value) -> Option<Mailbox> {
     let address = email
         .get("address")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|address| {
-            address.len() <= MAX_ADDRESS_BYTES
-                && !address
-                    .chars()
-                    .any(|c| c.is_control() || is_default_ignorable(c) || is_bidi_control(c))
-        })
+        .and_then(|address| text::address(address, MAX_ADDRESS_BYTES))
         .map(str::to_owned)
         .unwrap_or_default();
     (!name.is_empty() || !address.is_empty()).then_some(Mailbox { name, address })

@@ -19,7 +19,7 @@ use crate::limiter::Limiter;
 use crate::messages::{self, MESSAGE_SELECT, MessageChange, MessageId, MessageRecord};
 use crate::retry::{self, RetryPolicy};
 use crate::tokens::{AccessTokens, Redacted};
-use crate::{challenge, text};
+use crate::{challenge, profile, text};
 
 /// The largest answer read. A page of 100 messages with their recipients is well under a
 /// megabyte; a mailing list with thousands of recipients on every message is not.
@@ -326,6 +326,28 @@ impl<T: AccessTokens> GraphClient<T> {
         }
     }
 
+    /// The addresses the mailbox receives mail at, the main one first, as the user's profile lists
+    /// them (`GET /me?$select=mail,proxyAddresses`, which the `User.Read` permission allows).
+    ///
+    /// `proxyAddresses` ("a list of mail addresses for a user that are tied to a single mailbox")
+    /// exists for work and school accounts; a personal account answers without it, and then only
+    /// the main address is known. The user's `otherMails` are left out: they are contact
+    /// addresses elsewhere, not addresses of this mailbox. The addresses are Microsoft's text,
+    /// cleaned like a message's; the caller checks them before treating them as addresses.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GraphError`].
+    pub async fn mailbox_addresses(&self) -> Result<Vec<String>, GraphError> {
+        let mut url = self.inner.config.endpoint.me([]);
+        url.query_pairs_mut()
+            .append_pair("$select", profile::PROFILE_SELECT);
+        let body = self.get(url, Request::Plain, &[]).await?;
+        let value: serde_json::Value = serde_json::from_slice(&body.bytes)
+            .map_err(|_| unexpected(body.status, "the answer is not JSON"))?;
+        profile::parse_addresses(&value).map_err(|problem| unexpected(body.status, problem))
+    }
+
     /// `GET url` for one item: `None` when Graph says it does not exist.
     async fn get_item(&self, url: Url, prefer: &[HeaderValue]) -> Result<Option<Body>, GraphError> {
         match self.get(url, Request::Plain, prefer).await {
@@ -605,6 +627,8 @@ impl<T: AccessTokens> GraphClient<T> {
             for preference in prefer {
                 builder = builder.header("Prefer", preference.clone());
             }
+            #[cfg(feature = "test-endpoints")]
+            my_mail_auth::guard::local_only(url);
             let response = builder.send().await.map_err(transport_error)?;
             let status = response.status();
             if status.is_success() {
@@ -633,7 +657,10 @@ impl<T: AccessTokens> GraphClient<T> {
                     retry_after,
                 ));
             }
-            let wait = retry_after.unwrap_or_else(|| policy.backoff(retry, retry::jitter()));
+            // Never sooner than our own back-off: "0 seconds", or a date that has passed, would
+            // be a loop.
+            let backoff = policy.backoff(retry, retry::jitter());
+            let wait = retry_after.map_or(backoff, |asked| asked.max(backoff));
             if retry::is_throttling(status) || retry_after.is_some() {
                 // Microsoft counts every request of a throttled client: hold the whole mailbox.
                 self.inner.limiter.pause(wait);

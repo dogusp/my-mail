@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use super::support::{Bench, Person, Platform};
-use crate::accounts::network::Connectivity;
 use crate::accounts::{ParentWindow, SignInFailure, SignInState, SignInTarget};
 use crate::{Command, Event};
+use my_mail_sync::Connectivity;
 
 fn ours() -> Command {
     Command::StartSignIn {
@@ -61,7 +61,7 @@ async fn a_sign_in_offline_starts_again_once_when_the_network_is_back() {
     assert_eq!(fails_offline(&mut bench).await, offline(true));
     bench.quiet().await;
     // The connection comes back: the same sign-in starts again, in the same window.
-    bench.platform.come_online().await;
+    bench.platform.come_online();
     bench.network.send_replace(Connectivity::Online);
     signs_in(&mut bench, 1).await;
     let opened = bench.browser.opened();
@@ -154,7 +154,7 @@ async fn cancel_or_another_sign_in_disarms_the_retry() {
         window: ParentWindow::none(),
     });
     assert_eq!(fails_offline(&mut bench).await, offline(true));
-    bench.platform.come_online().await;
+    bench.platform.come_online();
     bench.network.send_replace(Connectivity::Online);
     signs_in(&mut bench, 1).await;
     let opened = bench.browser.opened();
@@ -183,7 +183,7 @@ async fn signing_in_again_offline_is_repeated_for_the_same_account() {
     });
     assert_eq!(fails_offline(&mut bench).await, offline(true));
     bench.platform.signs_in(&person);
-    bench.platform.come_online().await;
+    bench.platform.come_online();
     bench.network.send_replace(Connectivity::Online);
     let SignInState::WaitingForBrowser { url } = bench.state().await else {
         panic!("not waiting");

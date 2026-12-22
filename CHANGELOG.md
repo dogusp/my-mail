@@ -7,8 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-The first steps: the window, signing in and the accounts. my-mail cannot read mail yet; folders
-and the message list come next.
+The first steps: the window, signing in and the accounts. my-mail cannot show mail yet: it
+already fetches the folders and the message lists and keeps them on this computer, and showing
+them comes next.
 
 ### Added
 
@@ -24,6 +25,9 @@ and the message list come next.
   and more.
 - Settings → Accounts: put your accounts in the order you like, sign in again, or remove one.
   Removing asks nothing and offers Undo; it deletes only what my-mail keeps on this computer.
+- The folders and message lists of your accounts are fetched in the background and kept up to date
+  on this computer (sender, subject, first words; the whole messages come later). my-mail only
+  reads: it changes nothing in your mailbox.
 - Light and dark, following the system's preference, its higher-contrast setting and its
   reduced-motion setting. `--theme light`, `--theme dark` or `--theme system` (or the
   `MY_MAIL_THEME` environment variable) choose one by hand.

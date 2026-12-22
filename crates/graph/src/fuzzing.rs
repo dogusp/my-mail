@@ -21,7 +21,7 @@ use crate::delta::{self, RawNext};
 use crate::error::{GraphError, ServiceError};
 use crate::folders::{self, FolderChange};
 use crate::messages::{self, MessageChange};
-use crate::text;
+use crate::{profile, text};
 
 fn assert_line(text: &str, max_chars: usize) {
     assert!(text.chars().count() <= max_chars, "longer than {max_chars}");
@@ -65,6 +65,19 @@ pub fn folder(item: &serde_json::Value) {
         }
         Ok(FolderChange::Removed { id, .. }) => assert_id(id.as_str()),
         Err(_) => {}
+    }
+}
+
+/// The user's profile: its addresses are clean and short enough.
+pub fn addresses(user: &serde_json::Value) {
+    for address in profile::parse_addresses(user).unwrap_or_default() {
+        assert!(!address.is_empty() && address.len() <= 512);
+        assert!(
+            !address
+                .chars()
+                .any(|c| c.is_control() || is_bidi_control(c) || is_default_ignorable(c)),
+            "an invisible character in an address"
+        );
     }
 }
 

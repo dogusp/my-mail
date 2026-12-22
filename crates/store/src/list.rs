@@ -23,16 +23,17 @@
 //! answers with one seek. Counts, participants and marks are read for the rows of a window only.
 //! A message without a conversation id is a conversation of its own.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
 
 use my_mail_model::{
-    CONVERSATION_PARTICIPANTS, ClaimedAddress, ConversationSummary, DisplayName, Folder, FolderId,
-    FolderRole, ListFilter, ListScope, ListView, Mailbox, MessageId, MessageSummary, SortBy,
+    CONVERSATION_PARTICIPANTS, ClaimedAddress, ConversationId, ConversationKey,
+    ConversationSummary, DisplayName, Folder, FolderId, FolderRole, Grouping, ListFilter,
+    ListScope, ListView, Mailbox, MessageId, MessageSummary, SortBy,
 };
 use rusqlite::types::Value;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::StoreError;
 use crate::messages::{self, classification_to_column};
@@ -79,6 +80,18 @@ pub struct RowKey {
 }
 
 impl RowKey {
+    /// The place of `message` in a list sorted by date, as a window reads it: for whoever has to
+    /// make up windows of their own (the interface's tests).
+    #[must_use]
+    pub fn by_date(message: &MessageSummary) -> Self {
+        Self {
+            sort: SortBy::Date,
+            value: SortValue::None,
+            received_at: message.received_at.unix_millis(),
+            id: message.id.raw(),
+        }
+    }
+
     /// What the list the row was read from is sorted by.
     #[must_use]
     pub fn sort(&self) -> SortBy {
@@ -124,6 +137,28 @@ pub struct Window {
     /// Whether rows come before the first one.
     pub more_before: bool,
     /// Whether rows come after the last one.
+    pub more_after: bool,
+}
+
+/// One message of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRow {
+    /// Its place in the conversation.
+    pub key: RowKey,
+    /// The message.
+    pub message: MessageSummary,
+    /// Whether it is from the account itself, by one of its own addresses.
+    pub own: bool,
+}
+
+/// A window of a conversation's messages.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConversationWindow {
+    /// The messages, in the list's order.
+    pub rows: Vec<ConversationRow>,
+    /// Whether messages come before the first one.
+    pub more_before: bool,
+    /// Whether messages come after the last one.
     pub more_after: bool,
 }
 
@@ -255,9 +290,11 @@ impl Order {
 
 /// Where one `SELECT` of a list reads from.
 #[derive(Debug, Clone, Copy)]
-enum Arm {
+enum Arm<'a> {
     /// One folder.
     Folder(FolderId),
+    /// One conversation in a folder.
+    Conversation(FolderId, &'a ConversationId),
     /// Every flagged message (the Flagged favourite).
     Flagged,
 }
@@ -283,7 +320,11 @@ fn folders_with_role(
     Ok(ids.into_iter().filter_map(FolderId::from_raw).collect())
 }
 
-fn arms(connection: &Connection, path: &Path, scope: ListScope) -> Result<Vec<Arm>, StoreError> {
+fn arms(
+    connection: &Connection,
+    path: &Path,
+    scope: ListScope,
+) -> Result<Vec<Arm<'static>>, StoreError> {
     Ok(match scope {
         ListScope::Folder(folder) => {
             folders::require(connection, path, folder)?;
@@ -331,11 +372,18 @@ fn selection(view: &ListView, alias: &str) -> String {
 
 /// The conditions of one arm on `m`, with its values: where it reads from, the selection, and
 /// for a list of conversations that `m` is its conversation's newest message there.
-fn arm_conditions(arm: Arm, view: &ListView, grouped: bool, values: &mut Vec<Value>) -> String {
+fn arm_conditions(arm: Arm<'_>, view: &ListView, grouped: bool, values: &mut Vec<Value>) -> String {
     let source = match arm {
         Arm::Folder(folder) => {
             values.push(folder.raw().into());
             "m.folder_id = ?".to_owned()
+        }
+        Arm::Conversation(folder, conversation) => {
+            values.extend([
+                folder.raw().into(),
+                Value::Text(conversation.as_str().to_owned()),
+            ]);
+            "m.folder_id = ? AND m.conversation_id = ?".to_owned()
         }
         // The unary `+` keeps SQLite from looking the folders up in an index, so it walks the
         // flagged messages' own index in date order instead of sorting what the folders hold.
@@ -360,7 +408,7 @@ fn arm_conditions(arm: Arm, view: &ListView, grouped: bool, values: &mut Vec<Val
 /// The window query: every arm's rows after `key` (if given) in `order`, at most `limit` of them
 /// after skipping `offset`.
 fn window_query(
-    arms: &[Arm],
+    arms: &[Arm<'_>],
     view: &ListView,
     order: Order,
     key: Option<&RowKey>,
@@ -399,7 +447,7 @@ fn window_query(
 }
 
 /// The count query: how many rows the list has.
-fn count_query(arms: &[Arm], view: &ListView) -> (String, Vec<Value>) {
+fn count_query(arms: &[Arm<'_>], view: &ListView) -> (String, Vec<Value>) {
     let grouped = view.groups_conversations();
     let mut values = Vec::new();
     let mut parts = Vec::new();
@@ -446,14 +494,15 @@ pub(crate) fn count(
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-/// A window of `view`, starting at `start`, of at most `limit` rows.
-pub(crate) fn window(
-    connection: &mut Connection,
-    path: &Path,
-    view: &ListView,
-    start: &WindowStart,
-    limit: usize,
-) -> Result<Window, StoreError> {
+/// The places of a window's rows, and whether rows come before and after them.
+struct Places {
+    keys: Vec<RowKey>,
+    more_before: bool,
+    more_after: bool,
+}
+
+/// Checks what a window was asked for with.
+fn check_window(sort: SortBy, start: &WindowStart, limit: usize) -> Result<(), StoreError> {
     if limit > MAX_WINDOW {
         return Err(StoreError::WindowTooLarge {
             asked: limit,
@@ -461,20 +510,26 @@ pub(crate) fn window(
         });
     }
     if let WindowStart::After(key) | WindowStart::Before(key) = start
-        && key.sort != view.sort
+        && key.sort != sort
     {
         return Err(StoreError::RowKeyMismatch {
             key: key.sort,
-            list: view.sort,
+            list: sort,
         });
     }
+    Ok(())
+}
+
+/// Finds the rows of a window of `view` over `arms`.
+fn places(
+    connection: &Connection,
+    path: &Path,
+    arms: &[Arm<'_>],
+    view: &ListView,
+    start: &WindowStart,
+    limit: usize,
+) -> Result<Places, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
-    // One read transaction, so the window and the rows it loads see the same database.
-    let transaction = connection.transaction().map_err(sqlite)?;
-    let arms = arms(&transaction, path, view.scope)?;
-    if arms.is_empty() {
-        return Ok(Window::default());
-    }
     let natural = Order::of(view.sort, view.reversed);
     let (order, key, offset, backwards) = match start {
         WindowStart::Offset(offset) => (natural, None, *offset, false),
@@ -482,27 +537,25 @@ pub(crate) fn window(
         WindowStart::After(key) => (natural, Some(key), 0, false),
         WindowStart::Before(key) => (natural.reversed(), Some(key), 0, true),
     };
-    let (sql, values) = window_query(&arms, view, order, key, limit + 1, offset);
-    let mut keys = {
-        let mut statement = transaction.prepare_cached(&sql).map_err(sqlite)?;
-        statement
-            .query_map(params_from_iter(values), |row| {
-                let value = match order.primary {
-                    None => SortValue::None,
-                    Some(("size", _)) => SortValue::Integer(row.get(2)?),
-                    Some(_) => SortValue::Text(row.get(2)?),
-                };
-                Ok(RowKey {
-                    sort: view.sort,
-                    value,
-                    received_at: row.get(1)?,
-                    id: row.get(0)?,
-                })
+    let (sql, values) = window_query(arms, view, order, key, limit + 1, offset);
+    let mut statement = connection.prepare_cached(&sql).map_err(sqlite)?;
+    let mut keys = statement
+        .query_map(params_from_iter(values), |row| {
+            let value = match order.primary {
+                None => SortValue::None,
+                Some(("size", _)) => SortValue::Integer(row.get(2)?),
+                Some(_) => SortValue::Text(row.get(2)?),
+            };
+            Ok(RowKey {
+                sort: view.sort,
+                value,
+                received_at: row.get(1)?,
+                id: row.get(0)?,
             })
-            .map_err(sqlite)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite)?
-    };
+        })
+        .map_err(sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite)?;
     let more = keys.len() > limit;
     keys.truncate(limit);
     if backwards {
@@ -514,16 +567,48 @@ pub(crate) fn window(
         WindowStart::After(_) => (true, more),
         WindowStart::Before(_) => (more, true),
     };
+    Ok(Places {
+        keys,
+        more_before,
+        more_after,
+    })
+}
+
+/// The message a row stands for; `None` cannot happen in the transaction its key was read in.
+fn message_at(
+    connection: &Connection,
+    path: &Path,
+    key: &RowKey,
+) -> Result<Option<MessageSummary>, StoreError> {
+    let id = key.message().ok_or_else(|| StoreError::InvalidRow {
+        path: path.to_path_buf(),
+        table: "messages",
+        column: "id",
+    })?;
+    messages::summary(connection, path, id)
+}
+
+/// A window of `view`, starting at `start`, of at most `limit` rows.
+pub(crate) fn window(
+    connection: &mut Connection,
+    path: &Path,
+    view: &ListView,
+    start: &WindowStart,
+    limit: usize,
+) -> Result<Window, StoreError> {
+    check_window(view.sort, start, limit)?;
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    // One read transaction, so the window and the rows it loads see the same database.
+    let transaction = connection.transaction().map_err(sqlite)?;
+    let arms = arms(&transaction, path, view.scope)?;
+    if arms.is_empty() {
+        return Ok(Window::default());
+    }
+    let places = places(&transaction, path, &arms, view, start, limit)?;
     let grouped = view.groups_conversations();
-    let mut rows = Vec::with_capacity(keys.len());
-    for key in keys {
-        let id = MessageId::from_raw(key.id).ok_or_else(|| StoreError::InvalidRow {
-            path: path.to_path_buf(),
-            table: "messages",
-            column: "id",
-        })?;
-        // The row was just read in the same transaction, so it is there.
-        let Some(message) = messages::summary(&transaction, path, id)? else {
+    let mut rows = Vec::with_capacity(places.keys.len());
+    for key in places.keys {
+        let Some(message) = message_at(&transaction, path, &key)? else {
             continue;
         };
         let conversation = if grouped {
@@ -540,9 +625,111 @@ pub(crate) fn window(
     transaction.commit().map_err(sqlite)?;
     Ok(Window {
         rows,
-        more_before,
-        more_after,
+        more_before: places.more_before,
+        more_after: places.more_after,
     })
+}
+
+/// A window of the messages behind one row of `view`: those of `conversation` that the list
+/// holds, in the list's order. Empty when the conversation is not (or no longer) in the list, and
+/// in a list that shows messages.
+pub(crate) fn conversation_window(
+    connection: &mut Connection,
+    path: &Path,
+    view: &ListView,
+    conversation: &ConversationKey,
+    start: &WindowStart,
+    limit: usize,
+) -> Result<ConversationWindow, StoreError> {
+    check_window(view.sort, start, limit)?;
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let transaction = connection.transaction().map_err(sqlite)?;
+    let listed = arms(&transaction, path, view.scope)?
+        .iter()
+        .any(|arm| matches!(arm, Arm::Folder(folder) if *folder == conversation.folder));
+    if !listed || !view.groups_conversations() {
+        return Ok(ConversationWindow::default());
+    }
+    let arm = Arm::Conversation(conversation.folder, &conversation.conversation);
+    let messages = ListView {
+        grouping: Grouping::Messages,
+        ..*view
+    };
+    let places = places(&transaction, path, &[arm], &messages, start, limit)?;
+    let mut rows = Vec::with_capacity(places.keys.len());
+    for key in places.keys {
+        let Some(message) = message_at(&transaction, path, &key)? else {
+            continue;
+        };
+        let own = is_own(&transaction, path, &message)?;
+        rows.push(ConversationRow { key, message, own });
+    }
+    transaction.commit().map_err(sqlite)?;
+    Ok(ConversationWindow {
+        rows,
+        more_before: places.more_before,
+        more_after: places.more_after,
+    })
+}
+
+/// Whether `message` is from one of its account's own addresses.
+fn is_own(
+    connection: &Connection,
+    path: &Path,
+    message: &MessageSummary,
+) -> Result<bool, StoreError> {
+    let Some(from) = &message.from else {
+        return Ok(false);
+    };
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM account_addresses \
+             WHERE account_id = ?1 AND address_key = ?2)",
+        )
+        .and_then(|mut statement| {
+            statement.query_row((message.account.to_string(), from.address.key()), |row| {
+                row.get(0)
+            })
+        })
+        .map_err(|error| StoreError::from_sqlite(path, error))
+}
+
+/// The conversations `messages` are in now, each once. Messages that are gone, or in none, add
+/// nothing.
+pub(crate) fn conversations_of(
+    connection: &Connection,
+    path: &Path,
+    messages: &[MessageId],
+) -> Result<Vec<ConversationKey>, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let invalid = |column| StoreError::InvalidRow {
+        path: path.to_path_buf(),
+        table: "messages",
+        column,
+    };
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT folder_id, conversation_id FROM messages \
+             WHERE id = ?1 AND conversation_id IS NOT NULL",
+        )
+        .map_err(sqlite)?;
+    let mut found = BTreeSet::new();
+    for message in messages {
+        let row: Option<(i64, String)> = statement
+            .query_row([message.raw()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(sqlite)?;
+        let Some((folder, conversation)) = row else {
+            continue;
+        };
+        found.insert(ConversationKey {
+            folder: FolderId::from_raw(folder).ok_or_else(|| invalid("folder_id"))?,
+            conversation: conversation
+                .parse()
+                .map_err(|_| invalid("conversation_id"))?,
+        });
+    }
+    Ok(found.into_iter().collect())
 }
 
 /// What the messages of `head`'s conversation in its folder that `view` selects add to its row.
@@ -701,7 +888,7 @@ pub(crate) fn favourite_counts(
         counts.drafts = counts.drafts.saturating_add(total);
     }
     let flagged = ListView {
-        grouping: my_mail_model::Grouping::Messages,
+        grouping: Grouping::Messages,
         ..ListView::new(ListScope::Flagged)
     };
     counts.flagged = count(&transaction, path, &flagged)?;
@@ -735,6 +922,22 @@ pub(crate) mod plans {
             WindowStart::Before(key) => (natural.reversed(), Some(key)),
         };
         let (sql, values) = window_query(&arms, view, order, key, 101, 0);
+        explain(connection, &sql, values)
+    }
+
+    /// The `EXPLAIN QUERY PLAN` lines of the window query of a conversation's messages.
+    pub(crate) fn conversation_plan(
+        connection: &Connection,
+        view: &ListView,
+        conversation: &ConversationKey,
+    ) -> Vec<String> {
+        let arm = Arm::Conversation(conversation.folder, &conversation.conversation);
+        let order = Order::of(view.sort, view.reversed);
+        let view = ListView {
+            grouping: Grouping::Messages,
+            ..*view
+        };
+        let (sql, values) = window_query(&[arm], &view, order, None, 101, 0);
         explain(connection, &sql, values)
     }
 
@@ -773,7 +976,7 @@ pub(crate) mod plans {
 
 #[cfg(test)]
 mod tests {
-    use my_mail_model::{Classification, Grouping};
+    use my_mail_model::Classification;
 
     use super::*;
 
@@ -884,6 +1087,26 @@ mod tests {
             }
         }
         assert_eq!(checked, (3 * 5 * 3 * 4 * 2 * 2 + 5 * 3 * 2 * 2) * 4);
+    }
+
+    #[test]
+    fn a_conversation_is_read_along_its_own_index() {
+        let (connection, folders) = planned();
+        let conversation = ConversationKey {
+            folder: folders[0],
+            conversation: "c1".parse().unwrap(),
+        };
+        for view in every_view(folders[0]) {
+            if !view.groups_conversations() {
+                continue;
+            }
+            let plan = plans::conversation_plan(&connection, &view, &conversation).join("\n");
+            assert!(!plan.contains("TEMP B-TREE"), "{view:?}:\n{plan}");
+            assert!(
+                plan.contains("messages_by_conversation"),
+                "{view:?}:\n{plan}"
+            );
+        }
     }
 
     #[test]

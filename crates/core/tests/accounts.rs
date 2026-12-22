@@ -2,7 +2,8 @@
 //! folder, `gnome-keyring-daemon` on a private session bus (its own `dbus-daemon`, its files in
 //! the test's folder, nothing of the user's touched), a fake `OpenURI` portal on that bus that
 //! plays the browser, a fake `NetworkMonitor` portal beside it, and a fake identity platform
-//! (`wiremock`, fake values only).
+//! (`wiremock`, fake values only), and in the tests about mail the sync crate's fake Microsoft
+//! Graph.
 //!
 //! Needs the `dbus-daemon` and `gnome-keyring` packages.
 
@@ -21,8 +22,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use my_mail_auth::{AuthConfig, CredentialStore, IdentityPlatform, RetryPolicy};
 use my_mail_core::{
-    AccountSummary, AccountsConfig, AccountsError, Bus, Command, Core, CoreConfig, CoreError,
-    Event, Events, ParentWindow, Phase, SignInFailure, SignInState, SignInTarget, Status,
+    AccountSummary, AccountsConfig, AccountsError, Activity, Bus, Command, Core, CoreConfig,
+    CoreError, Event, Events, FolderRole, FolderRow, ListId, ListScope, ListView, MailCommand,
+    MailConfig, MailEvent, ParentWindow, Phase, SignInFailure, SignInState, SignInTarget, Status,
+    WindowStart,
 };
 use my_mail_model::IdentityKey;
 use my_mail_store::{Store, StoreError};
@@ -30,6 +33,10 @@ use serde_json::json;
 use url::Url;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers};
 use zbus::{OwnedObjectPath, OwnedVariant};
+
+/// The sync crate's fake Microsoft Graph.
+#[path = "../../sync/tests/common/fake.rs"]
+mod fake;
 
 const TENANT: &str = "aaaabbbb-0000-cccc-1111-dddd2222eeee";
 const OBJECT: &str = "11112222-bbbb-3333-cccc-4444dddd5555";
@@ -154,12 +161,14 @@ async fn follow(authorize_url: &str) {
         .append_pair("code", "fake-code")
         .append_pair("state", &query["state"])
         .finish();
+    let back = Url::parse(&format!("{}/?{answer}", query["redirect_uri"])).unwrap();
+    my_mail_auth::guard::local_only(&back);
     let _ = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
-        .get(format!("{}/?{answer}", query["redirect_uri"]))
+        .get(back)
         .send()
         .await;
 }
@@ -367,6 +376,7 @@ impl Drop for Desk {
     }
 }
 
+/// The core's configuration in these tests; mail is read only in the tests that are about it.
 fn config(mail: &Path, bus: &str, platform: &str) -> CoreConfig {
     let auth = AuthConfig::default()
         .with_platform(IdentityPlatform::at(Url::parse(platform).unwrap()).unwrap())
@@ -381,7 +391,8 @@ fn config(mail: &Path, bus: &str, platform: &str) -> CoreConfig {
             AccountsConfig::system()
                 .with_data_directory(mail)
                 .with_bus(Bus::Address(bus.to_owned()))
-                .with_auth(auth),
+                .with_auth(auth)
+                .with_mail(None),
         ),
         ..CoreConfig::default()
     }
@@ -720,9 +731,10 @@ fn a_sign_in_offline_starts_again_when_the_network_monitor_says_the_network_is_b
     let desk = Desk::new("offline", true, true);
     desk.network(1);
     // The identity platform's port refuses connections until the network is "back".
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // It is held without listening, so no other test can be given it.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = closed.local_addr().unwrap().port();
-    drop(closed);
     let (core, mut events) = Core::start(config(
         &desk.mail(),
         &desk.address,
@@ -749,10 +761,11 @@ fn a_sign_in_offline_starts_again_when_the_network_monitor_says_the_network_is_b
     );
     // The network comes back: the port now leads to the platform, and the portal says so.
     let target = *desk.platform.address();
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let listener = {
+        let _runtime = desk.runtime.enter();
+        closed.listen(64).unwrap()
+    };
     desk.runtime.spawn(async move {
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         while let Ok((mut incoming, _)) = listener.accept().await {
             tokio::spawn(async move {
                 if let Ok(mut outgoing) = tokio::net::TcpStream::connect(target).await {
@@ -775,4 +788,196 @@ fn a_sign_in_offline_starts_again_when_the_network_monitor_says_the_network_is_b
     assert!(matches!(state(&mut events), SignInState::SignedIn { .. }));
     assert_eq!(desk.opened.lock().unwrap().len(), 2);
     core.shutdown().unwrap();
+}
+
+/// The first event `wanted` finds something in.
+fn until<T>(events: &mut Events, wanted: impl Fn(&Event) -> Option<T>) -> T {
+    loop {
+        if let Some(found) = wanted(&next(events)) {
+            return found;
+        }
+    }
+}
+
+fn sign_in(core: &Core, command: Command, events: &mut Events) -> AccountSummary {
+    core.commands().send(command).unwrap();
+    until(events, |event| match event {
+        Event::SignIn(SignInState::SignedIn { account }) => Some(account.clone()),
+        Event::SignIn(SignInState::Failed(failure)) => panic!("{failure:?}"),
+        _ => None,
+    })
+}
+
+/// A desk whose account has a mailbox: 30 messages in the Inbox, 3 in Sent Items.
+struct MailDesk {
+    desk: Desk,
+    graph: fake::FakeGraph,
+}
+
+/// The list these tests open.
+const LIST: ListId = ListId(1);
+
+impl MailDesk {
+    fn new(name: &str) -> Self {
+        let desk = Desk::new(name, true, true);
+        let graph = desk.runtime.block_on(fake::FakeGraph::start());
+        {
+            let mut mailbox = graph.mailbox();
+            mailbox.page = 20;
+            mailbox.fill("f-inbox", 30);
+            mailbox.fill("f-sent", 3);
+        }
+        Self { desk, graph }
+    }
+
+    fn start(&self) -> (Core, Events) {
+        let mut config = self.desk.config();
+        let mail = MailConfig::default().with_graph(self.graph.config());
+        config.accounts = config.accounts.map(|accounts| accounts.with_mail(mail));
+        Core::start(config).unwrap()
+    }
+
+    /// Adds the account and waits until its mail is in.
+    fn add(core: &Core, events: &mut Events) -> AccountSummary {
+        let start = Command::StartSignIn {
+            target: SignInTarget::Ours,
+            window: ParentWindow::none(),
+        };
+        let account = sign_in(core, start, events);
+        up_to_date(events);
+        account
+    }
+}
+
+fn mail(core: &Core, command: MailCommand) {
+    core.commands().send(Command::Mail(command)).unwrap();
+}
+
+/// Waits until the only account's mail is up to date.
+fn up_to_date(events: &mut Events) {
+    until(events, |event| {
+        matches!(event, Event::Mail(MailEvent::Sync(sync))
+            if sync.status.activity == Activity::UpToDate)
+        .then_some(())
+    });
+}
+
+/// The Inbox, from the folders as the core tells them.
+fn inbox(core: &Core, events: &mut Events) -> FolderRow {
+    mail(core, MailCommand::Query);
+    let row = until(events, |event| match event {
+        Event::Mail(MailEvent::Folders(tree)) => tree.rows.first().cloned(),
+        _ => None,
+    });
+    assert_eq!(row.role, FolderRole::Inbox);
+    row
+}
+
+/// Opens the folder's list and reads its rows; how many there are.
+fn read(core: &Core, events: &mut Events, folder: &FolderRow) -> usize {
+    let view = ListView::new(ListScope::Folder(folder.id));
+    mail(core, MailCommand::OpenList { list: LIST, view });
+    mail(
+        core,
+        MailCommand::RequestWindow {
+            list: LIST,
+            request: 1,
+            start: WindowStart::Offset(0),
+            limit: 50,
+        },
+    );
+    until(events, |event| match event {
+        Event::Mail(MailEvent::Window(answer)) => Some(answer.result.clone().unwrap().rows.len()),
+        _ => None,
+    })
+}
+
+/// The mail comes in as soon as the account is there. When Microsoft refuses the sign-in, the
+/// account says so, what the challenge asked for goes into the next sign-in, and the mail goes on.
+#[test]
+fn mail_comes_with_the_account_and_goes_on_after_a_new_sign_in() {
+    let desk = MailDesk::new("mail");
+    let (core, mut events) = desk.start();
+    let account = MailDesk::add(&core, &mut events);
+    let folder = inbox(&core, &mut events);
+    assert_eq!(folder.total, 30);
+    assert_eq!(read(&core, &mut events, &folder), 30);
+
+    let challenge = "Bearer error=\"insufficient_claims\", claims=\"eyJhIjoxfQ==\"";
+    {
+        let mut mailbox = desk.graph.mailbox();
+        mailbox.add_message("later", "f-inbox", 90);
+        let refusal = fake::error(401, "InvalidAuthenticationToken")
+            .insert_header("WWW-Authenticate", challenge);
+        mailbox.fail("/mailFolders/delta", 1, refusal);
+    }
+    mail(&core, MailCommand::Refresh);
+    until(&mut events, |event| {
+        matches!(event, Event::Accounts(list) if list[0].needs_sign_in).then_some(())
+    });
+    let again = Command::SignInAgain {
+        account: account.id,
+        window: ParentWindow::none(),
+    };
+    assert!(!sign_in(&core, again, &mut events).needs_sign_in);
+    let url = desk.desk.opened.lock().unwrap().last().unwrap().1.clone();
+    let claims = Url::parse(&url)
+        .unwrap()
+        .query_pairs()
+        .find(|(name, _)| name == "claims")
+        .map(|(_, value)| value.into_owned());
+    assert_eq!(claims.as_deref(), Some(r#"{"a":1}"#));
+    until(&mut events, |event| {
+        matches!(event, Event::Mail(MailEvent::ListChanged(update)) if update.state.messages == 31)
+            .then_some(())
+    });
+    core.shutdown().unwrap();
+}
+
+/// Without a network the next start shows what is stored. Removing the account stops its sync,
+/// Undo starts it again, and quitting while a removed account is being read deletes everything.
+#[test]
+fn stored_mail_is_there_offline_and_goes_with_its_account() {
+    let desk = MailDesk::new("mail-offline");
+    let (core, mut events) = desk.start();
+    let account = MailDesk::add(&core, &mut events);
+    core.shutdown().unwrap();
+
+    desk.desk.network(1);
+    let (core, mut events) = desk.start();
+    let folder = inbox(&core, &mut events);
+    assert_eq!(read(&core, &mut events, &folder), 30);
+    until(&mut events, |event| {
+        matches!(event, Event::Mail(MailEvent::Sync(sync))
+            if matches!(sync.status.activity, Activity::Offline { .. }))
+        .then_some(())
+    });
+
+    desk.graph.mailbox().delete("f-inbox-0007");
+    let remove = Command::RemoveAccount {
+        account: account.id,
+    };
+    core.commands().send(remove.clone()).unwrap();
+    until(&mut events, |event| {
+        matches!(event, Event::Mail(MailEvent::ListClosed { .. })).then_some(())
+    });
+    desk.graph.mailbox().requests.clear();
+    desk.desk.network(4);
+    std::thread::sleep(Duration::from_millis(300));
+    let asked = desk.graph.mailbox().requests.len();
+    assert_eq!(asked, 0, "a removed account is not read");
+    let undo = Command::UndoRemoveAccount {
+        account: account.id,
+    };
+    core.commands().send(undo).unwrap();
+    up_to_date(&mut events);
+    assert_eq!(read(&core, &mut events, &folder), 29);
+
+    desk.graph.mailbox().delay = Duration::from_secs(20);
+    mail(&core, MailCommand::Refresh);
+    core.commands().send(remove).unwrap();
+    // Inside the core's five seconds, or this is an error.
+    core.shutdown().unwrap();
+    assert_eq!(desk.desk.rows().len(), 0);
+    assert!(desk.desk.keyring_token().is_none());
 }

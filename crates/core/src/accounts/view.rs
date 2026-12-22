@@ -67,7 +67,8 @@ impl fmt::Debug for AccountSummary {
 ///
 /// Always one or two characters, upper case where the letter has one: a letter that upper-cases
 /// to several (`ß` to `SS`, `ŉ` to `ʼN`) gives the first upper-case one of them.
-pub(crate) fn initials(name: &str, address: &str) -> String {
+#[must_use]
+pub fn initials(name: &str, address: &str) -> String {
     let first_letter = |word: &str| word.chars().find(|c| c.is_alphanumeric());
     let words: Vec<char> = name.split_whitespace().filter_map(first_letter).collect();
     let letters: Vec<char> = match words.as_slice() {

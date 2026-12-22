@@ -541,3 +541,136 @@ async fn removing_an_account_removes_everything_it_had() {
     assert_eq!(store.folders(kept.id).await.unwrap().len(), 1);
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn known_messages_are_those_in_the_folder() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).await.unwrap();
+    let mut inboxes = Vec::new();
+    for number in 1..3 {
+        let account = store.add_account(new_account(number)).await.unwrap();
+        let folders = vec![
+            remote_folder("inbox", FolderRole::Inbox),
+            remote_folder("archive", FolderRole::Archive),
+        ];
+        let page = upserts(folders, done("f"));
+        let added = store.apply_folder_page(account.id, page).await.unwrap();
+        inboxes.push((added.added[0], added.added[1]));
+    }
+    let [(inbox, archive), (other_inbox, _)] = inboxes[..] else {
+        unreachable!()
+    };
+    // The same ids in the other account's folders are not this one's.
+    for (folder, id) in [(inbox, "here"), (archive, "there"), (other_inbox, "there")] {
+        let page = message_page(vec![remote_message(id, 1)], done("m"));
+        store.apply_message_page(folder, page).await.unwrap();
+    }
+    let asked = || ["here", "there", "nowhere"].map(|id| id.parse().unwrap());
+    let known = async |folder| {
+        let known = store.known_messages(folder, asked().to_vec()).await;
+        let known: Vec<String> = known.unwrap().iter().map(ToString::to_string).collect();
+        known
+    };
+    assert_eq!(known(inbox).await, ["here"]);
+    assert_eq!(known(archive).await, ["there"]);
+    assert_eq!(known(FolderId::from_raw(999).unwrap()).await, [""; 0]);
+    store.close().await.unwrap();
+}
+
+/// An account with an Inbox and an Archive.
+async fn two_folders(store: &Store) -> (FolderId, FolderId) {
+    let account = store.add_account(new_account(1)).await.unwrap();
+    let folders = vec![
+        remote_folder("inbox", FolderRole::Inbox),
+        remote_folder("archive", FolderRole::Archive),
+    ];
+    let page = upserts(folders, done("f"));
+    let added = store
+        .apply_folder_page(account.id, page)
+        .await
+        .unwrap()
+        .added;
+    (added[0], added[1])
+}
+
+#[tokio::test]
+async fn an_update_neither_moves_a_message_nor_makes_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).await.unwrap();
+    let (inbox, archive) = two_folders(&store).await;
+    let page = message_page(vec![remote_message("m", 1)], done("a"));
+    store.apply_message_page(archive, page).await.unwrap();
+    let update = |id: &str| MessageChange::Update {
+        server_id: id.parse().unwrap(),
+        patch: my_mail_model::MessagePatch {
+            read: Some(true),
+            ..my_mail_model::MessagePatch::default()
+        },
+    };
+    let page = MessagePage {
+        changes: vec![update("m"), update("unknown")],
+        cursor: done("i"),
+    };
+    let applied = store.apply_message_page(inbox, page).await.unwrap();
+    let nothing = my_mail_store::MessagesApplied {
+        skipped: 2,
+        completed_full_pass: true,
+        ..Default::default()
+    };
+    assert_eq!(applied, nothing);
+    assert_eq!(server_ids(&store, archive).await, ["m"]);
+    assert_eq!(server_ids(&store, inbox).await, [""; 0]);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_message_is_kept_in_mind_until_it_is_written_or_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).await.unwrap();
+    let (inbox, archive) = two_folders(&store).await;
+    let at = Timestamp::from_unix_millis;
+    let missing = |id: &str, retry: i64| MessageChange::Missing {
+        server_id: id.parse().unwrap(),
+        retry_at: at(retry),
+    };
+    let page = |changes| MessagePage {
+        changes,
+        cursor: done("i"),
+    };
+    // One is in the Archive too, and stays there meanwhile.
+    let there = message_page(vec![remote_message("b", 1)], done("a"));
+    store.apply_message_page(archive, there).await.unwrap();
+    let news = vec![missing("c", 30), missing("b", 20), missing("a", 10)];
+    let applied = store.apply_message_page(inbox, page(news)).await.unwrap();
+    assert!(applied.added.is_empty() && applied.changed.is_empty());
+    assert_eq!(server_ids(&store, archive).await, ["b"]);
+    store.close().await.unwrap();
+
+    let store = Store::open(directory.path()).await.unwrap();
+    let due = async |folder, now, limit| -> Vec<(String, u32)> {
+        let due = store
+            .missing_messages(folder, at(now), limit)
+            .await
+            .unwrap();
+        due.iter()
+            .map(|one| (one.server_id.to_string(), one.tries))
+            .collect()
+    };
+    let named = |id: &str, tries| (id.to_owned(), tries);
+    assert_eq!(due(inbox, 9, 10).await, []);
+    assert_eq!(due(inbox, 20, 10).await, [named("a", 1), named("b", 1)]);
+    assert_eq!(due(inbox, 99, 1).await, [named("a", 1)]);
+    assert_eq!(due(archive, 99, 10).await, []);
+
+    let again = page(vec![
+        missing("a", 50),
+        MessageChange::Upsert(remote_message("b", 1)),
+        MessageChange::Remove("c".parse().unwrap()),
+    ]);
+    store.apply_message_page(inbox, again).await.unwrap();
+    assert_eq!(due(inbox, 49, 10).await, []);
+    assert_eq!(due(inbox, 50, 10).await, [named("a", 2)]);
+    assert_eq!(server_ids(&store, inbox).await, ["b"]);
+    assert_eq!(server_ids(&store, archive).await, [""; 0]);
+    store.close().await.unwrap();
+}

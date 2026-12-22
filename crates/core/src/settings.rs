@@ -1,7 +1,72 @@
-//! User preferences the core owns.
+//! User preferences the core owns: the theme choice of this run, and the settings that are kept
+//! between runs ([`values`]) in a file of the user's ([`file`]).
+
+mod file;
+mod values;
 
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
+
+use tokio::sync::{mpsc, oneshot};
+
+pub use file::default_settings_directory;
+pub use values::{Density, SettingChange, Settings};
+
+use crate::driver::Work;
+
+/// The settings of a running core: what they are now, and the way to the task that keeps them.
+#[derive(Debug, Default)]
+pub(crate) struct Keeper {
+    current: Settings,
+    /// `None` when they are not kept.
+    file: Option<mpsc::UnboundedSender<file::Input>>,
+}
+
+impl Keeper {
+    /// Reads the settings in `directory`; the work, if any, keeps them there. It blocks on the
+    /// disk.
+    pub(crate) fn open(directory: Option<&Path>) -> (Self, Option<Work>) {
+        let Some(directory) = directory else {
+            return (Self::default(), None);
+        };
+        let file = file::SettingsFile::open(directory);
+        let (inputs, receiver) = mpsc::unbounded_channel();
+        let keeper = Self {
+            current: file.settings(),
+            file: Some(inputs),
+        };
+        (keeper, Some(Box::pin(file::keep(file, receiver))))
+    }
+
+    pub(crate) fn current(&self) -> Settings {
+        self.current
+    }
+
+    /// Makes one change; the settings after it, unless they are the same.
+    pub(crate) fn change(&mut self, change: SettingChange) -> Option<Settings> {
+        let after = self.current.after(change);
+        if after == self.current {
+            return None;
+        }
+        self.current = after;
+        if let Some(file) = &self.file
+            && file.send(file::Input::Save(after)).is_err()
+        {
+            tracing::error!("the settings are not kept any more: their task has stopped");
+        }
+        Some(after)
+    }
+
+    /// Writes what is not written yet.
+    pub(crate) fn stop(&self) -> Option<Work> {
+        let (reply, done) = oneshot::channel();
+        self.file.as_ref()?.send(file::Input::Stop(reply)).ok()?;
+        Some(Box::pin(async move {
+            let _ = done.await;
+        }))
+    }
+}
 
 /// Which colour theme the interface uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

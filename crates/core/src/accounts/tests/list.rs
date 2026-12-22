@@ -417,7 +417,7 @@ async fn a_database_that_cannot_be_read_at_start_is_an_error() {
         shared,
         needs_rx,
         super::support::FakeBrowser::default(),
-        tokio::sync::watch::channel(crate::accounts::network::Connectivity::Unknown).1,
+        tokio::sync::watch::channel(my_mail_sync::Connectivity::Unknown).1,
         crate::event::EventSink::new(event_tx),
         crate::status::StatusCell::default(),
     )

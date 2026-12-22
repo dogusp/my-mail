@@ -493,4 +493,137 @@ proptest! {
             }
         }
     }
+    #[test]
+    fn every_conversation_opens_as_its_row_says(
+        specs in proptest::collection::vec(spec(), 0..40),
+        choices in proptest::collection::vec(view_strategy(), 1..6),
+        limit in 1_usize..4,
+    ) {
+        let mut world = world(&specs);
+        for choice in choices {
+            let view = make_view(&world, choice);
+            for folder in 0..FOLDERS.len() {
+                for number in 0..5_u8 {
+                    let key = ConversationKey {
+                        folder: world.folders[folder],
+                        conversation: format!("c{number}").parse().unwrap(),
+                    };
+                    let mut want: Vec<&Held> = world
+                        .held
+                        .iter()
+                        .filter(|held| {
+                            view.groups_conversations()
+                                && held.folder == folder
+                                && held.message.conversation.as_ref() == Some(&key.conversation)
+                                && in_scope(&world, held, view.scope)
+                                && selected(&world, held, &view)
+                        })
+                        .collect();
+                    want.sort_by(|left, right| natural(left, right, SortBy::Date));
+                    if view.reversed {
+                        want.reverse();
+                    }
+                    let want: Vec<(MessageId, bool)> = want
+                        .iter()
+                        .map(|held| {
+                            let own = held.message.from.as_ref().is_some_and(|from| {
+                                world.addresses[account_of(folder)].contains(&from.address.key())
+                            });
+                            (held.id, own)
+                        })
+                        .collect();
+                    let mut seen = Vec::new();
+                    let mut start = WindowStart::Offset(0);
+                    loop {
+                        let window = conversation_window(
+                            &mut world.connection, path(), &view, &key, &start, limit,
+                        )
+                        .unwrap();
+                        prop_assert!(window.rows.len() <= limit);
+                        prop_assert_eq!(window.more_before, start != WindowStart::Offset(0));
+                        seen.extend(window.rows.iter().map(|row| (row.message.id, row.own)));
+                        if !window.more_after {
+                            break;
+                        }
+                        start = WindowStart::After(window.rows.last().unwrap().key.clone());
+                    }
+                    prop_assert_eq!(seen, want, "{:?} of {:?}", key, view);
+                }
+            }
+            // The row's own message is among them, and the row counts them all.
+            for row in read(&mut world, &view, &WindowStart::Offset(0), MAX_WINDOW).rows {
+                let Some(conversation) = row.message.conversation.clone() else {
+                    continue;
+                };
+                let key = ConversationKey { folder: row.message.folder, conversation };
+                let start = WindowStart::Offset(0);
+                let opened = conversation_window(
+                    &mut world.connection, path(), &view, &key, &start, MAX_WINDOW,
+                )
+                .unwrap();
+                if let Some(summary) = row.conversation {
+                    prop_assert_eq!(u32::try_from(opened.rows.len()).unwrap(), summary.count);
+                    prop_assert!(opened.rows.iter().any(|one| one.message == row.message));
+                } else {
+                    prop_assert_eq!(opened, ConversationWindow::default());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn messages_name_the_conversations_they_are_in(
+        specs in proptest::collection::vec(spec(), 0..30),
+        chosen in proptest::collection::vec(0_usize..32, 0..12),
+    ) {
+        let world = world(&specs);
+        let gone = MessageId::from_raw(1_000).unwrap();
+        let ids: Vec<MessageId> = chosen
+            .iter()
+            .map(|index| world.held.get(*index).map_or(gone, |held| held.id))
+            .collect();
+        let want: BTreeSet<ConversationKey> = world
+            .held
+            .iter()
+            .filter(|held| ids.contains(&held.id))
+            .filter_map(|held| {
+                Some(ConversationKey {
+                    folder: world.folders[held.folder],
+                    conversation: held.message.conversation.clone()?,
+                })
+            })
+            .collect();
+        let found = conversations_of(&world.connection, path(), &ids).unwrap();
+        prop_assert_eq!(found, want.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_conversation_window_is_checked_like_a_list_window() {
+    let mut world = world(&[]);
+    let view = ListView::new(ListScope::Folder(world.folders[0]));
+    let key = ConversationKey {
+        folder: world.folders[0],
+        conversation: "c1".parse().unwrap(),
+    };
+    let mut open = |view: &ListView, start: &WindowStart, limit| {
+        conversation_window(&mut world.connection, path(), view, &key, start, limit)
+    };
+    let error = open(&view, &WindowStart::Offset(0), MAX_WINDOW + 1).unwrap_err();
+    assert!(
+        matches!(error, StoreError::WindowTooLarge { .. }),
+        "{error:?}"
+    );
+    let other = WindowStart::After(plans::key(SortBy::Size, "", 1, 1, 1));
+    let error = open(&view, &other, 1).unwrap_err();
+    assert!(
+        matches!(error, StoreError::RowKeyMismatch { .. }),
+        "{error:?}"
+    );
+    let gone = ListView::new(ListScope::Folder(FolderId::from_raw(999).unwrap()));
+    let error = open(&gone, &WindowStart::Offset(0), 1).unwrap_err();
+    assert!(
+        matches!(error, StoreError::FolderNotFound { .. }),
+        "{error:?}"
+    );
 }

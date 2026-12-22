@@ -4,6 +4,8 @@ use tokio::sync::mpsc;
 
 use crate::CoreError;
 use crate::accounts::{ParentWindow, SignInTarget};
+use crate::mail::MailCommand;
+use crate::settings::SettingChange;
 use my_mail_model::AccountId;
 
 /// A request from the interface to the core.
@@ -89,6 +91,17 @@ pub enum Command {
         /// The account.
         account: AccountId,
     },
+
+    /// Report the settings; answered with [`Event::Settings`](crate::Event::Settings).
+    QuerySettings,
+
+    /// Change a setting. It holds at once, is kept between runs, and is answered with
+    /// [`Event::Settings`](crate::Event::Settings) unless it was so already.
+    ChangeSetting(SettingChange),
+
+    /// Something about mail: the folder pane, the message list, the sync. Answered with
+    /// [`Event::Mail`](crate::Event::Mail).
+    Mail(MailCommand),
 }
 
 /// What travels on the command channel: the interface's commands, and the core's own request to
