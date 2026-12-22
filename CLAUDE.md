@@ -62,9 +62,10 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Test what changed, once** (the owner's rule, 2026-12-22). While working and before a commit, run only
   the tests of the crates, controls and views that changed (`cargo test -p <crate>`, a filter, or
   one QML file), once. Never the whole workspace, never the same green tests again "to be sure", no
-  long fuzz runs or benchmarks for a change that does not touch them. **Tests never run on GitHub**
-  (the owner's rule, 2026-12-22): they run here. GitHub only checks format, licences and the Flatpak
-  build. The whole suite runs here once, before a release. One green run is enough to push. This goes into every agent's brief.
+  long fuzz runs or benchmarks for a change that does not touch them. CI runs the whole suite on
+  every push, in another environment, and is the safety net: nobody waits for it, a red CI is fixed
+  first. One green run here is enough to push. A test that fails now and then is
+  repeated only to find out why. This goes into every agent's brief.
 - **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
   `.claude/agents/` in parallel: `rust-core`, `provider-api` for the core, `qml-ui` for the
   interface after `ux-designer` has decided how it works, `test-engineer` after every change,
@@ -79,7 +80,7 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   agent that stops without a final report back to write one; nobody waits on a silent agent.
 - **Commit and push to `main` without asking**: the owner's standing approval for this repository
   (2026-12-14). Small commits, each passing the checks above; no AI attribution trailers in commit
-  messages. The checks on GitHub must stay green; a red one is fixed first.
+  messages. CI must stay green; a red CI is fixed first.
 - **Never release on your own.** No version tag, no GitHub release, no package published
   (Flathub) until the product is complete, the owner has tested it on real accounts and says to
   release (the owner's rules, 2026-12-14 and 2026-12-15: no early releases). Until then, prepare

@@ -1,7 +1,7 @@
 # Roadmap
 
 Each milestone ends with something that runs. A milestone is done when it works on Linux (Wayland
-and X11), its tests are complete and pass, its live tests passed against the test accounts,
+and X11), its tests are complete and pass in CI, its live tests passed against the test accounts,
 and this file says so. Linux is the only platform (2026-12-15).
 
 ## Phase 1: Microsoft 365 and Outlook.com

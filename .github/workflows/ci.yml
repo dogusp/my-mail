@@ -1,5 +1,4 @@
 # Continuous integration: every push and pull request to main, Linux only (ARCHITECTURE §11).
-# No clippy and no tests here (the owner's rule, 2026-12-22): they run on the development machine.
 # What each job runs and how to run the same locally: docs/DEVELOPMENT.md, "CI".
 #
 # Every action is pinned to a full commit SHA and every container image to a digest; the comment
@@ -71,6 +70,90 @@ jobs:
       # The Flatpak builds offline from cargo-sources.json, which must list exactly Cargo.lock.
       - name: Flatpak cargo sources match Cargo.lock
         run: packaging/flatpak/update-cargo-sources.sh --check
+
+  test:
+    name: Clippy and tests (Fedora 45, Qt 6.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Fedora 45 has the Qt the app needs (6.12) and matches the development machine; Ubuntu's
+    # Qt is older.
+    container:
+      image: registry.fedoraproject.org/fedora:45@sha256:dc4565da9a995282fb0de7fbb78f1d7b6d1c7c50289019a3e4a1a7dc6c8145a0 # 2026-12-15
+    # Steps run as the unprivileged user `ci`, with its own home: some tests limit the number of
+    # processes with `prlimit --nproc`, which the kernel does not enforce for root. Steps that need
+    # root say `shell: bash`. `ci` has uid 1001, the runner's own user, so it can write the files
+    # the runner hands to steps ($GITHUB_PATH and the step scripts).
+    defaults:
+      run:
+        shell: setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci bash --noprofile --norc -eo pipefail {0}
+    env:
+      CARGO_HOME: /home/ci/.cargo
+      RUSTUP_HOME: /home/ci/.rustup
+      # The container has no locale set; Qt warns about a non-UTF-8 one, and the tests fail on
+      # any Qt warning.
+      LANG: C.UTF-8
+    steps:
+      # docs/DEVELOPMENT.md, "Tools": Qt 6.12 (Quick, Controls, Quick Test, SVG, Network), a C++
+      # compiler, dbus-daemon (the portal tests start a private session bus) and gnome-keyring (the
+      # keyring tests start gnome-keyring-daemon on that private bus). The rest is for CI: Xvfb and
+      # xauth for the live X11 test, git for the checkout, tar and zstd for the cache, util-linux
+      # for `kill`, `prlimit` (the tests) and `setpriv`, shadow-utils for `useradd`, rustup.
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          dnf -y --setopt=install_weak_deps=False install \
+            qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg gcc-c++ \
+            dbus-daemon gnome-keyring xorg-x11-server-Xvfb xorg-x11-xauth \
+            git tar zstd util-linux shadow-utils rustup
+          useradd --create-home --uid 1001 ci
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Hand the checkout to the ci user
+        shell: bash
+        run: chown -R ci:ci "$GITHUB_WORKSPACE"
+
+      # rustup reads rust-toolchain.toml: the same stable toolchain, with clippy.
+      - name: Install Rust
+        run: |
+          rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          "$CARGO_HOME/bin/rustup" toolchain install
+          "$CARGO_HOME/bin/rustc" --version
+          qmake6 -query QT_VERSION
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The cache was restored by root.
+      - name: Hand the cache to the ci user
+        shell: bash
+        run: chown -R ci:ci "$GITHUB_WORKSPACE" /home/ci
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Everything: the core, the bridge, the QML tests (qmltestrunner and qmllint, offscreen), the
+      # built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With
+      # `CI` set (GitHub sets it) that test fails instead of skipping when there is no display.
+      # `-noreset`: by default Xvfb resets whenever its last client leaves, and a test connecting
+      # at that moment fails (the tests open and close connections all the time).
+      - name: cargo test
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked --no-fail-fast
+
+      # The guard the Flatpak runs on the release binary must still recognise a test build: the
+      # binary `cargo test` built (with `test-endpoints`) has to fail it with status 1, "contains a
+      # test hook". Status 0 means a hook was renamed and the guard's list is stale; 2 means the
+      # binary was not found.
+      - name: The release-binary guard catches a test build
+        run: |
+          status=0
+          packaging/check-release-binary.sh target/debug/my-mail || status=$?
+          if [[ "$status" -ne 1 ]]; then
+            echo "::error::check-release-binary.sh returned $status on a test build; expected 1."
+            exit 1
+          fi
 
   flatpak:
     name: Flatpak

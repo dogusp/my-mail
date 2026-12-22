@@ -18,8 +18,8 @@ No tag, no GitHub release and nothing published (Flathub) until the owner has te
 the build on real accounts and said to release. Prepare releases; do not cut them.
 
 ## Standards
-- CI on every push and pull request, Linux only: fmt, `cargo deny`, a Flatpak build.
-  No tests on GitHub (the owner's rule, 2026-12-22): clippy and the whole suite run locally before a release. No Windows or macOS jobs.
+- CI on every push and pull request, Linux only: fmt, clippy `-D warnings`, the whole test suite,
+  `cargo deny`, a Flatpak build. CI must be green before a release. No Windows or macOS jobs.
 - Semantic Versioning; Keep a Changelog; a tag `vX.Y.Z` per release with notes from the changelog.
 - Reproducible packages; checksums published with every artifact.
 - Flatpak: app id from ARCHITECTURE, the narrowest permissions that work, Flathub's requirements.
