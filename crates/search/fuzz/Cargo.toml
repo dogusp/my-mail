@@ -1,0 +1,40 @@
+# Fuzz targets for my-mail-search (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the
+# nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run query -- -max_total_time=120
+#
+# (run from crates/search; see the `testing` skill).
+
+[package]
+name = "my-mail-search-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-model = { path = "../../mail-model" }
+my-mail-search = { path = ".." }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "query"
+path = "fuzz_targets/query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search"
+path = "fuzz_targets/search.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,35 @@
+[package]
+name = "my-mail-search"
+description = "my-mail's search: the query language of the search box, the full-text index, and the server's query syntax."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+my-mail-model.workspace = true
+# The text of an HTML body.
+my-mail-sanitize.workspace = true
+# Unicode normalisation, so that text is found however it was typed and encoded. ICU4X, already in
+# the tree through `url` (international domain names).
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# Calendar dates and the system's time zone, for `after:` and "last week": the days when the clocks
+# change have to be right. Its zones are read from the system's zoneinfo; none are built in.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat"] }
+# The same bundled SQLite as my-mail-store, which has FTS5.
+rusqlite = { workspace = true, features = ["bundled", "cache"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The measurements behind the index's design (`cargo bench -p my-mail-search --bench index`), timed
+# with the standard library.
+[[bench]]
+name = "index"
+harness = false

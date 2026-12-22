@@ -51,6 +51,8 @@ crates/
   sanitize/                HTML sanitising and the remote-content policy (built, §7.1)
   compose/                 writing mail: drafts, recipients, bodies, quotes, signatures and the rules
                            of the outbox; no I/O (built, §8.1)
+  search/                  the search box's language, the full-text index, the server's query in KQL
+                           (built, §6.1; the store uses it from D1 on)
   core/                    the facade the bridge talks to: commands in, events out
 app/
   src/                     main.rs, cxx-qt bridge objects and models
@@ -754,9 +756,106 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
 - **Bodies and attachments** as files next to it, by content hash.
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
   and attachment names; for mail not cached locally the server's `$search` (KQL) fills in. One
-  search box, both sources. FTS5 keeps one store and one transaction per change; a separate engine
-  (Tantivy) is considered only if measurements show FTS5 too slow.
+  search box, both sources. FTS5 keeps one store and one transaction per change (§6.1).
 - A per-account "keep mail offline for N months" setting bounds disk use.
+
+### 6.1 Search
+
+`crates/search` (`my-mail-search`, 2026-12-22) owns the language of the search box, the local index and
+the server's query. It has no network, no thread and no state: the store calls it on its own thread and
+inside its own transactions. It is not wired to the store yet (D1).
+
+**The language.** `Query::parse` reads whatever is typed; nothing is an error. Every item keeps its place
+in the text (filters as chips), `Query::complete` says what can be offered at the cursor, and items are
+written back as text that reads the same.
+
+| Typed | Meaning |
+| --- | --- |
+| `budget` | the word and the words that begin with it; `"budget"` only itself |
+| `"plan b"` | the words in a row; a quote not closed yet is still being typed |
+| `-draft`, `NOT draft` | not this word, phrase or filter |
+| `from:` `to:` `cc:` `subject:` `attachment:` | in that part only; `from:me` is any of the user's addresses |
+| `has:attachment`, `is:unread`, `is:read`, `is:flagged` | |
+| `in:` `account:` `category:` | by name; folders by role too (`in:sent`, `in:trash`) |
+| `before:` `after:` `on:` | `2026-12-22`, `22.12.2026`, `22 dec`, `december`, `2025`, `monday`, `last week`, `last 7 days`, `7 days ago`, `7d` |
+| `larger:` `smaller:` | `5MB`, `300kb`, bytes |
+
+| Decision | Why |
+| --- | --- |
+| Outlook's and Gmail's names are both known (`received:`, `size:>5mb`, `filename:`, `older_than:`, `hasattachments:yes`) | People type what they know. One name of each is offered. |
+| All items must be true; several `from:`, `in:`, `account:` or `on:` mean any of them | A message has one of each, so "and" would find nothing. |
+| No `OR` and no parentheses: they are words | Not asked for, and rarely typed in mail. It can be added without changing what exists. |
+| A filter without a value that makes sense limits nothing and is reported (`Unfinished`) | The results do not vanish while `is:unr` is typed; `is:banana` can be marked as wrong. |
+| `after:` includes its day, `before:` does not | As in Gmail; together they split time without a gap. |
+| `5/6/2026` is 5 June unless the caller says `DateOrder::MonthFirst` | The interface knows the user's locale, this crate does not. |
+
+**The index** is an FTS5 table without a copy of the text (`content=''`, `contentless_delete=1`) with the
+columns subject, sender, To, Cc, body and attachment names, beside `search_documents` (which message a
+row is) and `search_categories`. A message that is deleted leaves the index by a foreign key and a
+trigger. A message whose subject, people, time or body changes is indexed again as a whole; moving it or
+its flags changes nothing here, because those are conditions on `messages`.
+
+| Decision | Why |
+| --- | --- |
+| The text is folded in Rust (`fold`) and SQLite only splits at spaces (`tokenize='ascii'`) | One function decides for the index, the query and the highlighting, so what is found is what is marked (a property test holds them together). `unicode61` keeps the dotless `ı` apart from `i`, so `ısparta` and `ISPARTA` would not find each other, and takes a Chinese or Japanese sentence for one word. |
+| Folded: case, accents, `ß`/`ss`, `ı`/`I`/`İ`/`i`, Arabic vowel marks and letter forms, Hebrew points, full-width forms | People type without them. `Müller` is found by `muller`, not by `mueller`: the second spelling would also find words it is not in. |
+| Chinese, Japanese, Thai, Lao, Khmer and Burmese give one token a character, searched as a phrase | Any part of a sentence is found without a dictionary. |
+| A row's number begins with the second the message was received in, and three more bits | FTS5 reads rows in the order of their numbers: the newest matches come first without sorting, and a search stops when the window is full. Rows numbered 1, 2, 3 would take 15 % less space but put the last synced first; 20 bits would take 26 % more. |
+| `prefix='1 2'` | Without it the first letters typed are the slowest searches. `'2 3'` is a third larger and leaves one letter slow; without it, three letters cost up to the times below, less for real words. |
+| Not `trigram` | It would find the middle of a word, for several times the size, and nothing under three characters. Attachment names, where people remember the middle, are indexed with their parts set apart too (`Invoice2026_finalVersion.pdf`: `2026`, `version`). |
+| Positions are kept (`detail=full`) | Phrases need them, and every search in Chinese or Japanese is a phrase. Without them the index would be half as large. |
+| Newest first; `search_best` ranks by `bm25` with the subject and the sender weighing most | Mail is looked for by when. Ranking has to read every match. |
+| Snippets and matches are positions, computed from the text shown | The index holds no text, and the interface draws its own emphasis. |
+| Bodies as `my_mail_sanitize::plain_text` gives them, at most 1 MiB | The text people read: no styles, scripts or addresses of links. |
+
+Measured on the owner's Fedora machine while it was busy with other builds (load 60 on 24 threads, so an idle one
+is faster), `cargo bench -p my-mail-search --bench index`: 100 000 made-up messages, 289 MB of text, medians in
+milliseconds. The words are denser than a real language (a start of three letters is in 73 % of the
+messages), so typing is measured at its worst.
+
+| | matches | first 50 | count up to 1000 | best 50 |
+| --- | --- | --- | --- | --- |
+| a very common word | 81 797 | 0.06 | 0.4 | 353 |
+| a rare word | 95 | 0.06 | 0.06 | 0.2 |
+| one letter, two letters | 99 789 | 0.05, 0.08 | 0.3 | 407 |
+| three letters, four letters | 72 684 | 177, 77 | 158, 97 | 616, 373 |
+| two common words | 65 209 | 21 | 21 | 314 |
+| a phrase of common words | 4 180 | 0.2 | 13 | 108 |
+| a sender | 196 | 5.6 | 15 | 55 |
+| only an exclusion | 18 203 | 28 | 25 | 33 |
+| a common word, unread, in one month | 242 | 5.6 | 8.3 | 15 |
+| a common word and a condition nothing meets | 0 | 41 | 73 | 87 |
+
+The index takes 341 MB, 1.2 times the text. Filling it takes 0.8 ms of processor time a message, one by one or
+in a first sync (1200 a second); give it batches, because FTS5 writes out what it collected whenever a message
+is older than the one before. 50 snippets take 18 ms.
+
+The alternatives, from 20 000 of the messages (58 MB of text), optimized; the searches ask for the first 50:
+
+| | MB | a second | common word | 1 letter | 2 letters | 3 letters |
+| --- | --- | --- | --- | --- | --- | --- |
+| **chosen** | 68 | 1715 | 0.01 | 0.01 | 0.01 | 26.99 |
+| only seconds in the number | 66 | 1643 | 0.02 | 0.02 | 0.02 | 14.51 |
+| 20 bits below the second | 86 | 1760 | 0.02 | 0.02 | 0.02 | 23.23 |
+| rows numbered 1, 2, 3 | 58 | 1779 | 0.02 | 0.01 | 0.02 | 26.80 |
+| no prefix index | 43 | 1891 | 0.01 | 144.99 | 87.41 | 13.79 |
+| `prefix='2'` | 59 | 1598 | 0.01 | 65.46 | 0.01 | 33.57 |
+| `prefix='2 3'` | 89 | 1397 | 0.02 | 28.83 | 0.02 | 0.02 |
+| no positions (`detail=column`) | 34 | 1882 | 0.02 | 0.02 | 0.03 | 10.69 |
+| `unicode61`, text not folded in Rust | 69 | 2760 | 0.01 | 0.01 | 0.01 | 9.60 |
+| the same with a copy of the text | 130 | 2504 | 0.02 | 0.02 | 0.02 | 9.71 |
+| `trigram` | 187 | 1546 | 0.04 | finds nothing | finds nothing | 1.29 |
+
+FTS5 is fast enough, so Tantivy is not needed.
+
+**The server's query** (`Kql`) is written from Microsoft's documentation and has not been run against a
+mailbox yet; the live test comes with M6. `AND`, `OR` and `NOT` are always written, because a space means
+*and* in SharePoint's KQL and *or* in Exchange's. Only the properties Graph lists for messages are used.
+What cannot be said is reported with its reason (`Unexpressed`): the folder and the account are chosen by
+asking the right mailbox and folder (`AskThere`); read, flagged and category are checked on the messages
+that come back, and dates too, which are asked for a day wider because the documentation does not say in
+which zone a mailbox's day begins (`FilterResults`); addresses and words with punctuation match whole
+words only (`WholeWords`). A search returns at most 1000 messages, by the time they were sent.
 
 ## 7. Showing mail safely
 
