@@ -15,6 +15,7 @@ use my_mail_auth::{
 };
 use my_mail_graph::{AccessTokens, GraphClient, GraphConfig};
 use serde_json::{Value, json};
+use url::Url;
 
 pub(crate) const PREFIX: &str = "my-mail live test";
 pub(crate) const GRAPH: &str = "https://graph.microsoft.com/v1.0";
@@ -102,10 +103,12 @@ impl Raw {
         path: &str,
         body: Option<Value>,
     ) -> Value {
+        let url = Url::parse(&format!("{GRAPH}{path}")).unwrap();
+        my_mail_auth::guard::local_only(&url);
         let token = AccessTokens::access_token(&*self.tokens).await.unwrap();
         let mut request = self
             .http
-            .request(method.clone(), format!("{GRAPH}{path}"))
+            .request(method.clone(), url)
             .bearer_auth(token.expose_secret())
             .header("Prefer", "IdType=\"ImmutableId\"");
         if let Some(body) = body {

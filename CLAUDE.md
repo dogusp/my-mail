@@ -130,3 +130,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   notifications. With them: a **reply opens in the reading pane**, above the message, and can be moved
   to its own window (new mail and forward open their own window); an **empty subject** is asked about
   once, in a bar with "Send anyway"; snooze works while my-mail runs, or at its next start.
+- **M7 screens approved by the owner** (2026-12-22): Settings (Appearance, Mail, Keyboard, About),
+  automatic replies with their reminder, `mailto:` links, menus, draft recovery, the narrow window and
+  long conversations. With them: a **double click opens a message in its own window**; **no sorting by
+  size**; a message counts as **read when it is opened** (a setting changes it); text and files are
+  **kept 3 months** on this computer (a setting changes it); automatic replies cannot be changed offline
+  and their reminder stays while they are on. Every screen of phase 1 is now approved.
