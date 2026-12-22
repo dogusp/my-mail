@@ -1,0 +1,310 @@
+//! HTML sanitising for message bodies (ARCHITECTURE §7).
+//!
+//! Every message is written by a stranger. [`sanitize`] turns its HTML into HTML that is safe to
+//! show in the viewer (Qt `WebEngine` with JavaScript off) and says what it found on the way:
+//! remote content it blocked, the inline parts the message shows, and where its links go.
+//!
+//! How it works, in the order of the modules: `parse` builds the tree a browser would build,
+//! under limits; `write` writes the parts of it that are on the allow-lists
+//! (`names` for HTML, `css` for style, `urls` for addresses), every value read and written
+//! anew; `second` has ammonia check the result. Then the result is parsed and written again
+//! until nothing changes, so the viewer's parser sees the same tree that was checked: markup that
+//! changes its meaning when it is parsed twice (mutation XSS) does not survive.
+//!
+//! The work is proportional to the size of the message and bounded by [`Limits`] and a budget of
+//! steps beyond which only the text is shown (`flat`), but a large message takes tens of
+//! milliseconds and one made to be slow a second or two: call [`sanitize`] on a blocking thread
+//! (`tokio::task::spawn_blocking`), never on the interface's.
+
+mod css;
+mod dom;
+mod flat;
+mod found;
+mod guard;
+mod links;
+mod names;
+mod page;
+mod parse;
+mod policy;
+mod report;
+mod second;
+mod text;
+mod urls;
+mod write;
+
+use std::fmt;
+
+pub use links::Link;
+pub use names::BODY_ELEMENT;
+pub use page::{Colour, PageColours};
+pub use policy::{Limits, Policy, RemoteContent};
+pub use report::{LimitsReached, RemoteFound, Report};
+pub use urls::{CID_SCHEME, content_id_of};
+
+use parse::MAX_WORK;
+use write::Written;
+
+/// How often a result is read again before only its text is kept. Real mail needs one or two
+/// rounds.
+const MAX_ROUNDS: usize = 8;
+
+/// The rounds in which every value may still change. In those after them a value that does is left
+/// out, so it costs itself and not the message's markup.
+const FREE_ROUNDS: usize = 4;
+
+/// A sanitised message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Sanitized {
+    body: String,
+    css: String,
+    policy: Policy,
+    report: Report,
+}
+
+impl Sanitized {
+    /// The message: one [`BODY_ELEMENT`] and what is in it.
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// The rules of the message's style sheets. They would match anything in a page:
+    /// [`page`](Self::page) confines them to the message.
+    #[must_use]
+    pub fn css(&self) -> &str {
+        &self.css
+    }
+
+    /// The message as one piece of HTML, style sheet first: what [`sanitize`] turns into the same
+    /// message again. For showing, use [`page`](Self::page).
+    #[must_use]
+    pub fn html(&self) -> String {
+        html(&self.css, &self.body)
+    }
+
+    /// What was found in the message.
+    #[must_use]
+    pub const fn report(&self) -> &Report {
+        &self.report
+    }
+}
+
+impl fmt::Debug for Sanitized {
+    /// Sizes only: the message must not reach a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sanitized")
+            .field("body_bytes", &self.body.len())
+            .field("css_bytes", &self.css.len())
+            .field("remote_content", &self.policy.remote_content)
+            .field("report", &self.report)
+            .finish()
+    }
+}
+
+fn html(css: &str, body: &str) -> String {
+    if css.is_empty() {
+        body.to_owned()
+    } else {
+        format!("<style>{css}</style>{body}")
+    }
+}
+
+/// Sanitises the HTML body of a message.
+///
+/// It never fails: whatever the input is, the result is safe to show, and what had to be left out
+/// is in the [`Report`]. Sanitising a result again ([`Sanitized::html`]) with the same policy
+/// changes nothing.
+///
+/// Should the markup still change after several rounds of writing and parsing, or take too much
+/// work, only its text and line breaks are kept, and [`LimitsReached::markup`] says so.
+#[must_use]
+pub fn sanitize(html: &str, policy: &Policy) -> Sanitized {
+    let end = html.floor_char_boundary(policy.limits.max_input_bytes);
+    let mut limits = LimitsReached {
+        input: end < html.len(),
+        ..LimitsReached::default()
+    };
+    let (written, remote, sets_colours) =
+        markup(&html[..end], policy, &mut limits).unwrap_or_else(|| {
+            // What the attempt ran into is not true of the text.
+            limits = LimitsReached {
+                input: limits.input,
+                markup: true,
+                ..LimitsReached::default()
+            };
+            let nodes = flat::text_only(&html[..end], &policy.limits, &mut limits);
+            let text = write::write(&nodes, end, policy, false, &mut limits);
+            (text, RemoteFound::default(), false)
+        });
+    let sanitized = Sanitized {
+        body: written.body,
+        css: written.css,
+        policy: *policy,
+        report: Report {
+            remote,
+            inline_parts: written.found.inline_parts,
+            links: written.links.into_iter().map(Link::from).collect(),
+            sets_colours,
+            limits,
+        },
+    };
+    tracing::debug!(input_bytes = html.len(), result = ?sanitized, "sanitised a message");
+    sanitized
+}
+
+/// The message with its markup, the remote content it wanted and whether it sets colours; `None`
+/// when that takes too much work or does not settle.
+fn markup(
+    html: &str,
+    policy: &Policy,
+    limits: &mut LimitsReached,
+) -> Option<(Written, RemoteFound, bool)> {
+    let mut work = MAX_WORK;
+    let first = round(html, policy, false, limits, &mut work)?;
+    // What the message wanted is only visible now; in later rounds it is gone.
+    let remote = first.found.remote;
+    let sets_colours = first.found.sets_colours;
+    let last = settle(first, policy, limits, &mut work)?;
+    Some((last, remote, sets_colours))
+}
+
+/// Repeats the rounds until our own writer and ammonia both leave the result as it is.
+fn settle(
+    first: Written,
+    policy: &Policy,
+    limits: &mut LimitsReached,
+    work: &mut u64,
+) -> Option<Written> {
+    let mut current = first;
+    for number in 0..MAX_ROUNDS {
+        let last_rounds = number >= FREE_ROUNDS;
+        let source = html(&current.css, &current.body);
+        let next = round(&source, policy, last_rounds, limits, work)?;
+        if next.body != current.body || next.css != current.css {
+            current = next;
+            continue;
+        }
+        let cleaned = second::clean(&next.body);
+        if cleaned == next.body {
+            return Some(next);
+        }
+        tracing::warn!("ammonia changed a sanitised message");
+        let source = html(&next.css, &cleaned);
+        current = round(&source, policy, last_rounds, limits, work)?;
+    }
+    None
+}
+
+/// Parses and writes once.
+fn round(
+    html: &str,
+    policy: &Policy,
+    last_rounds: bool,
+    limits: &mut LimitsReached,
+    work: &mut u64,
+) -> Option<Written> {
+    let nodes = parse::parse(html, &policy.limits, limits, work)?;
+    Some(write::write(
+        &nodes,
+        html.len(),
+        policy,
+        last_rounds,
+        limits,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body of `html` with only its text, as when markup does not settle.
+    fn text_only(html: &str, policy: &Policy) -> Written {
+        let mut limits = LimitsReached::default();
+        let nodes = flat::text_only(html, &policy.limits, &mut limits);
+        write::write(&nodes, html.len(), policy, false, &mut limits)
+    }
+
+    #[test]
+    fn text_alone_keeps_its_lines_and_is_stable() {
+        for (html, left) in [
+            ("<p class=x>a<b>b</b></p><p>c</p>d", "ab<br>c<br>d"),
+            ("<div><div><p>a</p></div></div>b<br><br>c", "a<br>b<br>c"),
+            (
+                "<a href=https://example.com>x</a><img src=cid:a alt=y>&lt;",
+                "x&lt;",
+            ),
+            ("<table><tr><td>a<td>b<tr><td>c</table>", "a b<br>c"),
+            ("<svg><p>a</p><svg/></svg>b<svg/>c", "bc"),
+            ("<select><option>a<select>b</select></select>c", "c"),
+            ("<textarea><p></textarea><title>a</title>b<plaintext>c", "b"),
+            ("a<!-- b -->c <p> <p>\n d", "ac  \n<br> d"),
+            ("<style>p{color:red}</style><script>x</script>a", "a"),
+            ("", ""),
+        ] {
+            let written = text_only(html, &Policy::default());
+            let expected = format!("<my-mail-body>{left}</my-mail-body>");
+            assert_eq!(written.body, expected, "{html}");
+            assert_eq!(written.css, "");
+            assert!(written.links.is_empty() && written.found.inline_parts.is_empty());
+            assert_eq!(sanitize(&written.body, &Policy::default()).body(), expected);
+        }
+    }
+
+    #[test]
+    fn text_alone_has_the_same_limits() {
+        let mut policy = Policy::default();
+        policy.limits.max_elements = 2;
+        let body = text_only(&"<p>x</p>".repeat(5), &policy).body;
+        assert_eq!(body, "<my-mail-body>x<br>x<br>x</my-mail-body>");
+        let mut policy = Policy::default();
+        policy.limits.max_output_bytes = "<my-mail-body>x<br>x".len();
+        let body = text_only(&"<p>x</p>".repeat(5), &policy).body;
+        assert_eq!(body, "<my-mail-body>x<br>x</my-mail-body>");
+    }
+
+    #[test]
+    fn a_message_that_takes_too_much_work_is_shown_as_text() {
+        // For each paragraph the parser looks through everything that is open.
+        let mut html = "<span>".repeat(500);
+        html.push_str(&"<p>x<img src=https://example.com/a.png></p>".repeat(60_000));
+        let result = sanitize(&html, &Policy::default());
+        let limits = result.report().limits;
+        assert!(limits.markup && !limits.text_is_missing(), "{limits:?}");
+        assert!(result.body().starts_with("<my-mail-body>x<br>x<br>x"));
+        assert_eq!(result.body().matches('x').count(), 60_000);
+        assert_eq!(result.report().remote, RemoteFound::default());
+    }
+
+    #[test]
+    fn the_last_rounds_lose_what_still_changes_and_nothing_else() {
+        let html = "<style>p { color: red }</style><p class=a style='color: RED' id=b>\
+                    <a href='https://example.com/a'>x</a><a href=HTTPS://EXAMPLE.com>y</a>\
+                    <img src='my-mail-cid:a' alt=z><img src=cid:b><b hidden=until-found>w";
+        let mut work = MAX_WORK;
+        let mut limits = LimitsReached::default();
+        let written = round(html, &Policy::default(), true, &mut limits, &mut work).unwrap();
+        assert_eq!(written.css, "");
+        assert_eq!(
+            written.body,
+            "<my-mail-body><p class=\"a\" id=\"b\">\
+             <a href=\"https://example.com/a\" rel=\"noopener noreferrer\">x</a>\
+             <a rel=\"noopener noreferrer\">y</a>\
+             <img src=\"my-mail-cid:a\" alt=\"z\"><img><b>w</b></p></my-mail-body>"
+        );
+        assert!(work < MAX_WORK);
+    }
+
+    #[test]
+    fn nothing_of_the_message_is_in_debug_output() {
+        let message = sanitize(
+            "<style>.secret{color:red}</style><p title=secret>secret",
+            &Policy::default(),
+        );
+        assert!(message.css().contains("secret"));
+        assert!(!format!("{message:?}").contains("secret"));
+        assert_eq!(
+            message.html(),
+            "<style>.secret{color:red}</style><my-mail-body><p>secret</p></my-mail-body>"
+        );
+    }
+}

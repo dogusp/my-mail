@@ -1,0 +1,55 @@
+## Style: requests, scripts of old browsers, overlays and ways out of the sheet.
+<style>p{color:red}</style><p>x
+<style></style><script>alert(1)</script></style>
+<style>p{font-family:"</style><script>alert(1)</script>"}</style>
+<style>p{font-family:"<\\/style><img src=x>"}</style>
+<style>p{font-family:'\\3c/style\\3e\\3cscript\\3e'}</style><p>x
+<style>a[title="\\3c/style\\3e"]{color:red}</style>
+<style><!-- p{color:red} --></style>
+<style>/*</style><p>*/x{color:red}</style>
+<style>p{color:red</style><p>x
+<style>p{color:red}}}body{display:none}</style><p>x
+<style>@media screen{p{color:red}</style><p>x
+<style>@scope (html){:scope{display:none}}</style><p>x
+<style>@layer x{p{color:red}}@container (width>0){p{color:red}}@property --x{syntax:'*'}</style>
+<style>@namespace x url(https://example.com);x|p{color:red}</style>
+<style>html,body,:root,*,my-mail-body,:scope,:host{display:none!important}</style><p>x
+<style>.my-mail-x,#my-mail-y{color:red}</style>
+<style>p{&:hover{color:red}color:blue;b{color:red}}</style>
+<style>input[value^="a"]{background:url(cid:a)}</style>
+<style type="text/x">p{color:red}</style><style type=TEXT/CSS media=screen>p{color:red}</style>
+<style media="screen{}p{color:red}">p{color:red}</style>
+<style>p{color:red;;;}{}p{}{color:red}</style>
+<style>p{width:1e999px;height:-1e999px;margin:1e-99px;line-height:1.00001}</style>
+<style>p{color:r\\65\\64 ;c\\olor:blue;font-family:\\0 x\\110000 y\\d800 z}</style>
+<style>p{background:url(cid:a\\"b)}q{background:url("cid:a\\nb")}</style>
+<style>\0p{color:red}p\0{color:red}p{col\0or:red;font-family:a\0b}</style>
+<style>p{behavior:url(#default#time2);-moz-binding:url(cid:x#y)}</style>
+<p style="color:red;position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483647">x
+<p style="position:absolute;margin:-1000px;transform:translate(-9in)">x
+<p style="margin:0 0 -99px;margin-left:-1em;margin-top:calc(0px - 999px)">x
+<p style="width:expression(alert(1));width:e/**/xpression(alert(1))">x
+<p style="background:url(javascript:alert(1))">x
+<p style="background:url('data:image/svg+xml,<svg onload=alert(1)>')">x
+<p style="background:&#117;rl(cid:a)">x
+<p style='font-family:"&lt;/p&gt;&lt;script&gt;"'>x
+<p style="font-family:'&quot;onclick=alert(1)'">x
+<p style="color:red}*{display:none">x
+<p style="color:red;/*">x<p style="*/position:fixed">y
+<p style="color:red\\;position:fixed">x
+<p style="{position:fixed}">x
+<p style="filter:progid:DXImageTransform.Microsoft.AlphaImageLoader(src='cid:a')">x
+<p style="width:calc(1px + (2px - (3px * (4 / (5 + 6)))));height:min(1px,max(2px,3px))">x
+<p style="background:linear-gradient(90deg,#fff 0%,rgba(0,0,0,.5) 50%,hsl(0 0% 0%/50%))">x
+<p style="font:italic small-caps bold 12px/30px Georgia, serif">x
+<p style="text-indent:-99999px;letter-spacing:-9in;word-spacing:-99px;font-size:0">x
+<p style="unicode-bidi:bidi-override;direction:rtl">moc.elpmaxe
+<p style="content:'x';counter-reset:a;quotes:'a' 'b'">x
+<p style="box-shadow:0 0 0 99999px red;outline:99999px solid red">x
+<p style="height:100vh;min-height:100vmax;width:100vw">x
+<p style="color:env(x);color:attr(title);color:var(--y,red);--y:blue">x
+## Something unseen that can be clicked, over what follows it
+<div style="height:0;overflow:visible"><a href=https://example.net/ style="opacity:0">x<br>x<br>x</a></div><a href=https://example.com/>y</a>
+<div style="max-height:1px;overflow:inherit"><a href=https://example.net/ style="color:transparent">x</a></div>y
+<style>.a{opacity:.05;height:0}.a{overflow:visible!important}</style><a class=a href=https://example.net/>x</a>
+<p hidden=until-found>x</p>

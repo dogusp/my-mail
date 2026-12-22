@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d929c57541c29e8af1fa6135317009ffac86ddbd018a28fc6da5cefff306099e # shrinks to pieces = [("table", 0), ("colgroup", 0), ("div", 2), ("template", 0)]
+cc 2a0668be39a86088a99050dacf6c142783399333915fd3327161f4f264a023b6 # shrinks to pieces = [("table", 0), ("colgroup", 0), ("h1", 2), ("template", 0)]
+cc 62eb619b75bc1b0271895f58dba1d0a49801d82d55c645f70b5e501df672e101 # shrinks to pieces = [("template", 0), ("tbody", 0), ("svg", 0), ("template", 0), ("table", 2), ("template", 2), ("form", 0)]

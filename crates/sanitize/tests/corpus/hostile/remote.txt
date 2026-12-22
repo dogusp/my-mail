@@ -1,0 +1,74 @@
+## Everything that would make a request when a message is only looked at.
+<img src="https://example.com/a.png">
+<img src="//example.com/a.png">
+<img src="http://example.com/a.png">
+<div style="background:url(http://example.com/a.png)">x</div>
+<img src="http://example.com/a.png" width=1 height=1>
+<img src="https://example.com/a.gif" style="display:none">
+<img src="ht\ntps://example.com/a.png">
+<img srcset="https://example.com/a.png 1x, https://example.com/b.png 2x">
+<img src="" srcset="https://example.com/a.png">
+<picture><source srcset="https://example.com/a.webp"><img src="https://example.com/a.png"></picture>
+<image src="https://example.com/a.png">
+<input type=image src="https://example.com/a.png">
+<body background="https://example.com/a.png">x
+<table background="https://example.com/a.png"><td>x</table>
+<table><td background="https://example.com/a.png">x</table>
+<div style="background:url(https://example.com/a.png)">x</div>
+<div style="background:u\\72l(https://example.com/a.png)">x</div>
+<div style="background:URL('https://example.com/a.png')">x</div>
+<div style="background:url(/**/https://example.com/a.png)">x</div><img src=https://example.com/b.png>
+<div style="background-image:image-set(url(https://example.com/a.png) 1x)">x</div>
+<div style="background:linear-gradient(red,blue),url(https://example.com/a.png)">x</div>
+<div style="list-style:url(https://example.com/a.png)">x</div>
+<div style="cursor:url(https://example.com/a.cur),auto">x</div>
+<div style="content:url(https://example.com/a.png)">x</div>
+<div style="border-image:url(https://example.com/a.png) 1">x</div>
+<div style="mask:url(https://example.com/a.svg#m);filter:url(https://example.com/a.svg#f)">x</div>
+<div style="--x:url(https://example.com/a.png);background:var(--x)">x</div>
+<style>@import url(https://example.com/a.css);</style>
+<style>@import "https://example.com/a.css";</style>
+<style>@\\69mport "https://example.com/a.css";</style>
+<style>@font-face{font-family:x;src:url(https://example.com/a.woff)}p{font-family:x}</style><p>x
+<style>p{background:url(https://example.com/a.png)}</style><p>x
+<style>a:visited{background:url(https://example.com/a.png)}</style><p>x
+<style>@media print{p{background:url(https://example.com/a.png)}}</style><p>x
+<style>p::before{content:url(https://example.com/a.png)}</style><p>x
+<link rel=stylesheet href="https://example.com/a.css">
+<link rel="preload prefetch" href="https://example.com/a.png" as=image>
+<link rel=dns-prefetch href="//example.com">
+<link rel=preconnect href="https://example.com">
+<link rel="shortcut icon" href="https://example.com/a.ico">
+<meta http-equiv=refresh content="0; url=https://example.com/">
+<meta http-equiv=Refresh content="0;URL='https://example.com/'">
+<iframe src="https://example.com/"></iframe>
+<frameset><frame src="https://example.com/"></frameset><img src=https://example.com/a.png>
+<embed src="https://example.com/a.swf">
+<object data="https://example.com/a.svg"></object>
+<applet codebase="https://example.com/" code=x></applet>
+<video src="https://example.com/a.mp4" autoplay></video>
+<video poster="https://example.com/a.png"></video>
+<video><source src="https://example.com/a.mp4"></video>
+<video><track src="https://example.com/a.vtt" default></video>
+<audio src="https://example.com/a.mp3" autoplay></audio>
+<bgsound src="https://example.com/a.mid">
+<script src="https://example.com/a.js"></script>
+<svg><image href="https://example.com/a.png"/></svg>
+<svg><image xlink:href="https://example.com/a.png"/></svg>
+<svg><use href="https://example.com/a.svg#x"/></svg>
+<svg><feImage href="https://example.com/a.png"/></svg>
+<math><mglyph src="https://example.com/a.png"></math>
+<img src="https://192.168.1.1/admin?reboot=1">
+<img src="https://localhost:8080/">
+<img src="ftp://example.com/a.png">
+## Pixels by class, in something hidden and as backgrounds
+<style>.t{width:1px;height:1px}</style><img class=t src=https://t.example.com/o.gif>
+<div style="display:none"><p><img width=100 src=https://t.example.com/o.gif></div>
+<table><td background=https://t.example.com/o.gif width=1 height=1>x</table>
+<div style="width:1px;height:1px;background:url(https://t.example.com/o.gif)"></div>
+## Pictures that load when the reader does something
+<style>.x{display:none}.b:hover .x{display:block}@media print{.x{display:block}}.y{background:url(https://t.example.com/h.png)}</style><div class=b>a<div class=x><div class=y>q</div></div></div>
+<style>a:hover{background:url(https://t.example.com/h.png)}</style><a>x</a>
+<img src=https://192.0.0.1/a.png><img src="https://[2001:0:c0a8:101::1]/a.png">
+## The sheet that makes it a pixel comes last
+<img class=t src=https://t.example.com/o.gif><style>.t{width:1px;height:1px}</style>

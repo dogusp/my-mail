@@ -1,0 +1,81 @@
+## Markup that means something else when it is written and parsed again.
+<noscript><p title="</noscript><img src=x onerror=alert(1)>">
+<svg></p><style><a id="</style><img src=1 onerror=alert(1)>">
+<svg><p><style><g title="</style><img src=x onerror=alert(1)>">
+<math><mi><mglyph><style><img title="</style><img src=1 onerror=alert(1)>">
+<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>
+<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;">
+<math><mtext><table><mglyph><style><math><table id="</table>"><img src onerror=alert(1)">
+<math><mtext><h1><a><h6></a></h6><mglyph><svg><mtext><style><a title="</style><img src onerror='alert(1)'>"></style></h1>
+<math><annotation-xml encoding="text/html"><style><img title="</style><img src=x onerror=alert(1)>"></style></annotation-xml></math>
+<svg><annotation-xml><foreignobject><style><!--</style><p id="--><img src=x onerror=alert(1)>">
+<svg><title><style><img title="</style><img src=x onerror=alert(1)>">
+<svg><desc><noscript></desc></svg><img title="</noscript><img src=x onerror=alert(1)>">
+<table><td><a><p><table><a>x</a></table></a></table>
+<a><table><a>x</a><tr><td><a>y</a></table></a>
+<a><div><a>x</a></div></a>
+<a>1<p>2<a>3</p>4</a>5
+<b><p>1</b>2</p><i>3<b>4</i>5</b>
+<b><i><u><p>1</b>2</i>3</u>4</p>5
+<p><b><i><s><u>1</p><p>2</p><p>3</b></i></s></u>4
+<table><b><tr><td>x</td></tr>y</b></table>z
+<table>x<tr>y<td>z</td>w</tr>v</table>
+<table><tr><td><table></td>x</table>y</table>
+<table><caption><table><td>x</caption><td>y</table>
+<table><colgroup><p>x</colgroup><col>y</table>
+<select><b><option><p>x</select>y</b>
+<select><select><img src=x></select>
+<select><table><tr><td>x</table></select>
+<button><p><button>x</button></p></button>
+<p><button><div>x</div></button></p>
+<p><object><p>x</object>y</p>
+<p><marquee><table>x</marquee></p>
+<nobr>1<nobr>2<p>3</nobr>4</nobr>
+<form><div></form><form>x</div></form>
+<h1><h2>x</h1></h2>
+<li><ul><li>x</ul><li>y<div><li>z</div>
+<dl><dd><dt><p><dd>x</dl>
+<ruby>x<rt>y<rp>z<rtc>w<rb>v</ruby>
+<pre>\n\n<b>\nx</b></pre>
+<listing>\n\nx</listing>
+<textarea>\n</textarea></textarea><img src=x>
+<div><frameset><frame></frameset>x</div>
+</body></html><p>x</p><!-- --><body class=y><html lang=en>
+<body><body style="color:red"><my-mail-body><my-mail-body>x
+<my-mail-body><my-mail-body id=x>x</my-mail-body></my-mail-body>
+<my-mail-body>x</my-mail-body>y
+<p>x</my-mail-body>y</p>
+<table><my-mail-body><tr><td>x</my-mail-body></table>
+<math><mi></mi><mo><p>x</math>y
+<svg><b>x</svg>y
+<svg><font color=red>x</svg>y
+<svg><tr><td>x</svg>
+<table><svg><td>x</svg></table>
+<table><td><svg><desc><td>x</svg></table>
+<p><svg><foreignObject><p>x</p></foreignObject></svg>y</p>
+<a href=https://example.com><b><a href=https://example.net>x</b>y</a>
+<font><p><font><p><font><p><font><p>x</font></font>y
+<center><p><center>x</center></p></center>
+<p><hr>x<hr></p>
+<main><p><nav><p><main>x</nav></main>
+<template><td>x</td></template><table><template><tr><td>y</template></table>
+<table><tbody><template></tbody><td>x</table>
+<style><!--</style><p>x</p>--></style>
+<style></style</style ><p>x
+<title></title/><p>x
+<table><input type=hidden><style>p{color:red}</style><script></script>x</table>
+<image><img></image><br></br><p></p></p>
+<div</div><p<p>x</p>
+<a/href="https://example.com"/>x</a/>
+&lt;b&gt;&amp;lt;b&amp;gt;&#60;b&#62;&#x26;lt;
+&notin; &notit; &not; &#0; &#xD800; &#x110000; &#128;
+﻿<p>x
+## Addresses that change each time they are written and read
+<b>x</b><a href="mailto:////////////////////////////////x">m</a><img src=cid:a>
+<a href="mailto://x//y//z//a//b//c//d//e//f">m</a><b>x</b>
+<a href="mailto:/a@example.com">m</a>
+<a href="https:////example.com//..//..//x">m</a>
+## Links in links
+<a href=https://example.net/>one<table><tr><td><a href=https://example.org/>two</a></td></tr></table>three</a>
+<a href=https://example.net/><table><td><a href=https://example.org/><table><td><a href=mailto:a@example.com>x
+<a href=https://example.net/><object><a href=https://example.org/>x</a></object>y</a>

@@ -1,0 +1,48 @@
+[package]
+name = "my-mail-sanitize"
+description = "my-mail's HTML sanitiser for message bodies: an allow-list, CSS reduced to presentation, and the remote-content policy."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Which characters are invisible, for the text of links.
+my-mail-model.workspace = true
+# The last line of defence: our own pass writes allow-listed HTML, and ammonia parses and cleans
+# it again with the same allow-list before anything is returned (ARCHITECTURE §7).
+ammonia = "4.2.6"
+# Servo's CSS Syntax Level 3 tokenizer and rule parser, the one Firefox uses. ammonia depends on it
+# already; the sanitiser uses it directly to read style attributes and style sheets the way a
+# browser does (escapes, comments, bad tokens) instead of guessing with string matching.
+cssparser = "0.38.0"
+# The HTML parser ammonia is built on (the same version, so one copy is built). We parse the whole
+# document ourselves, under a time and size budget, before ammonia sees it.
+html5ever = "0.40.1"
+# WHATWG URL parsing, as browsers do it, for links and image sources.
+url.workspace = true
+# Decoding `cid:` URLs (RFC 2392) to compare them with a part's Content-ID.
+percent-encoding = "2.3.2"
+# The public suffix list, built in: whether two hosts belong to the same owner (`a.example.co.uk` and
+# `b.example.co.uk` do, `a.github.io` and `b.github.io` do not) and whether a word can be a host at
+# all. Releases follow the list; its author also wrote the `publicsuffix` crate, which would need
+# the list as a file.
+psl = "2.1.282"
+# Checking and rewriting `data:` pictures.
+base64.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# A typical newsletter, a long reply thread and the hostile shapes, timed
+# (`cargo bench -p my-mail-sanitize --bench sanitize`): timed with the standard library, so it
+# needs no benchmark framework.
+[[bench]]
+name = "sanitize"
+harness = false

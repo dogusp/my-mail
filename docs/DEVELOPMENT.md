@@ -109,7 +109,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`cargo test --workspace` runs everything, headless (no display is needed):
+Locally, run the tests of what you changed (`cargo test -p <crate>`), once; CI runs everything on every
+push. `cargo test --workspace` runs everything, headless (no display is needed):
 
 | Test | What it runs |
 | --- | --- |

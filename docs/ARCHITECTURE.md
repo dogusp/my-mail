@@ -538,7 +538,8 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
 ## 7. Showing mail safely
 
 - Plain text is shown as text.
-- HTML is **sanitised in Rust** (`ammonia`, with our allow-list) before the interface sees it.
+- HTML is **sanitised in Rust** (`crates/sanitize`, with our allow-lists) before the interface sees
+  it; how, and what is decided there, is in §7.1.
 - It is rendered by **Qt WebEngine** in a dedicated profile: JavaScript off, plugins off, no local
   file access, a strict Content-Security-Policy, and a request interceptor (the C++ shim) that blocks
   every network request unless the user allowed remote content for this message or sender.
@@ -677,6 +678,71 @@ for every later one.
 | `details` | `QString` | States 8, 13, 14: the technical lines, `\n`-separated: endpoint and HTTP status, OAuth error, AADSTS code and message, trace and correlation ids, UTC time; the keyring's or the database's error. No token, code or secret ever. |
 | `accountName`, `accountAddress`, `accountInitials`, `accountKind` | `QString` | The account a state is about: state 3 (signed in), 5 (already here), 11 (the account the sign-in was for), 12 (the account "Sign in again" was started for; empty after an add or a held sign-in that met a removal, and the card then says "This account"); `accountKind` is "Work" or "Personal". Shown as plain text: state 3 draws "Signed in as", the name (500 `text`) and "<address>." as separate plain runs; nothing the server sends is ever markup. |
 | `clientId` | `QString` | The application (client) id the administrator approves in the consent card: the one the core's `AdminApprovalNeeded` names, which is my-mail's own or the organisation's own registration. my-mail's own before any. |
+### 7.1 The sanitiser
+
+`my_mail_sanitize::sanitize(html, policy)` returns the message's HTML, its style sheet and a typed
+report. It never fails and does no I/O; it is CPU work, so the caller runs it in `spawn_blocking`.
+
+**How it works.** html5ever builds the tree a browser would build. Our writer walks it and writes
+only what is on the allow-lists; every value (addresses, CSS, classes) is read, checked and written
+anew, never copied. The result is then parsed and written again until nothing changes, and ammonia,
+with the same allow-list, must leave it unchanged too. So the viewer's parser sees the tree that was
+checked, and markup that means something else when it is parsed a second time (mutation XSS) does not
+survive. From the fifth round on, a value that still changes is left out, so one bad address costs
+itself and not the message. Should the markup not settle in eight rounds, or take too much work, only
+the text is shown.
+
+**The viewer's part** (M3): load `Sanitized::page` (it carries its own Content-Security-Policy),
+answer `my-mail-cid:` URLs (`content_id_of`) from the parts of the message shown and nothing else, let
+the request interceptor refuse everything but that scheme, `data:` pictures and, when allowed,
+`https:`, and treat every navigation as a request to open the link in the browser. The page's policy
+alone is not enough for the last two (checked in Chrome): under it a `<meta http-equiv="refresh">` still
+navigates and the host of an `<iframe>` still gets as far as setting up a connection. The sanitiser
+removes both elements; the interceptor and the navigation handler must refuse them as well, so that
+neither depends on the other.
+
+| Decision | Why |
+| --- | --- |
+| Our own writer, ammonia second | ammonia cannot clean `<style>` elements, count what it blocked, list links or limit work; as a second opinion it guards against our mistakes. |
+| SVG and MathML are removed whole, wherever they are | They have scripts, links and animation of their own, and nearly every published sanitiser bypass needs them. Mail shows pictures with `img`. |
+| `position` and its offsets, `z-index`, `transform` and negative margins are removed; `text-indent` may go 200 px and letter spacing 5 px below zero | A message cannot place one part over another at will (a false button over a real one). Outlook's lists need hanging indents. The interface itself is not in the page, so it cannot be covered. |
+| A box lower than 10 px cuts off what does not fit (`overflow: hidden` is added, `visible` removed); `opacity` below 0.1 becomes `visibility: hidden` and any other is removed; text colours that cover less than a tenth are removed | An unseen link must not lie over what follows it. Not covered: taller boxes with too much in them, zero widths and line heights still let content spill over its neighbours, as in every browser. So the interface must show a link's real target before it opens. |
+| `body` becomes the element `my-mail-body`; in the page every selector of the message ends in `:where(my-mail-body, my-mail-body *)`; ids and classes that start with `my-mail-` are removed | A message cannot style or name anything of ours. `:where` adds nothing to a selector's weight, so the message's rules win over each other and over the page's own (`:where(:any-link)`) as they should. `@scope` was tried first: in `@scope (my-mail-body)` a rule for `body` matches nothing, and in `@scope (body)` the message reaches our `<body>`. `:where` also needs no recent Chromium (88; Qt 6.12 has 140). |
+| Rules for `prefers-color-scheme` are removed | A message with colours of its own is shown on white paper in both themes (DESIGN §3.1). |
+| Allowed pictures load over HTTPS only; `http:` addresses are asked for over HTTPS | Everyone on the way could see what is read and change it. Browsers do the same with pictures in secure pages. A server without HTTPS shows nothing. |
+| Pictures on the user's own machine or network (`localhost`, private addresses, `.local`…) never load | A message must not send requests to the user's router. |
+| Tracking pixels (at most 1 × 1, or hidden) are counted as remote content and never load, even when pictures are allowed. Size and visibility are read from attributes, `style`, rules for one name, class or id, and hidden elements around the picture; backgrounds of 1 × 1 boxes count too | They show nothing; their only use is to report the reader. Not recognised: pixels sized by longer selectors or `@media`, pixels stretched to a visible size, and hidden pictures in a message that has a rule to show something (`display: block`), since they can be its variant for narrow windows. |
+| No picture and no `display` in `:hover`, `:visited`, `:active` and `:focus` rules, no rules for print (`screen` becomes `all`), no `<details>` | They would load a picture when the reader does something, and tell the sender. A message is printed as it is shown. Remaining: a rule for another width can show a picture when the window is resized or the paper is narrower; messages that adapt to their width need these. |
+| No rules that ask for the height or orientation of the window | The view is as high as the message, so such a rule could change what it asks about, back and forth. |
+| `srcset` and `<picture>` are reduced to one address | Fewer requests; the same picture. |
+| `cid:` becomes `my-mail-cid:` | A scheme that only our handler answers; `cid:` is left to nobody. |
+| `data:` only for PNG, JPEG, GIF and WebP whose bytes start as that format does, up to 2 MiB | An SVG is a document. Larger pictures belong in an attached part. |
+| Links keep `http`, `https`, `mailto` and `#place`; not `tel:`, `cid:` or relative ones | Nothing here answers the others, and mail has no base address. |
+| A link's name and password (`https://bank.example@evil.example/`) are removed; `mailto:` keeps only the recipients, subject and text, and `mailto://…` is no address | The first exists to be misread; `attach` would add the user's files. |
+| Links inside a link (in a table, say) stay and are all in the report; text belongs to the innermost | That is where a click goes, and leaving the inner one out would send the click elsewhere. |
+| `Link::claims` tells when any word of a link's text shows another place than the one it goes to: a web address, or a word that ends in a known public suffix. Hosts of one owner are the same place (`shop.example.com`, `www.example.com`), by the public suffix list (the `psl` crate, compiled in: `a.github.io` and `b.github.io` are two owners). Targets are ASCII (`xn--`) | The interface can show the difference, and no look-alike letter hides in an address. Text the message hides is left out of `Link::text`, and both readings are checked. A sentence without its space ("Yes.No") can be reported too: better told than not. Not recognised: text hidden or joined by longer selectors, by layout (floats, flex) or by its colour, and addresses in pictures. The list is as old as the crate, so `cargo update` keeps it current. |
+| Directional overrides (U+202D, U+202E) and `<bdo>` are removed; marks and embeddings stay | They show text backwards. Right-to-left mail does not need them. |
+| `role` and `aria-*` are removed, except `role="presentation"`/`"none"` and `aria-hidden="true"` | A message must not tell a screen reader something other than what is on the screen. |
+
+**Limits** (`Limits`): 8 MiB of HTML, 6 MiB of result, 100 000 elements, 256 levels, 512 KiB of style
+sheets, 256 attributes in a tag. Beyond them the message is cut or loses markup, and
+`Report::limits` says which one was reached, so the interface can tell the reader that text is
+missing. The size stays at 8 MiB because pictures inside the HTML make honest mail that large, and the
+target holds there: none of the messages made to be slow takes more than about two seconds.
+
+Time and memory follow the size because of what the parser is not given: tags nested too deep, all but
+the first 256 attributes of a tag and those nobody reads, comments, and end tags that end nothing (for
+each, html5ever would look through every open element; a test compares the trees with and without
+them). What is left is counted: the tree builder has 40 million steps for all rounds together; a thread
+of 1500 replies takes about a twentieth of them in each of its two or three rounds. A message that needs more is shown as text, which is
+taken from its tokens without building a tree. ammonia puts text together in quadratic time when it
+comes in many pieces (a message full of `&` or of short lines), so it is shown the text in one piece.
+Ordinary mail takes milliseconds and the slowest messages made to be slow one to two seconds, with
+about 110 MB at most: one more reason for `spawn_blocking`. `cargo bench -p my-mail-sanitize` has the
+numbers.
+
+**Plain-text bodies** do not come here: they are shown as text by the interface, without the web view.
+
 | `consentMessage` | `QString` | The message for the IT team with `clientId` (DESIGN §3.3), what `copyMessage` copies. |
 | `consentLead`, `consentIdLabel`, `consentClose` | `QString`, constant | The message's fixed parts, so the card draws the same words with the id in `mono` between them: `consentLead + "\n" + consentIdLabel + clientId + "\n" + consentClose` is `consentMessage` (the words are written once, in Rust; `tst_SignInCard` checks shown = copied). |
 | `finished(accountId)` | signal | The sign-in shown is over, decided by the core's states: signed in (the account), "Go to it" (the account already here), or back to `first-start` from any other state (empty). The sign-in dialog closes on it; with an account, the window (`Main.qml`, its only handler) opens Settings → Accounts with that account the current row (until M2, where the main window shows it). |

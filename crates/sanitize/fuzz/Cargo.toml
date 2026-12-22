@@ -1,0 +1,48 @@
+# Fuzz targets for the sanitiser (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the
+# nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run html -- -max_total_time=120 -dict=html.dict
+#
+# (run from crates/sanitize; see the `testing` skill). `seed.sh` fills the corpus from the fixtures.
+
+[package]
+name = "my-mail-sanitize-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# The checker (../tests/common) reads the results with the same parsers the crate uses.
+cssparser = "0.38.0"
+html5ever = "0.40.1"
+libfuzzer-sys = "0.4.13"
+my-mail-sanitize = { path = ".." }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "html"
+path = "fuzz_targets/html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "style"
+path = "fuzz_targets/style.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "limits"
+path = "fuzz_targets/limits.rs"
+test = false
+doc = false
+bench = false
