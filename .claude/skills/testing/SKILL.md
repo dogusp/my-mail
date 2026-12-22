@@ -30,7 +30,7 @@ Nothing is "done" until it ran. Report real results, with output when something 
 | App | the built app, run and used | `cargo run -p my-mail` on Linux, Wayland and X11 |
 
 Before every commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-the tests of the changed crates once (`cargo test -p <crate>`; CI runs `cargo test --workspace` on every push), the QML tests when the interface changed, and the live tests when the
+the tests of the changed crates once (`cargo test -p <crate>`; tests never run on GitHub; `cargo test --workspace` runs here once, before a release), the QML tests when the interface changed, and the live tests when the
 change touches a provider, sign-in, sync or sending.
 
 ## Live tests

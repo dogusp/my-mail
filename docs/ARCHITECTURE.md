@@ -64,7 +64,7 @@ packaging/
 docs/
 ```
 
-`crates/` builds and tests without Qt. That keeps most tests fast and lets CI test the core
+`crates/` builds and tests without Qt. That keeps most tests fast and lets one test the core
 without a display.
 
 ## 4. Threads and data flow
@@ -2815,7 +2815,8 @@ from their packagers; the build needs nothing beyond `cargo` and Qt.
 
 ## 11. Quality
 
-- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` and the QML tests (headless) in CI, Linux.
+- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` and the QML tests (headless) on the development machine;
+  format, licences and the Flatpak build also on GitHub. Tests never run there (2026-12-22, the owner).
 - Graph responses are recorded as fixtures and replayed with `wiremock`, so CI needs no account.
 - Live tests run against real test mailboxes for every provider operation, locally before every
   change that touches a provider (never in public CI); a provider feature is done only when its live

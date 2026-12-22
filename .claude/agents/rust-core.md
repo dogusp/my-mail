@@ -25,6 +25,6 @@ Everything under `crates/`. No Qt types here: these crates build and test withou
 - New dependencies: well maintained, licence compatible with GPL-3.0; say why in the commit.
 
 ## Done means
-The tests of the crates you changed pass (run once, not the whole workspace: CI does that),
+The tests of the crates you changed pass (run once, not the whole workspace; tests never run on GitHub),
 clippy and fmt are clean, the docs that describe the change are
 updated.

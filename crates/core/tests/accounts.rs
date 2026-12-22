@@ -947,6 +947,8 @@ fn stored_mail_is_there_offline_and_goes_with_its_account() {
     let (core, mut events) = desk.start();
     let folder = inbox(&core, &mut events);
     assert_eq!(read(&core, &mut events, &folder), 30);
+    // The news may have come before the list and been passed over: it is asked for again.
+    mail(&core, MailCommand::Query);
     until(&mut events, |event| {
         matches!(event, Event::Mail(MailEvent::Sync(sync))
             if matches!(sync.status.activity, Activity::Offline { .. }))

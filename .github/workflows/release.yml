@@ -1,7 +1,8 @@
 # Drafts the GitHub release of a version tag (the `release` skill).
 #
 # Only the owner tags a release, after testing the build on real accounts (CLAUDE.md, "Never
-# release on your own"). Pushing the tag `vX.Y.Z` runs the whole CI, checks that the tag, Cargo.toml
+# release on your own"). Pushing the tag `vX.Y.Z` runs the CI jobs (the tests ran
+# before, on the development machine: docs/DEVELOPMENT.md, "Before a release"), checks that the tag, Cargo.toml
 # and CHANGELOG.md agree, and creates a *draft* release with the changelog section as notes, the
 # Flatpak bundle and its SHA-256 checksum. Nothing is published until the owner publishes the draft.
 

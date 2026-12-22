@@ -7,12 +7,12 @@ description: How my-mail is versioned, built in CI and released: GitHub Actions 
 
 ## CI (`.github/workflows/ci.yml`)
 - Triggers: every push and pull request.
-- Linux only (no Windows or macOS jobs): install Qt (pinned version) and Rust, then
-  `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and the QML tests
-  under a headless display (`QT_QPA_PLATFORM=offscreen`).
+- Linux only (no Windows or macOS jobs): `cargo fmt --check` and the jobs below. **No clippy and no tests
+  on GitHub** (the owner's rule, 2026-12-22): both run on the development machine, the whole suite once
+  before a tag (docs/DEVELOPMENT.md, "Before a release").
 - `cargo deny check` (advisories, licences: all GPL-3.0 compatible, bans) on Linux.
 - A Flatpak build on Linux.
-- Cache cargo and Qt downloads. CI must be green; a red CI is fixed before anything else.
+- CI must be green; a red CI is fixed before anything else.
 
 ## Who releases
 Only the owner decides when a release goes out, after testing the build on real accounts. Without

@@ -109,8 +109,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Locally, run the tests of what you changed (`cargo test -p <crate>`), once; CI runs everything on every
-push. `cargo test --workspace` runs everything, headless (no display is needed):
+Locally, run the tests of what you changed (`cargo test -p <crate>`), once. Tests never run on
+GitHub. `cargo test --workspace` runs everything, headless (no display is needed):
 
 | Test | What it runs |
 | --- | --- |
@@ -247,18 +247,12 @@ names an account or holds a token; no account detail is ever written to a file i
 `.github/workflows/ci.yml` runs on every push and pull request to `main`, every Monday (so that a new
 advisory or a change in Fedora or the runtime shows up without a push), and by hand. Linux only.
 A newer push cancels the run it supersedes. CI must be green; a red CI is fixed before anything else.
+Tests and clippy do not run on GitHub (2026-12-22, the owner): they run on the development machine.
 
 | Job | Where | Runs |
 | --- | --- | --- |
 | Format, licences and advisories | Ubuntu 24.04 | `cargo fmt --all --check`; `cargo deny check` (cargo-deny 0.22.3, checksum-verified); `packaging/flatpak/update-cargo-sources.sh --check` |
-| Clippy and tests | a `fedora:45` container (Qt 6.12, as on the development machine) | the packages from "Tools" plus Xvfb, then `cargo clippy --workspace --all-targets --locked -- -D warnings` and `xvfb-run -a cargo test --workspace --locked`; then `packaging/check-release-binary.sh` on the test build `target/debug/my-mail`, which must fail it with status 1 (see "Flatpak", "The release binary has no test hooks") |
 | Flatpak | Flathub's `flatpak-github-actions` image (freedesktop 26.08) | validates the desktop file and the AppStream metadata, builds the Flatpak (reusing the builder cache of earlier runs, except for a tag: a release is built from scratch), uploads the bundle (`my-mail-x86_64.flatpak`, kept 90 days), then checks the built binary and the one inside the bundle for test hooks |
-
-The tests run as an unprivileged user in the container, not as root: `prlimit --nproc` does nothing
-for root, so the "no threads left" tests would fail there. They run under Xvfb because the live X11
-test (compositing detection) needs an X server, and with `CI` set (GitHub sets it) it fails rather
-than skips without one; everything else draws offscreen. The container's locale is set to
-`C.UTF-8`, since Qt warns about a non-UTF-8 locale and the tests fail on any Qt warning.
 
 Every action is pinned to a full commit SHA and every container image to a digest, with the release
 named in a comment. Update them by hand: look up the new release, read its notes, replace SHA and
@@ -274,8 +268,18 @@ tokenizer, used by `ammonia` and by `crates/sanitize` directly). MPL-2.0 is a fi
 licence that names the GNU GPL as a "Secondary License" (section 3.3), so MPL-2.0 files can be
 combined with a GPL-3.0-or-later program; they keep their own licence inside it.
 
-To run what the Clippy and tests job runs, in the same image and as a user other than root, on a
-copy of the working tree (from the repository root):
+### Before a release
+
+The lints and the whole test suite run on the development machine, once, before a version is tagged:
+
+```bash
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-fail-fast
+packaging/check-release-binary.sh target/debug/my-mail   # a test build: it must end with status 1
+```
+
+The same in a clean Fedora, as a user other than root (`prlimit --nproc` does nothing for root, and the "no
+threads left" tests need it), on a copy of the working tree (from the repository root):
 
 ```bash
 podman run --rm -v "$PWD":/src:ro,z registry.fedoraproject.org/fedora:45 bash -euc '
@@ -361,9 +365,9 @@ unreadable or not an ELF file, so a wrong path never passes. It runs three times
 - in CI's Flatpak job, on the build directory's `files/bin/my-mail` and on the binary inside the
   bundle (installed with `--no-deps` into a throwaway `FLATPAK_USER_DIR`), the very bundle the
   release workflow attaches; the release is drafted only after that job passed;
-- in CI's tests job, on the test build `target/debug/my-mail`, where it must return 1: if a hook is
-  renamed without updating the script's `FORBIDDEN` list, this turns CI red instead of letting the
-  guard pass everything.
+- before a release ("Before a release"), on the test build `target/debug/my-mail`, where it must return 1:
+  if a hook is renamed without updating the script's `FORBIDDEN` list, this shows it instead of letting
+  the guard pass everything.
 
 A new test-only environment variable is added to `FORBIDDEN` in the same commit. To check by hand:
 
@@ -410,7 +414,7 @@ When the owner says to release `X.Y.Z`:
    `<releases>` list), regenerate
    `cargo-sources.json`.
 2. Commit "Release X.Y.Z: <headline>", tag `vX.Y.Z` on it, push both.
-3. `.github/workflows/release.yml` runs the whole CI on the tag, checks that the tag, `Cargo.toml` and
+3. `.github/workflows/release.yml` runs the jobs of "CI" on the tag (not the tests: "Before a release"), checks that the tag, `Cargo.toml` and
    `CHANGELOG.md` agree (`packaging/release-notes.sh X.Y.Z` prints that version's notes), and
    creates a **draft** GitHub release with those notes, `my-mail-X.Y.Z-x86_64.flatpak` and
    `SHA256SUMS`. The owner publishes the draft.
