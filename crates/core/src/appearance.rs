@@ -563,7 +563,7 @@ mod tests {
     async fn the_settings_are_followed() {
         let settings = watch::Sender::new(crate::Settings::default());
         let (current, reader) = watch::channel(Appearance::default());
-        let (first, _started) = oneshot::channel();
+        let (first, started) = oneshot::channel();
         let (sink, events) = mpsc::unbounded_channel();
         let mut events = Events::new(events);
         let publisher = Publisher::new(
@@ -574,6 +574,8 @@ mod tests {
             first,
         );
         let watching = tokio::spawn(watch(AppearanceSource::None, publisher));
+        // The first reading is told to the start, not as an event: what changes after it is one.
+        started.await.unwrap();
         settings.send_modify(|settings| settings.theme = ThemePreference::Dark);
         let Some(Event::Appearance(now)) = events.recv().await else {
             panic!("no appearance");

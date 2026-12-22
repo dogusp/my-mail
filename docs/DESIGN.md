@@ -1138,26 +1138,45 @@ actions.
 | `Ctrl+1` / `Ctrl+2` | Mail / Calendar | Outlook |
 | `Ctrl+Shift+I` | Go to Inbox | Outlook |
 | `Ctrl+Y` | Go to folder… | Outlook |
+| `Ctrl+Shift+E` | New folder | Outlook ("Create a folder") |
+| `Ctrl+O` | Open in its own window | Outlook |
+| `Ctrl+W` (in a message's window) | Close it; `Esc` too | every desktop |
+| `F2` (on a folder) | Rename it | Outlook, file managers |
+| `Delete` (on a folder) | Delete it (to Deleted Items, undoable) | file managers; Outlook has only `Shift+F10`, `D` |
 | `Ctrl+B` | Hide / show the folder list | VS Code (no Outlook key; `Alt+F1` is the launcher on Linux desktops) |
-| `F6` / `Shift+F6` | Next / previous pane (folders → list → reading → header) | Outlook, GNOME |
+| `F6` / `Shift+F6` | Next / previous pane (folders → list → reading → header → the toast while one shows) | Outlook, GNOME |
 | `F9`, `F5` | Sync now | Outlook `F9` |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Focused ↔ Other | tab convention |
 | `Ctrl+.` / `Ctrl+Shift+.` | Next / previous message, from anywhere | Outlook `Ctrl+.` (its `Ctrl+,` is Settings here) |
 | `Ctrl+,` | Settings (open; pressed again in Settings, close) | Linux convention |
 | `?`, `Ctrl+?`, `F1` | Keyboard shortcuts | Outlook on the web, GNOME |
-| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom the message body | browsers |
+| `Ctrl++`, `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom the message body | browsers: `+` is `Shift` with `=` on many keyboards, and works without it |
 | `Esc` | Close the open popup; in search, clear it and return to the list; in the reading pane, return to the list | |
 
 **In the list**: `Up`/`Down` move, `Home`/`End`, `Page Up`/`Page Down`, `Shift+arrows` extend the
 selection, `Ctrl+Space` toggles a row, `Ctrl+A` selects all, `Enter` moves focus to the reading
 pane (or opens a draft), `Right`/`Left` expand/collapse a conversation, `Space`/`Shift+Space`
-page the reading pane, `Menu`/`Shift+F10` opens the context menu.
+page the reading pane, `Menu`/`Shift+F10` opens the context menu. `Right` on an open conversation goes to
+its first message, `Left` on a message inside goes back to the conversation.
 
-**In the folder pane**: `Up`/`Down`, `Right`/`Left` expand/collapse, `Enter` opens the folder and
-moves focus to the list, `Menu`/`Shift+F10` context menu.
+**In the folder pane**: `Up`/`Down`, `Home`/`End` move without opening anything; `Right` expands, then
+goes to the first folder inside; `Left` collapses, then goes to the parent; `Enter` opens the folder
+and moves focus to the list, `Space` opens it and stays; on an account both expand and collapse;
+`Menu`/`Shift+F10` context menu.
+
+**On a splitter**: `Left`/`Right` move it 10 px, `Home`/`End` to the narrowest and widest, `Enter` (or a
+double-click) back to the first width.
 
 **In the reading pane**: arrows and `Page Up`/`Page Down`/`Space` scroll, `Tab` walks the header,
 invitation buttons, pictures bar, attachments and links. `Esc` returns to the list.
+
+**In the agenda**: `Up`/`Down`, `Page Up`/`Page Down`, `Home`/`End` move between events; `Enter` goes to the
+details (and opens "2 more"); `Esc` there returns.
+
+**In search**: from the box `Down` goes to the results (as does `Enter`, once they are there; before that it searches at once),
+and `Up` on the first result goes back. `Enter` on a message goes to it, on a person takes "Mail from Mara". `Esc` closes the
+search from both. The filters are one `Tab` stop: `Left`/`Right`, `Enter` or `Space` sets or clears, `Delete` clears. In the recent
+searches `Up`/`Down` move, `Enter` searches, `Delete` removes one; the focus stays in the box.
 
 **In menus and the palette**: `Up`/`Down`, `Enter`, `Esc`, first letters jump (menus only).
 
@@ -1166,6 +1185,11 @@ invitation buttons, pictures bar, attachments and links. `Esc` returns to the li
 - The navigation is one `Tab` stop: `Up`/`Down` change the section at once, and `Home`/`End` go to
   the first or last.
 - `Tab` and `Shift+Tab` cycle inside the dialog and never leave it.
+
+- On the pages `Tab` goes from setting to setting; arrows choose in a group (theme, accent, density), `Space` or `Enter` turns a switch, `Up`/`Down` and
+  `+`/`-` change the text size. A page inside a page (allowed senders, licences) has "Back" as its first stop; `Esc` closes Settings there too.
+
+**In a long conversation**: `Enter`, `Space` or `Right` on the dashed line shows the messages.
 
 **In the account list** (Settings → Accounts):
 - The list is one `Tab` stop. `Up`/`Down` move between accounts.
@@ -1193,6 +1217,7 @@ invitation buttons, pictures bar, attachments and links. `Esc` returns to the li
 | `Ctrl+Shift+9` | Quote | Gmail |
 | `Ctrl+\` | Clear formatting | Gmail (`Ctrl+Space` is the input-method switch on many Linux setups) |
 | `Ctrl+Shift+V` | Paste as plain text | browsers, GNOME |
+| `Menu`, `Shift+F10` | The menu of the picture at the cursor | universal |
 | `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y` | Undo / redo typing | universal |
 | `Ctrl+Shift+P` | Command palette | |
 
@@ -1201,13 +1226,18 @@ invitation buttons, pictures bar, attachments and links. `Esc` returns to the li
 - **Main window, at start:** the message list, on the selected (or first) row.
 - **`Tab` order:** header (folder toggle → search → window buttons) → folder pane (New mail →
   Favourites and folders as one tree, a single tab stop → next-meeting card → Mail → Calendar →
-  Settings) → list (Select → Sort and view → Focused/Other → chips (one tab stop, arrows move
-  between them) → rows (one tab stop, arrows inside)) → reading pane (toolbar, one tab stop with
+  Settings) → its splitter → list (Select → Sort and view → Sign in, while the bar shows →
+  Focused/Other (one tab stop) → chips (one tab stop, arrows move
+  between them) → rows (one tab stop, arrows inside)) → its splitter → reading pane (toolbar, one tab stop with
   arrows inside → sender → invitation buttons → pictures bar buttons → attachments → links in the
   body) → status bar links.
+- **Search:** box → its × → Sort and view → filters → results → "Search on the server".
+- **Agenda:** one tab stop for the list, then the details: toolbar → Join → Copy the link → the text when it scrolls. The
+  next-meeting card is three: the card, "Today", "Join".
 - **`F6`** jumps between panes and remembers where focus was in each.
-- **Writing window:** To (or the body when replying) → Cc → Bcc → Subject → body → attachments →
-  action bar (Send → Attach → Discard) → From. Formatting buttons are one tab stop (arrows inside).
+- **Writing window:** To (or the text when it is known whom it is for) → Cc → Bcc → Subject → text →
+  signature → "Show quoted text" → formatting bar (one tab stop, arrows inside) → attachments → action bar
+  (Send → Attach → Discard) → From → Signature. A question before sending takes the focus.
   `Shift+Tab` goes back.
 - **Popups and dialogs** take focus when they open and return it to where it was when they close.
   The palette's input has focus. Confirmation dialogs focus the safe button.

@@ -140,7 +140,7 @@ jobs:
       # `-noreset`: by default Xvfb resets whenever its last client leaves, and a test connecting
       # at that moment fails (the tests open and close connections all the time).
       - name: cargo test
-        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked --no-fail-fast
 
       # The guard the Flatpak runs on the release binary must still recognise a test build: the
       # binary `cargo test` built (with `test-endpoints`) has to fail it with status 1, "contains a

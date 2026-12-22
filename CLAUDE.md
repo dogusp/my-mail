@@ -141,3 +141,6 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Two more settings approved by the owner** (2026-12-22), on the Notifications page: "Show
   notifications" and "Show the next meeting", both on at first (board M7Notifications, drawn after the
   approval from the approved Settings rows).
+- **Spell checking and the Cut, Copy, Paste menu while writing approved by the owner without a drawing**
+  (2026-12-22), on the condition that they follow the approved design: the menus and tokens of
+  `docs/DESIGN.md`, nothing new in the look.
