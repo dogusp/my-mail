@@ -115,3 +115,6 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **More sign-in states approved by the owner** (2026-12-15): signed in with a different account,
   the account removed meanwhile, the keyring refused the sign-in, my-mail couldn't write its data,
   and offline without an automatic retry.
+- **M2 and M3 screens approved by the owner** (2026-12-22): the message list's states (Focused/Other,
+  compact, an open conversation, first load, empty folders and filters with "Show all", an account
+  that needs sign-in), the folder pane's, the status bar's, and the reading pane's twelve states.
