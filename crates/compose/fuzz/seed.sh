@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Fills the corpora from the fixtures: what the editor writes, and the sanitiser's mails.
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p corpus/editor corpus/quote corpus/address_list
+cp ../tests/corpus/editor/*.html corpus/editor/
+cp ../../sanitize/tests/corpus/mail/*.html corpus/quote/
+printf '%s' '"Weber, Mara" <mara@example.com>; Team: a@example.com, b@example.com; (x) mailto:c%2B@example.com?subject=y' \
+    > corpus/address_list/list

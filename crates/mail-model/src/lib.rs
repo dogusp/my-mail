@@ -16,6 +16,7 @@
 
 mod account;
 mod address;
+mod file_name;
 mod folder;
 mod guid;
 mod ids;
@@ -32,6 +33,7 @@ pub use address::{
     EmailAddress, MAX_ADDRESS_LEN, MAX_DOMAIN_LEN, MAX_LABEL_LEN, MAX_LOCAL_PART_LEN,
     ParseAddressError,
 };
+pub use file_name::{MAX_FILE_NAME_LEN, SafeFileName};
 pub use folder::{
     CountShown, Folder, FolderName, FolderRole, MAX_FOLDER_NAME_CHARS, RemoteFolder, TreeRow,
     folder_tree,

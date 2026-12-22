@@ -147,16 +147,22 @@ fn strip_marker(text: &str) -> Option<&str> {
 }
 
 impl Subject {
-    /// The key messages are put in subject order by: the subject without its leading reply and
-    /// forward markers (any number of them: `RE: Fwd: Re[2]: Plans` sorts as `plans`), in lower
-    /// case.
+    /// The subject without its leading reply and forward markers (any number of them:
+    /// `RE: Fwd: Re[2]: Plans` is `Plans`), for the subject of an answer.
     #[must_use]
-    pub fn sort_key(&self) -> String {
+    pub fn without_markers(&self) -> &str {
         let mut rest = self.0.as_str();
         while let Some(stripped) = strip_marker(rest.trim_start()) {
             rest = stripped;
         }
-        rest.trim().to_lowercase()
+        rest.trim()
+    }
+
+    /// The key messages are put in subject order by: the subject
+    /// [without its markers](Subject::without_markers), in lower case.
+    #[must_use]
+    pub fn sort_key(&self) -> String {
+        self.without_markers().to_lowercase()
     }
 }
 
@@ -609,6 +615,17 @@ mod tests {
         ];
         for (subject, key) in cases {
             assert_eq!(Subject::new(subject).sort_key(), key, "{subject:?}");
+        }
+    }
+
+    #[test]
+    fn a_subject_without_its_markers_keeps_its_letters() {
+        for (subject, bare) in [
+            ("RE: Fwd: Re[2]: Plans", "Plans"),
+            ("Plans: re: x", "Plans: re: x"),
+            ("Re:", ""),
+        ] {
+            assert_eq!(Subject::new(subject).without_markers(), bare);
         }
     }
 

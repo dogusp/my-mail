@@ -1,0 +1,47 @@
+# Fuzz targets for my-mail-compose (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs
+# the nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run editor -- -max_total_time=120 -max_len=300 -dict=fuzz/html.dict
+#
+# (run from crates/compose; see the `testing` skill; short inputs, since a long one is sanitised
+# several times). `seed.sh` fills the corpus from the fixtures.
+
+[package]
+name = "my-mail-compose-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-compose = { path = ".." }
+my-mail-model = { path = "../../mail-model" }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "address_list"
+path = "fuzz_targets/address_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "editor"
+path = "fuzz_targets/editor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quote"
+path = "fuzz_targets/quote.rs"
+test = false
+doc = false
+bench = false

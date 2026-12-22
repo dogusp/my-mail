@@ -49,6 +49,8 @@ crates/
                            folders and message lists, reading only; the outbox and the queue of
                            changes come with M4 and M5)
   sanitize/                HTML sanitising and the remote-content policy (built, §7.1)
+  compose/                 writing mail: drafts, recipients, bodies, quotes, signatures and the rules
+                           of the outbox; no I/O (built, §8.1)
   core/                    the facade the bridge talks to: commands in, events out
 app/
   src/                     main.rs, cxx-qt bridge objects and models
@@ -762,6 +764,79 @@ numbers.
   underline, lists, links, quotes, colours, pasted HTML reduced to what the editor supports.
 - It is sent as HTML with a plain-text alternative.
 - Replies and forwards quote the original; signatures per account.
+
+### 8.1 The rules of writing (`crates/compose`)
+
+Everything between the editor and the provider that needs no network, storage or Qt. The core keeps
+the drafts and the sync engine sends them; both ask this crate what a draft becomes and what may
+happen next.
+
+**The body has three parts, kept apart**: what the user wrote (`Fragment`), the signature and the
+quote. The interface shows the signature and the quote below the editor, not inside its document. So
+swapping the signature when From changes, or taking the quote out, cannot touch a word the user wrote:
+there is nothing to look for in the text. A signature the user changed or removed in this message is not
+swapped (`DraftSignature`). In the message the parts are three `div`s with the classes `mail-text`,
+`mail-signature` and `mail-quote`; `SavedBody::read` takes a server draft apart by them, and gives all
+of it as the user's text when another program changed that order.
+
+**From the editor.** `QTextDocument::toHtml()` writes its own dialect: a `<style>`, fonts on `<body>`,
+six margins on every paragraph, quotes as margins of 40 px on both sides, two `style` attributes on a
+formatted list item. `Fragment::from_editor` reads that into a small model (paragraphs, lists, quotes,
+tables, pictures, runs of text) and writes the model anew as mail HTML and as plain text.
+`for_editor` goes the other way. `tests/corpus` has documents written by Qt 6.12, what is expected of
+them, and the same after another trip through a real `QTextDocument`, which must change nothing.
+
+What the interface has to do for it:
+- give the editor's quote button margins of 40 px left and right (what Qt makes of `<blockquote>`), and
+  40 px or an indent on the left alone for plain indentation;
+- name every picture in the editor by a `src` it can turn into a `PictureSource` and back;
+- paste HTML through `Fragment::from_paste` and `for_editor`, never straight from the clipboard;
+- pass a link's address through `link_target`.
+
+| Decision | Why |
+| --- | --- |
+| The editor's HTML is read into a model and written anew, not cleaned up | Nothing Qt adds can slip through, and the plain text, the way back into the editor and pasted HTML come from the same model. |
+| A line is a `div`; margins only on `p`, lists and `blockquote`; `align` and `bgcolor` as attributes; no classes on text | Outlook for Windows lays mail out with Word, which ignores margins on `div`; Gmail and Outlook write lines as `div` themselves. |
+| Arial, 11 pt, on each part; no colour | Without a font Outlook shows Times New Roman. Black on white is left out so that dark mode works for the reader. Black on a highlight stays. |
+| A link has no colour or underline of its own | Qt writes its theme's link colour into every link, and the reader's program has its own. A colour the user gave to a link is lost with it: the two cannot be told apart. |
+| Fonts other than monospaced are dropped | The editor offers none. |
+| Pasted HTML loses sizes, highlights, pictures and colours that need a dark background | It is reduced to what the formatting bar can make, and white text copied from a dark page would be unseen. |
+| Links go to `http`, `https` and `mailto` only | The same as in shown mail (§7.1): others would be removed at the other end. |
+| Content-IDs are random | A file or computer name in one would leave with the message. |
+
+**The quote** is the sanitised original as it was, not what the editor could hold of it. It is changed
+only when the user asks to (`Quote::to_fragment`, `Quote::edited`). Its style sheet goes into the
+message's `<head>` with `.mail-original` in front of every selector, since Gmail and Outlook do not read
+the `:where()` of the viewer's page. Pictures on the web stay in it as addresses, for the recipient's
+program to block or show; tracking pixels do not. my-mail itself loads none of them: the interface shows a
+quote through the sanitiser with remote content blocked, like any message.
+
+| Decision | Why |
+| --- | --- |
+| A reply says "On Mon, 14 Dec 2026 at 09:58, Mara Weber wrote:"; a forwarded message has From, Sent (with the time zone), To, Cc and Subject | The first is for orientation, the second is a record. The date is in English and unambiguous: whoever reads it has other settings than the user. |
+| "Reply" to a mailing list that sets `Reply-To` to itself goes to the author; "Reply all" goes to both | A private answer sent to a whole list cannot be taken back. Thunderbird does the same. |
+| A reply to the user's own message goes to the people it was sent to | That is who the conversation is with. |
+| Subjects get one `Re:` or `Fw:`, whatever markers were there | As Outlook does. |
+| A text that is no address stays in its field as an invalid entry | Nobody is dropped without a word. |
+| `Weber, Mara <…>` without quotes is one person only when it is alone or the list uses semicolons | Outlook copies names like that. With commas between recipients it could be two, and losing one is worse than a chip to remove. |
+| Addresses are compared without regard to case, domains in their `xn--` form | Two spellings of one mailbox would get two copies. |
+
+**The outbox** (`OutboxItem`) is a state machine without a clock or I/O: held (undo) → queued → sending →
+sent, with failed, taken back and **unknown**: the request went out and no answer came. An unknown
+message is never tried again by itself. It is looked for on the server first, and goes out once more only
+when it is proven not to have been sent (its draft is still there and the request cannot be under way) or
+when the user decides so, knowing that it may arrive twice. The sync engine must
+1. write the item down after `begin` and before it makes the request,
+2. report every answer with its attempt, however late,
+3. pass every stored item through `OutboxItem::restored` when the program starts: one that was being sent
+   becomes unknown, one that was held goes out.
+
+Eight attempts without a word to the user, then it is failed; being offline or signed out costs none. A
+property test plays random orders of events (lost and late answers, restarts, undo) against a server
+that counts copies.
+
+Not here: reading `Message-ID`s from the server, uploading, MIME for providers other than Microsoft's,
+and suggestions while typing an address.
 
 ## 9. The interface
 

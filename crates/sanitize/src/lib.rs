@@ -39,7 +39,7 @@ pub use names::BODY_ELEMENT;
 pub use page::{Colour, PageColours};
 pub use policy::{Limits, Policy, RemoteContent};
 pub use report::{LimitsReached, RemoteFound, Report};
-pub use urls::{CID_SCHEME, content_id_of};
+pub use urls::{CID_SCHEME, content_id_of, is_public_address, remote_picture_url};
 
 use parse::MAX_WORK;
 use write::Written;
@@ -152,6 +152,19 @@ pub fn sanitize(html: &str, policy: &Policy) -> Sanitized {
     sanitized
 }
 
+/// The text of a message's HTML without its markup, for the search index and wherever the message is
+/// wanted as text: a line for each block, runs of white space as one space. Style sheets, scripts,
+/// the title, form fields and pictures (their descriptions too) are left out.
+///
+/// It never fails, and reads the message once, so its cost follows the size; what is beyond
+/// [`Limits::max_input_bytes`] is not read and the text ends at [`Limits::max_output_bytes`]. The
+/// result is text, not HTML: a `<` in it is a `<` the message shows. Like [`sanitize`], call it on a
+/// blocking thread.
+#[must_use]
+pub fn plain_text(html: &str, limits: &Limits) -> String {
+    flat::plain(html, limits)
+}
+
 /// The message with its markup, the remote content it wanted and whether it sets colours; `None`
 /// when that takes too much work or does not settle.
 fn markup(
@@ -248,6 +261,44 @@ mod tests {
             assert!(written.links.is_empty() && written.found.inline_parts.is_empty());
             assert_eq!(sanitize(&written.body, &Policy::default()).body(), expected);
         }
+    }
+
+    #[test]
+    fn plain_text_is_what_people_read() {
+        for (html, text) in [
+            ("", ""),
+            (" <p> a\n <b>b</b>c </p><p>d</p> ", "a bc\nd"),
+            ("a<br><br>b", "a\nb"),
+            ("<table><tr><td>a<td>b<tr><td>c</table>", "a b\nc"),
+            ("x &lt;b&gt; &amp; y", "x <b> & y"),
+            (
+                "<title>t</title><style>p{}</style><script>s</script>a<!-- c -->",
+                "a",
+            ),
+            ("<img alt=y src=cid:a>\u{202e}a\u{0}b", "ab"),
+            (
+                "<p>unclosed <a href=https://example.com>link",
+                "unclosed link",
+            ),
+        ] {
+            assert_eq!(plain_text(html, &Limits::default()), text, "{html}");
+        }
+    }
+
+    #[test]
+    fn plain_text_keeps_to_the_limits() {
+        let mut limits = Limits {
+            max_output_bytes: 4,
+            ..Limits::default()
+        };
+        assert_eq!(plain_text("aéééé", &limits), "aé");
+        assert_eq!(plain_text("<p>ab</p><p>cde</p>", &limits), "ab\nc");
+        assert_eq!(plain_text("<p>abcd</p><p>e</p>", &limits), "abcd");
+        limits = Limits {
+            max_input_bytes: 5,
+            ..Limits::default()
+        };
+        assert_eq!(plain_text("abcdéf", &limits), "abcd");
     }
 
     #[test]

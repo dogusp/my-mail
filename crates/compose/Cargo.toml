@@ -1,0 +1,36 @@
+[package]
+name = "my-mail-compose"
+description = "Writing mail: drafts, recipients, message bodies, quotes, signatures and the outbox's rules. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+my-mail-model.workspace = true
+# The original of a reply or forward, and pasted HTML, are a stranger's: only sanitised HTML is
+# quoted or put in the editor.
+my-mail-sanitize = { path = "../sanitize" }
+# The colour names of CSS. In the tree already through crates/sanitize.
+cssparser = "0.38.0"
+# The HTML tokenizer (the same version as crates/sanitize, so one copy is built), for the markup
+# QTextDocument and the sanitiser write.
+html5ever = "0.40.1"
+# Whether an internationalised domain exists in the form DNS uses, and that form, for comparing
+# addresses. In the tree already through `url`.
+idna = "1.1.0"
+# `cid:` URLs (RFC 2392) and `mailto:` addresses.
+percent-encoding = "2.3.2"
+thiserror.workspace = true
+# WHATWG URL parsing, as browsers do it, for links.
+url.workspace = true
+# Content-IDs of pictures in the text: random, so they say nothing about the computer.
+uuid = { workspace = true, features = ["std", "v4"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

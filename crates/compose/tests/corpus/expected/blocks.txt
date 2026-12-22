@@ -1,0 +1,17 @@
+Title
+
+Smaller one
+
+fn a() {
+
+    b	<c>
+}
+----------
+
+right
+
+centre
+
+all
+
+שלום

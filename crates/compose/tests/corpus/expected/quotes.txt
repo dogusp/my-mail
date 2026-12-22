@@ -1,0 +1,7 @@
+x
+> q1
+> - in a quote
+> > q2
+>
+y
+indented

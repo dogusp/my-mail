@@ -1508,6 +1508,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "my-mail-compose"
+version = "0.1.0"
+dependencies = [
+ "cssparser",
+ "html5ever",
+ "idna",
+ "my-mail-model",
+ "my-mail-sanitize",
+ "percent-encoding",
+ "proptest",
+ "thiserror 2.0.21",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "my-mail-core"
 version = "0.1.0"
 dependencies = [

@@ -5,7 +5,7 @@
 //! percent-encoded, so no address can carry look-alike letters or characters that reorder text.
 
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -175,8 +175,8 @@ pub(crate) fn image_source(raw: &str, policy: &Policy) -> ImageSource {
 /// Plain HTTP is asked for over HTTPS instead, as browsers do with pictures in secure pages:
 /// otherwise everyone on the way would see which message is read and could change the picture. A
 /// picture on the user's own machine or network is refused: a message must not make requests to
-/// the user's router. A name could still resolve to such an address; refusing that is the viewer's
-/// part.
+/// the user's router. A name could still resolve to such an address; refusing that is the part of
+/// whoever fetches it ([`is_public_address`]).
 fn remote_picture(mut url: Url) -> Option<Url> {
     if !url.username().is_empty() || url.password().is_some() {
         return None;
@@ -189,6 +189,27 @@ fn remote_picture(mut url: Url) -> Option<Url> {
         url.set_scheme("https").ok()?;
     }
     is_public(&url.host()?).then_some(url)
+}
+
+/// The address `url` may be fetched from as a remote picture, with everything [`Policy`] says about
+/// them; `None` when it may not be. For whoever fetches the pictures, and for each redirect on the
+/// way.
+#[must_use]
+pub fn remote_picture_url(url: &str) -> Option<Url> {
+    parse(trim(url))
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .and_then(remote_picture)
+}
+
+/// Whether `address` is on the public internet, and not on this computer or the user's own network.
+/// A name with a public look can still resolve to such an address; whoever fetches a picture
+/// checks each address it resolves to.
+#[must_use]
+pub fn is_public_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public(&Host::Ipv4(address)),
+        IpAddr::V6(address) => is_public(&Host::Ipv6(address)),
+    }
 }
 
 /// Whether a host is on the public internet, as far as its name or number says.
@@ -687,6 +708,34 @@ mod tests {
             image_source(&data("image/png", &bytes), &policy),
             ImageSource::Refused
         );
+    }
+
+    #[test]
+    fn whoever_fetches_a_picture_is_told_the_same() {
+        let fetched = |url: &str| remote_picture_url(url).map(String::from);
+        assert_eq!(
+            fetched("http://example.com/a.png").as_deref(),
+            Some("https://example.com/a.png")
+        );
+        for refused in [
+            "https://127.0.0.1/",
+            "https://router.lan/",
+            "https://user@example.com/",
+            "ftp://example.com/",
+            "file:///etc/hostname",
+            "a.png",
+        ] {
+            assert_eq!(fetched(refused), None, "{refused}");
+        }
+        for (address, public) in [
+            ("93.184.215.14", true),
+            ("10.0.0.1", false),
+            ("::ffff:10.0.0.1", false),
+            ("2606:4700::1", true),
+            ("fe80::1", false),
+        ] {
+            assert_eq!(is_public_address(address.parse().unwrap()), public);
+        }
     }
 
     #[test]

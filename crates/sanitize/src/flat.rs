@@ -9,11 +9,12 @@ use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{StartTag, Tag, Token, TokenSink, TokenSinkResult};
 use html5ever::{LocalName, QualName, ns};
 
-use crate::dom::{DOCUMENT, Dom, Node, NodeId};
+use crate::dom::{DOCUMENT, Dom, Node, NodeData, NodeId};
 use crate::names::is_block;
 use crate::parse::{Reader, read};
 use crate::policy::Limits;
 use crate::report::LimitsReached;
+use crate::text::clean_chars;
 
 /// The message as a body with text and `<br>` only.
 pub(crate) fn text_only(html: &str, limits: &Limits, reached: &mut LimitsReached) -> Vec<Node> {
@@ -32,6 +33,46 @@ pub(crate) fn text_only(html: &str, limits: &Limits, reached: &mut LimitsReached
     };
     // The writer counts the breaks too, exactly, and says when there were too many.
     read(reader, html, reached).dom.finish()
+}
+
+/// The text of the message as people read it: a line for each block, runs of white space as one space,
+/// no characters that show text differently than it is written.
+pub(crate) fn plain(html: &str, limits: &Limits) -> String {
+    let end = html.floor_char_boundary(limits.max_input_bytes);
+    // The caller has no use for what was left out: a text cut short is still the message's text.
+    let nodes = text_only(&html[..end], limits, &mut LimitsReached::default());
+    let mut text = String::new();
+    for node in &nodes {
+        match &node.data {
+            // Runs of text are in the order of the message: nothing is ever moved in this tree.
+            NodeData::Text(run) => {
+                for c in clean_chars(run) {
+                    let space = c.is_ascii_whitespace();
+                    if space && (text.is_empty() || text.ends_with([' ', '\n'])) {
+                        continue;
+                    }
+                    let c = if space { ' ' } else { c };
+                    if text.len() + c.len_utf8() > limits.max_output_bytes {
+                        return text;
+                    }
+                    text.push(c);
+                }
+            }
+            NodeData::Element { name, .. } if &*name.local == "br" => {
+                if text.ends_with(' ') {
+                    text.pop();
+                }
+                if text.len() < limits.max_output_bytes {
+                    text.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+    if text.ends_with(' ') {
+        text.pop();
+    }
+    text
 }
 
 fn element(dom: &Dom, name: &str, parent: NodeId) -> NodeId {

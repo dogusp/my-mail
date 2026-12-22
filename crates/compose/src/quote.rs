@@ -1,0 +1,308 @@
+//! The quoted original under a reply or in a forwarded message.
+//!
+//! The original is kept as its sender wrote it, sanitised: the editor could not hold it, so it
+//! stays beside what the user writes until they ask to change it. Pictures on the web stay in it,
+//! for whoever gets it decides about them themselves, but tracking pixels are gone: they would
+//! report to the first sender who read the answer. Nothing here loads anything; the interface shows
+//! the quote like any message, with remote pictures blocked.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use my_mail_model::Mailbox;
+use my_mail_sanitize::{BODY_ELEMENT, CID_SCHEME, Policy, sanitize};
+
+use crate::document::{self, Block, Document, Inline, Paragraph, Source};
+use crate::fragment::{Converted, Fragment, collect_pictures};
+use crate::markup::{NodeId, ROOT, Tree};
+use crate::original::{AnswerKind, Original, OriginalBody};
+use crate::picture::PictureSource;
+use crate::recipient::RecipientEntry;
+use crate::scope::{ORIGINAL_CLASS, Sheet, scope};
+use crate::style::Style;
+use crate::write_html::{self, Target};
+use crate::write_text;
+
+/// The original in an answer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Quote {
+    html: String,
+    css: String,
+    text: String,
+    pictures: Vec<PictureSource>,
+    is_cut: bool,
+}
+
+impl Quote {
+    /// Quotes `original`. For a reply it is set in under a line that says who wrote it and when;
+    /// forwarded, it stands under its own header, as it was.
+    ///
+    /// Sanitising a long message takes a while: call it on a blocking thread.
+    #[must_use]
+    pub fn new(original: &Original<'_>, kind: AnswerKind) -> Self {
+        let (body, css, is_cut) = match original.body {
+            OriginalBody::Text(text) => (
+                Fragment::from_text(text).html().to_owned(),
+                String::new(),
+                false,
+            ),
+            OriginalBody::Html(html) => sanitised(html),
+        };
+        let html = if kind == AnswerKind::Forward {
+            let header = write_html::write(&forwarded_header(original), Target::Mail);
+            format!("{header}{body}")
+        } else {
+            let line = write_html::write(&attribution(original), Target::Mail);
+            format!(
+                "{line}<blockquote style=\"margin:0 0 0 6pt;border-left:1.5pt solid #cccccc;\
+                 padding:0 0 0 6pt\">{body}</blockquote>"
+            )
+        };
+        Self::from_parts(html, css, is_cut)
+    }
+
+    /// The quote of a draft that was saved: `html` is what [`html`](Self::html) gave, sanitised
+    /// since, and `css` the rules of the whole draft.
+    pub(crate) fn from_draft(html: String, css: &str) -> Self {
+        Self::from_parts(html, scope(css, Sheet::Draft), false)
+    }
+
+    fn from_parts(html: String, css: String, is_cut: bool) -> Self {
+        let tree = Tree::parse(&html);
+        let (document, _) = document::read(&tree, ROOT, Source::Mail, &PictureSource::from_url);
+        let mut pictures = Vec::new();
+        collect_pictures(&document.blocks, &mut HashSet::new(), &mut pictures);
+        // Backgrounds are pictures too, though a document has none.
+        add_backgrounds(&tree, &css, &mut pictures);
+        Self {
+            text: write_text::write(&document),
+            html,
+            css,
+            pictures,
+            is_cut,
+        }
+    }
+
+    /// The quote after the user changed it, in place of the original.
+    #[must_use]
+    pub fn edited(fragment: &Fragment) -> Self {
+        Self {
+            html: fragment.html().to_owned(),
+            css: String::new(),
+            text: fragment.text().to_owned(),
+            pictures: fragment.pictures().to_vec(),
+            is_cut: false,
+        }
+    }
+
+    /// The quote as the editor can hold it, for changing it. What the editor cannot show, such as
+    /// the layout of a newsletter, is simplified, so do this only when the user asks for it.
+    #[must_use]
+    pub fn to_fragment(&self) -> Converted {
+        let page = format!("<style>{}</style>{}", self.css, self.html);
+        Fragment::from_mail(&page)
+    }
+
+    /// The HTML, without its style sheet.
+    #[must_use]
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+
+    /// Its style sheet. Every rule matches only inside the quote.
+    #[must_use]
+    pub fn css(&self) -> &str {
+        &self.css
+    }
+
+    /// The plain text, with `> ` in front of the lines of a reply's original.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The pictures it shows. The parts among them have to go with the message.
+    #[must_use]
+    pub fn pictures(&self) -> &[PictureSource] {
+        &self.pictures
+    }
+
+    /// Whether the end of the original is missing, because it is larger than the sanitiser reads.
+    /// Somebody who forwards it should know.
+    #[must_use]
+    pub const fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+}
+
+impl fmt::Debug for Quote {
+    /// Sizes only.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Quote")
+            .field("html_bytes", &self.html.len())
+            .field("css_bytes", &self.css.len())
+            .field("pictures", &self.pictures.len())
+            .field("is_cut", &self.is_cut)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The body of an HTML original as a `div`, its style sheet, and whether its end is missing.
+fn sanitised(html: &str) -> (String, String, bool) {
+    let safe = sanitize(html, &Policy::allowing_remote_pictures());
+    let mut tree = Tree::parse(safe.body());
+    restore_content_ids(&mut tree);
+    for element in tree.elements_mut() {
+        if element.name != BODY_ELEMENT {
+            continue;
+        }
+        "div".clone_into(&mut element.name);
+        let class = element.attrs.iter_mut().find(|(name, _)| name == "class");
+        if let Some((_, class)) = class {
+            *class = format!("{ORIGINAL_CLASS} {class}");
+        } else {
+            let class = ("class".to_owned(), ORIGINAL_CLASS.to_owned());
+            element.attrs.insert(0, class);
+        }
+    }
+    let mut body = String::new();
+    tree.write_children(ROOT, &mut body);
+    let css = scope(&content_ids_in_css(safe.css()), Sheet::Original);
+    (body, css, safe.report().limits.text_is_missing())
+}
+
+/// Turns the addresses the sanitiser gives the parts of a message for the viewer back into `cid:`
+/// URLs.
+pub(crate) fn restore_content_ids(tree: &mut Tree) {
+    for element in tree.elements_mut() {
+        for (name, value) in &mut element.attrs {
+            match name.as_str() {
+                "src" | "background" => {
+                    let id = value
+                        .strip_prefix(CID_SCHEME)
+                        .and_then(|rest| rest.strip_prefix(':'));
+                    if let Some(id) = id {
+                        *value = format!("cid:{id}");
+                    }
+                }
+                "style" => *value = content_ids_in_css(value),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The same in CSS, where the sanitiser writes every address as `url("…")`; inside a string it
+/// escapes the quotation mark, so this is found nowhere else.
+pub(crate) fn content_ids_in_css(css: &str) -> String {
+    css.replace(&format!("url(\"{CID_SCHEME}:"), "url(\"cid:")
+}
+
+/// Adds the parts of the message used as backgrounds.
+fn add_backgrounds(tree: &Tree, css: &str, pictures: &mut Vec<PictureSource>) {
+    let mut seen = pictures.iter().cloned().collect::<HashSet<_>>();
+    let mut add = |url: &str| {
+        if let Some(picture) = PictureSource::from_url(url)
+            && seen.insert(picture.clone())
+        {
+            pictures.push(picture);
+        }
+    };
+    let in_css = |css: &str, add: &mut dyn FnMut(&str)| {
+        for part in css.split("url(\"").skip(1) {
+            add(part.split('"').next().unwrap_or_default());
+        }
+    };
+    for element in tree.elements() {
+        if let Some(url) = element.attr("background") {
+            add(url);
+        }
+        if let Some(style) = element.attr("style") {
+            in_css(style, &mut add);
+        }
+    }
+    in_css(css, &mut add);
+}
+
+fn text(text: &str, bold: bool) -> Inline {
+    let style = Style {
+        bold,
+        ..Style::default()
+    };
+    Inline::Text(text.to_owned(), style)
+}
+
+fn line(inlines: Vec<Inline>) -> Block {
+    Block::Paragraph(Paragraph {
+        inlines,
+        ..Paragraph::default()
+    })
+}
+
+/// `On Mon, 14 Dec 2026 at 09:58, Mara Weber wrote:`
+fn attribution(original: &Original<'_>) -> Document {
+    let author = original.from.as_ref().or(original.sender.as_ref());
+    let author = author.map(Mailbox::label).filter(|label| !label.is_empty());
+    let sent = original.sent.map(|sent| {
+        let (date, time) = sent.date_and_time();
+        format!("On {date} at {time}")
+    });
+    let words = match (sent, author) {
+        (Some(sent), Some(author)) => format!("{sent}, {author} wrote:"),
+        (None, Some(author)) => format!("{author} wrote:"),
+        (Some(sent), None) => format!("{sent}:"),
+        (None, None) => "Original message:".to_owned(),
+    };
+    Document {
+        blocks: vec![line(vec![text(&words, false)])],
+    }
+}
+
+/// The header of a forwarded message: who wrote it to whom, when and about what. Lines with
+/// nothing to say are left out.
+fn forwarded_header(original: &Original<'_>) -> Document {
+    let names = |mailboxes: &[Mailbox]| {
+        mailboxes
+            .iter()
+            .filter(|mailbox| !mailbox.label().is_empty())
+            .map(|mailbox| RecipientEntry::from(mailbox).to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let from = original.from.as_ref().or(original.sender.as_ref());
+    let sent = original.sent.map(|sent| {
+        let (date, time) = sent.date_and_time();
+        format!("{date} {time} {}", sent.zone())
+    });
+    let fields = [
+        ("From:", from.map(std::slice::from_ref).map(names)),
+        ("Sent:", sent),
+        ("To:", Some(names(&original.to))),
+        ("Cc:", Some(names(&original.cc))),
+        ("Subject:", Some(original.subject.to_string())),
+    ];
+    let mut blocks = vec![line(vec![text(
+        "---------- Forwarded message ----------",
+        false,
+    )])];
+    for (name, value) in fields {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            blocks.push(line(vec![
+                text(name, true),
+                text(&format!(" {value}"), false),
+            ]));
+        }
+    }
+    blocks.push(line(Vec::new()));
+    Document { blocks }
+}
+
+/// The HTML of the nodes `ids`, one after the other.
+pub(crate) fn html_of(tree: &Tree, ids: &[NodeId]) -> String {
+    let mut html = String::new();
+    for id in ids {
+        tree.write(*id, &mut html);
+    }
+    html
+}
