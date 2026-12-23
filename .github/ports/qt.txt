@@ -1,0 +1,17 @@
+# Qt for the trial on Windows and macOS (ports.py qt): Qt's own builds, as packaging/bundle/qt.txt has them for Linux.
+# Only what my-mail is built with. Both follow that file: the same versions, changed together.
+#
+# <SHA-256> <address under https://download.qt.io/online/qtsdkrepository/>
+# The checksums are those Qt publishes beside each archive (<address>.sha256).
+9ffe81bf5a0d31a3f39f87a2421a3fa32c33a2b5f464b6f4c6769094412f96c2 mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.addons.qtpositioning.clang_64/6.12.1-0-202611180803qtpositioning-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+3aeb0d60f800081a493fdeaaa5bc556a13ad305c744d6815e2e1089b643e0485 mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.addons.qtwebchannel.clang_64/6.12.1-0-202611180803qtwebchannel-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+e62976c77ce878b1aa04eac204a5e77eafe08cba7aae7fbf545f00b7df12978c mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64/6.12.1-0-202611180803qtbase-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+08f53c1a370e2f86f9bc5f7c6b4987b385069f1573fc20555208b54040415106 mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64/6.12.1-0-202611180803qtdeclarative-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+ea786535052c13deea2a54124572df363a5c29d4de0908995f13ce2130df3860 mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64/6.12.1-0-202611180803qtsvg-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+87f4f6d6b2bd9bba7e991ab6bd28bc7c44c7fd81168fbb684098f91739dff407 mac_x64/extensions/qtwebengine/6121/61401/clang_64/extensions.qtwebengine.6121.61401.clang_64/6.12.1-0-202612090532qtwebengine-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z
+eb35554aded37863f12d15e382f591cefaee5e6d56fa6e377b9b90b9c87997fe windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.addons.qtpositioning.win64_msvc2022_64/6.12.1-0-202611180427qtpositioning-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z
+9c6f579a830adce714e60d888b93619cc1cc0ab5294b88dc9d5d4aa63c126355 windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.addons.qtwebchannel.win64_msvc2022_64/6.12.1-0-202611180427qtwebchannel-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z
+7e96dac9569f350c4e328be9f4a53ed18175ebfeec3e997cdd16832582ceb71e windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64/6.12.1-0-202611180427qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z
+00e0c3b59893fdb19379a50d695a795ba0264c5038c99b6f291f5b42752ebbe1 windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64/6.12.1-0-202611180427qtdeclarative-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z
+a45551f4e5876ad1b2cd8d969967f78f5040f3c31cf9991892a3da130b8ee739 windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64/6.12.1-0-202611180427qtsvg-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z
+5bcfacaff28fad4475b15fbd03f34ec232ef94c140cb1517f99ffb6563dbcdd7 windows_x86/extensions/qtwebengine/6121/61401/msvc2022_64/extensions.qtwebengine.6121.61401.win64_msvc2022_64/6.12.1-0-202612090532qtwebengine-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z

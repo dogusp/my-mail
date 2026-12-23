@@ -339,6 +339,12 @@ podman run --rm --privileged --shm-size=1g -v "$PWD":/src:ro,z registry.fedorapr
     xvfb-run -a -s \"-screen 0 1280x1024x24 -noreset\" cargo test --workspace --locked --no-fail-fast"'
 ```
 
+**Windows and macOS (a trial).** `.github/workflows/ports.yml` tries to build my-mail there: the crates with their tests, the
+app with Qt's own build (`.github/ports/qt.txt`), and the helper with its sandbox, our OpenSSL and Sequoia. It is
+started by hand (`gh workflow run ports.yml`) and by changes to itself. Its steps go on after a fault, so a green run says
+nothing: the result is in each job's summary, with the faults grouped by cause, and the logs are kept for 3 days.
+A new crate has to be added to one of its groups; its first step says when one is missing.
+
 ## Flatpak
 
 The package is `packaging/flatpak/io.github.dogusp.my-mail.yml` (ARCHITECTURE §10), with the

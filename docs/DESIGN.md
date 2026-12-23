@@ -1992,20 +1992,50 @@ soon as a meeting is saved, some never do, and a few don't say. my-mail asks suc
 | cancelling | "Tell them by mail from my-mail" · "4 people get a mail that it is cancelled." | "Cancel without telling anybody" · "It stays in the others' calendars." |
 | one's answer to an invitation | "Answer by mail from my-mail" · "Priya Raman gets your answer." | "Save my answer without telling anybody" · "Priya Raman doesn't hear of it." |
 
-- **What can't be promised is said**, 13 `muted` under the cards, for a meeting that already has people in it at the server: "If the server writes to
-  people by itself, they may hear of this from it as well." For a new meeting my-mail tells the server to leave the inviting alone, and the line isn't
-  there.
+- **What can't be promised is said**, 13 `muted` under the cards, where people are in the meeting already and the server wasn't told to leave them
+  alone: "If the server writes to people by itself, they may hear of this from it as well." A new meeting is saved so that the server leaves its
+  people alone, then and later; there, and at every later change to it, the line is missing.
 - **"Always do this for Club"**, a check box, off. It holds for this account and can be changed on its page (§3.35, "Invitations").
 - **Continue** (primary, disabled until a card is chosen; its tooltip then "Choose one first") and "Go back", which returns to the form, or puts a
   dragged event back.
 - **Afterwards** as always: "Sending “Release retrospective” to 4 people in 10 s", or "Saved “Release retrospective”. my-mail told nobody." with Undo,
   also when the choice was remembered.
-- **Chosen is whether people are told; who does it is found out again each time.** If the server says later that it invites by itself, it does so and
-  no mail goes out beside it; "without telling anybody" stays that.
+- **Chosen is whether people are told; who does it is found out again each time**, also when the choice was remembered. When the server says later
+  that it invites by itself:
+  - *"By mail"*: the server tells the people of new meetings and of those it holds, and no mail goes out beside it. **Meetings my-mail has already
+    invited to by mail stay by mail**, as the server was told to leave their people alone. Only when somebody is added to one does the server take it
+    over, and tells everybody in it.
+  - *"Without telling anybody"*: new meetings, and those saved that way before, stay silent. **A change to a meeting the server holds isn't made**,
+    because the server may tell people of it. A question comes instead (378, like the one before cancelling): "The server may tell the others", "This
+    server now says that it writes to people itself, and it has this meeting already. If the change is saved, the others may hear of it. Nothing was
+    changed yet." **Save and tell them**, "Go back" (focused; `Esc`). On cancelling the button is **Cancel and tell them**, for an answer **Send my
+    answer**, with "If your answer is saved, Priya Raman may hear of it." The Undo time follows as always, and the remembered choice stays. One's own
+    reminder, category and "shows as" are saved without a question, and an invitation can be deleted silently.
 - **Keys**: the focus starts on the first card without choosing it; `Up` and `Down` move, `Space` chooses, `Enter` chooses too and never goes on by
   itself; `Ctrl+Enter` is Continue once a card is chosen; `Esc` goes back. *Heard as*: title and sentence, then "Invite by mail from my-mail. 4 people
   get a mail from alex@example.net. Not chosen, 1 of 2."
 - **Below 740** it keeps 12 at each side; the cards stand below each other there as here.
+
+**Saved, but nobody knows whether the others were told** (`Told::Unknown`, CalDAV; 2026-12-23, not drawn, built from approved parts). The answer to
+the saving was lost, and what the server has doesn't show whether it wrote to people. The meeting is saved; my-mail sends nothing more by itself,
+because they could be told twice.
+- **At once** the toast "my-mail isn't sure the invitation “Offsite” was sent." with **Show** (for a change "…the change to “Offsite” was sent.", for
+  an answer "…your answer to “Offsite” was sent."). The event keeps the `warning` sign until the user decides, also after a restart.
+- **Show** opens the event in its own window. A notice stands over its rows (§2.16, `warning` icon): **"Were the others told?"** "“Offsite” is saved,
+  but the server's answer was lost. It may have told the 4 people already, or not. If one of them has answered, it has." (the last sentence only for a
+  new invitation; answers to an earlier one prove nothing) The answers stand at the right as always. For an answer of one's own: "Your answer is
+  saved, but the server's answer was lost. Priya Raman may have it already, or not." The quick look has the same notice.
+- **Two choices**, both secondary, because neither is surely right:
+
+| Button | What it leads to |
+| --- | --- |
+| "Send it by mail" (tooltip and description: "They may get it twice.") | a mail from my-mail to everybody in it, after the Undo send time: "Sending “Offsite” to 4 people in 10 s" (Undo, which brings the notice back) |
+| "Leave it" (tooltip and description: "If the server didn't tell them, they don't know.") | nothing is sent; the notice and the sign go. "Mail everyone" stays in the event's toolbar |
+
+- The choice is for this one time and is never remembered. Closing the window decides nothing.
+- **Keys**: `Tab` reaches the two buttons before the rows; no key of their own. *Heard as*: the toast politely, the notice when the window opens, and
+  the event in the grid as "Not sure the others were told. Offsite. …", its state first.
+- **Below 740** the buttons stand under the words.
 
 **"This one and all later ones"** ends the series and starts another, at every provider. **At Google something can be lost by that**, and then a
 question comes first (drawn and approved on 2026-12-23, board Last1Questions), after Save, Send or a drop; with nothing lost nothing is asked. A
@@ -2235,7 +2265,10 @@ account's name (20/600), a line 13 `muted` ("club@example.org · Mail server · 
   and "What isn't there is what the server doesn't offer. my-mail leaves those parts out for this account." Where the account has contacts, a switch
   "Contacts" (its words are not drawn);
 - *a calendar server that doesn't say who sends the invitations* (§3.29; not drawn): "Invitations" ("This server doesn't say who sends them.") with a
-  menu: "Ask each time", "By mail from my-mail", "Tell nobody";
+  menu: "Ask each time", "By mail from my-mail", "Tell nobody". If the server says later that it sends them, the row stays while a choice is
+  remembered, and its line says what the choice means now: "This server now sends them itself. Meetings you invited to by mail stay by mail.", or with
+  "Tell nobody" "This server now sends them itself. New meetings are saved without telling anybody. Before a change to one it already has, my-mail
+  asks.";
 - *a mail server*: "Servers and password" ("imap and smtp at mail.example.org, encrypted") Change…; "Folders" ("Sent mail in Gesendet, deleted mail in
   Papierkorb") Change…; "A copy of what you send" with "Put one into Sent" ("my-mail found out that this server keeps none.");
 - *Gmail*: "Sign-in" ("With an app password") Change…; "Labels in the folder list" ("14 labels, 12 shown") Choose…; without an own client a notice:
@@ -2454,8 +2487,20 @@ announced when it changes:
 paul.novak@example.com.", three rows: "Messages from Paul" ("Looked through: no key"), "example.com, and keys.openpgp.org" ("Their own mail server
 first, then the public list") with **Look**, "A file they gave you" ("Key or certificate: .asc, .gpg, .cer, .pem") with **Choose…**; at the foot "Ask
 Paul for the key" and Close. **Nothing is asked anywhere before "Look" is pressed.** Then "Found a key for Paul Novak at example.com" with "Use it",
-or "No key found. Ask Paul for it." The mail that asks has the subject "Your key for encrypted mail" and the text "Hi Paul, I'd like to write to you
-encrypted. Could you send me a signed message, or your public key as a file? My own key comes with this message."
+or "No key found. Ask Paul for it.", which is said only when every place answered (below). The mail that asks has the subject "Your key for encrypted
+mail" and the text "Hi Paul, I'd like to write to you encrypted. Could you send me a signed message, or your public key as a file? My own key comes
+with this message."
+
+**A place that doesn't answer is not "no key"** (2026-12-23; not drawn, written by the same rules). The row says so with the info icon, in `textSoft`;
+**Look again** takes the place of Look, and "Ask Paul for the key" stays. It is announced.
+
+| Case | Words |
+| --- | --- |
+| One didn't answer, the other has none | "keys.openpgp.org has no key for Paul. example.com didn't answer, so there may still be one." (or the other way round) |
+| Neither answered | "Neither example.com nor keys.openpgp.org answered. There may still be a key for Paul." |
+| Asked too often | "keys.openpgp.org was asked too often. Look again in a few minutes." |
+| An answer that is none | "example.com sent an answer my-mail can't use. There may still be a key for Paul." |
+| A key was found, one place didn't answer | the offer as above, and under it "example.com didn't answer." |
 
 **It didn't work**: the message stays, whole and unsent, with a notice over its text: "Not sent: your certificate has ended" ("Your certificate for
 alex.morgan@example.com ended on 14 December. Get a new one from your company, or send this without signing.", Bring in a certificate…, Send without
@@ -2489,6 +2534,20 @@ allow that here." · "Be read on your phone or in the browser, unless your key i
 
 **A file from elsewhere**: "Bring in a certificate", the file with "Certificate with its key", "Password of the file" ("That isn't the password of
 this file."; "Your company, or the program that made the file, gave you the password."), **Open**, Cancel.
+
+**When a key file can't be used, or not all of it** (2026-12-23; not drawn, written by the same rules). What went wrong stands under the file's name
+in `negative`, with **Choose another file…**; what was left out comes after the key was taken, as a notice with the info icon. Both are announced.
+
+| Case | Words |
+| --- | --- |
+| Damaged or altered | "This file is damaged, or was changed after it was saved. Save it again in the program it comes from." |
+| Far too large, or its password would take far too long to try | "This file asks for far more than a key needs, so my-mail stopped. Nothing was taken from it." |
+| A key of a kind my-mail can't use | "my-mail can't use this kind of key (DSA)." (without the brackets when the kind has no name) |
+| A certificate file protected in an unknown way | "This file is protected in a way my-mail doesn't know. Save it again in the program it comes from." |
+| The private key is kept elsewhere | "The private key isn't in this file. It is kept somewhere else, perhaps on a smart card." |
+| Parts of a key left out | **"Your key is here, without one of its parts"** "my-mail can't use that part (ElGamal). A backup made here doesn't have it, so keep the old file." ("without 2 of its parts") |
+| Keys in a certificate file left out | **"1 key was left out"** "Its certificate isn't in the file.", "Its kind isn't for mail (DSA)." or "It is damaged, or its length isn't right for a key." Then "Keep the old file." When nothing else was in it: **"No key could be taken from this file"** with the same reasons |
+| The part for renewing is kept elsewhere | "This key can't be renewed or withdrawn here, because the part for that is kept somewhere else. Do it there, then bring the key in again." It stands in Manage too, where Ends has no Change |
 
 **Comparing**: "Is this Mateo's key?", "Call Mateo and read the ten groups to each other. They see the same in their program, under “fingerprint”.",
 ten groups of four in two lines (`mono` 17), "Don't ask by mail: whoever sent a wrong key would answer that too." **They match**, "They don't", Later.

@@ -1,0 +1,270 @@
+# Does my-mail build on Windows and macOS? A trial, not a check: it shows what has to change for the two ports, so its
+# steps report what fails and the next one goes on. A green run therefore does not mean that all went well; the
+# result is in each job's summary, and the logs are kept for 3 days.
+#
+# Started by hand, and by changes to itself. It publishes nothing, has no cache, and no secret.
+# The work is done by .github/ports/ports.py. Actions are pinned to a commit, as in ci.yml.
+
+name: Ports
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ports.yml
+      - .github/ports/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ports-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Git's bash on Windows.
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # A full debug build is too large for the disk.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
+  # The cryptography of TLS brings its assembler code ready made for Windows; without it NASM is needed.
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+  # The oldest macOS that Qt 6.12 runs on.
+  MACOSX_DEPLOYMENT_TARGET: "14.4"
+
+jobs:
+  crates:
+    name: Crates (${{ matrix.system }})
+    strategy: &systems
+      fail-fast: false
+      matrix:
+        system: [windows-2025, macos-15]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 330
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup is on GitHub's machines and reads rust-toolchain.toml.
+      - &prepare
+        name: Install Rust
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+          for python in python3 python; do
+            if "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+              echo "PYTHON=$python" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          df -h
+
+      # Every crate but those of the two jobs below. A new one has to be added here.
+      - name: Every crate is in one group
+        continue-on-error: true
+        run: |
+          here=$(sed -n '/ports.py crates /,/^$/p' .github/workflows/ports.yml | grep -oE 'my-mail[a-z-]*' | sort -u)
+          all=$(cargo metadata --locked --no-deps --format-version=1 |
+            "$PYTHON" -c 'import json, sys; print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"]))' |
+            tr -d '\r' | sort -u)
+          diff <(echo "$here") <(echo "$all")
+
+      - name: Text, messages and files
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 1-content
+          my-mail-model my-mail-sanitize my-mail-mime my-mail-compose my-mail-ical my-mail-spell
+          my-mail-search my-mail-cms-envelope my-mail-pst
+
+      - name: Helpers and import
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 2-helpers
+          my-mail-pst-helper my-mail-import my-mail-seal my-mail-layers my-mail-trust
+
+      - name: Mail servers
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 3-servers
+          my-mail-net my-mail-imap my-mail-smtp my-mail-dav my-mail-discover my-mail-key-lookup my-mail-pictures
+
+      - name: Sign-in and providers
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 4-providers
+          my-mail-auth my-mail-provider my-mail-graph my-mail-google my-mail-gmail my-mail-sync
+
+      - name: Store and core
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 5-core
+          my-mail-store my-mail-core
+
+      - &summary
+        name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          TITLE: ${{ github.job }}, ${{ matrix.system }}
+        run: |
+          df -h
+          "$PYTHON" .github/ports/ports.py summary "$TITLE" | tee target/ports/summary.md
+          # GitHub shows at most 1 MiB.
+          head -c 1000000 target/ports/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - &logs
+        name: Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ports-${{ github.job }}-${{ matrix.system }}
+          path: target/ports
+          retention-days: 3
+
+  app:
+    name: App with Qt (${{ matrix.system }})
+    strategy: *systems
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 180
+    steps:
+      - *checkout
+      - *prepare
+
+      # Qt's own build with the newest Qt WebEngine, each archive checked by its SHA-256 (.github/ports/qt.txt).
+      - name: Install Qt
+        id: qt
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          ARCHIVES: ${{ runner.os == 'Windows' && 'windows_x86' || 'mac_x64' }}
+        run: |
+          folder=$HOME/qt
+          if command -v cygpath > /dev/null; then folder=$(cygpath -m "$folder"); fi
+          "$PYTHON" .github/ports/ports.py qt "$ARCHIVES" "$folder"
+          echo "QT=$folder" >> "$GITHUB_ENV"
+          # The app's build finds Qt by it.
+          echo "QMAKE=$folder/bin/qmake$([[ $RUNNER_OS != Windows ]] || echo .exe)" >> "$GITHUB_ENV"
+
+      # Its build script and C++ are tried even where the core, which the app needs, does not compile yet.
+      - name: Build the app
+        if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 90
+        run: |
+          "$PYTHON" .github/ports/ports.py crates app --no-run my-mail
+
+      # The build above stops at the first C++ file that fails.
+      - name: Compile each C++ file by itself
+        if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          "$PYTHON" .github/ports/ports.py shims shims "$QT"
+
+      - *summary
+      - *logs
+
+  # Trial C0 (the helper without rights, and what it computes with): crates/confine, our own OpenSSL, Sequoia on it.
+  helper:
+    name: Sandbox and encryption (${{ matrix.system }})
+    strategy: *systems
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 150
+    steps:
+      - *checkout
+      - *prepare
+
+      # Where a system's lock is not written yet, the right answer is that no helper starts: the test
+      # `nothing_runs_without_a_lock` says so.
+      - name: Lock a helper in
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          "$PYTHON" .github/ports/ports.py crates confine my-mail-confine
+
+      - name: Build our own OpenSSL
+        id: openssl
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          here=$PWD/target/openssl
+          mkdir -p "$here"
+          archive=$(packaging/openssl/fetch.sh "$here")
+          if [[ $RUNNER_OS == Windows ]]; then
+            # The script is for gcc and make. This is the same by hand, with its list of what is left out.
+            eval "$(sed -n '/^options=(/,/^)/p' packaging/openssl/build.sh)"
+            command -v nasm || options+=(no-asm)
+            export PATH="/c/Strawberry/perl/bin:$PATH"
+            tar -xzf "$archive" -C "$here"
+            source=$(basename "$archive" .tar.gz)
+            cat > "$here/build.cmd" <<COMMANDS
+          cd /d "$(cygpath -w "$here/$source")" || exit /b 1
+          perl Configure VC-WIN64A ${options[*]} --prefix=C:\\nonexistent --openssldir=C:\\nonexistent\\ssl || exit /b 1
+          nmake /nologo build_libs || exit /b 1
+          COMMANDS
+            "$PYTHON" .github/ports/ports.py run openssl --msvc -- cmd.exe /d /c "$(cygpath -w "$here/build.cmd")"
+            mkdir -p "$here/built/lib"
+            cp -r "$here/$source/include" "$here/built/"
+            cp "$here/$source/"{libcrypto,libssl}.lib "$here/built/lib/"
+            built=$(cygpath -m "$here/built")
+          else
+            # It uses GNU's options of some commands.
+            brew install --quiet coreutils
+            PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+            export PATH
+            "$PYTHON" .github/ports/ports.py run openssl -- packaging/openssl/build.sh "$archive" "$here/built"
+            built=$here/built
+          fi
+          {
+            echo "OPENSSL_DIR=$built"
+            echo "OPENSSL_STATIC=1"
+            echo "OPENSSL_NO_VENDOR=1"
+          } >> "$GITHUB_ENV"
+
+      # So that the crates on it are tried all the same.
+      - name: Take the machine's OpenSSL instead
+        if: ${{ !cancelled() && steps.openssl.outcome != 'success' }}
+        continue-on-error: true
+        run: |
+          if [[ $RUNNER_OS == Windows ]]; then
+            folder="C:/Program Files/OpenSSL"
+            ls "$folder" "$folder/lib/VC/x64/MD"
+            echo "OPENSSL_LIB_DIR=$folder/lib/VC/x64/MD" >> "$GITHUB_ENV"
+            echo "OPENSSL_INCLUDE_DIR=$folder/include" >> "$GITHUB_ENV"
+            echo "$folder/bin" >> "$GITHUB_PATH"
+          else
+            echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          fi
+          echo "OPENSSL_NO_VENDOR=1" >> "$GITHUB_ENV"
+
+      - name: Encrypt and sign
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: |
+          # Sequoia's binding reads OpenSSL's headers with libclang.
+          if [[ $RUNNER_OS == Windows ]]; then export LIBCLANG_PATH="C:/Program Files/LLVM/bin"; fi
+          echo "OpenSSL: ${OPENSSL_DIR:-$OPENSSL_LIB_DIR}"
+          "$PYTHON" .github/ports/ports.py crates encryption --features my-mail-seal-helper/program \
+            my-mail-openssl-cms my-mail-seal-helper
+
+      - *summary
+      - *logs
