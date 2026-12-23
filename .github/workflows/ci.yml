@@ -194,7 +194,8 @@ jobs:
       # which a container may change only when it is privileged ("Allow user namespaces" below).
       # The machine is GitHub's and is thrown away after the job; the steps still run as `ci`,
       # without any privilege. Chromium keeps its pictures in /dev/shm, which is 64 MB by default.
-      options: --privileged --shm-size=1g
+      # --init: orphaned processes are collected, as on any system; the tests of the helpers look for that.
+      options: --init --privileged --shm-size=1g
     defaults: *as-ci
     env: *ci-env
     steps:
@@ -246,8 +247,8 @@ jobs:
     timeout-minutes: 30
     container:
       image: *fedora
-      # The helpers lock themselves in; for that the tests need what the job `test` needs.
-      options: --privileged
+      # The helpers lock themselves in; for that the tests need what the job `test` needs, --init too.
+      options: --init --privileged
     defaults: *as-ci
     env: *ci-env
     steps:

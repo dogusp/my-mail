@@ -855,6 +855,30 @@ TestCase {
         verify(chips.activeFocus)
     }
 
+    // A popup closes over a list that loads: it gives the keyboard to the pane, as the list is hidden.
+    function test_focus_does_not_rest_on_the_pane() {
+        const host = make()
+        const chips = findChild(host, "filterChips")
+        list(host).forceActiveFocus(Qt.TabFocusReason)
+        host.messages.state = "loading"
+        list(host).focus = false
+        chips.focus = false
+        host.pane.forceActiveFocus(Qt.PopupFocusReason)
+        tryVerify(() => chips.activeFocus)
+        host.messages.state = "rows"
+        verify(list(host).activeFocus)
+        // The rows were faster than the hand over.
+        list(host).focus = false
+        host.pane.forceActiveFocus(Qt.PopupFocusReason)
+        tryVerify(() => list(host).activeFocus)
+        // The user was faster: the keyboard stays where it went.
+        list(host).focus = false
+        host.pane.forceActiveFocus(Qt.PopupFocusReason)
+        findChild(host, "sortAndView").forceActiveFocus(Qt.TabFocusReason)
+        wait(50)
+        verify(findChild(host, "sortAndView").activeFocus)
+    }
+
     function test_accessibility() {
         const host = make()
         compare(host.pane.Accessible.name, "Messages")

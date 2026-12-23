@@ -56,6 +56,18 @@ FocusScope {
     property bool awaitingRows: false
     property int awaitingReason: Qt.OtherFocusReason
 
+    // Settings and the other popups give the keyboard back to the pane itself while the list they took it from is
+    // not shown (a mailbox that loads). Nothing on the pane takes keys, so it goes on to what is there.
+    readonly property bool restsOnPane: Window.activeFocusItem === pane
+    onRestsOnPaneChanged: if (restsOnPane) Qt.callLater(pane.passKeysOn)
+
+    function passKeysOn() {
+        // Meanwhile it may have gone elsewhere, or the pane is being put away: a Loader hides it first, and its
+        // functions are gone.
+        if (pane.visible && pane.restsOnPane)
+            pane.focusList(Qt.OtherFocusReason)
+    }
+
     // Gives the list the keyboard focus, or what stands in its place.
     function focusList(reason: int) {
         if (listControl.visible) {
