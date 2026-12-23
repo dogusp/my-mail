@@ -8,8 +8,8 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::commands::{CommandId, find, pane};
 use my_mail_core::{
-    AccountId, ActionCommand, ActionEvent, CategoryName, Command, Event, ListScope, MailAction,
-    MailCommand, MailEvent, Timestamp,
+    AccountId, ActionCommand, ActionEvent, ActionKind, CategoryName, Command, Event, ListScope,
+    MailAction, MailCommand, MailEvent, Timestamp,
 };
 
 use super::acting::{self, Acting, PaneRow};
@@ -17,8 +17,10 @@ use super::actions_text::{act, done, failed, not_done, undone};
 use super::actions_view::{self as entries, ActionsView, Entry, Face, Notes, Typed};
 use super::commands::{act_on, perform};
 use super::commands_view::Naming;
+use super::compose::run;
 use super::folders_view::Key;
 use super::hub;
+use super::reading_view::Offer;
 use super::sign_in::send;
 use super::values::{list, object, text};
 use super::when::Calendar;
@@ -274,7 +276,19 @@ impl qobject::Actions {
         match event {
             ActionEvent::Done(step) => {
                 let calendar = Calendar::system(Timestamp::now());
-                if let Some((notice, second)) = done(step, &calendar) {
+                let told = done(step, &calendar);
+                let deleted = step.kind == ActionKind::Delete
+                    && run(|desk| {
+                        let told = told.as_ref().map(|(notice, _)| {
+                            let undo = notice.offer.as_ref().and_then(|(_, offer)| match offer {
+                                Offer::Send(command) => Some(command.clone()),
+                                _ => None,
+                            });
+                            (notice.text.clone(), undo)
+                        });
+                        desk.messages_deleted(told)
+                    });
+                if let Some((notice, second)) = told.filter(|_| !deleted) {
                     hub::tell_with(notice, second);
                 }
             }
@@ -287,7 +301,11 @@ impl qobject::Actions {
                 hub::tell(failed(failure));
                 self.taken_back();
             }
-            ActionEvent::NotDone { .. } => hub::tell(not_done()),
+            ActionEvent::NotDone { .. } => {
+                hub::tell(not_done());
+                // Drafts that went with them are told of by themselves, and have their Undo.
+                run(|desk| desk.messages_deleted(None));
+            }
             ActionEvent::Ask(question) => {
                 self.as_mut().rust_mut().view.ask(question.clone());
                 self.refresh();

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use my_mail_sanitize::{Policy, sanitize};
+use my_mail_sanitize::{Policy, RemoteContent, sanitize};
 
 use crate::body::whole_draft;
 use crate::document::{self, Block, Document, Inline, Source};
@@ -137,7 +137,11 @@ impl Fragment {
     /// pasted picture arrives as a picture, not as HTML), and so are sizes, fonts and colours.
     #[must_use]
     pub fn from_paste(html: &str) -> Converted {
-        Self::from_foreign(html, &Policy::default(), Source::Paste)
+        let policy = Policy {
+            remote_content: RemoteContent::Block,
+            ..Policy::for_writing()
+        };
+        Self::from_foreign(html, &policy, Source::Paste)
     }
 
     fn from_foreign(html: &str, policy: &Policy, source: Source) -> Converted {

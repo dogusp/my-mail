@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // The main window. It draws its own title bar on every desktop (client-side decorations,
@@ -12,7 +11,11 @@ import MyMail
 // - "first-start": the sign-in card (§3.3), centred under the plain header;
 // - "" while the core starts: the plain header alone ("my-mail" and the window buttons).
 // The toast (§3.8) floats over all of it.
-T.ApplicationWindow {
+//
+// A plain `Window`, not an ApplicationWindow: that one hands the keyboard to its content whenever a popup
+// that a press outside ended is gone, also from behind a dialog that is still open (qquickpopup.cpp,
+// `finalizeExitTransition`). Fonts come from `Theme`, so it gave us nothing else.
+Window {
     id: window
 
     // The bridge finds the main window by it (app/shims/desktop.cpp).
@@ -47,9 +50,6 @@ T.ApplicationWindow {
     // would show black, so the frame is square and covers every pixel.
     color: Theme.none
 
-    font.family: Theme.fontFamily
-    font.pixelSize: Theme.textMd
-
     // The core's objects; tests hand in stand-ins.
     property var signIn: SignIn
     property var accounts: Accounts
@@ -70,6 +70,7 @@ T.ApplicationWindow {
     property var folderPicker: FolderPicker
     property var categoryPicker: CategoryPicker
     property var timeChoices: TimeChoices
+    property var meetingProposal: MeetingProposal
     property var commandPalette: CommandPalette
     property var shortcuts: Shortcuts
     property var messageSource: MessageSource
@@ -195,7 +196,8 @@ T.ApplicationWindow {
         messageWindows: window.messageWindows
         commands: window.commands
         tools: ({ actions: window.actions, folderPicker: window.folderPicker, categoryPicker: window.categoryPicker,
-                  timeChoices: window.timeChoices, commandPalette: window.commandPalette,
+                  timeChoices: window.timeChoices, meetingProposal: window.meetingProposal,
+                  commandPalette: window.commandPalette,
                   shortcuts: window.shortcuts, messageSource: window.messageSource })
         compose: window.compose
         partsOf: window.partsOf
@@ -326,6 +328,7 @@ T.ApplicationWindow {
             folderPicker: window.folderPicker
             categoryPicker: window.categoryPicker
             timeChoices: window.timeChoices
+            meetingProposal: window.meetingProposal
             commandPalette: window.commandPalette
             messageSource: window.messageSource
             shortcuts: window.shortcuts

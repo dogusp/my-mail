@@ -1,0 +1,43 @@
+#![no_main]
+//! An invitation somebody sent (after a byte 1) to a meeting the calendar has (before it).
+
+use jiff::Timestamp;
+use libfuzzer_sys::fuzz_target;
+use my_mail_ical::{Address, Answer, Calendar, Message, Parties, Verdict, zone_named};
+
+fuzz_target!(|bytes: &[u8]| {
+    let mut parts = bytes.splitn(2, |byte| *byte == 1);
+    let (Some(held), Some(came)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let (Ok(held), Ok(Some(message))) = (Calendar::read(held), Message::read(came)) else {
+        return;
+    };
+    let zone = zone_named("Europe/Berlin").unwrap();
+    let from = Address::mailbox("a@example.com");
+    for me in [Address::mailbox("a@example.com"), Address::mailbox("b@example.com")] {
+        let me = [me];
+        let parties = Parties { me: &me, from: &from, zone: &zone };
+        let find = |uid: &str| held.series.iter().find(|series| series.uid() == uid).cloned();
+        for verdict in message.judge(parties, find).take(8) {
+            let series = match verdict {
+                Verdict::Update(update) => update.series,
+                Verdict::Answered { series, .. } => *series,
+                _ => continue,
+            };
+            let text = series.to_calendar().to_text();
+            assert!(Calendar::read(text.as_bytes()).is_ok());
+            // What the calendar has is not new to it.
+            let find = |uid: &str| (series.uid() == uid).then(|| series.clone());
+            for verdict in message.judge(parties, find).take(8) {
+                if let Verdict::Update(update) = verdict {
+                    assert_eq!(update.is_new, update.series.uid() != series.uid());
+                }
+            }
+            let now = Timestamp::UNIX_EPOCH;
+            let _ = series.to_request(now).to_text();
+            let _ = series.to_answer(None, &me[0], Answer::Accepted, "x", now, &zone);
+            let _ = series.to_cancellation(None, &[], "x", now, &zone);
+        }
+    }
+});

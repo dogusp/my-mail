@@ -222,19 +222,7 @@ FocusScope {
             anchors.margins: Theme.space40
             spacing: Theme.space16
 
-            Rectangle {
-                implicitWidth: Theme.appMarkSize
-                implicitHeight: Theme.appMarkSize
-                radius: Theme.radiusTile
-                color: Theme.accent
-
-                Icon {
-                    anchors.centerIn: parent
-                    glyph: "mail"
-                    size: Theme.appMarkGlyph
-                    color: Theme.accentOn
-                }
-            }
+            AppMark {}
 
             Label {
                 Layout.fillWidth: true

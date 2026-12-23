@@ -1,0 +1,13 @@
+{
+  "error": {
+    "code": 403,
+    "message": "The domain administrators have disabled Gmail apps.",
+    "errors": [
+      {
+        "message": "The domain administrators have disabled Gmail apps.",
+        "domain": "global",
+        "reason": "domainPolicy"
+      }
+    ]
+  }
+}

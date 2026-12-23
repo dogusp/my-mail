@@ -1,0 +1,46 @@
+[package]
+name = "my-mail-key-lookup"
+description = "Looks for somebody's OpenPGP key when the person asks for it: at the mail domain (Web Key Directory), at keys.openpgp.org, and in the headers of mail (Autocrypt)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Keys in mail headers are in base64.
+base64.workspace = true
+# Whether a name exists, which the system's own resolver does not tell apart from "nobody answered". As crates/discover.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+# Only with `test-endpoints`: the guard that ends a test which would reach a real server.
+my-mail-auth = { workspace = true, optional = true }
+# Which addresses are on the public internet.
+my-mail-model.workspace = true
+my-mail-net.workspace = true
+# Keys are read in safe Rust and judged in the helper.
+my-mail-seal.workspace = true
+# As crates/discover: rustls with the platform's certificates; system proxies are honoured.
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# A name for an address in a Web Key Directory, no protection (RustCrypto, MIT or Apache-2.0; crates/seal has it already).
+sha1 = { version = "0.11.0", default-features = false }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time", "macros"] }
+tracing.workspace = true
+url.workspace = true
+
+[features]
+# Tests answer names themselves, trust a certificate of their own and use another port. Off in every build of the app.
+test-endpoints = ["dep:my-mail-auth", "my-mail-auth/test-endpoints"]
+
+[dev-dependencies]
+my-mail-key-lookup = { path = ".", features = ["test-endpoints"] }
+proptest.workspace = true
+rcgen = "0.14.12"
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "net", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+
+[lints]
+workspace = true

@@ -11,6 +11,8 @@ import MyMail
 // without, both × `textScale` above 1) and says so with `expired()`. The timer waits while the
 // pointer is over it, while it holds the keyboard focus and while the window is inactive, and
 // starts again from the full duration afterwards. An error stays until it is dismissed.
+// What has the keyboard focus is never under it (WCAG 2.4.11): where it would be, the toast stands
+// right above it instead, or right below when there is no room above (see `keepClear`).
 // It never takes the focus when it shows: `F6` brings the focus in (see ToastHost).
 T.Popup {
     id: control
@@ -68,7 +70,11 @@ T.Popup {
     implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset,
                              implicitContentHeight + topPadding + bottomPadding)
     x: parent ? Math.round((parent.width - width) / 2) : 0
-    y: parent ? parent.height - height - Theme.toastBottom : 0
+    readonly property int usualY: parent ? parent.height - height - Theme.toastBottom : 0
+    // Where it stands instead, clear of what has the focus; -1 at its usual place. Never outside the window,
+    // whatever size that gets meanwhile.
+    property int asideY: -1
+    y: asideY < 0 || !parent ? usualY : Math.max(0, Math.min(asideY, parent.height - height))
 
     topPadding: Theme.toastPaddingTop
     rightPadding: Theme.toastPaddingRight
@@ -88,6 +94,49 @@ T.Popup {
         announce()
     }
     onClosed: timer.stop()
+
+    // The part of the item with the focus that must be seen, in the window: the current row of a list (its control
+    // has the focus, DESIGN §4), the line of the cursor in a longer text, else the whole item. Null when it is so
+    // high that more than half of it is seen around the toast.
+    function focusedPlace(item: var): var {
+        const list = item.contentItem?.itemAtIndex ? item.contentItem : item
+        const row = !list.itemAtIndex ? null : item.focusRow !== undefined ? list.itemAtIndex(item.focusRow) : list.currentItem
+        if (row)
+            return row.mapToItem(parent, 0, 0, row.width, row.height)
+        if (item.textDocument && item.cursorRectangle !== undefined)
+            return item.mapToItem(parent, item.cursorRectangle)
+        return item.height >= 2 * height ? null : item.mapToItem(parent, 0, 0, item.width, item.height)
+    }
+
+    // Stands clear of what has the focus.
+    function keepClear() {
+        // While the focus is in the toast, it stays where it is.
+        if (!parent || holdsFocus)
+            return
+        const item = parent.Window.window?.activeFocusItem ?? null
+        const place = item ? focusedPlace(item) : null
+        const gap = Theme.space12
+        const apart = !place || place.x - gap >= x + width || place.x + place.width + gap <= x
+                    || place.y - gap >= usualY + height || place.y + place.height + gap <= usualY
+        if (apart) {
+            asideY = -1
+            return
+        }
+        const above = Math.floor(place.y - gap - height)
+        const below = Math.ceil(place.y + place.height + gap)
+        asideY = above >= 0 ? above : below + height <= parent.height ? below : -1
+    }
+
+    // The focus moves, pages scroll and windows change their size: looked at with each picture the window
+    // draws while the toast shows, and only then.
+    Connections {
+        target: control.parent ? control.parent.Window.window : null
+        enabled: control.visible
+
+        function onAfterAnimating() {
+            control.keepClear()
+        }
+    }
 
     function announce() {
         const words = spoken.length > 0 ? spoken : message

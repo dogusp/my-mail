@@ -14,6 +14,25 @@ FocusScope {
     required property string name
     default property alias leading: leadingRow.data
     property alias trailing: trailingRow.data
+    // How many lines the leading buttons take. The Flow only knows once it has laid them out, which is too
+    // late for a height that others are placed by.
+    readonly property int lines: {
+        const room = leadingRow.width
+        let count = 1
+        let used = 0
+        for (const item of leadingRow.children) {
+            if (!item.visible || item.implicitWidth <= 0 || room <= 0)
+                continue
+            const wanted = used > 0 ? used + leadingRow.spacing + item.implicitWidth : item.implicitWidth
+            if (wanted > room && used > 0) {
+                count += 1
+                used = item.implicitWidth
+            } else {
+                used = wanted
+            }
+        }
+        return count
+    }
 
     readonly property list<T.AbstractButton> buttons: {
         const found = []

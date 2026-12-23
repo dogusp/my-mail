@@ -10,9 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use my_mail_model::{
-    AccountId, ActionKind, CategoryColour, CategoryName, Classification, FailureReason, FlagDates,
-    FolderId, FolderName, FolderRole, Grouping, ListScope, ListView, MailAction, MessageId,
-    RemoteMessage, StepId, Subject, Timestamp,
+    AccountId, ActionKind, CategoryColour, CategoryName, Classification, DraftId, FailureReason,
+    FlagDates, FolderId, FolderName, FolderRole, Grouping, ListScope, ListView, MailAction,
+    MessageId, RemoteMessage, ServerId, StepId, Subject, Timestamp,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -20,6 +20,7 @@ use self::organise::{Coloured, Other, Rearranged, Uncreated};
 use self::value::{Delta, Field, Value};
 use crate::StoreError;
 use crate::db::Db;
+use crate::draft_rows::ROWS_HERE;
 use crate::list;
 
 mod bulk;
@@ -108,6 +109,9 @@ pub struct ChosenFacts {
     pub categories: Vec<(CategoryName, u32)>,
     /// The highest message id there is now, for [`Chosen`].
     pub up_to: Option<MessageId>,
+    /// The chosen drafts that only this computer has. No action takes them and none of the other numbers
+    /// counts them: they are opened and thrown away as drafts.
+    pub drafts_here: Vec<DraftId>,
 }
 
 /// What a change touched, for whoever shows it.
@@ -264,8 +268,9 @@ fn in_transaction<T>(
 
 // ----- The selection -----
 
-/// Puts the messages of `chosen` into the temporary table `chosen`, which this connection keeps.
-fn choose(db: Db<'_>, chosen: &Chosen) -> Result<(), StoreError> {
+/// Puts the messages of `chosen` into the temporary table `chosen`, which this connection keeps. Drafts that
+/// only this computer has are no messages an action could be done to; those that were chosen are the answer.
+fn choose(db: Db<'_>, chosen: &Chosen) -> Result<Vec<DraftId>, StoreError> {
     db.connection
         .execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS chosen (id INTEGER PRIMARY KEY) STRICT; \
@@ -317,7 +322,21 @@ fn choose(db: Db<'_>, chosen: &Chosen) -> Result<(), StoreError> {
             }
         }
     }
-    Ok(())
+    let here: Vec<(i64, String)> = db.all(
+        &format!(
+            "SELECT m.id, m.server_id FROM messages AS m WHERE m.id IN ({ROWS_HERE}) \
+             AND m.id IN (SELECT id FROM chosen) ORDER BY m.id"
+        ),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut drafts = Vec::with_capacity(here.len());
+    for (id, server_id) in here {
+        db.run("DELETE FROM chosen WHERE id = ?1", [id])?;
+        let server_id: Option<ServerId> = server_id.parse().ok();
+        drafts.extend(server_id.and_then(|id| id.as_draft()));
+    }
+    Ok(drafts)
 }
 
 /// The messages of `chosen`, by id.
@@ -327,7 +346,7 @@ fn ids(db: Db<'_>, chosen: &Chosen) -> Result<Vec<i64>, StoreError> {
 }
 
 pub(crate) fn describe(db: Db<'_>, chosen: &Chosen) -> Result<ChosenFacts, StoreError> {
-    choose(db, chosen)?;
+    let drafts_here = choose(db, chosen)?;
     let counts = db.first(
         "SELECT count(*), coalesce(sum(m.is_read = 0), 0), coalesce(sum(m.flag = 1), 0), \
          coalesce(sum(m.classification = 0), 0), coalesce(sum(m.classification = 1), 0), \
@@ -355,7 +374,10 @@ pub(crate) fn describe(db: Db<'_>, chosen: &Chosen) -> Result<ChosenFacts, Store
         },
     )?;
     let Some((counts, folders, accounts, first, newest)) = counts else {
-        return Ok(ChosenFacts::default());
+        return Ok(ChosenFacts {
+            drafts_here,
+            ..ChosenFacts::default()
+        });
     };
     let [messages, unread, flagged, focused, other] = counts;
     let mut facts = ChosenFacts {
@@ -365,6 +387,7 @@ pub(crate) fn describe(db: Db<'_>, chosen: &Chosen) -> Result<ChosenFacts, Store
         focused,
         other,
         up_to: newest.and_then(MessageId::from_raw),
+        drafts_here,
         ..ChosenFacts::default()
     };
     if folders.0 == folders.1 {

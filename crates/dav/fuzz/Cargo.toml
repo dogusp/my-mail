@@ -1,0 +1,32 @@
+# Fuzz targets for my-mail-dav (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the
+# nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run answer -- -max_total_time=120 -max_len=4000 -timeout=5 -dict=fuzz/dav.dict
+#
+# (run from crates/dav; see the `testing` skill). `seed.sh` writes the first files. What is inside an answer, events and
+# contacts, has the targets of crates/ical.
+
+[package]
+name = "my-mail-dav-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-dav = { path = "..", features = ["fuzzing"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "answer"
+path = "fuzz_targets/answer.rs"
+test = false
+doc = false
+bench = false

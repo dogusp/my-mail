@@ -69,6 +69,11 @@ impl Node {
         }
     }
 
+    /// What it stands in.
+    pub(crate) const fn parent(&self) -> Option<NodeId> {
+        self.parent
+    }
+
     /// The element's attributes; empty for other nodes.
     pub(crate) fn attrs(&self) -> &[Attribute] {
         match &self.data {

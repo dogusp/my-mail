@@ -1,0 +1,12 @@
+{
+  "sendAs": [
+    {
+      "sendAsEmail": "ada@example.com",
+      "displayName": "Ada Example",
+      "replyToAddress": "",
+      "signature": "<div dir=\"ltr\">Ada</div>",
+      "isPrimary": true,
+      "isDefault": true
+    }
+  ]
+}

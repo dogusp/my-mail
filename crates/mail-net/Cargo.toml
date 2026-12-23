@@ -1,0 +1,49 @@
+[package]
+name = "my-mail-net"
+description = "What my-mail's IMAP and SMTP clients share: verified TLS (implicit, STARTTLS, a pinned local certificate) and SASL sign-in."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+# The nonce of a SCRAM sign-in.
+getrandom = { workspace = true, features = ["std"] }
+# SCRAM (RFC 5802, RFC 7677): RustCrypto's own, already in the tree through oo7. Their licences are
+# MIT or Apache-2.0.
+hmac = { version = "0.13.0", default-features = false }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.11.0", default-features = false }
+sha2.workspace = true
+# Passwords are normalised before SCRAM hashes them (NFKC, the core of SASLprep); already in the
+# tree through `url`.
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# The tests for invisible characters in a server's words, and which internet addresses are public.
+my-mail-model.workspace = true
+# TLS as everywhere else in my-mail: rustls with aws-lc-rs and the system's certificates.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws-lc-rs", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+secrecy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time", "io-util", "macros"] }
+tracing.workspace = true
+# Host names with letters outside ASCII become `xn--` names.
+url.workspace = true
+
+[features]
+# Lets the tests' fake servers be reached without TLS on the loopback interface, or with a
+# certificate authority of their own. Off in every build of the app (see crates/graph).
+test-endpoints = []
+
+[dev-dependencies]
+my-mail-net = { path = ".", features = ["test-endpoints"] }
+proptest.workspace = true
+rcgen = "0.14.12"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
+
+[lints]
+workspace = true

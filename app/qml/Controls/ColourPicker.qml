@@ -76,7 +76,15 @@ T.Popup {
         const at = chosenIndex()
         index = at >= 0 ? at : colours.length
     }
-    onOpened: focusChoice()
+    // As soon as it has the focus itself, as in Dialog: a key pressed during the fade would be lost.
+    onActiveFocusChanged: {
+        if (activeFocus && !opened && !keeper.leaving)
+            focusChoice()
+    }
+    onOpened: {
+        if (!keeper.isInside())
+            focusChoice()
+    }
     // Whether it has the keys of the window; not while it fades away.
     readonly property bool engaged: keeper.engaged
     readonly property PopupFocus keeper: PopupFocus {

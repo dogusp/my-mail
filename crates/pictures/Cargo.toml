@@ -9,7 +9,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Which addresses a picture may come from: the sanitiser's own rule, so the two never disagree.
+# Which internet addresses are public: one rule for everything a stranger may make my-mail ask.
+my-mail-model.workspace = true
+# Which URLs a picture may come from: the sanitiser's own rule, so the two never disagree.
 my-mail-sanitize.workspace = true
 # Only with `test-endpoints`: the guard that ends a test which would reach a real server.
 my-mail-auth = { workspace = true, optional = true }

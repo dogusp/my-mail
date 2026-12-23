@@ -150,11 +150,15 @@ impl Run {
 
     /// `text` finds that many messages here.
     fn finds(&mut self, text: &str, here: u32) {
+        self.finds_loudly(text, here);
+        self.effects();
+    }
+
+    fn finds_loudly(&mut self, text: &str, here: u32) {
         self.type_text(text);
         let results = self.results(here);
         self.search(SearchEvent::Results(results));
         self.rows(0, 0..here.min(FIRST), u32::MAX);
-        self.effects();
     }
 
     fn texts(&self) -> Vec<&str> {
@@ -758,6 +762,217 @@ fn fewer_results_than_are_looked_at_are_asked_for_again() {
 }
 
 #[test]
+fn a_draft_of_this_computer_is_written_on_and_not_read() {
+    let mut run = Run::new();
+    run.finds("budget", 3);
+    let draft = DraftId::from_raw(4).expect("an id");
+    let mut row = run.found(1);
+    if let ResultRow::Stored(found) = &mut row {
+        found.message.draft = true;
+        found.message.server_id = my_mail_model::ServerId::of_draft(draft);
+    }
+    let rows = vec![run.found(0), row, run.found(2)];
+    run.search(SearchEvent::Rows {
+        search: run.id(),
+        revision: 0,
+        first: 0,
+        rows,
+    });
+    assert!(
+        run.view
+            .rows
+            .rows()
+            .get(1)
+            .is_some_and(|row| row.shown.here)
+    );
+    assert_eq!(run.view.draft_here_at(1), Some(draft));
+    assert_eq!(run.view.draft_here_at(0), None);
+    run.effects();
+    run.with(|view, _| view.select(1));
+    let draft_id = run.summary(1).id;
+    let [Effect::Read(nothing), Effect::Act(acted, known)] = &run.effects()[..] else {
+        panic!("what was read before goes, and nothing is asked for");
+    };
+    assert_eq!((nothing, *acted), (&Selection::default(), draft_id));
+    assert_eq!((known.messages, &known.drafts_here[..]), (0, &[draft][..]));
+    // It is not fetched ahead of its turn either.
+    run.with(|view, _| view.select(0));
+    run.effects();
+    let (result, message) = (run.found(0).key(), run.summary(0).id);
+    run.search(SearchEvent::Opened {
+        search: run.id(),
+        result,
+        message,
+    });
+    let [Effect::Read(read)] = &run.effects()[..] else {
+        panic!("it is read");
+    };
+    assert_eq!(read.ahead, [run.summary(2).id]);
+}
+
+/// Results of which the second is a draft that only this computer has.
+fn with_a_draft(run: &mut Run, revision: u64, is_here: bool) {
+    let draft = DraftId::from_raw(4).expect("an id");
+    let mut row = run.found(1);
+    if let ResultRow::Stored(found) = &mut row {
+        found.message.draft = true;
+        if is_here {
+            found.message.server_id = my_mail_model::ServerId::of_draft(draft);
+        }
+    }
+    let mut results = run.results(3);
+    results.revision = revision;
+    run.search(SearchEvent::Results(results));
+    let rows = vec![run.found(0), row, run.found(2)];
+    run.search(SearchEvent::Rows {
+        search: run.id(),
+        revision,
+        first: 0,
+        rows,
+    });
+}
+
+fn acts_on(effects: &[Effect]) -> Vec<MessageId> {
+    let acted = effects.iter().filter_map(|effect| match effect {
+        Effect::Act(message, _) => Some(*message),
+        _ => None,
+    });
+    acted.collect()
+}
+
+fn reads_nothing(effects: &[Effect]) -> bool {
+    effects.contains(&Effect::Read(Selection::default()))
+}
+
+#[test]
+fn a_chosen_draft_of_this_computer_is_followed() {
+    let mut run = Run::new();
+    run.type_text("budget");
+    with_a_draft(&mut run, 0, true);
+    run.effects();
+    run.with(|view, _| view.select(1));
+    run.effects();
+    let id = run.summary(1).id;
+    // Chosen again: it may be back after an undo.
+    run.with(|view, _| view.select(1));
+    assert_eq!(acts_on(&run.effects()), [id]);
+    // The results are told again: it is asked about again, and stays chosen.
+    with_a_draft(&mut run, 1, true);
+    assert_eq!(acts_on(&run.effects()), [id]);
+    assert_eq!(run.view.current(), Some(1));
+    // The server has it now: it is read, where it is.
+    with_a_draft(&mut run, 2, false);
+    let effects = run.effects();
+    assert_eq!(run.view.current(), Some(1));
+    assert_eq!(
+        sent(&effects),
+        [&SearchCommand::Open {
+            search: run.id(),
+            result: ResultKey::Stored(id),
+        }]
+    );
+}
+
+#[test]
+fn commands_are_not_about_a_draft_that_is_not_chosen_any_more() {
+    // Thrown away: its row goes.
+    let mut run = Run::new();
+    run.type_text("budget");
+    with_a_draft(&mut run, 0, true);
+    run.with(|view, _| view.select(1));
+    run.effects();
+    let mut results = run.results(2);
+    results.revision = 1;
+    run.search(SearchEvent::Results(results));
+    let rows = vec![run.found(0), run.found(2)];
+    run.search(SearchEvent::Rows {
+        search: run.id(),
+        revision: 1,
+        first: 0,
+        rows,
+    });
+    let effects = run.effects();
+    assert_eq!(run.view.current(), None);
+    assert!(reads_nothing(&effects) && acts_on(&effects).is_empty());
+    // Another search.
+    let mut run = Run::new();
+    run.type_text("budget");
+    with_a_draft(&mut run, 0, true);
+    run.with(|view, _| view.select(1));
+    run.effects();
+    run.finds_loudly("budgets", 2);
+    assert!(reads_nothing(&run.effects()));
+    // Somebody is chosen.
+    let mut run = Run::new();
+    run.type_text("budget");
+    let mut results = run.results(2);
+    results.people = vec![person("Mara Lindqvist", "mara@example.com")];
+    run.search(SearchEvent::Results(results));
+    run.rows(0, 0..2, u32::MAX);
+    run.with(|view, _| view.select(1));
+    run.effects();
+    run.with(|view, _| view.select(0));
+    assert!(
+        reads_nothing(&run.effects()),
+        "the message before was not read yet"
+    );
+}
+
+#[test]
+fn the_menu_waits_for_what_it_is_about() {
+    let menu = |run: &mut Run| run.effects().contains(&Effect::Menu(1));
+    let mut run = Run::new();
+    run.type_text("budget");
+    with_a_draft(&mut run, 0, true);
+    run.effects();
+    // Of a draft and of a stored message it comes at once, after what commands are about.
+    run.with(|view, _| view.open_menu(1));
+    assert_eq!(run.effects().last(), Some(&Effect::Menu(1)));
+    run.with(|view, _| view.open_menu(0));
+    assert_eq!(run.effects().last(), Some(&Effect::Menu(0)));
+    // A row that is not there has none.
+    run.with(|view, _| view.open_menu(9));
+    assert_eq!(run.effects(), [] as [Effect; 0]);
+
+    // Of a message that only the server has, when it was fetched.
+    let mut run = Run::new();
+    run.type_text("budget");
+    let mut results = run.results(1);
+    results.on_server = 2;
+    run.search(SearchEvent::Results(results));
+    run.rows(0, 0..3, 1);
+    run.effects();
+    run.with(|view, _| view.open_menu(1));
+    assert!(!menu(&mut run));
+    let opened = |run: &mut Run, id: u32| {
+        let (result, message) = (run.on_server(id).key(), run.summary(id).id);
+        run.search(SearchEvent::Opened {
+            search: run.id(),
+            result,
+            message,
+        });
+    };
+    opened(&mut run, 1);
+    assert!(menu(&mut run));
+    run.with(|view, _| view.open_menu(1));
+    assert!(menu(&mut run), "it is there now");
+    // Another row was chosen meanwhile, or it could not be fetched: no menu comes.
+    run.with(|view, _| view.open_menu(2));
+    run.with(|view, _| view.select(1));
+    opened(&mut run, 1);
+    assert!(!run.effects().iter().any(|e| matches!(e, Effect::Menu(_))));
+    run.with(|view, _| view.open_menu(2));
+    let result = run.on_server(2).key();
+    run.search(SearchEvent::OpenFailed {
+        search: run.id(),
+        result,
+        problem: problem(ProblemReason::Offline),
+    });
+    opened(&mut run, 2);
+    assert!(!run.effects().iter().any(|e| matches!(e, Effect::Menu(_))));
+}
+
+#[test]
 fn a_chosen_message_is_read_and_a_person_is_not() {
     let mut run = Run::new();
     run.type_text("mara");
@@ -772,11 +987,17 @@ fn a_chosen_message_is_read_and_a_person_is_not() {
     run.with(|view, _| view.select(1));
     let result = run.found(0).key();
     let search = run.id();
-    let open = Effect::Send(SearchCommand::Open {
+    let open = SearchCommand::Open {
         search,
         result: result.clone(),
-    });
-    assert_eq!(run.effects(), [open]);
+    };
+    // Commands are about it before the core has answered, by what its row says.
+    let effects = run.effects();
+    let [Effect::Act(acted, known), Effect::Send(asked)] = &effects[..] else {
+        panic!("it is acted on, then opened");
+    };
+    assert_eq!((*acted, asked), (run.summary(0).id, &open));
+    assert_eq!((known.messages, known.folder), (1, Some(folder_id(1))));
     run.with(|view, _| view.select(1));
     assert!(run.effects().is_empty(), "once");
     let ids: Vec<MessageId> = (0..6).map(|id| run.summary(id).id).collect();
@@ -840,10 +1061,9 @@ fn a_row_that_is_not_there_yet_opens_when_it_is() {
     run.rows(0, 420..500, u32::MAX);
     let search = run.id();
     let result = run.found(499).key();
-    assert_eq!(
-        run.effects(),
-        [Effect::Send(SearchCommand::Open { search, result })]
-    );
+    let effects = run.effects();
+    assert_eq!(sent(&effects), [&SearchCommand::Open { search, result }]);
+    assert_eq!(acts_on(&effects), [run.summary(499).id]);
 }
 
 #[test]

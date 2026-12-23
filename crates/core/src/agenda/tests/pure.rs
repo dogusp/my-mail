@@ -16,7 +16,7 @@ use super::super::view::{
 use super::super::{MeetingService, map};
 use super::*;
 
-const TEAMS: &str = "https://teams.microsoft.com/l/1";
+const TEAMS: &str = "https://teams.microsoft.com/meet/1";
 
 fn account(n: u8) -> AccountId {
     format!("00000000-0000-4000-8000-0000000000{n:02}")

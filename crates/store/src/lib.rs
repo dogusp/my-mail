@@ -32,6 +32,7 @@ mod contents;
 mod database;
 mod db;
 mod draft_files;
+mod draft_rows;
 mod error;
 mod files;
 mod folders;
@@ -49,6 +50,7 @@ mod store;
 mod sync;
 #[cfg(test)]
 mod testing;
+mod withheld;
 mod writing;
 
 pub use actions::{
@@ -67,6 +69,7 @@ pub use bodies::{
     Keeping, KeptBody, MessageToRead, PictureSender,
 };
 pub use draft_files::{Copied, CopyError};
+pub use draft_rows::{DraftListing, DraftToList, ListedDraft};
 pub use error::{Cause, StoreError};
 pub use folders::{FolderChange, FolderPage, FoldersApplied};
 pub use list::{
@@ -89,7 +92,8 @@ pub use search::{
 pub use space::ToFetch;
 pub use store::{PURGE_CHUNK, Store};
 pub use sync::SyncState;
+pub use withheld::Withheld;
 pub use writing::{
-    DraftFile, DraftRow, KnownPerson, NewDraft, NewDraftFile, Origin, OutboxRow, ServerCopy,
-    Signature, SignatureChoice,
+    Agreed, DraftFile, DraftRow, KnownPerson, NewDraft, NewDraftFile, Origin, OutboxRow,
+    ServerCopy, Signature, SignatureChoice,
 };

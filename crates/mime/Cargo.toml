@@ -1,0 +1,42 @@
+[package]
+name = "my-mail-mime"
+description = "Reading and writing RFC 5322 and MIME messages, transfer encodings, charsets and mbox files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+my-mail-model.workspace = true
+# What is written: recipients, message ids, the headers of an answer, drafts.
+my-mail-compose.workspace = true
+# Files are written as base64.
+base64.workspace = true
+# The random part of message ids and boundaries, from the kernel.
+getrandom.workspace = true
+# The form of an internationalised domain that every server takes. In the tree already.
+idna = "1.1.0"
+# One form for the letters of a file name, which macOS writes in two characters. In the tree already.
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# The charsets of the WHATWG standard, which are those of mail but a few: Firefox's own decoder. In the
+# tree already. The structure and the headers are read by our own code, without `unsafe`: why is in
+# ARCHITECTURE, "MIME".
+encoding_rs = "0.8.44"
+# `cid:` addresses (RFC 2392) and parameter values (RFC 2231).
+percent-encoding = "2.3.2"
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+# A message of 50 MB read and written, and the hostile shapes, timed
+# (`cargo bench -p my-mail-mime --bench large`), with the standard library only.
+[[bench]]
+name = "large"
+harness = false

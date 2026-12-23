@@ -14,6 +14,7 @@ Item {
     required property var folderPicker
     required property var categoryPicker
     required property var timeChoices
+    required property var meetingProposal
     required property var commandPalette
     required property var shortcuts
     required property var messageSource
@@ -29,7 +30,7 @@ Item {
     property bool listening: true
     // One of the panels has the keys: the window's own shortcuts wait.
     readonly property bool capturing: messageMenu.engaged || folderMenu.engaged || moreMenu.engaged
-        || folders.engaged || categories.engaged || management.engaged || times.engaged || panel.engaged
+        || folders.engaged || categories.engaged || management.engaged || times.engaged || proposal.engaged || panel.engaged
         || sheet.engaged || source.engaged || question.engaged
     // A command that came from the pointer moves the focus without showing it.
     property bool fromKeyboard: true
@@ -60,6 +61,17 @@ Item {
         times.show("snooze", button, byKeyboard)
     }
 
+    // "Propose a new time" of the invitation in this row of `reading`, which opens it once the core has
+    // the meeting (`propose-time`); without a button it is the palette's.
+    property Item proposalAnchor: null
+    property bool proposalFromKeyboard: true
+
+    function openProposal(reading: var, row: int, button: Item, byKeyboard: bool) {
+        proposalAnchor = button
+        proposalFromKeyboard = byKeyboard
+        reading.proposeTime(row)
+    }
+
     function runFrom(command: string, byKeyboard: bool) {
         fromKeyboard = byKeyboard
         commands.run(command)
@@ -81,6 +93,10 @@ Item {
             case "flag-date": times.show("flag", anchor, byKeyboard); break
             case "snooze": times.show("snooze", anchor, byKeyboard); break
             case "snooze-date": times.showDate("snooze", anchor, byKeyboard); break
+            case "propose-time":
+                proposal.show(host.proposalAnchor, host.proposalAnchor ? host.proposalFromKeyboard : byKeyboard)
+                host.proposalAnchor = null
+                break
             case "command-palette": panel.show(); break
             case "shortcuts": sheet.show(byKeyboard); break
             case "view-source": source.show(byKeyboard); break
@@ -155,6 +171,12 @@ Item {
 
         objectName: "timePicker"
         picker: host.timeChoices
+    }
+
+    PickersProposal {
+        id: proposal
+
+        proposal: host.meetingProposal
     }
 
     PalettePanel {

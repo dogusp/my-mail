@@ -1,0 +1,48 @@
+[package]
+name = "my-mail-smtp"
+description = "SMTP submission client for my-mail: hands a sealed message to a mail server and says for certain whether it was sent, was not, or cannot be known."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The sign-in travels as base64 (RFC 4954).
+base64.workspace = true
+# A domain with letters outside ASCII becomes its `xn--` form; already in the tree through `url`.
+idna = "1.1.0"
+# The addresses of the envelope.
+my-mail-model.workspace = true
+# TLS and SASL, shared with the IMAP client.
+my-mail-net.workspace = true
+# Wipes what carried a password.
+secrecy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time", "macros", "rt", "io-util"] }
+tracing.workspace = true
+
+[features]
+# Lets the client reach the tests' fake server on the loopback interface without TLS (see
+# crates/mail-net). Off in every build of the app.
+test-endpoints = ["my-mail-net/test-endpoints"]
+# Exposes the parsers and a whole conversation to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = ["tokio/test-util"]
+
+[dev-dependencies]
+my-mail-smtp = { path = ".", features = ["test-endpoints", "fuzzing"] }
+# The fake server's side of SCRAM; the versions crates/mail-net uses.
+hmac = { version = "0.13.0", default-features = false }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+proptest.workspace = true
+rcgen = "0.14.12"
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws-lc-rs", "tls12"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+# To read what is logged.
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+[lints]
+workspace = true

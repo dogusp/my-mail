@@ -23,6 +23,9 @@ WebEngineView {
     // Set by Rust once every setting is; nothing is loaded before.
     property bool locked: false
 
+    // With reduced motion the pictures of a message stand still, at their first frame (DESIGN §2.8).
+    property bool still: Theme.reduceMotion
+
     // The process that shows the page forgets it when it ends.
     function restoreZoom() {
         zoomFactor = Qt.binding(() => engine.wantedZoom)
@@ -42,6 +45,8 @@ WebEngineView {
     activeFocusOnTab: true
     focus: true
     zoomFactor: wantedZoom
+    settings.imageAnimationPolicy: still ? WebEngineSettings.ImageAnimationPolicy.Disallow
+                                         : WebEngineSettings.ImageAnimationPolicy.Allow
     url: Qt.url(locked ? body.address : "about:blank")
 
     Component.onCompleted: locked = body.lock(engine)

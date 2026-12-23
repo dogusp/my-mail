@@ -19,8 +19,9 @@ use std::sync::Arc;
 use my_mail_compose::PictureSource;
 use my_mail_core::writing::{
     AnswerKind, Closed, ComposeId, Content, DraftId, DraftKind, DraftState, Field, FileRow, Notice,
-    Question, RecipientEntry, RecipientList, SaveState, SendBlocker, ShownSignature, SignatureId,
-    Signatures, Start, Suggestion, WritingCommand, WritingEvent, picture_name, split_recipients,
+    OutboxTask, Question, RecipientEntry, RecipientList, SaveState, SendBlocker, ShownSignature,
+    SignatureId, Signatures, Start, Suggestion, WritingCommand, WritingEvent, picture_name,
+    split_recipients,
 };
 use my_mail_core::{
     AccountId, AppEvent, Chosen, Command, Event, FileChoice, MailLink, MessageId, ParentWindow,
@@ -354,8 +355,26 @@ pub(crate) struct Told {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Offered {
     Write(WritingCommand),
+    /// All of these: an undo of several things.
+    All(Vec<Command>),
     /// Shows this message in the outbox.
     Outbox(DraftId),
+}
+
+/// Drafts that are thrown away from the list: one toast tells of all of them, with one Undo.
+#[derive(Default)]
+struct Thrown {
+    /// The core has not answered about these.
+    waiting: Vec<DraftId>,
+    gone: Vec<DraftId>,
+    /// How many are gone that cannot come back: they could not be written down before.
+    lost: usize,
+    /// Why the last one that could not be was not.
+    failed: Option<ProblemReason>,
+    /// Messages are deleted with them, and the core has not said so yet.
+    messages: bool,
+    /// What it said: the words, and what undoes it.
+    told: Option<(String, Option<Command>)>,
 }
 
 /// What the objects do after a call.
@@ -416,6 +435,8 @@ pub(crate) struct Face {
 
 /// A mail that is being opened.
 struct Coming {
+    /// What is taken back or brought back.
+    draft: Option<DraftId>,
     /// `None` when it is not wanted any more.
     place: Option<Place>,
     failed: &'static str,
@@ -444,12 +465,13 @@ pub(crate) struct Desk {
     followed: HashSet<DraftId>,
     /// The main window closes, and waits for the answers in the reading pane.
     leaving: bool,
-    /// A message could not be taken back, and that was said.
-    too_late: bool,
+    /// Messages deleted from the outbox, of which some may turn out to be sent.
+    deleted: HashSet<DraftId>,
     requests: u64,
     /// What is said over the texts.
     notes: HashMap<ComposeId, Notes>,
     choosing: HashMap<u64, (ComposeId, bool)>,
+    thrown: Option<Thrown>,
     effects: Vec<Effect>,
 }
 
@@ -460,6 +482,15 @@ thread_local! {
 /// Reads or changes the desk. `f` must not call back into the bridge.
 pub(crate) fn with<R>(f: impl FnOnce(&mut Desk) -> R) -> R {
     DESK.with(|desk| f(&mut desk.borrow_mut()))
+}
+
+/// Where a draft is after its window closed.
+const fn kept(online: bool) -> &'static str {
+    if online {
+        "Draft kept in Drafts"
+    } else {
+        "Draft kept on this computer"
+    }
 }
 
 fn command(command: WritingCommand) -> Effect {
@@ -634,6 +665,7 @@ impl Desk {
         self.coming.insert(
             compose,
             Coming {
+                draft: None,
                 place: Some(place),
                 failed,
             },
@@ -799,6 +831,130 @@ impl Desk {
         );
     }
 
+    /// Goes on writing a draft that only this computer has.
+    pub(crate) fn go_on_here(&mut self, draft: DraftId) {
+        self.open(
+            Start::Draft(draft),
+            Place::Window,
+            "Couldn't open the draft.",
+        );
+    }
+
+    /// Throws drafts away from the list. With `messages`, messages of the server are deleted by the same
+    /// key press: one toast says both, for a second one would take the first one's Undo away.
+    pub(crate) fn throw_away(&mut self, drafts: Vec<DraftId>, messages: bool) {
+        let mut thrown = self.thrown.take().unwrap_or_default();
+        thrown.messages |= messages;
+        for draft in drafts {
+            if thrown.waiting.contains(&draft) {
+                continue;
+            }
+            thrown.waiting.push(draft);
+            let open = self.mails.iter().find(|mail| mail.draft == Some(draft));
+            if let Some(id) = open.map(|mail| mail.id) {
+                self.goes(id, Going::Discarded);
+            }
+            self.send(WritingCommand::DiscardDraft { draft });
+        }
+        self.thrown = Some(thrown);
+    }
+
+    /// Messages were deleted, or could not be (`None`). True when the toast about the drafts that go with
+    /// them says it.
+    pub(crate) fn messages_deleted(&mut self, told: Option<(String, Option<Command>)>) -> bool {
+        let Some(thrown) = self.thrown.as_mut().filter(|thrown| thrown.messages) else {
+            return false;
+        };
+        thrown.messages = false;
+        let says = told.is_some();
+        thrown.told = told;
+        self.tell_thrown();
+        says
+    }
+
+    /// The core answered about a draft that was thrown away, with why when it is still there; false when it was
+    /// not from the list.
+    fn answered(&mut self, draft: DraftId, failed: Option<ProblemReason>) -> bool {
+        let Some(thrown) = self.thrown_waits_for(draft) else {
+            return false;
+        };
+        match failed {
+            None => thrown.gone.push(draft),
+            why => thrown.failed = why,
+        }
+        self.tell_thrown();
+        true
+    }
+
+    /// The window of a draft that was thrown away from the list says itself what became of it.
+    fn told_by_window(&mut self, draft: Option<DraftId>) {
+        if draft.is_some_and(|draft| self.thrown_waits_for(draft).is_some()) {
+            self.tell_thrown();
+        }
+    }
+
+    /// It was thrown away and could not be written down before, so nothing brings it back. True when the toast
+    /// about those from the list says it.
+    fn lost(&mut self, draft: Option<DraftId>) -> bool {
+        let Some(thrown) = draft.and_then(|draft| self.thrown_waits_for(draft)) else {
+            return false;
+        };
+        thrown.lost += 1;
+        self.tell_thrown();
+        true
+    }
+
+    /// Those thrown away from the list, when this is one the core had not answered about; now it has.
+    fn thrown_waits_for(&mut self, draft: DraftId) -> Option<&mut Thrown> {
+        let thrown = self.thrown.as_mut()?;
+        let at = thrown.waiting.iter().position(|one| *one == draft)?;
+        thrown.waiting.remove(at);
+        Some(thrown)
+    }
+
+    /// Tells what became of them, once all of it is known.
+    fn tell_thrown(&mut self) {
+        let is_known = |thrown: &mut Thrown| thrown.waiting.is_empty() && !thrown.messages;
+        let Some(thrown) = self.thrown.take_if(is_known) else {
+            return;
+        };
+        let mut undo: Vec<Command> = Vec::new();
+        let mut said = Vec::new();
+        let deletes = thrown.told.is_some();
+        if let Some((text, command)) = thrown.told {
+            said.push(text);
+            undo.extend(command);
+        }
+        match thrown.gone.len() + thrown.lost {
+            0 => {}
+            1 if deletes => said.push("1 draft discarded".to_owned()),
+            1 => said.push("Draft discarded".to_owned()),
+            drafts => said.push(format!("{drafts} drafts discarded")),
+        }
+        if let Some(why) = thrown.failed {
+            said.push(words::not_discarded(
+                why,
+                thrown.gone.len() + thrown.lost > 0,
+            ));
+        }
+        if said.is_empty() {
+            return;
+        }
+        undo.extend(thrown.gone.into_iter().map(|draft| {
+            Command::Writing(WritingCommand::UndoDiscard {
+                draft,
+                compose: None,
+            })
+        }));
+        let undoes = !undo.is_empty();
+        self.effects.push(Effect::Tell(Told {
+            offer: undoes.then_some(("Undo", Offered::All(undo))),
+            undo: undoes,
+            error: thrown.failed.is_some(),
+            ..Told::new(said.join(" · "))
+        }));
+    }
+
     /// A number for opening a draft again, where it was written before, should the user want it.
     fn again(&mut self, draft: DraftId, failed: &'static str) -> ComposeId {
         if let Some((compose, _)) = self.offered.get(&draft) {
@@ -807,6 +963,7 @@ impl Desk {
         let compose = self.next();
         let place = self.homes.get(&draft).cloned().unwrap_or(Place::Window);
         let coming = Coming {
+            draft: Some(draft),
             place: Some(place),
             failed,
         };
@@ -830,6 +987,7 @@ impl Desk {
         self.coming.insert(
             compose,
             Coming {
+                draft: Some(draft),
                 place: Some(Place::Window),
                 failed: "Couldn't open the message.",
             },
@@ -838,10 +996,31 @@ impl Desk {
         self.effects.push(Effect::SendingOver(draft));
     }
 
-    /// Deletes a message of the outbox; the toast brings it back there.
+    /// Deletes a message of the outbox. The core answers whether it is, and only then the toast says it.
     pub(crate) fn delete_unsent(&mut self, draft: DraftId) {
         self.send(WritingCommand::DeleteUnsent { draft });
         self.effects.push(Effect::SendingOver(draft));
+    }
+
+    /// The core answered about a message of the outbox, or a draft that is in no window. What was done shows by
+    /// itself, but for a deletion, which can be undone.
+    fn task_answered(&mut self, draft: DraftId, to: OutboxTask, result: &Result<(), Problem>) {
+        match (to, result) {
+            (OutboxTask::DeleteUnsent, Ok(())) => self.unsent_deleted(draft),
+            (OutboxTask::UndoDiscard, Ok(())) => {
+                self.deleted.remove(&draft);
+            }
+            (_, Ok(())) => {}
+            (to, Err(problem)) => {
+                let is_draft = !self.deleted.contains(&draft);
+                self.fail(words::not_answered(to, problem.reason, is_draft));
+            }
+        }
+    }
+
+    /// The toast brings it back to the outbox.
+    fn unsent_deleted(&mut self, draft: DraftId) {
+        self.deleted.insert(draft);
         self.effects.push(Effect::Tell(Told {
             offer: Some((
                 "Undo",
@@ -876,7 +1055,9 @@ impl Desk {
                 self.arriving.insert(content.compose, (**content).clone());
             }
             WritingEvent::State(state) => self.state(state),
-            WritingEvent::NotOpened { compose, problem } => self.not_opened(*compose, problem),
+            WritingEvent::NotOpened { compose, problem } => {
+                self.not_opened(*compose, problem);
+            }
             WritingEvent::Raise { compose, open } => {
                 self.notes.remove(compose);
                 self.came(*compose);
@@ -891,6 +1072,28 @@ impl Desk {
             WritingEvent::Outbox(_) | WritingEvent::OutboxText { .. } => {}
             WritingEvent::Notice(notice) => self.notice(notice),
             WritingEvent::Signatures(signatures) => self.signatures.clone_from(signatures),
+            WritingEvent::DraftDiscarded { draft } => {
+                self.answered(*draft, None);
+            }
+            WritingEvent::DraftNotDiscarded { draft, problem } => {
+                tracing::warn!(?problem, "a draft could not be thrown away");
+                self.answered(*draft, Some(problem.reason));
+            }
+            WritingEvent::Answered { draft, to, result } => {
+                self.task_answered(*draft, *to, result);
+            }
+            WritingEvent::NotDone {
+                compose,
+                task,
+                problem,
+            } => {
+                let text = words::not_done(*task, problem.reason);
+                // Over its text, where it was asked for.
+                match self.mail_mut(*compose) {
+                    Some(mail) => mail.stop = Some(Stop::Said(text)),
+                    None => self.fail(text),
+                }
+            }
             event => self.hear_of_one(event),
         }
     }
@@ -932,9 +1135,7 @@ impl Desk {
         self.notes.remove(&compose);
         self.arriving.remove(&compose);
         let coming = self.came(compose);
-        let said = std::mem::take(&mut self.too_late) && problem.reason == ProblemReason::NotFound;
-        if let Some(Coming { failed, .. }) = coming.filter(|coming| coming.place.is_some() && !said)
-        {
+        if let Some(Coming { failed, .. }) = coming.filter(|coming| coming.place.is_some()) {
             tracing::debug!("writing not opened");
             self.fail(format!("{failed} {}", reason(problem.reason)));
         }
@@ -1013,6 +1214,7 @@ impl Desk {
             }
             WritingEvent::CannotKeep { compose, problem } => {
                 self.stays(*compose);
+                self.told_by_window(self.mail(*compose).and_then(|mail| mail.draft));
                 let hidden_or_inline = self
                     .mail(*compose)
                     .is_some_and(|mail| mail.place != Place::Window);
@@ -1066,6 +1268,11 @@ impl Desk {
         self.notes.remove(&compose);
         self.arriving.remove(&compose);
         self.came(compose);
+        // It was thrown away from the list while it was open: that toast tells of it.
+        let from_list = match &how {
+            Closed::Discarded(draft) => self.answered(*draft, None),
+            _ => false,
+        };
         let Some(place) = self.mails.iter().position(|mail| mail.id == compose) else {
             return;
         };
@@ -1073,6 +1280,14 @@ impl Desk {
         tracing::debug!(open = self.mails.len(), "writing closed");
         let was_leaving = self.leaving;
         self.left();
+        if from_list {
+            return;
+        }
+        let discarded = how == Closed::Lost && mail.going == Some(Going::Discarded);
+        if discarded && self.lost(mail.draft) {
+            return;
+        }
+        self.told_by_window(mail.draft);
         let (draft, text, undo) = match how {
             Closed::Sending(draft) => {
                 self.followed.remove(&draft);
@@ -1082,20 +1297,16 @@ impl Desk {
             Closed::Kept {
                 draft: Some(draft),
                 online,
-            } => {
-                let text = if online {
-                    "Draft kept in Drafts"
-                } else {
-                    "Draft kept on this computer"
-                };
-                (draft, text, false)
-            }
+            } => (draft, kept(online), false),
             Closed::Discarded(draft) => (draft, "Draft discarded", true),
+            // There is nothing to bring back, or no number here to open it by.
+            Closed::Lost if discarded => return self.say("Draft discarded", was_leaving),
+            Closed::Kept {
+                draft: None,
+                online,
+            } => return self.say(kept(online), was_leaving),
             // Nothing was written, its text was given up, or the account's own toast is there.
-            Closed::Nothing
-            | Closed::Kept { draft: None, .. }
-            | Closed::Lost
-            | Closed::NoAccount => return,
+            Closed::Nothing | Closed::Lost | Closed::NoAccount => return,
         };
         if was_leaving {
             // The window its toast would be in is closing.
@@ -1121,15 +1332,21 @@ impl Desk {
         }));
     }
 
+    /// A toast without a button, unless the window it would be in is closing.
+    fn say(&mut self, text: &str, is_leaving: bool) {
+        if !is_leaving {
+            self.effects.push(Effect::Tell(Told::new(text.to_owned())));
+        }
+    }
+
     fn remember(&mut self, draft: DraftId, place: Place) {
         if place != Place::Window {
             self.homes.insert(draft, place);
         }
     }
 
-    /// What becomes of a message that was sent.
-    fn notice(&mut self, notice: &Notice) {
-        // Where the mail is open and there is something to choose, a bar over its text asks.
+    /// Where the mail is open and there is something to choose, a bar over its text asks; false when none does.
+    fn asks_over_text(&mut self, notice: &Notice) -> bool {
         if let Notice::ChangedElsewhere {
             draft,
             still_draft: true,
@@ -1142,9 +1359,56 @@ impl Desk {
                 .find(|mail| mail.draft == Some(*draft))
                 .map(|mail| mail.id)
         {
-            self.stays(id);
+            // What was wanted of it goes on, and so do its locked fields.
             self.notes.entry(id).or_default().other = Some(Changed(*changed_at));
+            return true;
+        }
+        false
+    }
+
+    /// Another device sent this draft: the core does not send it once more unasked, so a mail for which Send was
+    /// pressed stays. Close and Discard go on.
+    fn not_sent_again(&mut self, draft: DraftId) {
+        let stays = self
+            .mails
+            .iter()
+            .find(|mail| mail.draft == Some(draft) && mail.going == Some(Going::Sent))
+            .map(|mail| mail.id);
+        if let Some(id) = stays {
+            self.stays(id);
+        }
+    }
+
+    /// It was sent, and the toast that follows it ends with that.
+    fn sent(&mut self, draft: DraftId, told: Told) -> Told {
+        self.homes.remove(&draft);
+        if self.deleted.remove(&draft) {
+            // It had no answer when it was deleted, and it did go out.
+            return Told {
+                kind: "info",
+                ..Told::new(words::SENT_THOUGH_DELETED.to_owned())
+            };
+        }
+        Told {
+            kind: "success",
+            follows: Some(draft),
+            ends: true,
+            ..told
+        }
+    }
+
+    /// What becomes of a message that was sent.
+    fn notice(&mut self, notice: &Notice) {
+        if self.asks_over_text(notice) {
             return;
+        }
+        if let Notice::ChangedElsewhere {
+            draft,
+            still_draft: false,
+            ..
+        } = notice
+        {
+            self.not_sent_again(*draft);
         }
         let account = match notice {
             Notice::Failed { account, .. } => self.data.name(*account).to_owned(),
@@ -1179,15 +1443,7 @@ impl Desk {
                 },
                 *draft,
             ),
-            Notice::Sent { draft } => {
-                self.homes.remove(draft);
-                Told {
-                    kind: "success",
-                    follows: Some(*draft),
-                    ends: true,
-                    ..told
-                }
-            }
+            Notice::Sent { draft } => self.sent(*draft, told),
             Notice::Failed { draft, .. } => Told {
                 offer: Some(("Open draft", self.taking_back(*draft))),
                 error: true,
@@ -1202,14 +1458,18 @@ impl Desk {
                 held: true,
                 ..told
             },
-            Notice::TooLate { .. } => {
-                self.too_late = true;
+            Notice::TooLate { draft } => {
+                // The only answer when it was to be taken back: no window comes for it any more.
+                self.coming.retain(|_, coming| coming.draft != Some(*draft));
                 Told {
                     kind: "info",
                     ..told
                 }
             }
-            Notice::ChangedElsewhere { .. } | Notice::OtherKept { .. } => Told {
+            Notice::ChangedElsewhere { .. }
+            | Notice::OtherKept { .. }
+            | Notice::CopyKept { .. }
+            | Notice::SentChanged { .. } => Told {
                 kind: "info",
                 ..told
             },

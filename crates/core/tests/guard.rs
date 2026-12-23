@@ -12,7 +12,17 @@ use std::process::Command;
 use serde_json::Value;
 
 /// The crates that make requests; their `test-endpoints` feature builds the guard in.
-const CLIENTS: [&str; 2] = ["my-mail-auth", "my-mail-graph"];
+const CLIENTS: [&str; 9] = [
+    "my-mail-auth",
+    "my-mail-graph",
+    "my-mail-gmail",
+    "my-mail-google",
+    "my-mail-net",
+    "my-mail-imap",
+    "my-mail-smtp",
+    "my-mail-discover",
+    "my-mail-dav",
+];
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -63,8 +73,8 @@ fn every_crate_that_can_make_requests_tests_with_the_guard() {
         );
     }
     assert!(
-        checked >= 5,
-        "auth, graph, sync, core and the app: {checked}"
+        checked >= 10,
+        "the clients, sync, core and the app: {checked}"
     );
 
     let graph = packages

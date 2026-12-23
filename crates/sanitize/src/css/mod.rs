@@ -3,10 +3,11 @@
 //! understood is never copied: a declaration, selector or rule with anything unknown in it is left
 //! out whole, as browsers do.
 
-mod flow;
 mod frame;
+mod plain;
 mod selector;
 mod sheet;
+mod sight;
 mod tables;
 mod value;
 mod write;
@@ -17,8 +18,10 @@ use crate::found::Found;
 use crate::policy::Policy;
 use crate::urls::is_remote;
 
-pub(crate) use frame::{Drawn, THICKEST_LINE};
+pub(crate) use frame::Drawn;
+pub(crate) use plain::{Place, Plain, Resize, Scale, is_a_links_own, is_the_texts_own};
 pub(crate) use sheet::{Known, StyleSheets, scoped};
+pub(crate) use sight::Sight;
 pub(crate) use value::{Display, Size, Style};
 pub(crate) use write::write_string;
 
@@ -30,12 +33,6 @@ pub(crate) struct Context<'a> {
 
 /// How deep functions and blocks may nest in what is read.
 const MAX_NESTING: usize = 8;
-
-/// Whether an attribute's value (`bgcolor`, `color`) gives a colour of its own.
-pub(crate) fn is_colour(value: &str) -> bool {
-    let value = value.trim().to_ascii_lowercase();
-    !value.is_empty() && !matches!(&*value, "transparent" | "inherit" | "windowtext")
-}
 
 /// Counts the remote addresses in CSS that is left out, so the reader is told that the message
 /// wanted them.
@@ -106,11 +103,5 @@ mod tests {
         );
         assert_eq!(count("url(a.png) url(url) x 'https://example.com'"), 0);
         assert_eq!(count(&"(".repeat(100_000)), 0);
-    }
-
-    #[test]
-    fn a_colour_is_more_than_a_default() {
-        assert!(is_colour("#fff") && is_colour(" Red "));
-        assert!(!is_colour("") && !is_colour(" Transparent ") && !is_colour("windowtext"));
     }
 }

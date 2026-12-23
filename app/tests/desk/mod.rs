@@ -591,12 +591,7 @@ impl Display {
 
     /// `KWin` alone, which takes the test's keys ([`wayland::Keyboard`]).
     fn wayland(folder: &Path, bus: &str) -> Self {
-        // The computer's own layout may put the letters elsewhere.
-        std::fs::write(
-            folder.join("config").join("kxkbrc"),
-            "[Layout]\nLayoutList=us\nUse=true\n",
-        )
-        .unwrap();
+        wayland::prepare(&folder.join("config"), &folder.join("data"));
         let mut server = Self::compositor(folder, bus)
             .env("XKB_DEFAULT_LAYOUT", "us")
             .env("KWIN_WAYLAND_NO_PERMISSION_CHECKS", "1")
@@ -1111,7 +1106,6 @@ impl Drop for Desk {
 /// The keyboard.
 pub(crate) enum Keys {
     X11(Box<XKeys>),
-    /// `KWin` gives the keyboard to the window that opened last, and back when it closes.
     Wayland(std::cell::RefCell<wayland::Keyboard>),
 }
 
@@ -1120,7 +1114,7 @@ impl Keys {
     pub(crate) fn go_to_new_window(&mut self) {
         match self {
             Self::X11(keys) => keys.go_to_new_window(),
-            Self::Wayland(_) => std::thread::sleep(Duration::from_millis(500)),
+            Self::Wayland(keyboard) => keyboard.get_mut().go_to_new_window(),
         }
     }
 
@@ -1128,22 +1122,35 @@ impl Keys {
     pub(crate) fn go_back(&mut self) {
         match self {
             Self::X11(keys) => keys.go_back(),
-            Self::Wayland(_) => std::thread::sleep(Duration::from_millis(500)),
+            Self::Wayland(keyboard) => keyboard.get_mut().go_back(),
         }
     }
 
     /// Types in another window that is open, by its place among them: this one takes that place.
     pub(crate) fn switch_to(&mut self, place: usize) {
-        let Self::X11(keys) = self else {
-            panic!("this test needs X11");
-        };
-        std::mem::swap(&mut keys.window, &mut keys.before[place]);
-        keys.activate();
+        match self {
+            Self::X11(keys) => {
+                std::mem::swap(&mut keys.window, &mut keys.before[place]);
+                keys.activate();
+            }
+            Self::Wayland(keyboard) => keyboard.get_mut().switch_to(place),
+        }
     }
 
     /// Asks the window to close, as its frame or the desktop does.
     pub(crate) fn close_window(&self) {
-        self.x11().close_window();
+        match self {
+            Self::X11(keys) => keys.close_window(),
+            Self::Wayland(keyboard) => keyboard.borrow_mut().close_window(),
+        }
+    }
+
+    /// Clicks at a place of the screen.
+    pub(crate) fn click(&self, place: (i32, i32)) {
+        match self {
+            Self::X11(keys) => keys.click(place, 1),
+            Self::Wayland(keyboard) => keyboard.borrow_mut().click(place),
+        }
     }
 
     /// What only an X server lets a test do.
@@ -1268,6 +1275,38 @@ impl XKeys {
         }
         self.connection.get_input_focus().unwrap().reply().unwrap();
         std::thread::sleep(Duration::from_millis(150));
+    }
+
+    /// The pixels of the window's row `y`, as they show now.
+    pub(crate) fn row(&self, y: i16) -> Vec<u8> {
+        let size = self.connection.get_geometry(self.window).unwrap();
+        let width = size.reply().unwrap().width;
+        self.connection
+            .get_image(
+                xproto::ImageFormat::Z_PIXMAP,
+                self.window,
+                0,
+                y,
+                width,
+                1,
+                u32::MAX,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .data
+    }
+
+    /// What the window tells the window manager under this name, as it is sent; empty for nothing.
+    pub(crate) fn property(&self, name: &str) -> Vec<u8> {
+        let asked = self.connection.intern_atom(false, name.as_bytes()).unwrap();
+        let name = asked.reply().unwrap().atom;
+        self.connection
+            .get_property(false, self.window, name, xproto::AtomEnum::ANY, 0, u32::MAX)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value
     }
 
     /// Asks the window to close, as its frame or the desktop does.

@@ -1,0 +1,9 @@
+{
+  "enableAutoReply": true,
+  "responseSubject": "Away",
+  "responseBodyHtml": "<div>Back on Monday</div>",
+  "restrictToContacts": true,
+  "restrictToDomain": false,
+  "startTime": "1764547200000",
+  "endTime": "1765152000000"
+}

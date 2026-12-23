@@ -40,6 +40,10 @@ TestCase {
         Editor.held = "text"
     }
 
+    function cleanup() {
+        Session.reset()
+    }
+
     function make(): var {
         const host = createTemporaryObject(hostComponent, testCase)
         wait(20)
@@ -163,5 +167,39 @@ TestCase {
         host.page.keep()
         verify(writing.calls.some(call => call.startsWith("setHtml")))
         verify(!host.page.editor.dirty)
+    }
+
+    // As in a window of 800 x 560 with the largest text: nothing lies over anything else, or is cut.
+    function test_large_text_puts_things_below_each_other() {
+        const host = make()
+        verify(!part(host.page, "signatureBox").stacked)
+        compare(part(host.page, "signatureBox").height, 2 * Theme.headerHeight + Theme.signatureBoxHeight)
+        Session.textScale = 1.5
+        host.width = 440
+        waitForRendering(host)
+        const box = part(host.page, "signatureBox")
+        verify(box.stacked)
+        const place = (name) => {
+            const item = part(host.page, name)
+            const at = item.mapToItem(box, 0, 0)
+            verify(at.x >= 0 && at.x + item.width <= box.width, name + " is inside, " + at.x + " + " + item.width + " of " + box.width)
+            return { top: at.y, bottom: at.y + item.height, width: item.width }
+        }
+        const add = place("addSignature")
+        const name = place("signatureNameField")
+        const bold = place("formatBold")
+        const more = place("formatMore")
+        verify(place("signatureNames").bottom <= add.top)
+        verify(add.bottom <= name.top)
+        verify(name.width > Theme.scaled(120), "a name has room: " + name.width)
+        verify(name.bottom <= bold.top)
+        verify(more.bottom <= part(host.page, "signatureEditor").mapToItem(box, 0, 0).y)
+        const table = part(host.page, "signatureChoices")
+        const one = part(host.page, "newChoice0")
+        const other = part(host.page, "replyChoice0")
+        const end = one.mapToItem(table, 0, one.height).y
+        const next = other.mapToItem(table, 0, 0).y
+        verify(end <= next, end + " and " + next)
+        verify(one.width >= 200, one.width)
     }
 }

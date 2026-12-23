@@ -58,9 +58,16 @@ ListModel {
         currentRow = row
     }
 
+    // A draft that only this computer has opens at once.
+    function clickRow(row: int) {
+        selectRow(row)
+        if (row >= 0 && row < count && get(row).hereText.length > 0)
+            openDraft(row)
+    }
+
     // The rows of the Drafts folder are drafts.
     function openDraft(row: int): bool {
-        const draft = title === "Drafts" && row >= 0 && row < count
+        const draft = row >= 0 && row < count && (title === "Drafts" || get(row).hereText.length > 0)
         if (draft)
             record("openDraft " + row)
         return draft
@@ -151,7 +158,7 @@ ListModel {
                       draft: false, conversationCount: 1, expanded: false, importance: false,
                       invitation: false, attachments: false, flagged: false, spokenName: "",
                       checked: false, category: "", categoryColour: "", categoryOthers: 0, dueText: "",
-                      overdue: false, moreText: "" }
+                      overdue: false, moreText: "", hereText: "" }
         Object.assign(row, values)
         if (row.initials.length === 0)
             row.initials = row.sender.split(" ").map(word => word.charAt(0)).join("").slice(0, 2)

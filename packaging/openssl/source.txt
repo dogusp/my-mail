@@ -1,0 +1,8 @@
+# The OpenSSL that every package of my-mail carries, in the program for encryption alone (README.md).
+# The sum was compared with the one OpenSSL publishes beside the archive, and the archive's signature checked with
+# OpenSSL's key B146 647E 45A7 B339 47AB 226B 2A2C 87D1 6169 2D40.
+#
+# The series is repaired until (check.sh reads this): 2030-04-08
+#
+# <SHA-256> <address>
+809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz

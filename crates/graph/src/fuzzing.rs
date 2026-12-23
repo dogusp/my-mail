@@ -21,7 +21,10 @@ use crate::delta::{self, RawNext};
 use crate::error::{GraphError, ServiceError};
 use crate::folders::{self, FolderChange};
 use crate::messages::{self, MessageChange};
-use crate::{agenda, attachments, bodies, calendar, meetings, pages, profile, text};
+use crate::{
+    agenda, attachments, bodies, calendar, calendars, contacts, meetings, pages, profile, rules,
+    text,
+};
 
 fn assert_line(text: &str, max_chars: usize) {
     assert!(text.chars().count() <= max_chars, "longer than {max_chars}");
@@ -162,12 +165,84 @@ fn event(event: &crate::CalendarEvent) {
         let events = std::slice::from_ref(event);
         let midnight = crate::CalendarDate::utc_midnight;
         assert_eq!(crate::conflicts(events, span, None, midnight).len(), 1);
-        assert!(crate::conflicts(events, span, Some(event), midnight).is_empty());
+        assert_eq!(
+            crate::conflicts(events, span, Some(event), midnight).len(),
+            0
+        );
     }
 }
 
+/// An event of the full calendar, as a delta round brings it.
+fn record(value: &serde_json::Value) {
+    let record = match calendars::parse_change(value) {
+        Ok(crate::EventChange::Upsert(record)) => record,
+        Ok(crate::EventChange::Removed { id, .. }) => return assert_id(id.as_str()),
+        Ok(crate::EventChange::Unreadable { .. }) | Err(_) => return,
+    };
+    event(&record.event);
+    assert!(record.people.len() <= crate::MAX_INVITED && record.places.len() <= 50);
+    record
+        .people
+        .iter()
+        .for_each(|person| mailbox(&person.mailbox));
+    for place in &record.places {
+        assert_line(&place.name, 512);
+    }
+    if let Some(crate::EventTime::Timed { start, .. }) = record.clock() {
+        assert_eq!(start.local().len(), 19);
+    }
+    if let Some(rule) = &record.rule {
+        let days: Vec<_> = rule.dates().take(5).collect();
+        assert!(days.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+    assert!(!record.was_changed_in(&record));
+}
+
+/// A contact, as a delta round brings it, and somebody of the directory.
+fn people(value: &serde_json::Value) {
+    match contacts::parse_change(value) {
+        Ok(crate::ContactChange::Upsert(record)) => {
+            assert_id(record.id.as_str());
+            let card = &record.card;
+            assert_line(&card.display_name, 1024);
+            assert_line(&card.name_of_parts(), 3 * 1024 + 2);
+            card.emails.iter().for_each(mailbox);
+            for line in card.home_phones.iter().chain(&card.groups) {
+                assert_ne!(line, "");
+                assert_line(line, 1024);
+            }
+            assert!(
+                !card
+                    .notes
+                    .contains(|c: char| c == '\r' || is_bidi_control(c))
+            );
+            assert_eq!(card.differences(card), []);
+        }
+        Ok(change) => assert_id(change.id().map_or("", crate::ContactId::as_str)),
+        Err(_) => {}
+    }
+    if let Ok(Some(person)) = contacts::parse_person(value) {
+        mailbox(&person.mailbox);
+        assert_line(&person.surname, 256);
+    }
+}
+
+/// A rule: what can be edited can be written again, and says the same then.
+fn rule(value: &serde_json::Value) {
+    let Ok(rule) = rules::parse_rule(value) else {
+        return;
+    };
+    assert_id(rule.id.as_str());
+    assert_line(&rule.name, 1024);
+    for part in &rule.unknown {
+        assert_line(part, 128);
+    }
+    assert_eq!(rule.lock().is_none(), crate::RuleWish::of(&rule).is_some());
+    assert!(rule.says_the_same_as(&rule));
+}
+
 /// Everything read when a message is opened: its body, an attachment, an attached item, a
-/// meeting message and an event of the calendar.
+/// meeting message and an event of the calendar; and a contact and a rule.
 pub fn reading(value: &serde_json::Value) {
     if let Ok(opened) = bodies::parse_body(value) {
         web_link(opened.body.web_link.as_ref());
@@ -204,6 +279,9 @@ pub fn reading(value: &serde_json::Value) {
     if let Ok(read) = calendar::parse_event(value) {
         event(&read);
     }
+    record(value);
+    people(value);
+    rule(value);
     if let Some(item) = agenda::parse_item(value) {
         assert_line(&item.preview, 255);
         assert!(item.people.len() <= crate::MAX_INVITED);

@@ -16,6 +16,7 @@ use super::fill::{plain, problem};
 use crate::bodies::begin;
 use crate::contents::Hash;
 use crate::db::Db;
+use crate::list::thrown_away;
 use crate::messages::Written;
 use crate::sync::Scope;
 use crate::{Store, StoreError, accounts, folders, messages, sync};
@@ -108,7 +109,8 @@ impl Store {
             .await
     }
 
-    /// What is shown of found messages, in the order of `ids`; those that are gone are left out. `marks`
+    /// What is shown of found messages, in the order of `ids`; those that are gone, or were drafts
+    /// the user threw away, are left out. `marks`
     /// is what was searched for: the part of a text shown is the one around its first match.
     ///
     /// It needs a Tokio runtime, whose blocking pool reads the texts.
@@ -126,13 +128,12 @@ impl Store {
         let located = self
             .reader()
             .read(move |connection, path| {
+                let db = Db::new(connection, path);
+                // The server finds those too, and one may be thrown away since it was found.
+                let hidden = thrown_away(db)?;
                 let mut found = Vec::with_capacity(ids.len());
-                for id in ids {
-                    found.extend(locate(
-                        Db::new(connection, path),
-                        id,
-                        in_text.then_some(&first),
-                    )?);
+                for id in ids.into_iter().filter(|id| !hidden.contains(id)) {
+                    found.extend(locate(db, id, in_text.then_some(&first))?);
                 }
                 Ok(found)
             })
@@ -363,12 +364,20 @@ fn find(
     order: SearchOrder,
     limit: u32,
 ) -> Result<Vec<MessageId>, StoreError> {
+    // The index still has the drafts the user threw away, for that can be undone. They are few.
+    let hidden = thrown_away(db)?;
+    let asked = limit.saturating_add(u32::try_from(hidden.len()).unwrap_or(u32::MAX));
     let hits = match order {
-        SearchOrder::Newest => my_mail_search::search(db.connection, query, None, limit),
-        SearchOrder::Best => my_mail_search::search_best(db.connection, query, limit),
+        SearchOrder::Newest => my_mail_search::search(db.connection, query, None, asked),
+        SearchOrder::Best => my_mail_search::search_best(db.connection, query, asked),
     };
     let hits = hits.map_err(|error| problem(db.path, error))?;
-    Ok(hits.into_iter().map(|hit| hit.message).collect())
+    Ok(hits
+        .into_iter()
+        .map(|hit| hit.message)
+        .filter(|id| !hidden.contains(id))
+        .take(limit as usize)
+        .collect())
 }
 
 /// A found message as it is shown. Where its preview does not match what is looked for, its text might:

@@ -1,0 +1,7 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/calendarGroups/$entity",
+  "name": "Projects",
+  "classId": "00000000-0000-4000-8000-000000000009",
+  "changeKey": "FAKEkeyg3==",
+  "id": "AAMkAGFAKEgroup03AAA="
+}

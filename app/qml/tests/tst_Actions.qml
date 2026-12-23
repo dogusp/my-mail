@@ -24,6 +24,7 @@ TestCase {
             property alias folders: folders
             property alias categories: categories
             property alias times: times
+            property alias reading: reading
             property alias before: before
             property alias anchor: anchor
             property int rowUnder: 11
@@ -36,6 +37,8 @@ TestCase {
             Core.FolderPicker { id: folders }
             Core.CategoryPicker { id: categories }
             Core.TimeChoices { id: times }
+            Core.MeetingProposal { id: meetingProposal }
+            Core.Reading { id: reading }
             Core.CommandPalette { id: palette }
             Core.Shortcuts { id: shortcuts }
             Core.MessageSource { id: messageSource }
@@ -52,6 +55,7 @@ TestCase {
                 folderPicker: folders
                 categoryPicker: categories
                 timeChoices: times
+                meetingProposal: meetingProposal
                 commandPalette: palette
                 shortcuts: shortcuts
                 messageSource: messageSource
@@ -63,6 +67,30 @@ TestCase {
 
     function init() {
         Session.reset()
+    }
+
+    // The button asks the core for the meeting; the panel opens at that button when it has it, and at the
+    // top for the palette.
+    function test_another_time_is_proposed_from_its_button_and_the_palette() {
+        const w = open()
+        const panel = findChild(w.host, "proposalPanel") ?? w.host.proposalPanel
+        verify(panel)
+        w.host.openProposal(w.reading, 0, w.anchor, true)
+        compare(w.reading.calls, ["proposeTime 0"])
+        verify(!panel.visible)
+        w.commands.requested("propose-time")
+        tryCompare(panel, "opened", true)
+        verify(w.host.capturing)
+        compare(panel.parent, w.anchor)
+        verify(panel.openedFromKeyboard)
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+        verify(w.before.activeFocus)
+        w.commands.requested("propose-time")
+        tryCompare(panel, "opened", true)
+        compare(panel.y, Theme.paletteTop)
+        panel.close()
+        tryCompare(panel, "visible", false)
     }
 
     function open(): var {

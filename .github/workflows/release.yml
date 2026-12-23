@@ -2,8 +2,9 @@
 #
 # Only the owner tags a release, after testing the build on real accounts (CLAUDE.md, "Never
 # release on your own"). Pushing the tag `vX.Y.Z` runs the whole CI, checks that the tag, Cargo.toml
-# and CHANGELOG.md agree, and creates a *draft* release with the changelog section as notes, the
-# Flatpak bundle and its SHA-256 checksum. Nothing is published until the owner publishes the draft.
+# and CHANGELOG.md agree, and creates a *draft* release with the changelog section as notes, the Flatpak
+# bundle, the .deb, the AppImage and the .rpm, the source of the libraries they carry, and the SHA-256
+# checksums of all. Nothing is published until the owner publishes the draft.
 
 name: Release
 
@@ -23,11 +24,62 @@ jobs:
     name: CI
     uses: ./.github/workflows/ci.yml
 
-  draft:
-    name: Draft the GitHub release
+  # The packages for direct download (docs/DEVELOPMENT.md, "Packages"), built from the tag and from
+  # scratch, then installed and started on clean systems. No cache.
+  packages:
+    name: Packages (${{ matrix.name }})
     needs: ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 150
+    strategy:
+      matrix:
+        include:
+          - name: .deb and AppImage
+            kinds: deb appimage
+            artifact: packages-own-qt
+          - name: .rpm
+            kinds: rpm
+            artifact: packages-fedora
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Ubuntu 24.04 takes away every right in a user namespace, in containers too, and without one the message
+      # view has no sandbox. The machine is GitHub's and is thrown away after the job.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build
+        env:
+          KINDS: ${{ matrix.kinds }}
+        run: |
+          read -ra kinds <<< "$KINDS"
+          packaging/build-packages.sh --work "$RUNNER_TEMP/packages" --test-build "${kinds[@]}"
+
+      - name: Install, start, read a message and remove, on every system
+        run: packaging/test-packages.sh "$RUNNER_TEMP/packages"
+
+      # Whoever ships Qt has to offer its source as well.
+      - name: Collect the source of what the packages carry
+        if: matrix.artifact == 'packages-own-qt'
+        run: packaging/collect-sources.sh "$RUNNER_TEMP/packages"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ runner.temp }}/packages/packages
+            !${{ runner.temp }}/packages/packages/SHA256SUMS
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  draft:
+    name: Draft the GitHub release
+    needs: [ci, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -54,11 +106,22 @@ jobs:
           name: my-mail-x86_64.flatpak
           path: dist
 
-      - name: Name the bundle and write its checksum
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+
+      - name: Name the bundle, see that everything is there and write the checksums
         working-directory: dist
         run: |
           mv my-mail.flatpak "my-mail-${VERSION}-x86_64.flatpak"
-          sha256sum "my-mail-${VERSION}-x86_64.flatpak" > SHA256SUMS
+          for file in "my-mail_${VERSION}-1_amd64.deb" "my-mail-${VERSION}-x86_64.AppImage" \
+            "my-mail-${VERSION}-x86_64.AppImage.zsync" "my-mail-${VERSION}-1.fc45.x86_64.rpm" \
+            "my-mail-${VERSION}-sources.tar"; do
+            [[ -s "$file" ]] || { echo "::error::$file was not built."; exit 1; }
+          done
+          sha256sum -- my-mail* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create the draft release
@@ -67,4 +130,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
             --title "my-mail $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            "dist/my-mail-${VERSION}-x86_64.flatpak" dist/SHA256SUMS
+            dist/my-mail* dist/SHA256SUMS

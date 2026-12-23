@@ -13,6 +13,7 @@
 pub(crate) mod actions;
 mod changes;
 pub(crate) mod clients;
+mod drafts;
 mod hub;
 mod view;
 

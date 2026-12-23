@@ -267,25 +267,6 @@ pub(crate) fn is_void(element: &str) -> bool {
     matches!(element, "br" | "col" | "hr" | "img" | "wbr")
 }
 
-/// Whether a height is no more than the least an element has: a table grows with what is in it, and a
-/// picture has nothing in it.
-pub(crate) fn grows(name: &str) -> bool {
-    matches!(
-        name,
-        "img"
-            | "table"
-            | "tbody"
-            | "thead"
-            | "tfoot"
-            | "tr"
-            | "td"
-            | "th"
-            | "col"
-            | "colgroup"
-            | "hr"
-    )
-}
-
 /// Elements that start on a line of their own in the text of a message ([`plain_text`]'s way of reading
 /// it).
 pub const LINE_ELEMENTS: [&str; 34] = [

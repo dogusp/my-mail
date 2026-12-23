@@ -7,15 +7,15 @@
 //! limiter. A throttled answer pauses the whole mailbox, not only the request that got it:
 //! Microsoft keeps counting the requests of a throttled client, so the others must not go on.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time::{Duration, Instant};
 
 /// The limiter of one mailbox.
 #[derive(Debug)]
 pub(crate) struct Limiter {
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
     /// How many slots there are.
     limit: usize,
     /// No request starts before this moment.
@@ -27,7 +27,7 @@ impl Limiter {
     pub(crate) fn new(concurrent: usize) -> Self {
         let limit = concurrent.clamp(1, Semaphore::MAX_PERMITS);
         Self {
-            slots: Semaphore::new(limit),
+            slots: Arc::new(Semaphore::new(limit)),
             limit,
             paused_until: Mutex::new(None),
         }
@@ -53,6 +53,41 @@ impl Limiter {
                 unreachable!("the limiter's semaphore is never closed")
             };
             // A pause may have begun while this request waited for its slot.
+            if self.pause_left().is_none() {
+                return Ok(permit);
+            }
+            drop(permit);
+        }
+    }
+
+    /// One slot that lives on its own, for [`GraphClient::in_hand`](crate::GraphClient::in_hand).
+    pub(crate) async fn slot_to_keep(
+        &self,
+        longest_wait: Duration,
+    ) -> Result<OwnedSemaphorePermit, Duration> {
+        loop {
+            self.wait_out_pause(longest_wait).await?;
+            let Ok(permit) = Arc::clone(&self.slots).acquire_owned().await else {
+                unreachable!("the limiter's semaphore is never closed")
+            };
+            if self.pause_left().is_none() {
+                return Ok(permit);
+            }
+            drop(permit);
+        }
+    }
+
+    /// The turn of a request whose slot is there already: only a pause of the mailbox holds it up.
+    pub(crate) async fn within<'a>(
+        &self,
+        turn: &'a Semaphore,
+        longest_wait: Duration,
+    ) -> Result<SemaphorePermit<'a>, Duration> {
+        loop {
+            self.wait_out_pause(longest_wait).await?;
+            let Ok(permit) = turn.acquire().await else {
+                unreachable!("the semaphore of what is in hand is never closed")
+            };
             if self.pause_left().is_none() {
                 return Ok(permit);
             }

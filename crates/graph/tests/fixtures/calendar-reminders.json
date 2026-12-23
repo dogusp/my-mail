@@ -1,0 +1,47 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(microsoft.graph.reminder)",
+  "value": [
+    {
+      "eventId": "AAkALgAAFAKEevent0101AAA=",
+      "changeKey": "FAKEkey0101==",
+      "eventSubject": "Design review",
+      "eventWebLink": "https://outlook.office365.com/owa/?itemid=FAKE",
+      "eventStartTime": {
+        "dateTime": "2026-12-15T12:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "eventEndTime": {
+        "dateTime": "2026-12-15T13:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "eventLocation": {
+        "displayName": "Room 4"
+      },
+      "reminderFireTime": {
+        "dateTime": "2026-12-15T11:45:00.0000000",
+        "timeZone": "UTC"
+      }
+    },
+    {
+      "eventId": "AAkALgAAFAKEevent0103AAA=",
+      "changeKey": "FAKEkey0103==",
+      "eventSubject": "Stand-up",
+      "eventWebLink": "",
+      "eventStartTime": {
+        "dateTime": "2026-12-15T12:30:00.0000000",
+        "timeZone": "UTC"
+      },
+      "eventEndTime": {
+        "dateTime": "2026-12-15T12:45:00.0000000",
+        "timeZone": "UTC"
+      },
+      "eventLocation": {
+        "displayName": ""
+      },
+      "reminderFireTime": {
+        "dateTime": "2026-12-15T11:30:00.0000000",
+        "timeZone": "UTC"
+      }
+    }
+  ]
+}

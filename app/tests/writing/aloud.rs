@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::desk::keysym;
 use super::files::chosen;
-use super::outbox::open_outbox;
+use super::outbox::{open_outbox, send};
 use super::signatures::add_signature;
 use super::waiting::write_with_slow_file;
 use super::{end, go_back, key, sends, settle, start_aloud, tab, tab_to, write};
@@ -45,7 +45,7 @@ fn files_are_heard_when_they_come_wait_and_fail() {
     app.press(&[keysym::RETURN]);
     app.expect("writing windows shown windows=1");
     super::go_to_new_window(&mut app);
-    eyes.hears("announced: photos.zip: my-mail was closed before this was copied.");
+    eyes.hears("announced: photos.zip: This wasn't copied completely.");
     assert_eq!(sends(&desk), 0);
     end(app);
 }
@@ -155,5 +155,117 @@ fn a_signature_and_a_draft_that_cannot_be_kept_are_heard() {
     app.press(&[keysym::CONTROL, key(b'w')]);
     app.expect("writing windows shown windows=0");
     eyes.hears("announced: Draft kept on this computer");
+    end(app);
+}
+
+/// The formatting bar says what is on at the cursor, whoever put it on, and what can be on at all.
+#[test]
+fn the_formatting_bar_says_what_is_on() {
+    const SWITCHES: [&str; 6] = [
+        "Bold",
+        "Italic",
+        "Underline",
+        "Bulleted list",
+        "Numbered list",
+        "Quote",
+    ];
+    let Some((desk, eyes, mut app)) = start_aloud() else {
+        return;
+    };
+    let are_on = |on: &[&str]| {
+        desk.wait_until(&format!("{on:?} are on, and no other"), |desk| {
+            SWITCHES
+                .iter()
+                .all(|name| eyes.is_on(desk, name) == Some(on.contains(name)))
+        });
+    };
+    write(&mut app, "plan", "hello");
+    are_on(&[]);
+    for name in ["Link", "Picture", "Text colour", "Clear formatting"] {
+        assert_eq!(eyes.is_on(&desk, name), None, "{name} only does something");
+    }
+    app.press(&[keysym::CONTROL, key(b'a')]);
+    app.press(&[keysym::CONTROL, key(b'b')]);
+    are_on(&["Bold"]);
+    app.press(&[keysym::CONTROL, key(b'i')]);
+    app.press(&[keysym::CONTROL, key(b'u')]);
+    are_on(&["Bold", "Italic", "Underline"]);
+
+    // From the bar: one Tab stop, the arrows inside it.
+    tab(&mut app);
+    eyes.hears("\"Bold\"");
+    app.press(&[keysym::SPACE]);
+    are_on(&["Italic", "Underline"]);
+    for (name, on) in [
+        ("Italic", &["Underline"][..]),
+        ("Underline", &[]),
+        ("Bulleted list", &["Bulleted list"]),
+        ("Numbered list", &["Numbered list"]),
+    ] {
+        app.press(&[keysym::RIGHT]);
+        eyes.hears(&format!("{name:?}"));
+        app.press(&[keysym::SPACE]);
+        are_on(on);
+    }
+    app.press(&[keysym::SPACE]);
+    are_on(&[]);
+    app.press(&[keysym::RIGHT]);
+    eyes.hears("\"Quote\"");
+    app.press(&[keysym::SPACE]);
+    are_on(&["Quote"]);
+    end(app);
+}
+
+#[test]
+fn a_file_that_is_no_picture_is_refused_for_a_signature() {
+    let Some((desk, eyes, mut app)) = start_aloud() else {
+        return;
+    };
+    app.press(&[keysym::CONTROL, key(b',')]);
+    app.focus("settingsNavigation");
+    app.press(&[keysym::HOME]);
+    for _ in 0..3 {
+        app.press(&[keysym::DOWN]);
+    }
+    add_signature(&mut app, "addFirstSignature", "long", "long-regards");
+    chosen(&desk, "point.png", b"no picture at all");
+    tab_to(&mut app, "formatBold");
+    loop {
+        app.press(&[keysym::RIGHT]);
+        if app
+            .expect("focus moved item=")
+            .contains("item=formatPicture ")
+        {
+            break;
+        }
+    }
+    app.press(&[keysym::SPACE]);
+    eyes.hears("announced: This picture can't be shown in a signature.");
+    end(app);
+}
+
+#[test]
+fn a_message_that_cannot_be_deleted_is_not_said_to_be() {
+    let Some((desk, eyes, mut app)) = start_aloud() else {
+        return;
+    };
+    app.expected_warnings
+        .push("a command about a message was not done");
+    desk.network(false);
+    app.expect("sync state shown state=\"offline\"");
+    send(&mut app);
+    open_outbox(&mut app);
+    settle(&mut app);
+    let lock = desk.lock_the_store();
+    app.press(&[keysym::DELETE]);
+    std::thread::sleep(NOT_KEPT);
+    eyes.hears(
+        "announced: Couldn't delete the message: the disk may be full. It is still in the Outbox.",
+    );
+    drop(lock);
+    settle(&mut app);
+    app.press(&[keysym::DELETE]);
+    app.expect("outbox shown rows=0 states=[]");
+    eyes.hears("announced: Message deleted");
     end(app);
 }

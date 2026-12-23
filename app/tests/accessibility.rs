@@ -82,7 +82,7 @@ impl Seen {
 type Object = (String, OwnedObjectPath);
 
 struct Reader {
-    _eyes: Eyes,
+    eyes: Eyes,
     connection: zbus::Connection,
 }
 
@@ -186,10 +186,7 @@ fn begin() -> Option<(Desk, Reader, App)> {
     let connection = desk.connection();
     let mut app = desk.app();
     first_sign_in(&desk, &mut app);
-    let reader = Reader {
-        _eyes: eyes,
-        connection,
-    };
+    let reader = Reader { eyes, connection };
     Some((desk, reader, app))
 }
 
@@ -376,12 +373,18 @@ fn settings_keeps_the_keyboard() {
     };
     let mut app = desk.app();
     first_sign_in(&desk, &mut app);
-    let ways: [(&str, usize, &[u32]); 3] = [
-        ("addAccount", 0, &[keysym::ESCAPE]),
-        ("markRead", 2, &[keysym::ESCAPE]),
-        ("markRead", 2, &[keysym::DOWN, keysym::RETURN]),
+    // What opens it, how far down its page is, what has the keyboard inside, and what ends it.
+    let ways: [(&str, usize, &str, &[u32]); 3] = [
+        ("addAccount", 0, "item=secondaryAction ", &[keysym::ESCAPE]),
+        ("markRead", 2, "kind=MenuItem", &[keysym::ESCAPE]),
+        (
+            "markRead",
+            2,
+            "kind=MenuItem",
+            &[keysym::DOWN, keysym::RETURN],
+        ),
     ];
-    for (opener, down, ending) in ways {
+    for (opener, down, inside, ending) in ways {
         app.press(&[keysym::CONTROL, key(b',')]);
         app.focus("settingsNavigation");
         app.press(&[keysym::HOME]);
@@ -390,7 +393,8 @@ fn settings_keeps_the_keyboard() {
         }
         tab_to(&mut app, opener);
         app.press(&[keysym::RETURN]);
-        app.expect("focus moved item=");
+        // The frame of the dialog or the menu has it for a moment first; the keys below are for what is inside.
+        app.expect_all(&["focus moved", inside]);
         for one in ending {
             app.press(&[*one]);
         }
@@ -410,6 +414,53 @@ fn settings_keeps_the_keyboard() {
         app.press(&[keysym::ESCAPE]);
         app.focus("messageList");
     }
+    app.assert_no_problems();
+    app.quit();
+}
+
+/// A press beside an open menu ends it, and the keyboard is back where it was: a screen reader hears nothing
+/// of the window behind, neither in Settings nor in the main window.
+#[test]
+fn a_press_outside_gives_the_keyboard_straight_back() {
+    let Some((desk, reader, mut app)) = begin() else {
+        return;
+    };
+    app.press(&[keysym::HOME]);
+    app.press(&[keysym::CONTROL, key(b',')]);
+    app.focus("settingsNavigation");
+    app.press(&[keysym::HOME]);
+    app.press(&[keysym::DOWN]);
+    app.press(&[keysym::DOWN]);
+    tab_to(&mut app, "markRead");
+    let (x, y) = reader.eyes.place(&desk, "Close");
+    for _ in 0..3 {
+        app.press(&[keysym::RETURN]);
+        reader.eyes.hears("focus: menu item");
+        std::thread::sleep(Duration::from_millis(400));
+        app.drain();
+        // The title bar of the dialog: nothing there takes the keyboard.
+        app.keys.as_ref().unwrap().click((x - 150, y));
+        std::thread::sleep(Duration::from_millis(600));
+        let moved: Vec<String> = app
+            .drain()
+            .into_iter()
+            .filter(|line| line.contains("focus moved"))
+            .collect();
+        assert!(
+            moved.len() == 1 && moved[0].contains("item=markRead "),
+            "{moved:#?}"
+        );
+        let heard = reader.eyes.heard();
+        assert!(
+            heard
+                .iter()
+                .filter(|said| said.starts_with("focus: "))
+                .all(|said| said.contains("Mark as read")),
+            "{heard:#?}"
+        );
+    }
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
     app.assert_no_problems();
     app.quit();
 }

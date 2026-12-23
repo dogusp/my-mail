@@ -28,6 +28,8 @@ Item {
     required property bool unread
     required property bool selected
     required property bool draft
+    // As in the list: "On this computer".
+    required property string hereText
     required property int conversationCount
     required property bool importance
     required property bool invitation
@@ -42,6 +44,10 @@ Item {
 
     signal pressed()
     signal actionRequested()
+    // A right-click, at a point of `body`.
+    signal menuRequested(var at)
+
+    readonly property alias body: rowBody
 
     readonly property bool person: kind === "person"
     readonly property bool previewShown: previews && Theme.messageRowLines > 2
@@ -104,6 +110,10 @@ Item {
         }
         TapHandler {
             onTapped: row.pressed()
+        }
+        TapHandler {
+            acceptedButtons: Qt.RightButton
+            onTapped: (eventPoint) => row.menuRequested(eventPoint.position)
         }
 
         Avatar {
@@ -257,14 +267,33 @@ Item {
                 visible: !row.person
                 anchors.left: parent.left
                 anchors.leftMargin: draftLabel.visible ? draftLabel.width + Theme.space6 : 0
-                anchors.right: symbols.left
-                anchors.rightMargin: symbols.width > 0 ? Theme.space6 : 0
+                anchors.right: hereWords.visible ? hereWords.left : symbols.left
+                anchors.rightMargin: hereWords.visible || symbols.width > 0 ? Theme.space6 : 0
                 y: Theme.textBaseLine + (Theme.messageRowLines > 2 ? Theme.rowLineGap : 0)
                 height: Theme.textMdLine
                 text: row.subject
                 marks: row.subjectMarks
                 pixelSize: Theme.textMd
                 color: Theme.text
+            }
+
+            Text {
+                id: hereWords
+
+                objectName: "resultHere"
+                visible: text.length > 0
+                anchors.right: symbols.left
+                anchors.rightMargin: symbols.width > 0 ? Theme.space6 : 0
+                width: Math.min(implicitWidth, parent.width / 2)
+                y: subject.y
+                height: subject.height
+                verticalAlignment: Text.AlignVCenter
+                text: row.hereText
+                textFormat: Text.PlainText
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.textSm
+                color: row.secondary
+                elide: Text.ElideRight
             }
 
             Row {

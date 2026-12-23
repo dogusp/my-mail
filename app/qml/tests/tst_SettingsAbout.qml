@@ -160,7 +160,7 @@ TestCase {
 
     function test_about() {
         const h = make("About")
-        compare(find(h, "versionText").text, "Version 1.0.0 · Flatpak from Flathub")
+        compare(find(h, "versionText").text, "Version 1.0.0 · Flatpak")
         const copy = find(h, "copyDetails")
         tabTo(copy)
         compare(copy.text, "Copy details")
@@ -247,5 +247,40 @@ TestCase {
             verify(left >= 0 && left + control.width <= page.width, name + ": " + left + "+" + control.width)
         }
         window.width = testCase.width
+    }
+
+    // The strong words and what goes on behind them stand on one line, with any text size.
+    function test_the_promise_is_one_paragraph_data() {
+        return [{ tag: "100 %", scale: 1 }, { tag: "150 %", scale: 1.5 }]
+    }
+
+    function test_the_promise_is_one_paragraph(data) {
+        const h = make("About")
+        const promise = find(h, "promise")
+        // Changed while it shows, there and back.
+        for (const scale of [1.5, 1, data.scale]) {
+            Session.textScale = scale
+            waitForRendering(promise)
+        }
+        const strong = find(h, "promiseStart")
+        waitForRendering(promise)
+        // The first and the last row with ink, of letters that go up and down: "Nothing", "my-mail h".
+        const ink = (item, from, to) => {
+            const image = grabImage(item)
+            const rows = []
+            for (let y = 0; y < Math.floor(item.lineHeight); ++y) {
+                for (let x = from; x < to; ++x) {
+                    if (image.alpha(x, y) > 128) {
+                        rows.push(y)
+                        break
+                    }
+                }
+            }
+            return [item.y + rows[0], item.y + rows[rows.length - 1]]
+        }
+        const start = Math.ceil(promise.indent)
+        const one = ink(strong, 0, Math.floor(strong.width / 2))
+        const other = ink(promise, start, start + Math.floor(promise.width / 4))
+        verify(Math.abs(one[0] - other[0]) <= 1 && Math.abs(one[1] - other[1]) <= 1, one + " and " + other)
     }
 }

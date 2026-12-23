@@ -24,7 +24,7 @@ use rusqlite::{Connection, Row, TransactionBehavior, params};
 use crate::accounts::durably;
 use crate::db::Db;
 use crate::draft_files::{Copied, CopyError, DraftFiles};
-use crate::{Store, StoreError, Touched, messages};
+use crate::{Store, StoreError, Touched, draft_rows, messages};
 
 /// A draft to be kept.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,6 +76,8 @@ pub struct DraftRow {
     pub fields: String,
     /// The number of its last change here, from 1.
     pub revision: i64,
+    /// The number of its text and fields, from 1: unlike `revision` it stays when the same is to be saved again.
+    pub version: i64,
     /// The change the server has; 0 for none.
     pub saved_revision: i64,
     /// The server's copy.
@@ -92,6 +94,9 @@ pub struct DraftRow {
     pub saved_at: Option<Timestamp>,
     /// Whether the user threw it away. It is hidden, and goes for good later.
     pub dropped: bool,
+    /// The draft that took its place, when this is only what stayed behind on the server
+    /// ([`Store::move_draft`]).
+    pub left_for: Option<DraftId>,
     /// Its files, in the order they were added, those that were taken out and may still be on the
     /// server included.
     pub files: Vec<DraftFile>,
@@ -197,6 +202,33 @@ pub struct OutboxRow {
     pub uploads_pending: bool,
     /// When the user pressed Send.
     pub queued_at: Timestamp,
+    /// What the user agreed to last.
+    pub agreed: Agreed,
+}
+
+/// What the user agreed to send. Nothing else goes: it is written with the state of the message, in one step,
+/// and compared with what is stored right before the sending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agreed {
+    /// [`DraftRow::version`].
+    pub version: i64,
+    /// The account it goes from.
+    pub account: AccountId,
+    /// The numbers of the files that go along ([`DraftFile::id`]), in their order.
+    pub files: Vec<i64>,
+}
+
+impl DraftRow {
+    /// What is agreed to when this is sent as it is.
+    #[must_use]
+    pub fn as_it_is(&self) -> Agreed {
+        let files = self.files.iter().filter(|file| !file.dropped);
+        Agreed {
+            version: self.version,
+            account: self.account,
+            files: files.map(|file| file.id).collect(),
+        }
+    }
 }
 
 /// One of the user's signatures.
@@ -264,7 +296,7 @@ const FILES: &str = "draft_files";
 const MAX_WRITTEN: usize = 8;
 
 /// The message of a draft that is listed in Drafts, with its account: the one with the id `known`, or else
-/// the one the draft was last saved as.
+/// the one the draft was last saved as, or the row it has while only this computer has it.
 fn in_drafts(
     db: Db<'_>,
     id: DraftId,
@@ -273,7 +305,7 @@ fn in_drafts(
     db.first(
         "SELECT m.account_id, m.id FROM drafts AS d \
          JOIN messages AS m ON m.account_id = d.account_id \
-           AND m.server_id = coalesce(?2, d.server_id) \
+           AND m.server_id = coalesce(?2, d.server_id, 'my-mail:draft:' || d.id) \
          JOIN folders AS f ON f.id = m.folder_id AND f.role = 'drafts' WHERE d.id = ?1",
         params![id.raw(), known.map(ServerId::as_str)],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -317,10 +349,12 @@ struct RawDraft {
     saved_at: Option<i64>,
     dropped: bool,
     written: Vec<u8>,
+    left_for: Option<i64>,
+    version: i64,
 }
 
 const DRAFT_COLUMNS: &str = "id, account_id, server_key, fields, revision, saved_revision, \
-    server_id, asked, seen_at, seen, changed_at, saved_at, dropped, written";
+    server_id, asked, seen_at, seen, changed_at, saved_at, dropped, written, left_for, version";
 
 impl RawDraft {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -339,6 +373,8 @@ impl RawDraft {
             saved_at: row.get(11)?,
             dropped: row.get(12)?,
             written: row.get(13)?,
+            left_for: row.get(14)?,
+            version: row.get(15)?,
         })
     }
 
@@ -360,6 +396,7 @@ impl RawDraft {
             key: self.key,
             fields: self.fields,
             revision: self.revision,
+            version: self.version,
             saved_revision: self.saved_revision,
             server,
             asked: self.asked,
@@ -367,24 +404,48 @@ impl RawDraft {
             changed_at: Timestamp::from_unix_millis(self.changed_at),
             saved_at: self.saved_at.map(Timestamp::from_unix_millis),
             dropped: self.dropped,
+            left_for: self.left_for.and_then(DraftId::from_raw),
             files: files_of(db, self.id)?,
-            outbox: db.first(
-                "SELECT state, attempts, counted, uploads, queued_at, unanswered FROM outbox \
-                 WHERE draft_id = ?1",
-                [self.id],
-                |row| {
-                    Ok(OutboxRow {
-                        state: row.get(0)?,
-                        attempts: number(row.get(1)?),
-                        counted: number(row.get(2)?),
-                        uploads_pending: row.get(3)?,
-                        queued_at: Timestamp::from_unix_millis(row.get(4)?),
-                        unanswered: row.get(5)?,
-                    })
-                },
-            )?,
+            outbox: outbox_of(db, self.id)?,
         })
     }
+}
+
+fn outbox_of(db: Db<'_>, draft: i64) -> Result<Option<OutboxRow>, StoreError> {
+    let row = db.first(
+        "SELECT state, attempts, counted, uploads, queued_at, unanswered, agreed_version, \
+         agreed_account, agreed_files FROM outbox WHERE draft_id = ?1",
+        [draft],
+        |row| {
+            let state = row.get(0)?;
+            let (attempts, counted) = (number(row.get(1)?), number(row.get(2)?));
+            let (uploads_pending, unanswered) = (row.get(3)?, row.get(5)?);
+            let queued_at = Timestamp::from_unix_millis(row.get(4)?);
+            let agreed: (i64, String, String) = (row.get(6)?, row.get(7)?, row.get(8)?);
+            let rest = move |agreed| OutboxRow {
+                state,
+                attempts,
+                counted,
+                unanswered,
+                uploads_pending,
+                queued_at,
+                agreed,
+            };
+            Ok((rest, agreed))
+        },
+    )?;
+    row.map(|(row, (version, account, files))| {
+        let invalid = |column| db.invalid("outbox", column);
+        let files = files.split_terminator(',').map(str::parse);
+        Ok(row(Agreed {
+            version,
+            account: account.parse().map_err(|_| invalid("agreed_account"))?,
+            files: files
+                .collect::<Result<_, _>>()
+                .map_err(|_| invalid("agreed_files"))?,
+        }))
+    })
+    .transpose()
 }
 
 fn files_of(db: Db<'_>, draft: i64) -> Result<Vec<DraftFile>, StoreError> {
@@ -445,12 +506,15 @@ fn draft(db: Db<'_>, id: DraftId) -> Result<Option<DraftRow>, StoreError> {
 }
 
 fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(), StoreError> {
+    let files: Vec<_> = row.agreed.files.iter().map(i64::to_string).collect();
     db.run(
-        "INSERT INTO outbox (draft_id, state, attempts, counted, uploads, queued_at, unanswered) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (draft_id) DO UPDATE SET \
+        "INSERT INTO outbox (draft_id, state, attempts, counted, uploads, queued_at, unanswered, \
+         agreed_version, agreed_account, agreed_files) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (draft_id) DO UPDATE SET \
          state = excluded.state, attempts = excluded.attempts, counted = excluded.counted, \
          uploads = excluded.uploads, queued_at = excluded.queued_at, \
-         unanswered = excluded.unanswered",
+         unanswered = excluded.unanswered, agreed_version = excluded.agreed_version, \
+         agreed_account = excluded.agreed_account, agreed_files = excluded.agreed_files",
         params![
             id.raw(),
             row.state,
@@ -458,7 +522,10 @@ fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(), StoreErr
             row.counted,
             row.uploads_pending,
             row.queued_at.unix_millis(),
-            row.unanswered
+            row.unanswered,
+            row.agreed.version,
+            row.agreed.account.to_string(),
+            files.join(",")
         ],
     )?;
     Ok(())
@@ -494,6 +561,28 @@ fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError
     Ok(())
 }
 
+/// Takes a file out of its draft, or marks it as taken out when the server may have it and this is not
+/// `for_good`. The copies nobody needs any more.
+fn end_draft_file(db: Db<'_>, file: i64, for_good: bool) -> Result<Vec<String>, StoreError> {
+    let gone = copies(db, "id = ?1", file)?;
+    let deleted = db.run(
+        "DELETE FROM draft_files WHERE id = ?1 \
+         AND (?2 OR (server_id IS NULL AND asked = 0))",
+        params![file, for_good],
+    )?;
+    if deleted == 0 {
+        db.run(
+            "UPDATE draft_files SET dropped = 1, \
+             stored = CASE WHEN server_id IS NULL THEN stored END WHERE id = ?1",
+            [file],
+        )?;
+        if !copies(db, "id = ?1", file)?.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+    unused(db, gone)
+}
+
 /// The drafts of `account` the server does not have as they are here. One that waits in the outbox is
 /// not among them, and one that was thrown away only while the server still has its copy.
 pub(crate) fn drafts_not_on_server(db: Db<'_>, account: &str) -> Result<Vec<DraftId>, StoreError> {
@@ -511,6 +600,18 @@ pub(crate) fn drafts_not_on_server(db: Db<'_>, account: &str) -> Result<Vec<Draf
     ids.into_iter()
         .map(|id| DraftId::from_raw(id).ok_or_else(|| db.invalid(DRAFTS, "id")))
         .collect()
+}
+
+/// Those of the copies `gone` that no other file has: one that may still arrive in a draft that was left behind
+/// ([`Store::move_draft`]) is known by the same copy.
+fn unused(db: Db<'_>, mut gone: Vec<String>) -> Result<Vec<String>, StoreError> {
+    let mut used = Vec::new();
+    for name in &gone {
+        used.push(db.exists("SELECT 1 FROM draft_files WHERE stored = ?1", [name])?);
+    }
+    let mut used = used.into_iter();
+    gone.retain(|_| !used.next().unwrap_or(true));
+    Ok(gone)
 }
 
 /// The names of the copies of these files, which are to be removed once the rows are gone.
@@ -585,7 +686,7 @@ impl Store {
             lasting(connection, path, |db| {
                 db.first(
                     "UPDATE drafts SET fields = ?2, body = coalesce(?3, body), \
-                     revision = revision + 1, changed_at = ?4 WHERE id = ?1 RETURNING revision",
+                     revision = revision + 1, version = version + 1, changed_at = ?4 WHERE id = ?1 RETURNING revision",
                     params![id.raw(), fields, body, Timestamp::now().unix_millis()],
                     |row| row.get(0),
                 )
@@ -764,7 +865,8 @@ impl Store {
         .await
     }
 
-    /// Notes that the server's copy is `copy`, with `revision` in it when that was written.
+    /// Notes that the server's copy is `copy`, with `revision` in it when that was written. The row it had in
+    /// Drafts as one of this computer only is the row of that message from here on.
     ///
     /// # Errors
     ///
@@ -790,7 +892,7 @@ impl Store {
                         Timestamp::now().unix_millis()
                     ],
                 )?;
-                Ok(())
+                draft_rows::taken_over(db, id, &copy.id)
             })
         })
         .await
@@ -830,7 +932,8 @@ impl Store {
     /// Moves the draft to `account`, where it is saved as a new one under `key`. What the old account's
     /// server has of it stays behind as a draft of its own that was thrown away, for the server to
     /// be told; its number, when there is anything. How it was seen there and which files it had stay
-    /// with that, so that what another device made of it is not deleted.
+    /// with that, so that what another device made of it is not deleted; and so does which draft went on
+    /// ([`DraftRow::left_for`]).
     ///
     /// # Errors
     ///
@@ -861,8 +964,8 @@ impl Store {
                 let copy = row.server.as_ref();
                 let left: Option<i64> = db.first(
                     "INSERT INTO drafts (account_id, server_key, fields, body, revision, \
-                     server_id, asked, changed_at, dropped, seen_at, seen, written) \
-                     VALUES (?1, ?2, ?3, '', 1, ?4, ?5, ?6, 1, ?7, ?8, ?9) RETURNING id",
+                     server_id, asked, changed_at, dropped, seen_at, seen, written, left_for) \
+                     VALUES (?1, ?2, ?3, '', 1, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10) RETURNING id",
                     params![
                         row.account.to_string(),
                         row.key,
@@ -873,7 +976,8 @@ impl Store {
                         copy.and_then(|copy| copy.seen_at)
                             .map(Timestamp::unix_millis),
                         copy.and_then(|copy| copy.seen),
-                        row.written.concat()
+                        row.written.concat(),
+                        id.raw()
                     ],
                     |row| row.get(0),
                 )?;
@@ -881,7 +985,8 @@ impl Store {
                     if file.server_id.is_some() || file.asked {
                         db.run(
                             "INSERT INTO draft_files (draft_id, name, media_type, size, \
-                             content_id, server_id, asked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                             content_id, server_id, asked, stored) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![
                                 left,
                                 file.name.as_str(),
@@ -889,7 +994,9 @@ impl Store {
                                 i64::try_from(file.size).unwrap_or(i64::MAX),
                                 file.content_id,
                                 file.server_id.as_ref().map(ServerId::as_str),
-                                file.asked
+                                file.asked,
+                                // Only its content tells whether one that arrives is this one.
+                                file.stored.as_ref().filter(|_| file.server_id.is_none())
                             ],
                         )?;
                     }
@@ -930,7 +1037,7 @@ impl Store {
 
     /// Deletes a draft that was thrown away, with its files. `on_server` is its message there: it is in
     /// Deleted Items now, so its row goes from Drafts without waiting for the server's list to say so;
-    /// `None` when it stays in Drafts after all, and is listed again. Answers what of the lists that touched.
+    /// `None` when it stays in Drafts after all, and is listed again, or when the server never had it. Answers what of the lists that touched.
     ///
     /// # Errors
     ///
@@ -945,7 +1052,9 @@ impl Store {
             let (gone, touched) = lasting(connection, path, |db| {
                 let mut touched = Touched::default();
                 if let Some((account, message)) = in_drafts(db, id, on_server.as_ref())? {
-                    if on_server.is_some() {
+                    let only_here =
+                        draft_rows::row_of(db, id)?.is_some_and(|(_, row)| row == message);
+                    if on_server.is_some() || only_here {
                         touched.removed.extend(messages::delete(db, message)?);
                     } else {
                         touched.messages.extend(MessageId::from_raw(message));
@@ -954,7 +1063,7 @@ impl Store {
                 }
                 let gone = copies(db, "draft_id = ?1", id.raw())?;
                 db.run("DELETE FROM drafts WHERE id = ?1", [id.raw()])?;
-                Ok((gone, touched))
+                Ok((unused(db, gone)?, touched))
             })?;
             files.remove(&gone);
             Ok(touched)
@@ -973,7 +1082,7 @@ impl Store {
             let gone = lasting(connection, path, |db| {
                 let gone = copies(db, "draft_id = ?1", id.raw())?;
                 db.run("DELETE FROM drafts WHERE id = ?1", [id.raw()])?;
-                Ok(gone)
+                unused(db, gone)
             })?;
             files.remove(&gone);
             Ok(())
@@ -1015,7 +1124,10 @@ impl Store {
                         on_server.as_ref().map(|copy| copy.id.as_str())
                     ],
                 )?;
-                Ok((deleted > 0).then_some(gone))
+                if deleted == 0 {
+                    return Ok(None);
+                }
+                unused(db, gone).map(Some)
             })?;
             if let Some(gone) = &gone {
                 files.remove(gone);
@@ -1115,7 +1227,7 @@ impl Store {
     }
 
     /// Puts `file` in the place of `old`, which has neither a copy nor an attachment: both happen or
-    /// neither. The new number, or `None` when the draft is gone.
+    /// neither. It keeps the number of `old`, unless that is gone; `None` when the draft is.
     ///
     /// # Errors
     ///
@@ -1142,18 +1254,21 @@ impl Store {
                 if !db.exists("SELECT 1 FROM drafts WHERE id = ?1", [id.raw()])? {
                     return Ok(None);
                 }
+                let mut place = None;
                 if let Some(old) = old {
-                    db.run(
+                    let deleted = db.run(
                         "DELETE FROM draft_files WHERE id = ?1 AND stored IS NULL \
                          AND server_id IS NULL",
                         [old],
                     )?;
+                    // They are shown in the order of their numbers.
+                    place = (deleted > 0).then_some(old);
                 }
                 let origin = file.origin.as_ref();
                 db.first(
                     "INSERT INTO draft_files (draft_id, name, media_type, size, content_id, \
-                     stored, server_id, origin_message, origin_attachment, origin_account) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+                     stored, server_id, origin_message, origin_attachment, origin_account, id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
                     params![
                         id.raw(),
                         file.name.as_str(),
@@ -1165,6 +1280,7 @@ impl Store {
                         origin.map(|origin| origin.message.as_str()),
                         origin.map(|origin| origin.attachment.as_str()),
                         origin.map(|origin| origin.account.to_string()),
+                        place,
                     ],
                     |row| row.get(0),
                 )
@@ -1257,7 +1373,7 @@ impl Store {
     ///
     /// The write errors of [`Store::add_account`].
     pub async fn drop_draft_file(&self, file: i64) -> Result<(), StoreError> {
-        self.end_draft_file(file, false).await
+        self.end_draft_files(vec![file], false).await
     }
 
     /// Deletes a file the server does not have (any more), with its copy.
@@ -1266,30 +1382,51 @@ impl Store {
     ///
     /// The write errors of [`Store::add_account`].
     pub async fn delete_draft_file(&self, file: i64) -> Result<(), StoreError> {
-        self.end_draft_file(file, true).await
+        self.end_draft_files(vec![file], true).await
     }
 
-    async fn end_draft_file(&self, file: i64, for_good: bool) -> Result<(), StoreError> {
+    /// [`Store::write_outbox`] for a message that is to go without `files`, which are taken out as by
+    /// [`Store::drop_draft_file`]: all of it is written down, or nothing.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn write_outbox_without(
+        &self,
+        id: DraftId,
+        row: OutboxRow,
+        files: Vec<i64>,
+    ) -> Result<bool, StoreError> {
+        let copies = self.draft_files();
+        self.call(move |connection, path| {
+            let gone = lasting(connection, path, |db| {
+                if !db.exists("SELECT 1 FROM drafts WHERE id = ?1", [id.raw()])? {
+                    return Ok(None);
+                }
+                write_outbox(db, id, &row)?;
+                let mut gone = Vec::new();
+                for file in files {
+                    gone.extend(end_draft_file(db, file, false)?);
+                }
+                Ok(Some(gone))
+            })?;
+            if let Some(gone) = &gone {
+                copies.remove(gone);
+            }
+            Ok(gone.is_some())
+        })
+        .await
+    }
+
+    async fn end_draft_files(&self, ended: Vec<i64>, for_good: bool) -> Result<(), StoreError> {
         let files = self.draft_files();
         self.call(move |connection, path| {
             let gone = lasting(connection, path, |db| {
-                let mut gone = copies(db, "id = ?1", file)?;
-                let deleted = db.run(
-                    "DELETE FROM draft_files WHERE id = ?1 \
-                     AND (?2 OR (server_id IS NULL AND asked = 0))",
-                    params![file, for_good],
-                )?;
-                if deleted == 0 {
-                    db.run(
-                        "UPDATE draft_files SET dropped = 1, \
-                         stored = CASE WHEN server_id IS NULL THEN stored END WHERE id = ?1",
-                        [file],
-                    )?;
-                    if !copies(db, "id = ?1", file)?.is_empty() {
-                        gone.clear();
-                    }
+                let mut all_gone = Vec::new();
+                for file in ended {
+                    all_gone.extend(end_draft_file(db, file, for_good)?);
                 }
-                Ok(gone)
+                Ok(all_gone)
             })?;
             files.remove(&gone);
             Ok(())

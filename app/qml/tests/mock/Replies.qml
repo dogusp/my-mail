@@ -40,6 +40,7 @@ QtObject {
     property string footKind
 
     signal contentReplaced()
+    signal leaving()
     signal datesRefused()
     signal announcement(string text)
 

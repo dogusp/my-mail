@@ -9,18 +9,20 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use my_mail_core::writing::DraftId;
 use my_mail_core::{
     AccountId, Choices, ChoicesOf, DateOrder, DateRange, Day, Event, FilterValue, FlagStatus,
     FolderRole, FoundPerson, Importance, ListScope, MAX_AHEAD, MAX_ROWS, Mailbox, MessageId,
     ProblemReason, ReadingTarget, ResultKey, ResultRow, SearchCommand, SearchEvent, SearchField,
-    SearchFilter, SearchId, SearchMarks, SearchOrder, SearchRequest, SearchResults, ServerMessage,
-    ServerSearch, Snippet, clear_filter, filters_set, mail_from, searches_for_anything, set_filter,
-    utf16_marks,
+    SearchFilter, SearchId, SearchMarks, SearchOrder, SearchRequest, SearchResults, SelectionFacts,
+    ServerMessage, ServerSearch, Snippet, clear_filter, filters_set, mail_from,
+    searches_for_anything, set_filter, utf16_marks,
 };
 
 use super::list_rows::{Edit, End, Planned, Row, Rows};
 use super::mail_data::MailData;
 use super::message_text::{self, Shown};
+use super::messages_view::{RowFacts, facts_of};
 use super::reading_view::{Notice, Selection};
 use super::when::Calendar;
 
@@ -114,7 +116,15 @@ impl Item {
     /// The message, when it is on this computer.
     fn stored(&self) -> Option<MessageId> {
         match &self.id {
-            Id::Message(ResultKey::Stored(id)) => Some(*id),
+            Id::Message(ResultKey::Stored(id)) if self.draft_here().is_none() => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The draft it is, when only this computer has that.
+    fn draft_here(&self) -> Option<DraftId> {
+        match &self.source {
+            Source::Message(ResultRow::Stored(found)) => found.message.draft_here(),
             _ => None,
         }
     }
@@ -126,6 +136,10 @@ pub(crate) enum Effect {
     Send(SearchCommand),
     /// The reading pane shows this, in place of what the list has selected.
     Read(Selection),
+    /// This result is chosen: commands are about it, whether it is read yet or not.
+    Act(MessageId, Box<SelectionFacts>),
+    /// The menu of the chosen row, which is what commands are about now.
+    Menu(usize),
     /// The reading pane shows again what the list has selected.
     GiveBack,
     /// A row comes on screen; `None`: another search, from its top.
@@ -205,6 +219,12 @@ pub(crate) struct SearchView {
     first_of: Option<SearchId>,
     /// The message that is read.
     reading: Option<MessageId>,
+    /// The chosen draft that only this computer has.
+    draft: Option<MessageId>,
+    /// The message commands are about since a row was chosen; it may not be read yet, or never.
+    acted: Option<MessageId>,
+    /// The chosen result whose menu was asked for, while its message is still on its way.
+    menu_for: Option<ResultKey>,
     choices: Vec<Choice>,
     choices_of: Option<SearchFilter>,
     recents: Vec<String>,
@@ -239,6 +259,9 @@ impl SearchView {
             chosen: None,
             choosing: false,
             reading: None,
+            draft: None,
+            acted: None,
+            menu_for: None,
             choices: Vec::new(),
             choices_of: None,
             recents: Vec::new(),
@@ -357,6 +380,21 @@ impl SearchView {
         self.chosen = None;
         self.choosing = false;
         self.reading = None;
+        self.draft = None;
+        self.acted = None;
+        self.menu_for = None;
+    }
+
+    /// No message is chosen any more. When nothing shows what was, commands must not be about it either.
+    fn let_go(&mut self) {
+        self.chosen = None;
+        self.draft = None;
+        self.menu_for = None;
+        let acted = self.acted.take();
+        if acted.is_some() && acted != self.reading {
+            self.reading = None;
+            self.effects.push(Effect::Read(Selection::default()));
+        }
     }
 
     pub(crate) fn search_server(&mut self) {
@@ -396,6 +434,7 @@ impl SearchView {
                 result,
                 problem,
             } if self.is_current(*search) && self.chosen.as_ref() == Some(result) => {
+                self.menu_for = None;
                 let text = self.not_opened(result, problem.reason);
                 self.effects.push(Effect::Tell(Notice {
                     text,
@@ -499,7 +538,7 @@ impl SearchView {
             // The message that is read stays until another is chosen.
             self.choosing = self.first_of.take().is_some() && total(results) > 0;
             self.current = self.choosing.then_some(0);
-            self.chosen = None;
+            self.let_go();
             self.effects.push(Effect::Reveal(None));
         } else {
             if let Some(open) = &mut self.open {
@@ -606,13 +645,33 @@ impl SearchView {
         self.rows.take_signals();
         self.held = (0, 0);
         self.current = None;
-        self.chosen = None;
+        self.let_go();
         self.choosing = false;
         self.announce();
     }
 
-    /// Follows the chosen row to where it is now.
+    /// Follows the chosen row to where it is now, and what it is.
     fn follow(&mut self) {
+        self.follow_row();
+        let Some(draft) = self.draft else { return };
+        let row = self.current.map(|current| self.rows.rows().get(current));
+        match row {
+            // It is scrolled far away.
+            Some(None) => {}
+            Some(Some(row)) if row.id == Id::Message(ResultKey::Stored(draft)) => {
+                if row.draft_here().is_some() {
+                    self.act_on_chosen();
+                } else {
+                    // The server has it now: it is read like any other.
+                    self.draft = None;
+                    self.choosing = true;
+                }
+            }
+            _ => self.let_go(),
+        }
+    }
+
+    fn follow_row(&mut self) {
         let signals = self.rows.take_signals();
         let Some(mut at) = self.current else { return };
         for signal in signals {
@@ -825,14 +884,63 @@ impl SearchView {
             return;
         }
         self.first_of = (self.running && self.shown().is_none()).then(|| self.id());
+        self.menu_for = None;
         let same = self.current == Some(row);
         self.current = Some(row);
         if same && self.chosen.is_some() {
+            if self.draft.is_some() {
+                // It may have been thrown away and brought back since.
+                self.act_on_chosen();
+            }
             return;
         }
         self.chosen = None;
         self.choosing = true;
         self.open_when_known();
+    }
+
+    /// The menu of a message: it is chosen, and the menu comes when commands are about it. A message that only
+    /// the server has is fetched first.
+    pub(crate) fn open_menu(&mut self, row: usize) {
+        let is_message = |item: &Item| !item.person();
+        if !self.rows.rows().get(row).is_some_and(is_message) {
+            return;
+        }
+        self.select(row);
+        let is_ready = match &self.chosen {
+            Some(ResultKey::Stored(_)) => true,
+            Some(ResultKey::OnServer { .. }) => self.reading.is_some(),
+            None => false,
+        };
+        if is_ready {
+            self.effects.push(Effect::Menu(row));
+        } else {
+            self.menu_for.clone_from(&self.chosen);
+        }
+    }
+
+    /// Commands are about the chosen row.
+    fn act_on_chosen(&mut self) {
+        let row = self.current.and_then(|row| self.rows.rows().get(row));
+        let Some(item) = row else { return };
+        let Source::Message(ResultRow::Stored(found)) = &item.source else {
+            return;
+        };
+        let message = &found.message;
+        let known = facts_of(std::iter::once(RowFacts {
+            message,
+            count: 1,
+            unread: u32::from(!message.read),
+            flagged: item.shown.flagged,
+        }));
+        let id = message.id;
+        self.acted = Some(id);
+        self.effects.push(Effect::Act(id, Box::new(known)));
+    }
+
+    /// The draft of a result that only this computer has.
+    pub(crate) fn draft_here_at(&self, row: usize) -> Option<DraftId> {
+        self.rows.rows().get(row)?.draft_here()
     }
 
     /// The next result, or the one before.
@@ -860,12 +968,29 @@ impl SearchView {
         let Id::Message(key) = row.id.clone() else {
             // Somebody: what is read stays.
             self.choosing = false;
+            self.let_go();
             return;
         };
         self.choosing = false;
+        let is_here = row.draft_here().is_some();
+        self.draft = match &key {
+            ResultKey::Stored(id) if is_here => Some(*id),
+            _ => None,
+        };
+        if is_here {
+            // There is nothing of it to read: it is only written on, or thrown away.
+            self.reading = None;
+            self.chosen = Some(key);
+            self.effects.push(Effect::Read(Selection::default()));
+            self.act_on_chosen();
+            return;
+        }
+        // A key pressed right after is about this one, not about what is still read.
+        self.act_on_chosen();
         if matches!(key, ResultKey::OnServer { .. }) {
             // It takes a moment. What was read before must not look like the chosen one meanwhile.
             self.reading = None;
+            self.acted = None;
             self.effects.push(Effect::Read(Selection::default()));
         }
         self.chosen = Some(key.clone());
@@ -892,6 +1017,11 @@ impl SearchView {
             target: Some(ReadingTarget::Message(message)),
             ahead,
         }));
+        if self.menu_for.take().is_some()
+            && let Some(row) = self.current
+        {
+            self.effects.push(Effect::Menu(row));
+        }
     }
 
     fn not_opened(&self, result: &ResultKey, reason: ProblemReason) -> String {

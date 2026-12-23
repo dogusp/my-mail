@@ -210,6 +210,7 @@ impl qobject::Toasts {
         self.as_mut().refresh();
         match offer {
             Some(Offer::Send(command)) => send(command),
+            Some(Offer::SendAll(commands)) => commands.into_iter().for_each(send),
             Some(Offer::Copy(text)) => copy_to_clipboard(&QString::from(&text)),
             Some(Offer::OpenDrafts(drafts, at)) => {
                 super::compose::run(|desk| desk.open_again(drafts, at));

@@ -4,13 +4,9 @@ use my_mail_core::{AppPage, Licence, REPOSITORY, VERSION};
 
 use super::reading_view::{Notice, Offer};
 
-/// "Version 1.0.0 · Flatpak from Flathub": that is where the only package comes from.
+/// "Version 1.0.0 · Flatpak": how this copy was installed, as far as it is known, else the version alone.
 pub(crate) fn version(flatpak: bool) -> String {
-    let package = if flatpak {
-        " · Flatpak from Flathub"
-    } else {
-        ""
-    };
+    let package = if flatpak { " · Flatpak" } else { "" };
     format!("Version {VERSION}{package}")
 }
 
@@ -72,10 +68,7 @@ mod tests {
     #[test]
     fn the_version_says_where_it_came_from() {
         assert_eq!(version(false), format!("Version {VERSION}"));
-        assert_eq!(
-            version(true),
-            format!("Version {VERSION} · Flatpak from Flathub")
-        );
+        assert_eq!(version(true), format!("Version {VERSION} · Flatpak"));
     }
 
     #[test]

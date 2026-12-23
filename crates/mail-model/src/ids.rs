@@ -98,6 +98,9 @@ macro_rules! opaque_id {
     };
 }
 
+/// How the ids of [`ServerId::of_draft`] begin.
+const OF_DRAFT: &str = "my-mail:draft:";
+
 opaque_id! {
     /// The id a server gives a folder or a message, unique in its mailbox.
     ServerId
@@ -108,6 +111,20 @@ impl ServerId {
     pub(crate) fn from_checked(id: String) -> Self {
         debug_assert!(check_opaque(&id, MAX_SERVER_ID_LEN).is_ok());
         Self(id)
+    }
+
+    /// The id of the message that stands for `draft` in Drafts while only this computer has it. No
+    /// server gives out one like it.
+    #[must_use]
+    pub fn of_draft(draft: DraftId) -> Self {
+        Self::from_checked(format!("{OF_DRAFT}{}", draft.raw()))
+    }
+
+    /// The draft this id stands for, when it is one of [`Self::of_draft`].
+    #[must_use]
+    pub fn as_draft(&self) -> Option<DraftId> {
+        let raw = self.0.strip_prefix(OF_DRAFT)?.parse().ok()?;
+        DraftId::from_raw(raw)
     }
 }
 
@@ -233,6 +250,27 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn the_id_of_a_draft_here_leads_back_to_it() {
+        let draft = DraftId::from_raw(42).unwrap();
+        let id = ServerId::of_draft(draft);
+        assert_eq!(id.as_str(), "my-mail:draft:42");
+        assert_eq!(id.as_draft(), Some(draft));
+        for other in [
+            "AAMkAD=",
+            "my-mail:draft:",
+            "my-mail:draft:0",
+            "my-mail:draft:x",
+            "my-mail:new:4",
+        ] {
+            assert_eq!(
+                other.parse::<ServerId>().unwrap().as_draft(),
+                None,
+                "{other}"
+            );
+        }
+    }
 
     #[test]
     fn graph_ids_are_accepted_as_written() {

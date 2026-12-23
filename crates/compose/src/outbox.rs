@@ -132,6 +132,9 @@ pub enum FailureReason {
     /// It was thrown away on another device. Only the user can say that it goes all the same.
     #[error("it was deleted on another device")]
     DeletedElsewhere,
+    /// What is there to be sent is not what the user agreed to. That is a fault of ours, and nothing goes.
+    #[error("it is not what the user agreed to send")]
+    NotAsAgreed,
 }
 
 /// Where a message is on its way.

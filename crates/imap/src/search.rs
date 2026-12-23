@@ -1,0 +1,402 @@
+//! Searching on the server, and finding one message by its `Message-ID`.
+
+use my_mail_model::Day;
+
+use crate::capability::Feature;
+use crate::command::Command;
+use crate::connection::{Connection, FolderRef, Incoming, keep_nothing};
+use crate::error::ImapError;
+use crate::response::{Keyword, Untagged, write_day};
+use crate::scan::{MAX_SET, Until};
+use crate::uids::{Uid, UidSet};
+
+/// The most conditions of one search.
+const MOST_TERMS: usize = 100;
+/// The most messages whose headers are compared when one is looked for.
+const MOST_CANDIDATES: u64 = 500;
+
+/// One condition of a search. Texts match without regard to case, anywhere in the field; how whole
+/// words are treated is the server's business.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Term {
+    /// The text is anywhere in the message.
+    Anywhere(String),
+    /// The text is in the body.
+    Body(String),
+    /// The text is in the subject.
+    Subject(String),
+    /// The text is in the sender's name or address.
+    From(String),
+    /// The text is in a recipient's name or address.
+    To(String),
+    /// The text is in a name or an address of a copy.
+    Cc(String),
+    /// Arrived on this day or later, by the server's clock.
+    Since(Day),
+    /// Arrived before this day.
+    Before(Day),
+    /// Read, or not.
+    Seen(bool),
+    /// Flagged, or not.
+    Flagged(bool),
+    /// Answered, or not.
+    Answered(bool),
+    /// Has the keyword.
+    Keyword(Keyword),
+    /// Larger than so many bytes.
+    Larger(u32),
+    /// One of these messages.
+    Uids(UidSet),
+    /// Gmail's own search language (`has:attachment`), on Gmail only.
+    Gmail(String),
+}
+
+/// `Debug` shows which kind of condition it is, never what is looked for.
+impl std::fmt::Debug for Term {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Anywhere(_) => "Anywhere",
+            Self::Body(_) => "Body",
+            Self::Subject(_) => "Subject",
+            Self::From(_) => "From",
+            Self::To(_) => "To",
+            Self::Cc(_) => "Cc",
+            Self::Since(_) => "Since",
+            Self::Before(_) => "Before",
+            Self::Seen(_) => "Seen",
+            Self::Flagged(_) => "Flagged",
+            Self::Answered(_) => "Answered",
+            Self::Keyword(_) => "Keyword",
+            Self::Larger(_) => "Larger",
+            Self::Uids(_) => "Uids",
+            Self::Gmail(_) => "Gmail",
+        })
+    }
+}
+
+/// A condition, or several of which one is enough.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    /// This has to be so.
+    Is(Term),
+    /// This must not be so.
+    Not(Term),
+    /// One of these is enough. An empty list matches nothing and is refused.
+    AnyOf(Vec<Term>),
+}
+
+/// What to look for: every condition has to hold. Without any, every message matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Query {
+    /// The conditions.
+    pub conditions: Vec<Condition>,
+    /// Only the newest so many, if there are more. For the whole folder at most as many as the server
+    /// can list in one line.
+    pub newest: Option<u32>,
+}
+
+impl Term {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Anywhere(text)
+            | Self::Body(text)
+            | Self::Subject(text)
+            | Self::From(text)
+            | Self::To(text)
+            | Self::Cc(text)
+            | Self::Gmail(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn write(&self, command: Command) -> Result<Command, ImapError> {
+        let either = |yes: bool, is: &'static str, not: &'static str| if yes { is } else { not };
+        let day = |day: Day| write_day(day).ok_or(ImapError::InvalidInput("not a usable day"));
+        let key = match self {
+            Self::Anywhere(_) => "TEXT",
+            Self::Body(_) => "BODY",
+            Self::Subject(_) => "SUBJECT",
+            Self::From(_) => "FROM",
+            Self::To(_) => "TO",
+            Self::Cc(_) => "CC",
+            Self::Gmail(_) => "X-GM-RAW",
+            Self::Since(date) => return Ok(command.word("SINCE").word(day(*date)?)),
+            Self::Before(date) => return Ok(command.word("BEFORE").word(day(*date)?)),
+            Self::Seen(yes) => return Ok(command.word(either(*yes, "SEEN", "UNSEEN"))),
+            Self::Flagged(yes) => return Ok(command.word(either(*yes, "FLAGGED", "UNFLAGGED"))),
+            Self::Answered(yes) => {
+                return Ok(command.word(either(*yes, "ANSWERED", "UNANSWERED")));
+            }
+            Self::Keyword(keyword) => return Ok(command.word("KEYWORD").word(keyword.as_str())),
+            Self::Larger(size) => return Ok(command.word("LARGER").word(size.to_string())),
+            Self::Uids(uids) if uids.is_empty() => {
+                return Err(ImapError::InvalidInput("a search in no messages"));
+            }
+            Self::Uids(uids) => return Ok(command.word("UID").uids(uids)),
+        };
+        let text = self.text().unwrap_or_default();
+        if text.is_empty() {
+            return Err(ImapError::InvalidInput("a search for nothing"));
+        }
+        Ok(command.word(key).string(text.as_bytes())?)
+    }
+}
+
+impl Query {
+    fn terms(&self) -> impl Iterator<Item = &Term> {
+        self.conditions
+            .iter()
+            .flat_map(|condition| match condition {
+                Condition::Is(term) | Condition::Not(term) => std::slice::from_ref(term),
+                Condition::AnyOf(terms) => terms.as_slice(),
+            })
+    }
+
+    fn write(&self, mut command: Command) -> Result<Command, ImapError> {
+        if self.conditions.is_empty() {
+            return Ok(command.word("ALL"));
+        }
+        for condition in &self.conditions {
+            command = match condition {
+                Condition::Is(term) => term.write(command)?,
+                Condition::Not(term) => term.write(command.word("NOT"))?,
+                Condition::AnyOf(terms) => {
+                    let (last, others) = terms
+                        .split_last()
+                        .ok_or(ImapError::InvalidInput("a choice of nothing"))?;
+                    for term in others {
+                        command = term.write(command.word("OR"))?;
+                    }
+                    last.write(command)?
+                }
+            };
+        }
+        Ok(command)
+    }
+}
+
+impl Connection {
+    /// Searches the folder on the server.
+    ///
+    /// # Errors
+    ///
+    /// [`ImapError::InvalidInput`] for a search that cannot be asked, [`ImapError::Unsupported`] for
+    /// Gmail's language elsewhere, [`ImapError::Refused`] when the server cannot search for such
+    /// text (`BADCHARSET`), [`ImapError::Renumbered`], or the connection's own errors.
+    pub async fn search(
+        &mut self,
+        folder: FolderRef<'_>,
+        query: &Query,
+    ) -> Result<UidSet, ImapError> {
+        if query.terms().count() > MOST_TERMS {
+            return Err(ImapError::InvalidInput("a search with too many conditions"));
+        }
+        if !self.can(Feature::Gmail) && query.terms().any(|term| matches!(term, Term::Gmail(_))) {
+            return Err(ImapError::Unsupported(Feature::Gmail));
+        }
+        self.at(folder).await?;
+        let mut command = self.command("UID SEARCH");
+        match query.newest {
+            Some(count) if self.can(Feature::Partial) => {
+                command = command.word(format!("RETURN (PARTIAL -1:-{})", count.max(1)));
+            }
+            _ if self.can(Feature::ESearch) => command = command.word("RETURN (ALL)"),
+            _ => {}
+        }
+        let ascii = query.terms().filter_map(Term::text).all(str::is_ascii);
+        // Where everything is UTF-8 already, naming it is an error (RFC 9755).
+        if !ascii && !self.utf8() {
+            command = command.word("CHARSET UTF-8");
+        }
+        let command = query.write(command)?;
+        let until = Until {
+            enough: query.newest.map(u64::from),
+            ..Until::default()
+        };
+        let listing = self.found_by(command, until).await?;
+        if !listing.whole {
+            return Err(ImapError::Incomplete);
+        }
+        let found = listing.uids;
+        Ok(match query.newest {
+            Some(count) => found.split_newest(u64::from(count)).0,
+            None => found,
+        })
+    }
+
+    /// Finds the messages in the folder with exactly this `Message-ID` (with its angle brackets).
+    ///
+    /// A server's search finds parts of a header too, and its index can be behind, so the headers of
+    /// what it finds, and of every message from `since` on, are compared here. Pass the
+    /// [`crate::OpenFolder::uid_next`] noted before a message was moved or added.
+    ///
+    /// Finding nothing does not prove that the message is not there, unless `since` was given.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::search`], and [`ImapError::Incomplete`] when the server did not show every
+    /// message from `since` on.
+    pub async fn find_message(
+        &mut self,
+        folder: FolderRef<'_>,
+        message_id: &str,
+        since: Option<Uid>,
+    ) -> Result<UidSet, ImapError> {
+        if message_id.is_empty() || !message_id.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ImapError::InvalidInput("not a usable message id"));
+        }
+        self.at(folder).await?;
+        // Whatever arrived while this connection was looking elsewhere is seen after this.
+        self.keep_alive().await?;
+        self.at(folder).await?;
+        let mut command = self.command("UID SEARCH");
+        if self.can(Feature::ESearch) {
+            command = command.word("RETURN (ALL)");
+        }
+        let command = command
+            .word("HEADER Message-ID")
+            .string(message_id.as_bytes())?;
+        let hits = self.found_by(command, Until::default()).await?.uids;
+        let (mut candidates, _) = hits.split_newest(MOST_CANDIDATES);
+        let mut must_be_read = UidSet::new();
+        if let Some(since) = since
+            && self.open.as_ref().is_some_and(|open| open.exists > 0)
+        {
+            let (listing, _) = self.uids_from(since).await?;
+            if !(listing.said && listing.whole) {
+                return Err(ImapError::Incomplete);
+            }
+            must_be_read = listing.uids;
+            candidates = candidates.union(&must_be_read);
+        }
+        let mut read = Vec::new();
+        let mut found = Vec::new();
+        for portion in candidates.portions(self.batch(), MAX_SET) {
+            let command = self
+                .command("UID FETCH")
+                .uids(&portion)
+                .word("(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+                .expecting(2_000, 64 * 1024);
+            self.ask(command, &mut |incoming| match incoming {
+                Incoming::Data(Untagged::Fetch(message)) => {
+                    let header = message
+                        .contents
+                        .iter()
+                        .find(|content| content.section.starts_with("HEADER.FIELDS"))
+                        .and_then(|content| content.bytes.as_deref());
+                    match (message.uid, header) {
+                        (Some(uid), Some(header)) if portion.contains(uid) => {
+                            read.push(uid);
+                            if is_message_id(header, message_id) {
+                                found.push(uid);
+                            }
+                            None
+                        }
+                        _ => Some(Untagged::Fetch(message)),
+                    }
+                }
+                other => keep_nothing(other),
+            })
+            .await?;
+        }
+        // "Not there" is only said when every message it could be was looked at.
+        let unread = must_be_read.difference(&read.into_iter().collect());
+        if found.is_empty()
+            && !unread.is_empty()
+            && self
+                .present(&unread)
+                .await?
+                .is_none_or(|there| !there.is_empty())
+        {
+            return Err(ImapError::Incomplete);
+        }
+        Ok(found.into_iter().collect())
+    }
+}
+
+/// Whether a raw `Message-ID` header has exactly this value. It may be folded over lines.
+fn is_message_id(header: &[u8], wanted: &str) -> bool {
+    let Some(colon) = header.iter().position(|b| *b == b':') else {
+        return false;
+    };
+    let (name, value) = header.split_at(colon);
+    name.trim_ascii().eq_ignore_ascii_case(b"message-id")
+        && value[1..].trim_ascii() == wanted.as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::Step;
+
+    fn written(query: &Query) -> Result<String, ImapError> {
+        let command = query.write(Command::new("UID SEARCH", true))?;
+        let steps = command.into_steps("A1", true);
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            Step::Send(bytes) => Ok(String::from_utf8(bytes.to_vec())
+                .unwrap()
+                .trim_end()
+                .to_owned()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn queries_are_written() {
+        assert_eq!(written(&Query::default()).unwrap(), "A1 UID SEARCH ALL");
+        let day = Day::new(2026, 3, 9).unwrap();
+        let query = Query {
+            conditions: vec![
+                Condition::Is(Term::From("Zoë \"Z\"".to_owned())),
+                Condition::Not(Term::Seen(true)),
+                Condition::AnyOf(vec![
+                    Term::Subject("a".to_owned()),
+                    Term::Body("b".to_owned()),
+                    Term::Flagged(false),
+                ]),
+                Condition::Is(Term::Since(day)),
+                Condition::Is(Term::Before(day)),
+                Condition::Is(Term::Keyword(Keyword::junk())),
+                Condition::Is(Term::Larger(5)),
+                Condition::Is(Term::Answered(true)),
+                Condition::Is(Term::Uids(UidSet::from(Uid::new(4).unwrap()))),
+            ],
+            newest: None,
+        };
+        assert_eq!(
+            written(&query).unwrap(),
+            "A1 UID SEARCH FROM \"Zoë \\\"Z\\\"\" NOT SEEN OR SUBJECT \"a\" OR BODY \"b\" UNFLAGGED \
+             SINCE 9-Mar-2026 BEFORE 9-Mar-2026 KEYWORD $Junk LARGER 5 ANSWERED UID 4"
+        );
+        assert!(!format!("{query:?}").contains("Zoë"));
+    }
+
+    #[test]
+    fn queries_that_ask_nothing_are_refused() {
+        for condition in [
+            Condition::Is(Term::Cc(String::new())),
+            Condition::AnyOf(Vec::new()),
+            Condition::Is(Term::Uids(UidSet::new())),
+            Condition::Is(Term::To("a\r\nA2 LOGOUT".to_owned())),
+        ] {
+            let query = Query {
+                conditions: vec![condition],
+                newest: None,
+            };
+            assert!(matches!(written(&query), Err(ImapError::InvalidInput(_))));
+        }
+    }
+
+    #[test]
+    fn message_ids_are_compared_exactly() {
+        let is = |header: &str| is_message_id(header.as_bytes(), "<a@b>");
+        assert!(is("Message-ID: <a@b>\r\n\r\n"));
+        assert!(is("message-id:\r\n <a@b>\r\n\r\n"));
+        assert!(!is("Message-ID: <xa@b>\r\n\r\n"));
+        assert!(!is("Message-ID: <A@b>\r\n"));
+        assert!(!is("\r\n"));
+        assert!(!is("References: <a@b>\r\n"));
+    }
+}

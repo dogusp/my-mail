@@ -1,0 +1,38 @@
+# Fuzz target for my-mail-cms-envelope (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the nightly
+# toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run envelope -- -max_total_time=120 -max_len=3000
+#
+# (run from crates/cms-envelope; see the `testing` skill)
+
+[package]
+name = "my-mail-cms-envelope-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-cms-envelope = { path = ".." }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_store"
+path = "fuzz_targets/key_store.rs"
+test = false
+doc = false
+bench = false

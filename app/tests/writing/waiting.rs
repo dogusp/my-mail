@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::desk::{App, Desk, keysym};
-use super::{back_tab, end, go_back, holds, key, sends, server, settle, start, write};
+use super::{
+    back_tab, end, go_back, go_to_new_window, holds, key, sends, server, settle, start,
+    start_aloud, write,
+};
 
 const SEND: [u32; 2] = [keysym::CONTROL, keysym::RETURN];
 
@@ -189,5 +192,35 @@ fn a_draft_whose_window_was_not_noted_before_a_crash_is_in_drafts() {
             .iter()
             .any(|line| line.contains("writing windows shown"))
     );
+    end(app);
+}
+
+/// The copy ends with the draft that is thrown away. Undo brings back what was written, and the file says that it
+/// has to be attached again.
+#[test]
+fn a_draft_discarded_while_a_file_is_copied_comes_back_without_it() {
+    let Some((desk, eyes, mut app)) = start_aloud() else {
+        return;
+    };
+    let slow = write_with_slow_file(&desk, &mut app);
+    app.press(&[keysym::CONTROL, keysym::SHIFT, key(b'd')]);
+    app.expect("writing windows shown windows=0");
+    go_back(&mut app);
+    eyes.hears("announced: Draft discarded");
+    app.expected_warnings
+        .push("a file of a draft is not uploaded");
+    app.press(&[keysym::CONTROL, keysym::Z]);
+    app.expect_each(&[
+        "writing windows shown windows=1",
+        "draft files shown states=[\"failed\"]",
+    ]);
+    go_to_new_window(&mut app);
+    eyes.hears("announced: photos.zip: This wasn't copied completely. Attach it again.");
+    drop(slow);
+    holds(&desk, "f-drafts", "plan", "hello");
+    // It does not go without the file unasked.
+    app.press(&SEND);
+    app.expect("sending stopped");
+    assert_eq!(sends(&desk), 0);
     end(app);
 }

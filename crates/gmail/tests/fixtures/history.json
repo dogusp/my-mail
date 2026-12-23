@@ -1,0 +1,70 @@
+{
+  "history": [
+    {
+      "id": "987654320100",
+      "messages": [
+        {
+          "id": "19b4000000000009",
+          "threadId": "19b4000000000001"
+        }
+      ],
+      "messagesAdded": [
+        {
+          "message": {
+            "id": "19b4000000000009",
+            "threadId": "19b4000000000001",
+            "labelIds": [
+              "UNREAD",
+              "CATEGORY_PERSONAL",
+              "INBOX"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "987654320155",
+      "messages": [
+        {
+          "id": "19b4000000000001",
+          "threadId": "19b4000000000001"
+        }
+      ],
+      "labelsRemoved": [
+        {
+          "message": {
+            "id": "19b4000000000001",
+            "threadId": "19b4000000000001",
+            "labelIds": [
+              "CATEGORY_PERSONAL"
+            ]
+          },
+          "labelIds": [
+            "INBOX"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "987654320160",
+      "messages": [
+        {
+          "id": "19b4000000000002",
+          "threadId": "19b4000000000002"
+        }
+      ],
+      "messagesDeleted": [
+        {
+          "message": {
+            "id": "19b4000000000002",
+            "threadId": "19b4000000000002",
+            "labelIds": [
+              "TRASH"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "historyId": "987654320200"
+}

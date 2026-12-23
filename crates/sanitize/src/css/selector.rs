@@ -5,6 +5,7 @@
 use cssparser::{Parser, Token, parse_nth};
 
 use super::nested;
+use super::sight;
 use super::tables::{INTERACTIVE, NTH_FUNCTIONS, PSEUDO_CLASSES, has};
 use super::write::{write_ident, write_string};
 use crate::names::{BODY_ELEMENT, is_reserved};
@@ -17,6 +18,8 @@ pub(super) struct Selector {
     pub(super) interactive: bool,
     /// Whether it is about one element alone, by its name, classes and ids.
     pub(super) simple: bool,
+    /// The same as names, classes and ids; `None` when there is more to it.
+    pub(super) path: Option<sight::Path>,
 }
 
 /// Reads a list of selectors and returns those that are kept. (A browser would drop the whole rule
@@ -36,6 +39,10 @@ struct Compound {
     element: Option<String>,
     /// The classes, ids and so on, written.
     rest: String,
+    /// The classes and ids as they are.
+    names: sight::Compound,
+    /// There is more in it than names, classes and ids.
+    more: bool,
 }
 
 impl Compound {
@@ -89,12 +96,38 @@ fn selector(input: &mut Parser<'_>) -> Option<Selector> {
         return None;
     }
     compounds.push((combinator, current));
+    let path = path(&compounds);
     let simple = compounds.len() == 1;
     write(compounds).map(|css| Selector {
         simple: simple && !css.contains([':', '[']),
         css,
         interactive,
+        path,
     })
+}
+
+fn path(compounds: &[(char, Compound)]) -> Option<sight::Path> {
+    compounds
+        .iter()
+        // `html .x` is `.x`.
+        .skip(usize::from(compounds.len() > 1 && compounds[0].1.root))
+        .map(|(combinator, one)| {
+            let directly = match combinator {
+                ' ' => false,
+                '>' => true,
+                _ => return None,
+            };
+            let element = if one.body || one.root {
+                Some(BODY_ELEMENT.to_owned())
+            } else {
+                one.element.clone().filter(|name| name != "*")
+            };
+            (!one.more).then(|| {
+                let names = one.names.clone();
+                (directly, sight::Compound { element, ..names })
+            })
+        })
+        .collect()
 }
 
 /// Writes the compounds, with `html` and `body` in their places.
@@ -153,6 +186,7 @@ fn simple(
         }
         Token::Delim('*') if compound.is_empty() => compound.element = Some("*".to_owned()),
         Token::IDHash(id) if !is_reserved(id) => {
+            compound.names.ids.push(id.to_string());
             compound.rest.push('#');
             write_ident(id, &mut compound.rest);
         }
@@ -163,14 +197,19 @@ fn simple(
             if is_reserved(class) {
                 return None;
             }
+            compound.names.classes.push(class.to_string());
             compound.rest.push('.');
             write_ident(class, &mut compound.rest);
         }
         Token::SquareBracketBlock => {
+            compound.more = true;
             let written = nested(input, attribute)?;
             compound.rest.push_str(&written);
         }
-        Token::Colon => pseudo_class(input, compound, interactive, negation)?,
+        Token::Colon => {
+            pseudo_class(input, compound, interactive, negation)?;
+            compound.more |= !compound.root;
+        }
         _ => return None,
     }
     Some(())

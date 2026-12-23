@@ -1561,7 +1561,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 .cloned()
                 .unwrap_or(AnswerProgress::None),
         };
-        let pending = on_its_way.map(|answer| answer.pending.answer);
+        let pending = on_its_way.map(|answer| &answer.pending);
         let invitation = card
             .meeting
             .card(progress, pending, card.availability.clone());
@@ -1590,16 +1590,23 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             self.tell_card(message);
             return;
         };
-        // An acceptance of a time that is not the meeting's would accept nothing.
-        let propose = propose
-            .filter(|_| card.meeting.takes_proposals() && answer != InvitationAnswer::Accepted)
-            .filter(|(start, end)| start < end);
+        // An acceptance of a time that is not the meeting's would accept nothing. What cannot be
+        // proposed is not left out: the answer alone is not what the user gave.
+        let refused = propose.is_some_and(|(start, end)| {
+            !card.meeting.takes_proposals() || answer == InvitationAnswer::Accepted || start >= end
+        });
         let before = card.meeting.answer();
         let at = |pending: &PendingAnswer| pending.account == account && pending.event == event;
         if self.answering.iter().any(|answer| {
             at(&answer.pending) && (answer.sending || answer.pending.asked_at.is_some())
         }) {
             // One is on the wire: two at a time could arrive in either order.
+            self.tell_card(message);
+            return;
+        }
+        if refused {
+            let problem = Problem::no_proposals();
+            self.ended.insert(message, AnswerProgress::Failed(problem));
             self.tell_card(message);
             return;
         }
@@ -1677,6 +1684,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             // A clock that was set back does not hold it for longer than it was to wait.
             let wait = pending.due_at.unix_millis().saturating_sub(now);
             let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0));
+            let message = pending.message;
             self.answering.push(Answering {
                 pending,
                 sending: false,
@@ -1684,6 +1692,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 tries: 0,
                 held_by: None,
             });
+            // The interface hears of it now, to say it if this fails.
+            self.card(message).await;
+            self.tell_card(message);
         }
     }
 
@@ -1731,9 +1742,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let Some(at) = self.answering.iter().position(of) else {
             return;
         };
-        let (message, answer) = {
+        let (message, answer, propose) = {
             let pending = &self.answering[at].pending;
-            (pending.message, pending.answer)
+            (pending.message, pending.answer, pending.propose)
         };
         if let Outcome::Later(problem) = outcome {
             self.held(at, &problem).await;
@@ -1748,7 +1759,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         match outcome {
             Outcome::Sent => {
                 if let Some(card) = self.card(message).await {
-                    card.meeting.answered(answer);
+                    card.meeting.answered(answer, propose);
                 }
                 self.keep_card(message).await;
                 self.emit(ReadingEvent::AnswerSent { message, answer });
@@ -1773,6 +1784,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 }
             }
         }
+        // Also when its message is not shown any more: somebody has to be told that it failed.
+        self.card(message).await;
         self.tell_card(message);
     }
 

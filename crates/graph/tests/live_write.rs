@@ -26,10 +26,11 @@ use std::time::{Duration, Instant};
 use live_support::{Live, PREFIX, Raw, client, live, session, unique};
 use my_mail_auth::LiveTestSlot;
 use my_mail_graph::{
-    ActionOutcome, AnswerKind, AttachmentUpload, AutomaticReplies, BodyContent, CategoryColor,
-    Draft, DraftKey, Erased, ErrorKind, FlagChange, FolderId, GraphClient, Importance, Inference,
-    Mailbox, MessageAction, MessageId, MessageRecord, NewAttachment, OutsideAudience, ReplyPeriod,
-    SEND_PATIENCE, SendState, WallTime, WellKnownFolder,
+    ActionOutcome, AnswerKind, AttachmentUpload, AutomaticReplies, AutomaticRepliesChange,
+    BodyContent, CategoryColor, Draft, DraftKey, Erased, ErrorKind, FlagChange, FolderId,
+    GraphClient, Importance, Inference, Mailbox, MessageAction, MessageId, MessageRecord,
+    NewAttachment, OutsideAudience, ReplyPeriod, SEND_PATIENCE, SendState, WallTime,
+    WellKnownFolder,
 };
 use my_mail_model::Timestamp;
 use serde_json::json;
@@ -396,13 +397,13 @@ async fn writing(slot: LiveTestSlot) {
     assert_eq!(graph.attachments(&id).await.unwrap().len(), 3, "{slot}");
 
     assert_eq!(graph.send_state(&id).await.unwrap(), SendState::StillDraft);
-    graph.send_draft(&id).await.unwrap();
+    graph.send_draft(&id, soon()).await.unwrap();
     assert_eq!(
         graph.settle_send(&id, SEND_PATIENCE).await.unwrap(),
         SendState::Sent,
         "{slot}: the sent message is found under the draft's id"
     );
-    let again = graph.send_draft(&id).await;
+    let again = graph.send_draft(&id, soon()).await;
     assert!(again.is_err(), "{slot}: a sent message was sent again");
 
     answers(slot, &raw, &graph, &subject).await;
@@ -492,8 +493,32 @@ async fn settings(slot: LiveTestSlot) {
         inside_reply: "<p>my-mail live test</p>".into(),
         outside_reply: String::new(),
     };
-    let set = graph.set_automatic_replies(&wanted).await;
+    let set = graph.change_automatic_replies(&wanted.clone().into()).await;
     let read = graph.automatic_replies().await;
+    // A part alone: the documentation says that the others stay, and shows all of them in the answer.
+    let later = ReplyPeriod::Between {
+        start: WallTime::new((2035, 2, 1), (9, 0, 0), "UTC").unwrap(),
+        end: WallTime::new((2035, 2, 2), (9, 0, 0), "UTC").unwrap(),
+    };
+    let parts = [
+        AutomaticRepliesChange {
+            period: Some(ReplyPeriod::Off),
+            ..AutomaticRepliesChange::default()
+        },
+        AutomaticRepliesChange {
+            period: Some(later),
+            ..AutomaticRepliesChange::default()
+        },
+        AutomaticRepliesChange {
+            outside_reply: Some("<p>my-mail live test, outside</p>".into()),
+            ..AutomaticRepliesChange::default()
+        },
+    ];
+    let mut after = Vec::new();
+    for part in parts {
+        let answer = graph.change_automatic_replies(&part).await;
+        after.push((part, answer, graph.automatic_replies().await));
+    }
     let mut back = before;
     back.as_object_mut()
         .unwrap()
@@ -507,6 +532,23 @@ async fn settings(slot: LiveTestSlot) {
     let read = read.unwrap();
     assert_eq!(read.period, wanted.period, "{slot}");
     assert!(read.inside_reply.contains("my-mail live test"), "{slot}");
+    let mut expected = read;
+    for (part, answer, stored) in after {
+        if let Some(period) = &part.period {
+            expected.period = period.clone();
+        }
+        let stored = stored.unwrap();
+        if part.outside_reply.is_some() {
+            assert!(stored.outside_reply.contains("outside"), "{slot}");
+            expected.outside_reply.clone_from(&stored.outside_reply);
+        }
+        assert_eq!(stored, expected, "{slot}: {part:?} changed something else");
+        assert_eq!(
+            answer.unwrap(),
+            stored,
+            "{slot}: {part:?} has all in its answer"
+        );
+    }
 }
 
 #[tokio::test]

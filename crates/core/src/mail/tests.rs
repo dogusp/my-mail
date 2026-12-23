@@ -30,6 +30,7 @@ use crate::{Event, Events};
 mod fake;
 
 mod acting;
+mod drafts;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 

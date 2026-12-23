@@ -1,0 +1,31 @@
+{
+  "connections": [
+    {
+      "resourceName": "people/c1000000000000000001",
+      "etag": "%EgcBAgMFCS43GgQBAgUH",
+      "metadata": {
+        "sources": [
+          { "type": "CONTACT", "id": "de0b6b3a7640001", "etag": "#made/up1=", "updateTime": "2026-12-01T09:00:00.123456Z" },
+          { "type": "PROFILE", "id": "100000000000000000002", "etag": "#made/up2=", "profileMetadata": { "objectType": "PERSON", "userTypes": ["GOOGLE_USER"] } }
+        ],
+        "objectType": "PERSON"
+      },
+      "names": [
+        { "metadata": { "primary": true, "source": { "type": "CONTACT", "id": "de0b6b3a7640001" }, "sourcePrimary": true }, "displayName": "Lena Fischer", "familyName": "Fischer", "givenName": "Lena", "displayNameLastFirst": "Fischer, Lena", "unstructuredName": "Lena Fischer" }
+      ],
+      "emailAddresses": [
+        { "metadata": { "primary": true, "source": { "type": "CONTACT", "id": "de0b6b3a7640001" }, "sourcePrimary": true }, "value": "lena.fischer@example.com", "type": "work", "formattedType": "Work" },
+        { "metadata": { "source": { "type": "CONTACT", "id": "de0b6b3a7640001" } }, "value": "lena@example.net", "type": "Boat", "formattedType": "Boat" }
+      ],
+      "birthdays": [{ "metadata": { "primary": true, "source": { "type": "CONTACT", "id": "de0b6b3a7640001" } }, "date": { "month": 2, "day": 29 }, "text": "02/29" }],
+      "memberships": [
+        { "metadata": { "source": { "type": "CONTACT", "id": "de0b6b3a7640001" } }, "contactGroupMembership": { "contactGroupId": "myContacts", "contactGroupResourceName": "contactGroups/myContacts" } },
+        { "metadata": { "source": { "type": "CONTACT", "id": "de0b6b3a7640001" } }, "contactGroupMembership": { "contactGroupId": "starred", "contactGroupResourceName": "contactGroups/starred" } }
+      ]
+    },
+    { "resourceName": "people/c1000000000000000003", "etag": "%EgcBAgMFCS43GgQBAgUI", "metadata": { "deleted": true, "objectType": "PERSON" } }
+  ],
+  "nextSyncToken": "made-up-sync-token",
+  "totalPeople": 1,
+  "totalItems": 1
+}

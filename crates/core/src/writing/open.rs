@@ -9,7 +9,7 @@ use my_mail_compose::{
     Original, OriginalBody, OwnAddresses, PictureSource, Quote, Recipient, Sender, SentAt,
     SignatureId,
 };
-use my_mail_graph::{BodyContent, GraphClient, GraphError, MessageBody, MessageRecord};
+use my_mail_graph::{BodyContent, DraftKey, GraphClient, GraphError, MessageBody, MessageRecord};
 use my_mail_model::{
     AccountId, ClaimedAddress, DisplayName, Mailbox as Person, SafeFileName, ServerId, Timestamp,
 };
@@ -95,6 +95,8 @@ pub(super) struct Opening {
 /// What was found to be opened.
 pub(super) enum Found {
     Ready(Box<Opening>),
+    /// It is this draft of ours, which the server made a moment ago and which does not know its message yet.
+    Ours(my_mail_model::DraftId),
     /// The server has a newer version than this computer: it takes the place of the draft that was
     /// compared with it, if nothing happened to that meanwhile.
     Newer {
@@ -448,9 +450,17 @@ pub(super) async fn message<M: Mailbox>(
     client: GraphClient<M>,
     server_id: ServerId,
     here: Option<my_mail_model::DraftId>,
+    unmade: Vec<(my_mail_model::DraftId, DraftKey)>,
     from: Sender,
     known: Known,
 ) -> Result<Option<Found>, Trouble> {
+    for (draft, key) in unmade {
+        if let Some(found) = client.find_draft(&key).await?
+            && found.message.id.as_str() == server_id.as_str()
+        {
+            return Ok(Some(Found::Ours(draft)));
+        }
+    }
     let row = match here {
         Some(draft) => store.draft(draft).await?,
         None => None,
@@ -546,13 +556,9 @@ async fn fetch<M: Mailbox>(
         return Ok(None);
     };
     // The files are asked for whatever the message says: Microsoft counts only some of them.
-    let answers = tokio::try_join!(
-        client.fetch_message(&id),
-        client.message_body(&id),
-        parts(client, &id)
-    );
+    let answers = tokio::try_join!(client.whole_message(&id), parts(client, &id));
     let (record, body, parts) = match answers {
-        Ok((Some(record), Some(body), parts)) => (record, body, parts),
+        Ok((Some((record, body)), parts)) => (record, body, parts),
         Ok(_) | Err(GraphError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error.into()),
     };

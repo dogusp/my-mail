@@ -1,0 +1,14 @@
+{
+  "error": {
+    "code": 429,
+    "message": "Too many requests: User-rate limit exceeded (Mail sending). Retry after 2099-01-01T00:00:00.000Z",
+    "errors": [
+      {
+        "message": "Too many requests: User-rate limit exceeded (Mail sending). Retry after 2099-01-01T00:00:00.000Z",
+        "domain": "usageLimits",
+        "reason": "rateLimitExceeded"
+      }
+    ],
+    "status": "RESOURCE_EXHAUSTED"
+  }
+}

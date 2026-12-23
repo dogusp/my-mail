@@ -652,6 +652,28 @@ async fn files_are_copied_uploaded_and_taken_out() {
                 && progress(&FileProgress::Failed(FileFault::Unreadable)) == 2
         })
         .await;
+    // One that is attached later comes last, whatever became of those before it.
+    bench.attach(compose, "later.txt", b"later");
+    let later = bench
+        .state(compose, |state| {
+            state.files.len() == 5
+                && state.files.iter().any(|file| {
+                    file.name.as_str() == "later.txt" && file.progress == FileProgress::Ready
+                })
+        })
+        .await;
+    let names = |state: &DraftState| -> Vec<String> {
+        let names = state.files.iter().map(|file| file.name.as_str().to_owned());
+        names.collect()
+    };
+    let mut expected = names(&state);
+    assert_eq!(expected[..2], ["a.txt", "empty.txt"]);
+    expected.push("later.txt".to_owned());
+    assert_eq!(names(&later), expected);
+    bench.send(WritingCommand::RemoveFile {
+        compose,
+        file: later.files[4].id,
+    });
     // The file here may change or go: what was attached is what is sent.
     std::fs::remove_file(bench.dir.path().join("a.txt")).unwrap();
     bench.address(compose, "sam@example.com");

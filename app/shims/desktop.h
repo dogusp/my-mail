@@ -22,6 +22,12 @@ std::uint64_t x11WindowId();
 // stops being the active one; also with what was so before, when another window did.
 void followActiveWindow(rust::Fn<void(bool)> changed);
 
+// Whether a screen reader, or another program that reads what is on the screen, asks for it now.
+bool screenReaderActive();
+
+// Calls `changed` on the GUI thread whenever one begins to or none does any more. To be called once.
+void followScreenReader(rust::Fn<void(bool)> changed);
+
 // Takes the main window out of the taskbar and above the others, and asks for the keyboard focus for it:
 // on Wayland with the desktop's permission `token` (an XDG activation token; empty for none), elsewhere
 // when `activate` is set. Returns the window's X11 id, 0 on any other window system or without the window.
@@ -33,6 +39,10 @@ void allowNewWindow(const QString& token);
 // How the system writes dates and times (LC_TIME), as Qt's format strings: "dd/MM/yyyy", "h:mm AP".
 QString systemDateFormat();
 QString systemTimeFormat();
+
+// Makes `svg` the picture of every window, for a desktop that finds no icon of ours in its theme (we are
+// not installed, or it asks the window: X11). False when it cannot be drawn.
+bool setWindowIcon(rust::Slice<const std::uint8_t> svg);
 
 // Qt's version, as it runs.
 QString qtVersion();

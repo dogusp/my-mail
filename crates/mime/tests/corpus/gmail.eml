@@ -1,0 +1,48 @@
+MIME-Version: 1.0
+References: <CAexample0@mail.example.com>
+In-Reply-To: <CAexample0@mail.example.com>
+From: =?UTF-8?B?w4dhxJ9yxLEgWcSxbG1heg==?= <cagri@example.com>
+Date: Wed, 2 Dec 2026 10:20:30 +0300
+Message-ID: <CAexample1@mail.example.com>
+Subject: =?UTF-8?Q?Re=3A_Toplant=C4=B1_notlar=C4=B1_=F0=9F=93=9D?=
+To: Mara Weber <mara@example.com>
+Content-Type: multipart/mixed; boundary="0000000000001example3"
+
+--0000000000001example3
+Content-Type: multipart/related; boundary="0000000000001example2"
+
+--0000000000001example2
+Content-Type: multipart/alternative; boundary="0000000000001example1"
+
+--0000000000001example1
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+VGXFn2Vra8O8cmxlciENCg0KW2ltYWdlOiBwbGFuLnBuZ10NCg==
+--0000000000001example1
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
+<div dir=3D"ltr">Te=C5=9Fekk=C3=BCrler!<br><img src=3D"cid:ii_example0" alt=
+=3D"plan.png"></div>
+
+--0000000000001example1--
+--0000000000001example2
+Content-Type: image/png; name="plan.png"
+Content-Disposition: inline; filename="plan.png"
+Content-Transfer-Encoding: base64
+Content-ID: <ii_example0>
+X-Attachment-Id: ii_example0
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9
+awAAAABJRU5ErkJggg==
+--0000000000001example2--
+--0000000000001example3
+Content-Type: application/pdf; name="=?UTF-8?B?w5Z6ZXQgcmFwb3IucGRm?="
+Content-Disposition: attachment; filename="=?UTF-8?B?w5Z6ZXQgcmFwb3IucGRm?="
+Content-Transfer-Encoding: base64
+Content-ID: <f_example1>
+X-Attachment-Id: f_example1
+
+JVBERi0xLjQK
+--0000000000001example3--

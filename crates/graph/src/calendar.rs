@@ -496,8 +496,12 @@ pub(crate) fn response(value: Option<&Value>) -> ResponseState {
     }
 }
 
-fn show_as(object: &Map<String, Value>) -> ShowAs {
-    let status = string(object, "showAs").unwrap_or_default();
+pub(crate) fn show_as(object: &Map<String, Value>) -> ShowAs {
+    free_busy_status(string(object, "showAs").unwrap_or_default())
+}
+
+/// A `freeBusyStatus`.
+pub(crate) fn free_busy_status(status: &str) -> ShowAs {
     let is = |name: &str| status.eq_ignore_ascii_case(name);
     if is("free") {
         ShowAs::Free
@@ -541,7 +545,7 @@ fn day(time: &Map<String, Value>) -> Option<CalendarDate> {
 
 /// The moment of a `dateTimeTimeZone` in UTC, which is what is asked for: `dateTime` has no
 /// offset of its own. A time in another zone is not guessed at.
-fn moment(time: &Map<String, Value>) -> Option<Timestamp> {
+pub(crate) fn moment(time: &Map<String, Value>) -> Option<Timestamp> {
     let zone = string(time, "timeZone")?;
     if !["UTC", "Etc/UTC", "Etc/GMT", "tzone://Microsoft/Utc"]
         .iter()

@@ -22,6 +22,8 @@ pub(crate) struct Shown {
     pub(crate) count: u32,
     pub(crate) unread: bool,
     pub(crate) draft: bool,
+    /// A draft that the server does not have yet: "On this computer".
+    pub(crate) here: bool,
     pub(crate) importance: bool,
     pub(crate) invitation: bool,
     pub(crate) attachments: bool,
@@ -33,6 +35,9 @@ pub(crate) struct Shown {
     pub(crate) due: String,
     pub(crate) overdue: bool,
 }
+
+/// What the row of a draft says that is nowhere else yet (DESIGN §3.1).
+pub(crate) const HERE: &str = "On this computer";
 
 /// A row of the list: a message, or a conversation as its newest message.
 ///
@@ -110,6 +115,7 @@ fn of(message: &MessageSummary, calendar: &Calendar) -> Shown {
         count: 1,
         unread: !message.read,
         draft: message.draft,
+        here: message.draft_here().is_some(),
         importance: message.importance == Importance::High,
         invitation: message.is_invitation(),
         attachments: message.has_attachments,
@@ -210,6 +216,9 @@ pub(crate) fn spoken(shown: &Shown, subject: Option<&str>) -> String {
     if shown.draft {
         parts.push("Draft".to_owned());
     }
+    if shown.here {
+        parts.push(HERE.to_owned());
+    }
     parts.push(shown.sender.clone());
     parts.extend(subject.map(str::to_owned));
     parts.push(shown.time.clone());
@@ -261,7 +270,8 @@ pub(crate) fn spoken(shown: &Shown, subject: Option<&str>) -> String {
 pub(crate) mod tests {
     use my_mail_core::{AccountId, Classification, Day, FlagDates, MessageId, Timestamp};
     use my_mail_model::{
-        CategoryName, ClaimedAddress, DisplayName, MeetingMessage, Preview, ServerId, Subject,
+        CategoryName, ClaimedAddress, DisplayName, DraftId, MeetingMessage, Preview, ServerId,
+        Subject,
     };
 
     use super::super::mail_data::tests::folder_id;
@@ -453,6 +463,27 @@ pub(crate) mod tests {
             "(Unknown sender)"
         );
         assert_eq!(row(vec![who("Solo,", ""), who("", "")]).sender, "Solo,");
+    }
+
+    #[test]
+    fn a_draft_of_this_computer_says_so_until_the_server_has_it() {
+        let mut message = plain();
+        message.draft = true;
+        message.server_id = ServerId::of_draft(DraftId::from_raw(4).unwrap());
+        let row = shown(&message, FolderRole::Drafts);
+        assert!(row.here);
+        assert_eq!(
+            row.spoken_name,
+            "Draft. On this computer. To: Alex Morgan. Q1 planning. 09:58."
+        );
+        assert!(inside(&message, true, &calendar(NOW)).here);
+        message.server_id = "saved".parse().unwrap();
+        let row = shown(&message, FolderRole::Drafts);
+        assert!(!row.here);
+        assert_eq!(
+            row.spoken_name,
+            "Draft. To: Alex Morgan. Q1 planning. 09:58."
+        );
     }
 
     #[test]

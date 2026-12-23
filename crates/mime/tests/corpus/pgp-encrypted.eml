@@ -1,0 +1,27 @@
+From: Jonas Lind <jonas@example.com>
+To: Mara Weber <mara@example.com>
+Subject: ...
+Date: Tue, 1 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/encrypted;
+ protocol="application/pgp-encrypted";
+ boundary="------------enc"
+
+This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)
+--------------enc
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--------------enc
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+ZXhhbXBsZQ==
+-----END PGP MESSAGE-----
+
+--------------enc--

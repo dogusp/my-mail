@@ -14,7 +14,7 @@ Dialog {
     title: "Add an account"
     preferredWidth: Theme.signInCardWidth
 
-    onOpened: signInCard.focusFirstAction()
+    initialFocusItem: signInCard.firstActionOf(signInCard.signInState)
     onClosed: dialog.signIn.cancel()
 
     Connections {

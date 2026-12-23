@@ -1,0 +1,40 @@
+# Fuzz target for my-mail-openssl-cms (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the nightly
+# toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run check -- -max_total_time=120 -max_len=400
+#
+# (run from crates/openssl-cms; see the `testing` skill)
+
+[package]
+name = "my-mail-openssl-cms-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-cms-envelope = { path = "../../cms-envelope" }
+my-mail-openssl-cms = { path = ".." }
+openssl = { version = "0.10.83", default-features = false }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "check"
+path = "fuzz_targets/check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
+test = false
+doc = false
+bench = false

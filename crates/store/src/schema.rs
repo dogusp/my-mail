@@ -608,10 +608,26 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_flagged ON messages (coalesce(flag_due, 9223372036854775807),
         received_at DESC, id DESC, folder_id, is_read, has_attachments, classification)
         WHERE flag = 1;",
+    // 15 (M5): which drafts only this computer has, and changed, so that their rows in Drafts are written
+    // again (`draft_rows.rs`).
+    crate::draft_rows::KEEPING,
+    // 16 (M5): which draft took the place of one that was left behind on the server when it moved. Until the old
+    // one was looked at, the new one is not sent. Which one it was is not known of those from before.
+    "ALTER TABLE drafts ADD COLUMN left_for INTEGER REFERENCES drafts(id) ON DELETE SET NULL;",
+    // 17 (M5): what the user agreed to send: this version, from this account, with these files (their numbers,
+    // with commas between). Of what waits from before, that is what is there.
+    "ALTER TABLE drafts ADD COLUMN version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0);
+    ALTER TABLE outbox ADD COLUMN agreed_version INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE outbox ADD COLUMN agreed_account TEXT NOT NULL DEFAULT '';
+    ALTER TABLE outbox ADD COLUMN agreed_files TEXT NOT NULL DEFAULT '';
+    UPDATE outbox SET
+        agreed_account = (SELECT account_id FROM drafts WHERE id = draft_id),
+        agreed_files = coalesce((SELECT group_concat(id, ',') FROM (SELECT id FROM draft_files AS f
+            WHERE f.draft_id = outbox.draft_id AND f.dropped = 0 ORDER BY id)), '');",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 17;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -882,6 +898,7 @@ mod tests {
                 "contents",
                 "draft_files",
                 "drafts",
+                "drafts_to_list",
                 "favourite_folders",
                 "folder_changes",
                 "folder_list_sync",
@@ -964,7 +981,7 @@ mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    const ROWS: [&str; 14] = [
+    const ROWS: [&str; 17] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1041,7 +1058,50 @@ mod tests {
              UPDATE outbox SET unanswered = 1;",
             // Another order of an index: nothing new is kept.
             "",
+            "INSERT INTO drafts_to_list (draft_id) VALUES (4) ON CONFLICT DO NOTHING;",
+            "UPDATE drafts SET left_for = 4;",
+            "UPDATE drafts SET version = 2;",
     ];
+
+    /// What waits in the outbox from before is agreed to as it is, without the files that were taken out.
+    #[test]
+    fn migration_17_agrees_to_what_waits() {
+        let mut connection = memory();
+        for (step, data) in ROWS[..16].iter().enumerate() {
+            migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..=step]).unwrap();
+            connection.execute_batch(data).unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO draft_files (id, draft_id, name, media_type, size, dropped) \
+                 VALUES (7, 4, 'b', '', 1, 0), (8, 4, 'c', '', 1, 1);
+                 INSERT INTO drafts (id, account_id, server_key, fields, body, revision, changed_at) \
+                   SELECT 5, id, 'l', '{}', '', 1, 1 FROM accounts;
+                 INSERT INTO outbox (draft_id, state, attempts, counted, uploads, queued_at) \
+                   VALUES (5, 'queued', 0, 0, 0, 1);",
+            )
+            .unwrap();
+        migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..17]).unwrap();
+        let agreed: Vec<(i64, i64, String, String)> = connection
+            .prepare(
+                "SELECT draft_id, agreed_version, agreed_account, agreed_files FROM outbox ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let account = "00000000-0000-4000-8000-000000000001".to_owned();
+        assert_eq!(
+            agreed,
+            [
+                (4, 1, account.clone(), "1,7".to_owned()),
+                (5, 1, account, String::new())
+            ]
+        );
+    }
 
     /// Nobody noted where the user had seen what waits to be deleted for good: it is called off.
     #[test]
@@ -1154,7 +1214,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 47);
+        assert_eq!(tables.len(), 48);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

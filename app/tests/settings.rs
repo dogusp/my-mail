@@ -7,9 +7,11 @@
 mod desk;
 
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use wiremock::ResponseTemplate;
+use x11rb::protocol::xproto::{KEY_PRESS_EVENT as PRESS, KEY_RELEASE_EVENT as RELEASE};
 
 use desk::{App, Desk, first_sign_in, keysym, shown};
 
@@ -250,5 +252,109 @@ fn a_message_opens_in_its_own_window_and_is_answered_there() {
     app.keys.as_mut().unwrap().go_to_new_window();
     app.press(&[keysym::CONTROL, key(b'r')]);
     app.focus("bodyArea");
+    end(app);
+}
+
+/// Taskbars and window switchers know whose window it is, and have its icon where my-mail is not installed.
+#[test]
+fn the_window_says_whose_it_is_and_brings_its_icon() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = desk.app();
+    app.expect("screen shown screen=\"first-start\"");
+    app.focus("addMicrosoftAccount");
+    // On Wayland the desktop is told by the protocol alone, which nothing here can read back.
+    let Some(desk::Keys::X11(keys)) = app.keys.as_ref() else {
+        app.quit();
+        return;
+    };
+    // The desktop file's `StartupWMClass`, for a desktop that knows no better way.
+    let entry = include_str!("../../packaging/flatpak/io.github.dogusp.my-mail.desktop");
+    let class = entry
+        .lines()
+        .find_map(|line| line.strip_prefix("StartupWMClass="))
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&keys.property("WM_CLASS")),
+        format!("my-mail\0{class}\0")
+    );
+    // Each picture: its width, its height, its pixels (ARGB).
+    let icon: Vec<u32> = keys
+        .property("_NET_WM_ICON")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|four| u32::from_ne_bytes(*four))
+        .collect();
+    let mut sizes = Vec::new();
+    let mut rest = &icon[..];
+    while let [width, height, pixels @ ..] = rest {
+        let (picture, others) = pixels.split_at((width * height) as usize);
+        let at = |x: u32, y: u32| picture[(y * width / 128 * width + x * width / 128) as usize];
+        assert_eq!(width, height);
+        if *width >= 48 {
+            assert_eq!(at(64, 14), 0xff00_5db9, "the tile at {width}");
+            assert_eq!(at(64, 60), 0xffff_ffff, "the letter at {width}");
+            assert_eq!(at(64, 90), 0xff7d_b9f3, "the envelope at {width}");
+        }
+        sizes.push(*width);
+        rest = others;
+    }
+    sizes.sort_unstable();
+    assert_eq!(sizes, [16, 22, 24, 32, 48, 64, 128, 256]);
+    app.assert_no_problems();
+    app.quit();
+}
+
+/// With reduced motion the folder pane is there or not, and never on its way (DESIGN §2.8): what shows of the
+/// window is looked at as fast as it can be.
+#[test]
+fn with_reduced_motion_the_folder_pane_does_not_slide() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    app.press(&[keysym::HOME]);
+    for (steps, slides) in [(2, true), (1, false)] {
+        // System, Reduced, Full.
+        open_settings(&mut app, 1, "Appearance");
+        tab_to(&mut app, "motion");
+        app.press(&[keysym::HOME]);
+        for _ in 0..steps {
+            app.press(&[keysym::RIGHT]);
+        }
+        app.press(&[keysym::ESCAPE]);
+        app.focus("messageList");
+        std::thread::sleep(Duration::from_millis(600));
+        let Some(desk::Keys::X11(keys)) = app.keys.as_ref() else {
+            app.quit();
+            return;
+        };
+        for _ in 0..2 {
+            // An empty part of the panes, near the bottom.
+            let before = keys.row(700);
+            keys.fake(PRESS, keysym::CONTROL);
+            keys.fake(PRESS, key(b'b'));
+            keys.fake(RELEASE, key(b'b'));
+            keys.fake(RELEASE, keysym::CONTROL);
+            let mut seen = vec![before];
+            let end = std::time::Instant::now() + Duration::from_millis(700);
+            while std::time::Instant::now() < end {
+                let now = keys.row(700);
+                if seen.last() != Some(&now) {
+                    seen.push(now);
+                }
+            }
+            assert_ne!(seen.len(), 1, "the pane is not hidden or shown");
+            assert_eq!(
+                seen.len() > 3,
+                slides,
+                "{} different pictures",
+                seen.len() - 1
+            );
+        }
+    }
     end(app);
 }

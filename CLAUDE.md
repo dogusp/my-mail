@@ -1,7 +1,7 @@
 # my-mail
 
-The owner's own mail client: **Rust core, Qt Quick interface, for Linux only** (any distribution,
-any desktop). Windows and macOS are not targets and never will be. Phase 1 supports only Microsoft
+The owner's own mail client: **Rust core, Qt Quick interface, for Linux** (any distribution,
+any desktop). Windows and macOS follow from the same code (2026-12-23). Phase 1 supports only Microsoft
 365 and Outlook.com; every other provider follows. It stands on its own: no code is shared with the
 owner's other projects.
 
@@ -14,9 +14,11 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   translations, no `.ts` files, no translation tooling.
 - **Free and open source, forever** (the owner's rule, 2026-12-14): GPL-3.0-or-later. No paid tier,
   no paid features, no ads, no telemetry, no server of ours. Never add anything that phones home.
-- **Linux only** (the owner's rule, 2026-12-15). No Windows or macOS code paths, builds, CI jobs,
-  packages or docs; do not add `cfg(windows)`/`cfg(target_os = "macos")` branches or keep
-  "portable" abstractions that exist only for them.
+- **Linux, Windows and macOS** (the owner's decision, 2026-12-23; it replaces "Linux only" of 2026-12-15). Linux is
+  developed and tested first; the other two follow from the same code. What belongs to one system (credential
+  store, notifications, file chooser, folders, light/dark, sandbox, packages) lives behind a small interface in a
+  file of its own, one per system, never scattered as `cfg` branches through logic. New code uses nothing that
+  exists on Linux alone unless it is behind such an interface. A system counts as supported only after my-mail ran on it.
 - **The same product on every Linux desktop.** No dependency on KDE, GNOME or any desktop: no
   Kirigami, no desktop styles, no KDE Frameworks. Our own controls draw everything; fonts are
   bundled. Only freedesktop standards and portals are used (notifications, Secret Service, file
@@ -82,7 +84,7 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   (2026-12-14). Small commits, each passing the checks above; no AI attribution trailers in commit
   messages. CI must stay green; a red CI is fixed first.
 - **Never release on your own.** No version tag, no GitHub release, no package published
-  (Flathub) until the product is complete, the owner has tested it on real accounts and says to
+  until the product is complete, the owner has tested it on real accounts and says to
   release (the owner's rules, 2026-12-14 and 2026-12-15: no early releases). Until then, prepare
   everything a release needs (changelog, packaging, CI) and stop there. Commits and pushes to
   `main` need no permission.
@@ -103,9 +105,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   rendering ready in Qt.
 - **Name: `my-mail`** (2026-12-14), a technical name.
 - **Microsoft 365 first** (2026-12-14), through Microsoft Graph; the rest in later phases.
-- **Linux only** (2026-12-15): Windows and macOS dropped for good, by the owner.
+- **Linux only** (2026-12-15): replaced on 2026-12-23, see the last entries.
 - **English only** (2026-12-15): the interface has one language, English; no translations.
-- **Packaging** (2026-12-15): Flatpak, published on Flathub; nothing else.
+- **Packaging** (2026-12-15): Flatpak on Flathub only; widened on 2026-12-23, see the last entries.
 - **Complete tests and live tests, no shortcuts** (2026-12-15), the owner's rule (see Hard rules).
 - **The look**: drawn on the owner's design canvas ("Mail client main screen", private to the owner)
   in the my-kde visual language (Ubuntu Sans, the my-kde graphite palette, Ubuntu's accent colours,
@@ -151,3 +153,70 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **A message that draws its own boxes is shown on the white paper too** (approved by the owner without a
   drawing, 2026-12-23), as messages with their own colours are: drawn on our own ground, a message could
   imitate one of our bars. Plain messages stay on the theme's ground.
+- **Three small parts approved by the owner without a drawing** (2026-12-23), built from approved parts only:
+  a draft that exists only on this computer is shown in Drafts with small faint words "On this computer",
+  replaced once it is saved to the server; **"Propose a new time"** on an invitation uses the approved
+  date-and-time picker, with a "free / conflicts with…" line and an optional note; and while a file is still
+  being copied the writing window says "Will send when photos.zip is attached".
+- **App icon chosen by the owner** (2026-12-23, board AppIcon, idea C): a letter coming out of its envelope, in
+  the default blue; the first-start screen shows the same mark.
+- **The whole product before the first release** (the owner, 2026-12-23): after phase 1's work, every other
+  provider (Gmail and Google Workspace, IMAP and SMTP for Yahoo, iCloud, Fastmail and any server), the full
+  calendar with meetings, and contacts, built together on one common base; and S/MIME and OpenPGP, rules, import
+  and export beside them. Nothing is left for after the release, and the release is one. Live tests stay at the
+  very end.
+- **The calendar's screens approved by the owner** (2026-12-23, boards Cal1Views, Cal2Event, Cal3Editing,
+  Cal4States): mail and calendar in one window, work week first, the agenda as the fifth view, invitations and
+  changes waiting for Undo like mail, every drag with a keyboard way. With them: the next-meeting card can turn
+  into a reminder, Settings gets a Calendar page; events take **their calendar's colour**; Microsoft's extra
+  permission for colleagues' calendars is **asked for only when it is used**; **no company room list**, rooms used
+  before are suggested.
+- **The screens for adding any account approved by the owner** (2026-12-23, boards Acc1Adding, Acc2Servers,
+  Acc3Living): the address first, the provider's kinds below; app passwords explained step by step; no connection
+  without encryption; Gmail's labels as categories; an account's own settings page; "We don't know if this was
+  sent" for servers that prove nothing. With them: Gmail offers the **app password first** (mail only) and the
+  user's **own Google client** second, which is in the first release because Google's calendar and contacts need
+  it; Gmail's bin is **named as the server gives it**.
+- **The contacts screens approved by the owner** (2026-12-23, boards Con1People, Con2Everywhere): contacts as the
+  third place beside Mail and Calendar, one person in two accounts as one row, a small card from any sender,
+  nobody saved without being asked. With them: the bottom switch shows **the word of the place one is in and signs
+  for the others**; a click on a sender's name opens the card and the address details move to the row's arrow; the
+  **company directory is in the first release**, its permission asked for only when it is used.
+- **The screens for signed and encrypted mail approved by the owner** (2026-12-23, boards Sec1Reading, Sec2Writing,
+  Sec3Keys): one "Encrypt" switch that also signs, nothing goes out readable by accident, the backup right after
+  making a key, the limits in plain words; removing a key **asks first**, as nothing can bring it back. With them:
+  **no smart cards or security keys** in the first release (they can't be tested without the hardware); keys are
+  looked for at the other side's server and keys.openpgp.org **only when the user presses the button**.
+- **The screens for rules, import and export approved by the owner** (2026-12-23, boards Rul1Rules, Rul2Import): a rule
+  reads as a sentence and says where it runs; imports go into a new folder, can be paused and name every loss.
+  With them: old mail is brought **only into an account**, not into a place on this computer alone; **no
+  forwarding rules** are made in my-mail, those made elsewhere are shown. Every screen of the product is now
+  approved.
+- **Every system, downloaded directly** (the owner, 2026-12-23): packages for Linux (Flatpak, AppImage, `.deb`,
+  `.rpm`), Windows (`.exe`) and macOS (`.dmg`), offered on the project's GitHub releases. No app store of
+  Microsoft or Apple and no paid signing: the user allows the app once, and the guide says how. All of them belong to
+  the first release. The Flatpak stays the sandboxed way on Linux.
+- **Packages, settled with the owner** (2026-12-23, after `target/plans/ports.md`): the Flatpak is offered on GitHub
+  and **not on Flathub**, whose rules accept no manifest written with AI help; that rule is respected, never worked
+  around. Windows gets an **`.exe` only**, no `.msi` for now. After the first release the project applies to
+  **SignPath Foundation** for free signing on Windows.
+- **The screens for macOS, Windows, new versions and small corrections approved by the owner** (2026-12-23, boards
+  Mac1Window, Win1Window, AboutUpdates, Small1Corrections): the Mac's own window buttons and menu bar, Windows 11's
+  title bar with snap layouts and contrast themes; "Check for a new version" asks GitHub **only when the user presses
+  it**, and my-mail downloads and installs nothing by itself. With them: **Close turns red on Windows only**; the number
+  of unread mail on the **Dock and taskbar icon**, with a switch; the smallest window is **500 wide, one pane at a time
+  below about 740**, on every system; the Mac's keys follow **Outlook for Mac**, after Apple's reserved ones; a **note
+  when a version is three months old**, in About and once a month at the foot of the window.
+- **The last undrawn parts approved by the owner** (2026-12-23, boards Last1Questions, Last2SharedAndMac, Last3Narrow):
+  the question before "this one and all later ones" at Google, a company's own mail server inside the network (entered by
+  the user, never followed on a domain's word), the keyring locked at the start, opening a colleague's calendar, the Mac's
+  keys for calendar, contacts, rules and Encrypt, and every place in a narrow window. With them: a narrow **month shows
+  marks in place of titles**; on a Mac **⌘T is Today in the calendar and Mark as read in mail**; pictures left out for
+  lack of room say **"Some pictures are not shown because there are too many."** Every screen of the product is drawn and
+  approved.
+- **Four small parts accepted by the owner without a drawing** (2026-12-23), built from approved parts only: the question on
+  the import page about Google Takeout's labels in a language my-mail doesn't know for certain (its guess is filled in, the
+  user confirms or changes it); a signature made for somebody else ("Mateo signed this for somebody else, not for you.");
+  choosing a key when a message hides its recipients ("This message doesn't say which of your keys it is for. Which one
+  should my-mail try?"); and a calendar server that doesn't say who sends the invitations: the user chooses between
+  saving without telling anybody and inviting by mail, nothing is chosen silently.

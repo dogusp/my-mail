@@ -79,6 +79,20 @@ fn picture(side: u8, [red, green, blue]: [u8; 3]) -> Vec<u8> {
     bytes
 }
 
+/// A GIF of one pixel that changes between two colours four times a second, for ever.
+fn moving(first: [u8; 3], second: [u8; 3]) -> Vec<u8> {
+    let mut bytes = b"GIF89a\x01\0\x01\0\x80\0\0".to_vec();
+    bytes.extend([first, second].concat());
+    bytes.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+    for colour in [0x44, 0x4c] {
+        bytes.extend(b"\x21\xf9\x04\0\x19\0\0\0");
+        bytes.extend(b"\x2c\0\0\0\0\x01\0\x01\0\0");
+        bytes.extend([2, 2, colour, 1, 0]);
+    }
+    bytes.push(0x3b);
+    bytes
+}
+
 const RED: [u8; 3] = [200, 0, 0];
 const GREEN: [u8; 3] = [0, 150, 0];
 const BLUE: [u8; 3] = [0, 0, 200];
@@ -299,6 +313,13 @@ fn harmless(trap: &str) -> Vec<TestMessage> {
             raw: true,
             ..message(CLOBBERED)
         },
+        // moving
+        TestMessage {
+            parts: vec![("moving@example.com".to_owned(), moving(RED, BLUE))],
+            ..message(
+                "<body style='margin:0'><img src='cid:moving@example.com' width=40 height=40>",
+            )
+        },
     ]
 }
 
@@ -455,9 +476,10 @@ fn is_open(path: &Path) -> bool {
 fn kill_renderer(pid: &str) {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("the process runs");
     let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let command = String::from_utf8_lossy(&command);
     assert!(
-        String::from_utf8_lossy(&command).contains("--type=renderer"),
-        "not the engine's"
+        command.contains("--type=renderer"),
+        "not a page's process: {command:?}"
     );
     assert!(status.contains("Seccomp:\t2"), "no system call filter");
     assert!(status.contains("NoNewPrivs:\t1"), "can gain rights");
@@ -501,6 +523,9 @@ fn parent(theme: &str) {
         .env(PICTURES, pictures.port.to_string())
         .env(THEME, theme)
         .env("QT_QPA_PLATFORM", "offscreen")
+        // What Chromium sets when there is no session bus. Setting it itself moves its environment, and its
+        // processes then keep the name of the one they were forked from: `kill_renderer` looks at that name.
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
         .env("QT_FORCE_STDERR_LOGGING", "1")
         .env_remove("QT_LOGGING_RULES")
         .env_remove("DISPLAY")

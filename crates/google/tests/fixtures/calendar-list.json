@@ -1,0 +1,52 @@
+{
+  "kind": "calendar#calendarList",
+  "etag": "\"p32g9nb5bt6fva0g\"",
+  "nextSyncToken": "CPDAlvWDx70CGhBhZGFAZXhhbXBsZS5jb20=",
+  "items": [
+    {
+      "kind": "calendar#calendarListEntry",
+      "etag": "\"1764579600000000\"",
+      "id": "ada@example.com",
+      "summary": "ada@example.com",
+      "timeZone": "Europe/Berlin",
+      "colorId": "14",
+      "backgroundColor": "#9fe1e7",
+      "foregroundColor": "#000000",
+      "selected": true,
+      "accessRole": "owner",
+      "defaultReminders": [{ "method": "popup", "minutes": 10 }, { "method": "email", "minutes": 30 }],
+      "notificationSettings": { "notifications": [{ "type": "eventCreation", "method": "email" }] },
+      "primary": true,
+      "conferenceProperties": { "allowedConferenceSolutionTypes": ["hangoutsMeet"] },
+      "autoAcceptInvitations": false
+    },
+    {
+      "kind": "calendar#calendarListEntry",
+      "etag": "\"1764579600000001\"",
+      "id": "c_1a2b3c@group.calendar.example.com",
+      "summary": "Platform team",
+      "description": "Releases and reviews",
+      "summaryOverride": "Team",
+      "timeZone": "America/New_York",
+      "backgroundColor": "#f83a22",
+      "foregroundColor": "#000000",
+      "accessRole": "writer",
+      "dataOwner": "jonas@example.com",
+      "defaultReminders": [],
+      "conferenceProperties": { "allowedConferenceSolutionTypes": ["hangoutsMeet"] }
+    },
+    {
+      "kind": "calendar#calendarListEntry",
+      "etag": "\"1764579600000002\"",
+      "id": "en.german#holiday@group.v.calendar.example.com",
+      "summary": "Holidays in Germany",
+      "timeZone": "Europe/Berlin",
+      "backgroundColor": "#16a765",
+      "foregroundColor": "#000000",
+      "selected": true,
+      "accessRole": "reader",
+      "defaultReminders": [],
+      "conferenceProperties": { "allowedConferenceSolutionTypes": ["hangoutsMeet"] }
+    }
+  ]
+}

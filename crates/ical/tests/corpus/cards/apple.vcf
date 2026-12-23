@@ -1,0 +1,42 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Apple Inc.//macOS 26.2//EN
+N:Fischer;Lena;Maria;Dr.;
+FN:Dr. Lena Maria Fischer
+NICKNAME:Leni
+ORG:Example Ltd;Platform
+TITLE:Platform lead
+EMAIL;type=INTERNET;type=WORK;type=pref:lena@example.com
+item1.EMAIL;type=INTERNET:lena.f@example.org
+item1.X-ABLabel:Choir
+TEL;type=IPHONE;type=CELL;type=VOICE:+49 170 5550100
+TEL;type=HOME;type=FAX:+49 30 5550101
+item2.ADR;type=HOME;type=pref:;;Bodestr. 1\nHinterhaus;Berlin;;10178;Germany
+item2.X-ABADR:de
+item3.URL;type=pref:https\://lena.example.com
+item3.X-ABLabel:_$!<HomePage>!$_
+BDAY;X-APPLE-OMIT-YEAR=1604:1604-02-29
+item4.X-ABDATE;type=pref:2015-06-20
+item4.X-ABLabel:_$!<Anniversary>!$_
+item5.X-ABRELATEDNAMES;type=pref:Jonas
+item5.X-ABLabel:_$!<Brother>!$_
+IMPP;X-SERVICE-TYPE=Signal;type=pref:x-apple:%2B491705550100
+NOTE:Met at the conference\, second row.\nLikes tea.
+PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwME
+ AwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/
+X-IMAGEHASH:Zm9v
+UID:0A1B2C3D-0000-4000-8000-00000000A991
+X-ABUID:0A1B2C3D-0000-4000-8000-00000000A991\:ABPerson
+REV:2026-11-02T09:15:00Z
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Apple Inc.//macOS 26.2//EN
+N:Platform team;;;;
+FN:Platform team
+X-ADDRESSBOOKSERVER-KIND:group
+X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:0A1B2C3D-0000-4000-8000-00000000A991
+X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:0A1B2C3D-0000-4000-8000-00000000A992
+UID:0A1B2C3D-0000-4000-8000-00000000A99F
+REV:2026-11-02T09:16:00Z
+END:VCARD

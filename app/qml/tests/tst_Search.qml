@@ -306,6 +306,58 @@ TestCase {
         verify(!host.search.active)
     }
 
+    function test_a_draft_of_this_computer() {
+        const host = make(true)
+        host.search.setProperty(1, "hereText", "On this computer")
+        host.search.setProperty(1, "draft", true)
+        const result = part(host.results, "result1")
+        const here = part(result, "resultHere")
+        const subject = part(result, "resultSubject")
+        verify(here.visible && subject.x + subject.width <= here.x)
+        verify(here.x + here.width <= part(result, "resultMarks").x)
+        compare(here.color, Theme.muted)
+        host.search.calls = []
+        mouseClick(subject)
+        compare(host.search.calls, ["selectRow 1", "openDraft 1"])
+        compare(here.color, Theme.textSoft)
+        // Enter writes on it, and the reading pane is not asked for.
+        host.search.calls = []
+        keyClick(Qt.Key_Return)
+        verify(host.search.calls.includes("openDraft 1"))
+        compare(host.opened, 0)
+    }
+
+    // The menu is about the row that was pointed at, and comes when the core has its message.
+    function test_the_menu_of_a_result() {
+        const host = make(true)
+        const asked = []
+        host.results.menuRequested.connect((item, at, byKeyboard) => asked.push([item.parent.objectName, byKeyboard]))
+        mouseClick(part(part(host.results, "result2"), "resultSubject"), 4, 4, Qt.RightButton)
+        compare(asked, [["result2", false]])
+        compare(host.search.currentRow, 2)
+        verify(!host.search.calls.some(call => call.startsWith("openDraft")), "a right-click opens no draft")
+        verify(part(host.results, "resultsControl").activeFocus)
+        keyClick(Qt.Key_Menu)
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        compare(asked.slice(1), [["result2", true], ["result2", true]])
+        // It has to be fetched, and the keys go elsewhere meanwhile.
+        host.search.fetching = true
+        keyClick(Qt.Key_Menu)
+        compare(asked.length, 3)
+        host.search.menuReady(2)
+        compare(asked.length, 4)
+        keyClick(Qt.Key_Menu)
+        part(host, "elsewhere").forceActiveFocus()
+        host.search.menuReady(2)
+        compare(asked.length, 4)
+        // A person has none.
+        host.search.fetching = false
+        host.search.fillPeople()
+        waitForRendering(host.results)
+        mouseClick(part(part(host.results, "result0"), "resultBody"), 20, 20, Qt.RightButton)
+        compare(asked.length, 4)
+    }
+
     function test_people_above_messages() {
         const host = make(false)
         host.search.fillPeople()

@@ -51,12 +51,40 @@ fn described(message: &Value) -> FileOn {
     }
 }
 
+/// A list of files, as Graph gives it.
+pub(super) fn list_json(files: &[FileOn]) -> Value {
+    let files = files.iter().map(|file| {
+        json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "id": file.id,
+            "name": file.name,
+            "contentType": file.media,
+            // Exchange counts the attachment's own properties too.
+            "size": file.bytes.len() + 90,
+            "isInline": file.content_id.is_some(),
+            "contentId": file.content_id,
+        })
+    });
+    json!({ "value": files.collect::<Vec<_>>() })
+}
+
+/// The content of one of them.
+pub(super) fn content(files: &[FileOn], id: &str) -> ResponseTemplate {
+    match files.iter().find(|file| file.id == id) {
+        Some(file) => ResponseTemplate::new(200).set_body_raw(file.bytes.clone(), &file.media),
+        None => error(404, "ErrorItemNotFound"),
+    }
+}
+
 impl State {
     /// Puts a file on a message, as it arrived with it.
     pub(crate) fn add_file(&mut self, message: &str, mut file: FileOn) -> String {
         self.files.created += 1;
         file.id = format!("file-{}", self.files.created);
         let id = file.id.clone();
+        let Some(file) = self.add_event_file(message, file) else {
+            return id;
+        };
         self.change(message, "hasAttachments", |message| {
             message.files.push(file);
         });
@@ -78,28 +106,12 @@ impl State {
     }
 
     pub(super) fn files_json(&self, message: &str) -> Value {
-        let files = self.messages[message].files.iter().map(|file| {
-            json!({
-                "@odata.type": "#microsoft.graph.fileAttachment",
-                "id": file.id,
-                "name": file.name,
-                "contentType": file.media,
-                // Exchange counts the attachment's own properties too.
-                "size": file.bytes.len() + 90,
-                "isInline": file.content_id.is_some(),
-                "contentId": file.content_id,
-            })
-        });
-        json!({ "value": files.collect::<Vec<_>>() })
+        list_json(&self.messages[message].files)
     }
 
     /// The content of a file (`…/$value`).
     pub(super) fn file_content(&self, message: &str, id: &str) -> ResponseTemplate {
-        let files = &self.messages[message].files;
-        match files.iter().find(|file| file.id == id) {
-            Some(file) => ResponseTemplate::new(200).set_body_raw(file.bytes.clone(), &file.media),
-            None => error(404, "ErrorItemNotFound"),
-        }
+        content(&self.messages[message].files, id)
     }
 
     /// A change of a message's files; `None` when `rest` is not about them.
@@ -118,32 +130,8 @@ impl State {
         let is_draft = on.folder == "f-drafts";
         Some(match (method, rest) {
             _ if !is_draft => super::writes::refused(400, "ErrorInvalidOperation"),
-            ("POST", []) => {
-                let mut file = described(body);
-                file.bytes = BASE64
-                    .decode(body["contentBytes"].as_str().unwrap())
-                    .unwrap();
-                let name = file.name.clone();
-                let id = self.add_file(message, file);
-                let kind = "#microsoft.graph.fileAttachment";
-                (201, json!({"@odata.type": kind, "id": id, "name": name}))
-            }
-            ("POST", ["createUploadSession"]) => {
-                let item = &body["AttachmentItem"];
-                let size = usize::try_from(item["size"].as_u64().unwrap()).unwrap();
-                self.files.created += 1;
-                let session = format!("session-{}", self.files.created);
-                let url = format!("{}/upload/{session}", self.base);
-                self.files.sessions.push((
-                    session,
-                    Session {
-                        message: message.to_owned(),
-                        file: described(item),
-                        size,
-                    },
-                ));
-                (201, json!({ "uploadUrl": url }))
-            }
+            ("POST", []) => self.take_file(message, body),
+            ("POST", ["createUploadSession"]) => self.open_upload(message, body),
             ("DELETE", [id]) => {
                 if !on.files.iter().any(|file| file.id == *id) {
                     return Some(gone());
@@ -155,6 +143,36 @@ impl State {
             }
             _ => return None,
         })
+    }
+
+    /// A file in one request, for a message or an event.
+    pub(super) fn take_file(&mut self, onto: &str, body: &Value) -> Answer {
+        let mut file = described(body);
+        file.bytes = BASE64
+            .decode(body["contentBytes"].as_str().unwrap())
+            .unwrap();
+        let name = file.name.clone();
+        let id = self.add_file(onto, file);
+        let kind = "#microsoft.graph.fileAttachment";
+        (201, json!({"@odata.type": kind, "id": id, "name": name}))
+    }
+
+    /// A new upload session, for a message or an event.
+    pub(super) fn open_upload(&mut self, onto: &str, body: &Value) -> Answer {
+        let item = &body["AttachmentItem"];
+        let size = usize::try_from(item["size"].as_u64().unwrap()).unwrap();
+        self.files.created += 1;
+        let session = format!("session-{}", self.files.created);
+        let url = format!("{}/upload/{session}", self.base);
+        self.files.sessions.push((
+            session,
+            Session {
+                message: onto.to_owned(),
+                file: described(item),
+                size,
+            },
+        ));
+        (201, json!({ "uploadUrl": url }))
     }
 
     /// A range of a file, or the end of an upload that is not wished any more.

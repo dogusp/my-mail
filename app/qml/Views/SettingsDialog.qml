@@ -169,6 +169,7 @@ Dialog {
                         currentIndex: dialog.settings.section
                         spacing: Theme.space2
                         // Larger text or a low window: the current one stays in sight.
+                        highlightMoveDuration: 0
                         interactive: contentHeight > height
                         clip: interactive
                         boundsBehavior: Flickable.StopAtBounds

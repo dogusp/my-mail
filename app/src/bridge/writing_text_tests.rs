@@ -274,10 +274,67 @@ fn every_reason_has_words_on_all_three_places() {
         reason: FailureReason::AttachmentFailed,
         files: vec![SafeFileName::new("plan.pdf"), SafeFileName::new("b.pdf")],
     };
-    assert!(
-        explained(&file, "Work", &calendar(NOW))
-            .text
-            .starts_with("2 files couldn't be uploaded.")
+    assert_eq!(
+        explained(&file, "Work", &calendar(NOW)).text,
+        "2 files couldn't be uploaded. Nobody has received it yet. Try again, or remove the files."
+    );
+}
+
+#[test]
+fn what_was_not_done_is_named() {
+    let storage = ProblemReason::Storage;
+    for (to, text) in [
+        (
+            OutboxTask::WasSent,
+            "Couldn't remove the message: the disk may be full. It is still in the Outbox.",
+        ),
+        (
+            OutboxTask::SendAgain,
+            "Couldn't send the message: the disk may be full. It is still in the Outbox.",
+        ),
+        (
+            OutboxTask::SendWithoutFiles,
+            "Couldn't send the message without its files: the disk may be full. It is still in the \
+             Outbox.",
+        ),
+        (
+            OutboxTask::Text,
+            "Couldn't show the text of the message. my-mail couldn't read its data on this computer.",
+        ),
+        (
+            OutboxTask::DropOtherVersion,
+            "Couldn't delete the other version: the disk may be full. Both are in Drafts.",
+        ),
+    ] {
+        assert_eq!(not_answered(to, storage, false), text);
+    }
+    assert_eq!(
+        not_answered(OutboxTask::Look, ProblemReason::NotFound, false),
+        "Couldn't look in Sent Items again. The message has changed meanwhile."
+    );
+    for (task, text) in [
+        (
+            MailTask::SetAccount,
+            "Couldn't change the account: the disk may be full. The message keeps the one it had.",
+        ),
+        (
+            MailTask::AttachPicture,
+            "Couldn't add the picture: the disk may be full.",
+        ),
+        (
+            MailTask::PictureAsFile,
+            "Couldn't attach the picture as a file: the disk may be full.",
+        ),
+        (
+            MailTask::TryFileAgain,
+            "Couldn't upload the file again: the disk may be full.",
+        ),
+    ] {
+        assert_eq!(not_done(task, storage), text);
+    }
+    assert_eq!(
+        not_done(MailTask::PictureAsFile, ProblemReason::NotFound),
+        "Couldn't attach the picture as a file."
     );
 }
 

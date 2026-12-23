@@ -1,0 +1,32 @@
+[package]
+name = "my-mail-ical"
+description = "Reading and writing iCalendar and vCard: events, series, time zones, invitations and contacts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Days, times and the rules of time zones. In the tree already. The zones come from the system;
+# `tzdb-bundle-platform` brings them along on Windows, which has no such database, and adds nothing elsewhere.
+# iCalendar, vCard and the counting of series are our own code: why is in ARCHITECTURE, "iCalendar and vCard".
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "tzdb-bundle-platform"] }
+# Pictures and files inside a file.
+base64.workspace = true
+# Old address books say their charset in each line. In the tree already (crates/mime), Apache-2.0 or MIT, and BSD-3-Clause.
+encoding_rs = "0.8.44"
+thiserror.workspace = true
+# The links of online meetings: only a real address counts. In the tree already.
+url.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[[bench]]
+name = "large"
+harness = false

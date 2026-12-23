@@ -4,24 +4,29 @@
 
 use core::pin::Pin;
 use std::cell::Cell;
+use std::hash::{BuildHasher as _, RandomState};
 use std::rc::Rc;
+use std::sync::Once;
 
 use cxx::UniquePtr;
 use cxx_qt::casting::Upcast;
 use cxx_qt::{CxxQtType, QObject, Threading};
 use cxx_qt_lib::{
-    QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QObjectMutPtr, QString, QStringList,
-    QVariant, QVector,
+    QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QObjectMutPtr, QPointF, QString,
+    QStringList, QVariant, QVector,
 };
+use my_mail_core::commands::CommandId;
 use my_mail_core::{
     ActionCommand, Command, Event, InvitationAnswer, MailAction, MailCommand, MailEvent, MarkRead,
     MessageId, PaneId, ReadingCommand, Timestamp,
 };
 
 use super::acting;
-use super::desktop::ffi::copy_to_clipboard;
+use super::desktop::ffi::{copy_to_clipboard, follow_screen_reader, screen_reader_active};
 use super::desktop::parent_window;
 use super::hub;
+use super::meeting_proposal_view::Proposal;
+use super::reading_aloud::{ReadingAloud, Renewal, Wanted};
 use super::reading_part::qobject::{QAbstractListModel, ReadingPart, new_reading_part};
 use super::reading_view::{
     Edit, Effect, Face, Gist, PARTS, ReadingView, Row, Selection, edits, gist,
@@ -44,6 +49,9 @@ pub mod qobject {
         include!("cxx-qt-lib/qmodelindex.h");
         /// A position in a model.
         type QModelIndex = cxx_qt_lib::QModelIndex;
+        include!("cxx-qt-lib/qpointf.h");
+        /// Two numbers.
+        type QPointF = cxx_qt_lib::QPointF;
         include!("cxx-qt-lib/qstring.h");
         /// Qt's string type.
         type QString = cxx_qt_lib::QString;
@@ -74,6 +82,7 @@ pub mod qobject {
         #[qproperty(bool, flagged, READ, NOTIFY)]
         #[qproperty(f64, zoom, READ, NOTIFY)]
         #[qproperty(QStringList, allowed_senders, READ, NOTIFY)]
+        #[qproperty(bool, read_aloud, READ, NOTIFY)]
         type Reading = super::ReadingRust;
 
         /// Folds or unfolds a message of a conversation.
@@ -132,6 +141,10 @@ pub mod qobject {
         #[qinvokable]
         fn answer_invitation(self: Pin<&mut Reading>, row: i32, answer: &QString);
 
+        /// Opens `MeetingProposal` for the invitation of a message.
+        #[qinvokable]
+        fn propose_time(self: Pin<&mut Reading>, row: i32);
+
         /// Takes a cancelled meeting out of the calendar.
         #[qinvokable]
         fn remove_from_calendar(self: Pin<&mut Reading>, row: i32);
@@ -143,6 +156,23 @@ pub mod qobject {
         /// The link under the pointer or the keyboard; empty when there is none.
         #[qinvokable]
         fn point_at_link(self: Pin<&mut Reading>, url: &QString);
+
+        /// All that is shown as one text, for a screen reader (`readAloud`) that begins at its start.
+        #[qinvokable]
+        fn begin_aloud(self: Pin<&mut Reading>) -> QString;
+
+        /// The screen reader is at `position` in that text: in this row (x), and how far into it (y, from
+        /// 0 to 1). The row is -1 when there is none.
+        #[qinvokable]
+        fn read_at(self: Pin<&mut Reading>, position: i32) -> QPointF;
+
+        /// `removed` characters of the text at `at` are now `text`.
+        #[qsignal]
+        fn aloud_changed(self: Pin<&mut Reading>, at: i32, removed: i32, text: QString);
+
+        /// It is another text, or what was waited for is there: it begins again (`beginAloud`).
+        #[qsignal]
+        fn aloud_anew(self: Pin<&mut Reading>);
 
         /// Bring `row` on screen; -1: something else is shown, from its top.
         #[qsignal]
@@ -222,7 +252,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 25] = [
+const ROLES: [&str; 26] = [
     "moreText",
     "heading",
     "open",
@@ -243,6 +273,7 @@ const ROLES: [&str; 25] = [
     "paper",
     "errorReason",
     "errorDetails",
+    "picturesMissing",
     // The lists, in the order of `Row::parts`.
     "people",
     "invitation",
@@ -343,6 +374,11 @@ pub struct ReadingRust {
     flagged: bool,
     zoom: f64,
     allowed_senders: QStringList,
+    /// A screen reader runs.
+    read_aloud: bool,
+    /// What it reads and where it is, once it has begun.
+    aloud: Option<ReadingAloud>,
+    read_at: usize,
     /// The rows as Qt knows them.
     rows: Vec<Held>,
     face: Face,
@@ -351,12 +387,25 @@ pub struct ReadingRust {
     view: ReadingView,
 }
 
+/// A number that no sender can know.
+fn chance() -> usize {
+    let number = getrandom::u32().unwrap_or_else(|error| {
+        tracing::error!(%error, "the system gives no random numbers");
+        // The standard library's, which it had from the system earlier.
+        #[allow(clippy::cast_possible_truncation)] // Any part of it will do.
+        let other = RandomState::new().hash_one(0) as u32;
+        other
+    });
+    usize::try_from(number).unwrap_or(0)
+}
+
 impl Default for ReadingRust {
     fn default() -> Self {
         let window = WINDOW.get();
         let view = window.map_or_else(ReadingView::default, |(pane, message)| {
             ReadingView::of_window(pane, message)
         });
+        let view = view.seeded(chance());
         let face = view.face();
         Self {
             window: window.map(|(_, message)| message),
@@ -370,6 +419,9 @@ impl Default for ReadingRust {
             flagged: false,
             zoom: zoom(),
             allowed_senders: QStringList::default(),
+            read_aloud: screen_reader_active(),
+            aloud: None,
+            read_at: 0,
             rows: Vec::new(),
             face,
             gist: Gist::default(),
@@ -385,6 +437,8 @@ fn zoom() -> f64 {
 
 impl cxx_qt::Initialize for qobject::Reading {
     fn initialize(self: Pin<&mut Self>) {
+        static FOLLOWING: Once = Once::new();
+        FOLLOWING.call_once(|| follow_screen_reader(hub::screen_reader_changed));
         let thread = self.qt_thread();
         let in_window = self.window.is_some();
         if in_window {
@@ -443,7 +497,7 @@ fn qt_index(index: usize) -> i32 {
 
 impl qobject::Reading {
     /// Lets the view logic do something, then shows what came of it.
-    fn with(mut self: Pin<&mut Self>, call: impl FnOnce(&mut ReadingView)) {
+    pub(crate) fn with(mut self: Pin<&mut Self>, call: impl FnOnce(&mut ReadingView)) {
         call(&mut self.as_mut().rust_mut().view);
         self.show();
     }
@@ -469,6 +523,10 @@ impl qobject::Reading {
             "Qt sees the view's rows"
         );
         self.as_mut().show_face();
+        if self.read_aloud {
+            self.as_mut().rust_mut().view.collect_aloud();
+            self.as_mut().renew_aloud(&next);
+        }
         self.tell_commands();
         let gist = gist(&next);
         if gist != self.gist {
@@ -479,6 +537,7 @@ impl qobject::Reading {
                 open = gist.open,
                 body = gist.body,
                 pictures_blocked = gist.pictures_blocked,
+                pictures_missing = gist.pictures_missing,
                 answer = gist.answer,
                 files = gist.files,
                 "message shown"
@@ -499,6 +558,82 @@ impl qobject::Reading {
                 Effect::Announce(text) => self.as_mut().announcement(QString::from(&text)),
                 Effect::Tell(notice) => hub::tell(notice),
                 Effect::Copy(text) => copy_to_clipboard(&QString::from(&text)),
+                Effect::Collect(messages) => self.collect(messages),
+            }
+        }
+    }
+
+    /// A screen reader began or ended.
+    pub(crate) fn set_read_aloud(mut self: Pin<&mut Self>, active: bool) {
+        if self.read_aloud == active {
+            return;
+        }
+        let mut this = self.as_mut().rust_mut();
+        this.read_aloud = active;
+        this.aloud = None;
+        self.as_mut().read_aloud_changed();
+        self.show();
+    }
+
+    /// Reads what messages say on a thread of its own: one made to be slow takes a second.
+    fn collect(&self, messages: Vec<Wanted>) {
+        tracing::debug!(
+            count = messages.len(),
+            "messages collected for a screen reader"
+        );
+        let thread = self.qt_thread();
+        let started = std::thread::Builder::new()
+            .name("read-aloud".to_owned())
+            .spawn(move || {
+                for wanted in messages {
+                    let Some(aloud) = wanted.read() else {
+                        continue;
+                    };
+                    let told = thread.queue(move |reading| {
+                        reading.with(|view| view.collected(&wanted, aloud));
+                    });
+                    if told.is_err() {
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = started {
+            tracing::error!(%error, "what a message says cannot be collected");
+        }
+    }
+
+    fn begin_aloud(mut self: Pin<&mut Self>) -> QString {
+        let rows: Vec<Rc<Row>> = self.rows.iter().map(|held| Rc::clone(&held.row)).collect();
+        let aloud = self.view.aloud(&rows);
+        let text = QString::from(aloud.text());
+        let mut this = self.as_mut().rust_mut();
+        this.aloud = Some(aloud);
+        this.read_at = 0;
+        text
+    }
+
+    fn read_at(mut self: Pin<&mut Self>, position: i32) -> QPointF {
+        let position = usize::try_from(position).unwrap_or(0);
+        self.as_mut().rust_mut().read_at = position;
+        let place = self.aloud.as_ref().and_then(|aloud| aloud.place(position));
+        place.map_or(QPointF::new(-1.0, 0.0), |(row, part)| {
+            QPointF::new(f64::from(qt_index(row)), part)
+        })
+    }
+
+    /// Tells the screen reader's text what changed, if one is being read.
+    fn renew_aloud(mut self: Pin<&mut Self>, rows: &[Rc<Row>]) {
+        let Some(old) = self.as_mut().rust_mut().aloud.take() else {
+            return;
+        };
+        let next = self.view.aloud(rows);
+        let renewal = old.renewal(&next, self.read_at);
+        self.as_mut().rust_mut().aloud = Some(next);
+        match renewal {
+            None => {}
+            Some(Renewal::Anew) => self.aloud_anew(),
+            Some(Renewal::Part { at, removed, text }) => {
+                self.aloud_changed(qt_index(at), qt_index(removed), QString::from(&text));
             }
         }
     }
@@ -704,19 +839,43 @@ impl qobject::Reading {
         if hub::front() != self.window {
             return;
         }
-        let invitation = self.view.invitation_row().is_some();
+        let row = self.view.invitation_row();
+        let invitation = row.is_some();
+        let takes_proposals = row.is_some_and(|row| self.view.to_propose(row).is_some());
         let senders = &self.face.allowed_senders;
         let changed = acting::with(|acting| {
             let mut changed = acting.invitation != invitation || acting.allowed_senders != *senders;
             let newest = self.view.to_answer();
             changed |= std::mem::replace(&mut acting.newest, newest.clone()) != newest;
+            changed |= acting.takes_proposals != takes_proposals;
             acting.invitation = invitation;
+            acting.takes_proposals = takes_proposals;
             acting.allowed_senders.clone_from(senders);
             changed
         });
         if changed {
             hub::acting_changed();
         }
+    }
+
+    /// Hands the meeting of a row to `MeetingProposal`, then opens it.
+    fn propose_time(self: Pin<&mut Self>, row: i32) {
+        let row = usize::try_from(row).ok();
+        if let Some(about) = row.and_then(|row| self.view.to_propose(row)) {
+            hub::meeting_proposal(move |proposal| proposal.open(about));
+            hub::request(CommandId::ProposeTime.id());
+        }
+    }
+
+    /// The same for the invitation shown, from the palette.
+    pub(crate) fn propose_shown(self: Pin<&mut Self>) {
+        let row = self.view.invitation_row();
+        self.propose_time(row.map_or(-1, qt_index));
+    }
+
+    /// Sends what was chosen there.
+    pub(crate) fn propose(self: Pin<&mut Self>, proposal: Proposal) {
+        self.with(|view| view.propose(proposal));
     }
 
     fn answer_invitation(self: Pin<&mut Self>, row: i32, answer: &QString) {
@@ -768,8 +927,9 @@ impl qobject::Reading {
             17 => QVariant::from(&row.paper),
             18 => text(&row.error_reason),
             19 => text(&row.error_details),
+            20 => text(row.pictures_missing),
             part => {
-                usize::try_from(part - 20).map_or_else(|_| QVariant::default(), |at| held.part(at))
+                usize::try_from(part - 21).map_or_else(|_| QVariant::default(), |at| held.part(at))
             }
         }
     }

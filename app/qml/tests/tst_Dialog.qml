@@ -248,7 +248,7 @@ TestCase {
     Component {
         id: windowComponent
 
-        T.ApplicationWindow {
+        Window {
             property alias behind: behind
             property alias dialog: dialog
             property alias choice: choice
@@ -319,6 +319,74 @@ TestCase {
             h.dialog.close()
             tryCompare(h.dialog, "visible", false)
         }
+    }
+
+    // Esc, a line of the menu and a press outside: at no moment has anything else the keyboard, whether it is
+    // behind the dialog, or remembered there although it is hidden.
+    function test_no_way_of_closing_passes_behind_the_dialog_data() {
+        return [{ tag: "escape" }, { tag: "line" }, { tag: "press outside" }, { tag: "press outside, right button" }]
+    }
+
+    function test_no_way_of_closing_passes_behind_the_dialog(data) {
+        const h = createTemporaryObject(windowComponent, testCase)
+        h.requestActivate()
+        tryVerify(() => h.active)
+        const menu = findChild(h.choice, "dropDownMenu")
+        const passed = []
+        const record = () => {
+            const item = h.activeFocusItem
+            if (item !== h.choice && item !== h.other && !(item instanceof MenuItem) && item !== menu.contentItem)
+                passed.push(String(item))
+        }
+        h.behind.forceActiveFocus(Qt.TabFocusReason)
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        h.behind.visible = false
+        for (let round = 0; round < 3; ++round) {
+            h.choice.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Space)
+            tryVerify(() => menu.opened)
+            h.activeFocusItemChanged.connect(record)
+            if (data.tag === "escape") {
+                keyClick(Qt.Key_Escape)
+            } else if (data.tag === "line") {
+                keyClick(Qt.Key_Return)
+            } else {
+                mouseClick(h.dialog.contentItem, h.dialog.width - 10, h.dialog.contentItem.height - 10,
+                           data.tag.endsWith("right button") ? Qt.RightButton : Qt.LeftButton)
+            }
+            tryCompare(menu, "visible", false)
+            wait(0)
+            h.activeFocusItemChanged.disconnect(record)
+            compare(passed, [])
+            verify(h.choice.activeFocus)
+        }
+    }
+
+    // The keyboard is on the first item from the start, not from the end of the fade, and what is pressed
+    // meanwhile counts.
+    function test_keys_while_it_opens() {
+        const h = make()
+        h.opener.forceActiveFocus(Qt.TabFocusReason)
+        h.dialog.openFromKeyboard()
+        verify(h.second.activeFocus)
+        verify(h.second.visualFocus)
+        verify(!h.dialog.opened)
+        keyClick(Qt.Key_Backtab)
+        verify(h.first.activeFocus)
+        tryVerify(() => h.dialog.opened)
+        verify(h.first.activeFocus)
+
+        // Closed there and opened again at once: it begins with its first item, not where it was left.
+        keyClick(Qt.Key_Escape)
+        verify(h.opener.activeFocus)
+        verify(h.dialog.visible)
+        h.dialog.openFromKeyboard()
+        verify(h.second.activeFocus)
+        keyClick(Qt.Key_Backtab)
+        verify(h.first.activeFocus)
+        tryVerify(() => h.dialog.opened)
+        verify(h.first.activeFocus)
     }
 
     function test_tab_is_trapped() {

@@ -6,6 +6,7 @@
 use cxx_qt_lib::{CaseSensitivity, QByteArray, QColor, QString, QStringList};
 use my_mail_compose::link_target;
 
+use super::long_words;
 use super::paste::{self, Clipboard, Paste};
 
 #[cxx_qt::bridge]
@@ -724,6 +725,11 @@ pub(crate) fn clipboard_picture(primary: bool) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then(|| bytes.as_slice().to_vec())
 }
 
+/// What a document or the clipboard holds, without the places that are ours.
+fn joined(text: &QString) -> String {
+    long_words::join(&text.to_string()).into_owned()
+}
+
 impl qobject::Editor {
     fn can_paste(&self, plain: bool) -> bool {
         let words = !qobject::clipboard_text(false).is_empty();
@@ -757,12 +763,16 @@ impl qobject::Editor {
         quote_indent: f64,
     ) {
         // SAFETY: as above.
-        unsafe { qobject::load_text(document, html, line_height, quote_indent) }
+        unsafe {
+            let html = QString::from(&*long_words::part_html(&html.to_string()));
+            qobject::load_text(document, &html, line_height, quote_indent);
+        }
     }
 
     unsafe fn html(&self, document: *mut qobject::QQuickTextDocument) -> QString {
         // SAFETY: as above.
-        unsafe { qobject::text_html(document, 0, i32::MAX) }
+        let html = unsafe { qobject::text_html(document, 0, i32::MAX) };
+        QString::from(&*long_words::join(&html.to_string()))
     }
 
     unsafe fn revision(&self, document: *mut qobject::QQuickTextDocument) -> i32 {
@@ -864,9 +874,10 @@ impl qobject::Editor {
         plain: bool,
     ) -> QString {
         let clipboard = Clipboard {
-            own: qobject::clipboard_own(primary).to_string(),
-            html: qobject::clipboard_html(primary).to_string(),
-            text: qobject::clipboard_text(primary).to_string(),
+            // Qt itself puts there what is selected, with the places of `long_words`.
+            own: joined(&qobject::clipboard_own(primary)),
+            html: joined(&qobject::clipboard_html(primary)),
+            text: joined(&qobject::clipboard_text(primary)),
             picture: qobject::clipboard_has_picture(primary),
             files: !qobject::clipboard_files(primary).is_empty(),
         };
@@ -874,8 +885,14 @@ impl qobject::Editor {
         let has_picture =
             |name: &str| unsafe { qobject::has_picture(document, &QString::from(name)) };
         let (html, text) = match paste::paste(&clipboard, plain, has_picture) {
-            Paste::Html(html) => (QString::from(&html), QString::default()),
-            Paste::Text(text) => (QString::default(), QString::from(&text)),
+            Paste::Html(html) => (
+                QString::from(&*long_words::part_html(&html)),
+                QString::default(),
+            ),
+            Paste::Text(text) => (
+                QString::default(),
+                QString::from(&*long_words::part_text(&text)),
+            ),
             Paste::Picture => return QString::from("picture"),
             Paste::Files => return QString::from("files"),
             Paste::Nothing => return QString::default(),
@@ -888,7 +905,9 @@ impl qobject::Editor {
     unsafe fn copy(&self, document: *mut qobject::QQuickTextDocument, start: i32, end: i32) {
         // SAFETY: as above.
         let own = unsafe { qobject::text_html(document, start, end) };
-        if let Some((html, text)) = paste::copy(&own.to_string()) {
+        let own = joined(&own);
+        if let Some((html, text)) = paste::copy(&own) {
+            let own = QString::from(&own);
             qobject::set_clipboard(&QString::from(&html), &QString::from(&text), &own);
         } else {
             tracing::warn!("the selection is longer than a message; nothing was copied");

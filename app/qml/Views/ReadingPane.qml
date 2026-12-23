@@ -48,7 +48,7 @@ FocusScope {
     signal datesRequested(Item button, bool byKeyboard)
     signal snoozeRequested(Item button, bool byKeyboard)
     // "Propose a new time" on the invitation of this row.
-    signal proposeRequested(int row)
+    signal proposeRequested(int row, Item button, bool byKeyboard)
 
     readonly property bool hasMessage: bar.hasMessage && !hasSeveral
     readonly property bool hasSeveral: several.item !== null
@@ -59,7 +59,7 @@ FocusScope {
         byKeyboard = reason === Qt.TabFocusReason || reason === Qt.BacktabFocusReason
                      || reason === Qt.ShortcutFocusReason
         if (hasMessage)
-            scroller.forceActiveFocus(reason)
+            scroller.stop.forceActiveFocus(reason)
         else if (hasSeveral)
             (several.item as Item).nextItemInFocusChain(true).forceActiveFocus(reason)
         else if (bar.stop)
@@ -137,6 +137,8 @@ FocusScope {
         readonly property int quarter: height > 0 ? Math.floor(4 * contentY / height) : 0
         // A view that went has left room for the pictures of one that had to do without.
         property bool roomLeft: false
+        // Its pictures were asked for: the other messages wait until it has them.
+        property ReadingMessage favoured: null
 
         onQuarterChanged: buildViews()
 
@@ -154,7 +156,11 @@ FocusScope {
             const starved = pages.filter((page) => page.away === 0 && page.message.pageView?.starved)
             let ahead = 0
             const live = pages.filter((page) => {
-                if (page.away === 0 || page.message.pageView?.inUse)
+                if (page.message.pageView?.inUse)
+                    return true
+                if (favoured)
+                    return page.message === favoured
+                if (page.away === 0)
                     return true
                 // What is on screen gets the room first.
                 return starved.length === 0 && page.away < (page.message.live ? 2 : 1) * height
@@ -166,13 +172,40 @@ FocusScope {
                     roomLeft = true
                 }
             }
-            if (roomLeft && starved.length > 0) {
-                roomLeft = false
-                for (const page of starved)
-                    page.message.pageView.feed()
-            }
+            if (roomLeft && starved.length > 0)
+                feeding.restart()
             for (const page of live)
                 page.message.live = true
+        }
+
+        // Once for all the views that go while it is scrolled: each time the page is loaded again.
+        Timer {
+            id: feeding
+
+            interval: 100
+            onTriggered: {
+                if (scroller.favoured)
+                    return
+                scroller.roomLeft = false
+                for (let at = 0; at < messages.count; ++at) {
+                    const message = messages.itemAt(at) as ReadingMessage
+                    const top = message ? content.y + message.y : 0
+                    if (message?.starved && top < scroller.contentY + scroller.height
+                            && top + message.height > scroller.contentY)
+                        message.pageView.feed(false)
+                }
+            }
+        }
+
+        // The others give up their room for the pictures of this one, and come back when it is drawn.
+        function favour(message: ReadingMessage) {
+            favoured = message
+            buildViews()
+            roomLeft = false
+            message.pageView?.feed(true)
+            if (!message.isDrawing)
+                favoured = null
+            Qt.callLater(buildViews)
         }
 
         // Builds what is less than a screen away, so that Tab always finds the next message, and the
@@ -310,6 +343,37 @@ FocusScope {
                 contentY = Math.max(0, Math.min(end, bottom - height + room))
         }
 
+        // Where the keyboard is when it is on the message: on its text for a screen reader while one runs.
+        readonly property Item stop: aloud.item as Item ?? scroller
+
+        readonly property point nowhere: Qt.point(-1, 0)
+        property point awaited: nowhere
+
+        function followAwaited() {
+            if (awaited.x >= 0)
+                follow(awaited.x, awaited.y)
+        }
+
+        // What the screen reader says is on screen, about: a row is as far along as its text is.
+        function follow(row: int, part: real) {
+            const message = messages.itemAt(row) as ReadingMessage
+            // A message that is not laid out yet has no such place: it is gone to when it is.
+            awaited = message?.isUnmeasured ? Qt.point(row, part) : nowhere
+            if (!message)
+                return
+            const page = message.pageView
+            const inner = page?.scrolls ? page.contentHeight - page.height : 0
+            let to = content.y + message.y + part * (message.height + inner)
+            if (inner > 0) {
+                const top = page.mapToItem(contentItem, 0, 0).y
+                const within = Math.max(0, Math.min(inner, to - top - height / 2))
+                page.scrollTo(within)
+                to -= within
+            }
+            if (to < contentY + line || to > contentY + height - 2 * line)
+                contentY = Math.max(0, Math.min(end, to - Theme.space20))
+        }
+
         objectName: "readingScroller"
         anchors.left: parent.left
         anchors.right: parent.right
@@ -329,7 +393,9 @@ FocusScope {
         // The message itself is not a Tab stop (§4.3), so Qt would start Tab at the window's first
         // one: it goes on from here, or from the text that was clicked.
         function step(forward: bool) {
-            pane.focusItem.nextItemInFocusChain(forward)
+            // The text for a screen reader is behind the whole message, and stands for the pane.
+            const from = pane.focusItem === aloud.item ? scroller : pane.focusItem
+            from.nextItemInFocusChain(forward)
                 .forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
         }
 
@@ -428,7 +494,6 @@ FocusScope {
                     reading: pane.reading
                     search: pane.search
                     card: pane.conversation
-                    proposing: pane.commands.available.includes("propose-time")
                     htmlView: pane.htmlView
                     gap: content.spacing
                     onHasPageChanged: {
@@ -437,7 +502,18 @@ FocusScope {
                         Qt.callLater(scroller.buildViews)
                     }
                     onStarvedChanged: Qt.callLater(scroller.buildViews)
-                    onProposeRequested: pane.proposeRequested(index)
+                    onIsDrawingChanged: {
+                        if (!isDrawing && scroller.favoured === this) {
+                            scroller.favoured = null
+                            Qt.callLater(scroller.buildViews)
+                        }
+                    }
+                    onIsUnmeasuredChanged: {
+                        if (!isUnmeasured && scroller.awaited.x === index)
+                            Qt.callLater(scroller.followAwaited)
+                    }
+                    onLackingPicturesRequested: scroller.favour(this)
+                    onProposeRequested: (button, byKeyboard) => pane.proposeRequested(index, button, byKeyboard)
                     // Up and Down go through the lines; in a message that is open they scroll.
                     Keys.onPressed: (event) => event.accepted = !open && event.modifiers === Qt.NoModifier
                         && (event.key === Qt.Key_Up && scroller.goTo(index - 1)
@@ -456,6 +532,34 @@ FocusScope {
             }
         }
 
+        // The last thing in it, so that reading on ends with it and nothing is read twice.
+        Loader {
+            id: aloud
+
+            // Another object: a screen reader reads what the keyboard comes to.
+            function begin() {
+                active = false
+                active = Qt.binding(() => pane.reading.readAloud && pane.hasMessage)
+            }
+
+            // It takes the keyboard from the pane when it comes, and leaves it there when it goes.
+            onItemChanged: {
+                const item = this.item as Item
+                if (item ? scroller.activeFocus : activeFocus)
+                    (item ?? scroller).forceActiveFocus(Qt.OtherFocusReason)
+            }
+
+            objectName: "aloudLoader"
+            y: scroller.contentY
+            width: content.width
+            active: pane.reading.readAloud && pane.hasMessage
+            sourceComponent: ReadingAloud {
+                reading: pane.reading
+                keyItems: [scroller, pane]
+                onPlaced: (row, part) => scroller.follow(row, part)
+            }
+        }
+
         Accessible.role: Accessible.Document
         Accessible.name: pane.reading.subject
         Accessible.focusable: true
@@ -467,7 +571,7 @@ FocusScope {
         anchors.fill: scroller
         inside: true
         targetRadius: 0
-        shown: scroller.activeFocus && pane.byKeyboard
+        shown: (scroller.activeFocus || aloud.activeFocus) && pane.byKeyboard
     }
 
     // --- The keyboard ------------------------------------------------------------------------------
@@ -516,7 +620,7 @@ FocusScope {
         // A press on the message takes the keyboard there; what is under it still gets the press.
         target: scroller
         onPressedChanged: if (pressed) pane.byKeyboard = false
-        onTapped: if (pane.hasMessage && !pane.activeFocus) scroller.forceActiveFocus(Qt.MouseFocusReason)
+        onTapped: if (pane.hasMessage && !pane.activeFocus) scroller.stop.forceActiveFocus(Qt.MouseFocusReason)
     }
 
     Connections {
@@ -536,12 +640,17 @@ FocusScope {
                 scroller.held = null
                 scroller.atEnd = -1
                 scroller.unfolded = -1
+                scroller.awaited = scroller.nowhere
                 scroller.contentY = 0
                 return
             }
             const item = messages.itemAt(row)
             if (item)
                 scroller.show(item)
+        }
+
+        function onAloudAnew() {
+            aloud.begin()
         }
 
         function onAnnouncement(text: string) {

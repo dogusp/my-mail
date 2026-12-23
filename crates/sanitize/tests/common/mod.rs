@@ -41,9 +41,13 @@ fn listed(list: &str, word: &str) -> bool {
     !word.is_empty() && !word.contains(' ') && list.contains(&format!(" {word} "))
 }
 
-/// Sanitises `html` under both policies and checks everything that must hold for any input.
+/// Sanitises `html` under every policy and checks everything that must hold for any input.
 pub(crate) fn check(html: &str) {
-    for policy in [Policy::default(), Policy::allowing_remote_pictures()] {
+    for policy in [
+        Policy::default(),
+        Policy::allowing_remote_pictures(),
+        Policy::for_writing(),
+    ] {
         check_with(html, &policy);
     }
 }
@@ -63,6 +67,11 @@ pub(crate) fn check_any(html: &str, policy: &Policy) -> Sanitized {
     let again = sanitize(&result.html(), policy);
     assert_eq!(again.body(), result.body(), "not stable: {html:?}");
     assert_eq!(again.css(), result.css(), "not stable: {html:?}");
+    // Whoever is given the result sees no reason for paper that was not there before.
+    assert!(!result.report().plain || again.report().plain, "{html:?}");
+    if result.report().plain {
+        cannot_draw(&result);
+    }
     assert_eq!(again.report().links, result.report().links);
     assert_eq!(again.report().inline_parts, result.report().inline_parts);
     if policy.remote_content == RemoteContent::Block {
@@ -77,6 +86,97 @@ pub(crate) fn check_any(html: &str, policy: &Policy) -> Sanitized {
     }
     assert!(!again.report().limits.text_is_missing() || result.report().limits.text_is_missing());
     result
+}
+
+/// What a plain message has neither in its tags nor in its rules. The lists are not the sanitiser's.
+const TAGS_THAT_DRAW: [&str; 15] = [
+    "<img",
+    "<hr",
+    "<mark",
+    "<caption",
+    "<col",
+    "<ruby",
+    " frame=",
+    " rules=",
+    " nowrap=",
+    " height=",
+    " hidden=",
+    " background=",
+    " bgcolor=",
+    " color=",
+    " bordercolor=",
+];
+const STYLES_THAT_DRAW: [&str; 27] = [
+    "border",
+    "background",
+    "outline",
+    "shadow",
+    "overflow",
+    "width",
+    "height",
+    "float",
+    "display",
+    "position",
+    "nowrap",
+    "color",
+    "spacing",
+    "visibility",
+    "opacity",
+    "url(",
+    "gradient",
+    "calc(",
+    "overline",
+    "wavy",
+    "!important",
+    "flex",
+    "grid",
+    "transform",
+    "aspect",
+    "gap",
+    "keep-all",
+];
+
+/// Whether a plain message has nothing in it that could draw.
+fn cannot_draw(result: &Sanitized) {
+    let mut styles = vec![result.css().to_owned()];
+    // Every `<` that is not a tag's is escaped, and so is every `>` and `"` in a value.
+    for tag in result.body().split('<').skip(1) {
+        let mut rest = tag.split_once('>').unwrap().0;
+        let mut names = String::from("<");
+        while let Some((before, after)) = rest.split_once('"') {
+            let (value, after) = after.split_once('"').unwrap();
+            names.push_str(before);
+            match before.rsplit_once(' ').map(|(_, name)| name) {
+                Some("style=") => styles.push(value.replace("&quot;", "\"")),
+                Some("border=") => assert_eq!(value.trim(), "0", "{tag}"),
+                Some("width=") => assert_eq!(value.trim(), "100%", "{tag}"),
+                _ => {}
+            }
+            rest = after;
+        }
+        for word in TAGS_THAT_DRAW {
+            assert!(!names.contains(word), "{word} in {tag}");
+        }
+    }
+    for css in styles {
+        // What is between quotation marks is the sender's own words, as names of fonts and classes are.
+        let css: String = css.split('"').step_by(2).collect();
+        for part in css.split_inclusive([';', '{', '}']) {
+            // An unknown word says nothing to a browser in these.
+            let takes_words = ["font", "list-style", "text-align", "direction", "hyphens"]
+                .iter()
+                .any(|name| part.starts_with(name));
+            if part.ends_with('{') || (takes_words && !part.contains("url(")) {
+                continue;
+            }
+            let part = part
+                .replace("line-height:", "")
+                .replace("text-transform:", "");
+            for word in STYLES_THAT_DRAW {
+                assert!(!part.contains(word), "{word} in {css}");
+            }
+        }
+    }
 }
 
 fn is_safe(result: &Sanitized, remote: RemoteContent) {

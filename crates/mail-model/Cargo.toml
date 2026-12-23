@@ -14,6 +14,9 @@ thiserror.workspace = true
 # getrandom). Parsing is ours and stricter than uuid's (only the hyphenated form).
 uuid = { workspace = true, features = ["std", "v4"] }
 
+# One way to write the letters of a file name (NFC), as every system takes it. In the tree already.
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+
 [lints]
 workspace = true
 

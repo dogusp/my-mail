@@ -9,10 +9,11 @@ use cxx_qt::{CxxQtType as _, Threading as _};
 use cxx_qt_lib::{QColor, QString, QUrl};
 use my_mail_sanitize::{Colour, PageColours};
 
+use super::hub;
 use super::mail_body::{Body, Failure, Loaded, Stage};
 use super::mail_engine;
 use super::mail_marks;
-use super::mail_page::Deliver;
+use super::mail_page::{Deliver, Missing};
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -57,6 +58,7 @@ pub mod qobject {
             background: &QColor,
             text: &QColor,
             link: &QColor,
+            quote: &QColor,
             dark: bool,
         );
 
@@ -64,9 +66,10 @@ pub mod qobject {
         #[qinvokable]
         fn retry(self: Pin<&mut MailBody>);
 
-        /// Loads a `starved` page again, for the room there is now.
+        /// Loads a page that lacks pictures again, for the room there is now. What has to be fetched once
+        /// more is only when the reader `asked`.
         #[qinvokable]
-        fn feed(self: Pin<&mut MailBody>);
+        fn feed(self: Pin<&mut MailBody>, asked: bool);
 
         /// The profile the view must have, with the engine started; null, and `state` "failed",
         /// when there is no safe one.
@@ -151,6 +154,8 @@ pub struct MailBodyRust {
     can_retry: bool,
     starved: bool,
     body: Body,
+    /// What the reading pane was told of the page's pictures.
+    told: Option<(String, Missing)>,
 }
 
 impl Default for MailBodyRust {
@@ -163,6 +168,7 @@ impl Default for MailBodyRust {
             can_retry: false,
             starved: false,
             body,
+            told: None,
         }
     }
 }
@@ -174,12 +180,14 @@ impl qobject::MailBody {
         background: &QColor,
         text: &QColor,
         link: &QColor,
+        quote: &QColor,
         dark: bool,
     ) {
         let colours = PageColours {
             background: colour(background),
             text: colour(text),
             link: colour(link),
+            quote: colour(quote),
             dark,
         };
         let deliver = self.deliver();
@@ -200,9 +208,9 @@ impl qobject::MailBody {
         }
     }
 
-    fn feed(mut self: Pin<&mut Self>) {
+    fn feed(mut self: Pin<&mut Self>, asked: bool) {
         let deliver = self.deliver();
-        if self.as_mut().rust_mut().body.feed(deliver) {
+        if self.as_mut().rust_mut().body.feed(asked, deliver) {
             self.publish();
         }
     }
@@ -331,6 +339,14 @@ impl qobject::MailBody {
         if self.starved != starved {
             self.as_mut().rust_mut().starved = starved;
             self.as_mut().starved_changed();
+        }
+        let missing = self.rust().body.missing();
+        let missing = missing.map(|(page, missing)| (page.to_owned(), missing));
+        if let Some((page, missing)) = missing
+            && self.told.as_ref() != Some(&(page.clone(), missing))
+        {
+            self.as_mut().rust_mut().told = Some((page.clone(), missing));
+            hub::pictures_missing(page, missing);
         }
         let state_changed = self.state != state;
         self.as_mut().rust_mut().state = state;

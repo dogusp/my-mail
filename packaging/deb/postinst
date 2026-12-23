@@ -1,0 +1,18 @@
+#!/bin/sh
+# Lets the mail viewer make its sandbox where AppArmor forbids it (packaging/apparmor/README.md).
+set -e
+
+shipped=/opt/my-mail/share/apparmor/my-mail
+profile=/etc/apparmor.d/my-mail
+
+if [ "$1" = configure ] && command -v apparmor_parser >/dev/null && [ -d /etc/apparmor.d ]; then
+    # AppArmor 3 cannot read it, and does not need it.
+    if apparmor_parser --skip-kernel-load --skip-cache "$shipped" >/dev/null 2>&1; then
+        install -m 644 "$shipped" "$profile"
+        # Not in a container or where AppArmor is off; then it is read at the next start.
+        if command -v aa-enabled >/dev/null && aa-enabled --quiet 2>/dev/null; then
+            apparmor_parser --replace --write-cache "$profile" || \
+                echo "my-mail: AppArmor did not take the profile $profile; formatted messages may not be shown." >&2
+        fi
+    fi
+fi

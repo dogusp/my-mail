@@ -140,17 +140,24 @@ Flickable {
             objectName: "signatureBox"
             visible: page.any
             width: parent.width
-            height: Theme.headerHeight * 2 + Theme.signatureBoxHeight
+            height: (stacked ? side.ownHeight : 0) + nameRow.height + formatBar.height + Theme.signatureBoxHeight
             radius: Theme.radiusCard
             color: Theme.window
             border.width: Theme.borderWidth
             border.color: Theme.border
 
+            // Large text or a narrow window: the list stands above the editor, not beside it.
+            readonly property bool stacked: width - Theme.signatureListWidth < Theme.signatureEditorLeast
+
             Item {
                 id: side
 
-                width: Theme.signatureListWidth
-                height: parent.height
+                width: box.stacked ? parent.width : Theme.signatureListWidth
+                height: box.stacked ? ownHeight : parent.height
+
+                // Above the editor: up to three names, and the button.
+                readonly property real ownHeight: Math.min(3, nameList.count) * Theme.control
+                                                  + names.anchors.bottomMargin + 2 * names.padding
 
                 T.Control {
                     id: names
@@ -166,6 +173,7 @@ Flickable {
 
                         model: page.writing.signatureNames
                         currentIndex: page.writing.current
+                        highlightMoveDuration: 0
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
                         keyNavigationEnabled: false
@@ -236,23 +244,24 @@ Flickable {
                 }
 
                 Line {
-                    width: Theme.borderWidth
-                    height: parent.height
+                    width: box.stacked ? parent.width : Theme.borderWidth
+                    height: box.stacked ? Theme.borderWidth : parent.height
                     anchors.right: parent.right
+                    anchors.bottom: parent.bottom
                 }
             }
 
             Item {
-                anchors.left: side.right
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
+                x: box.stacked ? 0 : side.width
+                y: box.stacked ? side.ownHeight : 0
+                width: parent.width - x
+                height: parent.height - y
 
                 Item {
                     id: nameRow
 
                     width: parent.width
-                    height: Theme.headerHeight
+                    height: Math.max(Theme.headerHeight, nameField.height + 2 * Theme.space6)
 
                     Label {
                         id: nameLabel
@@ -434,8 +443,10 @@ Flickable {
 
             readonly property real choiceWidth: Math.min(Theme.signatureChoiceWidth, Math.floor(width / 3))
             readonly property real nameWidth: width - 2 * (choiceWidth + Theme.space12)
+            readonly property list<string> kinds: ["New messages", "Replies and forwards"]
 
             Row {
+                visible: !box.stacked
                 width: parent.width
                 bottomPadding: Theme.space6
                 spacing: Theme.space12
@@ -445,7 +456,7 @@ Flickable {
                     height: 1
                 }
                 Repeater {
-                    model: ["New messages", "Replies and forwards"]
+                    model: choiceTable.kinds
 
                     delegate: Label {
                         required property string modelData
@@ -479,39 +490,69 @@ Flickable {
                     }
 
                     width: choiceTable.width
-                    height: Theme.signatureChoiceHeight
+                    height: Theme.signatureChoiceHeight * (box.stacked ? 3 : 1)
 
                     Line {
                         width: parent.width
                     }
 
-                    Row {
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: Theme.space12
+                    // One of its choices: beside its name, or in a line of its own with its words before it.
+                    component Choice: Item {
+                        id: line
+
+                        required property int kind
+                        property alias currentIndex: list.currentIndex
+                        property alias listName: list.objectName
+
+                        x: box.stacked ? 0 : choiceTable.nameWidth + Theme.space12
+                                             + kind * (choiceTable.choiceWidth + Theme.space12)
+                        y: box.stacked ? (kind + 1) * height : 0
+                        width: box.stacked ? choiceTable.width : choiceTable.choiceWidth
+                        height: Theme.signatureChoiceHeight
 
                         Label {
-                            width: choiceTable.nameWidth
-                            height: Theme.control
-                            textStyle: Label.Base
-                            text: choice.modelData
-                            elide: Text.ElideMiddle
+                            visible: box.stacked
+                            anchors.left: parent.left
+                            anchors.right: list.left
+                            anchors.rightMargin: Theme.space12
+                            anchors.verticalCenter: parent.verticalCenter
+                            textStyle: Label.Sm
+                            weight: Theme.weightMedium
+                            tone: Label.Muted
+                            text: choiceTable.kinds[line.kind]
+                            wrapMode: Text.Wrap
+                            Accessible.ignored: true
                         }
+
                         DropDown {
-                            objectName: "newChoice" + choice.index
-                            width: choiceTable.choiceWidth
-                            name: "New messages, " + choice.modelData
+                            id: list
+
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: box.stacked ? Math.floor(parent.width / 2) : parent.width
+                            name: choiceTable.kinds[line.kind] + ", " + choice.modelData
                             choices: page.offered
-                            currentIndex: choice.signatureOf(page.writing.newChoices)
-                            onChosen: (picked) => choice.choose(false, picked)
+                            onChosen: (picked) => choice.choose(line.kind === 1, picked)
                         }
-                        DropDown {
-                            objectName: "replyChoice" + choice.index
-                            width: choiceTable.choiceWidth
-                            name: "Replies and forwards, " + choice.modelData
-                            choices: page.offered
-                            currentIndex: choice.signatureOf(page.writing.replyChoices)
-                            onChosen: (picked) => choice.choose(true, picked)
-                        }
+                    }
+
+                    Label {
+                        width: box.stacked ? parent.width : choiceTable.nameWidth
+                        height: Theme.signatureChoiceHeight
+                        verticalAlignment: Text.AlignVCenter
+                        textStyle: Label.Base
+                        text: choice.modelData
+                        elide: Text.ElideMiddle
+                    }
+                    Choice {
+                        kind: 0
+                        listName: "newChoice" + choice.index
+                        currentIndex: choice.signatureOf(page.writing.newChoices)
+                    }
+                    Choice {
+                        kind: 1
+                        listName: "replyChoice" + choice.index
+                        currentIndex: choice.signatureOf(page.writing.replyChoices)
                     }
                 }
             }

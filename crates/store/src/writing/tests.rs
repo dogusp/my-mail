@@ -73,6 +73,11 @@ fn queued(state: &str) -> OutboxRow {
         unanswered: false,
         uploads_pending: true,
         queued_at: Timestamp::from_unix_millis(9),
+        agreed: Agreed {
+            version: 3,
+            account: AccountId::from_bytes([7; 16]).unwrap(),
+            files: vec![4, 5],
+        },
     }
 }
 
@@ -215,6 +220,115 @@ async fn a_file_is_kept_until_neither_side_needs_it() {
     assert_eq!(copies_on_disk(&store), 0);
 }
 
+/// A message that is to go without its files never goes without some of them.
+#[tokio::test]
+async fn several_files_are_taken_out_together_or_not_at_all() {
+    let (root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let mut all = Vec::new();
+    for name in ["a", "b", "c"] {
+        let mut one = file(name);
+        one.copy = Some(copied(&store, name));
+        all.push(store.add_draft_file(id, one).await.unwrap().unwrap());
+    }
+    store.draft_file_asked(all[1]).await.unwrap();
+    let beside = rusqlite::Connection::open(root.path().join("data").join("mail.db")).unwrap();
+    beside
+        .execute_batch(&format!(
+            "CREATE TRIGGER full BEFORE DELETE ON draft_files WHEN old.id = {} \
+             BEGIN SELECT RAISE(FAIL, 'full'); END",
+            all[2]
+        ))
+        .unwrap();
+    let without = async |files| {
+        store
+            .write_outbox_without(id, queued("queued"), files)
+            .await
+    };
+    without(all.clone()).await.unwrap_err();
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!(row.outbox, None, "nor is what was agreed to");
+    assert_eq!(row.files.len(), 3);
+    assert!(row.files.iter().all(|file| !file.dropped));
+    assert_eq!(copies_on_disk(&store), 3);
+
+    beside.execute_batch("DROP TRIGGER full").unwrap();
+    assert!(without(all.clone()).await.unwrap());
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!(row.outbox, Some(queued("queued")));
+    assert_eq!(row.as_it_is().files, [0; 0]);
+    // The server may have the second.
+    assert_eq!(row.files.len(), 1);
+    assert!(row.files[0].id == all[1] && row.files[0].dropped);
+    assert_eq!(copies_on_disk(&store), 1);
+    store.delete_draft(id).await.unwrap();
+    assert!(!without(all).await.unwrap(), "it is gone");
+}
+
+/// What was agreed to is a version of the text: saving the same again is none, and changing it is.
+#[tokio::test]
+async fn only_a_change_makes_another_version() {
+    let (root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let row = async || store.draft(id).await.unwrap().unwrap();
+    let first = row().await;
+    store.renew_draft(id).await.unwrap();
+    let renewed = row().await;
+    assert!(renewed.revision > first.revision);
+    assert_eq!(renewed.as_it_is(), first.as_it_is());
+    store.write_draft(id, "{}".to_owned(), None).await.unwrap();
+    assert_ne!(row().await.as_it_is(), first.as_it_is());
+
+    store.write_outbox(id, queued("queued")).await.unwrap();
+    let beside = rusqlite::Connection::open(root.path().join("data").join("mail.db")).unwrap();
+    for (column, value) in [("agreed_files", "4,x"), ("agreed_account", "nobody")] {
+        beside
+            .execute(&format!("UPDATE outbox SET {column} = ?1"), [value])
+            .unwrap();
+        let error = store.draft(id).await.unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidRow { table: "outbox", column: found, .. } if found == column),
+            "{error}"
+        );
+        store.write_outbox(id, queued("queued")).await.unwrap();
+    }
+}
+
+/// A file whose upload had no answer may arrive in the draft that is left behind: both have the copy, and it goes
+/// with the last of them.
+#[tokio::test]
+async fn a_copy_stays_while_a_draft_that_was_left_behind_needs_it() {
+    for old_goes_first in [true, false] {
+        let (_root, store) = store().await;
+        let first = account(&store, 1).await;
+        let second = account(&store, 2).await;
+        let id = store.add_draft(new(first, "k")).await.unwrap();
+        let mut plan = file("plan.txt");
+        plan.copy = Some(copied(&store, "plan"));
+        let plan = store.add_draft_file(id, plan).await.unwrap().unwrap();
+        store.draft_asked(id).await.unwrap();
+        store.draft_file_asked(plan).await.unwrap();
+        let left = store.move_draft(id, second, "l".to_owned()).await.unwrap();
+        let left = left.unwrap();
+        let of = async |id| store.draft(id).await.unwrap().unwrap().files.remove(0);
+        assert_eq!(of(left).await.stored, of(id).await.stored);
+        if old_goes_first {
+            store.finish_discard(left, None).await.unwrap();
+        } else {
+            store.delete_draft_file(plan).await.unwrap();
+        }
+        assert_eq!(copies_on_disk(&store), 1);
+        if old_goes_first {
+            store.delete_draft(id).await.unwrap();
+        } else {
+            store.finish_discard(left, None).await.unwrap();
+        }
+        assert_eq!(copies_on_disk(&store), 0);
+    }
+}
+
 /// The place of a file that is being copied becomes the file; both or neither.
 #[tokio::test]
 async fn a_file_takes_the_place_that_was_held_for_it() {
@@ -226,6 +340,7 @@ async fn a_file_takes_the_place_that_was_held_for_it() {
     whole.copy = Some(copied(&store, "whole"));
     let new = store.replace_draft_file(id, place, whole).await.unwrap();
     let row = store.draft(id).await.unwrap().unwrap();
+    assert_eq!(new, Some(place), "it stays where it was");
     assert_eq!((row.files.len(), Some(row.files[0].id)), (1, new));
     assert!(row.files[0].stored.is_some());
     assert_eq!(copies_on_disk(&store), 1);
@@ -378,6 +493,7 @@ async fn a_draft_that_moves_leaves_its_old_copy_to_be_thrown_away() {
     );
     // How the server's copy was last seen stays with it, so that a change made there since is noticed.
     assert_eq!(left.server, before.server);
+    assert_eq!((left.left_for, before.left_for), (Some(id), None));
     assert_eq!(
         (&left.written, &left.fields),
         (&before.written, &before.fields)

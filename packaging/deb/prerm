@@ -1,0 +1,12 @@
+#!/bin/sh
+# Takes the profile back while its file is still there. An upgrade keeps it.
+set -e
+
+profile=/etc/apparmor.d/my-mail
+
+if [ "$1" = remove ] && [ -e "$profile" ]; then
+    if command -v aa-enabled >/dev/null && aa-enabled --quiet 2>/dev/null; then
+        apparmor_parser --remove "$profile" || true
+    fi
+    rm -f "$profile"
+fi

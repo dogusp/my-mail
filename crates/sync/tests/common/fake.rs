@@ -21,10 +21,22 @@ use my_mail_graph::{
 use serde_json::{Value, json};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
+#[path = "fake_calendar.rs"]
+mod calendar;
+#[allow(unused_imports, reason = "each test file uses a different part")]
+pub(crate) use calendar::{Book, Mail};
 #[path = "fake_files.rs"]
 mod files;
 #[allow(unused_imports, reason = "each test file uses a different part")]
 pub(crate) use files::FileOn;
+#[path = "fake_people.rs"]
+mod people;
+#[allow(unused_imports, reason = "each test file uses a different part")]
+pub(crate) use people::{AddressBook, MAIN_FOLDER};
+#[path = "fake_rules.rs"]
+mod rules;
+#[allow(unused_imports, reason = "each test file uses a different part")]
+pub(crate) use rules::Rules;
 #[path = "fake_writes.rs"]
 mod writes;
 #[allow(unused_imports, reason = "each test file uses a different part")]
@@ -189,6 +201,14 @@ pub(crate) struct State {
     afterwards: Vec<(String, u32, Afterwards)>,
     created: u32,
     base: String,
+    /// Its calendars, once a test opened them ([`State::calendar`]).
+    book: Option<calendar::Book>,
+    /// Its contacts, once a test opened them ([`State::contacts`]).
+    address_book: Option<people::AddressBook>,
+    /// The people of its organisation, once a test opened the directory ([`State::directory`]).
+    people: Option<Vec<Value>>,
+    /// Its rules, once a test opened them ([`State::rules`]).
+    rules: Option<rules::Rules>,
 }
 
 /// The well-known folders the fake mailbox has: the name Graph knows it by, its id, its name.
@@ -250,6 +270,10 @@ impl State {
             afterwards: Vec::new(),
             created: 0,
             base,
+            book: None,
+            address_book: None,
+            people: None,
+            rules: None,
         }
     }
 
@@ -810,6 +834,15 @@ impl State {
         }
         if let Some(session) = path.strip_prefix("/v1.0/upload/") {
             return self.upload(session, request);
+        }
+        if let Some(answer) = self.answer_people(request, &path, &query) {
+            return answer.set_delay(self.delay);
+        }
+        if let Some(answer) = self.answer_rules(request, &path) {
+            return answer.set_delay(self.delay);
+        }
+        if let Some(answer) = self.answer_calendar(request, &path, &query) {
+            return answer.set_delay(self.delay);
         }
         if request.method != wiremock::http::Method::GET {
             return self.answer_write(request).set_delay(self.delay);

@@ -99,6 +99,8 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("RichTextArea", "StandardKey.Paste", Own(HERE)),
     ("RichTextArea", "StandardKey.Redo", Own(HERE)),
     ("SearchBox", "Delete", Own(HERE)),
+    ("SearchResults", "F10", Listed("Shift+F10")),
+    ("SearchResults", "Menu", Listed("Shift+F10")),
     ("SettingsDialog", "Ctrl+,", Listed("Ctrl+,")),
     ("Stepper", "Minus", Own(HERE)),
     ("Stepper", "Plus", Own(HERE)),

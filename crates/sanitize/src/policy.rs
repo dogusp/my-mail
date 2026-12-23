@@ -17,6 +17,18 @@ pub enum RemoteContent {
     Allow,
 }
 
+/// What the result is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purpose {
+    /// Our viewer shows it. A plain message is written the way the viewer draws it on the theme's ground:
+    /// without its sender's lines beside quotes, colours of plain text and the like.
+    #[default]
+    Viewing,
+    /// It goes into mail, as a quote or a draft. It is written as its sender made it, and
+    /// [`Report::plain`](crate::Report::plain) is never set.
+    Writing,
+}
+
 /// Bounds on the work one message may cause and on what the viewer is given.
 ///
 /// Reaching a limit never fails: the message is shown as far as it goes and
@@ -71,6 +83,8 @@ pub struct Policy {
     pub remote_content: RemoteContent,
     /// The limits.
     pub limits: Limits,
+    /// What the result is for.
+    pub purpose: Purpose,
 }
 
 impl Policy {
@@ -80,6 +94,16 @@ impl Policy {
         Self {
             remote_content: RemoteContent::Allow,
             ..Self::default()
+        }
+    }
+
+    /// The policy for HTML that goes into mail: remote pictures stay in it, and nothing is changed for our
+    /// viewer.
+    #[must_use]
+    pub fn for_writing() -> Self {
+        Self {
+            purpose: Purpose::Writing,
+            ..Self::allowing_remote_pictures()
         }
     }
 }
@@ -94,6 +118,10 @@ mod tests {
         let allowing = Policy::allowing_remote_pictures();
         assert_eq!(allowing.remote_content, RemoteContent::Allow);
         assert_eq!(allowing.limits, Limits::default());
+        assert_eq!(allowing.purpose, Purpose::Viewing);
+        let writing = Policy::for_writing();
+        assert_eq!(writing.purpose, Purpose::Writing);
+        assert_eq!(writing.remote_content, RemoteContent::Allow);
     }
 
     #[test]

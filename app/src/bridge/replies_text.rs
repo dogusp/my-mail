@@ -18,6 +18,9 @@ fn why(problem: &Problem) -> &'static str {
     }
 }
 
+/// No answer came, and it was not found out yet what became of the change.
+pub(crate) const NOT_SURE: &str = "my-mail isn't sure your last change was saved.";
+
 /// They could not be saved; `on` is what is true all the same.
 pub(crate) fn not_saved(problem: &Problem, on: &RepliesOn) -> String {
     let why = why(problem);

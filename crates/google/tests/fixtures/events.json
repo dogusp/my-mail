@@ -1,0 +1,72 @@
+{
+  "kind": "calendar#events",
+  "etag": "\"p33gb7dr6e2jv80o\"",
+  "summary": "ada@example.com",
+  "description": "",
+  "updated": "2026-12-01T09:00:00.000Z",
+  "timeZone": "Europe/Berlin",
+  "accessRole": "owner",
+  "defaultReminders": [{ "method": "popup", "minutes": 10 }],
+  "nextSyncToken": "CKi4lvWDx70CEKi4lvWDx70CGAU=",
+  "items": [
+    {
+      "kind": "calendar#event",
+      "etag": "\"3529159200000000\"",
+      "id": "6qv1c2hm74o3gb9k6ks3gb9k70",
+      "status": "confirmed",
+      "htmlLink": "https://www.google.com/calendar/event?eid=bWFkZS11cA",
+      "created": "2026-12-01T09:00:00.000Z",
+      "updated": "2026-12-01T09:00:00.000Z",
+      "summary": "Design review",
+      "description": "<p>Bring the <b>drawings</b></p>",
+      "location": "Room 4, Hafenplatz 4, 10963 Berlin",
+      "creator": { "email": "ada@example.com", "self": true },
+      "organizer": { "email": "ada@example.com", "self": true },
+      "start": { "dateTime": "2026-12-15T13:00:00+01:00", "timeZone": "Europe/Berlin" },
+      "end": { "dateTime": "2026-12-15T14:00:00+01:00", "timeZone": "Europe/Berlin" },
+      "recurrence": ["EXDATE;TZID=Europe/Berlin:20261229T130000", "RRULE:FREQ=WEEKLY;BYDAY=TU"],
+      "iCalUID": "6qv1c2hm74o3gb9k6ks3gb9k70@google.com",
+      "sequence": 2,
+      "attendees": [
+        { "email": "ada@example.com", "organizer": true, "self": true, "responseStatus": "accepted" },
+        { "email": "jonas@example.com", "displayName": "Jonas Weber", "responseStatus": "tentative", "comment": "May be late", "optional": true },
+        { "email": "c_room4@resource.calendar.example.com", "displayName": "Room 4", "resource": true, "responseStatus": "accepted" }
+      ],
+      "guestsCanInviteOthers": false,
+      "hangoutLink": "https://meet.google.com/abc-defg-hij",
+      "conferenceData": {
+        "createRequest": { "requestId": "made-up", "conferenceSolutionKey": { "type": "hangoutsMeet" }, "status": { "statusCode": "success" } },
+        "entryPoints": [
+          { "entryPointType": "video", "uri": "https://meet.google.com/abc-defg-hij", "label": "meet.google.com/abc-defg-hij" },
+          { "entryPointType": "phone", "uri": "tel:+49-30-5550-0100", "label": "+49 30 5550 0100", "pin": "0000000000000", "regionCode": "DE" }
+        ],
+        "conferenceSolution": { "key": { "type": "hangoutsMeet" }, "name": "Google Meet", "iconUri": "https://example.com/meet.png" },
+        "conferenceId": "abc-defg-hij"
+      },
+      "reminders": { "useDefault": false, "overrides": [{ "method": "popup", "minutes": 15 }, { "method": "email", "minutes": 1440 }] },
+      "attachments": [{ "fileUrl": "https://drive.google.com/file/d/made-up/view", "title": "Drawings.pdf", "mimeType": "application/pdf", "iconLink": "https://example.com/pdf.png", "fileId": "made-up" }],
+      "eventType": "default"
+    },
+    {
+      "kind": "calendar#event",
+      "etag": "\"3529159200000002\"",
+      "id": "6qv1c2hm74o3gb9k6ks3gb9k70_20261222T120000Z",
+      "status": "cancelled",
+      "recurringEventId": "6qv1c2hm74o3gb9k6ks3gb9k70",
+      "originalStartTime": { "dateTime": "2026-12-22T13:00:00+01:00", "timeZone": "Europe/Berlin" }
+    },
+    { "kind": "calendar#event", "etag": "\"3529159200000003\"", "id": "7gone", "status": "cancelled" },
+    {
+      "kind": "calendar#event",
+      "etag": "\"3529159200000004\"",
+      "id": "private1",
+      "status": "confirmed",
+      "visibility": "private",
+      "start": { "date": "2026-12-24" },
+      "end": { "date": "2026-12-27" },
+      "transparency": "transparent",
+      "iCalUID": "private1@google.com",
+      "eventType": "outOfOffice"
+    }
+  ]
+}

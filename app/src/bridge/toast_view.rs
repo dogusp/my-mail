@@ -154,6 +154,7 @@ impl Toasts {
             text: told.text,
             offer: action.zip(offer.map(|offer| match offer {
                 Offered::Write(command) => Offer::Send(Command::Writing(command)),
+                Offered::All(commands) => Offer::SendAll(commands),
                 Offered::Outbox(draft) => Offer::Outbox(draft),
             })),
             error: told.error,

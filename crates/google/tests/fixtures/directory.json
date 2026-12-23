@@ -1,0 +1,12 @@
+{
+  "people": [
+    {
+      "resourceName": "people/100000000000000000002",
+      "etag": "%EgcBAgMFCS43",
+      "names": [{ "metadata": { "primary": true, "source": { "type": "DOMAIN_PROFILE", "id": "100000000000000000002" } }, "displayName": "Jonas Weber", "familyName": "Weber", "givenName": "Jonas", "displayNameLastFirst": "Weber, Jonas" }],
+      "emailAddresses": [{ "metadata": { "primary": true, "verified": true, "source": { "type": "DOMAIN_PROFILE", "id": "100000000000000000002" } }, "value": "jonas@example.com" }],
+      "organizations": [{ "metadata": { "primary": true, "source": { "type": "DOMAIN_PROFILE", "id": "100000000000000000002" } }, "department": "Platform", "title": "Engineer", "current": true }]
+    }
+  ],
+  "totalSize": 1
+}

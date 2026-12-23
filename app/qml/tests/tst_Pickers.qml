@@ -26,6 +26,8 @@ TestCase {
             property alias folders: folders
             property alias categories: categories
             property alias choices: choices
+            property alias meeting: meeting
+            property alias proposal: proposal
             property alias before: before
             property alias anchor: anchor
             property int managed: 0
@@ -36,6 +38,7 @@ TestCase {
             Core.FolderPicker { id: folders }
             Core.CategoryPicker { id: categories }
             Core.TimeChoices { id: choices }
+            Core.MeetingProposal { id: meeting }
 
             Button { id: before; x: 20; y: 20; text: "Before" }
             Button { id: anchor; x: 480; y: 20; text: "Anchor" }
@@ -44,10 +47,15 @@ TestCase {
             PickersCategories { id: category; picker: categories; onManageRequested: ++window.managed }
             PickersManage { id: manage; picker: categories }
             PickersTimes { id: times; picker: choices }
+            PickersProposal { id: proposal; proposal: meeting }
         }
     }
 
     function init() {
+        Session.reset()
+    }
+
+    function cleanup() {
         Session.reset()
     }
 
@@ -65,6 +73,109 @@ TestCase {
     function part(popup: var, name: string): Item {
         tryVerify(() => findChild(popup.contentItem, name) !== null, 2000, name)
         return findChild(popup.contentItem, name)
+    }
+
+    // --- Another time for a meeting ------------------------------------------------------------------
+
+    function openProposal(w: var, fromKeyboard: bool) {
+        w.proposal.show(w.anchor, fromKeyboard)
+        tryCompare(w.proposal, "opened", true)
+        verify(part(w.proposal, "dayGrid").activeFocus)
+    }
+
+    function test_another_time_by_keyboard() {
+        const w = open()
+        openProposal(w, true)
+        compare(part(w.proposal, "pickerTitle").text, "Propose a new time")
+        const confirm = part(w.proposal, "proposalConfirm")
+        const availability = part(w.proposal, "proposalAvailability")
+        const summary = part(w.proposal, "proposalSummary")
+        verify(!confirm.enabled)
+        compare(summary.text, "It is Thursday 17 December, 14:00–15:00 now")
+        compare(availability.text, "")
+        keyClick(Qt.Key_Return)
+        verify(w.proposal.visible, "nothing to propose yet")
+        const height = w.proposal.height
+        keyClick(Qt.Key_Right)
+        compare(summary.text, "Friday 18 December, 14:00–15:00")
+        compare(availability.text, "Conflicts with Platform stand-up")
+        verify(Qt.colorEqual(part(w.proposal, "proposalAvailabilityIcon").color, Theme.warning))
+        compare(w.proposal.height, height, "the line has its place from the start")
+        verify(confirm.enabled)
+        keyClick(Qt.Key_Tab)
+        verify(part(w.proposal, "usualTimes").activeFocus)
+        keyClick(Qt.Key_Tab)
+        verify(part(w.proposal, "timeField").activeFocus)
+        keyClick(Qt.Key_A, Qt.ControlModifier)
+        type("soon")
+        compare(summary.text, "Type a time like 08:00.")
+        verify(Qt.colorEqual(summary.color, Theme.negative))
+        verify(!confirm.enabled)
+        keyClick(Qt.Key_A, Qt.ControlModifier)
+        type("16")
+        compare(availability.text, "You are free then")
+        verify(Qt.colorEqual(part(w.proposal, "proposalAvailabilityIcon").color, Theme.positive))
+        keyClick(Qt.Key_Tab)
+        const answers = part(w.proposal, "proposalAnswer")
+        verify(answers.activeFocus)
+        compare(answers.currentIndex, 0)
+        keyClick(Qt.Key_Right)
+        compare(w.meeting.answer, "declined")
+        compare(answers.currentIndex, 1)
+        keyClick(Qt.Key_Tab)
+        verify(part(w.proposal, "proposalNote").input.activeFocus)
+        type("later?")
+        compare(w.meeting.note, "later?")
+        keyClick(Qt.Key_Tab)
+        verify(confirm.activeFocus)
+        keyClick(Qt.Key_Space)
+        tryCompare(w.proposal, "visible", false)
+        verify(w.meeting.calls.includes("confirm"))
+        verify(w.before.activeFocus && w.before.visualFocus)
+    }
+
+    function test_another_time_by_pointer() {
+        const w = open()
+        openProposal(w, false)
+        mouseClick(part(w.proposal, "day-2026-12-21"))
+        compare(part(w.proposal, "proposalSummary").text, "Monday 21 December, 14:00–15:00")
+        mouseClick(part(w.proposal, "proposalConfirm"))
+        tryCompare(w.proposal, "visible", false)
+        verify(w.before.activeFocus)
+        verify(!w.before.visualFocus)
+    }
+
+    // Left with Esc, Back or a press outside, nothing is sent; what was written is there the next time.
+    function test_another_time_is_left_without_sending() {
+        const w = open()
+        for (const leave of [() => keyClick(Qt.Key_Escape), () => mouseClick(part(w.proposal, "pickerBack")),
+                             () => mouseClick(w, 5, tests.height - 5)]) {
+            w.meeting.note = "Friday?"
+            openProposal(w, true)
+            compare(part(w.proposal, "proposalNote").text, "Friday?")
+            leave()
+            tryCompare(w.proposal, "visible", false)
+            verify(!w.meeting.calls.includes("confirm"))
+        }
+        compare(w.meeting.note, "Friday?")
+    }
+
+    function test_another_time_says_what_it_asks_data() {
+        return [{ tag: "dark" }, { tag: "light" }]
+    }
+
+    function test_another_time_says_what_it_asks(data) {
+        Session.theme = data.tag
+        const w = open()
+        openProposal(w, true)
+        for (const [name, words] of [["proposalAnswer", "Your answer"], ["usualTimes", "Usual times"],
+                                     ["timeField", "Time"], ["proposalConfirm", "Propose"]])
+            compare(part(w.proposal, name).Accessible.name, words)
+        compare(part(w.proposal, "proposalNote").input.Accessible.name, "Note to the organiser (optional)")
+        compare(part(w.proposal, "proposalConfirm").Accessible.description,
+                part(w.proposal, "proposalSummary").text)
+        keyClick(Qt.Key_Right)
+        compare(part(w.proposal, "proposalConfirm").Accessible.description, "Friday 18 December, 14:00–15:00")
     }
 
     // --- Folders ------------------------------------------------------------------------------------
@@ -577,5 +688,30 @@ TestCase {
         mark.colour = "no such colour"
         compare(mark.known, false)
         verify(mark.border.width > 0, "a ring")
+    }
+
+    function test_the_time_has_room_with_any_text_data() {
+        return [{ tag: "100 %", scale: 1, stacked: false }, { tag: "150 %", scale: 1.5, stacked: true }]
+    }
+
+    // The usual times never leave the picker, and a picker higher than its window scrolls to what has the keyboard.
+    function test_the_time_has_room_with_any_text(data) {
+        Session.textScale = data.scale
+        const w = open()
+        const panel = openDate(w, "snooze")
+        const chips = part(panel, "usualTimes")
+        const field = part(panel, "timeField")
+        waitForRendering(panel.contentItem)
+        for (const item of [chips, field]) {
+            const x = item.mapToItem(panel.contentItem, 0, 0).x
+            verify(x >= 0 && x + item.width <= panel.contentItem.width, item)
+        }
+        compare(chips.mapToItem(field, 0, 0).y >= field.height, data.stacked)
+        const bottomEdge = panel.contentItem.mapToItem(null, 0, panel.contentItem.height).y
+        verify(bottomEdge <= panel.contentItem.Window.window.height, bottomEdge)
+        const confirm = part(panel, "dateConfirm")
+        confirm.forceActiveFocus(Qt.TabFocusReason)
+        const bottom = confirm.mapToItem(panel.contentItem, 0, confirm.height).y
+        verify(bottom <= panel.contentItem.height, bottom + " of " + panel.contentItem.height)
     }
 }

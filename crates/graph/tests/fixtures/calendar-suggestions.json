@@ -1,0 +1,34 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#microsoft.graph.meetingTimeSuggestionsResult",
+  "emptySuggestionsReason": "",
+  "meetingTimeSuggestions": [
+    {
+      "confidence": 100.0,
+      "order": 1,
+      "organizerAvailability": "free",
+      "suggestionReason": "",
+      "attendeeAvailability": [
+        {
+          "availability": "free",
+          "attendee": {
+            "type": "required",
+            "emailAddress": {
+              "address": "jonas@example.com"
+            }
+          }
+        }
+      ],
+      "locations": [],
+      "meetingTimeSlot": {
+        "start": {
+          "dateTime": "2026-12-15T14:00:00.0000000",
+          "timeZone": "UTC"
+        },
+        "end": {
+          "dateTime": "2026-12-15T14:45:00.0000000",
+          "timeZone": "UTC"
+        }
+      }
+    }
+  ]
+}

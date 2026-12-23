@@ -27,6 +27,7 @@ Item {
     required property var people
     required property var invitation
     required property bool picturesBlocked
+    required property string picturesMissing
     required property string picturesFrom
     required property var attachments
     required property string bodyState
@@ -54,6 +55,10 @@ Item {
     property bool live: false
     // Its page is not drawn (yet), so how high it is may be a guess.
     readonly property bool waiting: hasPage && ((whole.item as Whole)?.waiting ?? true)
+    // Its page is on its way to the screen, whether another is there until then or not.
+    readonly property bool isDrawing: pageView?.bodyState === "loading"
+    // Its page has no height yet.
+    readonly property bool isUnmeasured: isDrawing || (pageView?.bodyState === "shown" && !pageView.laidOut)
     readonly property bool starved: pageView?.starved ?? false
     readonly property bool hasPage: open && !isMore && bodyState === "html"
 
@@ -63,14 +68,14 @@ Item {
     property var search: null
     // It is one of several.
     property bool card: false
-    property bool proposing: false
     property Component htmlView
 
     // What shows an HTML message, for the pane to scroll it; null for any other.
     readonly property var pageView: (whole.item as Whole)?.pageView ?? null
 
-    signal proposeRequested()
+    signal proposeRequested(Item button, bool fromKeyboard)
     signal unfoldMoreRequested(bool byKeyboard)
+    signal lackingPicturesRequested()
 
     // Opening takes the folded row away: the keyboard goes on from the sender.
     function unfold(byKeyboard: bool) {
@@ -238,19 +243,20 @@ Item {
             delegate: ReadingInvitation {
                 objectName: "invitationCard"
                 width: message.width - 2 * whole.x
-                proposing: message.proposing
                 onAnswered: (answer) => message.reading.answerInvitation(message.index, answer)
-                onProposeRequested: message.proposeRequested()
+                onProposeRequested: (button, fromKeyboard) => message.proposeRequested(button, fromKeyboard)
                 onRemoveRequested: message.reading.removeFromCalendar(message.index)
             }
         }
 
         ReadingPictures {
             objectName: "picturesBar"
-            visible: message.picturesBlocked
+            visible: message.picturesBlocked || message.picturesMissing.length > 0
             width: parent.width
             from: message.picturesFrom
+            missing: message.picturesMissing
             onOnceRequested: message.reading.showPictures(message.index)
+            onShowRequested: message.lackingPicturesRequested()
             onAlwaysRequested: message.reading.alwaysShowPictures(message.index)
         }
 

@@ -350,7 +350,7 @@ async fn a_pause_from_before_the_start_ends_soon() {
         let now = Timestamp::now().unix_millis();
         row.outbox.as_mut().unwrap().state = format!("queued:{}", now + ahead);
         let now = tokio::time::Instant::now();
-        let parcel = Parcel::new(row.clone());
+        let parcel = Parcel::<super::support::Tokens>::new(row.clone());
         let wake = parcel.wake(now).unwrap_or(now);
         let left = wake.saturating_duration_since(now);
         assert!(left <= Duration::from_secs(longest + 1), "{left:?}");

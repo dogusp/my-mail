@@ -21,15 +21,13 @@ Rectangle {
     required property bool cancelled
     // The cancelled meeting is in the calendar still.
     required property bool canRemove
-    // Whether "Propose a new time" works yet (ARCHITECTURE §9.5).
-    property bool proposing: false
 
     // Change was pressed: the answers show again until one is given.
     property bool changing: false
     readonly property bool asks: canAnswer && !cancelled && (answer.length === 0 || changing)
 
     signal answered(string answer)
-    signal proposeRequested()
+    signal proposeRequested(Item button, bool fromKeyboard)
     signal removeRequested()
 
     function give(answer: string) {
@@ -37,6 +35,23 @@ Rectangle {
         changing = false
         answered(answer)
         if (hadFocus)
+            changeButton.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // Answered with another time, from its panel: the button the keyboard was at goes with the answers.
+    property bool actionsHeldFocus: false
+
+    onAnswerTextChanged: {
+        const hadFocus = actionsHeldFocus
+        changing = false
+        actionsHeldFocus = false
+        // What was answered shows only once this change has gone everywhere.
+        if (hadFocus)
+            Qt.callLater(focusChange)
+    }
+
+    function focusChange() {
+        if (!asks && changeButton.visible)
             changeButton.forceActiveFocus(Qt.TabFocusReason)
     }
 
@@ -119,6 +134,7 @@ Rectangle {
 
             objectName: "invitationActions"
             visible: card.asks
+            onActiveFocusChanged: if (activeFocus || visible) card.actionsHeldFocus = activeFocus
             width: parent.width
             implicitHeight: propose.visible && !fits ? propose.y + propose.height : answers.y + answers.height
             readonly property bool fits: answers.implicitWidth + Theme.space8 + propose.implicitWidth <= width
@@ -162,12 +178,11 @@ Rectangle {
 
                 objectName: "proposeButton"
                 visible: card.canPropose
-                enabled: card.proposing
                 // Its words end at the card's padding, or start at it on a line of their own.
                 x: actions.fits ? parent.width - width : -leftPadding
                 y: actions.fits ? answers.y : answers.y + answers.height + Theme.space4
                 text: "Propose a new time"
-                onClicked: card.proposeRequested()
+                onClicked: card.proposeRequested(propose, propose.visualFocus)
             }
         }
 

@@ -1,0 +1,15 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('FAKE')/contactFolders",
+  "value": [
+    {
+      "id": "AAMkAGFAKEcontacts00AAA=",
+      "parentFolderId": "AAMkAGFAKEroot00AAA=",
+      "displayName": "Contacts"
+    },
+    {
+      "id": "AAMkAGFAKEcontacts01AAA=",
+      "parentFolderId": "AAMkAGFAKEcontacts00AAA=",
+      "displayName": "Friends"
+    }
+  ]
+}

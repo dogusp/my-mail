@@ -15,11 +15,12 @@ use common::{FakeTokens, client, client_with, config, fixture, json, preferences
 use my_mail_graph::{
     AnswerKind, AttachmentId, AttachmentUpload, BodyContent, Draft, DraftKey, ErrorKind,
     GraphClient, GraphConfig, GraphEndpoint, GraphError, Importance, Mailbox, MessageField,
-    MessageId, NewAttachment, SendState,
+    MessageId, NewAttachment, SendState, TokenProblem,
 };
 use serde_json::{Value, json as value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use url::Url;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -29,6 +30,11 @@ const SESSION: &str = "/api/v2.0/AttachmentSessions('AAkAFAKE')";
 
 fn draft_id() -> MessageId {
     MessageId::from_stored("AAkALgAAFAKE-draft=").unwrap()
+}
+
+/// As if it had been compared just now.
+fn soon() -> Instant {
+    Instant::now() + my_mail_graph::CHECK_HOLDS
 }
 
 fn written() -> Draft {
@@ -114,6 +120,61 @@ async fn a_draft_is_created_with_its_key_and_an_id_that_stays() {
             .unwrap()
             .starts_with("String {")
     );
+}
+
+#[tokio::test]
+async fn an_empty_page_does_not_say_that_a_draft_is_not_there() {
+    let server = MockServer::start().await;
+    let list = |items: &str, next: &str| {
+        let next = format!("{}/me/messages?$skip={next}", common::base(&server));
+        json(
+            200,
+            format!(r#"{{"value":[{items}],"@odata.nextLink":"{next}"}}"#),
+        )
+    };
+    let key = DraftKey::new([3; 16]);
+    let there = fixture("draft-created.json", &server);
+    for (skip, answer) in [("1", list("", "2")), ("2", list(&there, "3"))] {
+        Mock::given(method("GET"))
+            .and(query_param("$skip", skip))
+            .respond_with(answer)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .respond_with(list("", "1"))
+        .mount(&server)
+        .await;
+    // A creation whose answer is lost finds it the same way, and makes no second one.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(504))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = client(&server);
+    let found = client.find_draft(&key).await.unwrap().unwrap();
+    assert!(found.message.id == draft_id() && found.is_looked_up);
+    let made = client.create_draft(&key, &written()).await.unwrap();
+    assert_eq!(made.message.id, draft_id());
+    for request in server.received_requests().await.unwrap() {
+        assert_eq!(preferences(&request), ["IdType=\"ImmutableId\""]);
+    }
+}
+
+#[tokio::test]
+async fn pages_that_go_in_circles_do_not_say_that_a_draft_is_not_there() {
+    let server = MockServer::start().await;
+    let next = format!("{}/me/messages?$skip=1", common::base(&server));
+    let empty = format!(r#"{{"value":[],"@odata.nextLink":"{next}"}}"#);
+    Mock::given(method("GET"))
+        .respond_with(json(200, empty))
+        .mount(&server)
+        .await;
+    let client = client(&server);
+    let key = DraftKey::new([4; 16]);
+    let error = common::in_time(client.find_draft(&key)).await.unwrap_err();
+    assert!(matches!(error, GraphError::EndlessRound));
 }
 
 #[tokio::test]
@@ -254,7 +315,10 @@ async fn sending_is_accepted_or_refused() {
         .expect(1)
         .mount(&server)
         .await;
-    client(&server).send_draft(&draft_id()).await.unwrap();
+    client(&server)
+        .send_draft(&draft_id(), soon())
+        .await
+        .unwrap();
     for (status, code, kind) in [
         (400, "ErrorInvalidRecipients", ErrorKind::InvalidRecipients),
         (400, "ErrorMessageSizeExceeded", ErrorKind::TooLarge),
@@ -273,7 +337,10 @@ async fn sending_is_accepted_or_refused() {
             .expect(1)
             .mount(&server)
             .await;
-        let error = client(&server).send_draft(&draft_id()).await.unwrap_err();
+        let error = client(&server)
+            .send_draft(&draft_id(), soon())
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), kind, "{code}");
         assert!(!format!("{error} {error:?}").contains("SECRET"));
     }
@@ -298,7 +365,7 @@ async fn a_send_or_move_that_was_turned_away_is_not_repeated() {
             let tokens = Arc::new(FakeTokens::default());
             let graph = client_with(&server, tokens.clone());
             let error = match verb {
-                "send" => graph.send_draft(&draft_id()).await,
+                "send" => graph.send_draft(&draft_id(), soon()).await,
                 _ => graph.discard_draft(&draft_id()).await,
             }
             .unwrap_err();
@@ -360,6 +427,185 @@ async fn writing_a_draft_tells_how_it_left_it() {
     }
 }
 
+/// What a sending needs is there before the draft is compared: a token that takes long to renew, and requests
+/// that take all the mailbox has, come before that and not in between.
+/// The text and the addresses are two requests. Another device adds a recipient in between.
+#[tokio::test]
+async fn a_message_is_read_as_it_was_at_one_moment() {
+    let server = MockServer::start().await;
+    let whole = |minute: u32, people: usize| {
+        let draft = fixture("draft-created.json", &server);
+        let mut message: Value = serde_json::from_str(&draft).unwrap();
+        message["lastModifiedDateTime"] = value!(format!("2026-12-22T10:{minute:02}:00Z"));
+        let one = message["toRecipients"][0].clone();
+        message["toRecipients"] = vec![one; people].into();
+        message
+    };
+    let (before, after) = (whole(1, 1), whole(2, 2));
+    // How often the addresses are behind the text: once, always; or the message is gone.
+    for (behind, is_gone) in [(1, false), (usize::MAX, false), (0, true)] {
+        server.reset().await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (count, before, after) = (Arc::clone(&asked), before.clone(), after.clone());
+        Mock::given(method("GET"))
+            .and(path(DRAFT))
+            .respond_with(move |request: &Request| {
+                if is_gone {
+                    return ResponseTemplate::new(404);
+                }
+                let is_text = query(request)
+                    .iter()
+                    .any(|(_, all)| all.starts_with("body,"));
+                let is_behind = !is_text && count.fetch_add(1, Ordering::SeqCst) < behind;
+                ResponseTemplate::new(200).set_body_json(if is_behind { &before } else { &after })
+            })
+            .mount(&server)
+            .await;
+        let read = client(&server).whole_message(&draft_id()).await;
+        match (behind, read) {
+            (0, read) => assert!(read.unwrap().is_none()),
+            (1, read) => {
+                let (record, body) = read.unwrap().unwrap();
+                assert_eq!(record.modified_at, body.modified_at);
+                assert_eq!(record.to.len(), 2);
+                assert_eq!(asked.load(Ordering::SeqCst), 2);
+            }
+            (_, read) => {
+                assert!(matches!(read, Err(GraphError::CheckAgain)), "{read:?}");
+                assert_eq!(asked.load(Ordering::SeqCst), 3);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_in_hand_waits_for_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{DRAFT}/slow")))
+        .respond_with(json(200, "{}".into()).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(json(200, r#"{"id":"x","isDraft":true}"#.into()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tokens = Arc::new(FakeTokens::default());
+    let config = config(&server).with_max_concurrent_requests(2);
+    let graph = GraphClient::new(config, tokens.clone()).unwrap();
+    let ready = graph.in_hand().await.unwrap();
+    assert_eq!(tokens.asked(), 1);
+    // Another one takes the only slot that is left, and none would get a token.
+    let slow = MessageId::from_stored("AAkALgAAFAKE-draft=/slow").unwrap();
+    let other = tokio::spawn({
+        let graph = graph.clone();
+        async move { graph.send_state(&slow).await }
+    });
+    while server.received_requests().await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    *tokens.fail.lock().unwrap() = Some(TokenProblem::Offline);
+    let began = Instant::now();
+    // Its own requests may be asked for at once; they go one after the other.
+    let id = draft_id();
+    let looks = tokio::try_join!(ready.send_state(&id), ready.send_state(&id));
+    assert_eq!(
+        looks.unwrap(),
+        (SendState::StillDraft, SendState::StillDraft)
+    );
+    ready.send_draft(&id, soon()).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(3));
+    other.abort();
+    // The slot is free again when it is dropped: one more would never get its turn.
+    drop(ready);
+    *tokens.fail.lock().unwrap() = None;
+    let _ = other.await;
+    let both = tokio::join!(graph.in_hand(), graph.in_hand());
+    assert!(both.0.is_ok() && both.1.is_ok());
+}
+
+/// The one in hand was revoked: the look takes another, and what rests on a look is not repeated.
+#[tokio::test]
+async fn a_refused_token_in_hand_is_replaced() {
+    let server = MockServer::start().await;
+    Mock::given(header("authorization", "Bearer token-1"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("authorization", "Bearer token-2"))
+        .and(method("GET"))
+        .respond_with(json(200, r#"{"id":"x","isDraft":true}"#.into()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(header("authorization", "Bearer token-2"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tokens = Arc::new(FakeTokens::default());
+    let ready = client_with(&server, tokens.clone())
+        .in_hand()
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let state = ready.send_state(&draft_id()).await.unwrap();
+        assert_eq!(state, SendState::StillDraft);
+    }
+    let error = ready.send_draft(&draft_id(), soon()).await.unwrap_err();
+    assert!(matches!(error, GraphError::CheckAgain), "{error:?}");
+    assert_eq!(tokens.rejected(), ["token-1", "token-2"]);
+}
+
+/// Nothing is in hand without a token, or while Microsoft asks for a long wait.
+#[tokio::test]
+async fn nothing_is_in_hand_when_something_is_missing() {
+    let server = MockServer::start().await;
+    let tokens = Arc::new(FakeTokens::failing(TokenProblem::SignInAgain));
+    let missing = client_with(&server, tokens).in_hand().await.unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::SignInAgain);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let graph = client(&server);
+    let ready = graph.in_hand().await.unwrap();
+    graph.send_draft(&draft_id(), soon()).await.unwrap_err();
+    for paused in [
+        graph.in_hand().await.map(drop),
+        ready.send_draft(&draft_id(), soon()).await,
+    ] {
+        let paused = paused.unwrap_err();
+        assert!(
+            matches!(paused, GraphError::MailboxPaused { .. }),
+            "{paused:?}"
+        );
+    }
+}
+
+/// The look was too long ago: nothing goes.
+#[tokio::test]
+async fn a_send_after_its_moment_does_not_go() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let graph = client(&server);
+    let late = Instant::now() - Duration::from_millis(1);
+    let error = graph.send_draft(&draft_id(), late).await.unwrap_err();
+    assert!(matches!(error, GraphError::CheckAgain), "{error:?}");
+}
+
 #[tokio::test]
 async fn a_send_in_doubt_is_never_sent_again() {
     for status in [408, 500, 501, 502, 503, 504, 507, 520, 598] {
@@ -369,13 +615,16 @@ async fn a_send_in_doubt_is_never_sent_again() {
             .expect(1)
             .mount(&server)
             .await;
-        let error = client(&server).send_draft(&draft_id()).await.unwrap_err();
+        let error = client(&server)
+            .send_draft(&draft_id(), soon())
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{status}");
         assert_eq!(error.service_error().unwrap().status(), status);
     }
     // The connection breaks after the request.
     let (graph, requests) = server_that_never_answers().await;
-    let error = graph.send_draft(&draft_id()).await.unwrap_err();
+    let error = graph.send_draft(&draft_id(), soon()).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::OutcomeUnknown);
     assert_eq!(error.underlying().kind(), ErrorKind::Offline, "{error:?}");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
@@ -388,7 +637,7 @@ async fn a_send_in_doubt_is_never_sent_again() {
         .await;
     let config = config(&server).with_timeouts(Duration::from_secs(1), Duration::from_millis(200));
     let graph = GraphClient::new(config, Arc::new(FakeTokens::default())).unwrap();
-    let error = graph.send_draft(&draft_id()).await.unwrap_err();
+    let error = graph.send_draft(&draft_id(), soon()).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::OutcomeUnknown);
 }
 
@@ -400,7 +649,7 @@ async fn a_send_without_a_connection_was_not_sent() {
     let config = GraphConfig::default()
         .with_endpoint(GraphEndpoint::at(Url::parse(&base).unwrap()).unwrap());
     let graph = GraphClient::new(config, Arc::new(FakeTokens::default())).unwrap();
-    let error = graph.send_draft(&draft_id()).await.unwrap_err();
+    let error = graph.send_draft(&draft_id(), soon()).await.unwrap_err();
     assert!(matches!(error, GraphError::Offline(_)), "{error:?}");
 }
 

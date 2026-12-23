@@ -19,6 +19,7 @@ fuzz_target!(|input: ([u8; 6], &str)| {
     let policy = Policy {
         remote_content: RemoteContent::Allow,
         limits,
+        ..Policy::default()
     };
     let result = sanitize(html, &policy);
     let body = result.body();

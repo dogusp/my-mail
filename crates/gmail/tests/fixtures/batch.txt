@@ -1,0 +1,77 @@
+--batch_madeUp-1_x
+Content-Type: application/http
+Content-ID: <response-item-0>
+
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=UTF-8
+Vary: Origin
+Content-Length: 871
+
+{
+ "id": "19b4000000000001",
+ "threadId": "19b4000000000001",
+ "labelIds": [
+  "IMPORTANT",
+  "CATEGORY_PERSONAL",
+  "INBOX"
+ ],
+ "snippet": "Hi Ada, here&#39;s the plan &amp; the budget.",
+ "payload": {
+  "partId": "",
+  "mimeType": "multipart/mixed",
+  "filename": "",
+  "headers": [
+   {
+    "name": "From",
+    "value": "=?UTF-8?Q?Jos=C3=A9?= <jose@example.com>"
+   },
+   {
+    "name": "To",
+    "value": "ada@example.com"
+   },
+   {
+    "name": "Subject",
+    "value": "Plan for Monday"
+   },
+   {
+    "name": "Date",
+    "value": "Mon, 1 Dec 2025 10:00:00 +0000"
+   },
+   {
+    "name": "Message-ID",
+    "value": "<plan@example.com>"
+   },
+   {
+    "name": "Content-Type",
+    "value": "multipart/mixed; boundary=\"b1\""
+   }
+  ]
+ },
+ "sizeEstimate": 48213,
+ "historyId": "987654320001",
+ "internalDate": "1764583200000"
+}
+--batch_madeUp-1_x
+Content-Type: application/http
+Content-ID: <response-item-1>
+
+HTTP/1.1 404 Not Found
+Content-Type: application/json; charset=UTF-8
+Vary: Origin
+Content-Length: 276
+
+{
+  "error": {
+    "code": 404,
+    "message": "Requested entity was not found.",
+    "errors": [
+      {
+        "message": "Requested entity was not found.",
+        "domain": "global",
+        "reason": "notFound"
+      }
+    ],
+    "status": "NOT_FOUND"
+  }
+}
+--batch_madeUp-1_x--

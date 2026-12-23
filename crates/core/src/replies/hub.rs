@@ -1,26 +1,26 @@
-//! The hub of automatic replies: one task that knows how each account's are, as far as anybody told it.
+//! The hub of automatic replies: one task that does what each account's [`Course`] says: it reads, sends, keeps
+//! and tells. What is true, what the user wants and what is said of it is decided there, not here.
 //!
 //! Requests are tasks of their own that report back with a number; an answer to an older one changes
 //! nothing. What the user changed and did not save is kept in the store with every change.
 
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
-use my_mail_graph::{AutomaticReplies, GraphError};
+use my_mail_graph::{AutomaticReplies, AutomaticRepliesChange, GraphClient, GraphError};
 use my_mail_model::{AccountId, AccountKind, Timestamp};
 use my_mail_store::{KeptReplies, Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::{self, AbortHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::form::{self, Known, Period, Refused};
-use super::view::{
-    Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm, RepliesMistake, RepliesMode,
-    RepliesOn, RepliesPage, RepliesState,
-};
+use super::course::{Course, Ended, Here, Kept, Said, Step, unexpected};
+use super::form::Known;
+use super::view::{ReminderOf, RepliesCommand, RepliesEvent, RepliesMode, RepliesOn, RepliesPage};
 use super::{Input, Pace, Parts, zones};
 use crate::Event;
 use crate::accounts::ParentWindow;
@@ -34,50 +34,36 @@ use crate::reading::{Desktop, Problem, ProblemReason};
 /// The longest one timer runs: the clock can be set meanwhile, and the computer sleeps.
 const LOOK_AGAIN: Duration = Duration::from_mins(1);
 
+/// How long the mailbox's time zone is waited for once the replies are there: it only helps choosing one.
+const ZONE_LAST: Duration = Duration::from_secs(2);
+
 /// Outlook on the web's page for automatic replies, for work and for personal accounts.
 const OUTLOOK_WORK: &str = "https://outlook.office.com/mail/options/mail/automaticReplies";
 const OUTLOOK_PERSONAL: &str = "https://outlook.live.com/mail/0/options/mail/automaticReplies";
-
-/// Why something is sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Purpose {
-    Save,
-    TurnOff,
-    Undo,
-}
 
 /// An account's automatic replies.
 struct Own<M> {
     mailbox: M,
     kind: AccountKind,
-    /// As Microsoft had them when they were read, and when that was.
-    known: Option<(Known, Timestamp)>,
-    /// The form of `known`; made once, for texts can be long.
-    shown: Option<RepliesForm>,
-    unsaved: Option<RepliesForm>,
-    turned_off: Option<Known>,
-    /// They were read since the page opened or the connection came back.
-    current: bool,
+    course: Course,
     reading: Option<(u64, AbortHandle)>,
-    sending: Option<(u64, Purpose)>,
-    /// The form that is being saved: what is changed meanwhile is not saved.
-    saving: Option<RepliesForm>,
-    /// Why they could not be read.
-    unread: Option<Problem>,
-    /// Why they could not be saved.
-    unsent: Option<Problem>,
-    mistake: Option<RepliesMistake>,
-    outside_refused: bool,
-    revision: u64,
+    sending: Option<Sending>,
     /// The IANA name of the mailbox's zone, once it is known.
     zone: Option<String>,
+}
+
+/// A change on its way.
+struct Sending {
+    number: u64,
+    /// The course's number of it.
+    change: u64,
+    work: AbortHandle,
 }
 
 /// What a request brought.
 enum Answer {
     Read(Result<AutomaticReplies, Problem>, Option<String>),
-    /// What was sent, and what the server keeps.
-    Sent(Box<Known>, Result<AutomaticReplies, Problem>),
+    Sent(Ended),
 }
 
 /// What a task has to say.
@@ -108,6 +94,8 @@ pub(super) struct Hub<M, D> {
     read_at: Instant,
     /// The connection was missing.
     was_offline: bool,
+    /// my-mail quits: nothing is asked for any more.
+    quits: bool,
 }
 
 impl<M: Mailbox, D: Desktop> Hub<M, D> {
@@ -133,6 +121,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             last_number: 0,
             read_at: Instant::now(),
             was_offline,
+            quits: false,
         }
     }
 
@@ -159,6 +148,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     if let Err(error) = done && error.is_panic() {
                         tracing::error!("a request about automatic replies failed");
+                        self.broke(error.id()).await;
                     }
                 }
                 () = tokio::time::sleep_until(self.read_at) => self.read_all(),
@@ -168,17 +158,22 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         }
     }
 
+    fn is_offline(&self) -> bool {
+        *self.network.borrow() == Connectivity::Offline
+    }
+
     fn emit(&self, event: RepliesEvent) {
         self.events.emit(Event::Replies(event));
     }
 
-    /// What was sent and not answered is waited for a moment: the user pressed the button.
+    /// What was sent and not answered is waited for a moment: the user pressed the button. What still waits for
+    /// that is not sent any more.
     async fn finish(&mut self) {
         const LAST: Duration = Duration::from_secs(2);
+        self.quits = true;
         for own in self.accounts.values_mut() {
-            if let Some((_, reading)) = own.reading.take() {
-                reading.abort();
-            }
+            own.stop_reading();
+            own.course.quits();
         }
         let sending = async {
             while self.accounts.values().any(|own| own.sending.is_some()) {
@@ -192,9 +187,26 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         self.tasks.shutdown().await;
     }
 
+    /// A task ended without a word: what waits for its answer waits no longer.
+    async fn broke(&mut self, task: task::Id) {
+        let found = self.accounts.iter_mut().find_map(|(id, own)| {
+            if own.reading.take_if(|(_, work)| work.id() == task).is_some() {
+                return Some((*id, None));
+            }
+            let sending = own.sending.take_if(|sending| sending.work.id() == task);
+            sending.map(|sending| (*id, Some(sending.change)))
+        });
+        let problem = unexpected("The request broke off.");
+        match found {
+            Some((id, None)) => self.not_read(id, Some(problem)),
+            Some((id, Some(change))) => self.sent(id, change, Ended::Lost(problem)).await,
+            None => {}
+        }
+    }
+
     // ----- Accounts and the network -----
 
-    async fn follow_accounts(&mut self) {
+    pub(super) async fn follow_accounts(&mut self) {
         let now = self.mailboxes.borrow_and_update().clone();
         let mut before = std::mem::take(&mut self.accounts);
         self.order = now.iter().map(|(id, _)| *id).collect();
@@ -209,6 +221,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             let own = if let Some(mut own) = before.remove(&id) {
                 if !own.mailbox.is_same(&mailbox) {
                     own.mailbox = mailbox;
+                    own.stop_reading();
                     read.push(id);
                 }
                 own
@@ -216,24 +229,16 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 read.push(id);
                 let kind = kinds.get(&id).copied();
                 let kind = kind.unwrap_or(AccountKind::WorkOrSchool);
-                Own::new(mailbox, kind, kept.remove(&id).unwrap_or_default())
+                Own::new(mailbox, kind, kept.remove(&id).unwrap_or_default()).await
             };
-            let is_new = own.shown.is_none();
             self.accounts.insert(id, own);
-            if is_new {
-                self.make_form(id).await;
-            }
         }
-        for own in before.into_values() {
-            if let Some((_, reading)) = own.reading {
-                reading.abort();
+        for mut own in before.into_values() {
+            own.stop_reading();
+            // Nothing is sent for an account that is not here any more.
+            if let Some(sending) = own.sending.take() {
+                sending.work.abort();
             }
-        }
-        if self
-            .page
-            .is_some_and(|page| !self.accounts.contains_key(&page))
-        {
-            self.page = None;
         }
         for id in read {
             self.read(id);
@@ -266,17 +271,21 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             Connectivity::Offline => {
                 self.was_offline = true;
                 for own in self.accounts.values_mut() {
-                    own.current = false;
+                    own.course.went_offline();
                 }
             }
-            Connectivity::Online if std::mem::take(&mut self.was_offline) => self.read_all(),
+            Connectivity::Online if std::mem::take(&mut self.was_offline) => {
+                // A question from before may never be answered on the new connection.
+                self.accounts.values_mut().for_each(Own::stop_reading);
+                self.read_all();
+            }
             _ => {}
         }
     }
 
     // ----- Asking -----
 
-    fn read_all(&mut self) {
+    pub(super) fn read_all(&mut self) {
         self.read_at = Instant::now() + self.pace.every;
         for id in self.order.clone() {
             self.read(id);
@@ -285,8 +294,13 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
 
     /// Reads an account's, unless that is under way. While something is sent, its answer says it.
     fn read(&mut self, id: AccountId) {
-        if *self.network.borrow() == Connectivity::Offline {
-            // Once the connection is back, all are read.
+        if self.quits {
+            return;
+        }
+        if self.is_offline() {
+            // Once the connection is back, all are read, also when it is back before its loss was told.
+            self.was_offline = true;
+            self.not_read(id, None);
             return;
         }
         self.last_number += 1;
@@ -300,50 +314,72 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let client = match self.clients.get(id, &own.mailbox) {
             Ok(client) => client,
             Err(error) => {
-                own.unread = Some(Problem::from_graph(&error));
+                let problem = Problem::from_graph(&error);
+                self.not_read(id, Some(problem));
                 return;
             }
         };
         let (report, wants_zone) = (self.report.clone(), own.zone.is_none());
-        let mailbox = own.mailbox.clone();
+        let (mailbox, last) = (own.mailbox.clone(), self.pace.read_last);
         let work = self.tasks.spawn(async move {
-            let read = client.automatic_replies().await;
-            let zone = if wants_zone && read.is_ok() {
-                // Only a help for choosing one: without it, the computer's is offered.
-                client.mailbox_time_zone().await.unwrap_or_else(|error| {
-                    tracing::debug!(kind = ?error.kind(), "the mailbox's time zone is not known");
-                    None
-                })
-            } else {
-                None
+            let mut replies = pin!(tokio::time::timeout(last, async {
+                let read = client.automatic_replies().await;
+                read.map_err(|error| problem(&error, &mailbox))
+            }));
+            let mut asked_zone = pin!(mailbox_zone(&client));
+            let (mut zone, mut waits) = (None, wants_zone);
+            let read = loop {
+                tokio::select! {
+                    read = &mut replies => break read,
+                    found = &mut asked_zone, if waits => (zone, waits) = (found, false),
+                }
             };
-            let read = read.map_err(|error| problem(&error, &mailbox));
+            let read = read.unwrap_or_else(|_| Err(no_answer()));
+            if waits && read.is_ok() {
+                let found = tokio::time::timeout(ZONE_LAST, asked_zone).await;
+                zone = found.unwrap_or_default();
+            }
             let _ = report.send(Report::Answer(id, number, Answer::Read(read, zone)));
         });
         own.reading = Some((number, work));
     }
 
-    /// Sends `wanted`; an answer to a reading that is under way would be older.
-    fn send(&mut self, id: AccountId, wanted: Known, purpose: Purpose) {
+    /// Sends `what`; an answer to a reading that is under way would be older.
+    fn send(&mut self, id: AccountId, change: u64, what: AutomaticRepliesChange) {
         self.last_number += 1;
         let number = self.last_number;
         let Some(own) = self.accounts.get_mut(&id) else {
             return;
         };
-        if let Some((_, reading)) = own.reading.take() {
-            reading.abort();
-        }
-        own.sending = Some((number, purpose));
+        own.stop_reading();
         let (clients, mailbox) = (self.clients.clone(), own.mailbox.clone());
-        let report = self.report.clone();
-        self.tasks.spawn(async move {
-            let sent = match clients.get(id, &mailbox) {
-                Ok(client) => client.set_automatic_replies(&wanted.to_send()).await,
-                Err(error) => Err(error),
+        let (report, last) = (self.report.clone(), self.pace.send_last);
+        let work = self.tasks.spawn(async move {
+            let sending = async {
+                let client = clients.get(id, &mailbox)?;
+                client.change_automatic_replies(&what).await
             };
-            let sent = sent.map_err(|error| problem(&error, &mailbox));
-            let answer = Answer::Sent(Box::new(wanted), sent);
-            let _ = report.send(Report::Answer(id, number, answer));
+            let ended = match tokio::time::timeout(last, sending).await {
+                Ok(Ok(stored)) => Known::of(stored).map_or_else(
+                    || {
+                        Ended::Lost(unexpected(
+                            "The automatic replies came back in an unknown time zone.",
+                        ))
+                    },
+                    Ended::Made,
+                ),
+                Ok(Err(error)) if may_have_arrived(&error) => {
+                    Ended::Lost(problem(&error, &mailbox))
+                }
+                Ok(Err(error)) => Ended::Refused(problem(&error, &mailbox)),
+                Err(_) => Ended::Lost(no_answer()),
+            };
+            let _ = report.send(Report::Answer(id, number, Answer::Sent(ended)));
+        });
+        own.sending = Some(Sending {
+            number,
+            change,
+            work,
         });
     }
 
@@ -362,151 +398,114 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     own.zone = Some(zone);
                 }
                 match read.map(Known::of) {
-                    Ok(Some(known)) => self.learned(id, known).await,
+                    Ok(Some(known)) => self.was_read(id, known).await,
                     Ok(None) => {
-                        own.unread = Some(Problem {
-                            reason: ProblemReason::Unexpected,
-                            details: "The time zone of the automatic replies is not known."
-                                .to_owned(),
-                        });
+                        let details = "The time zone of the automatic replies is not known.";
+                        self.not_read(id, Some(unexpected(details)));
                     }
-                    Err(problem) => {
-                        if problem.passes() {
-                            let again = Instant::now() + self.pace.again;
-                            self.read_at = self.read_at.min(again);
-                        }
-                        own.current = false;
-                        own.unread = Some(problem);
-                    }
+                    Err(problem) => self.not_read(id, Some(problem)),
                 }
             }
-            Report::Answer(id, number, Answer::Sent(wanted, sent)) => {
+            Report::Answer(id, number, Answer::Sent(ended)) => {
                 let Some(own) = self.accounts.get_mut(&id) else {
                     return;
                 };
-                let Some((_, purpose)) = own.sending.take_if(|(at, _)| *at == number) else {
+                let Some(sending) = own.sending.take_if(|sending| sending.number == number) else {
                     return;
                 };
-                self.sent(id, purpose, *wanted, sent).await;
+                self.sent(id, sending.change, ended).await;
             }
+        }
+    }
+
+    fn look_again_soon(&mut self) {
+        let again = Instant::now() + self.pace.again;
+        self.read_at = self.read_at.min(again);
+    }
+
+    /// They could not be read; `None` without a connection.
+    fn not_read(&mut self, id: AccountId, problem: Option<Problem>) {
+        if let Some(problem) = &problem {
+            tracing::debug!(reason = ?problem.reason, "automatic replies could not be read");
+            if problem.passes() {
+                self.look_again_soon();
+            }
+        }
+        if let Some(own) = self.accounts.get_mut(&id) {
+            let step = own.course.was_not_read(problem);
+            self.follow(id, step);
         }
     }
 
     /// They are like this at Microsoft now.
-    async fn learned(&mut self, id: AccountId, known: Known) {
-        let Some(own) = self.accounts.get_mut(&id) else {
-            return;
-        };
-        let known = match &own.known {
-            Some((before, _)) => known.with_memory_of(before),
-            None => known,
-        };
-        let now = Timestamp::now();
-        own.unread = None;
-        // An answer from before the network went away: they are read again when it is back.
-        own.current = *self.network.borrow() != Connectivity::Offline;
-        let same = own
-            .known
-            .as_ref()
-            .is_some_and(|(before, _)| *before == known);
-        own.known = Some((known, now));
-        if !same || own.shown.is_none() {
-            self.make_form(id).await;
-        }
-        self.keep(id).await;
+    async fn was_read(&mut self, id: AccountId, stored: Known) {
+        let offline = self.is_offline();
+        self.was_offline |= offline;
+        self.learn(id, move |course, here| {
+            course.was_read(stored, offline, here)
+        })
+        .await;
     }
 
-    /// Makes the form of what is known, off the runtime's threads.
-    async fn make_form(&mut self, id: AccountId) {
-        let Some(own) = self.accounts.get_mut(&id) else {
-            return;
-        };
-        let Some((known, _)) = own.known.clone() else {
-            return;
-        };
-        let (one_text, before) = (own.one_text(), own.shown.clone());
-        let unsaved = own.unsaved.clone();
-        let made = tokio::task::spawn_blocking(move || {
-            let form = known.form(Timestamp::now(), &TimeZone::system(), one_text);
-            let another = before.is_none_or(|before| form::differs(&before, &form, one_text));
-            // Somebody may have changed them elsewhere to just that.
-            let unsaved = unsaved.filter(|unsaved| form::differs(unsaved, &form, one_text));
-            (form, another, unsaved)
-        });
-        match made.await {
-            Ok((form, another, unsaved)) => {
-                own.unsaved = unsaved;
-                if another && own.unsaved.is_none() {
-                    own.revision += 1;
-                }
-                own.shown = Some(form);
-            }
-            Err(error) => {
-                tracing::error!(panicked = error.is_panic(), "a form could not be made");
-            }
-        }
+    /// The course's change `change` ended.
+    async fn sent(&mut self, id: AccountId, change: u64, ended: Ended) {
+        let offline = self.is_offline();
+        self.was_offline |= offline;
+        self.learn(id, move |course, here| {
+            course.ended(change, ended, offline, here)
+        })
+        .await;
     }
 
-    async fn sent(
+    /// Tells the course something about the server, off the runtime's threads: texts can be long.
+    async fn learn(
         &mut self,
         id: AccountId,
-        purpose: Purpose,
-        wanted: Known,
-        sent: Result<AutomaticReplies, Problem>,
+        what: impl FnOnce(&mut Course, &Here) -> Step + Send + 'static,
     ) {
-        let sent = sent.and_then(|stored| {
-            Known::of(stored).ok_or_else(|| Problem {
-                reason: ProblemReason::Unexpected,
-                details: "The automatic replies came back in an unknown time zone.".to_owned(),
-            })
-        });
         let Some(own) = self.accounts.get_mut(&id) else {
             return;
         };
-        match sent {
-            Ok(stored) => {
-                let refused =
-                    wanted.outside != Outside::Nobody && stored.outside == Outside::Nobody;
-                let before = own.known.take().map(|(before, _)| before);
-                let saved = own.saving.take();
-                match purpose {
-                    Purpose::Save => {
-                        // What was typed since is not saved.
-                        own.unsaved = own
-                            .unsaved
-                            .take()
-                            .filter(|form| Some(form) != saved.as_ref());
-                        own.shown = saved;
-                        own.unsent = None;
-                        own.turned_off = None;
-                        own.outside_refused = refused;
-                    }
-                    Purpose::TurnOff => own.turned_off = before,
-                    Purpose::Undo => own.turned_off = None,
-                }
-                self.learned(id, stored.with_memory_of(&wanted)).await;
-                if purpose == Purpose::TurnOff {
-                    self.emit(RepliesEvent::TurnedOff { account: id });
-                }
+        let mut course = own.course.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let step = what(&mut course, &here());
+            (course, step)
+        });
+        match done.await {
+            Ok((course, step)) => {
+                own.course = course;
+                self.keep(id).await;
+                self.follow(id, step);
             }
-            Err(problem) => {
-                own.saving = None;
-                match purpose {
-                    Purpose::Save => own.unsent = Some(problem.clone()),
-                    Purpose::TurnOff => self.emit(RepliesEvent::TurnOffFailed {
-                        account: id,
-                        problem: problem.clone(),
-                    }),
-                    Purpose::Undo => self.emit(RepliesEvent::UndoFailed {
-                        account: id,
-                        problem: problem.clone(),
-                    }),
-                }
-                // It may have arrived all the same: what is told is what is true.
-                if problem.reason != ProblemReason::Offline {
-                    self.read(id);
-                }
+            Err(error) => {
+                tracing::error!(
+                    panicked = error.is_panic(),
+                    "automatic replies could not be worked out"
+                );
+                let problem = unexpected("The automatic replies could not be worked out.");
+                let step = own.course.stumbled(problem);
+                self.follow(id, step);
             }
+        }
+    }
+
+    /// Does what the course says.
+    fn follow(&mut self, account: AccountId, step: Step) {
+        for said in step.said {
+            self.emit(match said {
+                Said::TurnedOff => RepliesEvent::TurnedOff { account },
+                Said::TurnOffFailed(problem) => RepliesEvent::TurnOffFailed { account, problem },
+                Said::UndoFailed(problem) => RepliesEvent::UndoFailed { account, problem },
+                Said::Unsure { off } => RepliesEvent::Unsure { account, off },
+            });
+        }
+        if step.look_again {
+            self.look_again_soon();
+        }
+        if let Some((change, what)) = step.send {
+            self.send(account, change, what);
+        } else if step.read {
+            self.read(account);
         }
     }
 
@@ -515,13 +514,13 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let Some(own) = self.accounts.get(&id) else {
             return;
         };
+        let now = own.course.kept();
         let kept = KeptReplies {
-            known: own
+            known: now
                 .known
-                .as_ref()
-                .and_then(|(known, at)| Some((serde_json::to_string(known).ok()?, *at))),
-            unsaved: written(own.unsaved.as_ref()),
-            turned_off: written(own.turned_off.as_ref()),
+                .and_then(|(known, at)| Some((written(Some(&known))?, at))),
+            unsaved: written(now.draft.as_ref()),
+            turned_off: written(now.before_off.as_ref()),
         };
         match self.store.keep_replies(id, kept).await {
             // It was removed meanwhile.
@@ -532,126 +531,54 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
 
     // ----- Commands -----
 
-    async fn command(&mut self, command: RepliesCommand) {
+    pub(super) async fn command(&mut self, command: RepliesCommand) {
         match command {
             RepliesCommand::Query => self.told_on = None,
             RepliesCommand::Open { account } => {
                 self.told_page = None;
-                if let Some(own) = self.accounts.get_mut(&account) {
-                    self.page = Some(account);
-                    own.unread = None;
-                    own.current = false;
-                    self.read(account);
-                } else {
-                    self.page = None;
-                    let command = RepliesCommand::Open { account };
-                    super::answer_without_mail(&command, &self.events);
-                }
+                // An account that is not here yet is told as soon as it is.
+                self.page = Some(account);
+                self.asked(account, |course, _| course.opened());
             }
             RepliesCommand::Close => self.page = None,
             RepliesCommand::Edit { account, form } => {
-                let Some(own) = self.accounts.get_mut(&account) else {
-                    return;
-                };
-                own.mistake = None;
-                own.unsaved = Some(form);
-                let same = match (&own.unsaved, &own.shown) {
-                    (Some(form), Some(shown)) => !form::differs(form, shown, own.one_text()),
-                    _ => false,
-                };
-                if same {
-                    own.unsaved = None;
-                }
+                self.asked(account, |course, _| {
+                    course.edit(form);
+                    Step::default()
+                });
                 self.keep(account).await;
             }
             RepliesCommand::Discard { account } => {
-                let Some(own) = self.accounts.get_mut(&account) else {
-                    return;
-                };
-                own.unsaved = None;
-                own.mistake = None;
-                own.unsent = None;
-                own.revision += 1;
+                self.asked(account, |course, _| {
+                    course.discard();
+                    Step::default()
+                });
                 self.keep(account).await;
             }
-            RepliesCommand::Save { account } => self.save(account),
-            RepliesCommand::TryAgain { account } => {
-                let unsent = |own: &Own<M>| own.unsent.is_some() && own.unread.is_none();
-                if self.accounts.get(&account).is_some_and(unsent) {
-                    self.save(account);
-                } else {
-                    if let Some(own) = self.accounts.get_mut(&account) {
-                        own.unread = None;
-                    }
-                    self.read(account);
-                }
+            RepliesCommand::Save { account } => {
+                self.asked(account, Course::save);
+                self.keep(account).await;
             }
-            RepliesCommand::TurnOff { account } => {
-                let Some(own) = self.accounts.get(&account) else {
-                    return;
-                };
-                let Some((known, _)) = own.known.clone().filter(|_| own.sending.is_none()) else {
-                    return;
-                };
-                let off = Known {
-                    period: Period::Off,
-                    ..known
-                };
-                self.send(account, off, Purpose::TurnOff);
-            }
-            RepliesCommand::UndoTurnOff { account } => {
-                let Some(own) = self.accounts.get(&account) else {
-                    return;
-                };
-                let Some(mut again) = own.turned_off.clone().filter(|_| own.sending.is_none())
-                else {
-                    return;
-                };
-                if again.on(Timestamp::now()) == RepliesOn::Off {
-                    // Its time is over: "on" is what was asked for all the same.
-                    again.period = Period::Always(Some(Timestamp::now()));
-                }
-                self.send(account, again, Purpose::Undo);
-            }
+            RepliesCommand::TryAgain { account } => self.asked(account, Course::try_again),
+            RepliesCommand::TurnOff { account } => self.asked(account, Course::turn_off),
+            RepliesCommand::UndoTurnOff { account } => self.asked(account, Course::undo),
             RepliesCommand::FindZone { text } => self.find_zone(text),
             RepliesCommand::OpenOutlook { account, window } => self.open_outlook(account, window),
         }
     }
 
-    fn save(&mut self, account: AccountId) {
-        let Some(own) = self.accounts.get_mut(&account) else {
-            return;
-        };
-        if own.sending.is_some() {
-            return;
-        }
-        let saved = own.known.as_ref().map(|(known, _)| known);
-        let Some(form) = own.unsaved.as_ref().or(own.shown.as_ref()) else {
-            return;
-        };
-        let saved = saved.zip(own.shown.as_ref());
-        own.unsent = None;
-        own.outside_refused = false;
-        match form::read(form, saved, Timestamp::now(), own.one_text()) {
-            Ok(wanted) => {
-                own.mistake = None;
-                own.saving = Some(form.clone());
-                self.send(account, wanted, Purpose::Save);
-            }
-            Err(Refused::Mistake(mistake)) => own.mistake = Some(mistake),
-            Err(Refused::Impossible) => {
-                own.unsent = Some(Problem {
-                    reason: ProblemReason::Unexpected,
-                    details: "The text is too long, or a time does not exist.".to_owned(),
-                });
-            }
+    /// The user asks for something.
+    fn asked(&mut self, account: AccountId, what: impl FnOnce(&mut Course, &Here) -> Step) {
+        if let Some(own) = self.accounts.get_mut(&account) {
+            let step = what(&mut own.course, &here());
+            self.follow(account, step);
         }
     }
 
     fn find_zone(&self, text: String) {
         let page = self.page.and_then(|page| self.accounts.get(&page));
         let mailboxes = page.and_then(|own| own.zone.clone());
-        let form = page.and_then(|own| own.unsaved.as_ref().or(own.shown.as_ref()));
+        let form = page.and_then(|own| own.course.form());
         let start = form
             .filter(|form| form.mode == RepliesMode::Between)
             .and_then(|form| zones::of_clock(form.from, &zones::known(&form.zone)?.1));
@@ -698,10 +625,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     /// How long until what is true changes by itself.
     fn next_change(&self) -> Option<Duration> {
         let now = Timestamp::now();
-        let known = self.accounts.values().filter_map(|own| own.known.as_ref());
-        let next = known
-            .filter_map(|(known, _)| known.next_change(now))
-            .min()?;
+        let known = self.accounts.values().filter_map(|own| own.course.known());
+        let next = known.filter_map(|known| known.next_change(now)).min()?;
         let millis = next.unix_millis().saturating_sub(now.unix_millis());
         Some(Duration::from_millis(u64::try_from(millis).unwrap_or(0)).min(LOOK_AGAIN))
     }
@@ -709,7 +634,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     fn tell(&mut self) {
         let now = Timestamp::now();
         let going_out = |id: &AccountId| {
-            let (known, _) = self.accounts.get(id)?.known.as_ref()?;
+            let known = self.accounts.get(id)?.course.known()?;
             let until = match known.on(now) {
                 RepliesOn::On { .. } => None,
                 RepliesOn::OnUntil { until } => Some(until),
@@ -725,10 +650,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             self.emit(RepliesEvent::On(on.clone()));
             self.told_on = Some(on);
         }
-        let offline = *self.network.borrow() == Connectivity::Offline;
-        let page = self.page.and_then(|id| {
-            let own = self.accounts.get(&id)?;
-            Some(own.page(id, now, offline))
+        let offline = self.is_offline();
+        let page = self.page.map(|id| match self.accounts.get(&id) {
+            Some(own) => own.course.page(id, now, offline),
+            None => RepliesPage::no_account(id),
         });
         if let Some(page) = page
             && self.told_page.as_ref() != Some(&page)
@@ -748,6 +673,47 @@ fn problem<M: Mailbox>(error: &GraphError, mailbox: &M) -> Problem {
     problem
 }
 
+fn here() -> Here {
+    Here {
+        now: Timestamp::now(),
+        zone: TimeZone::system(),
+    }
+}
+
+/// Whether the server may have done what ended with `error`: it reached the server, and no answer says
+/// that it was turned away.
+fn may_have_arrived(error: &GraphError) -> bool {
+    if let Some(answer) = error.service_error() {
+        // 509 is throttling.
+        return matches!(answer.status(), 408 | 500..=508 | 510..=599);
+    }
+    matches!(
+        error,
+        GraphError::Network(_)
+            | GraphError::Timeout(_)
+            | GraphError::Stalled
+            | GraphError::Decode(_)
+            | GraphError::UnexpectedResponse { .. }
+            | GraphError::OutcomeUnknown(_)
+    )
+}
+
+/// The page does not wait for ever.
+fn no_answer() -> Problem {
+    Problem {
+        reason: ProblemReason::NoAnswer,
+        details: "There was no answer in time.".to_owned(),
+    }
+}
+
+/// The time zone of the mailbox. It only helps choosing one: without it, the computer's is offered.
+async fn mailbox_zone<M: Mailbox>(client: &GraphClient<M>) -> Option<String> {
+    client.mailbox_time_zone().await.unwrap_or_else(|error| {
+        tracing::debug!(kind = ?error.kind(), "the mailbox's time zone is not known");
+        None
+    })
+}
+
 fn written<T: serde::Serialize>(value: Option<&T>) -> Option<String> {
     // These are plain values: writing them cannot fail.
     value.and_then(|value| serde_json::to_string(value).ok())
@@ -763,69 +729,34 @@ fn read<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
 }
 
 impl<M> Own<M> {
-    fn new(mailbox: M, kind: AccountKind, kept: KeptReplies) -> Self {
+    async fn new(mailbox: M, kind: AccountKind, kept: KeptReplies) -> Self {
+        let one_text = kind == AccountKind::Personal;
         let known = kept.known;
-        let known = known.and_then(|(known, at)| Some((read::<Known>(&known)?, at)));
+        let kept = Kept {
+            known: known.and_then(|(known, at)| Some((read(&known)?, at))),
+            draft: kept.unsaved.as_deref().and_then(read),
+            before_off: kept.turned_off.as_deref().and_then(read),
+        };
+        // Texts can be long: off the runtime's threads.
+        let made = tokio::task::spawn_blocking(move || Course::new(one_text, kept, &here()));
+        let course = made.await.unwrap_or_else(|error| {
+            tracing::error!(panicked = error.is_panic(), "a form could not be made");
+            Course::new(one_text, Kept::default(), &here())
+        });
         Self {
             mailbox,
             kind,
-            known,
-            shown: None,
-            unsaved: kept.unsaved.as_deref().and_then(read),
-            turned_off: kept.turned_off.as_deref().and_then(read),
-            current: false,
+            course,
             reading: None,
             sending: None,
-            saving: None,
-            unread: None,
-            unsent: None,
-            mistake: None,
-            outside_refused: false,
-            revision: 0,
             zone: None,
         }
     }
 
-    fn one_text(&self) -> bool {
-        self.kind == AccountKind::Personal
-    }
-
-    fn page(&self, account: AccountId, now: Timestamp, offline: bool) -> RepliesPage {
-        let no_connection = |problem: &Problem| problem.reason == ProblemReason::Offline;
-        let known = self.known.as_ref().filter(|_| self.shown.is_some());
-        let state = match (&self.unread, known) {
-            (Some(problem), _) if problem.reason == ProblemReason::NotAllowed => {
-                RepliesState::NotAllowed
-            }
-            (Some(problem), Some((_, read_at))) if no_connection(problem) => {
-                RepliesState::AsOf { read_at: *read_at }
-            }
-            (_, Some((_, read_at))) if offline => RepliesState::AsOf { read_at: *read_at },
-            (Some(problem), _) => RepliesState::Unavailable(problem.clone()),
-            (None, None) if offline => RepliesState::Unavailable(Problem {
-                reason: ProblemReason::Offline,
-                details: "There is no connection.".to_owned(),
-            }),
-            (None, Some(_)) if self.current => RepliesState::Current,
-            (None, _) => RepliesState::Loading,
-        };
-        let shows = matches!(state, RepliesState::Current | RepliesState::AsOf { .. });
-        let form = self.unsaved.as_ref().or(self.shown.as_ref());
-        RepliesPage {
-            account,
-            form: form.filter(|_| shows).cloned(),
-            state,
-            revision: self.revision,
-            on: self
-                .known
-                .as_ref()
-                .map_or(RepliesOn::Off, |(known, _)| known.on(now)),
-            changed: self.unsaved.is_some(),
-            saving: matches!(self.sending, Some((_, Purpose::Save))),
-            problem: self.unsent.clone(),
-            mistake: self.mistake,
-            one_text: self.one_text(),
-            outside_refused: self.outside_refused,
+    /// Its answer, if one comes, is of no use any more.
+    fn stop_reading(&mut self) {
+        if let Some((_, reading)) = self.reading.take() {
+            reading.abort();
         }
     }
 }

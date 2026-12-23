@@ -1,0 +1,53 @@
+[package]
+name = "my-mail-google"
+description = "Google's calendar and contacts for my-mail: events, series, invitations, free times, people and groups, never written over somebody else's change."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Event ids and names for new contacts come from the operating system's random numbers.
+getrandom = { workspace = true, features = ["std"] }
+# The local dates and times and the zones of events; the types of `my-mail-ical`, with its features.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "tzdb-bundle-platform"] }
+# The transport of every service of Google: tokens, budget, throttling, retries, errors.
+my-mail-gmail.workspace = true
+# What an event and a contact are made of, and all counting of series.
+my-mail-ical.workspace = true
+my-mail-model.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+url.workspace = true
+# Only for the fake Google (`test-endpoints`).
+bytes = { version = "1.12.2", optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["server", "http1"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
+my-mail-auth = { workspace = true, optional = true }
+
+[features]
+# Lets the services be on this computer without TLS and brings the fake Google (`fake`), for the tests of
+# this crate and of those above it. Off in every build of the app.
+test-endpoints = [
+    "my-mail-gmail/test-endpoints", "dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
+    "dep:my-mail-auth", "tokio/net", "tokio/rt",
+]
+# Exposes the parsers of untrusted input to the fuzz target (`fuzz/`). Not for the app.
+fuzzing = []
+
+[dev-dependencies]
+my-mail-auth.workspace = true
+my-mail-google = { path = ".", features = ["test-endpoints"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
+# To read what is logged.
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

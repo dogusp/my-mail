@@ -12,8 +12,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # Weekly, so that a new RustSec advisory or a change in Fedora or the Flatpak runtime turns CI
-  # red even when nothing was pushed.
+  # Weekly, so that a new RustSec advisory, a new OpenSSL or a change in Fedora or the Flatpak runtime
+  # turns CI red even when nothing was pushed.
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
@@ -71,69 +71,97 @@ jobs:
       - name: Flatpak cargo sources match Cargo.lock
         run: packaging/flatpak/update-cargo-sources.sh --check
 
-  test:
-    name: Clippy and tests (Fedora 45, Qt 6.12)
+      - name: The check for OpenSSL's repairs works
+        run: packaging/openssl/test-check.sh
+
+  # What we carry of others and nobody else watches for us. Weekly and by hand only: it says nothing
+  # about a change that is pushed.
+  carried:
+    name: What we carry of others
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Our own OpenSSL is the newest of its series
+        run: packaging/openssl/check.sh
+
+      - name: Install Rust
+        if: always()
+        run: rustup toolchain install
+
+      # Not whether it is the newest: whether it still is what Thunderbird published at the commit it names.
+      - name: The table of mail servers is Thunderbird's
+        if: always()
+        run: crates/discover/table/update.sh --check
+
+      - name: The roots trusted for mail are Mozilla's
+        if: always()
+        run: crates/trust/roots/update.sh --check
+
+      - name: Mozilla has no newer list of roots
+        if: always()
+        run: crates/trust/roots/update.sh --newer
+
+  # Clippy and the tests need the same machine but share no build output, so they run side by side.
+  # What both need is written once, here, and repeated by its name (`*...`) in `test`.
+  clippy:
+    name: Clippy (Fedora 45, Qt 6.12)
+    runs-on: ubuntu-24.04
+    # Without a cache: about 15 minutes.
+    timeout-minutes: 40
     # Fedora 45 has the Qt the app needs (6.12) and matches the development machine; Ubuntu's
     # Qt is older.
     container:
-      image: registry.fedoraproject.org/fedora:45@sha256:dc4565da9a995282fb0de7fbb78f1d7b6d1c7c50289019a3e4a1a7dc6c8145a0 # 2026-12-15
-      # The message view shows HTML only inside Chromium's sandbox, which needs unprivileged user
-      # namespaces. Docker's seccomp profile forbids them, and so does Ubuntu's AppArmor setting,
-      # which a container may change only when it is privileged ("Allow user namespaces" below).
-      # The machine is GitHub's and is thrown away after the job; the steps still run as `ci`,
-      # without any privilege. Chromium keeps its pictures in /dev/shm, which is 64 MB by default.
-      options: --privileged --shm-size=1g
+      image: &fedora registry.fedoraproject.org/fedora:45@sha256:dc4565da9a995282fb0de7fbb78f1d7b6d1c7c50289019a3e4a1a7dc6c8145a0 # 2026-12-15
     # Steps run as the unprivileged user `ci`, with its own home: some tests limit the number of
     # processes with `prlimit --nproc`, which the kernel does not enforce for root. Steps that need
     # root say `shell: bash`. `ci` has uid 1001, the runner's own user, so it can write the files
     # the runner hands to steps ($GITHUB_PATH and the step scripts).
-    defaults:
+    defaults: &as-ci
       run:
         shell: setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci bash --noprofile --norc -eo pipefail {0}
-    env:
+    env: &ci-env
       CARGO_HOME: /home/ci/.cargo
       RUSTUP_HOME: /home/ci/.rustup
       # The container has no locale set; Qt warns about a non-UTF-8 one, and the tests fail on
       # any Qt warning.
       LANG: C.UTF-8
     steps:
-      # Ubuntu 24.04 lets a program without an AppArmor profile make a user namespace, but takes
-      # away every right in it. The setting is the machine's, so it holds for this container too.
-      # Without it the engine has no sandbox and the message view's test fails; the sandbox is
-      # never turned off instead.
-      - name: Allow user namespaces
-        shell: bash
-        run: |
-          setting=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [[ -e "$setting" ]]; then echo 0 > "$setting"; fi
-
       # docs/DEVELOPMENT.md, "Tools": Qt 6.12 (Quick, Controls, Quick Test, SVG, Network,
       # WebEngine), a C++ compiler, dbus-daemon (the portal tests start a private session bus) and
       # gnome-keyring (the keyring tests start gnome-keyring-daemon on that private bus), at-spi2-core (the
-      # pointer test finds controls by their accessible names). The rest is for CI: Xvfb and
+      # pointer test finds controls by their accessible names), OpenSSL's headers and pkgconf (encrypted
+      # mail; the job `openssl` tests against the version that ships). The rest is for CI: Xvfb and
       # xauth for the live X11 test, git for the checkout, tar and zstd for the cache, util-linux
       # for `kill`, `prlimit` (the tests) and `setpriv`, shadow-utils for `useradd`, rustup.
-      - name: Install build dependencies
+      - &install
+        name: Install build dependencies
         shell: bash
         run: |
           dnf -y --setopt=install_weak_deps=False install \
             qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ \
             dbus-daemon gnome-keyring at-spi2-core xorg-x11-server-Xvfb xorg-x11-xauth \
+            openssl-devel pkgconf-pkg-config \
             git tar zstd util-linux shadow-utils rustup
           useradd --create-home --uid 1001 ci
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Hand the checkout to the ci user
+      - &own-checkout
+        name: Hand the checkout to the ci user
         shell: bash
         run: chown -R ci:ci "$GITHUB_WORKSPACE"
 
       # rustup reads rust-toolchain.toml: the same stable toolchain, with clippy.
-      - name: Install Rust
+      - &rust
+        name: Install Rust
         run: |
           rustup-init -y --no-modify-path --profile minimal --default-toolchain none
           echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
@@ -141,15 +169,60 @@ jobs:
           "$CARGO_HOME/bin/rustc" --version
           qmake6 -query QT_VERSION
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The cache was restored by root.
-      - name: Hand the cache to the ci user
+      - &own-cache
+        name: Hand the cache to the ci user
         shell: bash
         run: chown -R ci:ci "$GITHUB_WORKSPACE" /home/ci
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Tests (Fedora 45, Qt 6.12)
+    runs-on: ubuntu-24.04
+    # Without a cache: the build about 15 minutes, the tests about 30. A run that is cut off never
+    # says why a test failed that its unfinished test program had already seen, so there is room.
+    timeout-minutes: 90
+    container:
+      image: *fedora
+      # The message view shows HTML only inside Chromium's sandbox, which needs unprivileged user
+      # namespaces. Docker's seccomp profile forbids them, and so does Ubuntu's AppArmor setting,
+      # which a container may change only when it is privileged ("Allow user namespaces" below).
+      # The machine is GitHub's and is thrown away after the job; the steps still run as `ci`,
+      # without any privilege. Chromium keeps its pictures in /dev/shm, which is 64 MB by default.
+      options: --privileged --shm-size=1g
+    defaults: *as-ci
+    env: *ci-env
+    steps:
+      # Ubuntu 24.04 lets a program without an AppArmor profile make a user namespace, but takes
+      # away every right in it. The setting is the machine's, so it holds for this container too.
+      # Without it the engine has no sandbox and the message view's test fails; the sandbox is
+      # never turned off instead.
+      - &namespaces
+        name: Allow user namespaces
+        shell: bash
+        run: |
+          setting=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -e "$setting" ]]; then echo 0 > "$setting"; fi
+
+      - *install
+      # Every desktop has a system bus; a container has none, and Chromium logs an error when it
+      # cannot reach it (the tests fail on any error in the app's log).
+      - name: Start a system bus
+        shell: bash
+        run: |
+          mkdir -p /run/dbus
+          dbus-daemon --system --fork --nopidfile
+
+      - *checkout
+      - *own-checkout
+      - *rust
+      - *cache
+      - *own-cache
 
       # Everything: the core, the bridge, the QML tests (qmltestrunner and qmllint, offscreen), the
       # built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With
@@ -159,18 +232,60 @@ jobs:
       - name: cargo test
         run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked --no-fail-fast
 
-      # The guard the Flatpak runs on the release binary must still recognise a test build: the
-      # binary `cargo test` built (with `test-endpoints`) has to fail it with status 1, "contains a
-      # test hook". Status 0 means a hook was renamed and the guard's list is stale; 2 means the
-      # binary was not found.
-      - name: The release-binary guard catches a test build
+      # The guard the packages run on the release binary must still know every test hook: each one has to
+      # be found in the binary `cargo test` built (with `test-endpoints`). One that is not was renamed, and
+      # the guard's list is stale.
+      - name: The release-binary guard knows every test hook
+        run: packaging/check-release-binary.sh --test-build target/debug/my-mail
+
+  # Encrypted mail is computed with an OpenSSL of our own (packaging/openssl), not with the system's, which the
+  # jobs above build against. Its tests run here on exactly the one that ships.
+  openssl:
+    name: Encryption (our own OpenSSL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: *fedora
+      # The helpers lock themselves in; for that the tests need what the job `test` needs.
+      options: --privileged
+    defaults: *as-ci
+    env: *ci-env
+    steps:
+      - *namespaces
+
+      - name: Install build dependencies
+        shell: bash
         run: |
-          status=0
-          packaging/check-release-binary.sh target/debug/my-mail || status=$?
-          if [[ "$status" -ne 1 ]]; then
-            echo "::error::check-release-binary.sh returned $status on a test build; expected 1."
-            exit 1
-          fi
+          dnf -y --setopt=install_weak_deps=False install \
+            gcc make clang-libs git tar util-linux shadow-utils rustup \
+            perl-interpreter perl-lib perl-FindBin perl-IPC-Cmd perl-Time-Piece perl-File-Compare perl-File-Copy
+          useradd --create-home --uid 1001 ci
+
+      - *checkout
+      - *own-checkout
+
+      - name: Install Rust
+        run: |
+          rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          "$CARGO_HOME/bin/rustup" toolchain install
+
+      # `fetch.sh` and `build.sh` both check the archive's SHA-256 (source.txt).
+      - name: Build OpenSSL
+        run: |
+          archive=$(packaging/openssl/fetch.sh "$HOME/openssl")
+          packaging/openssl/build.sh "$archive" "$HOME/openssl/built"
+
+      - name: cargo test
+        run: |
+          export OPENSSL_DIR="$HOME/openssl/built" OPENSSL_STATIC=1 OPENSSL_NO_VENDOR=1
+          cargo test -p my-mail-cms-envelope -p my-mail-openssl-cms -p my-mail-seal --locked --no-fail-fast
+
+      # The helper program that ships. The jobs above leave it out: its feature needs libclang.
+      - name: my-mail-seal
+        run: |
+          packaging/openssl/helper.sh "$HOME/openssl/built" clippy --all-targets --locked -- -D warnings
+          packaging/openssl/helper.sh "$HOME/openssl/built" test --locked --no-fail-fast
 
   flatpak:
     name: Flatpak

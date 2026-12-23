@@ -1,5 +1,6 @@
 import QtQuick
 import QtTest
+import QtQuick.Templates as T
 import MyMail
 import "mock" as Core
 
@@ -85,6 +86,10 @@ TestCase {
 
     function cleanup() {
         Session.reset()
+        const window = testCase.Window.window
+        window.width = 1000
+        window.height = 600
+        tryCompare(testCase.T.Overlay.overlay, "height", 600)
     }
 
     function test_look_and_place_data() {
@@ -369,5 +374,199 @@ TestCase {
         // Then it is a toast like any other.
         toast.held = false
         tryVerify(() => toast.counting || toast.paused)
+    }
+
+    // ----- What has the focus is never under it (WCAG 2.4.11) -----
+
+    Component {
+        id: placesComponent
+
+        Item {
+            id: places
+
+            property alias toast: toast
+            property alias field: field
+            property alias flick: flick
+            property alias list: list
+            property alias editor: editor
+
+            Flickable {
+                id: flick
+
+                anchors.fill: parent
+                contentHeight: 2 * height
+
+                Button {
+                    id: field
+
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: "Somewhere"
+                }
+            }
+
+            // As the app's lists are: the control has the focus, its rows draw it.
+            T.Control {
+                id: list
+
+                property int focusRow: 0
+                readonly property alias rows: rows
+
+                visible: false
+                anchors.fill: parent
+                contentItem: ListView {
+                    id: rows
+
+                    currentIndex: -1
+                    model: Math.floor(testCase.height / 40)
+                    delegate: Rectangle {
+                        required property int index
+
+                        width: ListView.view.width
+                        height: 40
+                        color: index === list.focusRow ? Theme.accent : Theme.pane
+                    }
+                }
+            }
+
+            TextEdit {
+                id: editor
+
+                visible: false
+                anchors.fill: parent
+                textFormat: Text.PlainText
+                wrapMode: TextEdit.Wrap
+            }
+
+            Toast {
+                id: toast
+
+                message: "Archived “Thursday deploy notes”"
+                actionText: "Undo"
+                undoable: true
+            }
+        }
+    }
+
+    function makePlaces(data) {
+        Session.textScale = data.scale
+        const h = createTemporaryObject(placesComponent, testCase, { width: data.width, height: data.height })
+        verify(h)
+        return h
+    }
+
+    // The toast's own rectangle and the one given, with room between them.
+    function clear(toast, place) {
+        return place.y + place.height < toast.y || toast.y + toast.height < place.y
+            || place.x + place.width < toast.x || toast.x + toast.width < place.x
+    }
+
+    function whole(item) {
+        return item.mapToItem(testCase, 0, 0, item.width, item.height)
+    }
+
+    function test_what_has_the_focus_is_never_under_it_data() {
+        return [{ tag: "usual", width: 1000, height: 600, scale: 1 },
+                { tag: "small", width: 560, height: 420, scale: 1 },
+                { tag: "small, large text", width: 560, height: 420, scale: 1.5 }]
+    }
+
+    function test_what_has_the_focus_is_never_under_it(data) {
+        const h = makePlaces(data)
+        const toast = h.toast
+        const window = testCase.Window.window
+        window.width = data.width
+        window.height = data.height
+        tryVerify(() => toast.parent.height === data.height && toast.parent.width === data.width)
+        toast.open()
+        tryVerify(() => toast.opened)
+        compare(toast.y, toast.usualY)
+        h.field.forceActiveFocus(Qt.TabFocusReason)
+        let moved = 0
+        for (let y = 0; y + h.field.height <= data.height; y += 10) {
+            h.field.y = y
+            tryVerify(() => clear(toast, whole(h.field)), 1000, "focus at " + y)
+            verify(toast.y >= 0 && toast.y + toast.height <= data.height, "all of it is in the window")
+            if (toast.y !== toast.usualY)
+                ++moved
+        }
+        verify(moved > 0, "it stood in the way")
+        // Scrolled away, it goes back.
+        h.flick.contentY = h.field.height + toast.height + 100
+        tryCompare(toast, "y", toast.usualY)
+        // Scrolled under it, it makes way.
+        h.flick.contentY = 0
+        h.field.y = data.height + 40
+        tryCompare(toast, "y", toast.usualY)
+        h.flick.contentY = h.field.y - toast.usualY
+        tryVerify(() => toast.y !== toast.usualY && clear(toast, whole(h.field)))
+    }
+
+    function test_a_toast_that_comes_stands_clear_before_it_is_seen_whole() {
+        const h = makePlaces({ width: testCase.width, height: testCase.height, scale: 1 })
+        h.field.y = testCase.height - Theme.toastBottom - h.field.height
+        h.field.forceActiveFocus(Qt.TabFocusReason)
+        h.toast.open()
+        tryVerify(() => h.toast.height > 0 && clear(h.toast, whole(h.field)))
+        verify(!h.toast.opened, "it is still fading in")
+        // The focus in the toast does not move it.
+        tryVerify(() => h.toast.opened)
+        const y = h.toast.y
+        h.toast.actionButton.forceActiveFocus(Qt.TabFocusReason)
+        wait(50)
+        compare(h.toast.y, y)
+    }
+
+    // A pane or a list is seen around the toast: it does not wander to the top of the window.
+    function test_a_high_item_leaves_it_at_its_usual_place() {
+        const h = makePlaces({ width: testCase.width, height: testCase.height, scale: 1 })
+        h.field.y = 120
+        h.field.height = testCase.height - 120
+        h.field.forceActiveFocus(Qt.TabFocusReason)
+        h.toast.open()
+        tryVerify(() => h.toast.opened)
+        wait(50)
+        compare(h.toast.y, h.toast.usualY)
+        // No higher than it can be cleared: it makes way.
+        h.field.height = h.toast.height
+        h.field.y = h.toast.usualY
+        tryVerify(() => clear(h.toast, whole(h.field)))
+    }
+
+    function test_with_the_focus_in_it_it_stays_in_a_window_that_shrinks() {
+        const h = makePlaces({ width: testCase.width, height: testCase.height, scale: 1 })
+        h.field.y = testCase.height - 60
+        h.field.forceActiveFocus(Qt.TabFocusReason)
+        h.toast.open()
+        tryVerify(() => h.toast.opened && h.toast.y !== h.toast.usualY)
+        h.toast.actionButton.forceActiveFocus(Qt.TabFocusReason)
+        const window = testCase.Window.window
+        for (const height of [420, 300, 120]) {
+            window.height = height
+            tryVerify(() => h.toast.parent.height === height)
+            wait(50)
+            verify(h.toast.y >= 0 && h.toast.y + h.toast.height <= height, height + ": " + h.toast.y)
+        }
+    }
+
+    function test_the_current_row_of_a_list_and_the_line_of_the_cursor_are_kept_clear() {
+        const h = makePlaces({ width: testCase.width, height: testCase.height, scale: 1 })
+        h.flick.visible = false
+        h.list.visible = true
+        h.toast.open()
+        tryVerify(() => h.toast.opened)
+        h.list.forceActiveFocus(Qt.TabFocusReason)
+        wait(50)
+        compare(h.toast.y, h.toast.usualY, "the list is around it, its row far away")
+        h.list.focusRow = h.list.rows.count - 1
+        tryVerify(() => clear(h.toast, whole(h.list.rows.itemAtIndex(h.list.rows.count - 1))))
+        h.list.visible = false
+        h.editor.visible = true
+        h.editor.text = "line\n".repeat(100)
+        h.editor.forceActiveFocus(Qt.TabFocusReason)
+        h.editor.cursorPosition = 0
+        tryCompare(h.toast, "y", h.toast.usualY)
+        while (h.editor.cursorRectangle.y < h.toast.usualY + 10)
+            h.editor.cursorPosition += 5
+        tryVerify(() => clear(h.toast, h.editor.mapToItem(testCase, h.editor.cursorRectangle)))
     }
 }

@@ -1,0 +1,27 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users(id,displayName,givenName,surname,mail)",
+  "@odata.count": 3,
+  "value": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "displayName": "Lena Fischer",
+      "givenName": "Lena",
+      "surname": "Fischer",
+      "mail": "lena.fischer@example.com"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "displayName": "Lena Printer",
+      "givenName": "Lena",
+      "surname": "Printer",
+      "mail": null
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "displayName": "Lenard Voss",
+      "givenName": "Lenard",
+      "surname": "Voss",
+      "mail": "lenard.voss@example.com"
+    }
+  ]
+}

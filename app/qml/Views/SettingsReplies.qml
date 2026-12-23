@@ -36,7 +36,16 @@ SettingsPage {
     Connections {
         target: page.replies
 
+        function onLeaving() {
+            page.keep()
+        }
+
+        // Read anew while somebody types: what is typed stands, and the core hears of it.
         function onContentReplaced() {
+            if (replyText.dirty) {
+                page.keep()
+                return
+            }
             settle.stop()
             replyText.load(page.replies.html)
             replyText.dirty = false

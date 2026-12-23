@@ -79,7 +79,6 @@ Item {
         objectName: "timesMenu"
         name: times.snoozing ? "Snooze" : "Flag"
         width: Math.max(times.snoozing ? Theme.snoozeMenuWidth : Theme.flagMenuWidth, implicitWidth)
-        margins: Theme.space6
 
         Instantiator {
             model: times.picker.choices
@@ -145,102 +144,87 @@ Item {
         objectName: "datePanel"
         name: times.snoozing ? "Choose a date and time" : "Flag with a date"
         width: times.snoozing ? Theme.dateTimePickerWidth : Theme.datePickerWidth
-        padding: Theme.space14
+        // The page inside has the rest, for the focus rings at its edges.
+        padding: Theme.space10
+        height: Math.min(implicitHeight, parent && parent.Window.window
+                                         ? parent.Window.window.height - topMargin - bottomMargin : implicitHeight)
         initialFocusItem: dates
 
-        contentItem: Column {
-            spacing: Theme.space12
+        // Large text in a low window: it scrolls then.
+        contentItem: ScrollPage {
+            id: page
 
-            Keys.onEscapePressed: (event) => {
-                event.accepted = true
-                times.back()
-            }
+            followed: column
+            implicitHeight: column.implicitHeight
+            contentHeight: column.implicitHeight
 
-            PickersHeader {
-                width: parent.width
-                title: panel.name
-                onBackRequested: times.back()
-            }
+            Column {
+                id: column
 
-            DatePicker {
-                id: dates
+                x: Theme.space4
+                width: page.width - 2 * x
+                spacing: Theme.space12
 
-                objectName: "dates"
-                width: parent.width
-                dates: times.picker
-                onConfirmed: times.picker.confirm()
-            }
-
-            Item {
-                visible: times.snoozing
-                width: parent.width
-                implicitHeight: timeRow.implicitHeight
-
-                Label {
-                    anchors.verticalCenter: timeRow.verticalCenter
-                    width: Math.max(0, timeRow.x - Theme.space8)
-                    textStyle: Label.Md
-                    tone: Label.Muted
-                    text: "Time"
-                    elide: Text.ElideRight
-                    Accessible.ignored: true
+                Keys.onEscapePressed: (event) => {
+                    event.accepted = true
+                    times.back()
                 }
 
-                Row {
-                    id: timeRow
+                PickersHeader {
+                    width: parent.width
+                    title: panel.name
+                    onBackRequested: times.back()
+                }
 
-                    anchors.right: parent.right
-                    spacing: Theme.space8
+                DatePicker {
+                    id: dates
 
-                    ChipGroup {
-                        objectName: "usualTimes"
+                    objectName: "dates"
+                    width: parent.width
+                    dates: times.picker
+                    onConfirmed: times.picker.confirm()
+                }
+
+                TimeChoice {
+                    visible: times.snoozing
+                    width: parent.width
+                    usualTimes: times.picker.usualTimes
+                    time: times.picker.time
+                    problem: times.picker.timeProblem
+                    onChosen: (time) => times.picker.setTime(time)
+                    onAccepted: times.picker.confirm()
+                }
+
+                Item {
+                    width: parent.width
+                    implicitHeight: Math.max(summary.implicitHeight, confirm.implicitHeight)
+
+                    Label {
+                        id: summary
+
+                        objectName: "dateSummary"
+                        anchors.left: parent.left
+                        anchors.right: confirm.left
+                        anchors.rightMargin: Theme.space8
                         anchors.verticalCenter: parent.verticalCenter
-                        labels: times.picker.usualTimes
-                        currentIndex: times.picker.usualTimes.indexOf(times.picker.time)
-                        onChosen: (index) => times.picker.setTime(times.picker.usualTimes[index])
-                        Accessible.name: "Usual times"
+                        textStyle: Label.Md
+                        tone: times.picker.timeProblem.length > 0 ? Label.Negative : Label.Muted
+                        text: times.picker.timeProblem.length > 0 ? times.picker.timeProblem : times.picker.summary
+                        wrapMode: Text.Wrap
                     }
 
-                    TimeField {
-                        objectName: "timeField"
-                        value: times.picker.time
-                        invalid: times.picker.timeProblem.length > 0
-                        problem: times.picker.timeProblem
-                        onTyped: (text) => times.picker.setTime(text)
-                        onAccepted: times.picker.confirm()
+                    Button {
+                        id: confirm
+
+                        objectName: "dateConfirm"
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        size: Button.Small
+                        variant: Button.Primary
+                        text: times.snoozing ? "Snooze" : "Flag"
+                        enabled: times.picker.ready
+                        onClicked: times.picker.confirm()
                     }
-                }
-            }
-
-            Item {
-                width: parent.width
-                implicitHeight: Math.max(summary.implicitHeight, confirm.implicitHeight)
-
-                Label {
-                    id: summary
-
-                    objectName: "dateSummary"
-                    anchors.left: parent.left
-                    anchors.right: confirm.left
-                    anchors.rightMargin: Theme.space8
-                    anchors.verticalCenter: parent.verticalCenter
-                    textStyle: Label.Md
-                    tone: times.picker.timeProblem.length > 0 ? Label.Negative : Label.Muted
-                    text: times.picker.timeProblem.length > 0 ? times.picker.timeProblem : times.picker.summary
-                    wrapMode: Text.Wrap
-                }
-
-                Button {
-                    id: confirm
-
-                    objectName: "dateConfirm"
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    size: Button.Small
-                    variant: Button.Primary
-                    text: times.snoozing ? "Snooze" : "Flag"
-                    enabled: times.picker.ready
-                    onClicked: times.picker.confirm()
                 }
             }
         }

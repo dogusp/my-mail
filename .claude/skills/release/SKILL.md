@@ -7,7 +7,7 @@ description: How my-mail is versioned, built in CI and released: GitHub Actions 
 
 ## CI (`.github/workflows/ci.yml`)
 - Triggers: every push and pull request.
-- Linux only (no Windows or macOS jobs): install Qt (pinned version) and Rust, then
+- Linux (Windows and macOS jobs come with their ports, 2026-12-23): install Qt (pinned version) and Rust, then
   `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`, and the QML tests
   under a headless display (`QT_QPA_PLATFORM=offscreen`).
 - `cargo deny check` (advisories, licences: all GPL-3.0 compatible, bans) on Linux.
@@ -27,5 +27,13 @@ be prepared in advance.
   section as notes, attach the packages and their SHA-256 checksums.
 
 ## Packages
-- Flatpak (`packaging/flatpak/`), submitted to Flathub at the first release. The only package; there
-  are no Windows or macOS builds.
+- Linux: Flatpak (`packaging/flatpak/`; from GitHub, **never submitted to Flathub**: it accepts no manifest made with AI help), AppImage, `.deb`, `.rpm`.
+- Windows (`.exe`/`.msi`) and macOS (`.dmg`), with their ports. No app stores and no paid signing (the owner,
+  2026-12-23): the guide says how to allow the app once. Checksums for every file.
+- The Flatpak, `.deb`, AppImage and `.rpm` can be built today; Windows' and macOS' are to be built.
+- `.deb`, AppImage and `.rpm`: `packaging/build-packages.sh`, then `packaging/test-packages.sh` (clean systems in
+  containers) and `packaging/collect-sources.sh` (Qt's source, which has to be published beside them).
+  DEVELOPMENT.md, "Packages", has the rest, with what only a virtual machine can show (AppArmor on Ubuntu).
+- **The `.deb` and the AppImage carry Qt WebEngine**: every security release of it is followed by one of ours within
+  days. New versions go into `packaging/bundle/qt.txt` and `packaging/sources.txt` together.
+- `release.yml` builds and tries them from the tag and drafts the release; it publishes nothing.

@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use my_mail_core::writing::DraftId;
 use my_mail_core::{
     AccountId, AfterRemoving, Classification, ConversationAnswer, ConversationKey, ConversationRow,
     Event, FolderId, FolderRole, Grouping, ListChange, ListClosed, ListFilter, ListId, ListRow,
@@ -27,7 +28,7 @@ use my_mail_core::{
     WindowAnswer, WindowStart,
 };
 
-use super::acting::{Choice, OpenList};
+use super::acting::{Choice, OpenList, RowMarks};
 use super::chosen::Chosen;
 use super::list_rows::{Edit, End, Planned, Row, Rows};
 use super::mail_data::MailData;
@@ -103,12 +104,29 @@ impl Item {
         }
     }
 
+    /// The draft it is, when only this computer has that and nothing else is in the row: it is never read,
+    /// only written on.
+    fn only_here(&self) -> Option<DraftId> {
+        self.message()
+            .draft_here()
+            .filter(|_| self.child() || self.shown.count <= 1)
+    }
+
     pub(super) fn key(&self) -> &RowKey {
         match &self.source {
             Source::Top(row) => &row.key,
             Source::Under(row) => &row.key,
         }
     }
+}
+
+/// A draft in the list, as it is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowDraft {
+    /// The server has it.
+    Message(MessageId),
+    /// Only this computer does.
+    Here(DraftId),
 }
 
 /// What the object does after a call, besides replaying the edits.
@@ -166,8 +184,8 @@ struct Selected {
 }
 
 impl Selected {
-    /// What is read when this is selected: the message, or the whole conversation of a conversation's
-    /// row, however many of its messages the list has.
+    /// What is read when this is selected and can be: the message, or the whole conversation of a
+    /// conversation's row, however many of its messages the list has.
     fn target(&self) -> ReadingTarget {
         match self.child.as_ref().unwrap_or(&self.top) {
             RowId::Conversation(key) => ReadingTarget::Conversation(key.clone()),
@@ -335,6 +353,8 @@ pub(crate) struct MessagesView {
     walk: Option<u64>,
     /// What to select once the row that is selected leaves the list by what the user just did.
     after_removing: Option<AfterRemoving>,
+    /// The selected draft that only this computer has, for which nothing is read.
+    unread_draft: Option<MessageId>,
     /// The messages that left the list since what is held was read.
     removed: Vec<MessageId>,
     /// How often the core said the list changed.
@@ -370,6 +390,7 @@ impl MessagesView {
             chosen: Chosen::default(),
             walk: None,
             after_removing: None,
+            unread_draft: None,
             removed: Vec::new(),
             changes: 0,
             lists: 0,
@@ -410,7 +431,7 @@ impl MessagesView {
         let after = self.current.map_or(0, |current| current + 1);
         let ahead = (after..rows.len())
             .map_while(|row| rows.get(row))
-            .filter(|item| !item.child())
+            .filter(|item| !item.child() && item.message().draft_here().is_none())
             .take(MAX_AHEAD)
             .map(|item| item.message().id);
         reading_view::Selection {
@@ -777,7 +798,25 @@ impl MessagesView {
         self.after_removing = None;
         self.current = Some(index);
         self.selected = self.at(index);
-        self.reading = self.selected.as_ref().map(Selected::target);
+        self.read();
+    }
+
+    /// Reads what is selected, unless it is a draft that only this computer has: that is read once the
+    /// server has it.
+    fn read(&mut self) {
+        let current = self
+            .current_item()
+            .filter(|item| item.only_here().is_some());
+        self.unread_draft = current.map(|item| item.message().id);
+        self.reading = self
+            .selected
+            .as_ref()
+            .filter(|_| self.unread_draft.is_none())
+            .map(Selected::target);
+    }
+
+    fn current_item(&self) -> Option<&Item> {
+        self.rows.rows().get(self.current?)
     }
 
     fn forget_chosen(&mut self) {
@@ -885,7 +924,8 @@ impl MessagesView {
             let everything = self.chosen.everything();
             let mut known = facts(self.chosen.held(self.rows.rows()));
             if everything && let Some(total) = total {
-                known.messages = total;
+                // The drafts of this computer are among them, and are counted apart.
+                known.messages = total.saturating_sub(count_of(&known.drafts_here));
             }
             return Choice {
                 selection: list.and_then(|list| self.chosen.selection(list)),
@@ -933,10 +973,16 @@ impl MessagesView {
         }
     }
 
-    /// The message of a row, when it is a draft.
-    pub(crate) fn draft_at(&self, index: usize) -> Option<MessageId> {
+    /// The draft of a row, when it is one.
+    pub(crate) fn draft_at(&self, index: usize) -> Option<RowDraft> {
         let message = self.rows.rows().get(index)?.message();
-        message.draft.then_some(message.id)
+        let there = || message.draft.then_some(RowDraft::Message(message.id));
+        message.draft_here().map(RowDraft::Here).or_else(there)
+    }
+
+    /// The draft of a row that a click opens at once: there is nothing of it to read.
+    pub(crate) fn draft_here_at(&self, index: usize) -> Option<DraftId> {
+        self.rows.rows().get(index)?.only_here()
     }
 
     /// The row alone, whatever is selected.
@@ -971,11 +1017,14 @@ impl MessagesView {
         self.chosen.has(self.rows.rows(), index)
     }
 
-    /// Which rows are flagged, for their quick actions.
-    pub(crate) fn flagged_rows(&self) -> (usize, Vec<bool>) {
+    /// What the quick actions of the held rows go by.
+    pub(crate) fn row_marks(&self) -> (usize, Vec<RowMarks>) {
         let rows = self.rows.rows();
-        let flagged = rows.held().iter().map(|item| item.shown.flagged);
-        (rows.before(), flagged.collect())
+        let marks = rows.held().iter().map(|item| RowMarks {
+            flagged: item.shown.flagged,
+            here: item.only_here().is_some(),
+        });
+        (rows.before(), marks.collect())
     }
 
     /// Whether everything that is flagged is shown: its rows say when they are due.
@@ -1343,6 +1392,7 @@ impl MessagesView {
             }
             Reading::Again(start) => {
                 let total = total(start);
+                self.rename(&items);
                 self.rows.refresh(start, items, total);
                 self.caught_up();
             }
@@ -1363,6 +1413,38 @@ impl MessagesView {
                 self.rows.place(start, items);
             }
         }
+    }
+
+    /// A draft that the server has now is in a conversation, and its row is called by that. It is the same
+    /// row all the same: what is selected and where the keys are stays.
+    fn rename(&mut self, items: &[Rc<Item>]) {
+        let rows = self.rows.rows();
+        let mut names: HashMap<RowId, RowId> = HashMap::new();
+        for held in rows.held() {
+            if held.child() || held.message().draft_here().is_none() {
+                continue;
+            }
+            let same = |item: &&Rc<Item>| item.message().id == held.message().id;
+            if let Some(new) = items.iter().find(same)
+                && new.id != held.id
+                && rows.find(&new.id).is_none()
+            {
+                names.insert(held.id.clone(), new.id.clone());
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        self.rows.renew(|item, _| {
+            let id = names.get(&item.id).filter(|_| !item.child())?.clone();
+            Some(Item { id, ..item.clone() })
+        });
+        if let Some(selected) = &mut self.selected
+            && let Some(name) = names.get(&selected.top)
+        {
+            selected.top = name.clone();
+        }
+        self.chosen.rename(&names);
     }
 
     /// The rows of a new list have come.
@@ -1690,8 +1772,8 @@ impl MessagesView {
         let Some(selected) = &mut self.selected else {
             // Selected by its place: now it may be known what it is.
             self.selected = self.current.and_then(|current| self.at(current));
-            if let Some(selected) = &self.selected {
-                self.reading = Some(selected.target());
+            if self.selected.is_some() {
+                self.read();
             }
             return;
         };
@@ -1706,6 +1788,12 @@ impl MessagesView {
             } else {
                 selected.child = None;
                 self.current = Some(place);
+            }
+            let saved = self.current_item().is_some_and(|item| {
+                Some(item.message().id) == self.unread_draft && item.only_here().is_none()
+            });
+            if saved {
+                self.read();
             }
             return;
         }
@@ -1742,7 +1830,7 @@ impl MessagesView {
         // The user did this: the setting says what is opened now. What was moved elsewhere opens
         // nothing by itself.
         if after.is_some() {
-            self.reading = self.selected.as_ref().map(Selected::target);
+            self.read();
         }
     }
 
@@ -1932,15 +2020,17 @@ fn count(rows: u32) -> usize {
     usize::try_from(rows).unwrap_or(usize::MAX)
 }
 
+fn count_of(drafts: &[DraftId]) -> u32 {
+    u32::try_from(drafts.len()).unwrap_or(u32::MAX)
+}
+
 fn offset(rows: usize) -> u32 {
     u32::try_from(rows).unwrap_or(u32::MAX)
 }
 
 /// What rows say about the messages they stand for, until the core has counted.
 fn facts<'a>(items: impl Iterator<Item = &'a Item>) -> SelectionFacts {
-    let mut facts = SelectionFacts::default();
-    let mut places: Option<(Option<AccountId>, Option<FolderId>)> = None;
-    for item in items {
+    facts_of(items.map(|item| {
         let message = item.message();
         let (count, unread) = match &item.source {
             Source::Top(row) => row
@@ -1951,9 +2041,45 @@ fn facts<'a>(items: impl Iterator<Item = &'a Item>) -> SelectionFacts {
                 }),
             Source::Under(_) => (1, u32::from(!message.read)),
         };
+        RowFacts {
+            message,
+            count,
+            unread,
+            flagged: item.shown.flagged,
+        }
+    }))
+}
+
+/// A row, for what is known about the selection.
+pub(crate) struct RowFacts<'a> {
+    pub(crate) message: &'a MessageSummary,
+    /// How many messages it stands for, and how many of them are unread.
+    pub(crate) count: u32,
+    pub(crate) unread: u32,
+    pub(crate) flagged: bool,
+}
+
+/// What is known about the messages of these rows.
+pub(crate) fn facts_of<'a>(rows: impl Iterator<Item = RowFacts<'a>>) -> SelectionFacts {
+    let mut facts = SelectionFacts::default();
+    let mut places: Option<(Option<AccountId>, Option<FolderId>)> = None;
+    for row in rows {
+        let RowFacts {
+            message,
+            mut count,
+            unread,
+            flagged,
+        } = row;
+        if let Some(draft) = message.draft_here() {
+            facts.drafts_here.push(draft);
+            count -= 1;
+            if count == 0 {
+                continue;
+            }
+        }
         facts.messages += count;
         facts.unread += unread;
-        if item.shown.flagged {
+        if flagged {
             facts.flagged += count;
         }
         match message.classification {

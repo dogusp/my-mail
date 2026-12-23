@@ -332,6 +332,25 @@ TestCase {
         verify(!findChild(row, "addressText").visible, "the address is not repeated")
     }
 
+    // The card's first action has the keys from the start, not from the end of the fade, and Tab stays
+    // where it went.
+    function test_a_key_while_the_sign_in_card_opens() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.addButton.forceActiveFocus(Qt.TabFocusReason)
+        const dialog = h.dialog.signInDialog
+        dialog.openFromKeyboard()
+        verify(dialog.visible && !dialog.opened, "it still fades in")
+        const first = dialog.card.firstActionOf(h.signIn.state)
+        verify(first.activeFocus)
+        keyClick(Qt.Key_Tab)
+        verify(!first.activeFocus)
+        const next = h.Window.window.activeFocusItem
+        tryVerify(() => dialog.opened)
+        wait(0)
+        compare(h.Window.window.activeFocusItem, next)
+    }
+
     // The sign-in dialog closes when the core says the sign-in is over; showing the account it
     // ended with is the window's (one handler, tst_Main), not the dialog's.
     function test_a_finished_sign_in_closes_the_card() {
@@ -568,6 +587,27 @@ TestCase {
         compare(h.signIn.calls, ["signInAgain a1"])
         compare(h.accounts.calls, [])
         compare(h.dialog.signInDialog.title, "Sign in again")
+    }
+
+    // The menu is still fading when the sign-in opens over it: it does not take the keyboard back to the list,
+    // which is behind the sign-in then.
+    function test_the_menu_leaves_the_keyboard_to_the_sign_in() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => page.menu.opened)
+        const list = page.listControl
+        let taken = 0
+        const count = () => taken += list.activeFocus && h.dialog.signInDialog.opened ? 1 : 0
+        list.activeFocusChanged.connect(count)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => h.dialog.signInDialog.opened)
+        tryVerify(() => !page.menu.visible)
+        wait(100)
+        list.activeFocusChanged.disconnect(count)
+        compare(taken, 0, "the list behind had the keyboard")
+        verify(h.dialog.signInDialog.contentItem.activeFocus)
     }
 
     function test_remove_and_undo_with_the_toast() {

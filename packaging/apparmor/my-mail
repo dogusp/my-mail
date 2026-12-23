@@ -1,0 +1,22 @@
+# my-mail shows formatted mail only inside the engine's sandbox, which is made with a user namespace.
+# Ubuntu (24.04 and later) lets a program make one only when a profile says so. This one says so and
+# restricts nothing else, as Qt's own example does
+# (https://github.com/qt/qtwebengine/blob/6.140/examples/apparmor.d/opt.example).
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile my-mail /opt/my-mail/bin/my-mail flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/my-mail>
+}
+
+# The engine's process that makes the namespaces of the pages. It is a program of its own, so it needs
+# a word of its own.
+profile my-mail-engine /opt/my-mail/libexec/QtWebEngineProcess flags=(unconfined) {
+  userns,
+
+  include if exists <local/my-mail-engine>
+}

@@ -31,20 +31,21 @@ use my_mail_compose::{
     PictureSource, Quote, Recipient, RecipientList, SavedBody, Sender, SignatureId, Warning, check,
     large_audience, new_content_id,
 };
-use my_mail_graph::{GraphClient, GraphError, MAX_ATTACHMENT_BYTES, SavedDraft};
+use my_mail_graph::{GraphClient, GraphError, MAX_ATTACHMENT_BYTES};
 use my_mail_model::{
     AccountId, DraftId, FolderRole, MessageId, SafeFileName, ServerId, Subject, Timestamp,
 };
 use my_mail_pictures::{MAX_PICTURE_BYTES, Picture};
 use my_mail_store::{
     Copied, CopyError, DraftRow, NewDraft, NewDraftFile, NotOnServer, Store, StoreError, Touched,
+    Withheld,
 };
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
-use super::courier::{End, Other, Thrown, Trouble, new_key, save_past_store, throw_away};
+use super::courier::{End, Other, Past, PastChange, Thrown, Trouble, new_key, save_past_store};
 use super::open::{self, Extra, Fetched, Found, Fresh, Opening, PictureAt};
 use super::parcels::Parcel;
 use super::people::People;
@@ -54,9 +55,9 @@ use super::record::{
 };
 use super::signatures::Shelf;
 use super::view::{
-    Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress, FileRow,
-    OutboxMessage, PictureFrom, Question, SaveState, SendBlocker, ShownSignature, Start,
-    WritingCommand, WritingEvent,
+    Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress, FileRow, MailTask,
+    Notice, OutboxMessage, OutboxTask, PictureFrom, Question, SaveState, SendBlocker,
+    ShownSignature, Start, WritingCommand, WritingEvent,
 };
 use super::{Input, Parts, WritingConfig};
 use crate::accounts::tokens::Mailboxes;
@@ -198,8 +199,8 @@ pub(super) struct Window {
     leaving: bool,
     /// The user went on with it since that began.
     went_on: bool,
-    /// The copy that was saved past the store, and when the server says it was changed.
-    past: Option<(my_mail_graph::MessageId, Option<Timestamp>)>,
+    /// The copy that was saved past the store.
+    past: Option<Past>,
     widths: HashMap<String, u32>,
     mention: Option<String>,
     told: Option<DraftState>,
@@ -260,6 +261,10 @@ impl Window {
         let Some(after) = self.after else {
             return false;
         };
+        if self.leaving {
+            // What comes of that is known first.
+            return false;
+        }
         if self.dirty && self.text_by.is_some() {
             return false;
         }
@@ -308,6 +313,9 @@ struct Coming {
 
 type OpeningEnd = Result<Option<Found>, Trouble>;
 
+/// The copy of a mail past the store, and what another device made of the one before.
+type PastEnd = Result<(Past, Option<PastChange>), Trouble>;
+
 /// What a file became when it was copied.
 pub(super) struct Taken {
     copy: Copied,
@@ -316,7 +324,7 @@ pub(super) struct Taken {
 }
 
 /// What a task has to say.
-pub(super) enum Report {
+pub(super) enum Report<M> {
     Opened(ComposeId, Box<OpeningEnd>),
     Picture {
         compose: ComposeId,
@@ -324,14 +332,16 @@ pub(super) enum Report {
         picture: Option<Picture>,
     },
     Copied(ComposeId, i64, Result<Taken, FileProgress>),
-    PastStore(ComposeId, Problem, Box<Result<SavedDraft, GraphError>>),
+    PastStore(ComposeId, Problem, Box<PastEnd>),
     SignaturePicture(SignatureId, Option<Picture>),
     /// The version another device made of a draft was to be deleted.
     OtherDropped(DraftId, Other, Result<Thrown, GraphError>),
-    /// A copy that was saved past the store, and is not needed any more.
-    PastDropped(AccountId, Result<Thrown, GraphError>),
+    /// A copy that was saved past the store and is not needed any more, with the subject of its mail.
+    PastDropped(AccountId, String, Result<Option<PastChange>, Trouble>),
     /// One of the parcels'.
-    Ended(DraftId, End),
+    Ended(DraftId, End<M>),
+    /// A message is out. Whether it has something else than what was compared right before, and its subject.
+    Went(DraftId, Option<String>, bool),
 }
 
 /// The folders a saved draft shows in, a sent message, and a draft that was thrown away.
@@ -351,12 +361,15 @@ pub(super) struct Hub<M> {
     pub(super) events: EventSink,
     /// Those that are shown, in order.
     pub(super) accounts: Vec<Own<M>>,
+    /// Those that were removed while the store could not say what there is instead: what is open in them goes on
+    /// with another as soon as it can.
+    left: Vec<AccountId>,
     shelf: Shelf,
     signatures_asked: bool,
     pub(super) windows: BTreeMap<ComposeId, Window>,
     coming: HashMap<ComposeId, Coming>,
-    pub(super) parcels: BTreeMap<DraftId, Parcel>,
-    pub(super) tasks: JoinSet<Report>,
+    pub(super) parcels: BTreeMap<DraftId, Parcel<M>>,
+    pub(super) tasks: JoinSet<Report<M>>,
     pub(super) progress: mpsc::UnboundedSender<(DraftId, i64, u64)>,
     progressed: mpsc::UnboundedReceiver<(DraftId, i64, u64)>,
     people: Option<(Instant, People)>,
@@ -364,12 +377,14 @@ pub(super) struct Hub<M> {
     told_outbox: Vec<OutboxMessage>,
     told_unsent: u32,
     /// What was stored when my-mail started is read.
-    is_restored: bool,
+    pub(super) is_restored: bool,
     /// When the store is read again, after it could not be: without the accounts and the drafts nothing
     /// that waits would ever go on.
     read_again_at: Option<Instant>,
     /// When stopping ends, once it began.
     pub(super) stop_at: Option<Instant>,
+    /// The orders that are noted beside the database as ones that count no more.
+    pub(super) withheld: Withheld,
 }
 
 /// Runs `work` on a blocking thread. `None` only when it panicked.
@@ -401,6 +416,7 @@ impl<M: Mailbox> Hub<M> {
             mail: parts.mail,
             events: parts.events,
             accounts: Vec::new(),
+            left: Vec::new(),
             shelf: Shelf::default(),
             signatures_asked: false,
             windows: BTreeMap::new(),
@@ -416,6 +432,7 @@ impl<M: Mailbox> Hub<M> {
             is_restored: false,
             read_again_at: None,
             stop_at: None,
+            withheld: Withheld::default(),
         }
     }
 
@@ -534,8 +551,13 @@ impl<M: Mailbox> Hub<M> {
         {
             tracing::warn!(%error, "old drafts could not be tidied up");
         }
-        match self.store.drafts().await {
-            Ok(rows) => {
+        // Without knowing which orders count no more, none is taken up.
+        let found = match self.store.withheld().await {
+            Ok(withheld) => self.store.drafts().await.map(|rows| (rows, withheld)),
+            Err(error) => Err(error),
+        };
+        match found {
+            Ok((rows, withheld)) => {
                 for row in rows {
                     // One that was opened before they could be read is known already.
                     self.parcels
@@ -543,6 +565,7 @@ impl<M: Mailbox> Hub<M> {
                         .or_insert_with(|| Parcel::new(row));
                 }
                 self.is_restored = true;
+                self.withhold_known(withheld).await;
             }
             Err(error) => {
                 tracing::error!(%error, "the drafts of this computer cannot be read");
@@ -620,7 +643,7 @@ impl<M: Mailbox> Hub<M> {
             Err(error) => {
                 tracing::error!(%error, "the accounts to write from cannot be read");
                 self.read_again_at = Some(Instant::now() + self.config.retry_after);
-                return;
+                return self.follow_mailboxes(&mailboxes);
             }
         };
         let mut accounts = Vec::new();
@@ -646,9 +669,11 @@ impl<M: Mailbox> Hub<M> {
         for account in renewed {
             self.signed_in(account);
         }
-        for own in &before {
-            if self.own(own.id).is_none() {
-                self.account_left(own.id).await;
+        let mut left = std::mem::take(&mut self.left);
+        left.extend(before.iter().map(|own| own.id));
+        for account in left {
+            if self.own(account).is_none() {
+                self.account_left(account).await;
             }
         }
         self.people = None;
@@ -657,6 +682,32 @@ impl<M: Mailbox> Hub<M> {
         }
         if self.signatures_asked {
             self.tell_signatures();
+        }
+    }
+
+    /// What the mailboxes alone say of the accounts: nothing goes out from one that was removed, and one that was
+    /// signed in again goes on with that.
+    fn follow_mailboxes(&mut self, mailboxes: &Mailboxes<M>) {
+        let mut renewed = Vec::new();
+        let mut left = Vec::new();
+        self.accounts.retain_mut(|own| {
+            let mailbox = mailboxes.iter().find(|(id, _)| *id == own.id);
+            let Some((_, mailbox)) = mailbox else {
+                left.push(own.id);
+                return false;
+            };
+            if !mailbox.is_same(&own.mailbox) {
+                own.mailbox = mailbox.clone();
+                renewed.push(own.id);
+            }
+            true
+        });
+        for account in renewed {
+            self.signed_in(account);
+        }
+        for account in left {
+            self.halt_account(account);
+            self.left.push(account);
         }
     }
 
@@ -842,8 +893,11 @@ impl<M: Mailbox> Hub<M> {
             WritingCommand::Look { draft } => self.look_again(draft),
             WritingCommand::SendAgain { draft } => self.send_again(draft).await,
             WritingCommand::WasSent { draft } => self.was_sent(draft).await,
-            WritingCommand::SendWithoutFiles { draft } => self.send_without_files(draft).await,
+            WritingCommand::SendWithoutFiles { draft, files } => {
+                self.send_without_files(draft, &files).await;
+            }
             WritingCommand::DeleteUnsent { draft } => self.delete_unsent(draft).await,
+            WritingCommand::DiscardDraft { draft } => self.discard_draft(draft).await,
             WritingCommand::DropOtherVersion { draft } => self.drop_other_version(draft),
             command => self.signature_command(command).await,
         }
@@ -925,12 +979,13 @@ impl<M: Mailbox> Hub<M> {
     }
 
     async fn open(&mut self, compose: ComposeId, start: Start) {
-        if self.windows.contains_key(&compose)
-            || self.coming.contains_key(&compose)
-            || self.stop_at.is_some()
-        {
-            tracing::error!("a mail was opened under a number that is taken, or while stopping");
+        if self.windows.contains_key(&compose) || self.coming.contains_key(&compose) {
+            // What the first of the two hears is the answer.
+            tracing::error!("a mail was opened under a number that is taken");
             return;
+        }
+        if self.stop_at.is_some() {
+            return self.not_opened(compose, stopped_problem());
         }
         // The same draft twice (a double click) is one window.
         let is_draft = matches!(
@@ -1106,8 +1161,13 @@ impl<M: Mailbox> Hub<M> {
             None => return self.not_opened(compose, Problem::no_account()),
         };
         let (store, known) = (self.store.clone(), self.shelf.known());
+        let unmade = if here.is_none() {
+            self.unmade(account)
+        } else {
+            Vec::new()
+        };
         let work = self.tasks.spawn(async move {
-            let opening = open::message(store, client, server_id, here, from, known).await;
+            let opening = open::message(store, client, server_id, here, unmade, from, known).await;
             Report::Opened(compose, Box::new(opening))
         });
         let coming = Coming {
@@ -1192,6 +1252,7 @@ impl<M: Mailbox> Hub<M> {
     async fn arrived(&mut self, compose: ComposeId, found: Found) {
         let mut opening = match found {
             Found::Ready(opening) => *opening,
+            Found::Ours(draft) => return self.open_here(compose, draft).await,
             Found::Newer { old, fetched } => match self.take_newer(compose, &old, *fetched).await {
                 Some(opening) => opening,
                 None => return,
@@ -1592,11 +1653,12 @@ impl<M: Mailbox> Hub<M> {
     }
 
     async fn set_account(&mut self, compose: ComposeId, account: AccountId) {
-        let Some(from) = self.own(account).map(|own| own.sender.clone()) else {
-            return;
-        };
+        let from = self.own(account).map(|own| own.sender.clone());
         let Some(window) = self.windows.get(&compose) else {
             return;
+        };
+        let Some(from) = from else {
+            return self.not_done(compose, MailTask::SetAccount, Problem::no_account());
         };
         if window.draft.from.account == account {
             return;
@@ -1612,13 +1674,9 @@ impl<M: Mailbox> Hub<M> {
                 // Its account was removed for good, and what was stored of it with that.
                 Err(StoreError::NotFound { .. }) if self.is_draft_gone(compose, id).await => {}
                 Err(error) => {
-                    // It stays with its account, which the interface hears.
                     tracing::error!(%error, "a draft could not go to another account");
-                    if let Some(window) = self.windows.get_mut(&compose) {
-                        window.fault = Some(Problem::from_store(&error));
-                        window.told = None;
-                    }
-                    return;
+                    let problem = Problem::from_store(&error);
+                    return self.not_done(compose, MailTask::SetAccount, problem);
                 }
             }
         }
@@ -1641,6 +1699,20 @@ impl<M: Mailbox> Hub<M> {
             self.signature_changed(compose);
         }
         let _ = self.keep(compose).await;
+    }
+
+    /// Something in an open mail stays as it was. The interface hears that, and once more how the mail is: it may
+    /// show already what was wanted.
+    fn not_done(&mut self, compose: ComposeId, task: MailTask, problem: Problem) {
+        tracing::warn!(?task, reason = ?problem.reason, "something in a mail was not done");
+        if let Some(window) = self.windows.get_mut(&compose) {
+            window.told = None;
+        }
+        self.emit(WritingEvent::NotDone {
+            compose,
+            task,
+            problem,
+        });
     }
 
     /// Whether the stored draft is gone; the window has all of it then ([`Self::orphaned`]).
@@ -1687,6 +1759,55 @@ impl<M: Mailbox> Hub<M> {
             });
         }
         window.draft.attachments = attachments;
+    }
+
+    /// The new drafts of `account` that the server was asked for and whose messages are not known yet, by their
+    /// keys: the list may bring one of them before.
+    fn unmade(&self, account: AccountId) -> Vec<(DraftId, my_mail_graph::DraftKey)> {
+        self.parcels
+            .values()
+            .filter(|parcel| {
+                let row = &parcel.row;
+                row.account == account
+                    && row.server.is_none()
+                    && !row.dropped
+                    && (row.asked || parcel.is_saving())
+            })
+            .filter_map(|parcel| {
+                let key = my_mail_graph::DraftKey::from_stored(&parcel.row.key)?;
+                Some((parcel.row.id, key))
+            })
+            .collect()
+    }
+
+    /// Another draft that was opened from the list was the message of `draft`, and gave way to it
+    /// ([`Courier::claim`](super::courier::Courier)). Its window stays, with a mail nobody has written in.
+    pub(super) async fn gave_way(&mut self, draft: DraftId) {
+        let Some((account, copy)) = self.parcels.get(&draft).and_then(|parcel| {
+            let copy = parcel.row.server.as_ref()?;
+            Some((parcel.row.account, copy.id.clone()))
+        }) else {
+            return;
+        };
+        let others = self.parcels.values().filter(|parcel| {
+            let row = &parcel.row;
+            row.id != draft
+                && row.account == account
+                && row.server.as_ref().is_some_and(|own| own.id == copy)
+        });
+        for other in others.map(|parcel| parcel.row.id).collect::<Vec<_>>() {
+            let untouched = self.windows.iter().find(|(_, window)| {
+                window.id == Some(other) && !window.touched && !window.has_more_than_store()
+            });
+            let untouched = untouched.map(|(compose, _)| *compose);
+            self.reload(other).await;
+            if let Some(window) = untouched.and_then(|compose| self.windows.get_mut(&compose))
+                && window.id.is_none()
+            {
+                // It is written down when something is written in it.
+                (window.unsaved, window.touched) = (false, false);
+            }
+        }
     }
 
     fn set_signature(&mut self, compose: ComposeId, signature: Option<SignatureId>) {
@@ -1763,10 +1884,12 @@ impl<M: Mailbox> Hub<M> {
         window.touched = true;
         window.unsaved = true;
         window.went_on = true;
-        let row = self.hold_place(compose, name.clone()).await;
-        if row.is_none() && matches!(from, PictureFrom::Bytes(_)) {
-            return self.emit(WritingEvent::PictureRefused { compose });
-        }
+        let row = match self.hold_place(compose, name.clone()).await {
+            Err(problem) if matches!(from, PictureFrom::Bytes(_)) => {
+                return self.not_done(compose, MailTask::AttachPicture, problem);
+            }
+            row => row.ok(),
+        };
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
@@ -1793,9 +1916,13 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Writes down that a file of this name belongs to the mail and is not there yet.
-    async fn hold_place(&mut self, compose: ComposeId, name: SafeFileName) -> Option<i64> {
-        self.keep(compose).await.ok()?;
-        let draft = self.windows.get(&compose)?.id?;
+    async fn hold_place(&mut self, compose: ComposeId, name: SafeFileName) -> Result<i64, Problem> {
+        self.keep(compose).await?;
+        let draft = self
+            .windows
+            .get(&compose)
+            .and_then(|window| window.id)
+            .ok_or_else(Problem::not_found)?;
         let file = NewDraftFile {
             name,
             media_type: String::new(),
@@ -1809,28 +1936,43 @@ impl<M: Mailbox> Hub<M> {
             .store
             .add_draft_file(draft, file)
             .await
-            .inspect_err(|error| tracing::error!(%error, "a file could not be written down"))
-            .ok()??;
+            .map_err(|error| {
+                tracing::error!(%error, "a file could not be written down");
+                Problem::from_store(&error)
+            })?
+            .ok_or_else(Problem::not_found)?;
         if let Some(parcel) = self.parcels.get_mut(&draft) {
             parcel.copying.insert(row);
         }
         self.reload(draft).await;
-        Some(row)
+        Ok(row)
     }
 
-    /// Gives up the place of a file that is not to come any more.
-    async fn give_up_place(&mut self, compose: ComposeId, row: Option<i64>) {
-        let Some(row) = row else {
-            return;
+    /// Gives up a file or picture that is not in the mail yet, with its place in the stored draft. When that
+    /// cannot be written down it stays as one that failed: the mail would wait for it for ever, unseen.
+    async fn give_up_loose(&mut self, compose: ComposeId, id: i64) -> Result<(), Problem> {
+        let Some(window) = self.windows.get(&compose) else {
+            return Ok(());
         };
-        if let Err(error) = self.store.delete_draft_file(row).await {
-            // It is shown as one to attach again when the draft is opened next, and can be taken out there.
-            tracing::error!(%error, "a file that was taken out is still in its draft");
-            return;
+        let draft = window.id;
+        let known = window.loose.iter().find(|loose| loose.id == id);
+        if let Some(row) = known.and_then(|loose| loose.row) {
+            if let Err(error) = self.store.delete_draft_file(row).await {
+                tracing::error!(%error, "a file that was taken out is still in its draft");
+                self.fail_loose(compose, id);
+                return Err(Problem::from_store(&error));
+            }
+            if let Some(parcel) = draft.and_then(|draft| self.parcels.get_mut(&draft)) {
+                parcel.copying.remove(&row);
+            }
         }
-        if let Some(id) = self.windows.get(&compose).and_then(|window| window.id) {
-            self.reload(id).await;
+        if let Some(window) = self.windows.get_mut(&compose) {
+            window.loose.retain(|loose| loose.id != id);
         }
+        if let Some(draft) = draft {
+            self.reload(draft).await;
+        }
+        Ok(())
     }
 
     async fn copied(&mut self, compose: ComposeId, id: i64, taken: Result<Taken, FileProgress>) {
@@ -1844,9 +1986,17 @@ impl<M: Mailbox> Hub<M> {
         match taken {
             Err(end) => {
                 if matches!(window.loose[place].from, PictureFrom::Bytes(_)) {
-                    let row = window.loose.remove(place).row;
-                    self.give_up_place(compose, row).await;
-                    self.emit(WritingEvent::PictureRefused { compose });
+                    // When its place cannot be given up it is shown as a file that failed.
+                    let _ = self.give_up_loose(compose, id).await;
+                    if end == FileProgress::Failed(FileFault::DiskFull) {
+                        let problem = Problem {
+                            reason: ProblemReason::Storage,
+                            details: String::new(),
+                        };
+                        self.not_done(compose, MailTask::AttachPicture, problem);
+                    } else {
+                        self.emit(WritingEvent::PictureRefused { compose });
+                    }
                 } else {
                     window.loose[place].end = Some(end);
                 }
@@ -1913,6 +2063,10 @@ impl<M: Mailbox> Hub<M> {
                 return self.fail_loose(compose, loose);
             }
         }
+        if let Some((parcel, place)) = self.parcels.get_mut(&id).zip(place) {
+            // It keeps its place, and is there now.
+            parcel.copying.remove(&place);
+        }
         self.reload(id).await;
         self.attachments_from_store(compose);
         let Some(window) = self.windows.get_mut(&compose) else {
@@ -1949,29 +2103,31 @@ impl<M: Mailbox> Hub<M> {
     }
 
     async fn picture_as_file(&mut self, compose: ComposeId, content_id: &str) {
+        if let Err(problem) = self.make_file(compose, content_id).await {
+            self.not_done(compose, MailTask::PictureAsFile, problem);
+        }
+    }
+
+    async fn make_file(&mut self, compose: ComposeId, content_id: &str) -> Result<(), Problem> {
         let Some(window) = self.windows.get_mut(&compose) else {
-            return;
+            return Ok(());
         };
         window.touched = true;
         window.unsaved = true;
-        if self.keep(compose).await.is_err() {
-            return;
-        }
-        let Some(id) = self.windows.get(&compose).and_then(|window| window.id) else {
-            return;
-        };
-        let Some(parcel) = self.parcels.get(&id) else {
-            return;
-        };
-        let Some(file) = parcel
+        self.keep(compose).await?;
+        let id = self
+            .windows
+            .get(&compose)
+            .and_then(|window| window.id)
+            .ok_or_else(Problem::not_found)?;
+        let parcel = self.parcels.get(&id).ok_or_else(Problem::not_found)?;
+        let file = parcel
             .row
             .files
             .iter()
             .find(|file| !file.dropped && file.content_id.as_deref() == Some(content_id))
             .cloned()
-        else {
-            return;
-        };
+            .ok_or_else(Problem::not_found)?;
         let origin = match open::picture_of(&parcel.row, &file) {
             Some(PictureAt::Server(origin)) => Some(origin),
             _ => None,
@@ -1985,14 +2141,14 @@ impl<M: Mailbox> Hub<M> {
                     store.copy_for_draft(&mut source, u64::MAX, &|| true)
                 })
                 .await;
-                match copied {
-                    Some(Ok(copy)) => Some(copy),
-                    Some(Err(error)) => {
-                        tracing::error!(%error, "a picture could not be made a file");
-                        return;
+                let copy = copied.ok_or_else(stopped_problem)?.map_err(|error| {
+                    tracing::error!(%error, "a picture could not be made a file");
+                    match error {
+                        CopyError::Store(error) => Problem::from_store(&error),
+                        _ => stopped_problem(),
                     }
-                    None => return,
-                }
+                })?;
+                Some(copy)
             }
         };
         // The picture stays: undoing in the editor brings it back. Sending leaves it out.
@@ -2005,22 +2161,26 @@ impl<M: Mailbox> Hub<M> {
             server_id: None,
             origin,
         };
-        if let Err(error) = self.store.add_draft_file(id, as_file).await {
-            tracing::error!(%error, "a picture could not be made a file");
-        }
+        let added = self.store.add_draft_file(id, as_file).await;
         self.reload(id).await;
         self.attachments_from_store(compose);
         self.mention(compose);
+        match added {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(Problem::not_found()),
+            Err(error) => Err(Problem::from_store(&error)),
+        }
     }
 
     async fn remove_file(&mut self, compose: ComposeId, file: i64) {
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
-        if let Some(place) = window.loose.iter().position(|loose| loose.id == file) {
-            let loose = window.loose.remove(place);
+        if let Some(loose) = window.loose.iter().find(|loose| loose.id == file) {
             loose.go_on.store(false, Ordering::Relaxed);
-            self.give_up_place(compose, loose.row).await;
+            if let Err(problem) = self.give_up_loose(compose, file).await {
+                self.not_done(compose, MailTask::RemoveFile, problem);
+            }
             return self.mention(compose);
         }
         if file < 0 {
@@ -2033,8 +2193,8 @@ impl<M: Mailbox> Hub<M> {
         };
         if let Err(error) = self.store.drop_draft_file(file).await {
             tracing::error!(%error, "a file could not be taken out of a draft");
-            window.fault = Some(Problem::from_store(&error));
-            return;
+            let problem = Problem::from_store(&error);
+            return self.not_done(compose, MailTask::RemoveFile, problem);
         }
         window.touched = true;
         self.stop_file(id, file);
@@ -2047,14 +2207,16 @@ impl<M: Mailbox> Hub<M> {
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
-        if let Some(place) = window
+        let failed = window
             .loose
             .iter()
-            .position(|loose| loose.id == file && loose.end.is_some())
-        {
-            let loose = window.loose.remove(place);
-            self.give_up_place(compose, loose.row).await;
-            return self.take_in(compose, loose.from, loose.in_text).await;
+            .find(|loose| loose.id == file && loose.end.is_some());
+        if let Some(loose) = failed {
+            let (from, in_text) = (loose.from.clone(), loose.in_text);
+            if let Err(problem) = self.give_up_loose(compose, file).await {
+                return self.not_done(compose, MailTask::TryFileAgain, problem);
+            }
+            return self.take_in(compose, from, in_text).await;
         }
         if let Some(parcel) = window.id.and_then(|id| self.parcels.get_mut(&id)) {
             parcel.faults.remove(&file);
@@ -2082,7 +2244,9 @@ impl<M: Mailbox> Hub<M> {
             return Ok(());
         };
         if !window.unsaved {
-            self.drop_past(compose);
+            if window.id.is_some() {
+                self.drop_past(compose);
+            }
             return Ok(());
         }
         let draft = window.draft.clone();
@@ -2160,23 +2324,34 @@ impl<M: Mailbox> Hub<M> {
         Ok(())
     }
 
-    /// The mail is written down here after all: a copy that was made past the store would be a second draft.
+    /// The mail is written down here after all, or not wanted: a copy that was made past the store would be a
+    /// draft too many.
     fn drop_past(&mut self, compose: ComposeId) {
-        let Some(window) = self
-            .windows
-            .get_mut(&compose)
-            .filter(|one| one.id.is_some())
-        else {
-            return;
-        };
-        let account = window.draft.from.account;
-        if let Some((copy, changed_at)) = window.past.take()
-            && let Some(Ok(client)) = self.client(account)
+        if let Some(window) = self.windows.get_mut(&compose)
+            && let Some(past) = window.past.take()
         {
+            let subject = window.draft.subject.to_string();
+            self.throw_past_away(past, subject);
+        }
+    }
+
+    fn throw_past_away(&mut self, past: Past, subject: String) {
+        let account = past.account;
+        if let Some(Ok(client)) = self.client(account) {
+            let store = self.store.clone();
             self.tasks.spawn(async move {
-                Report::PastDropped(account, throw_away(&client, &copy, changed_at).await)
+                Report::PastDropped(account, subject, past.throw_away(&store, &client).await)
             });
         }
+    }
+
+    /// Another device changed or sent a copy that was made past the store.
+    fn past_changed(&self, subject: String, change: PastChange) {
+        self.emit(WritingEvent::Notice(Notice::CopyKept {
+            subject,
+            was_sent: change.was_sent,
+            changed_at: change.changed_at,
+        }));
     }
 
     /// Saves a mail the store does not take with Microsoft, for its window to close.
@@ -2206,40 +2381,45 @@ impl<M: Mailbox> Hub<M> {
         };
         window.leaving = true;
         window.went_on = false;
-        let before = window.past.as_ref().map(|(copy, _)| copy.clone());
+        // Another account's server does not have it.
+        let before = window.past.clone().filter(|past| past.account == account);
         let (fields, draft) = (window.fields(), window.draft.clone());
+        let store = self.store.clone();
         self.tasks.spawn(async move {
             let result = match blocking(move || fields.for_graph(&draft.body().html)).await {
-                Some(draft) => save_past_store(&client, before.as_ref(), &draft).await,
-                None => Err(GraphError::InvalidInput("the text cannot be written")),
+                Some(draft) => {
+                    save_past_store(&store, &client, account, before.as_ref(), draft).await
+                }
+                None => Err(GraphError::InvalidInput("the text cannot be written").into()),
             };
             Report::PastStore(compose, problem, Box::new(result))
         });
     }
 
     /// The mail is saved past the store, or nowhere.
-    fn past_ended(
-        &mut self,
-        compose: ComposeId,
-        problem: Problem,
-        result: Result<SavedDraft, GraphError>,
-    ) {
-        let Some(window) = self.windows.get_mut(&compose) else {
-            return;
-        };
-        window.leaving = false;
-        let account = window.draft.from.account;
-        if result.is_ok() {
-            self.wrote(account, SAVED);
+    fn past_ended(&mut self, compose: ComposeId, problem: Problem, result: PastEnd) {
+        if let Ok((past, _)) = &result {
+            self.wrote(past.account, SAVED);
         }
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
+        window.leaving = false;
         match result {
-            Ok(saved) => {
-                window.past = Some((saved.message.id, saved.message.modified_at));
-                if window.went_on || !window.unsaved {
-                    // What was written meanwhile is not in it, or the store took it after all.
+            Ok((past, change)) => {
+                let is_wanted = window.went_on || !window.unsaved || window.after.is_some();
+                let subject = window.draft.subject.to_string();
+                let account = past.account;
+                let before = window.past.replace(past);
+                if let Some(before) = before.filter(|before| before.account != account) {
+                    self.throw_past_away(before, subject.clone());
+                }
+                if let Some(change) = change {
+                    self.past_changed(subject, change);
+                }
+                if is_wanted {
+                    // What was written meanwhile is not in it, the store took it after all, or another button
+                    // was pressed since.
                     return self.wants(compose, After::Close);
                 }
                 let how = Closed::Kept {
@@ -2250,7 +2430,9 @@ impl<M: Mailbox> Hub<M> {
             }
             Err(error) => {
                 tracing::error!(%error, "a mail could be kept nowhere");
-                self.emit(WritingEvent::CannotKeep { compose, problem });
+                if window.after.is_none() {
+                    self.emit(WritingEvent::CannotKeep { compose, problem });
+                }
             }
         }
     }
@@ -2262,7 +2444,8 @@ impl<M: Mailbox> Hub<M> {
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
-        if window.leaving {
+        if window.leaving && after == After::Close {
+            // It does.
             return;
         }
         // Closing a mail that is to be sent does not take the sending back: it closes when it is sent.
@@ -2273,14 +2456,19 @@ impl<M: Mailbox> Hub<M> {
         window.is_checked = false;
     }
 
+    /// The window in which Send was pressed for this draft, while it waits for something.
+    pub(super) fn sending_window(&self, draft: DraftId) -> Option<ComposeId> {
+        let waiting = self.windows.iter().find(|(_, window)| {
+            window.id == Some(draft) && matches!(window.after, Some(After::Send { .. }))
+        });
+        waiting.map(|(compose, _)| *compose)
+    }
+
     /// The draft was sent from another device, which the user did not know when Send was pressed: the window
     /// stays, and they press it again. When my-mail is ending there is no window to stay, and the outbox says it at
     /// the next start.
     pub(super) async fn send_no_more(&mut self, draft: DraftId) {
-        let waiting = self.windows.iter().find(|(_, window)| {
-            window.id == Some(draft) && matches!(window.after, Some(After::Send { .. }))
-        });
-        let Some(compose) = waiting.map(|(compose, _)| *compose) else {
+        let Some(compose) = self.sending_window(draft) else {
             return;
         };
         if self.stop_at.is_some() && self.hold_send(compose).await.is_some() {
@@ -2374,6 +2562,17 @@ impl<M: Mailbox> Hub<M> {
                 .filter(|_| !anyway)
                 .map(|question| WritingEvent::Asked { compose, question })
         };
+        let Some(window) = self.windows.get(&compose) else {
+            return;
+        };
+        let refused = refused.or_else(|| {
+            // It was removed, and the mail has not gone to another yet.
+            let is_gone = self.own(window.draft.from.account).is_none();
+            is_gone.then(|| WritingEvent::Blocked {
+                compose,
+                blocker: SendBlocker::NotKept(Problem::no_account()),
+            })
+        });
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
@@ -2540,7 +2739,10 @@ impl<M: Mailbox> Hub<M> {
         if window.draft.is_untouched(&window.created) && window.loose.is_empty() {
             // Written and taken back again: nothing is to be kept of it.
             match window.id {
-                None => return self.close_window(compose, Closed::Nothing),
+                None => {
+                    self.drop_past(compose);
+                    return self.close_window(compose, Closed::Nothing);
+                }
                 Some(id) if window.made_here => {
                     if self.throw_away(id, Instant::now()).await.is_ok() {
                         return self.close_window(compose, Closed::Nothing);
@@ -2567,6 +2769,43 @@ impl<M: Mailbox> Hub<M> {
         self.wants(compose, After::Discard);
     }
 
+    /// Throws a draft away from the list, or with its window when it has one.
+    async fn discard_draft(&mut self, draft: DraftId) {
+        let open = self
+            .windows
+            .iter()
+            .find(|(_, window)| window.id == Some(draft));
+        if let Some((compose, _)) = open {
+            return self.discard(*compose);
+        }
+        let row = match self.store.draft(draft).await {
+            Ok(row) => row.filter(|row| !row.dropped && row.outbox.is_none()),
+            Err(error) => {
+                let problem = Problem::from_store(&error);
+                return self.emit(WritingEvent::DraftNotDiscarded { draft, problem });
+            }
+        };
+        let Some(row) = row else {
+            let problem = Problem::not_found();
+            return self.emit(WritingEvent::DraftNotDiscarded { draft, problem });
+        };
+        // One that is just being opened does not open any more.
+        let there = row.server.map(|copy| (row.account, copy.id));
+        let coming = self.coming.iter().filter(|(_, coming)| {
+            matches!(coming.what, Some(Start::Draft(id)) if id == draft)
+                || (there.is_some() && coming.there == there)
+        });
+        for compose in coming.map(|(compose, _)| *compose).collect::<Vec<_>>() {
+            self.close(compose, false);
+        }
+        let until = Instant::now() + self.config.undo_discard;
+        let told = match self.throw_away(draft, until).await {
+            Ok(()) => WritingEvent::DraftDiscarded { draft },
+            Err(problem) => WritingEvent::DraftNotDiscarded { draft, problem },
+        };
+        self.emit(told);
+    }
+
     async fn discard_now(&mut self, compose: ComposeId) {
         let Some(window) = self.windows.get(&compose) else {
             return;
@@ -2579,11 +2818,15 @@ impl<M: Mailbox> Hub<M> {
             tracing::warn!("a mail that is thrown away was not written down; it cannot come back");
         }
         let Some(id) = self.windows.get(&compose).and_then(|window| window.id) else {
+            self.drop_past(compose);
             return self.close_window(compose, Closed::Lost);
         };
         let until = Instant::now() + self.config.undo_discard;
         match self.throw_away(id, until).await {
-            Ok(()) => self.close_window(compose, Closed::Discarded(id)),
+            Ok(()) => {
+                self.drop_past(compose);
+                self.close_window(compose, Closed::Discarded(id));
+            }
             Err(problem) => self.emit(WritingEvent::CannotKeep { compose, problem }),
         }
     }
@@ -2602,11 +2845,15 @@ impl<M: Mailbox> Hub<M> {
                 Err(error) => tracing::warn!(%error, "the people to write to cannot be read"),
             }
         }
-        let (Some(window), Some((_, people))) = (self.windows.get(&compose), &self.people) else {
+        let Some(window) = self.windows.get(&compose) else {
             return;
         };
         let draft = &window.draft;
-        let people = people.find(&text, &[&draft.to, &draft.cc, &draft.bcc]);
+        let people = self.people.as_ref().map(|(_, people)| {
+            let known = [&draft.to, &draft.cc, &draft.bcc];
+            people.find(&text, &known)
+        });
+        let people = people.unwrap_or_default();
         self.emit(WritingEvent::Suggestions {
             compose,
             field,
@@ -2616,27 +2863,30 @@ impl<M: Mailbox> Hub<M> {
     }
 
     async fn outbox_text(&mut self, draft: DraftId) {
-        let text = match self.store.whole_draft(draft).await {
-            Ok(Some((_, body))) => blocking(move || {
-                let saved = SavedBody::read_own(&body);
-                let signature = saved.signature.as_ref();
-                my_mail_compose::Body::new(&saved.written.fragment, signature, saved.quote.as_ref())
-                    .text
-            })
-            .await
-            .unwrap_or_default(),
-            Ok(None) => return,
-            Err(error) => {
-                tracing::error!(%error, "a message of the outbox cannot be read");
-                return;
-            }
-        };
-        self.emit(WritingEvent::OutboxText { draft, text });
+        match self.text_of(draft).await {
+            Ok(text) => self.emit(WritingEvent::OutboxText { draft, text }),
+            Err(problem) => self.answer(draft, OutboxTask::Text, Err(problem)),
+        }
+    }
+
+    async fn text_of(&self, draft: DraftId) -> Result<String, Problem> {
+        let stored = self.store.whole_draft(draft).await;
+        let (_, body) = stored
+            .map_err(|error| Problem::from_store(&error))?
+            .ok_or_else(Problem::not_found)?;
+        blocking(move || {
+            let saved = SavedBody::read_own(&body);
+            let signature = saved.signature.as_ref();
+            my_mail_compose::Body::new(&saved.written.fragment, signature, saved.quote.as_ref())
+                .text
+        })
+        .await
+        .ok_or_else(stopped_problem)
     }
 
     // ----- Reports -----
 
-    async fn report(&mut self, task: Id, report: Report) {
+    async fn report(&mut self, task: Id, report: Report<M>) {
         match report {
             Report::OtherDropped(draft, other, result) => {
                 self.other_dropped(draft, other, result);
@@ -2675,17 +2925,16 @@ impl<M: Mailbox> Hub<M> {
             Report::PastStore(compose, problem, result) => {
                 self.past_ended(compose, problem, *result);
             }
-            Report::PastDropped(account, result) => {
-                if result.is_ok() {
-                    self.wrote(account, DISCARDED);
+            Report::PastDropped(account, subject, result) => match result {
+                Ok(None) => self.wrote(account, DISCARDED),
+                Ok(Some(change)) => self.past_changed(subject, change),
+                Err(error) => {
+                    tracing::warn!(%error, "a second copy of a draft is still in Drafts");
                 }
-                if !matches!(result, Ok(Thrown::Done)) {
-                    tracing::info!(?result, "a second copy of a draft is still in Drafts");
-                }
-            }
+            },
             Report::SignaturePicture(signature, picture) => {
                 let Some(picture) = picture else {
-                    return;
+                    return self.emit(WritingEvent::SignaturePictureRefused { signature });
                 };
                 let content_id = new_content_id();
                 self.shelf.add_picture(EmbeddedPicture {
@@ -2699,7 +2948,22 @@ impl<M: Mailbox> Hub<M> {
                     place: Some(signature),
                 });
             }
-            Report::Ended(draft, end) => self.ended(draft, task, end).await,
+            Report::Ended(draft, end) => {
+                let is_discard = matches!(end, End::Discarded(_));
+                self.ended(draft, task, end).await;
+                if !is_discard && let Some(parcel) = self.parcels.get_mut(&draft) {
+                    parcel.is_thrown_away();
+                }
+            }
+            Report::Went(draft, subject, true) => {
+                tracing::warn!("a message was changed elsewhere in the moment before it was sent");
+                let subject = subject.unwrap_or_default();
+                self.emit(WritingEvent::Notice(super::view::Notice::SentChanged {
+                    draft,
+                    subject,
+                }));
+            }
+            Report::Went(..) => {}
         }
     }
 
@@ -2759,30 +3023,39 @@ impl<M: Mailbox> Hub<M> {
     fn state(&self, compose: ComposeId, window: &Window) -> DraftState {
         let draft = &window.draft;
         let parcel = window.id.and_then(|id| self.parcels.get(&id));
-        let mut files: Vec<FileRow> = draft
+        // Each by its place, which it has from the moment it was attached: none moves when it is copied, or when
+        // one before it was refused. What has none yet comes last.
+        let stored = draft
             .attachments
             .iter()
             .filter(|file| file.content_id.is_none())
-            .map(|file| FileRow {
-                id: file.id.0,
-                name: file.name.clone(),
-                size: file.size,
-                progress: parcel.map_or(FileProgress::Ready, |parcel| parcel.progress(file.id.0)),
-            })
-            .collect();
-        files.extend(
-            window
-                .loose
-                .iter()
-                // A picture from the clipboard is no file while it is read.
-                .filter(|loose| !matches!(loose.from, PictureFrom::Bytes(_)))
-                .map(|loose| FileRow {
+            .map(|file| {
+                let row = FileRow {
+                    id: file.id.0,
+                    name: file.name.clone(),
+                    size: file.size,
+                    progress: parcel
+                        .map_or(FileProgress::Ready, |parcel| parcel.progress(file.id.0)),
+                };
+                (Some(file.id.0).filter(|id| *id > 0), row)
+            });
+        let loose = window
+            .loose
+            .iter()
+            // A picture from the clipboard is no file while it is read.
+            .filter(|loose| !matches!(loose.from, PictureFrom::Bytes(_)))
+            .map(|loose| {
+                let row = FileRow {
                     id: loose.id,
                     name: loose.name.clone(),
                     size: loose.size,
                     progress: loose.end.clone().unwrap_or(FileProgress::Waiting),
-                }),
-        );
+                };
+                (loose.row, row)
+            });
+        let mut files: Vec<_> = stored.chain(loose).collect();
+        files.sort_by_key(|(place, _)| place.unwrap_or(i64::MAX));
+        let files: Vec<FileRow> = files.into_iter().map(|(_, row)| row).collect();
         let uploading = files
             .iter()
             .filter(|file| {
@@ -2817,7 +3090,12 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    fn save_state(&self, window: &Window, parcel: Option<&Parcel>, uploading: usize) -> SaveState {
+    fn save_state(
+        &self,
+        window: &Window,
+        parcel: Option<&Parcel<M>>,
+        uploading: usize,
+    ) -> SaveState {
         if window.length != Length::Usual {
             return SaveState::TooLong;
         }

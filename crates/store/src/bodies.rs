@@ -257,7 +257,8 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Store {
-    /// What is known of the message `id` for reading it; `None` when there is none.
+    /// What is known of the message `id` for reading it; `None` when there is none, or a draft that only this
+    /// computer has, which is written on and not read.
     ///
     /// # Errors
     ///
@@ -309,7 +310,7 @@ impl Store {
     }
 
     /// Which of `ids` have no current body here, in the order given. Messages that do not exist are
-    /// left out.
+    /// left out, and so are drafts only this computer has: no server has a body of theirs.
     ///
     /// # Errors
     ///
@@ -320,7 +321,8 @@ impl Store {
             let mut found = Vec::new();
             for id in ids {
                 if db.exists(
-                    "SELECT 1 FROM messages m WHERE m.id = ?1 AND NOT EXISTS (SELECT 1 FROM \
+                    "SELECT 1 FROM messages m WHERE m.id = ?1 \
+                     AND m.server_id NOT LIKE 'my-mail:draft:%' AND NOT EXISTS (SELECT 1 FROM \
                      message_bodies b WHERE b.message_id = m.id AND b.revision = m.body_revision)",
                     [id.raw()],
                 )? {
@@ -844,7 +846,8 @@ fn to_read(
     path: &Path,
     id: MessageId,
 ) -> Result<Option<MessageToRead>, StoreError> {
-    let Some(message) = messages::summary(connection, path, id)? else {
+    let message = messages::summary(connection, path, id)?;
+    let Some(message) = message.filter(|message| message.draft_here().is_none()) else {
         return Ok(None);
     };
     let Some(folder) = folders::get(connection, path, message.folder)? else {
@@ -909,7 +912,8 @@ fn conversation(db: Db<'_>, key: &ConversationKey) -> Result<Vec<ConversationPar
         found.extend(db.all(
             "SELECT m.received_at, m.id, m.is_read, m.from_name, m.from_address, EXISTS (SELECT 1 \
              FROM message_bodies b WHERE b.message_id = m.id AND b.revision = m.body_revision) \
-             FROM messages m WHERE m.folder_id = ?1 AND m.conversation_id = ?2",
+             FROM messages m WHERE m.folder_id = ?1 AND m.conversation_id = ?2 \
+             AND m.server_id NOT LIKE 'my-mail:draft:%'",
             params![folder, key.conversation.as_str()],
             |row| {
                 let address: Option<String> = row.get(4)?;

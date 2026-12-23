@@ -18,7 +18,7 @@ T.Menu {
                              implicitContentHeight + topPadding + bottomPadding)
 
     padding: Theme.menuPadding
-    margins: 0
+    margins: Theme.space6
     overlap: 0
     focus: true
     closePolicy: keeper.leaving ? T.Popup.NoAutoClose : T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
@@ -38,6 +38,8 @@ T.Menu {
         }
         implicitHeight: contentHeight
         model: control.contentModel
+        // A long menu goes to its next line at once (DESIGN §2.8 has no movement for it).
+        highlightMoveDuration: 0
         interactive: Window.window ? contentHeight + control.topPadding + control.bottomPadding
                                      > Window.window.height : false
         clip: true
@@ -47,7 +49,11 @@ T.Menu {
         // Until an item is chosen it has the keys; then they come up to it from the item.
         focus: true
 
-        Keys.onPressed: (event) => event.accepted = control.goWithKey(event.key, event.modifiers)
+        Keys.onPressed: (event) => {
+            // A key that comes while the menu still fades in counts from the first item too.
+            control.startAtFirst()
+            event.accepted = control.goWithKey(event.key, event.modifiers)
+        }
     }
 
     background: FloatingSurface {
@@ -89,7 +95,9 @@ T.Menu {
     // Set by openFromKeyboard() until the menu is open (the popup sets its own focus first).
     property bool focusFirstItem: false
 
-    onOpened: {
+    onOpened: startAtFirst()
+
+    function startAtFirst() {
         if (!focusFirstItem)
             return
         focusFirstItem = false

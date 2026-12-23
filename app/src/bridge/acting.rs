@@ -83,6 +83,8 @@ pub(crate) struct Acting {
     pub(crate) searching: bool,
     /// The message shown is an invitation that can be answered.
     pub(crate) invitation: bool,
+    /// Another time can be proposed for it.
+    pub(crate) takes_proposals: bool,
     /// Whose pictures of the message shown always load, by name.
     pub(crate) allowed_senders: Vec<String>,
     pub(crate) history: Option<HistoryStep>,
@@ -93,17 +95,27 @@ pub(crate) struct Acting {
     pub(crate) settings: Vec<SettingPlace>,
     /// The rows of the folder pane.
     pub(crate) pane: Vec<PaneRow>,
-    /// The first row of the list that is held, and whether it and each after it is flagged.
-    pub(crate) rows: (usize, Vec<bool>),
+    /// The first row of the list that is held, and what the quick actions ask of it and each after it.
+    pub(crate) rows: (usize, Vec<RowMarks>),
+}
+
+/// What the quick actions of a row go by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RowMarks {
+    pub(crate) flagged: bool,
+    /// It is a draft that only this computer has.
+    pub(crate) here: bool,
 }
 
 /// What is read, as the commands take it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Read {
     /// What the list has selected.
     Selected,
     /// Another message in its place: a search result, or that of a window of its own.
     Message(MessageId),
+    /// The chosen search result, with what its row says of it.
+    Result(MessageId, SelectionFacts),
     /// None of the results.
     Nothing,
 }
@@ -169,17 +181,22 @@ impl Acting {
         let message = match read {
             Read::Selected => return Some(self.choose(list?)),
             Read::Nothing => None,
-            Read::Message(message) => Some(message),
+            Read::Message(message) => {
+                let known = SelectionFacts {
+                    messages: 1,
+                    ..SelectionFacts::default()
+                };
+                Some((message, known))
+            }
+            Read::Result(message, known) => Some((message, known)),
         };
         let list = list.unwrap_or_else(|| self.choice.clone());
-        let request = self.choose(message.map_or_else(Choice::default, |message| Choice {
+        let choice = message.map_or_else(Choice::default, |(message, known)| Choice {
             selection: Some(Selection::Messages(vec![message])),
-            known: SelectionFacts {
-                messages: 1,
-                ..SelectionFacts::default()
-            },
+            known,
             ..Choice::default()
-        }));
+        });
+        let request = self.choose(choice);
         self.behind = Some(list);
         Some(request)
     }
@@ -228,6 +245,8 @@ impl Acting {
                 facts.flagged = facts.messages;
             }
             MailAction::Flag(_) => facts.flagged = 0,
+            // They are thrown away once.
+            MailAction::Delete => facts.drafts_here.clear(),
             MailAction::Categories { add, remove } => {
                 let messages = facts.messages;
                 facts
@@ -316,6 +335,7 @@ impl Acting {
         }
         now.selected_in_trash = place.is_some_and(|id| self.in_trash(id));
         now.invitation = self.invitation;
+        now.takes_proposals = self.takes_proposals;
         now.one_to_answer = self.to_answer().is_some();
         now.pictures_allowed = !self.allowed_senders.is_empty();
         now
@@ -413,12 +433,14 @@ impl Acting {
         takes.then_some(folder)
     }
 
-    /// Whether a row of the list is flagged.
-    pub(crate) fn row_flagged(&self, row: i32) -> bool {
+    /// What the quick actions of a row of the list go by.
+    pub(crate) fn row_marks(&self, row: i32) -> RowMarks {
         let at = usize::try_from(row)
             .ok()
             .and_then(|row| row.checked_sub(self.rows.0));
-        at.and_then(|at| self.rows.1.get(at)).copied() == Some(true)
+        at.and_then(|at| self.rows.1.get(at))
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -428,6 +450,8 @@ pub(crate) mod tests {
         AccountCategories, AccountKind, AccountSummary, CategoryColour, CategoryName,
         FavouriteFolder, FolderName, FolderRow, ListId, MessageId, UndoHistory,
     };
+
+    use my_mail_core::writing::DraftId;
 
     use super::super::mail_data::tests::{account, favourites, folder, folder_id, tree};
     use super::*;
@@ -575,6 +599,17 @@ pub(crate) mod tests {
         // The list goes on behind it.
         choose(&mut acting, work.id, 1, 3);
         assert_eq!(acting.facts().messages, 1);
+        // What its row says counts until the core has answered; a draft that only this computer has is
+        // no message.
+        let draft = DraftId::from_raw(4).unwrap();
+        let known = SelectionFacts {
+            drafts_here: vec![draft],
+            ..SelectionFacts::default()
+        };
+        acting.choose_instead(Read::Result(message(41), known.clone()));
+        assert_eq!(acting.situation().selection, known);
+        acting.did(&MailAction::Delete);
+        assert_eq!(acting.situation().selection, SelectionFacts::default());
         acting.choose_instead(Read::Nothing);
         assert_eq!(acting.selection(), None);
         acting.choose_instead(Read::Selected);
@@ -737,12 +772,25 @@ pub(crate) mod tests {
     #[test]
     fn rows_say_whether_they_are_flagged() {
         let acting = Acting {
-            rows: (10, vec![false, true]),
+            rows: (
+                10,
+                vec![
+                    RowMarks {
+                        flagged: false,
+                        here: true,
+                    },
+                    RowMarks {
+                        flagged: true,
+                        here: false,
+                    },
+                ],
+            ),
             ..Acting::default()
         };
-        assert!(acting.row_flagged(11));
-        for row in [-1, 0, 10, 12] {
-            assert!(!acting.row_flagged(row), "{row}");
+        assert!(acting.row_marks(11).flagged && !acting.row_marks(11).here);
+        assert!(acting.row_marks(10).here && !acting.row_marks(10).flagged);
+        for row in [-1, 0, 12] {
+            assert_eq!(acting.row_marks(row), RowMarks::default(), "{row}");
         }
     }
 }

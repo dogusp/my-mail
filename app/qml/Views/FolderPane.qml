@@ -199,7 +199,9 @@ FocusScope {
 
                 header: Item {
                     width: ListView.view.width
-                    height: visible ? heading.implicitHeight + Theme.space2 : 0
+                    // One line, known without asking the text: the list asks while it is laid out, and a text
+                    // that is measured then says that it changed.
+                    height: pane.folders.hasFavourites ? Theme.textSmLine + 2 * Theme.space4 + Theme.space2 : 0
                     visible: pane.folders.hasFavourites
 
                     Label {

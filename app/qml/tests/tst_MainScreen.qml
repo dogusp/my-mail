@@ -68,6 +68,7 @@ TestCase {
             Core.FolderPicker { id: folderPicker }
             Core.CategoryPicker { id: categoryPicker }
             Core.TimeChoices { id: timeChoices }
+            Core.MeetingProposal { id: meetingProposal }
             Core.CommandPalette { id: commandPalette }
             Core.Shortcuts { id: shortcuts }
             Core.MessageSource { id: messageSource }
@@ -97,6 +98,7 @@ TestCase {
                 folderPicker: folderPicker
                 categoryPicker: categoryPicker
                 timeChoices: timeChoices
+                meetingProposal: meetingProposal
                 commandPalette: commandPalette
                 shortcuts: shortcuts
                 messageSource: messageSource
@@ -785,6 +787,21 @@ TestCase {
         tryVerify(() => find(host, "folderMenu").opened)
         keyClick(Qt.Key_Escape)
         tryVerify(() => find(host, "commandShortcuts").listening)
+    }
+
+    function test_the_menu_of_a_result() {
+        const host = make()
+        host.search.fill()
+        const list = find(host, "resultsControl")
+        tryVerify(() => list.visible)
+        host.search.selectRow(1)
+        list.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Menu)
+        const menu = find(host, "messageMenu")
+        tryVerify(() => menu.opened)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !menu.visible)
+        verify(list.activeFocus)
     }
 
     // "Change" had the keys last in the reading area, and is gone when the answers are back.

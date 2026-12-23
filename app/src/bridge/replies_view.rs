@@ -83,11 +83,14 @@ impl End {
 pub(crate) struct RepliesView {
     mail: MailData,
     on: Vec<AccountId>,
-    seen: bool,
+    /// How many pages show it: a new one opens before the one it replaces has gone.
+    seen: u32,
     account: Option<AccountId>,
     page: Option<RepliesPage>,
     /// The core's form with what was changed here.
     form: Option<RepliesForm>,
+    /// The form that was shown before a page without one: what was typed last still belongs to it.
+    hidden: Option<RepliesForm>,
     /// The text for everyone else is edited.
     everyone_else: bool,
     /// "Save" waits for its answer.
@@ -166,6 +169,7 @@ impl RepliesView {
     fn forget(&mut self) {
         self.page = None;
         self.form = None;
+        self.hidden = None;
         self.everyone_else = false;
         self.asked = false;
         self.turning_off = None;
@@ -173,7 +177,7 @@ impl RepliesView {
 
     /// Has the core read the page, when it is seen.
     fn ask(&self) -> Vec<Effect> {
-        let account = self.account.filter(|_| self.seen);
+        let account = self.account.filter(|_| self.seen > 0);
         let open = account.map(|account| send(RepliesCommand::Open { account }));
         open.into_iter().collect()
     }
@@ -182,13 +186,14 @@ impl RepliesView {
         let before = self.page.replace(page.clone());
         let mut effects = Vec::new();
         match &page.form {
-            None => self.form = None,
+            None => self.hidden = self.form.take().or(self.hidden.take()),
             // What was changed here is on its way to the core, or has come back.
             Some(_)
                 if self.form.is_some()
                     && before.as_ref().map(|page| page.revision) == Some(page.revision) => {}
             Some(form) => {
                 self.form = Some(form.clone());
+                self.hidden = None;
                 if page.one_text {
                     self.everyone_else = false;
                 }
@@ -204,7 +209,11 @@ impl RepliesView {
         } else if let Some(problem) = &page.problem {
             self.asked = false;
             effects.push(Effect::Announce(words::not_saved(problem, &page.on)));
-        } else if before.is_some_and(|before| before.saving) {
+        } else if page.in_doubt {
+            if !before.is_some_and(|before| before.in_doubt) {
+                effects.push(Effect::Announce(words::NOT_SURE.to_owned()));
+            }
+        } else if before.is_some_and(|before| before.saving || before.in_doubt) {
             self.asked = false;
             effects.push(Effect::Announce(words::state(calendar, &page.on)));
         }
@@ -215,12 +224,15 @@ impl RepliesView {
 
     /// The page is seen; at the account it was left at.
     pub(crate) fn open(&mut self) -> Vec<Effect> {
-        self.seen = true;
+        self.seen += 1;
         self.ask()
     }
 
     pub(crate) fn close(&mut self) -> Vec<Effect> {
-        self.seen = false;
+        self.seen = self.seen.saturating_sub(1);
+        if self.seen > 0 {
+            return Vec::new();
+        }
         // What Microsoft has then is read when it is seen again.
         self.forget();
         vec![send(RepliesCommand::Close)]
@@ -260,6 +272,10 @@ impl RepliesView {
                 vec![send(RepliesCommand::OpenOutlook { account, window })]
             }
             RepliesState::Unavailable(_) => vec![send(RepliesCommand::TryAgain { account })],
+            // It is looked for, not sent again.
+            RepliesState::Current if page.in_doubt => {
+                vec![send(RepliesCommand::TryAgain { account })]
+            }
             RepliesState::Current if page.problem.is_some() => {
                 self.asked = true;
                 vec![send(RepliesCommand::TryAgain { account })]
@@ -305,6 +321,8 @@ impl RepliesView {
         let Some(before) = self.form.as_ref().map(|form| form.mode) else {
             return Vec::new();
         };
+        // A later choice stands, whatever becomes of an earlier "Off".
+        self.turning_off = None;
         let mut effects = self.edit(|form| form.mode = mode);
         if mode == RepliesMode::Off
             && !effects.is_empty()
@@ -342,14 +360,23 @@ impl RepliesView {
     }
 
     pub(crate) fn set_html(&mut self, html: String) -> Vec<Effect> {
-        let everyone_else = self.everyone_else;
-        self.edit(|form| {
-            if everyone_else {
-                form.everyone_else = html;
-            } else {
-                form.organisation = html;
-            }
-        })
+        // The editor tells it when the typing rests. The page may show something else by then, and the
+        // text is kept all the same.
+        let form = self.form.as_mut().or(self.hidden.as_mut());
+        let (Some(form), Some(account)) = (form, self.account) else {
+            return Vec::new();
+        };
+        let text = if self.everyone_else {
+            &mut form.everyone_else
+        } else {
+            &mut form.organisation
+        };
+        if *text == html {
+            return Vec::new();
+        }
+        *text = html;
+        let form = form.clone();
+        vec![send(RepliesCommand::Edit { account, form })]
     }
 
     pub(crate) fn set_audience(&mut self, index: i32) -> Vec<Effect> {
@@ -429,7 +456,6 @@ impl RepliesView {
     fn can_save(&self) -> bool {
         let speaks = |form: &RepliesForm| form.mode != RepliesMode::Off;
         self.open_to_change()
-            && self.turning_off.is_none()
             && self.form.as_ref().is_some_and(speaks)
             && (!self.is_on() || self.page.as_ref().is_some_and(|page| page.changed))
     }
@@ -514,6 +540,7 @@ impl RepliesView {
         face.saving = page.saving;
         face.date_problem = page.mistake.map_or("", words::mistake);
         face.mode_note = match form.mode {
+            _ if page.in_doubt => "",
             RepliesMode::Off => {
                 "Nobody gets an automatic reply. Your last text is kept for the next time."
             }
@@ -525,7 +552,11 @@ impl RepliesView {
             face.unheard_text = "People outside your organisation get no automatic reply.";
         }
         face.can_copy_other = self.everyone_else && !form.organisation.is_empty();
-        if let Some(problem) = &page.problem {
+        if page.in_doubt {
+            words::NOT_SURE.clone_into(&mut face.notice);
+            face.notice_kind = "warning";
+            face.notice_action = "Look again";
+        } else if let Some(problem) = &page.problem {
             face.notice = words::not_saved(problem, &page.on);
             face.notice_kind = "error";
             face.notice_action = "Try again";
@@ -543,7 +574,7 @@ impl RepliesView {
         };
         face.can_save = self.can_save();
         face.can_discard = speaks && page.changed && !page.saving;
-        (face.foot_text, face.foot_kind) = if page.problem.is_some() {
+        (face.foot_text, face.foot_kind) = if page.problem.is_some() || page.in_doubt {
             ("Your text is kept.".to_owned(), "")
         } else if !speaks {
             ("Changes here are the same in Outlook.".to_owned(), "")

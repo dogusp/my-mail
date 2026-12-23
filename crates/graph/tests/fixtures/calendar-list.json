@@ -1,0 +1,69 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/calendars",
+  "value": [
+    {
+      "id": "AAMkAGFAKEcalendar01AAA=",
+      "name": "Calendar",
+      "color": "auto",
+      "hexColor": "",
+      "isDefaultCalendar": true,
+      "changeKey": "FAKEkey01==",
+      "canShare": true,
+      "canViewPrivateItems": true,
+      "canEdit": true,
+      "allowedOnlineMeetingProviders": [
+        "teamsForBusiness"
+      ],
+      "defaultOnlineMeetingProvider": "teamsForBusiness",
+      "isTallyingResponses": true,
+      "isRemovable": false,
+      "isSharedWithMe": false,
+      "owner": {
+        "name": "Test User",
+        "address": "user@example.com"
+      }
+    },
+    {
+      "id": "AAMkAGFAKEcalendar02AAA=",
+      "name": "Team events",
+      "color": "lightTeal",
+      "hexColor": "#0F6CBD",
+      "isDefaultCalendar": false,
+      "changeKey": "FAKEkey02==",
+      "canShare": true,
+      "canViewPrivateItems": true,
+      "canEdit": true,
+      "allowedOnlineMeetingProviders": [
+        "teamsForBusiness"
+      ],
+      "defaultOnlineMeetingProvider": "teamsForBusiness",
+      "isTallyingResponses": false,
+      "isRemovable": true,
+      "isSharedWithMe": false,
+      "owner": {
+        "name": "Test User",
+        "address": "user@example.com"
+      }
+    },
+    {
+      "id": "AAMkAGFAKEcalendar03AAA=",
+      "name": "Priya Raman",
+      "color": "lightPink",
+      "hexColor": "",
+      "isDefaultCalendar": false,
+      "changeKey": "FAKEkey03==",
+      "canShare": false,
+      "canViewPrivateItems": false,
+      "canEdit": false,
+      "allowedOnlineMeetingProviders": [],
+      "defaultOnlineMeetingProvider": "unknown",
+      "isTallyingResponses": false,
+      "isRemovable": true,
+      "isSharedWithMe": true,
+      "owner": {
+        "name": "Priya Raman",
+        "address": "priya@example.com"
+      }
+    }
+  ]
+}

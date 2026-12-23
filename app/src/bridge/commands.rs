@@ -175,6 +175,7 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
         Does::OpenWindow(message) => {
             hub::open_messages(move |windows| windows.open_message(message));
         }
+        Does::GoOn(draft) => run(|desk| desk.go_on_here(draft)),
         Does::ViewSource(message) => {
             hub::message_source(move |source| source.open(message));
             hub::request(id.id());
@@ -191,6 +192,9 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
         }
         Does::Name(naming) => hub::name_folder(naming),
         Does::Answer(answer) => hub::reading_in_front(move |reading| reading.answer_shown(answer)),
+        Does::ProposeTime => {
+            hub::reading_in_front(super::reading::qobject::Reading::propose_shown);
+        }
         Does::BlockPictures => {
             hub::reading_in_front(super::reading::qobject::Reading::block_all_pictures);
         }
@@ -206,6 +210,12 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
 /// Does something to the selected messages, or to those of `choice`.
 pub(crate) fn act_on(choice: Option<Choice>, action: MailAction) {
     let selected = choice.is_none();
+    let (messages, drafts) = acting::with(|acting| {
+        let facts = choice
+            .as_ref()
+            .map_or(acting.facts(), |choice| &choice.known);
+        (facts.messages > 0, facts.drafts_here.clone())
+    });
     let selection = match choice {
         Some(choice) => choice.selection,
         None => acting::with(|acting| {
@@ -220,7 +230,13 @@ pub(crate) fn act_on(choice: Option<Choice>, action: MailAction) {
         return;
     };
     let takes_out = selected && takes_out(&action) && !asks_first(&action);
-    send(act(ActionCommand::Act { selection, action }));
+    if action == MailAction::Delete && !drafts.is_empty() {
+        // Before the messages, whose toast then waits for theirs.
+        run(|desk| desk.throw_away(drafts, messages));
+    }
+    if messages {
+        send(act(ActionCommand::Act { selection, action }));
+    }
     if takes_out && let Some(message) = hub::front() {
         // Its window goes with it.
         hub::open_messages(move |windows| windows.close_message(message));

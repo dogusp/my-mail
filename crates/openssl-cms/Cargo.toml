@@ -1,0 +1,58 @@
+[package]
+name = "my-mail-openssl-cms"
+description = "S/MIME with OpenSSL: signing, checking, encrypting, and opening in two steps that keep the private key away from the content."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Only for the helper program without rights, never for my-mail itself: OpenSSL has had faults that a received
+# message could reach.
+[dependencies]
+my-mail-cms-envelope.workspace = true
+# Safe types for certificates and keys, and the linking to OpenSSL. Apache-2.0, MIT, and MIT or Apache-2.0. What
+# they lack of CMS is declared in `src/raw.rs`.
+foreign-types = "0.3.2"
+openssl = { version = "0.10.83", default-features = false }
+openssl-sys = { version = "0.9.119", default-features = false }
+libc.workspace = true
+thiserror.workspace = true
+zeroize = "1.9.0"
+# Only for the helper of the tests.
+my-mail-confine = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[features]
+# Builds the helper of the tests. Not for the app.
+test-helpers = ["dep:my-mail-confine", "dep:serde"]
+
+[dev-dependencies]
+my-mail-openssl-cms = { path = ".", features = ["test-helpers"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "time"] }
+
+# Unlocks and opens in a process without rights, as the app's own helper will.
+[[bin]]
+name = "openssl-cms-test-helper"
+path = "tests/helpers/helper.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+# The workspace's lints, but `unsafe` is refused and not forbidden: `src/raw.rs` is what this crate is for.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"

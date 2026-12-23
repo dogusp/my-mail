@@ -148,6 +148,11 @@ pub(super) struct Hub<M> {
     rest_until: Instant,
     /// How many tellings in a row could not read everything.
     unread: u32,
+    /// Changes when something was written to the store, whoever did it.
+    written: watch::Receiver<u64>,
+    /// When the drafts that changed are listed, and the wait should that fail.
+    list_at: Option<Instant>,
+    list_retry: Duration,
 }
 
 impl<M: Mailbox> Hub<M> {
@@ -165,6 +170,7 @@ impl<M: Mailbox> Hub<M> {
             config,
             clients,
             news,
+            written: store.written(),
             store,
             mailboxes,
             network,
@@ -180,6 +186,8 @@ impl<M: Mailbox> Hub<M> {
             tell_at: None,
             rest_until: Instant::now(),
             unread: 0,
+            list_at: Some(Instant::now()),
+            list_retry: RETRY,
         }
     }
 
@@ -187,11 +195,15 @@ impl<M: Mailbox> Hub<M> {
     pub(super) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
         self.begin_acting().await;
         self.follow_accounts().await;
-        // What is stored is shown at once, before anything is asked for.
+        // What is stored is shown at once, before anything is asked for: with the drafts that were written
+        // and not listed when my-mail ended.
+        while self.list_at.is_some_and(|at| at <= Instant::now()) {
+            self.list_drafts().await;
+        }
         self.stale.favourites = true;
         self.tell().await;
         loop {
-            let (tell_at, wake_at) = (self.tell_at, self.wake_at);
+            let (tell_at, wake_at, list_at) = (self.tell_at, self.wake_at, self.list_at);
             tokio::select! {
                 biased;
                 input = inputs.recv() => match input {
@@ -221,8 +233,40 @@ impl<M: Mailbox> Hub<M> {
                 () = until(tell_at), if tell_at.is_some() => self.tell().await,
                 () = tokio::time::sleep_until(wake_at) => self.wake().await,
                 Some((account, notice)) = self.heard.recv() => self.notice(account, notice),
+                () = until(list_at), if list_at.is_some() => self.list_drafts().await,
+                // Last, since a first sync writes all the time.
+                Ok(()) = self.written.changed(), if list_at.is_none() => {
+                    self.list_at = Some(Instant::now());
+                }
             }
         }
+    }
+
+    /// Brings the rows of some drafts that only this computer has up to date, and says so. What is left comes
+    /// right after.
+    async fn list_drafts(&mut self) {
+        self.list_at = match super::drafts::list_some(&self.store).await {
+            Ok(None) => {
+                self.list_retry = RETRY;
+                None
+            }
+            Ok(Some(touched)) => {
+                self.list_retry = RETRY;
+                if !touched.is_empty() {
+                    self.touched(&touched);
+                    self.tell_at = Some(Instant::now());
+                }
+                Some(Instant::now())
+            }
+            // The store is closing.
+            Err(StoreError::Closed) => None,
+            Err(error) => {
+                tracing::warn!(%error, "drafts could not be listed; it is tried again");
+                let wait = self.list_retry;
+                self.list_retry = wait.saturating_mul(2).min(LONGEST_RETRY);
+                Some(Instant::now() + wait)
+            }
+        };
     }
 
     // ----- Engines -----

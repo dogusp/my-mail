@@ -12,8 +12,8 @@ Window {
     readonly property int harmless: @HARMLESS@
     readonly property var names: ["plain", "tall", "long", "red", "green", "foreign", "blocked", "allowed",
                                   "links", "busy", "wide", "mixed", "empty", "letter",
-                                  "spelled", "crowded", "marked", "clobbered"]
-    // What is read of the last two, each with where the search finds its words.
+                                  "spelled", "crowded", "marked", "clobbered", "moving"]
+    // What is read of "marked" and "clobbered", each with where the search finds its words.
     readonly property var searched: @SEARCHED@
     property int failed: 0
     property var activated: []
@@ -247,6 +247,24 @@ Window {
         test.wait(300)
     }
 
+    // A picture with two frames, that never stops by itself.
+    function showMoving() {
+        show("moving")
+        untilPixel("the first frame", 20, 20, "#c80000")
+        untilPixel("the second", 20, 20, "#0000c8")
+        untilPixel("and the first again", 20, 20, "#c80000")
+        view.engine.still = true
+        show("plain")
+        show("moving")
+        untilPixel("a still picture", 20, 20, "#c80000")
+        for (let look = 0; look < 30; ++look) {
+            check("it does not move", pixel(20, 20) === "#c80000", pixel(20, 20))
+            test.wait(50)
+        }
+        view.engine.still = Qt.binding(() => Theme.reduceMotion)
+        show("plain")
+    }
+
     function showLinks() {
         show("links")
         activated = []
@@ -422,6 +440,25 @@ Window {
         // A view that takes the place of one that went goes on where that was.
         view.scrollPage(-1e6)
         until("at the top again", () => view.engine.scrollPosition.y === 0)
+        // To a place, however quick the jumps are after each other.
+        const end = view.contentHeight - view.height
+        for (const jump of [100, 700, 200, 900, 300, 1e6, 50, 400, 1e6]) {
+            view.scrollTo(jump)
+            test.wait(5)
+        }
+        until("at the last place, the end", () => view.wanted < 0 && Math.abs(view.engine.scrollPosition.y - end) < 2)
+        view.scrollTo(1e6)
+        view.scrollTo(120)
+        until("at the place that was asked for last",
+              () => view.wanted < 0 && Math.abs(view.engine.scrollPosition.y - 120) < 2)
+        view.scrollTo(-50)
+        until("never above the top", () => view.wanted < 0 && view.engine.scrollPosition.y === 0)
+        // Whoever scrolls takes over.
+        view.scrollTo(900)
+        view.scrollPage(-1)
+        check("the jump is given up", view.wanted < 0)
+        view.scrollTo(0)
+        until("at the top after both", () => view.wanted < 0 && view.engine.scrollPosition.y === 0)
         view.scrollPage(300)
         until("some way down", () => Math.abs(view.place.y - 300) < 2)
         show("plain")
@@ -511,7 +548,7 @@ Window {
         running: true
         onTriggered: {
             test.waitForRendering(root.contentItem)
-            for (const part of [root.showColours, root.showSettings, root.showHeights, root.showParts,
+            for (const part of [root.showColours, root.showSettings, root.showHeights, root.showParts, root.showMoving,
                                 root.showLinks, root.showSpelling, root.showEntering, root.showMarks, root.showScrolling,
                                 root.showText, root.showBusy, root.showCrash,
                                 root.showHostile]) {

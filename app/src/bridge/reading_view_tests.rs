@@ -33,6 +33,25 @@ fn talk() -> Selection {
     }
 }
 
+/// An open message of plain text.
+pub(crate) fn row(sender: &str, body: &str) -> Row {
+    let folded = Folded {
+        position: 0,
+        count: 1,
+        from: Timestamp::from_unix_millis(NOW),
+        until: Timestamp::from_unix_millis(NOW),
+        not_here: 0,
+    };
+    Row {
+        more: String::new(),
+        open: true,
+        sender: sender.to_owned(),
+        body_state: "text",
+        body_text: body.into(),
+        ..more(PaneId(1), &folded, &calendar(NOW))
+    }
+}
+
 /// Priya's message, open.
 fn read(raw: i64) -> ReadMessage {
     ReadMessage {
@@ -213,6 +232,7 @@ fn html(markup: &str, pictures: RemotePictures) -> BodyState {
         remote: RemoteContent::Block,
         parts: Arc::default(),
         pictures,
+        parts_left_out: false,
     })
 }
 
@@ -582,7 +602,7 @@ fn blocked_pictures_are_let_in_once_or_for_good() {
     let mut run = Run::reading(message.clone());
     run.body(
         1,
-        html("<p style=\"color: #333\">Sale</p>", RemotePictures::Blocked),
+        html("<p style=\"color: #c33\">Sale</p>", RemotePictures::Blocked),
     );
     assert!(run.held[0].pictures_blocked);
     assert!(run.held[0].paper);
@@ -1340,6 +1360,7 @@ fn the_log_is_told_states_and_nothing_that_was_written() {
             open: 1,
             body: "text",
             pictures_blocked: false,
+            pictures_missing: String::new(),
             answer: "declined".to_owned(),
             files: "ready,program,link".to_owned(),
         }
@@ -1397,6 +1418,8 @@ fn meeting() -> Invitation {
         can_answer: true,
         can_propose: true,
         answer: None,
+        proposed: None,
+        instead_of: None,
         progress: AnswerProgress::None,
         availability: Availability::Free,
     }
@@ -1633,6 +1656,179 @@ fn an_answer_that_did_not_arrive_is_said_wherever_the_user_is() {
     assert!(run.view.answered.is_empty());
 }
 
+/// Friday, for the meeting of Thursday from 14:00 to 15:00.
+fn friday() -> (Timestamp, Timestamp) {
+    let at = |minutes: i64| Timestamp::from_unix_millis(NOW + minutes * 60_000);
+    (at(28 * 60), at(29 * 60))
+}
+
+fn proposal(answer: InvitationAnswer) -> Proposal {
+    let (start, end) = friday();
+    Proposal {
+        message: id(1),
+        answer,
+        start,
+        end,
+        note: "Friday?".to_owned(),
+    }
+}
+
+#[test]
+fn a_proposal_is_an_answer_with_another_time() {
+    let mut run = Run::reading(read(1));
+    assert_eq!(run.view.to_propose(0), None, "nothing is known yet");
+    invite(&mut run, 1, meeting());
+    let Some(InvitationTime::Timed { start, end }) = meeting().time else {
+        panic!("a time");
+    };
+    let message = id(1);
+    let about = About {
+        message,
+        start,
+        end,
+    };
+    assert_eq!(run.view.to_propose(0), Some(about));
+    assert_eq!(run.view.to_propose(1), None);
+    for (given, words) in [
+        (InvitationAnswer::Tentative, "You said maybe"),
+        (InvitationAnswer::Declined, "You declined"),
+    ] {
+        run.view.propose(proposal(given));
+        let effects = run.settle();
+        let words = format!("{words} and proposed Friday 18 December, 14:00–15:00");
+        assert_eq!(card(&run, "answerText"), words.into());
+        let undo = Command::Reading(ReadingCommand::UndoAnswer { message });
+        assert_eq!(
+            effects,
+            [
+                Effect::Send(Command::Reading(ReadingCommand::AnswerInvitation {
+                    message,
+                    answer: given,
+                    propose: Some(friday()),
+                    comment: "Friday?".to_owned(),
+                })),
+                Effect::Tell(Notice {
+                    text: "Proposed a new time for “Q1 planning”".to_owned(),
+                    offer: Some(("Undo", Offer::Send(undo))),
+                    error: false,
+                    undoable: true,
+                }),
+            ]
+        );
+    }
+    // Another answer takes the time back at once.
+    run.view.answer_invitation(0, "tentative");
+    run.settle();
+    assert_eq!(card(&run, "answerText"), "You said maybe".into());
+    for no in [
+        Invitation {
+            can_propose: false,
+            ..meeting()
+        },
+        Invitation {
+            time: None,
+            ..meeting()
+        },
+    ] {
+        invite(&mut run, 1, no);
+        assert_eq!(run.view.to_propose(0), None);
+    }
+    // Its message may be gone from the screen by then: it is sent all the same.
+    run.view.select(one(2));
+    run.shown(vec![read(2)]);
+    run.view.propose(proposal(InvitationAnswer::Tentative));
+    let effects = run.settle();
+    assert_eq!(effects.len(), 2);
+    assert_eq!(notices(&effects)[0].text, "Proposed a new time");
+}
+
+#[test]
+fn a_proposal_that_could_not_be_sent_says_why() {
+    for (reason, words) in [
+        (
+            ProblemReason::NoProposals,
+            "Couldn't send your answer “Q1 planning”. The organiser takes no other time for this \
+             meeting. You can still answer it.",
+        ),
+        (
+            ProblemReason::ProposalPassed,
+            "Couldn't send your answer “Q1 planning”. The time you proposed is over by now.",
+        ),
+    ] {
+        // It was given before my-mail was started again, and its message is not open.
+        let mut run = Run::reading(read(2));
+        let waiting = Invitation {
+            progress: AnswerProgress::Waiting {
+                until: Timestamp::from_unix_millis(NOW),
+                delayed: true,
+            },
+            ..meeting()
+        };
+        assert_eq!(invite(&mut run, 1, waiting), Vec::new());
+        let failed = Invitation {
+            progress: AnswerProgress::Failed(problem(reason)),
+            ..meeting()
+        };
+        let effects = invite(&mut run, 1, failed.clone());
+        assert_eq!(notices(&effects)[0].text, words);
+        assert_eq!(invite(&mut run, 1, failed), Vec::new(), "once");
+    }
+}
+
+#[test]
+fn the_reading_pane_alone_says_how_an_answer_ends() {
+    let mut window = ReadingView::of_window(PaneId(9), id(1));
+    window.propose(proposal(InvitationAnswer::Tentative));
+    assert!(window.answered.is_empty());
+    let sending = Invitation {
+        progress: AnswerProgress::Sending,
+        ..meeting()
+    };
+    window.apply(ReadingEvent::Invitation {
+        message: id(1),
+        invitation: Box::new(sending),
+    });
+    assert!(window.answered.is_empty());
+}
+
+#[test]
+fn the_time_somebody_proposes_is_said_with_the_one_it_replaces() {
+    let mut run = Run::reading(read(1));
+    let (start, end) = friday();
+    let instead_of = meeting().time;
+    for (answer, instead_of, words) in [
+        (
+            InvitationAnswer::Tentative,
+            instead_of,
+            "Said maybe and proposes this time instead of Thursday 17 December, 14:00–15:00",
+        ),
+        (
+            InvitationAnswer::Declined,
+            None,
+            "Declined and proposes this time",
+        ),
+    ] {
+        let proposed = Invitation {
+            state: InvitationState::Proposal,
+            time: Some(InvitationTime::Timed { start, end }),
+            can_answer: false,
+            can_propose: false,
+            answer: Some(answer),
+            instead_of,
+            availability: Availability::Unknown,
+            ..meeting()
+        };
+        invite(&mut run, 1, proposed);
+        assert_eq!(
+            card(&run, "when"),
+            "Friday 18 December, 14:00–15:00 · Room 4".into()
+        );
+        assert_eq!(card(&run, "answerText"), words.into());
+        assert_eq!(card(&run, "answer"), "".into(), "it is not the user's");
+        assert_eq!(card(&run, "canAnswer"), Cell::Flag(false));
+    }
+}
+
 #[test]
 fn a_cancelled_meeting_is_taken_out_of_the_calendar() {
     let mut run = Run::reading(read(1));
@@ -1725,4 +1921,240 @@ fn the_place_of_a_link_is_its_host() {
     ] {
         assert_eq!(words::place(url), place, "{url}");
     }
+}
+
+// ----- For a screen reader -----
+
+fn aloud(run: &Run) -> String {
+    run.view.aloud(&run.held).text().to_owned()
+}
+
+/// What the view asks to have collected.
+fn wanted(run: &mut Run) -> Vec<Wanted> {
+    run.view.collect_aloud();
+    let effects = run.view.take_effects();
+    let wanted = effects.into_iter().filter_map(|effect| match effect {
+        Effect::Collect(wanted) => Some(wanted),
+        _ => None,
+    });
+    wanted.flatten().collect()
+}
+
+/// Collects it at once, as the thread for it does.
+fn collect(run: &mut Run) {
+    for one in wanted(run) {
+        let aloud = one.read().expect("it is shown");
+        run.view.collected(&one, aloud);
+    }
+}
+
+fn between(text: &str) -> String {
+    format!("Message text begins, amber.\n{text}\nMessage text ends, amber.")
+}
+
+#[test]
+fn a_message_is_one_text_for_a_screen_reader() {
+    let mut run = Run::reading(read(1));
+    let from = format!(
+        "{}, {}, {}",
+        run.held[0].sender, run.held[0].address, run.held[0].summary
+    );
+    assert_eq!(aloud(&run), format!("{from}\nGetting this message\u{2026}"));
+    run.body(1, plain("Hello\n\nBye"));
+    assert_eq!(aloud(&run), format!("{from}\n{}", between("Hello\nBye")));
+    run.body(1, BodyState::Error(problem(ProblemReason::NotFound)));
+    assert_eq!(
+        aloud(&run),
+        format!("{from}\nCouldn't load this message.\nIt isn't in the mailbox any more.")
+    );
+    for (body, words) in [
+        (
+            BodyState::Offline,
+            "This message isn't on this computer yet. It will load when you're back online.",
+        ),
+        (
+            BodyState::Gone,
+            "This message was moved or deleted in another app.",
+        ),
+    ] {
+        run.body(1, body);
+        assert_eq!(aloud(&run), format!("{from}\n{words}"));
+    }
+
+    // What stands above the body, and an HTML body as it is seen.
+    invite(&mut run, 1, meeting());
+    run.files(
+        1,
+        vec![
+            file(1, "a.pdf", 1, FileKind::File),
+            file(1, "b.sh", 1, FileKind::Program),
+        ],
+        None,
+    );
+    let markup = "<p hidden>Secret</p><ul><li>One <a href=https://example.com>link</a></ul>";
+    run.body(1, html(markup, RemotePictures::Blocked));
+    assert!(aloud(&run).ends_with("\nGetting this message\u{2026}"));
+    collect(&mut run);
+    let text = aloud(&run);
+    let lines: Vec<&str> = text.lines().skip(1).collect();
+    let when = "Invitation: Q1 planning. ";
+    assert!(lines[0].starts_with(when) && lines[0].ends_with("You are free then"));
+    assert_eq!(
+        lines[1..],
+        [
+            "Pictures blocked to protect your privacy.",
+            "2 files: a.pdf, b.sh",
+            "Message text begins, amber.",
+            "\u{2022} One link",
+            "Message text ends, amber."
+        ]
+    );
+    // The next body is read once it is known, and until then the one before.
+    run.body(1, html("<p>Other", RemotePictures::None));
+    assert!(aloud(&run).contains("One link"));
+    collect(&mut run);
+    assert!(aloud(&run).ends_with(&format!("\n2 files: a.pdf, b.sh\n{}", between("Other"))));
+    // Not when there is none any more.
+    run.body(1, BodyState::Gone);
+    run.body(1, html("<p>Third", RemotePictures::None));
+    assert!(aloud(&run).ends_with("\nGetting this message\u{2026}"));
+}
+
+#[test]
+fn pictures_without_room_are_said_after_the_blocked_ones() {
+    use base64::Engine as _;
+    let mut run = Run::reading(read(1));
+    let left_out = |markup: &str, pictures| {
+        let BodyState::Html(mut html) = html(markup, pictures) else {
+            unreachable!()
+        };
+        html.parts_left_out = true;
+        BodyState::Html(html)
+    };
+    let sentence = "\nSome pictures are not shown because there are too many.";
+    let missing = |run: &Run| (run.held[0].pictures_blocked, run.held[0].pictures_missing);
+
+    // As files, and only once nothing is blocked.
+    run.body(1, left_out("<p>a", RemotePictures::Blocked));
+    assert_eq!(missing(&run), (true, ""));
+    assert!(!aloud(&run).contains(sentence));
+    run.body(1, left_out("<p>a", RemotePictures::Allowed));
+    assert_eq!(missing(&run), (false, "files"));
+    assert!(aloud(&run).contains(&format!("{sentence} They are among the files.\n")));
+
+    // What the view says goes first, for as long as it is this page.
+    let page = run.held[0].page.clone();
+    let mut told = |page: &str, missing| {
+        run.view.pictures_missing(page, missing);
+        run.settle();
+        run.held[0].pictures_missing
+    };
+    assert_eq!(told("page-of-another", Missing::Askable), "files");
+    assert_eq!(told(&page, Missing::Askable), "askable");
+    assert_eq!(told(&page, Missing::TooMany), "full");
+    assert_eq!(told(&page, Missing::Nothing), "files");
+    assert_eq!(told(&page, Missing::TooMany), "full");
+    assert!(aloud(&run).contains(&format!("{sentence}\n")));
+    run.body(1, html("<p>b", RemotePictures::None));
+    assert_eq!(missing(&run), (false, ""));
+
+    // Pictures inside the HTML are among no files.
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend([8000_u32.to_be_bytes(), 8000_u32.to_be_bytes()].concat());
+    let picture = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let many = format!("<img src=\"data:image/png;base64,{picture}\">").repeat(3);
+    run.body(1, left_out(&many, RemotePictures::None));
+    assert_eq!(missing(&run), (false, "full"));
+}
+
+#[test]
+fn what_messages_say_is_collected_once_and_only_when_it_is_asked_for() {
+    let mut run = Run::reading(read(1));
+    assert_eq!(wanted(&mut run), [], "there is no body yet");
+    let effects = run.body(1, html("<p>Hello", RemotePictures::None));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Collect(_))),
+        "without a screen reader nothing is collected"
+    );
+    let first = wanted(&mut run);
+    assert_eq!(first.len(), 1);
+    assert_eq!(wanted(&mut run), [], "asked once");
+    let hello = first[0].read().expect("it is shown");
+    assert_eq!(hello.text, "Hello");
+
+    // It has another body meanwhile: the answer is late.
+    run.body(1, html("<p>Other", RemotePictures::None));
+    run.view.collected(&first[0], hello.clone());
+    assert!(aloud(&run).ends_with("Getting this message\u{2026}"));
+    let second = wanted(&mut run);
+    assert_ne!(first, second);
+
+    // Another message is open: the answer is late again, and what was not begun is not read at all.
+    run.view.select(one(2));
+    run.shown(vec![read(2)]);
+    run.body(2, plain("Two"));
+    run.view.collected(&second[0], hello);
+    assert!(aloud(&run).ends_with(&between("Two")));
+    assert!(!aloud(&run).contains("Hello"));
+    assert_eq!(wanted(&mut run), [], "a plain text is there already");
+}
+
+#[test]
+fn a_false_name_is_read_aloud() {
+    let mut message = read(1);
+    message.name_claims = Some("boss@example.com".to_owned());
+    let run = Run::reading(message);
+    assert!(aloud(&run).contains("\nThis name doesn't match the sender's address.\n"));
+}
+
+#[test]
+fn a_conversation_is_read_aloud_from_top_to_bottom() {
+    let mut run = Run::new();
+    run.view.select(talk());
+    let shown = folded(&run);
+    run.tell(ReadingEvent::Shown(shown));
+    run.body(1, plain("First"));
+    run.body(2, plain("Second"));
+    let text = run.view.aloud(&run.held);
+    let place = |words: &str| text.text().find(words).expect("it is read");
+    let order = [
+        place("First"),
+        place("Second"),
+        place(&run.held[2].more),
+        place(&run.held[3].spoken_name),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    // It is all in the letters of one byte before the line, so places are the same for Qt.
+    assert_eq!(text.place(order[0]).map(|(row, _)| row), Some(0));
+    assert_eq!(text.place(usize::MAX).map(|(row, _)| row), Some(3));
+}
+
+#[test]
+fn a_body_of_any_length_is_read_as_far_as_there_is_room() {
+    let mut run = Run::reading(read(1));
+    let words = "\u{e9}".repeat(600_000);
+    run.body(1, plain(&words));
+    let text = aloud(&run);
+    assert!(
+        text.ends_with(
+            "\u{e9}\nMessage text ends, amber.\nThis is too long to read here to its end."
+        )
+    );
+    assert!(
+        text.len() < 204_000 && text.len() > 199_000,
+        "{}",
+        text.len()
+    );
+    // An HTML body too.
+    run.body(1, html(&words, RemotePictures::None));
+    collect(&mut run);
+    let text = aloud(&run);
+    assert!(text.ends_with("\nThis is too long to read here to its end."));
+    assert!(
+        text.len() < 204_000 && text.len() > 199_000,
+        "{}",
+        text.len()
+    );
 }

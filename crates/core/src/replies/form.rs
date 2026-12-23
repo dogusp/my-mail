@@ -2,7 +2,9 @@
 
 use jiff::tz::TimeZone;
 use my_mail_compose::Fragment;
-use my_mail_graph::{AutomaticReplies, OutsideAudience, ReplyPeriod, WallTime};
+use my_mail_graph::{
+    AutomaticReplies, AutomaticRepliesChange, OutsideAudience, ReplyPeriod, WallTime,
+};
 use my_mail_model::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +52,53 @@ impl From<Period> for KeptPeriod {
             Period::Always(since) => Self::Always(since.map(Timestamp::unix_millis)),
             Period::Between(from, until) => Self::Between(from.unix_millis(), until.unix_millis()),
         }
+    }
+}
+
+/// Parts of the replies that are changed for themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Parts {
+    /// Whether they go out, and when.
+    pub(super) period: bool,
+    pub(super) outside: bool,
+    /// The text for colleagues, which is the only one of a personal account, and the one for everyone else.
+    pub(super) texts: [bool; 2],
+}
+
+impl Parts {
+    pub(super) const NONE: Self = Self {
+        period: false,
+        outside: false,
+        texts: [false; 2],
+    };
+    pub(super) const ALL: Self = Self {
+        period: true,
+        outside: true,
+        texts: [true; 2],
+    };
+    pub(super) const PERIOD: Self = Self {
+        period: true,
+        ..Self::NONE
+    };
+
+    fn each(self, other: Self, of: impl Fn(bool, bool) -> bool) -> Self {
+        Self {
+            period: of(self.period, other.period),
+            outside: of(self.outside, other.outside),
+            texts: [0, 1].map(|which| of(self.texts[which], other.texts[which])),
+        }
+    }
+
+    pub(super) fn or(self, other: Self) -> Self {
+        self.each(other, |one, other| one || other)
+    }
+
+    pub(super) fn and(self, other: Self) -> Self {
+        self.each(other, |one, other| one && other)
+    }
+
+    pub(super) fn without(self, other: Self) -> Self {
+        self.each(other, |one, other| one && !other)
     }
 }
 
@@ -105,24 +154,27 @@ impl Known {
         self
     }
 
-    /// As the server takes it.
-    pub(super) fn to_send(&self) -> AutomaticReplies {
-        AutomaticReplies {
-            period: match self.period {
+    /// `parts` of it as the server takes them; it keeps what is left out.
+    pub(super) fn to_send(&self, parts: Parts, one_text: bool) -> AutomaticRepliesChange {
+        let [inside, outside] = parts.texts;
+        AutomaticRepliesChange {
+            period: parts.period.then(|| match self.period {
                 Period::Off => ReplyPeriod::Off,
                 Period::Always(_) => ReplyPeriod::Always,
                 Period::Between(from, until) => ReplyPeriod::Between {
                     start: WallTime::utc(from),
                     end: WallTime::utc(until),
                 },
-            },
-            outside: match self.outside {
+            }),
+            outside: parts.outside.then_some(match self.outside {
                 Outside::Anyone => OutsideAudience::Everybody,
                 Outside::Contacts => OutsideAudience::Contacts,
                 Outside::Nobody => OutsideAudience::Nobody,
-            },
-            inside_reply: self.inside_reply.clone(),
-            outside_reply: self.outside_reply.clone(),
+            }),
+            inside_reply: inside.then(|| self.inside_reply.clone()),
+            // Outlook.com has two places for its one text.
+            outside_reply: if one_text { inside } else { outside }
+                .then(|| self.outside_reply.clone()),
         }
     }
 
@@ -217,14 +269,202 @@ fn same_text(one: &str, other: &str) -> bool {
     one == other || from_editor(one) == from_editor(other)
 }
 
+/// In what `form` differs from `saved`, of what would be sent.
+pub(super) fn difference(form: &RepliesForm, saved: &RepliesForm, one_text: bool) -> Parts {
+    let times = |form: &RepliesForm| (form.from, form.until, form.zone.clone());
+    Parts {
+        period: form.mode != saved.mode
+            || (form.mode == RepliesMode::Between && times(form) != times(saved)),
+        outside: form.outside != saved.outside,
+        texts: [
+            !same_text(&form.organisation, &saved.organisation),
+            !one_text && !same_text(&form.everyone_else, &saved.everyone_else),
+        ],
+    }
+}
+
 /// Whether `form` differs from `saved` in something that would be sent.
 pub(super) fn differs(form: &RepliesForm, saved: &RepliesForm, one_text: bool) -> bool {
-    let times = |form: &RepliesForm| (form.from, form.until, form.zone.clone());
-    form.mode != saved.mode
-        || (form.mode == RepliesMode::Between && times(form) != times(saved))
-        || form.outside != saved.outside
-        || !same_text(&form.organisation, &saved.organisation)
-        || (!one_text && !same_text(&form.everyone_else, &saved.everyone_else))
+    difference(form, saved, one_text) != Parts::NONE
+}
+
+/// Gives `form` the `parts` of `other`.
+pub(super) fn take(form: &mut RepliesForm, other: &RepliesForm, parts: Parts) {
+    if parts.period {
+        (form.mode, form.from, form.until) = (other.mode, other.from, other.until);
+        form.zone.clone_from(&other.zone);
+    }
+    if parts.outside {
+        form.outside = other.outside;
+    }
+    if parts.texts[0] {
+        form.organisation.clone_from(&other.organisation);
+    }
+    if parts.texts[1] {
+        form.everyone_else.clone_from(&other.everyone_else);
+    }
+}
+
+/// A text of the server as the editor would give it back: two that differ only in how they are written
+/// are the same.
+fn settled(html: &str) -> Option<Fragment> {
+    let converted = Fragment::from_editor(&for_editor(html), |_| None).ok()?;
+    Some(converted.fragment)
+}
+
+/// What is read, without how it is broken into lines and spaces.
+fn words(text: &str) -> Vec<&str> {
+    text.split_whitespace().collect()
+}
+
+/// What a reading says about a change that was not proved by an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// The server has it.
+    Made,
+    /// The server has something else.
+    NotMade,
+    /// The server has a text that nobody here knows: Exchange may have changed the words, or somebody else did.
+    Unclear,
+}
+
+/// Whether the server has the text `wanted` when it has `stored`. `others` are the texts it may have had
+/// without this change. Exchange writes HTML in its own way, so the words decide where the text is none of them.
+fn text_outcome(wanted: &str, stored: &str, others: &[&str]) -> Outcome {
+    if wanted == stored {
+        return Outcome::Made;
+    }
+    if others.contains(&stored) {
+        return Outcome::NotMade;
+    }
+    let (Some(wanted), Some(stored)) = (settled(wanted), settled(stored)) else {
+        return Outcome::Unclear;
+    };
+    if wanted.html() == stored.html() {
+        return Outcome::Made;
+    }
+    let others: Vec<Fragment> = others.iter().filter_map(|other| settled(other)).collect();
+    if others.iter().any(|other| other.html() == stored.html()) {
+        return Outcome::NotMade;
+    }
+    let said = words(stored.text());
+    let is_wanted = words(wanted.text()) == said;
+    // A text that differs from `wanted` in its look alone may be the one that was rewritten.
+    let is_other = others
+        .iter()
+        .any(|other| other.html() != wanted.html() && words(other.text()) == said);
+    match (is_wanted, is_other) {
+        (true, false) => Outcome::Made,
+        (false, true) => Outcome::NotMade,
+        _ => Outcome::Unclear,
+    }
+}
+
+/// Whether two periods ask for the same; Microsoft keeps times in its own precision.
+fn same_period(one: Period, other: Period) -> bool {
+    let minute = |at: Timestamp| at.unix_millis().div_euclid(60_000);
+    match (one, other) {
+        (Period::Off, Period::Off) | (Period::Always(_), Period::Always(_)) => true,
+        (Period::Between(from, until), Period::Between(other_from, other_until)) => {
+            (minute(from), minute(until)) == (minute(other_from), minute(other_until))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the server, which has `stored`, has the `parts` of `wanted` that were sent. `others` is all that it may
+/// have had without this change, and which parts of that were sent: what was there before, and every other change
+/// nobody answered.
+pub(super) fn outcome(
+    (wanted, parts): (&Known, Parts),
+    stored: &Known,
+    others: &[(&Known, Parts)],
+    one_text: bool,
+) -> Outcome {
+    if parts.period && !same_period(wanted.period, stored.period) {
+        return Outcome::NotMade;
+    }
+    if parts.outside && wanted.outside != stored.outside {
+        // The organisation leaves the people outside it out, whatever is asked. Where nobody outside may have got
+        // one without this change too, the rest has to say which of them this is.
+        let texts = texts_of(wanted, one_text);
+        let is_other = |(other, sent): &(&Known, Parts)| {
+            sent.outside
+                && other.outside == Outside::Nobody
+                && (!parts.period || same_period(other.period, wanted.period))
+                && (0..2).all(|which| {
+                    !parts.texts[which] || texts_of(other, one_text)[which] == texts[which]
+                })
+        };
+        if stored.outside != Outside::Nobody || others.iter().any(is_other) {
+            return Outcome::NotMade;
+        }
+    }
+    let found = [0, 1].map(|which| {
+        if parts.texts[which] {
+            outcome_of_text(which, wanted, stored, others, one_text)
+        } else {
+            Outcome::Made
+        }
+    });
+    if found.contains(&Outcome::NotMade) {
+        Outcome::NotMade
+    } else if found.contains(&Outcome::Unclear) {
+        Outcome::Unclear
+    } else {
+        Outcome::Made
+    }
+}
+
+/// Whether the server left the times or the audience as one of `others` had them (as in [`outcome`]), and still said
+/// that all was made. An audience that the organisation cut was taken, and so was every text: a server that writes
+/// one in its own words does so each time, and what it had before is then just what it answers.
+pub(super) fn is_ignored(
+    (wanted, parts): (&Known, Parts),
+    stored: &Known,
+    others: &[(&Known, Parts)],
+    now: Timestamp,
+) -> bool {
+    let is_off = |known: &Known| known.on(now) == RepliesOn::Off;
+    let period = parts.period
+        && !same_period(wanted.period, stored.period)
+        && (is_off(wanted) != is_off(stored)
+            || others
+                .iter()
+                .any(|(other, sent)| sent.period && same_period(other.period, stored.period)));
+    let outside = parts.outside
+        && ![wanted.outside, Outside::Nobody].contains(&stored.outside)
+        && others
+            .iter()
+            .any(|(other, sent)| sent.outside && other.outside == stored.outside);
+    period || outside
+}
+
+/// What became of one of the two texts.
+fn outcome_of_text(
+    which: usize,
+    wanted: &Known,
+    stored: &Known,
+    others: &[(&Known, Parts)],
+    one_text: bool,
+) -> Outcome {
+    let others = others.iter().filter(|(_, sent)| sent.texts[which]);
+    let others: Vec<&str> = others
+        .map(|(other, _)| texts_of(other, one_text)[which])
+        .collect();
+    let [wanted, stored] = [wanted, stored].map(|known| texts_of(known, one_text)[which]);
+    text_outcome(wanted, stored, &others)
+}
+
+/// The two texts that count; a personal account has one, which is sent to everybody.
+fn texts_of(known: &Known, one_text: bool) -> [&str; 2] {
+    if !one_text {
+        [&known.inside_reply, &known.outside_reply]
+    } else if known.outside_reply.is_empty() {
+        [&known.inside_reply, ""]
+    } else {
+        [&known.outside_reply, ""]
+    }
 }
 
 /// Why a form cannot be sent.
@@ -235,14 +475,17 @@ pub(super) enum Refused {
     Impossible,
 }
 
-/// What `form` asks for. A text that was not touched goes back as the server had it.
+/// What `form` asks for, where only `parts` of it are sent. A text that was not touched is as the server had it.
 pub(super) fn read(
     form: &RepliesForm,
+    parts: Parts,
     saved: Option<(&Known, &RepliesForm)>,
     now: Timestamp,
     one_text: bool,
 ) -> Result<Known, Refused> {
     let period = match form.mode {
+        // Dates that nobody chose now are no mistake of now.
+        _ if let Some((known, _)) = saved.filter(|_| !parts.period) => known.period,
         RepliesMode::Off => Period::Off,
         RepliesMode::On => match saved.map(|(known, _)| known.period) {
             Some(Period::Always(since @ Some(_))) => Period::Always(since),
@@ -392,14 +635,18 @@ mod tests {
         form.everyone_else = "<p>Gone fishing</p>".to_owned();
         assert!(differs(&form, &shown, false));
         assert!(!differs(&form, &shown, true), "there is no such text");
-        let sent = read(&form, Some((&before, &shown)), now(), false).unwrap();
+        let sent = read(&form, Parts::ALL, Some((&before, &shown)), now(), false).unwrap();
         assert_eq!(
             (sent.period, &sent.inside_reply),
             (before.period, &before.inside_reply)
         );
         assert!(sent.outside_reply.contains("Gone fishing"));
-        let sent = sent.to_send();
-        match sent.period {
+        let sent = sent.to_send(Parts::PERIOD, false);
+        assert_eq!(
+            (sent.outside, &sent.inside_reply, &sent.outside_reply),
+            (None, &None, &None)
+        );
+        match sent.period.unwrap() {
             ReplyPeriod::Between { start, .. } => {
                 assert_eq!(
                     (start.local(), start.zone()),
@@ -419,9 +666,18 @@ mod tests {
             organisation: "<p>One</p>".to_owned(),
             ..shown.clone()
         };
-        let sent = read(&form, Some((&before, &shown)), now(), true).unwrap();
+        let sent = read(&form, Parts::ALL, Some((&before, &shown)), now(), true).unwrap();
         assert_eq!(sent.inside_reply, sent.outside_reply);
         assert!(sent.inside_reply.contains("One"));
+        // Both places of it are written, or none.
+        let parts = difference(&form, &shown, true);
+        assert_eq!(parts.texts, [true, false]);
+        let change = sent.to_send(parts, true);
+        assert_eq!((change.period, change.outside), (None, None));
+        assert_eq!(change.inside_reply.as_ref(), Some(&sent.inside_reply));
+        assert_eq!(change.outside_reply.as_ref(), Some(&sent.inside_reply));
+        let change = sent.to_send(Parts::PERIOD, true);
+        assert_eq!((change.inside_reply, change.outside_reply), (None, None));
     }
 
     #[test]
@@ -430,7 +686,7 @@ mod tests {
         let with = |change: &dyn Fn(&mut RepliesForm)| {
             let mut form = shown.clone();
             change(&mut form);
-            read(&form, None, now(), false).map(|_| ())
+            read(&form, Parts::ALL, None, now(), false).map(|_| ())
         };
         let mistake = |mistake| Err(Refused::Mistake(mistake));
         assert_eq!(
@@ -454,6 +710,16 @@ mod tests {
             form.until = form.from;
         };
         assert_eq!(with(&off), Ok(()));
+        // Nor when only another part is sent.
+        let stored = away();
+        let mut form = shown.clone();
+        over(&mut form);
+        let text = Parts {
+            texts: [true, false],
+            ..Parts::NONE
+        };
+        let sent = read(&form, text, Some((&stored, &shown)), now(), false);
+        assert!(sent.is_ok_and(|sent| sent.period == stored.period));
     }
 
     #[test]
@@ -486,8 +752,216 @@ mod tests {
                 start: WallTime::new((2026, 12, 24), (18, 0, 0), zone).unwrap(),
                 end: WallTime::new((2026, 12, 25), (18, 0, 0), zone).unwrap(),
             },
-            ..away().to_send()
+            outside: OutsideAudience::Everybody,
+            inside_reply: String::new(),
+            outside_reply: String::new(),
         });
         assert_eq!(of.unwrap().zone.as_deref(), Some("Europe/Istanbul"));
+    }
+
+    #[test]
+    fn a_change_is_found_in_what_the_server_wrote_in_its_own_way() {
+        let (from, until) = (
+            moment("2090-01-01T08:00:00Z"),
+            moment("2090-01-09T08:00:00Z"),
+        );
+        let before = known(Period::Off);
+        let wanted = Known {
+            period: Period::Between(from, until),
+            inside_reply: "<p>Back on <b>Monday</b></p>".to_owned(),
+            ..before.clone()
+        };
+        let second = Timestamp::from_unix_millis(from.unix_millis() + 999);
+        let stored = Known {
+            period: Period::Between(second, until),
+            zone: None,
+            inside_reply:
+                "<html>\r\n<head><meta charset=\"utf-8\"></head><body>\r\n<div>Back\r\n on \
+                           <span style=\"font-weight:bold\">Monday</span></div></body></html>"
+                    .to_owned(),
+            ..before.clone()
+        };
+        let was = Some(&before);
+        assert!(arrived(&wanted, &stored, was, false));
+        assert!(arrived(&wanted, &stored, None, false), "nothing was known");
+        assert!(!arrived(&wanted, &before, was, false), "as before");
+        // One of the two is still as it was.
+        let half = Known {
+            inside_reply: before.inside_reply.clone(),
+            ..stored.clone()
+        };
+        assert!(!arrived(&wanted, &half, was, false));
+        let half = Known {
+            period: Period::Off,
+            ..stored.clone()
+        };
+        assert!(!arrived(&wanted, &half, was, false));
+        let other = Known {
+            period: Period::Between(from, moment("2090-01-10T08:00:00Z")),
+            ..stored.clone()
+        };
+        assert_eq!(
+            judged(&wanted, &other, was, false),
+            Outcome::NotMade,
+            "another end"
+        );
+        let other = Known {
+            inside_reply: "<p>Somebody else's text</p>".to_owned(),
+            ..stored
+        };
+        assert_eq!(judged(&wanted, &other, was, false), Outcome::Unclear);
+        // Off is off: whoever set other times, they still go out.
+        let off = Known {
+            period: Period::Off,
+            ..other.clone()
+        };
+        let on = known(Period::Always(None));
+        let between = Known {
+            period: wanted.period,
+            ..on.clone()
+        };
+        let made = |stored| {
+            let wanted = (&off_of(&on), Parts::PERIOD);
+            outcome(wanted, stored, &[(&on, Parts::ALL)], false)
+        };
+        assert_eq!(made(&between), Outcome::NotMade);
+        assert_eq!(made(&off), Outcome::Made, "whatever became of the text");
+    }
+
+    fn off_of(known: &Known) -> Known {
+        Known {
+            period: Period::Off,
+            ..known.clone()
+        }
+    }
+
+    fn judged(wanted: &Known, stored: &Known, before: Option<&Known>, one_text: bool) -> Outcome {
+        let others: Vec<_> = before
+            .map(|before| (before, Parts::ALL))
+            .into_iter()
+            .collect();
+        outcome((wanted, Parts::ALL), stored, &others, one_text)
+    }
+
+    #[test]
+    fn a_text_is_judged_against_every_other_change_without_an_answer() {
+        let says = |text: &str| Known {
+            inside_reply: text.to_owned(),
+            ..known(Period::Always(None))
+        };
+        let (old, new) = (says("<p>Old text</p>"), says("<p>New <b>text</b></p>"));
+        let of = |stored: &Known, others: &[&Known]| {
+            let others: Vec<_> = others.iter().map(|other| (*other, Parts::ALL)).collect();
+            outcome((&old, Parts::ALL), stored, &others, false)
+        };
+        // The old text was saved again after the new one, and nobody answered either.
+        assert_eq!(of(&new, &[&old, &new]), Outcome::NotMade);
+        assert_eq!(of(&new, &[&old]), Outcome::Unclear);
+        assert_eq!(of(&old, &[&old, &new]), Outcome::Made);
+        let rewritten = says("<div>New <i>text</i></div>");
+        assert_eq!(of(&rewritten, &[&old, &new]), Outcome::NotMade);
+        // Two that differ in their look alone, and a third look: nobody can say which it was.
+        let look = says("<p><i>Old</i> text</p>");
+        let third = says("<p><b>Old</b> text</p>");
+        assert_eq!(of(&third, &[&old]), Outcome::Made);
+        assert_eq!(of(&third, &[&old, &look]), Outcome::Unclear);
+    }
+
+    #[test]
+    fn a_server_that_did_nothing_and_says_done_is_not_believed() {
+        let before = known(Period::Off);
+        let wanted = Known {
+            period: Period::Always(None),
+            outside: Outside::Contacts,
+            inside_reply: "<p>New</p>".to_owned(),
+            ..before.clone()
+        };
+        let ignored = |stored: &Known, parts| {
+            is_ignored((&wanted, parts), stored, &[(&before, Parts::ALL)], now())
+        };
+        assert!(ignored(&before, Parts::ALL));
+        assert!(!ignored(&before, Parts::NONE), "nothing was sent");
+        assert!(!ignored(&wanted, Parts::ALL));
+        for part in [
+            |stored: &mut Known, before: &Known| stored.period = before.period,
+            |stored: &mut Known, before: &Known| stored.outside = before.outside,
+        ] as [fn(&mut Known, &Known); 2]
+        {
+            let mut stored = wanted.clone();
+            part(&mut stored, &before);
+            assert!(ignored(&stored, Parts::ALL));
+        }
+        // Cut by the organisation, or written in its own words, as it did before: it was taken.
+        let taken = Known {
+            outside: Outside::Nobody,
+            inside_reply: before.inside_reply.clone(),
+            ..wanted.clone()
+        };
+        assert!(!ignored(&taken, Parts::ALL));
+    }
+
+    /// Whether it was made; not when that is not clear either.
+    fn arrived(wanted: &Known, stored: &Known, before: Option<&Known>, one_text: bool) -> bool {
+        let outcome = judged(wanted, stored, before, one_text);
+        assert_ne!(outcome, Outcome::Unclear);
+        outcome == Outcome::Made
+    }
+
+    #[test]
+    fn a_change_of_the_look_alone_is_not_taken_for_made() {
+        let before = known(Period::Always(None));
+        let wanted = Known {
+            inside_reply: "<div><b>Back Monday</b></div>".to_owned(),
+            ..before.clone()
+        };
+        assert!(!arrived(&wanted, &before, Some(&before), false));
+        assert!(arrived(&wanted, &wanted.clone(), Some(&before), false));
+        // Nothing was to be changed.
+        assert!(arrived(&before, &before.clone(), Some(&before), false));
+    }
+
+    #[test]
+    fn a_refused_audience_is_no_lost_change() {
+        let outside = |outside| Known {
+            outside,
+            ..known(Period::Always(None))
+        };
+        let (all, some, none) = (
+            outside(Outside::Anyone),
+            outside(Outside::Contacts),
+            outside(Outside::Nobody),
+        );
+        assert!(
+            arrived(&some, &none, Some(&all), false),
+            "the organisation cut it"
+        );
+        assert!(!arrived(&some, &none, Some(&none), false), "as before");
+        assert!(!arrived(&some, &all, Some(&all), false), "as before");
+        let on = Known {
+            outside: Outside::Contacts,
+            ..known(Period::Always(None))
+        };
+        let off = Known {
+            outside: Outside::Nobody,
+            ..known(Period::Off)
+        };
+        assert!(arrived(&on, &none, Some(&off), false), "on, and cut");
+    }
+
+    #[test]
+    fn a_personal_account_is_compared_by_its_one_text() {
+        let before = known(Period::Off);
+        let wanted = Known {
+            inside_reply: "<p>Away</p>".to_owned(),
+            outside_reply: "<p>Away</p>".to_owned(),
+            ..known(Period::Always(None))
+        };
+        let stored = Known {
+            inside_reply: String::new(),
+            ..wanted.clone()
+        };
+        assert!(arrived(&wanted, &stored, Some(&before), true));
+        let two = judged(&wanted, &stored, Some(&before), false);
+        assert_eq!(two, Outcome::Unclear);
     }
 }

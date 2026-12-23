@@ -33,7 +33,8 @@ servers. Nothing has run against real Microsoft accounts yet, so it is not for d
   until you allow them, once or for a sender. A link that names another place than it goes to, and a sender's
   name that does not match the address, are pointed out.
 - Attachments are opened when you click them, or saved. Programs are never opened.
-- Invitations are answered from the message, with whether you are free then.
+- Invitations are answered from the message, with whether you are free then. You can propose another time with
+  a note, and the times others propose for your meetings are shown.
 - Long conversations are folded, and a message can be opened in its own window.
 
 **Actions**

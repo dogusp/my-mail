@@ -5,6 +5,8 @@
 //! are far away and not held, change nothing. "Select all" is every message of the list *without* what
 //! is unmarked: the same marks, read the other way around.
 
+use std::collections::HashMap;
+
 use my_mail_core::{ListId, MessageId, RowKey, Selection};
 
 use super::list_rows::{Row, Rows, Signal};
@@ -255,6 +257,22 @@ impl Chosen {
     pub(crate) fn moved(&mut self, signal: Signal) {
         if let Some(anchor) = &mut self.anchor {
             anchor.place = signal.follow(anchor.place).unwrap_or_else(|place| place);
+        }
+    }
+
+    /// These rows are called something else now.
+    pub(crate) fn rename(&mut self, names: &HashMap<RowId, RowId>) {
+        for mark in &mut self.marks {
+            if let Some(name) = names.get(&mark.top) {
+                mark.top = name.clone();
+            }
+        }
+        let walked = self.walk.as_mut().map(|walk| &mut walk.to);
+        let ranged = self.anchor.as_mut().map(|anchor| &mut anchor.top);
+        for top in walked.into_iter().chain(ranged) {
+            if let Some(name) = names.get(top) {
+                *top = name.clone();
+            }
         }
     }
 

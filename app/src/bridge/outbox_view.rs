@@ -219,7 +219,10 @@ impl OutboxView {
             "look" => Effect::Send(WritingCommand::Look { draft }),
             "again" => Effect::Send(WritingCommand::SendAgain { draft }),
             "sent" => Effect::Send(WritingCommand::WasSent { draft }),
-            "without-file" => Effect::Send(WritingCommand::SendWithoutFiles { draft }),
+            "without-file" => Effect::Send(WritingCommand::SendWithoutFiles {
+                draft,
+                files: message.state.named_files().to_vec(),
+            }),
             _ => return,
         });
     }

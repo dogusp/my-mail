@@ -1,0 +1,39 @@
+# The machine that builds what the .deb and the AppImage share (packaging/build-packages.sh).
+# A RHEL 9 compatible system: Qt's own build for Linux is made on one, and what is built here runs on
+# glibc 2.34 and newer (Debian 12, Ubuntu 22.04 and everything after them).
+FROM docker.io/rockylinux/rockylinux@sha256:7b2eba7b6bf1c5c93f343c5f03a582e4e32ffd7c19187010c6aa2a848bce295a
+
+# The libraries from libxkbcommon on are those Qt and its engine need from the system. They are here so
+# that the AppImage can carry the ones a computer may not have (packaging/appimage/carried.txt), with their
+# licence texts, which an image leaves out by itself (tsflags).
+RUN sed -i '/^tsflags/d' /etc/dnf/dnf.conf \
+ && dnf -y --setopt=install_weak_deps=False install dnf-plugins-core \
+ && dnf config-manager --set-enabled crb \
+ && dnf -y --setopt=install_weak_deps=False install \
+      gcc-toolset-14-gcc-c++ make python3 git-core bsdtar binutils file findutils util-linux \
+      mesa-libGL-devel mesa-libEGL-devel libxkbcommon-devel vulkan-headers \
+      libxkbcommon-x11 libxkbfile xcb-util-cursor xcb-util-image xcb-util-keysyms xcb-util-renderutil \
+      xcb-util-wm xcb-util libxcb libX11 libX11-xcb libXcomposite libXdamage libXext libXfixes libXrandr \
+      libXrender libXtst libXi libxshmfence nss nss-softokn nss-softokn-freebl nss-sysinit nss-util nspr \
+      libwayland-client libwayland-cursor libwayland-egl mesa-libgbm libdrm alsa-lib dbus-libs \
+      fontconfig freetype glib2 expat zlib systemd-libs cups-libs krb5-libs \
+ && dnf clean all
+
+ARG RUSTUP=1.29.4
+ARG RUSTUP_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+ARG RUST=1.100.1
+ENV LANG=C.UTF-8 RUSTUP_HOME=/opt/rustup RUSTUP_TOOLCHAIN=${RUST} PATH=/opt/rustup/bin:/usr/local/bin:/usr/bin:/usr/sbin
+RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init \
+      "https://static.rust-lang.org/rustup/archive/${RUSTUP}/x86_64-unknown-linux-gnu/rustup-init" \
+ && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum --check \
+ && chmod +x /tmp/rustup-init \
+ && CARGO_HOME=/opt/rustup /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST}" \
+ && rm /tmp/rustup-init
+
+COPY qt.txt /tmp/qt.txt
+RUN mkdir /opt/qt && cd /tmp && grep -v '^#' qt.txt | while read -r sum address; do \
+      curl --proto '=https' --tlsv1.2 -fsSL -o archive.7z \
+        "https://download.qt.io/online/qtsdkrepository/linux_x64/$address" \
+      && echo "$sum  archive.7z" | sha256sum --check \
+      && bsdtar -xf archive.7z -C /opt/qt || exit 1; \
+    done && rm archive.7z && mv /opt/qt/libicu* /opt/qt/lib/

@@ -1,0 +1,63 @@
+# Fuzz targets for my-mail-pst (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the
+# nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run pst_message -- -max_total_time=120 -max_len=600
+#
+# (run from crates/pst; see the `testing` skill). `pst_open` takes the bytes of a file, and needs the seeds that
+# `cargo +nightly run --bin seeds` writes; the others change a file that the tests' own writer makes.
+
+[package]
+name = "my-mail-pst-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+# The writer of the test files packs blocks with it.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+my-mail-mime = { path = "../../mime" }
+my-mail-pst = { path = ".." }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "seeds"
+path = "seeds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pst_open"
+path = "fuzz_targets/pst_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pst_message"
+path = "fuzz_targets/pst_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtf_unpack"
+path = "fuzz_targets/rtf_unpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtf_extract"
+path = "fuzz_targets/rtf_extract.rs"
+test = false
+doc = false
+bench = false

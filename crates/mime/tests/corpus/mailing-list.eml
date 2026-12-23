@@ -1,0 +1,46 @@
+Received: from lists.example.org (lists.example.org [192.0.2.30])
+	by mx.example.com with ESMTPS id abc123
+	for <mara@example.com>; Thu, 3 Dec 2026 12:00:05 +0000 (UTC)
+From: Jonas Lind via Discuss <discuss@lists.example.org>
+Reply-To: Jonas Lind <jonas@example.com>
+To: discuss@lists.example.org
+Subject: [Discuss] New release
+Date: Thu, 03 Dec 2026 12:00:00 GMT
+Message-ID: <release@example.com>
+List-Id: General discussion <discuss.lists.example.org>
+List-Unsubscribe: <https://lists.example.org/leave>,
+ <mailto:discuss-leave@lists.example.org>
+List-Post: <mailto:discuss@lists.example.org>
+Precedence: list
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============0001=="
+
+--===============0001==
+Content-Type: multipart/signed; micalg="pgp-sha512";
+	protocol="application/pgp-signature"; boundary="signed1"
+
+--signed1
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+It is out =E2=80=94 with a space at the end =20
+
+--signed1
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+ZXhhbXBsZQ==
+-----END PGP SIGNATURE-----
+
+--signed1--
+
+--===============0001==
+Content-Type: text/plain; charset="us-ascii"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+Content-Disposition: inline
+
+_______________________________________________
+Discuss mailing list
+--===============0001==--

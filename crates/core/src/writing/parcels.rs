@@ -17,25 +17,26 @@
 //! makes no difference: only "it was sent" is believed, everything else the user decides. The same goes
 //! for a message that was sent or deleted on another device while it waited.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use my_mail_compose::{Evidence, FailureReason, OutboxItem, Outcome, State, UndoWindow, Wait};
 use my_mail_graph::{AttachmentUpload, GraphError};
 use my_mail_model::{AccountId, DraftId, SafeFileName, ServerId, Timestamp};
-use my_mail_store::{DraftFile, DraftRow};
+use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow, Withheld};
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, Id};
 use tokio::time::Instant;
 
 use super::courier::{
-    CheckEnd, Courier, End, Found, Leave, Other, Remedy, TextEnd, Thrown, Trouble, later, new_key,
-    outcome, throw_away,
+    CheckEnd, Cleared, Courier, End, Found, Leave, Left, Other, Remedy, TextEnd, Thrown, Trouble,
+    later, new_key, outcome, throw_away,
 };
 use super::hub::{DISCARDED, Hub, Report, SAVED, SENT};
-use super::record::{Fields, graph_id, read_outbox, write_outbox};
+use super::record::{Fields, graph_id, read_outbox, reason_of, reason_word, write_outbox};
 use super::view::{
-    ComposeId, FileFault, FileProgress, Notice, OutboxMessage, OutboxState, WritingEvent,
+    Closed, ComposeId, FileFault, FileProgress, Notice, OutboxMessage, OutboxState, OutboxTask,
+    WritingEvent,
 };
 use crate::mail::Mailbox;
 use crate::reading::Problem;
@@ -87,10 +88,12 @@ struct FileJob {
 }
 
 /// A stored draft and what is done for it.
-pub(super) struct Parcel {
+pub(super) struct Parcel<M> {
     pub(super) row: DraftRow,
     fields: Fields,
     pub(super) item: Option<OutboxItem>,
+    /// What the user agreed to send, while there is an `item`: written down with it, always.
+    agreed: Option<Agreed>,
     queued_at: Timestamp,
     /// When "Undo" ends.
     hold: Option<Instant>,
@@ -112,14 +115,30 @@ pub(super) struct Parcel {
     /// it in Deleted Items and presses Send wants it sent).
     leave: Leave,
     /// The server's copy was compared a moment ago and is what is here.
-    checked: bool,
+    cleared: Option<Box<Cleared<M>>>,
     /// How often it became a draft of its own since the user pressed Send.
     partings: usize,
     /// The version of another device, until the user chose one.
     other: Option<Other>,
     /// When it is deleted on the server.
     discard_at: Option<Instant>,
+    /// Since when the server's copy of one that was thrown away is looked for, which may not be made yet.
+    missing_since: Option<Instant>,
+    /// When it is written down once more that it is not to be sent, which the store refused.
+    unwritten: Option<Instant>,
     told: Option<Notice>,
+}
+
+/// The note for a message whose files could not be left out ([`Hub::withhold`]): after a restart it is still known
+/// that none of them is to go. Next to the words for a [`FailureReason`].
+const WITHOUT_FILES: &str = "without_files";
+
+/// The same for one of its files, whose number follows.
+const WITHOUT_ONE: &str = "f";
+
+fn is_of_files(note: &str) -> bool {
+    let file = note.strip_prefix(WITHOUT_ONE);
+    note == WITHOUT_FILES || file.is_some_and(|file| file.parse::<i64>().is_ok())
 }
 
 /// Whether there is no content of a file any more: my-mail ended while it was being copied.
@@ -127,12 +146,13 @@ const fn is_nowhere(file: &DraftFile) -> bool {
     file.server_id.is_none() && file.stored.is_none() && file.origin.is_none()
 }
 
-impl Parcel {
+impl<M> Parcel<M> {
     /// One that is stored, and waits in the outbox when that is stored too.
     pub(super) fn new(row: DraftRow) -> Self {
         let mut parcel = Self {
             fields: Fields::read(&row.fields),
             item: None,
+            agreed: None,
             queued_at: row.changed_at,
             hold: None,
             quiet: false,
@@ -146,16 +166,21 @@ impl Parcel {
             tries: 0,
             looked: false,
             leave: Leave::default(),
-            checked: false,
+            cleared: None,
             partings: 0,
             other: None,
             discard_at: row.dropped.then(Instant::now),
+            missing_since: None,
+            unwritten: None,
             told: None,
             row,
         };
         if let Some(outbox) = parcel.row.outbox.clone() {
             let item = read_outbox(&outbox);
-            if let State::Queued(Wait::Until(at)) = item.state() {
+            // The wait was for sending it; throwing it away does not wait for that.
+            if let State::Queued(Wait::Until(at)) = item.state()
+                && !parcel.row.dropped
+            {
                 let now = Timestamp::now();
                 let wait = at.unix_millis().saturating_sub(now.unix_millis());
                 let wait = Duration::from_millis(u64::try_from(wait).unwrap_or_default())
@@ -163,6 +188,7 @@ impl Parcel {
                 parcel.pause = Pause::Until(Instant::now() + wait, later(now, Some(wait)));
             }
             parcel.queued_at = outbox.queued_at;
+            parcel.agreed = Some(outbox.agreed);
             if matches!(item.state(), State::Failed(FailureReason::AttachmentFailed)) {
                 // Which file it was is not written down; one that is nowhere is one of those.
                 let files = parcel.row.files.iter();
@@ -208,6 +234,7 @@ impl Parcel {
     pub(super) fn hurry(&mut self, now: Instant) {
         self.hold = self.hold.map(|_| now);
         self.discard_at = self.discard_at.map(|_| now);
+        self.unwritten = self.unwritten.map(|_| now);
     }
 
     /// The user answers what is being looked up: the looking ends. `false` when it is being sent.
@@ -237,6 +264,27 @@ impl Parcel {
         }
     }
 
+    /// Whether this is what was left behind of the draft `id` and it is not known yet what became of it on the
+    /// server, which `is_there` says can be asked. It is waited for that as long as asking again soon may help:
+    /// not until somebody signs in to an account that they may have left for good.
+    fn holds_up(&self, id: DraftId, is_there: bool, pauses: usize) -> bool {
+        self.row.left_for == Some(id)
+            && self.row.dropped
+            && is_there
+            && self.missing_since.is_none()
+            && self.pause != Pause::SignIn
+            && self.tries < pauses
+    }
+
+    /// What the server said to something else puts no discard off: a text it refused is not wanted any more, and
+    /// a pause it asked for is kept by the mailbox's client.
+    pub(super) fn is_thrown_away(&mut self) {
+        if self.row.dropped && matches!(self.pause, Pause::Until(..)) {
+            self.lift();
+            self.tries = 0;
+        }
+    }
+
     fn lift(&mut self) {
         self.pause = Pause::Nothing;
         if let Some(item) = &mut self.item
@@ -245,6 +293,10 @@ impl Parcel {
             // It is queued: this cannot be refused.
             let _ = item.wait_for(Wait::Nothing);
         }
+    }
+
+    pub(super) fn is_saving(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.what == What::Text)
     }
 
     pub(super) fn needs_text(&self) -> bool {
@@ -323,6 +375,114 @@ impl Parcel {
             .collect()
     }
 
+    fn unsent_files(&self) -> Vec<SafeFileName> {
+        self.file_names(|file| file.server_id.is_none())
+    }
+
+    /// The files that are still there although the user did not want them to go along any more.
+    fn refused_files(&self) -> Vec<i64> {
+        let Some(agreed) = &self.agreed else {
+            return Vec::new();
+        };
+        let mut files = self.row.as_it_is().files;
+        files.retain(|file| !agreed.files.contains(file));
+        files
+    }
+
+    /// Whether the user did not want it to go along any more, or it is not with Microsoft.
+    fn is_not_to_go(&self, file: &DraftFile) -> bool {
+        file.server_id.is_none() || self.refused_files().contains(&file.id)
+    }
+
+    /// Whether "Send without the files" may still be said.
+    fn may_leave_out(&self) -> bool {
+        let item = self.item.filter(|_| !self.row.dropped);
+        match item.map(|item| item.state()) {
+            Some(State::Failed(reason)) => reason != FailureReason::SentElsewhere,
+            Some(State::Held { .. } | State::Queued(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// What "Send without the files" leaves out: the files that were `named` when the user said so, or all of
+    /// them, those that are there already too. That it failed or goes on since changes nothing. A picture the
+    /// text shows is one of all only while it is not there.
+    fn left_out(&self, named: &[SafeFileName]) -> Vec<i64> {
+        let files = self.row.files.iter().filter(|file| !file.dropped);
+        // What was refused before stays so.
+        let mut left_out = self.refused_files();
+        if named.is_empty() {
+            let files = files.filter(|file| {
+                !left_out.contains(&file.id)
+                    && (file.server_id.is_none() || file.content_id.is_none())
+            });
+            let files: Vec<_> = files.map(|file| file.id).collect();
+            left_out.extend(files);
+            left_out.sort_unstable();
+            return left_out;
+        }
+        // Of two with the same name, the one it was said of comes first.
+        let (mut first, others): (Vec<_>, Vec<_>) = files.partition(|file| self.is_not_to_go(file));
+        first.extend(others);
+        let mut said = Vec::new();
+        for name in named {
+            let of_name = |file: &&&DraftFile| file.name == *name && !said.contains(&file.id);
+            if let Some(file) = first.iter().find(of_name) {
+                said.push(file.id);
+            }
+        }
+        left_out.retain(|file| !said.contains(file));
+        left_out.extend(said);
+        left_out
+    }
+
+    /// What is agreed to when it goes without `files`.
+    fn agreed_without(&self, files: &[i64]) -> Agreed {
+        let mut agreed = self.row.as_it_is();
+        agreed.files.retain(|file| !files.contains(file));
+        agreed
+    }
+
+    /// What is noted when the store refuses to write down that it is not to be sent, or not with every file.
+    fn notes(&self) -> Vec<String> {
+        let Some(State::Failed(reason)) = self.item.map(|item| item.state()) else {
+            return Vec::new();
+        };
+        let refused = self.refused_files();
+        // One word for all of them, however many there are: that always has room.
+        let are_all = !refused.is_empty() && refused == self.left_out(&[]);
+        let mut words = Vec::new();
+        if !are_all || reason != FailureReason::AttachmentFailed {
+            words.push(reason_word(reason).to_owned());
+        }
+        if are_all {
+            words.push(WITHOUT_FILES.to_owned());
+        } else {
+            words.extend(refused.iter().map(|file| format!("{WITHOUT_ONE}{file}")));
+        }
+        words
+    }
+
+    /// Takes up what [`Self::notes`] said of files.
+    fn is_noted(&mut self, word: &str) {
+        let files = if word == WITHOUT_FILES {
+            self.left_out(&[])
+        } else {
+            let file = word.strip_prefix(WITHOUT_ONE);
+            file.and_then(|file| file.parse().ok())
+                .into_iter()
+                .collect()
+        };
+        if let Some(agreed) = &mut self.agreed {
+            agreed.files.retain(|file| !files.contains(file));
+        }
+    }
+
+    fn outbox_row(&self) -> Option<OutboxRow> {
+        let agreed = self.agreed.clone()?;
+        Some(write_outbox(&self.item?, self.queued_at, agreed))
+    }
+
     /// Whether anything is left to do or to show.
     fn is_done(&self) -> bool {
         self.item.is_none()
@@ -374,7 +534,7 @@ impl Parcel {
             Pause::Connection(at) | Pause::Until(at, _) => Some(at),
             Pause::Nothing | Pause::SignIn => None,
         };
-        [tick, pause, self.discard_at]
+        [tick, pause, self.discard_at, self.unwritten]
             .into_iter()
             .flatten()
             .filter(|at| *at > now)
@@ -402,10 +562,9 @@ impl Parcel {
             return Some(Notice::WaitsForConnection { draft });
         }
         if item.uploads_pending() {
-            return Some(Notice::WaitsForFiles {
-                draft,
-                files: self.file_names(|file| file.server_id.is_none()),
-            });
+            let files = self.unsent_files();
+            // None: those that do not go along are being taken out.
+            return (!files.is_empty()).then_some(Notice::WaitsForFiles { draft, files });
         }
         is_held.then(|| Notice::Sending {
             draft,
@@ -427,13 +586,13 @@ impl Parcel {
             State::Failed(FailureReason::DeletedElsewhere) => OutboxState::DeletedElsewhere,
             State::Failed(reason) => OutboxState::Failed {
                 reason,
-                files: self.file_names(|file| self.faults.contains_key(&file.id)),
+                files: self.file_names(|file| self.is_not_to_go(file)),
             },
             State::Held { .. } | State::Queued(_) => match self.pause {
                 Pause::SignIn => OutboxState::SignIn,
                 _ if offline => OutboxState::Offline,
                 Pause::Connection(_) => OutboxState::Offline,
-                _ if item.uploads_pending() => {
+                _ if item.uploads_pending() && !self.unsent_files().is_empty() => {
                     let (sent, total) = self.uploaded();
                     OutboxState::Files { sent, total }
                 }
@@ -457,6 +616,14 @@ impl<M: Mailbox> Hub<M> {
         self.parcels.retain(|id, parcel| {
             !parcel.is_done() || windows.values().any(|window| window.id == Some(*id))
         });
+        if self.is_restored && self.unwritten_orders() != self.withheld.orders {
+            self.withhold().await;
+        }
+    }
+
+    fn time_to_undo(&self, undo: UndoWindow) -> Duration {
+        let seconds = u32::try_from(undo.duration().as_secs()).unwrap_or_default();
+        self.config.undo_second * seconds
     }
 
     async fn advance(&mut self, id: DraftId, now: Instant) {
@@ -466,6 +633,7 @@ impl<M: Mailbox> Hub<M> {
         } else {
             self.undo_window()
         };
+        let time_to_undo = self.time_to_undo(undo);
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
@@ -475,6 +643,10 @@ impl<M: Mailbox> Hub<M> {
             parcel.lift();
         }
         let mut write = false;
+        if parcel.unwritten.is_some_and(|at| at <= now) {
+            parcel.unwritten = Some(now + STORE_AGAIN);
+            write = true;
+        }
         if let Some(item) = &mut parcel.item {
             if parcel.hold.is_some_and(|at| at <= now) {
                 parcel.hold = None;
@@ -492,7 +664,7 @@ impl<M: Mailbox> Hub<M> {
                 if matches!(item.state(), State::Held { .. }) {
                     *item = OutboxItem::new(Timestamp::now(), undo, false);
                     parcel.hold =
-                        matches!(item.state(), State::Held { .. }).then(|| now + undo.duration());
+                        matches!(item.state(), State::Held { .. }).then(|| now + time_to_undo);
                 } else {
                     item.set_uploads_pending(false);
                 }
@@ -500,7 +672,7 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         if write {
-            // Should this fail, the next start sends it: it is written down that the user wants that.
+            // Should this fail, the next start sends it, when that is what the user wants.
             let _ = self.write_item(id).await;
         }
         self.begin_next(id, now, offline).await;
@@ -512,7 +684,7 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         // It counts for this round only: later the server may have something else.
-        let is_checked = std::mem::take(&mut parcel.checked);
+        let cleared = parcel.cleared.take();
         if parcel.job.is_some() {
             return;
         }
@@ -571,17 +743,23 @@ impl<M: Mailbox> Hub<M> {
         };
         let is_whole = parcel.file.is_none() && !parcel.waits_for_files();
         if is_whole && let Some(mut item) = parcel.item {
+            if self.is_held_up_by_another(id) {
+                return;
+            }
+            let Some(parcel) = self.parcels.get_mut(&id) else {
+                return;
+            };
             let before = item;
             let Ok(attempt) = item.begin(Timestamp::now()) else {
                 return;
             };
-            if !is_checked {
+            let Some(cleared) = cleared else {
                 self.begin(id, What::Check);
                 return;
-            }
+            };
             parcel.item = Some(item);
             if self.write_item(id).await.is_ok() {
-                self.begin(id, What::Send(attempt));
+                self.begin_with(id, What::Send(attempt), Some(*cleared));
             } else if let Some(parcel) = self.parcels.get_mut(&id) {
                 // Nothing goes out that is not written down.
                 parcel.item = Some(before);
@@ -592,23 +770,112 @@ impl<M: Mailbox> Hub<M> {
 
     /// Writes down where a message of the outbox is.
     async fn write_item(&mut self, id: DraftId) -> Result<(), Problem> {
-        let Some((item, queued_at)) = self
-            .parcels
-            .get(&id)
-            .and_then(|parcel| Some((parcel.item?, parcel.queued_at)))
-        else {
+        let Some(row) = self.parcels.get(&id).and_then(Parcel::outbox_row) else {
             return Ok(());
         };
-        match self
-            .store
-            .write_outbox(id, write_outbox(&item, queued_at))
-            .await
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Problem::not_found()),
+        match self.store.write_outbox(id, row).await {
+            Ok(is_there) => {
+                if let Some(parcel) = self.parcels.get_mut(&id) {
+                    parcel.unwritten = None;
+                }
+                is_there.then_some(()).ok_or_else(Problem::not_found)
+            }
             Err(error) => {
                 tracing::error!(%error, "the outbox could not be written");
                 Err(Problem::from_store(&error))
+            }
+        }
+    }
+
+    /// Whether it is still looked up what became of this message's copy in the account it was moved from: another
+    /// device may have sent that, and nobody is to get it twice unasked.
+    fn is_held_up_by_another(&self, id: DraftId) -> bool {
+        let pauses = self.config.pauses.len();
+        self.parcels.values().any(|parcel| {
+            let is_there = self.own(parcel.row.account).is_some();
+            parcel.holds_up(id, is_there, pauses)
+        })
+    }
+
+    // ----- What must not be sent although it is written down so -----
+
+    /// The messages that are not to be sent and could not be written down as such, each with why.
+    fn unwritten_orders(&self) -> Vec<(DraftId, String)> {
+        let unwritten = self
+            .parcels
+            .iter()
+            .filter(|(_, one)| one.unwritten.is_some());
+        let mut orders: Vec<_> = unwritten
+            .flat_map(|(id, parcel)| parcel.notes().into_iter().map(|word| (*id, word)))
+            .collect();
+        orders.sort_unstable();
+        orders
+    }
+
+    /// Notes beside the database which orders count no more: after a restart the outbox would send them.
+    async fn withhold(&mut self) {
+        let mut orders = self.unwritten_orders();
+        if !self.is_restored {
+            // What was noted before this start is not taken up yet, and stays.
+            match self.store.withheld().await {
+                Ok(known) => {
+                    let is_new = |id| !orders.iter().any(|(of, _)| *of == id);
+                    let known = known.orders.into_iter().filter(|(id, _)| is_new(*id));
+                    let known: Vec<_> = known.collect();
+                    orders.extend(known);
+                }
+                Err(error) => {
+                    return tracing::error!(%error, "it is not known which orders count no more");
+                }
+            }
+            orders.sort_unstable();
+        }
+        match self.store.withhold(orders.clone()).await {
+            Ok(()) => {
+                self.withheld = Withheld {
+                    orders,
+                    is_prepared: true,
+                }
+            }
+            // It is tried again as long as my-mail runs, and so is the outbox itself.
+            Err(error) => tracing::error!(%error, "it cannot be noted which orders count no more"),
+        }
+    }
+
+    /// The orders that counted no more when my-mail ended: they are not sent.
+    pub(super) async fn withhold_known(&mut self, withheld: Withheld) {
+        let mut refused = BTreeMap::new();
+        // All of them before the first is written down: the note is of all that are not.
+        let (of_files, reasons): (Vec<_>, Vec<_>) = withheld
+            .orders
+            .iter()
+            .partition(|(_, word)| is_of_files(word));
+        for (id, word) in reasons.into_iter().chain(of_files) {
+            let is_of_files = is_of_files(word);
+            let reason = match reason_of(word) {
+                Some(reason) => reason,
+                None if is_of_files => FailureReason::AttachmentFailed,
+                None => FailureReason::Refused,
+            };
+            let was_waiting = self.is_waiting(*id) && self.refuse(*id, reason);
+            if was_waiting {
+                refused.insert(*id, Some(reason));
+            }
+            if is_of_files
+                && let Some(parcel) = self.parcels.get_mut(id)
+                && parcel.may_leave_out()
+            {
+                parcel.is_noted(word);
+                // The store may know that it failed, and not this.
+                parcel.unwritten = Some(Instant::now() + STORE_AGAIN);
+                refused.entry(*id).or_insert(None);
+            }
+        }
+        self.withheld = withheld;
+        for (id, reason) in refused {
+            let _ = self.write_item(id).await;
+            if let Some(reason) = reason {
+                self.tell_failure(id, reason);
             }
         }
     }
@@ -629,11 +896,18 @@ impl<M: Mailbox> Hub<M> {
             client,
             sources,
             draft: id,
+            account,
             patience: self.config.send_patience,
+            look_holds: self.config.look_holds,
         }))
     }
 
     fn begin(&mut self, id: DraftId, what: What) {
+        self.begin_with(id, what, None);
+    }
+
+    /// Only [`What::Send`] needs `cleared`.
+    fn begin_with(&mut self, id: DraftId, what: What, cleared: Option<Cleared<M>>) {
         let courier = match self.courier(id) {
             Some(Ok(courier)) => courier,
             Some(Err(error)) => {
@@ -646,6 +920,10 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         let row = parcel.row.clone();
+        let late_patience = self.config.late_patience;
+        let is_last = parcel
+            .missing_since
+            .is_some_and(|since| since.elapsed() >= late_patience);
         let leave = if parcel.item.is_none() {
             Leave::ALL
         } else {
@@ -653,19 +931,15 @@ impl<M: Mailbox> Hub<M> {
         };
         let message = row.server.as_ref().and_then(|copy| graph_id(&copy.id));
         let work = self.tasks.spawn(async move {
-            let end = match (what, message) {
-                (What::Text, _) => End::Text(courier.save(leave).await),
-                (What::Check, _) => End::Checked(courier.check(&row).await),
-                (What::Discard, _) => End::Discarded(courier.discard(&row).await),
-                (What::Send(attempt), Some(message)) => courier.send(message, attempt).await,
-                (What::Look, Some(message)) => courier.look(message).await,
+            let end = match (what, message, cleared) {
+                (What::Text, ..) => End::Text(courier.save(leave).await),
+                (What::Send(attempt), _, Some(cleared)) => courier.send(cleared, attempt).await,
+                // Nothing is sent that was not compared.
+                (What::Check | What::Send(_), ..) => End::Checked(courier.check(&row).await),
+                (What::Discard, ..) => End::Discarded(courier.discard(&row, is_last).await),
+                (What::Look, Some(message), _) => courier.look(message).await,
                 // It was never saved, so it was never sent.
-                (What::Send(attempt), None) => End::Sent {
-                    attempt,
-                    result: Err(GraphError::InvalidInput("the message is not on the server")),
-                    found: None,
-                },
-                (What::Look, None) => End::Looked(Ok(Found::Gone)),
+                (What::Look, None, _) => End::Looked(Ok(Found::Gone)),
             };
             Report::Ended(id, end)
         });
@@ -763,7 +1037,7 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    pub(super) async fn ended(&mut self, id: DraftId, task: Id, end: End) {
+    pub(super) async fn ended(&mut self, id: DraftId, task: Id, end: End<M>) {
         let now = Instant::now();
         let Some(account) = self.parcels.get(&id).map(|parcel| parcel.row.account) else {
             return;
@@ -793,17 +1067,52 @@ impl<M: Mailbox> Hub<M> {
                 attempt,
                 result,
                 found,
-            } => self.send_ended(id, attempt, result, found, now).await,
+                message,
+                contents,
+            } => {
+                let is_accepted = result.is_ok();
+                // Asked for before the draft is gone from here.
+                let courier = self.courier(id);
+                let subject = self
+                    .parcels
+                    .get(&id)
+                    .map(|parcel| parcel.fields.subject.clone());
+                self.send_ended(id, attempt, result, found, now).await;
+                if is_accepted && let Some(Ok(courier)) = courier {
+                    self.tasks.spawn(async move {
+                        let is_other = courier.went_otherwise(&message, &contents).await;
+                        Report::Went(id, subject, is_other)
+                    });
+                }
+            }
             End::Looked(result) => self.look_ended(id, result, now).await,
+            End::Discarded(Ok((Left::SentBefore(next), _))) => {
+                self.sent_before(id, next, now).await;
+            }
             End::Discarded(Ok((left, touched))) => {
                 self.lists_changed(touched);
-                let parcel = self.parcels.remove(&id);
-                if let Some((parcel, other)) = parcel.zip(left) {
-                    self.emit(WritingEvent::Notice(Notice::OtherKept {
+                let Some(parcel) = self.parcels.remove(&id) else {
+                    return;
+                };
+                match left {
+                    Left::Nothing | Left::SentBefore(_) => {}
+                    Left::Other(other) => self.emit(WritingEvent::Notice(Notice::OtherKept {
                         draft: id,
                         subject: parcel.fields.subject,
+                        was_sent: other.id.is_none(),
                         changed_at: other.changed_at,
-                    }));
+                    })),
+                    Left::Sent => {
+                        self.wrote(account, SENT);
+                        self.emit(WritingEvent::Notice(Notice::Sent { draft: id }));
+                    }
+                }
+            }
+            End::Discarded(Err(Trouble::NotMadeYet)) => {
+                let pauses = self.config.pauses;
+                if let Some(parcel) = self.parcels.get_mut(&id) {
+                    parcel.missing_since.get_or_insert(now);
+                    parcel.put_off(now, None, &pauses);
                 }
             }
             End::Discarded(Err(trouble)) => self.troubled(id, &trouble, now).await,
@@ -811,8 +1120,50 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
+    /// What was left behind of the draft `next` was sent from another device, and nobody is to get it twice unasked.
+    /// First `next` is kept from going, and only then the last trace of the other is given up.
+    async fn sent_before(&mut self, id: DraftId, next: DraftId, now: Instant) {
+        let item = self.parcels.get(&next).and_then(|parcel| parcel.item);
+        let is_known =
+            item.map(|item| item.state()) == Some(State::Failed(FailureReason::SentElsewhere));
+        if self.is_waiting(next) {
+            self.failed(next, FailureReason::SentElsewhere).await;
+        } else if self.sending_window(next).is_some() {
+            // Said of the mail that is open: its window stays.
+            let subject = self
+                .parcels
+                .get(&next)
+                .map(|one| one.fields.subject.clone());
+            self.emit(WritingEvent::Notice(Notice::ChangedElsewhere {
+                draft: next,
+                subject: subject.unwrap_or_default(),
+                still_draft: false,
+                changed_at: None,
+            }));
+            self.send_no_more(next).await;
+        } else if !is_known {
+            self.other_kept(id, true, None);
+        }
+        let on_server = self
+            .parcels
+            .get(&id)
+            .and_then(|parcel| parcel.row.server.clone());
+        match self
+            .store
+            .finish_discard(id, on_server.map(|copy| copy.id))
+            .await
+        {
+            Ok(touched) => {
+                self.lists_changed(touched);
+                self.parcels.remove(&id);
+            }
+            Err(error) => self.troubled(id, &Trouble::from(error), now).await,
+        }
+    }
+
     async fn text_ended(&mut self, id: DraftId, result: Result<TextEnd, Trouble>, now: Instant) {
         self.reload(id).await;
+        self.gave_way(id).await;
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
@@ -842,13 +1193,18 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    async fn check_ended(&mut self, id: DraftId, result: Result<CheckEnd, Trouble>, now: Instant) {
+    async fn check_ended(
+        &mut self,
+        id: DraftId,
+        result: Result<CheckEnd<M>, Trouble>,
+        now: Instant,
+    ) {
         self.reload(id).await;
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
         match result {
-            Ok(CheckEnd::Same) => parcel.checked = true,
+            Ok(CheckEnd::Same(cleared)) => parcel.cleared = Some(cleared),
             // What there is to do first is worked out from what is stored.
             Ok(CheckEnd::Stale) => {}
             Ok(CheckEnd::Parted(other)) => {
@@ -858,6 +1214,10 @@ impl<M: Mailbox> Hub<M> {
             }
             Ok(CheckEnd::WasSent { is_ours }) => self.sent_already(id, is_ours, now).await,
             Ok(CheckEnd::WasDeleted) => self.failed(id, FailureReason::DeletedElsewhere).await,
+            Ok(CheckEnd::NotAgreed) => {
+                tracing::error!("a message is not what was agreed to, and is not sent");
+                self.failed(id, FailureReason::NotAsAgreed).await;
+            }
             Err(trouble) => self.troubled(id, &trouble, now).await,
         }
     }
@@ -934,17 +1294,17 @@ impl<M: Mailbox> Hub<M> {
             .parcels
             .get(&id)
             .and_then(|parcel| parcel.other.clone());
-        let Some((other, server_id)) = other.and_then(|other| Some((other.clone(), other.id?)))
-        else {
-            return;
-        };
-        let account = other.account;
         let refuse = |hub: &Self, problem| {
             hub.emit(WritingEvent::Notice(Notice::OtherNotDeleted {
                 draft: id,
                 problem,
             }));
         };
+        let Some((other, server_id)) = other.and_then(|other| Some((other.clone(), other.id?)))
+        else {
+            return refuse(self, Problem::not_found());
+        };
+        let account = other.account;
         let client = match self.client(account) {
             Some(Ok(client)) => client,
             Some(Err(error)) => return refuse(self, Problem::from_graph(&error)),
@@ -957,7 +1317,7 @@ impl<M: Mailbox> Hub<M> {
             parcel.other = None;
         }
         self.tasks.spawn(async move {
-            let thrown = throw_away(&client, &message, other.changed_at).await;
+            let thrown = throw_away(&client, &message, &other).await;
             Report::OtherDropped(id, other, thrown)
         });
     }
@@ -971,10 +1331,18 @@ impl<M: Mailbox> Hub<M> {
         result: Result<Thrown, GraphError>,
     ) {
         match result {
-            Ok(Thrown::Done) => self.wrote(other.account, DISCARDED),
-            Ok(Thrown::Changed(changed_at)) => {
+            Ok(Thrown::Done) => {
+                self.wrote(other.account, DISCARDED);
+                self.answer(id, OutboxTask::DropOtherVersion, Ok(()));
+            }
+            Ok(Thrown::Sent) => self.other_kept(id, true, None),
+            Ok(Thrown::Changed {
+                at: changed_at,
+                files,
+            }) => {
                 let Some(parcel) = self.parcels.get_mut(&id) else {
-                    return;
+                    // The draft was thrown away meanwhile, and there is nothing to choose any more.
+                    return self.other_kept(id, false, changed_at);
                 };
                 let notice = Notice::ChangedElsewhere {
                     draft: id,
@@ -984,6 +1352,7 @@ impl<M: Mailbox> Hub<M> {
                 };
                 parcel.other = Some(Other {
                     changed_at,
+                    files: Some(files),
                     ..other
                 });
                 self.emit(WritingEvent::Notice(notice));
@@ -998,7 +1367,18 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    async fn file_ended(&mut self, id: DraftId, end: End, was_stopped: bool, now: Instant) {
+    fn other_kept(&self, id: DraftId, was_sent: bool, changed_at: Option<Timestamp>) {
+        let parcel = self.parcels.get(&id);
+        let subject = parcel.map(|parcel| parcel.fields.subject.clone());
+        self.emit(WritingEvent::Notice(Notice::OtherKept {
+            draft: id,
+            subject: subject.unwrap_or_default(),
+            was_sent,
+            changed_at,
+        }));
+    }
+
+    async fn file_ended(&mut self, id: DraftId, end: End<M>, was_stopped: bool, now: Instant) {
         let End::File {
             file,
             upload,
@@ -1024,6 +1404,9 @@ impl<M: Mailbox> Hub<M> {
             Err(_) if was_stopped => return,
             Err(trouble) => trouble,
         };
+        if matches!(trouble, Trouble::MayArrive) {
+            return self.leave_behind(id, now).await;
+        }
         tracing::warn!(error = %trouble, "a file of a draft is not uploaded");
         let is_tried = parcel.tries >= self.config.pauses.len();
         let fault = match (&trouble, trouble.remedy()) {
@@ -1040,6 +1423,9 @@ impl<M: Mailbox> Hub<M> {
             .any(|one| one.id == file && one.dropped)
         {
             // Taking it out was refused; without that the draft must not go.
+            if parcel.item.is_some() && matches!(trouble.remedy(), Remedy::None(_)) {
+                return self.failed(id, FailureReason::Refused).await;
+            }
             return self.troubled(id, &trouble, now).await;
         }
         parcel.uploads.remove(&file);
@@ -1050,6 +1436,40 @@ impl<M: Mailbox> Hub<M> {
                 _ => FailureReason::AttachmentFailed,
             };
             self.failed(id, reason).await;
+        }
+    }
+
+    /// A file that does not go along may still arrive in the server's copy, and nothing could stop it then: ours
+    /// becomes a new draft, and that copy is thrown away with whatever comes.
+    async fn leave_behind(&mut self, id: DraftId, now: Instant) {
+        self.halt_work(id);
+        let Some(account) = self.parcels.get(&id).map(|parcel| parcel.row.account) else {
+            return;
+        };
+        match self.store.move_draft(id, account, new_key()).await {
+            Ok(left) => {
+                if let Some(left) = left {
+                    self.take_on(left).await;
+                }
+                self.reload(id).await;
+            }
+            Err(error) => self.troubled(id, &Trouble::from(error), now).await,
+        }
+    }
+
+    /// Whether a message is in the outbox and nothing was asked for yet that sends it.
+    fn is_waiting(&self, id: DraftId) -> bool {
+        let item = self.parcels.get(&id).and_then(|parcel| parcel.item);
+        matches!(
+            item.map(|item| item.state()),
+            Some(State::Held { .. } | State::Queued(_))
+        )
+    }
+
+    /// Ends what is done for a draft, for the server's copy is not its own any more.
+    fn halt_work(&mut self, id: DraftId) {
+        if let Some(parcel) = self.parcels.get_mut(&id) {
+            parcel.halt();
         }
     }
 
@@ -1171,6 +1591,9 @@ impl<M: Mailbox> Hub<M> {
             Remedy::Soon(_) if parcel.tries < pauses.len() => parcel.put_off(now, None, &pauses),
             Remedy::Soon(reason) | Remedy::None(reason) => {
                 parcel.put_off(now, Some(AFTER_REFUSAL), &pauses);
+                if parcel.row.dropped {
+                    parcel.tries = pauses.len();
+                }
                 if parcel.item.is_some() && !parcel.row.dropped {
                     self.failed(id, reason).await;
                 }
@@ -1178,20 +1601,32 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
+    /// Nothing sends it any more while my-mail runs, and it is to be written down. `false` when it is too late.
+    fn refuse(&mut self, id: DraftId, reason: FailureReason) -> bool {
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return false;
+        };
+        let is_refused = parcel
+            .item
+            .as_mut()
+            .is_some_and(|item| item.fail(reason).is_ok());
+        if is_refused {
+            parcel.hold = None;
+            parcel.pause = Pause::Nothing;
+            parcel.unwritten = Some(Instant::now() + STORE_AGAIN);
+        }
+        is_refused
+    }
+
     /// A message cannot be sent without the user.
     pub(super) async fn failed(&mut self, id: DraftId, reason: FailureReason) {
-        let Some(parcel) = self.parcels.get_mut(&id) else {
-            return;
-        };
-        let Some(item) = &mut parcel.item else {
-            return;
-        };
-        if item.fail(reason).is_err() {
+        if !self.refuse(id, reason) {
             return;
         }
-        parcel.hold = None;
-        parcel.pause = Pause::Nothing;
-        let _ = self.write_item(id).await;
+        if self.write_item(id).await.is_err() {
+            // The outbox still says that it is to be sent.
+            self.withhold().await;
+        }
         self.tell_failure(id, reason);
     }
 
@@ -1332,32 +1767,53 @@ impl<M: Mailbox> Hub<M> {
     }
 
     pub(super) async fn undo_discard(&mut self, id: DraftId, compose: Option<ComposeId>) {
-        let refuse = |hub: &Self, problem| {
-            if let Some(compose) = compose {
-                hub.emit(WritingEvent::NotOpened { compose, problem });
+        let result = self.bring_back(id).await;
+        let is_draft = self
+            .parcels
+            .get(&id)
+            .is_some_and(|parcel| parcel.item.is_none());
+        match (compose, result) {
+            (Some(compose), Ok(())) if is_draft => self.open_draft(compose, id),
+            (Some(compose), Err(problem)) => {
+                self.emit(WritingEvent::NotOpened { compose, problem });
             }
-        };
+            (Some(compose), Ok(())) => {
+                // It is back in the outbox, which has no window.
+                let how = Closed::Nothing;
+                self.emit(WritingEvent::Closed { compose, how });
+            }
+            (None, result) => self.answer(id, OutboxTask::UndoDiscard, result),
+        }
+    }
+
+    async fn bring_back(&mut self, id: DraftId) -> Result<(), Problem> {
         let is_there = self.parcels.get(&id).is_some_and(|parcel| {
             let job = parcel.job.as_ref();
             parcel.row.dropped && job.is_none_or(|job| job.what != What::Discard)
         });
         if !is_there {
-            return refuse(self, Problem::not_found());
+            return Err(Problem::not_found());
         }
-        match self.store.drop_draft(id, false).await {
-            Ok(touched) => self.lists_changed(touched),
-            Err(error) => return refuse(self, Problem::from_store(&error)),
-        }
+        let touched = self
+            .store
+            .drop_draft(id, false)
+            .await
+            .map_err(|error| Problem::from_store(&error))?;
+        self.lists_changed(touched);
         self.reload(id).await;
-        let Some(parcel) = self.parcels.get_mut(&id) else {
-            return refuse(self, Problem::not_found());
-        };
+        let parcel = self.parcels.get_mut(&id).ok_or_else(Problem::not_found)?;
+        // Also when it could not be read again: it would be deleted.
+        parcel.row.dropped = false;
         parcel.discard_at = None;
-        if parcel.item.is_none()
-            && let Some(compose) = compose
-        {
-            self.open_draft(compose, id);
+        Ok(())
+    }
+
+    /// Tells what became of a command that no window hears of.
+    pub(super) fn answer(&self, draft: DraftId, to: OutboxTask, result: Result<(), Problem>) {
+        if let Err(problem) = &result {
+            tracing::warn!(?to, reason = ?problem.reason, "a command about a message was not done");
         }
+        self.emit(WritingEvent::Answered { draft, to, result });
     }
 
     // ----- The outbox -----
@@ -1365,6 +1821,11 @@ impl<M: Mailbox> Hub<M> {
     /// The user pressed Send, and the draft is stored.
     pub(super) async fn put_in_outbox(&mut self, id: DraftId) -> Result<(), Problem> {
         let undo = self.undo_window();
+        let time_to_undo = self.time_to_undo(undo);
+        if !self.withheld.is_prepared && self.is_restored {
+            // While there is room for it.
+            self.withhold().await;
+        }
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return Err(Problem::not_found());
         };
@@ -1372,6 +1833,7 @@ impl<M: Mailbox> Hub<M> {
         let now = Timestamp::now();
         let item = OutboxItem::new(now, undo, waits);
         parcel.item = Some(item);
+        parcel.agreed = Some(parcel.row.as_it_is());
         parcel.queued_at = now;
         parcel.quiet = false;
         parcel.looked = false;
@@ -1380,14 +1842,14 @@ impl<M: Mailbox> Hub<M> {
         parcel.told = None;
         if let Err(problem) = self.write_item(id).await {
             if let Some(parcel) = self.parcels.get_mut(&id) {
-                parcel.item = None;
+                (parcel.item, parcel.agreed) = (None, None);
             }
             return Err(problem);
         }
         if let Some(parcel) = self.parcels.get_mut(&id) {
             parcel.go_on();
             parcel.hold = (!waits && matches!(item.state(), State::Held { .. }))
-                .then(|| Instant::now() + undo.duration());
+                .then(|| Instant::now() + time_to_undo);
         }
         Ok(())
     }
@@ -1415,8 +1877,7 @@ impl<M: Mailbox> Hub<M> {
         }
         let state = item.state();
         if item.take_back().is_err() {
-            self.emit(WritingEvent::Notice(Notice::TooLate { draft: id }));
-            return self.emit(not_opened(Problem::not_found()));
+            return self.emit(WritingEvent::Notice(Notice::TooLate { draft: id }));
         }
         if let Err(error) = self.store.leave_outbox(id).await {
             tracing::error!(%error, "a message could not be taken out of the outbox");
@@ -1438,30 +1899,38 @@ impl<M: Mailbox> Hub<M> {
             parcel.item = None;
             parcel.hold = None;
             parcel.told = None;
+            parcel.unwritten = None;
         }
         self.open_draft(compose, id);
     }
 
     pub(super) fn look_again(&mut self, id: DraftId) {
-        if let Some(parcel) = self.parcels.get_mut(&id)
-            && matches!(
+        let unsure = self.parcels.get_mut(&id).filter(|parcel| {
+            matches!(
                 parcel.item.map(|item| item.state()),
                 Some(State::Unknown(_))
             )
-        {
-            parcel.looked = false;
-            parcel.go_on();
-        }
+        });
+        let result = match unsure {
+            Some(parcel) => {
+                parcel.looked = false;
+                parcel.go_on();
+                Ok(())
+            }
+            None => Err(Problem::not_found()),
+        };
+        self.answer(id, OutboxTask::Look, result);
     }
 
     pub(super) async fn send_again(&mut self, id: DraftId) {
-        let Some(parcel) = self.parcels.get_mut(&id) else {
-            return;
-        };
+        let result = self.again(id).await;
+        self.answer(id, OutboxTask::SendAgain, result);
+    }
+
+    async fn again(&mut self, id: DraftId) -> Result<(), Problem> {
+        let parcel = self.parcels.get_mut(&id).ok_or_else(Problem::not_found)?;
         // The text or a file may still be on its way from before the failure; that goes on beside it.
-        let Some(mut item) = parcel.item else {
-            return;
-        };
+        let mut item = parcel.item.ok_or_else(Problem::not_found)?;
         let leave = match item.state() {
             // The user was told that it may arrive twice.
             State::Unknown(_) => Leave::ALL,
@@ -1471,78 +1940,120 @@ impl<M: Mailbox> Hub<M> {
             },
             _ => Leave::default(),
         };
-        if item.send_again().is_err() || !parcel.end_look() {
-            return;
+        if parcel.row.dropped || item.send_again().is_err() || !parcel.end_look() {
+            return Err(Problem::not_found());
         }
-        parcel.faults.clear();
-        item.set_uploads_pending(parcel.waits_for_files());
         // What the server has is compared once more before anything is sent.
         if let Err(error) = self.store.renew_draft(id).await {
-            tracing::error!(%error, "a message could not be made ready to be sent again");
-            return;
+            parcel.looked = false;
+            return Err(Problem::from_store(&error));
         }
         self.reload(id).await;
-        let Some(parcel) = self.parcels.get_mut(&id) else {
-            return;
-        };
-        let before = parcel.item.replace(item);
-        if self.write_item(id).await.is_err() {
-            if let Some(parcel) = self.parcels.get_mut(&id) {
-                parcel.item = before;
+        let parcel = self.parcels.get_mut(&id).ok_or_else(Problem::not_found)?;
+        // It goes as it was agreed to: files the user did not want along are taken out now.
+        let files = parcel.refused_files();
+        item.set_uploads_pending(parcel.waits_for_files() || !files.is_empty());
+        let agreed = parcel.agreed_without(&files);
+        let row = write_outbox(&item, parcel.queued_at, agreed.clone());
+        match self.store.write_outbox_without(id, row, files).await {
+            Ok(true) => {}
+            Ok(false) => return Err(Problem::not_found()),
+            Err(error) => {
+                tracing::error!(%error, "the outbox could not be written");
+                parcel.looked = false;
+                return Err(Problem::from_store(&error));
             }
-            return;
         }
-        if let Some(parcel) = self.parcels.get_mut(&id) {
-            parcel.leave = leave;
-            parcel.partings = 0;
-            parcel.quiet = false;
-            parcel.go_on();
-        }
+        (parcel.item, parcel.agreed) = (Some(item), Some(agreed));
+        parcel.unwritten = None;
+        parcel.faults.clear();
+        self.reload(id).await;
+        let parcel = self.parcels.get_mut(&id).ok_or_else(Problem::not_found)?;
+        parcel.leave = leave;
+        parcel.partings = 0;
+        parcel.quiet = false;
+        parcel.go_on();
+        Ok(())
     }
 
     pub(super) async fn was_sent(&mut self, id: DraftId) {
-        let elsewhere = State::Failed(FailureReason::SentElsewhere);
-        let parcel = self.parcels.get(&id);
-        if parcel.is_some_and(|parcel| parcel.item.is_some_and(|item| item.state() == elsewhere)) {
-            // A draft of its own that was made of it meanwhile goes too; the sent one stays.
-            if let Err(problem) = self.throw_away(id, Instant::now()).await {
-                tracing::error!(reason = ?problem.reason, "a message of the outbox stays there");
-            }
-            return;
-        }
-        let dismissed = self.parcels.get_mut(&id).is_some_and(|parcel| {
-            parcel.end_look()
-                && parcel
-                    .item
-                    .as_mut()
-                    .is_some_and(|item| item.dismiss().is_ok())
-        });
-        if dismissed {
-            self.forget_sent(id, Instant::now()).await;
-        }
+        let result = self.take_as_sent(id).await;
+        self.answer(id, OutboxTask::WasSent, result);
     }
 
-    pub(super) async fn send_without_files(&mut self, id: DraftId) {
-        let Some(parcel) = self.parcels.get(&id) else {
-            return;
+    async fn take_as_sent(&mut self, id: DraftId) -> Result<(), Problem> {
+        let parcel = self.parcels.get_mut(&id).ok_or_else(Problem::not_found)?;
+        let mut item = parcel.item.ok_or_else(Problem::not_found)?;
+        if item.state() == State::Failed(FailureReason::SentElsewhere) {
+            // A draft of its own that was made of it meanwhile goes too; the sent one stays.
+            return self.throw_away(id, Instant::now()).await;
+        }
+        if parcel.row.dropped || item.dismiss().is_err() || !parcel.end_look() {
+            return Err(Problem::not_found());
+        }
+        if let Err(error) = self.store.delete_draft(id).await {
+            parcel.looked = false;
+            return Err(Problem::from_store(&error));
+        }
+        self.parcels.remove(&id);
+        Ok(())
+    }
+
+    /// The files are taken off the server's copy, too, and only then does the check before the sending find it as
+    /// it is here ([`Courier::check`]). When that cannot be done nothing goes, and the user is told.
+    pub(super) async fn send_without_files(&mut self, id: DraftId, named: &[SafeFileName]) {
+        let too_late = WritingEvent::Notice(Notice::TooLate { draft: id });
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            // It has just gone.
+            return self.emit(too_late);
         };
-        if !matches!(parcel.item.map(|item| item.state()), Some(State::Failed(_))) {
-            return;
+        let Some(mut item) = parcel.item else {
+            return self.answer(id, OutboxTask::SendWithoutFiles, Err(Problem::not_found()));
+        };
+        if !parcel.may_leave_out() {
+            return self.emit(too_late);
         }
-        let files: Vec<i64> = parcel.faults.keys().copied().collect();
-        for file in files {
-            if let Err(error) = self.store.drop_draft_file(file).await {
-                tracing::error!(%error, "a file could not be taken out of a message");
-                return;
+        let is_failed = matches!(item.state(), State::Failed(_));
+        let files = parcel.left_out(named);
+        let agreed = parcel.agreed_without(&files);
+        if !is_failed {
+            // The time to undo begins when they are gone.
+            item.set_uploads_pending(true);
+        }
+        let row = write_outbox(&item, parcel.queued_at, agreed.clone());
+        if let Err(error) = self.store.write_outbox_without(id, row, files).await {
+            tracing::error!(%error, "the files could not be taken out of a message");
+            // That they are not to go is agreed all the same, and written down as soon as that can be done.
+            parcel.agreed = Some(agreed);
+            if is_failed {
+                parcel.unwritten = Some(Instant::now() + STORE_AGAIN);
+                self.withhold().await;
+                let problem = Problem::from_store(&error);
+                return self.answer(id, OutboxTask::SendWithoutFiles, Err(problem));
             }
+            // It would go with them, and says that it failed.
+            return self.failed(id, FailureReason::AttachmentFailed).await;
         }
+        (parcel.item, parcel.agreed) = (Some(item), Some(agreed));
+        parcel.unwritten = None;
         self.reload(id).await;
-        self.send_again(id).await;
+        if is_failed {
+            let result = self.again(id).await;
+            return self.answer(id, OutboxTask::SendWithoutFiles, result);
+        }
+        if let Some(parcel) = self.parcels.get_mut(&id) {
+            parcel.stop_file();
+            parcel.hold = None;
+            parcel.cleared = None;
+            parcel.go_on();
+        }
+        self.answer(id, OutboxTask::SendWithoutFiles, Ok(()));
     }
 
     pub(super) async fn delete_unsent(&mut self, id: DraftId) {
         let Some(parcel) = self.parcels.get(&id) else {
-            return;
+            // It has just gone.
+            return self.emit(WritingEvent::Notice(Notice::TooLate { draft: id }));
         };
         let state = parcel.item.map(|item| item.state());
         let is_sending = matches!(
@@ -1557,9 +2068,8 @@ impl<M: Mailbox> Hub<M> {
             return;
         }
         let until = Instant::now() + self.config.undo_discard;
-        if let Err(problem) = self.throw_away(id, until).await {
-            tracing::error!(reason = ?problem.reason, "a message of the outbox stays there");
-        }
+        let result = self.throw_away(id, until).await;
+        self.answer(id, OutboxTask::DeleteUnsent, result);
     }
 
     /// What waits to go out, those that need the user first, then the oldest.

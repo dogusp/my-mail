@@ -221,7 +221,9 @@ pub enum WritingCommand {
         /// The mail.
         compose: ComposeId,
     },
-    /// Bring back what was thrown away: a draft, or a message of the outbox to where it was.
+    /// Bring back what was thrown away: a draft, or a message of the outbox to where it was. With an opening
+    /// it is answered as [`Self::Open`] is, or with [`Closed::Nothing`] when it is a message that is back in the
+    /// outbox, which has no window; without one with [`WritingEvent::Answered`]. There is exactly one answer.
     UndoDiscard {
         /// The draft.
         draft: DraftId,
@@ -249,13 +251,14 @@ pub enum WritingCommand {
 
     /// Ask for the outbox; answered with [`WritingEvent::Outbox`].
     QueryOutbox,
-    /// Ask for a message's text; answered with [`WritingEvent::OutboxText`].
+    /// Ask for a message's text; answered with [`WritingEvent::OutboxText`], or [`WritingEvent::Answered`]
+    /// when it cannot be had.
     QueryOutboxText {
         /// The message.
         draft: DraftId,
     },
-    /// "Undo" on Send, and "Open draft": it is a draft again and opens. When it is on its way already
-    /// [`Notice::TooLate`] says so.
+    /// "Undo" on Send, and "Open draft": it is a draft again and opens, answered as [`Self::Open`] is. When it is
+    /// on its way already [`Notice::TooLate`] is the only answer, and the opening is over.
     TakeBack {
         /// The message.
         draft: DraftId,
@@ -263,12 +266,13 @@ pub enum WritingCommand {
         compose: ComposeId,
     },
     /// Keep the draft as it is here, and delete what another device made of it
-    /// ([`Notice::ChangedElsewhere`]).
+    /// ([`Notice::ChangedElsewhere`]). Answered with [`WritingEvent::Answered`] when it is done.
     DropOtherVersion {
         /// The draft.
         draft: DraftId,
     },
-    /// Look once more whether a message was sent.
+    /// Look once more whether a message was sent. Answered with [`WritingEvent::Answered`], as the next four
+    /// are.
     Look {
         /// The message.
         draft: DraftId,
@@ -283,14 +287,27 @@ pub enum WritingCommand {
         /// The message.
         draft: DraftId,
     },
-    /// Send it without the files that could not be uploaded.
+    /// Send it without its files: all of them while they are uploaded ([`OutboxState::Files`]); after a failure
+    /// the ones [`OutboxState::Failed`] names, or all of them when it names none. They are taken off the draft at
+    /// the server first; when that cannot be done nothing is sent and it fails. [`Notice::TooLate`] when it is on
+    /// its way already.
     SendWithoutFiles {
         /// The message.
         draft: DraftId,
+        /// Those that the user was shown ([`OutboxState::named_files`]): the message may have failed since, or
+        /// go on. None: all of them.
+        files: Vec<SafeFileName>,
     },
     /// Take it out of the outbox and throw it away, with Undo ([`Self::UndoDiscard`]).
     DeleteUnsent {
         /// The message.
+        draft: DraftId,
+    },
+    /// Throw a draft away from the list, with Undo ([`Self::UndoDiscard`]). Answered with
+    /// [`WritingEvent::DraftDiscarded`] or [`WritingEvent::DraftNotDiscarded`]. For one that is open this is
+    /// [`Self::Discard`] of its window, and [`WritingEvent::Closed`] answers it.
+    DiscardDraft {
+        /// The draft.
         draft: DraftId,
     },
 
@@ -316,7 +333,7 @@ pub enum WritingCommand {
         html: String,
     },
     /// Put a picture into it, where the cursor is; answered with
-    /// [`WritingEvent::SignaturePicture`] when it is one.
+    /// [`WritingEvent::SignaturePicture`], or [`WritingEvent::SignaturePictureRefused`] when it is none.
     AttachSignaturePicture {
         /// Which.
         signature: SignatureId,
@@ -376,6 +393,7 @@ impl WritingCommand {
             Self::WasSent { .. } => "WasSent",
             Self::SendWithoutFiles { .. } => "SendWithoutFiles",
             Self::DeleteUnsent { .. } => "DeleteUnsent",
+            Self::DiscardDraft { .. } => "DiscardDraft",
             Self::QuerySignatures => "QuerySignatures",
             Self::AddSignature { .. } => "AddSignature",
             Self::RenameSignature { .. } => "RenameSignature",
@@ -482,6 +500,18 @@ pub enum WritingEvent {
         /// What became of it.
         how: Closed,
     },
+    /// A draft was thrown away from the list; [`WritingCommand::UndoDiscard`] brings it back for a while.
+    DraftDiscarded {
+        /// The draft.
+        draft: DraftId,
+    },
+    /// It could not be: it waits in the outbox, is gone already, or could not be written down.
+    DraftNotDiscarded {
+        /// The draft.
+        draft: DraftId,
+        /// Why.
+        problem: Problem,
+    },
     /// Answers [`WritingCommand::Suggest`]: at most six, the best first.
     Suggestions {
         /// The mail.
@@ -518,6 +548,71 @@ pub enum WritingEvent {
     },
     /// The signatures could not be read or written.
     SignaturesFailed(Problem),
+    /// A picture for a signature is none that can be shown.
+    SignaturePictureRefused {
+        /// The signature.
+        signature: SignatureId,
+    },
+    /// What became of a command about a message of the outbox or a draft that is in no window: it is written
+    /// down, or it could not be done and all is as before. What follows of it, as that it is sent, is said by
+    /// [`Self::Outbox`] and [`Self::Notice`]. When it was too late, [`Notice::TooLate`] is the answer instead,
+    /// and [`Notice::Failed`] when the files of a message that waits could not be left out.
+    Answered {
+        /// The message or draft.
+        draft: DraftId,
+        /// What was asked for.
+        to: OutboxTask,
+        /// Whether it is so.
+        result: Result<(), Problem>,
+    },
+    /// Something in a mail that is open could not be done; it is as before.
+    NotDone {
+        /// The mail.
+        compose: ComposeId,
+        /// What.
+        task: MailTask,
+        /// Why.
+        problem: Problem,
+    },
+}
+
+/// The commands that [`WritingEvent::Answered`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OutboxTask {
+    /// [`WritingCommand::UndoDiscard`] without an opening.
+    UndoDiscard,
+    /// [`WritingCommand::DeleteUnsent`].
+    DeleteUnsent,
+    /// [`WritingCommand::WasSent`].
+    WasSent,
+    /// [`WritingCommand::SendAgain`].
+    SendAgain,
+    /// [`WritingCommand::SendWithoutFiles`].
+    SendWithoutFiles,
+    /// [`WritingCommand::Look`].
+    Look,
+    /// [`WritingCommand::QueryOutboxText`], only when it failed: [`WritingEvent::OutboxText`] is the text.
+    Text,
+    /// [`WritingCommand::DropOtherVersion`], only when it is done: [`Notice::OtherNotDeleted`],
+    /// [`Notice::ChangedElsewhere`] and [`Notice::OtherKept`] say that it is not.
+    DropOtherVersion,
+}
+
+/// What [`WritingEvent::NotDone`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MailTask {
+    /// [`WritingCommand::SetAccount`]: it is still from the account it was from.
+    SetAccount,
+    /// [`WritingCommand::AttachPicture`]: this computer had no room for it.
+    AttachPicture,
+    /// [`WritingCommand::PictureAsFile`].
+    PictureAsFile,
+    /// [`WritingCommand::RemoveFile`]: the file is still in the mail.
+    RemoveFile,
+    /// [`WritingCommand::TryFileAgain`].
+    TryFileAgain,
 }
 
 impl WritingEvent {
@@ -538,6 +633,8 @@ impl WritingEvent {
             Self::Asked { .. } => "Writing.Asked",
             Self::CannotKeep { .. } => "Writing.CannotKeep",
             Self::Closed { .. } => "Writing.Closed",
+            Self::DraftDiscarded { .. } => "Writing.DraftDiscarded",
+            Self::DraftNotDiscarded { .. } => "Writing.DraftNotDiscarded",
             Self::Suggestions { .. } => "Writing.Suggestions",
             Self::Outbox(_) => "Writing.Outbox",
             Self::OutboxText { .. } => "Writing.OutboxText",
@@ -545,6 +642,9 @@ impl WritingEvent {
             Self::Signatures(_) => "Writing.Signatures",
             Self::SignaturePicture { .. } => "Writing.SignaturePicture",
             Self::SignaturesFailed(_) => "Writing.SignaturesFailed",
+            Self::SignaturePictureRefused { .. } => "Writing.SignaturePictureRefused",
+            Self::Answered { .. } => "Writing.Answered",
+            Self::NotDone { .. } => "Writing.NotDone",
         }
     }
 }
@@ -570,6 +670,13 @@ impl fmt::Debug for WritingEvent {
                 .field("compose", compose)
                 .field("blocker", blocker)
                 .finish(),
+            Self::Answered { draft, to, result } => {
+                let result = result.as_ref().map_err(|problem| problem.reason);
+                write!(f, "Answered({draft}, {to:?}, {result:?})")
+            }
+            Self::NotDone { task, problem, .. } => {
+                write!(f, "NotDone({task:?}, {:?})", problem.reason)
+            }
             other => write!(f, "{}(..)", other.kind()),
         }
     }
@@ -855,6 +962,18 @@ pub struct OutboxMessage {
     pub state: OutboxState,
 }
 
+impl OutboxState {
+    /// The files that "Send without the files" leaves out here; none when that is all of them: while they go
+    /// up, or when it failed for something else.
+    #[must_use]
+    pub fn named_files(&self) -> &[SafeFileName] {
+        match self {
+            Self::Failed { files, .. } => files,
+            _ => &[],
+        }
+    }
+}
+
 impl OutboxMessage {
     /// Whether it needs the user.
     #[must_use]
@@ -914,7 +1033,8 @@ pub enum OutboxState {
         /// Why. [`FailureReason::SentElsewhere`] and [`FailureReason::DeletedElsewhere`] are states of
         /// their own below.
         reason: FailureReason,
-        /// The files that could not be uploaded: [`WritingCommand::SendWithoutFiles`].
+        /// The files that are not with Microsoft, or that the user did not want to go along any more: what
+        /// [`WritingCommand::SendWithoutFiles`] leaves out.
         files: Vec<SafeFileName>,
     },
     /// It was sent from another device before this one came to it, perhaps with another text. Needs the
@@ -957,6 +1077,14 @@ pub enum Notice {
         /// The message.
         draft: DraftId,
     },
+    /// It was sent, and another device changed it in the moment before: what the recipients get is not all of
+    /// what was written here, or more. Sent Items has it. Comes after [`Notice::Sent`].
+    SentChanged {
+        /// The message.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+    },
     /// It was not sent.
     Failed {
         /// The message.
@@ -990,7 +1118,7 @@ pub enum Notice {
         /// Its subject.
         subject: String,
     },
-    /// It could not be taken back: it is on its way.
+    /// It could not be taken back, or be sent without its files: it is on its way.
     TooLate {
         /// The message.
         draft: DraftId,
@@ -1008,13 +1136,27 @@ pub enum Notice {
         /// When it was changed there.
         changed_at: Option<Timestamp>,
     },
-    /// A draft that was thrown away here had been changed on another device meanwhile. That version was not
-    /// deleted: it is in Drafts.
+    /// A draft that was thrown away here or from the outbox, left behind by moving it to another account, or the
+    /// other version of one, had been changed or sent on another device meanwhile. That version was not deleted:
+    /// it is in Drafts, or in Sent Items.
     OtherKept {
         /// The draft that is gone.
         draft: DraftId,
         /// Its subject.
         subject: String,
+        /// It was sent.
+        was_sent: bool,
+        /// When it was changed there.
+        changed_at: Option<Timestamp>,
+    },
+    /// This computer had no room for a mail, so it was saved with Microsoft alone. Another device changed or sent
+    /// that copy meanwhile: it stays as it is, in Drafts or in Sent Items, and what is written here is saved
+    /// beside it, unless it was thrown away. There is no draft of this computer to name.
+    CopyKept {
+        /// Its subject.
+        subject: String,
+        /// It was sent.
+        was_sent: bool,
         /// When it was changed there.
         changed_at: Option<Timestamp>,
     },
@@ -1034,6 +1176,7 @@ impl fmt::Debug for Notice {
             Self::WaitsForFiles { draft, .. } => write!(f, "WaitsForFiles({draft})"),
             Self::WaitsForConnection { draft } => write!(f, "WaitsForConnection({draft})"),
             Self::Sent { draft } => write!(f, "Sent({draft})"),
+            Self::SentChanged { draft, .. } => write!(f, "SentChanged({draft})"),
             Self::Failed { draft, reason, .. } => write!(f, "Failed({draft}, {reason:?})"),
             Self::Unsure { draft, .. } => write!(f, "Unsure({draft})"),
             Self::AlreadySent { draft, .. } => write!(f, "AlreadySent({draft})"),
@@ -1041,6 +1184,7 @@ impl fmt::Debug for Notice {
             Self::TooLate { draft } => write!(f, "TooLate({draft})"),
             Self::ChangedElsewhere { draft, .. } => write!(f, "ChangedElsewhere({draft})"),
             Self::OtherKept { draft, .. } => write!(f, "OtherKept({draft})"),
+            Self::CopyKept { was_sent, .. } => write!(f, "CopyKept(was_sent: {was_sent})"),
             Self::OtherNotDeleted { draft, .. } => write!(f, "OtherNotDeleted({draft})"),
         }
     }

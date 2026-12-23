@@ -1,0 +1,119 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(event)",
+  "@odata.nextLink": "{{base}}/me/calendarView/delta?$skiptoken=FAKEskip1",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.event",
+      "@odata.etag": "W/\"FAKEkey0106==\"",
+      "seriesMasterId": "AAkALgAAFAKEseries0100AAA=",
+      "type": "occurrence",
+      "id": "AAkALgAAFAKEevent0106AAA=",
+      "start": {
+        "dateTime": "2026-12-09T08:30:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-12-09T08:45:00.0000000",
+        "timeZone": "UTC"
+      }
+    },
+    {
+      "@odata.type": "#microsoft.graph.event",
+      "@odata.etag": "W/\"FAKEkey0101==\"",
+      "id": "AAkALgAAFAKEevent0101AAA=",
+      "changeKey": "FAKEkey0101==",
+      "categories": [],
+      "transactionId": null,
+      "originalStartTimeZone": "W. Europe Standard Time",
+      "originalEndTimeZone": "W. Europe Standard Time",
+      "iCalUId": "040000008200E00074C5B7101A82E008FAKE0101",
+      "reminderMinutesBeforeStart": 15,
+      "isReminderOn": true,
+      "hasAttachments": false,
+      "subject": "Design review",
+      "bodyPreview": "Please bring the drawings.\r\n________________________________\r\nJoin the meeting",
+      "importance": "normal",
+      "sensitivity": "normal",
+      "isAllDay": false,
+      "isCancelled": false,
+      "isOrganizer": true,
+      "responseRequested": true,
+      "seriesMasterId": null,
+      "showAs": "busy",
+      "type": "singleInstance",
+      "webLink": "https://outlook.office365.com/owa/?itemid=FAKE",
+      "onlineMeetingUrl": null,
+      "isOnlineMeeting": true,
+      "onlineMeetingProvider": "teamsForBusiness",
+      "allowNewTimeProposals": true,
+      "isDraft": false,
+      "hideAttendees": false,
+      "recurrence": null,
+      "responseStatus": {
+        "response": "organizer",
+        "time": "0001-01-01T00:00:00Z"
+      },
+      "start": {
+        "dateTime": "2026-12-15T12:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-12-15T13:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "location": {
+        "displayName": "Room 4",
+        "locationType": "conferenceRoom",
+        "uniqueId": "room4@example.com",
+        "uniqueIdType": "directory",
+        "locationEmailAddress": "room4@example.com"
+      },
+      "locations": [
+        {
+          "displayName": "Room 4",
+          "locationType": "conferenceRoom",
+          "uniqueId": "room4@example.com",
+          "uniqueIdType": "directory",
+          "locationEmailAddress": "room4@example.com"
+        }
+      ],
+      "attendees": [
+        {
+          "type": "required",
+          "status": {
+            "response": "accepted",
+            "time": "2026-12-14T09:12:00Z"
+          },
+          "emailAddress": {
+            "name": "Jonas Weber",
+            "address": "jonas@example.com"
+          }
+        },
+        {
+          "type": "optional",
+          "status": {
+            "response": "none",
+            "time": "0001-01-01T00:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Lena Fuchs",
+            "address": "lena@example.com"
+          }
+        }
+      ],
+      "organizer": {
+        "emailAddress": {
+          "name": "Test User",
+          "address": "user@example.com"
+        }
+      },
+      "onlineMeeting": {
+        "joinUrl": "https://teams.example.com/l/meetup-join/FAKE3"
+      },
+      "body": {
+        "contentType": "html",
+        "content": "<html><body><div>Please bring the drawings.</div><div class=\"me-email-text\"><span>________________________________</span><a href=\"https://teams.example.com/l/meetup-join/FAKE3\">Join the meeting</a></div></body></html>"
+      }
+    }
+  ]
+}

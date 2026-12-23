@@ -33,6 +33,7 @@ ListModel {
     })
 
     signal revealRequested(int row)
+    signal menuReady(int row)
     signal announcement(string text)
 
     function record(call: string) {
@@ -60,6 +61,26 @@ ListModel {
         for (let at = 0; at < count; ++at)
             setProperty(at, "selected", at === row)
         currentRow = row
+    }
+    function clickRow(row: int) {
+        selectRow(row)
+        openDraft(row)
+    }
+    function openDraft(row: int): bool {
+        const draft = row >= 0 && row < count && get(row).hereText.length > 0
+        if (draft)
+            record("openDraft " + row)
+        return draft
+    }
+    // A message that only the server has comes later: `menuReady` is the test's then.
+    property bool fetching: false
+    function openMenu(row: int) {
+        record("openMenu " + row)
+        if (row < 0 || row >= count || get(row).kind === "person")
+            return
+        selectRow(row)
+        if (!fetching)
+            menuReady(row)
     }
     function showRows(first: int, last: int) {
         record("showRows " + first + " " + last)
@@ -123,7 +144,7 @@ ListModel {
         const row = Object.assign({ kind: "message", loaded: true, heading: "", sender: "", initials: "", address: "",
                                     action: "", when: "", subject: "", preview: "", unread: false, selected: false,
                                     draft: false, conversationCount: 1, importance: false, invitation: false,
-                                    attachments: false, flagged: false }, changes)
+                                    attachments: false, flagged: false, hereText: "" }, changes)
         for (const key of ["sender", "address", "subject", "preview"])
             row[key + "Marks"] = row[key + "Marks"] ?? marksOf(key, row[key])
         row.spokenName = row.kind === "person" ? row.sender + ", " + row.address

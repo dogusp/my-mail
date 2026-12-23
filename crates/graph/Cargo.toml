@@ -22,6 +22,10 @@ httpdate.workspace = true
 # Only to tell a connection that broke in the middle of an answer from an answer that cannot be
 # decoded, in reqwest's error chain (`hyper::Error`); the hyper reqwest already uses.
 hyper.workspace = true
+# Time zones of the calendar: what a clock shows where, over daylight saving time. The zones of the
+# system; `tzdb-bundle-platform` brings them along on Windows, which has no such database, and adds
+# nothing elsewhere.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "tzdb-bundle-platform"] }
 # Access tokens and the session that keeps them fresh (the 401 contract).
 my-mail-auth.workspace = true
 # Timestamps, and the test for invisible characters in text that reaches the interface.

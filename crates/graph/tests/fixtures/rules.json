@@ -1,0 +1,107 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('FAKE')/mailFolders('inbox')/messageRules",
+  "value": [
+    {
+      "id": "AQAAFAKErule3=",
+      "displayName": "Priya’s files",
+      "sequence": 3,
+      "isEnabled": true,
+      "hasError": false,
+      "isReadOnly": false,
+      "conditions": {
+        "hasAttachments": true,
+        "fromAddresses": [
+          {
+            "emailAddress": {
+              "name": "Priya Raman",
+              "address": "priya.raman@example.com"
+            }
+          }
+        ]
+      },
+      "actions": {
+        "markImportance": "high",
+        "assignCategories": [
+          "Planning"
+        ]
+      },
+      "exceptions": {
+        "sentToOrCcMe": true
+      }
+    },
+    {
+      "id": "AQAAFAKErule1=",
+      "displayName": "Travel",
+      "sequence": 1,
+      "isEnabled": true,
+      "hasError": false,
+      "isReadOnly": false,
+      "conditions": {
+        "fromAddresses": [
+          {
+            "emailAddress": {
+              "name": "Green Line Travel",
+              "address": "mail@example.org"
+            }
+          }
+        ]
+      },
+      "actions": {
+        "moveToFolder": "AAMkAGFAKEtravel00AAA=",
+        "stopProcessingRules": true
+      }
+    },
+    {
+      "id": "AQAAFAKErule2=",
+      "displayName": "Build reports",
+      "sequence": 2,
+      "isEnabled": true,
+      "hasError": false,
+      "isReadOnly": false,
+      "conditions": {
+        "subjectContains": [
+          "NIGHTLY BUILD"
+        ]
+      },
+      "actions": {
+        "moveToFolder": "AAMkAGFAKEreports00AAA=",
+        "markAsRead": true
+      }
+    },
+    {
+      "id": "AQAAFAKErule4=",
+      "displayName": "Copy to the assistant",
+      "sequence": 4,
+      "isEnabled": true,
+      "hasError": false,
+      "isReadOnly": false,
+      "conditions": {},
+      "actions": {
+        "forwardTo": [
+          {
+            "emailAddress": {
+              "name": "Sam Lee",
+              "address": "sam.lee@example.org"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "AQAAFAKErule5=",
+      "displayName": "Old newsletter",
+      "sequence": 5,
+      "isEnabled": true,
+      "hasError": true,
+      "isReadOnly": false,
+      "conditions": {
+        "senderContains": [
+          "NEWS@EXAMPLE.NET"
+        ]
+      },
+      "actions": {
+        "moveToFolder": "AAMkAGFAKEgone00AAA="
+      }
+    }
+  ]
+}

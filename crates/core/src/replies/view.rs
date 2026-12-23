@@ -168,6 +168,9 @@ pub struct RepliesPage {
     pub saving: bool,
     /// Why the last save failed.
     pub problem: Option<Problem>,
+    /// Nobody knows yet whether the last change reached Microsoft: no answer came, and they were not
+    /// read since. `on` is what was true before it.
+    pub in_doubt: bool,
     /// Why nothing was sent.
     pub mistake: Option<RepliesMistake>,
     /// A personal account: one text for all.
@@ -304,6 +307,14 @@ pub enum RepliesEvent {
         /// Why.
         problem: Problem,
     },
+    /// Nobody knows whether they were turned off, or on again by Undo: no answer came, and they cannot be
+    /// read now either. What became of it follows as one of the three above, or with [`Self::On`].
+    Unsure {
+        /// The account.
+        account: AccountId,
+        /// They were to be turned off; else on again.
+        off: bool,
+    },
     /// The zones for what was typed, at most 20.
     Zones(Vec<Zone>),
     /// Outlook on the web could not be opened.
@@ -323,6 +334,7 @@ impl RepliesEvent {
             Self::TurnedOff { .. } => "Replies.TurnedOff",
             Self::TurnOffFailed { .. } => "Replies.TurnOffFailed",
             Self::UndoFailed { .. } => "Replies.UndoFailed",
+            Self::Unsure { .. } => "Replies.Unsure",
             Self::Zones(_) => "Replies.Zones",
             Self::LinkFailed { .. } => "Replies.LinkFailed",
         }

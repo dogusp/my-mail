@@ -1,0 +1,40 @@
+# Fuzz target for my-mail-seal-helper (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the nightly
+# toolchain, everything else in the workspace builds on stable. Sequoia needs libclang to build.
+#
+#   cargo +nightly fuzz run pgp_inside -- -max_total_time=120 -max_len=2000
+#
+# (run from crates/seal-helper; see the `testing` skill)
+
+[package]
+name = "my-mail-seal-helper-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-seal = { path = "../../seal" }
+my-mail-seal-helper = { path = "..", features = ["fuzzing"] }
+sequoia-openpgp = { version = "2.6.0", default-features = false, features = ["compression", "crypto-openssl"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "pgp_inside"
+path = "fuzz_targets/pgp_inside.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "own_key"
+path = "fuzz_targets/own_key.rs"
+test = false
+doc = false
+bench = false

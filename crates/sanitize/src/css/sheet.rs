@@ -11,15 +11,16 @@ use cssparser::{
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
 };
 
-use super::frame::Drawn;
+use super::plain::Place;
 use super::selector::{Selector, selectors};
+use super::sight::{Rules, Said};
 use super::tables::{MEDIA_FEATURES, MEDIA_WORDS, has};
 use super::value::{Display, Size, declarations};
 use super::write::{write_ident, write_number};
 use super::{Context, count_remote, nested, refused};
 use crate::dom::attribute;
 use crate::found::Found;
-use crate::names::{BODY_ELEMENT, grows};
+use crate::names::BODY_ELEMENT;
 use crate::policy::Policy;
 use crate::urls::is_remote;
 use html5ever::Attribute;
@@ -39,6 +40,10 @@ pub(crate) struct StyleSheets {
     /// How many sheets were read.
     pub(crate) count: usize,
     pub(crate) known: Known,
+    /// The rules are written as a plain message has them.
+    plain: bool,
+    /// One of them is not on the list of a plain message.
+    pub(crate) beyond_plain: bool,
 }
 
 /// What the rules say about sizes, as far as it can be told without working out which rules apply
@@ -49,15 +54,26 @@ pub(crate) struct Known {
     /// Whether a rule shows something (`display` other than `none`), so what is hidden may be a
     /// part of the message for another width.
     reveals: bool,
-    /// Whether rules that are not among `sizes` give widths.
-    pub(crate) widths_elsewhere: bool,
+    /// What they say of what is seen, when that is wanted.
+    pub(crate) sight: Option<Rules>,
+}
+
+impl Known {
+    /// For the text for a screen reader.
+    pub(crate) fn for_reading() -> Self {
+        Self {
+            sight: Some(Rules::default()),
+            ..Self::default()
+        }
+    }
 }
 
 impl StyleSheets {
     /// No sheets yet, with what an earlier look at all of them told.
-    pub(crate) fn with(known: Known) -> Self {
+    pub(crate) fn with(known: Known, plain: bool) -> Self {
         Self {
             known,
+            plain,
             ..Self::default()
         }
     }
@@ -123,10 +139,14 @@ impl StyleSheets {
             too_large: false,
             known: &mut self.known,
             nesting: usize::from(condition.is_some()),
+            applies: condition.as_deref().is_none_or(is_always),
             scoped: false,
+            plain: self.plain,
+            beyond_plain: false,
         };
         StyleSheetParser::new(&mut Parser::new(css_read), &mut reader).for_each(drop);
         self.too_large |= reader.too_large;
+        self.beyond_plain |= reader.beyond_plain;
         let mut rules = reader.out;
         if let Some(condition) = condition
             && !rules.is_empty()
@@ -157,7 +177,10 @@ pub(crate) fn scoped(css: &str, policy: &Policy) -> String {
         too_large: false,
         known: &mut Known::default(),
         nesting: 0,
+        applies: true,
         scoped: true,
+        plain: false,
+        beyond_plain: false,
     };
     StyleSheetParser::new(&mut Parser::new(css), &mut reader).for_each(drop);
     reader.out
@@ -245,6 +268,7 @@ fn media_feature(input: &mut Parser<'_>, out: &mut String) -> Option<()> {
 }
 
 /// Reads the rules of a sheet or of an `@media` block.
+#[allow(clippy::struct_excessive_bools)] // Independent facts, not a state.
 struct Sheet<'a, 'c> {
     context: &'a mut Context<'c>,
     out: String,
@@ -254,8 +278,13 @@ struct Sheet<'a, 'c> {
     known: &'a mut Known,
     /// How many `@media` the rules stand in.
     nesting: usize,
+    /// Whether the rules count whatever the page is like.
+    applies: bool,
     /// Whether the selectors match in the message only, see [`scoped`].
     scoped: bool,
+    /// See [`StyleSheets`].
+    plain: bool,
+    beyond_plain: bool,
 }
 
 impl Sheet<'_, '_> {
@@ -323,10 +352,14 @@ impl<'i> AtRuleParser<'i> for Sheet<'_, '_> {
             too_large: self.too_large,
             known: self.known,
             nesting: self.nesting + 1,
+            applies: self.applies && is_always(&condition),
             scoped: self.scoped,
+            plain: self.plain,
+            beyond_plain: false,
         };
         RuleBodyParser::new(input, &mut inner).for_each(drop);
         self.too_large |= inner.too_large;
+        self.beyond_plain |= inner.beyond_plain;
         let rules = mem::take(&mut inner.out);
         if !rules.is_empty() {
             // Writing into a `String` cannot fail.
@@ -359,25 +392,37 @@ impl<'i> QualifiedRuleParser<'i> for Sheet<'_, '_> {
         let style = declarations(input, self.context.found, interactive);
         let size = style.size;
         self.known.reveals |= size.display.is_some_and(|display| display != Display::Gone);
-        self.known.widths_elsewhere |= (size.width.is_some() || size.maybe_wider)
-            && (self.nesting > 0 || selectors.iter().any(|selector| !selector.simple));
-        // Nobody works out here how many elements the rule is for, or where they stand.
-        self.context.found.boxes |= style.frame().drawn() != Drawn::Nothing;
-        self.context.found.side_by_side |= style.puts_side_by_side();
-        let flow = style.flow();
-        self.context.found.dense |= flow.dense;
-        self.context.found.boxes |= flow.overlays
-            || (flow.fixed_height
-                && !selectors
-                    .iter()
-                    .all(|one| is_for_a_growing_element(&one.css)));
         if self.nesting == 0 {
             for selector in selectors.iter().filter(|selector| selector.simple) {
                 let known = self.known.sizes.entry(selector.css.clone()).or_default();
                 *known = known.overridden_by(size);
             }
         }
-        let declarations = style.write(self.context, size.is_pixel());
+        if self.applies
+            && let Some(rules) = &mut self.known.sight
+        {
+            let said = Said::of(&style);
+            for path in selectors
+                .iter()
+                .filter_map(|selector| selector.path.clone())
+            {
+                rules.add(path, &said);
+            }
+        }
+        let declarations = if self.plain {
+            let place = Place {
+                in_sheet: true,
+                link: selectors.iter().all(|one| is_for_links(&one.css)),
+                ..Place::default()
+            };
+            let Some(plain) = style.plain(place) else {
+                self.beyond_plain = true;
+                return Err(refused());
+            };
+            plain.css
+        } else {
+            style.write(self.context, size.is_pixel())
+        };
         if !declarations.is_empty() {
             let mut list = Vec::with_capacity(selectors.len());
             for Selector { css, .. } in selectors {
@@ -393,13 +438,17 @@ impl<'i> QualifiedRuleParser<'i> for Sheet<'_, '_> {
     }
 }
 
-/// Whether a selector is only for elements whose content does not leave them whatever their height
-/// ([`grows`]).
-fn is_for_a_growing_element(selector: &str) -> bool {
-    let last = selector.rsplit([' ', '>', '+', '~']).next().unwrap_or("");
-    let name = last.split(['.', '#', ':']).next().unwrap_or("");
-    // What is in brackets could look like the end of a selector.
-    !selector.contains(['(', '[']) && grows(name)
+/// Whether a media query matches every page.
+fn is_always(condition: &str) -> bool {
+    condition == "all"
+}
+
+/// Whether a selector is one of those that Word gives the colours of links.
+fn is_for_links(selector: &str) -> bool {
+    matches!(
+        selector,
+        "a" | "a:link" | "a:visited" | "span.MsoHyperlink" | "span.MsoHyperlinkFollowed"
+    )
 }
 
 impl DeclarationParser<'_> for Sheet<'_, '_> {

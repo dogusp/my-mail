@@ -157,8 +157,11 @@ fn every_action_goes_to_the_chosen_message_and_only_while_it_is_offered() {
     let files = bench.message(1, OutboxState::Files { sent: 1, total: 4 });
     bench.show(vec![files]);
     bench.view.act("without-file");
-    let without = Effect::Send(WritingCommand::SendWithoutFiles { draft: one });
-    assert_eq!(bench.view.take_effects(), [without]);
+    let without = Effect::Send(WritingCommand::SendWithoutFiles {
+        draft: one,
+        files: Vec::new(),
+    });
+    assert_eq!(bench.view.take_effects(), [without], "all of them");
 }
 
 #[test]

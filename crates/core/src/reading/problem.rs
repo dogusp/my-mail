@@ -42,6 +42,22 @@ impl Problem {
         }
     }
 
+    /// Another time was proposed where none is taken.
+    pub(crate) fn no_proposals() -> Self {
+        Self {
+            reason: ProblemReason::NoProposals,
+            details: String::new(),
+        }
+    }
+
+    /// The time that was proposed came before it could be sent.
+    pub(crate) fn proposal_passed() -> Self {
+        Self {
+            reason: ProblemReason::ProposalPassed,
+            details: String::new(),
+        }
+    }
+
     /// The account is not shown, so nothing is asked for it.
     pub(crate) fn no_account() -> Self {
         Self {

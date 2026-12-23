@@ -1,0 +1,61 @@
+# Fuzz targets for everything my-mail-imap reads from a server: its answers, whole and in portions,
+# the structure of a mail, and names of folders (cargo-fuzz, libFuzzer). Not a workspace member:
+# fuzzing needs the nightly toolchain, everything else in the workspace builds on stable.
+#
+#   sh fuzz/seed.sh
+#   cargo +nightly fuzz run response -- -max_total_time=120 -dict=fuzz/imap.dict
+#
+# (run from crates/imap; see the `testing` skill). `seed.sh` writes a few answers to begin with.
+
+[package]
+name = "my-mail-imap-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-imap = { path = "..", features = ["fuzzing"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "response"
+path = "fuzz_targets/response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bodystructure"
+path = "fuzz_targets/bodystructure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mutf7"
+path = "fuzz_targets/mutf7.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "list_name"
+path = "fuzz_targets/list_name.rs"
+test = false
+doc = false
+bench = false

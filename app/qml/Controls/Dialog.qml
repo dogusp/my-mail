@@ -72,7 +72,18 @@ T.Dialog {
         returnFocusTo = window ? window.activeFocusItem : null
         closedFromKeyboard = true
     }
+    // As soon as the dialog has the focus itself, not at the end of the fade: a key pressed meanwhile would
+    // be lost, or the focus taken back from where it had moved it.
+    onActiveFocusChanged: {
+        if (activeFocus && !opened && !keeper.leaving)
+            takeFocus()
+    }
     onOpened: {
+        if (!keeper.isInside())
+            takeFocus()
+    }
+
+    function takeFocus() {
         if (initialFocusItem)
             initialFocusItem.forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }

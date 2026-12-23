@@ -1,5 +1,5 @@
 use my_mail_core::writing::{
-    AccountSignatures, FailureReason, FileFault, FileProgress, SignatureRow,
+    AccountSignatures, FailureReason, FileFault, FileProgress, MailTask, SignatureRow,
 };
 use my_mail_core::{AccountKind, AccountSummary, Picture, SafeFileName};
 
@@ -809,18 +809,29 @@ fn closing_says_what_became_of_the_mail_and_can_be_undone() {
         told.offer,
         Some(("Undo", Offered::Write(WritingCommand::UndoDiscard { .. })))
     ));
-    for how in [
-        Closed::Nothing,
-        Closed::Lost,
-        Closed::Kept {
-            draft: None,
-            online: true,
-        },
-    ] {
+    for how in [Closed::Nothing, Closed::Lost, Closed::NoAccount] {
         let id = bench.new_mail();
         bench.closed(id, how);
         assert_eq!(bench.desk.take_effects(), []);
     }
+    // Where nothing can be opened or brought back, what became of it is said all the same.
+    let id = bench.new_mail();
+    let how = Closed::Kept {
+        draft: None,
+        online: true,
+    };
+    bench.closed(id, how);
+    let told = bench.told();
+    assert_eq!(
+        (told.text.as_str(), told.offer),
+        ("Draft kept in Drafts", None)
+    );
+    let id = bench.new_mail();
+    bench.desk.discard(id);
+    bench.sent();
+    bench.closed(id, Closed::Lost);
+    let told = bench.told();
+    assert_eq!((told.text.as_str(), told.offer), ("Draft discarded", None));
 }
 
 #[test]
@@ -1038,12 +1049,8 @@ fn trouble_with_a_message_is_said_with_what_can_be_done() {
     };
     assert_eq!(effects[1], Effect::SendingOver(draft(5)));
     bench.hear(WritingEvent::Notice(Notice::TooLate { draft: draft(5) }));
-    bench.told();
-    bench.hear(WritingEvent::NotOpened {
-        compose,
-        problem: problem(ProblemReason::NotFound),
-    });
-    assert_eq!(bench.desk.take_effects(), []);
+    assert_eq!(bench.told().text, "Too late: the message is on its way.");
+    assert!(!bench.desk.coming.contains_key(&compose));
 }
 
 #[test]
@@ -1055,20 +1062,310 @@ fn a_link_that_opens_nothing_is_said() {
     assert!(told.error);
 }
 
+fn answered(id: i64, to: OutboxTask, result: Result<(), ProblemReason>) -> WritingEvent {
+    WritingEvent::Answered {
+        draft: draft(id),
+        to,
+        result: result.map_err(problem),
+    }
+}
+
+/// Deletes a message of the outbox, which works.
+fn deletes(bench: &mut Bench, id: i64) -> Told {
+    bench.desk.delete_unsent(draft(id));
+    bench.desk.take_effects();
+    bench.hear(answered(id, OutboxTask::DeleteUnsent, Ok(())));
+    bench.told()
+}
+
 #[test]
-fn a_deleted_message_can_come_back_to_the_outbox() {
+fn a_message_is_said_to_be_deleted_when_it_is() {
     let mut bench = Bench::new();
     bench.desk.delete_unsent(draft(5));
-    let effects = bench.desk.take_effects();
-    let Some(Effect::Tell(told)) = effects.last() else {
-        panic!("a toast");
-    };
-    assert_eq!(told.text, "Message deleted");
+    let wanted = WritingCommand::DeleteUnsent { draft: draft(5) };
+    assert_eq!(
+        bench.desk.take_effects(),
+        [command(wanted), Effect::SendingOver(draft(5))],
+        "nobody knows yet"
+    );
+    bench.hear(answered(5, OutboxTask::DeleteUnsent, Ok(())));
+    let told = bench.told();
+    assert_eq!((told.text.as_str(), told.undo), ("Message deleted", true));
     let undo = WritingCommand::UndoDiscard {
         draft: draft(5),
         compose: None,
     };
     assert_eq!(told.offer, Some(("Undo", Offered::Write(undo))));
+    // The outbox shows what else was done.
+    for to in [
+        OutboxTask::UndoDiscard,
+        OutboxTask::SendAgain,
+        OutboxTask::WasSent,
+    ] {
+        bench.hear(answered(5, to, Ok(())));
+        assert_eq!(bench.desk.take_effects(), []);
+    }
+}
+
+#[test]
+fn a_message_that_was_not_deleted_is_not_said_to_be() {
+    let mut bench = Bench::new();
+    bench.desk.delete_unsent(draft(5));
+    bench.desk.take_effects();
+    let failed = Err(ProblemReason::Storage);
+    bench.hear(answered(5, OutboxTask::DeleteUnsent, failed));
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "Couldn't delete the message: the disk may be full. It is still in the Outbox."
+    );
+    assert!(told.error && told.offer.is_none());
+}
+
+#[test]
+fn what_undo_did_not_bring_back_is_named() {
+    let mut bench = Bench::new();
+    let gone = || answered(5, OutboxTask::UndoDiscard, Err(ProblemReason::NotFound));
+    bench.hear(gone());
+    let text = "Couldn't bring back the draft. It stays discarded.";
+    assert_eq!(bench.told().text, text);
+    deletes(&mut bench, 5);
+    bench.hear(gone());
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "Couldn't bring back the message. It stays deleted."
+    );
+    assert!(told.error);
+}
+
+#[test]
+fn a_deleted_message_that_was_sent_is_said_to_be() {
+    let mut bench = Bench::new();
+    let sent = |id| WritingEvent::Notice(Notice::Sent { draft: draft(id) });
+    deletes(&mut bench, 5);
+    bench.hear(sent(5));
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "The message you deleted had been sent already. It is in Sent Items."
+    );
+    // It takes the place of whatever is shown, and with it of an Undo that brings nothing back.
+    assert!(!told.ends && !told.undo && told.offer.is_none());
+    // One that was brought back is sent as any other.
+    deletes(&mut bench, 6);
+    bench.hear(answered(6, OutboxTask::UndoDiscard, Ok(())));
+    bench.hear(sent(6));
+    let told = bench.told();
+    assert_eq!((told.text.as_str(), told.ends), ("Sent", true));
+}
+
+#[test]
+fn too_late_ends_only_the_opening_of_that_message() {
+    let mut bench = Bench::new();
+    let not_opened = |compose| WritingEvent::NotOpened {
+        compose,
+        problem: problem(ProblemReason::NotFound),
+    };
+    let too_late = |id| WritingEvent::Notice(Notice::TooLate { draft: draft(id) });
+    let said = "Couldn't open the message. It isn't in the mailbox any more.";
+    // It answers a deletion here; no window waits for it.
+    bench.desk.delete_unsent(draft(5));
+    bench.desk.take_effects();
+    bench.hear(too_late(5));
+    let told = bench.told();
+    assert_eq!(told.text, "Too late: the message is on its way.");
+    bench.desk.take_back(draft(6));
+    let taken = bench.desk.last;
+    bench.desk.take_effects();
+    bench.hear(too_late(7));
+    bench.told();
+    bench.hear(not_opened(ComposeId(taken)));
+    assert_eq!(bench.told().text, said);
+}
+
+#[test]
+fn what_was_not_done_in_a_mail_is_said_over_its_text() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.take_effects();
+    let not_done = |compose| WritingEvent::NotDone {
+        compose,
+        task: MailTask::RemoveFile,
+        problem: problem(ProblemReason::Storage),
+    };
+    let text = "Couldn't remove the file: the disk may be full. It is still attached.";
+    bench.hear(not_done(id));
+    // The mail's state, which follows, leaves it.
+    bench.hear(WritingEvent::State(Box::new(
+        bench.state(id, DraftKind::New),
+    )));
+    let face = bench.face(id);
+    assert_eq!((face.ask_kind, face.ask_text.as_str()), ("stopped", text));
+    assert_eq!(bench.desk.take_effects(), []);
+    // It has closed since.
+    bench.hear(not_done(ComposeId(99)));
+    let told = bench.told();
+    assert!(told.error && told.text == text);
+}
+
+/// The commands of the toast's Undo.
+fn undoes(told: &Told) -> &[Command] {
+    match &told.offer {
+        Some(("Undo", Offered::All(commands))) => commands,
+        other => panic!("no undo: {other:?}"),
+    }
+}
+
+fn brings_back(id: i64) -> Command {
+    Command::Writing(WritingCommand::UndoDiscard {
+        draft: draft(id),
+        compose: None,
+    })
+}
+
+#[test]
+fn drafts_thrown_away_from_the_list_have_one_toast() {
+    let mut bench = Bench::new();
+    bench.desk.go_on_here(draft(4));
+    let (_, start) = bench.opening();
+    assert_eq!(start, Start::Draft(draft(4)));
+
+    bench.desk.throw_away(vec![draft(5)], false);
+    let wanted = WritingCommand::DiscardDraft { draft: draft(5) };
+    assert_eq!(bench.sent(), [wanted]);
+    bench.hear(WritingEvent::DraftDiscarded { draft: draft(5) });
+    let told = bench.told();
+    assert_eq!((told.text.as_str(), told.undo), ("Draft discarded", true));
+    assert_eq!(undoes(&told), [brings_back(5)]);
+
+    // Several, one of them asked for twice; nothing is said before all is known.
+    bench.desk.throw_away(vec![draft(6), draft(7)], false);
+    bench.desk.throw_away(vec![draft(7)], false);
+    assert_eq!(bench.sent().len(), 2);
+    bench.hear(WritingEvent::DraftDiscarded { draft: draft(6) });
+    assert_eq!(bench.desk.take_effects(), []);
+    bench.hear(WritingEvent::DraftDiscarded { draft: draft(7) });
+    let told = bench.told();
+    assert_eq!(told.text, "2 drafts discarded");
+    assert_eq!(undoes(&told), [brings_back(6), brings_back(7)]);
+
+    // One is still open: its window closes, and the same toast tells of it.
+    let id = bench.new_mail();
+    bench.desk.throw_away(vec![draft(8)], false);
+    bench.closed(id, Closed::Discarded(draft(8)));
+    assert_eq!(undoes(&bench.told()), [brings_back(8)]);
+    assert_eq!(bench.desk.windows(), [] as [ComposeId; 0]);
+}
+
+#[test]
+fn a_draft_that_cannot_be_thrown_away_is_said() {
+    let mut bench = Bench::new();
+    let fails = |id| WritingEvent::DraftNotDiscarded {
+        draft: draft(id),
+        problem: problem(ProblemReason::NotFound),
+    };
+    bench.hear(fails(1));
+    assert_eq!(bench.desk.take_effects(), [], "nobody asked");
+    bench.desk.throw_away(vec![draft(5)], false);
+    bench.hear(fails(5));
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "Couldn't discard the draft. It isn't a draft any more."
+    );
+    assert!(told.error && !told.undo && told.offer.is_none());
+    bench.desk.throw_away(vec![draft(5), draft(6)], false);
+    bench.hear(fails(5));
+    bench.hear(WritingEvent::DraftDiscarded { draft: draft(6) });
+    let told = bench.told();
+    assert_eq!(told.text, "Draft discarded · Couldn't discard all of them.");
+    assert_eq!(undoes(&told), [brings_back(6)]);
+}
+
+#[test]
+fn a_draft_thrown_away_from_the_list_while_it_is_open_takes_no_more_keys() {
+    let mut bench = Bench::new();
+    let open = |bench: &mut Bench, own| {
+        let id = bench.new_mail();
+        bench.hear(WritingEvent::State(Box::new(DraftState {
+            draft: Some(draft(own)),
+            ..bench.state(id, DraftKind::New)
+        })));
+        id
+    };
+    let id = open(&mut bench, 5);
+    bench.desk.throw_away(vec![draft(5)], false);
+    assert!(bench.face(id).held);
+    bench.sent();
+    // It cannot be: its window asks, and no toast speaks beside it.
+    bench.hear(WritingEvent::CannotKeep {
+        compose: id,
+        problem: problem(ProblemReason::Storage),
+    });
+    assert!(!bench.face(id).held && !bench.face(id).close_question.is_empty());
+    assert_eq!(bench.desk.take_effects(), []);
+    // The next one is told of all the same.
+    bench.desk.throw_away(vec![draft(6)], false);
+    bench.sent();
+    bench.hear(WritingEvent::DraftDiscarded { draft: draft(6) });
+    assert_eq!(undoes(&bench.told()), [brings_back(6)]);
+    // It is gone for good: one toast for both, and its Undo is about the other.
+    bench.desk.throw_away(vec![draft(5), draft(7)], false);
+    bench.hear(WritingEvent::DraftDiscarded { draft: draft(7) });
+    bench.sent();
+    bench.closed(id, Closed::Lost);
+    let told = bench.told();
+    assert_eq!(told.text, "2 drafts discarded");
+    assert_eq!(undoes(&told), [brings_back(7)]);
+    // Closed in another way while it was asked for: the window's own toast says it.
+    let id = open(&mut bench, 8);
+    bench.desk.throw_away(vec![draft(8)], false);
+    bench.sent();
+    bench.closed(
+        id,
+        Closed::Kept {
+            draft: Some(draft(8)),
+            online: false,
+        },
+    );
+    assert_eq!(bench.told().text, "Draft kept on this computer");
+}
+
+#[test]
+fn messages_deleted_with_drafts_share_their_toast() {
+    let mut bench = Bench::new();
+    let undo = Command::QueryAccounts;
+    let moved = || {
+        Some((
+            "Moved 2 messages to Deleted Items".to_owned(),
+            Some(undo.clone()),
+        ))
+    };
+    assert!(!bench.desk.messages_deleted(moved()), "no drafts went");
+    // Whichever is heard first.
+    for messages_first in [true, false] {
+        bench.desk.throw_away(vec![draft(5)], true);
+        if messages_first {
+            assert!(bench.desk.messages_deleted(moved()));
+        }
+        bench.hear(WritingEvent::DraftDiscarded { draft: draft(5) });
+        if !messages_first {
+            assert_eq!(bench.sent().len(), 1, "it waits");
+            assert!(bench.desk.messages_deleted(moved()));
+        }
+        let told = bench.told();
+        assert_eq!(
+            told.text,
+            "Moved 2 messages to Deleted Items · 1 draft discarded"
+        );
+        assert_eq!(undoes(&told), [undo.clone(), brings_back(5)]);
+    }
+    // The messages were not: the draft is told of alone.
+    bench.desk.throw_away(vec![draft(5)], true);
+    bench.hear(WritingEvent::DraftDiscarded { draft: draft(5) });
+    assert!(!bench.desk.messages_deleted(None));
+    assert_eq!(bench.told().text, "Draft discarded");
 }
 
 /// The answer above a message in its own window (DESIGN §3.26): it is that window's, whatever the
@@ -1323,6 +1620,78 @@ fn a_draft_changed_elsewhere_can_be_looked_at_or_kept() {
     bench.told();
 }
 
+fn changed_elsewhere(still_draft: bool) -> WritingEvent {
+    WritingEvent::Notice(Notice::ChangedElsewhere {
+        draft: draft(3),
+        subject: "Plan".to_owned(),
+        still_draft,
+        changed_at: None,
+    })
+}
+
+/// A new mail that is the draft of [`changed_elsewhere`].
+fn open_draft(bench: &mut Bench) -> ComposeId {
+    let id = bench.new_mail();
+    bench.hear(WritingEvent::State(Box::new(DraftState {
+        draft: Some(draft(3)),
+        ..bench.state(id, DraftKind::New)
+    })));
+    id
+}
+
+#[test]
+fn a_mail_that_is_sent_goes_on_when_another_version_is_a_draft_too() {
+    let mut bench = Bench::new();
+    let id = open_draft(&mut bench);
+    bench.desk.send_mail(id, false);
+    assert!(bench.face(id).held);
+    bench.hear(changed_elsewhere(true));
+    assert!(bench.face(id).held);
+}
+
+#[test]
+fn a_mail_that_another_device_sent_can_be_written_in_again() {
+    let mut bench = Bench::new();
+    let id = open_draft(&mut bench);
+    bench.desk.send_mail(id, false);
+    bench.hear(changed_elsewhere(false));
+    assert!(!bench.face(id).held);
+    assert_eq!(bench.told().kind, "info");
+}
+
+#[test]
+fn closing_and_discarding_go_on_whatever_another_device_did() {
+    let mut bench = Bench::new();
+    let id = open_draft(&mut bench);
+    for discards in [false, true] {
+        if discards {
+            bench.desk.discard(id);
+        } else {
+            bench.desk.close(id, false);
+        }
+        for still_draft in [true, false] {
+            bench.hear(changed_elsewhere(still_draft));
+            assert!(bench.face(id).held, "{discards} {still_draft}");
+        }
+    }
+}
+
+#[test]
+fn what_another_device_did_to_a_mail_closed_meanwhile_is_said_and_touches_no_other() {
+    let mut bench = Bench::new();
+    let id = open_draft(&mut bench);
+    bench.desk.send_mail(id, false);
+    let other = bench.new_mail();
+    bench.desk.send_mail(other, false);
+    bench.closed(id, Closed::Nothing);
+    bench.desk.take_effects();
+    for still_draft in [true, false] {
+        bench.hear(changed_elsewhere(still_draft));
+        assert_eq!(bench.told().kind, "info");
+        assert!(bench.face(other).held);
+    }
+}
+
 #[test]
 fn a_mail_that_goes_takes_nothing_more_unless_it_waits() {
     let mut bench = Bench::new();
@@ -1413,11 +1782,29 @@ fn somebody_half_typed_is_asked_for_before_the_mail_goes() {
 }
 
 #[test]
+fn a_copy_that_another_device_sent_is_said() {
+    let mut bench = Bench::new();
+    bench.hear(WritingEvent::Notice(Notice::OtherKept {
+        draft: draft(3),
+        subject: "Site plan".to_owned(),
+        was_sent: true,
+        changed_at: None,
+    }));
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "\u{201c}Site plan\u{201d} was sent from another device. It is in Sent Items."
+    );
+    assert!(told.offer.is_none() && !told.error);
+}
+
+#[test]
 fn a_version_of_another_device_that_was_kept_is_said() {
     let mut bench = Bench::new();
     bench.hear(WritingEvent::Notice(Notice::OtherKept {
         draft: draft(3),
         subject: "Site plan".to_owned(),
+        was_sent: false,
         changed_at: None,
     }));
     let told = bench.told();
@@ -1426,4 +1813,28 @@ fn a_version_of_another_device_that_was_kept_is_said() {
         "\u{201c}Site plan\u{201d} was changed on another device too. That version is still in Drafts."
     );
     assert!(told.offer.is_none() && !told.error);
+}
+
+#[test]
+fn a_copy_kept_on_the_server_alone_is_said() {
+    let mut bench = Bench::new();
+    for (was_sent, text) in [
+        (
+            false,
+            "“Lunch” was changed on another device too. That version is still in Drafts.",
+        ),
+        (
+            true,
+            "“Lunch” was sent from another device. It is in Sent Items.",
+        ),
+    ] {
+        bench.hear(WritingEvent::Notice(Notice::CopyKept {
+            subject: "Lunch".to_owned(),
+            was_sent,
+            changed_at: None,
+        }));
+        let told = bench.told();
+        assert_eq!((told.text.as_str(), told.kind), (text, "info"));
+        assert!(told.offer.is_none() && !told.error);
+    }
 }

@@ -12,7 +12,7 @@
 | C++ compiler | GCC or Clang | the distribution's packages |
 | Flatpak tooling | `flatpak-builder` | for packaging |
 
-Linux is the only platform (2026-12-15); there is nothing to set up for Windows or macOS.
+Development happens on Linux. Windows and macOS are planned (2026-12-23); their set-up is written here with the ports.
 
 Qt 6.12 is the version the project is built and tested with; older versions are not tested.
 Rust 1.95 is the minimum because `oo7` 0.7, the Secret Service client of `crates/auth`, needs it
@@ -22,7 +22,7 @@ with its bundled `rust-lld` (below).
 Fedora packages:
 
 ```bash
-sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ dbus-daemon gnome-keyring at-spi2-core
+sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ openssl-devel pkgconf-pkg-config dbus-daemon gnome-keyring at-spi2-core
 ```
 
 `qt6-qtdeclarative-devel` also gives `qmltestrunner` and `qmllint`, which the tests run;
@@ -143,7 +143,7 @@ push. `cargo test --workspace` runs everything, headless (no display is needed):
 | `app` unit tests | the command line, the event dispatcher, the bridge's view of the core's status |
 | `app/tests/qml.rs` | `qmltestrunner` on `app/qml/tests/` with `QT_QPA_PLATFORM=offscreen`, and `qmllint` on the module. **Any QML warning fails it.** The main window's views run against stand-ins of objects the bridge does not have yet; `the_main_window_s_contract_is_kept` keeps those the same as ARCHITECTURE §9.3. `tst_MessageList` scrolls and jumps in 100 000 rows, with a bound on the time and on the rows alive |
 | `app/tests/accounts.rs`, `app/tests/mail.rs` | the built binary (with the `test-endpoints` feature) end to end, typed on with the keyboard only (XTEST) on an X server of its own (`Xvfb`, or a rootful `Xwayland` inside `kwin_wayland --virtual`): `gnome-keyring-daemon` and fake `OpenURI` (it plays the browser) and `NetworkMonitor` portals on a private `dbus-daemon`, a fake identity platform and Microsoft Graph with a mailbox, `XDG_DATA_HOME` and `HOME` in the test's folder. **Accounts:** a full sign-in from first start (the portal gets `x11:<window>`), adding the same account again, Cancel (the loopback listener closes), a locked keyring then Continue, Delete then Undo, Delete then the toast's time running out (the row and the keyring item are deleted), and a restart keeping the list and its order. **Mail:** the first load, a conversation opened and closed, the end of the list, a change on the server, the filter, Focused and Other, another folder; offline and back, a refused sign-in signed in again from the list, removal and Undo, a restart without a network that shows the stored mail at once; an account added from the folder pane. Both follow the app's debug log (`sign-in shown`, `accounts shown`, `list shown`, `focus moved`, …) and read the keyring and the database directly |
-| `app/tests/writing.rs` | writing and sending on the same desk, with files on the fake Graph (single requests, upload sessions) and the fake `FileChooser`. **A mail:** saved, closed, opened again from Drafts, sent once, undone, my-mail quitting meanwhile. **Files:** the question about a file that is spoken of, a large upload, changed and deleted on the disk after they were chosen, taken out, refused, too large, a picture in the text, a forward with its files. **The Outbox:** offline and back, refused and tried again, a lost answer, deleted and brought back. **Windows:** two at once, a reply moved to its own, half-typed recipients. **Waiting:** Send, Close, quitting and a crash while a file is being copied (a file lease holds it up). **Another device** changes the draft. **Signatures** by account and kind. **The pointer:** controls are found by their accessible names (AT-SPI, `at-spi2-core`). `MY_MAIL_DESK=wayland` runs the keyboard tests on native Wayland (`KWin` takes the keys through its fake input; what switches windows or clicks needs X11), `MY_MAIL_THEME=dark` in dark. One test takes minutes and is `#[ignore]`d: `-- --ignored nobody_knows` |
+| `app/tests/writing.rs` | writing and sending on the same desk, with files on the fake Graph (single requests, upload sessions) and the fake `FileChooser`. **A mail:** saved, closed, opened again from Drafts, sent once, undone, my-mail quitting meanwhile. **Files:** the question about a file that is spoken of, a large upload, changed and deleted on the disk after they were chosen, taken out, refused, too large, a picture in the text, a forward with its files. **The Outbox:** offline and back, refused and tried again, a lost answer, deleted and brought back. **Windows:** two at once, a reply moved to its own, half-typed recipients. **Waiting:** Send, Close, quitting and a crash while a file is being copied (a file lease holds it up). **Another device** changes the draft. **Signatures** by account and kind. **The pointer:** controls are found by their accessible names (AT-SPI, `at-spi2-core`). **Aloud:** what a screen reader hears of files, links, signatures, what is on in the formatting bar, and a draft that cannot be kept. `MY_MAIL_DESK=wayland` runs the keyboard tests on native Wayland (`KWin` takes the keys through its fake input; and the clicks; every window stands in the corner there, for a client does not know its place), `MY_MAIL_THEME=dark` in dark. One test takes minutes and is `#[ignore]`d: `-- --ignored nobody_knows` |
 | `app/tests/daily.rs` | the same way, with a calendar on the fake Graph and a fake `org.freedesktop.Notifications` on the private bus: the next-meeting card, the agenda with the keyboard, "Join" through the portal and when it fails, a notification clicked (the window is raised, the message opened), its "Archive" and "Mark as read", none for a list that is looked at, and both switches of Settings → Notifications |
 | `app/tests/app.rs` | the built binary, offscreen: it opens without a single Qt or QML warning, shows the core's status, and exits 0 on `SIGTERM` and `SIGINT` (also during start-up and twice); `--help`, `--version`, bad `--theme`, Qt's own options, output to a full device, a core that cannot start |
 
@@ -176,8 +176,15 @@ addresses and their sort keys) and `folder_tree` (any parent graph, cycles inclu
 `style` attribute) and `limits` (small limits hold); `fuzz/seed.sh` there fills the corpus;
 `crates/search/fuzz` has `query` (any text in the search box) and `search` (any query against any
 message, on SQLite);
+`crates/mime/fuzz` has `read` (any bytes as a message), `write` (what is written reads back) and `mbox` (any bytes as a mailbox file);
 `crates/compose/fuzz` has `address_list` (any text in a recipient field), `editor` (any HTML from the
-editor, the clipboard or a draft) and `quote` (any original, quoted and saved), with a `seed.sh` too. Run one
+editor, the clipboard or a draft) and `quote` (any original, quoted and saved), with a `seed.sh` too;
+`crates/confine/fuzz` has `from_helper` and `from_host` (any bytes between the app and a locked-in helper);
+`crates/cms-envelope/fuzz` has `envelope` (any bytes as an encrypted S/MIME message) and `key_store` (as a `.p12` file, taken apart), `crates/openssl-cms/fuzz` has
+`check` (any bytes as a signed one) and `key_file` (a `.p12` file, opened); `crates/seal/fuzz` has `pgp_outside` (any bytes as an OpenPGP message, signature or
+key, read by the app itself) and `crates/seal-helper/fuzz` has `pgp_inside` (the same inside the helper, with Sequoia)
+and `own_key` (a private key brought in; both need libclang, and OpenSSL's headers like `check`); `crates/key-lookup/fuzz` has `answer` (what a
+server gives as somebody's key) and `autocrypt` (a key in a mail header). Run one
 from its crate with `cargo +nightly fuzz run <target> -- -max_total_time=120`.
 
 The fixtures of `crates/compose/tests/corpus` come from a real `QTextDocument`:
@@ -274,15 +281,20 @@ A newer push cancels the run it supersedes. CI must be green; a red CI is fixed 
 
 | Job | Where | Runs |
 | --- | --- | --- |
-| Format, licences and advisories | Ubuntu 24.04 | `cargo fmt --all --check`; `cargo deny check` (cargo-deny 0.22.3, checksum-verified); `packaging/flatpak/update-cargo-sources.sh --check` |
-| Clippy and tests | a `fedora:45` container (Qt 6.12, as on the development machine) | the packages from "Tools" plus Xvfb, then `cargo clippy --workspace --all-targets --locked -- -D warnings` and `xvfb-run -a cargo test --workspace --locked`; then `packaging/check-release-binary.sh` on the test build `target/debug/my-mail`, which must fail it with status 1 (see "Flatpak", "The release binary has no test hooks") |
+| Format, licences and advisories | Ubuntu 24.04 | `cargo fmt --all --check`; `cargo deny check` (cargo-deny 0.22.3, checksum-verified); `packaging/flatpak/update-cargo-sources.sh --check`; `packaging/openssl/test-check.sh` |
+| What we carry of others | Ubuntu 24.04, weekly and by hand only | `packaging/openssl/check.sh`: red when OpenSSL published a newer version of the series we ship, or when that series nears its end; `crates/discover/table/update.sh --check`: the table of mail servers is what Thunderbird published at the commit it names; `crates/trust/roots/update.sh --check` and `--newer`: the roots trusted for mail are the ones Mozilla published, and it has no newer list |
+| Clippy | a `fedora:45` container (Qt 6.12, as on the development machine) | the packages from "Tools", then `cargo clippy --workspace --all-targets --locked -- -D warnings` |
+| Tests | the same container, beside Clippy | the packages from "Tools" plus Xvfb, a system bus, then `xvfb-run -a cargo test --workspace --locked --no-fail-fast`; then `packaging/check-release-binary.sh --test-build target/debug/my-mail`, which must find every test hook of its list there (see "Flatpak", "The release binary has no test hooks") |
+| Encryption | the same container | builds our own OpenSSL (`packaging/openssl`, checksum-verified) and runs the tests of `my-mail-cms-envelope`, `my-mail-openssl-cms` and `my-mail-seal` on it, then clippy and the tests of the helper program `my-mail-seal` (`packaging/openssl/helper.sh`): Fedora's, which Clippy and Tests build against, is not the one that ships |
 | Flatpak | Flathub's `flatpak-github-actions` image (freedesktop 26.08) | validates the desktop file and the AppStream metadata, builds the Flatpak (reusing the builder cache of earlier runs, except for a tag: a release is built from scratch), uploads the bundle (`my-mail-x86_64.flatpak`, kept 90 days), then checks the built binary and the one inside the bundle for test hooks |
 
 The tests run as an unprivileged user in the container, not as root: `prlimit --nproc` does nothing
 for root, so the "no threads left" tests would fail there. They run under Xvfb because the live X11
 test (compositing detection) needs an X server, and with `CI` set (GitHub sets it) it fails rather
 than skips without one; everything else draws offscreen. The container's locale is set to
-`C.UTF-8`, since Qt warns about a non-UTF-8 locale and the tests fail on any Qt warning.
+`C.UTF-8`, since Qt warns about a non-UTF-8 locale and the tests fail on any Qt warning. A system bus
+(`dbus-daemon --system`) is started because every desktop has one: without it Chromium logs an error,
+and the tests fail on any error in the app's log.
 
 The test container is `--privileged`, for one reason: the message view starts only with Chromium's
 sandbox, which needs unprivileged user namespaces. Docker's default seccomp profile refuses them
@@ -304,25 +316,27 @@ tokenizer, used by `ammonia` and by `crates/sanitize` directly). MPL-2.0 is a fi
 licence that names the GNU GPL as a "Secondary License" (section 3.3), so MPL-2.0 files can be
 combined with a GPL-3.0-or-later program; they keep their own licence inside it.
 
-To run what the Clippy and tests job runs, in the same image and as a user other than root, on a
+To run what the Clippy and Tests jobs run, in the same image and as a user other than root, on a
 copy of the working tree (from the repository root):
 
 ```bash
 podman run --rm --privileged --shm-size=1g -v "$PWD":/src:ro,z registry.fedoraproject.org/fedora:45 bash -euc '
   dnf -y -q --setopt=install_weak_deps=False install qt6-qtbase-devel qt6-qtdeclarative-devel \
-    qt6-qtsvg qt6-qtwebengine-devel gcc-c++ dbus-daemon gnome-keyring at-spi2-core xorg-x11-server-Xvfb xorg-x11-xauth tar util-linux \
+    qt6-qtsvg qt6-qtwebengine-devel gcc-c++ openssl-devel pkgconf-pkg-config dbus-daemon gnome-keyring at-spi2-core xorg-x11-server-Xvfb xorg-x11-xauth tar util-linux \
     shadow-utils rustup
   useradd --create-home --uid 1001 ci
   mkdir /home/ci/src
   tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /home/ci/src -xf -
   chown -R ci:ci /home/ci
+  mkdir -p /run/dbus
+  dbus-daemon --system --fork --nopidfile
   setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci LANG=C.UTF-8 CI=true bash -euc "
     cd ~/src
     rustup-init -y -q --no-modify-path --profile minimal --default-toolchain none
     . ~/.cargo/env
     rustup toolchain install
     cargo clippy --workspace --all-targets --locked -- -D warnings
-    xvfb-run -a -s \"-screen 0 1280x1024x24 -noreset\" cargo test --workspace --locked"'
+    xvfb-run -a -s \"-screen 0 1280x1024x24 -noreset\" cargo test --workspace --locked --no-fail-fast"'
 ```
 
 ## Flatpak
@@ -396,24 +410,28 @@ Microsoft Graph; `MY_MAIL_TEST_PICTURE_SERVER`, a server for remote pictures), a
 release must never ship one. `cargo build --release -p my-mail`, which the manifest runs, does not
 enable the feature, and `packaging/check-release-binary.sh` proves it on the binary itself: it exits
 0 when the binary is clean, 1 when it contains a test hook, and 2 when the path is missing, empty,
-unreadable or not an ELF file, so a wrong path never passes. It runs three times:
+unreadable or not an ELF file, so a wrong path never passes. With `--test-build` it is asked the
+opposite, about a test build: 0 when every hook of its `FORBIDDEN` list is in the binary, 1 when one is
+missing, 2 as before. It runs in these places:
 
 - in the manifest, on `target/release/my-mail` before it is installed: a test build fails the
   Flatpak build;
 - in CI's Flatpak job, on the build directory's `files/bin/my-mail` and on the binary inside the
   bundle (installed with `--no-deps` into a throwaway `FLATPAK_USER_DIR`), the very bundle the
   release workflow attaches; the release is drafted only after that job passed;
-- in CI's tests job, on the test build `target/debug/my-mail`, where it must return 1: if a hook is
-  renamed without updating the script's `FORBIDDEN` list, this turns CI red instead of letting the
-  guard pass everything.
+- in the scripts of the other packages, on the program built and on the one inside the finished package ("Packages");
+- in CI's tests job, with `--test-build` on `target/debug/my-mail`, where it must return 0: if a hook is
+  renamed without updating the `FORBIDDEN` list, this turns CI red. (The first form would not notice: it
+  refuses a test build for any one hook.)
 
 A new test-only environment variable is added to `FORBIDDEN` in the same commit. To check by hand:
 
 ```bash
 cargo build -p my-mail --release
-packaging/check-release-binary.sh target/release/my-mail   # "has no test hooks", status 0
+packaging/check-release-binary.sh target/release/my-mail              # "has no test hooks", status 0
 cargo test -p my-mail --no-run
-packaging/check-release-binary.sh target/debug/my-mail     # "contains the test hook", status 1
+packaging/check-release-binary.sh --test-build target/debug/my-mail   # "has every test hook of the list", status 0
+packaging/check-release-binary.sh target/debug/my-mail                # "contains the test hook", status 1
 ```
 
 Validate the metadata after editing it:
@@ -453,6 +471,92 @@ The metadata's licence is `GPL-3.0-or-later AND Ubuntu-font-1.0`: the binary con
 Sans fonts. Both licence texts are installed under `/app/share/licenses/io.github.dogusp.my-mail/`:
 `UBUNTU-FONT-LICENCE.txt`, and `my-mail/LICENSE`, which flatpak-builder installs by itself.
 
+## Packages
+
+Beside the Flatpak there are three packages for direct download (`target/plans/ports.md`, §3). They are built and
+tried by scripts, here and in `release.yml`, and nothing of them is published before the owner says so.
+
+| Package | Its Qt | For | Folder |
+| --- | --- | --- | --- |
+| `.deb` | Qt's own build, in `/opt/my-mail` | Debian 12 and 13, Ubuntu 24.04 and 26.04 | `packaging/deb` |
+| AppImage | the same | other distributions with glibc 2.34 or newer | `packaging/appimage` |
+| `.rpm` | the distribution's | Fedora 45 and later | `packaging/rpm` |
+
+```bash
+packaging/build-packages.sh --jobs 6                 # all three of HEAD, into target/packages/packages
+packaging/build-packages.sh --test-build deb rpm     # these two, and the end-to-end tests to try them with
+packaging/test-packages.sh target/packages           # each on clean systems, in containers
+packaging/collect-sources.sh target/packages         # the source of what they carry (about 1 GB)
+packaging/tests/work-folder.sh                       # after a change to work-folder.sh: no other folder is touched
+packaging/tests/signatures.sh                        # after a change to check-signatures.sh: what it refuses
+```
+
+`--work <folder>` takes another folder than `target/packages`. It has to be new, empty or made by the script before (a
+marker file, `.my-mail-packages`, says so); any other is refused, for the script empties parts of it.
+
+Only `podman` or `docker` is needed. A commit is built, never the working tree. The images are pinned by digest,
+Qt's archives, Rust and AppImage's tools by checksum or version, and every time stamp is the commit's.
+What the images install from their distributions is the newest of the day.
+
+*Two builds from nothing are not yet the same to the byte* (measured on 2026-12-23). Wrapping the same program is, and
+all of the Rust code is; two of Qt's tools are not. `rcc` writes the time of the build into the resources, because
+`cxx-qt` 0.10.0 starts it without the environment and so without `SOURCE_DATE_EPOCH`; and `qmlcachegen` compiled one
+function of `MailBodyView.qml` in one run and left it to the interpreter in the other. Both are to be repaired in those projects.
+
+**One folder, two wrappers.** `packaging/bundle` builds my-mail on a RHEL 9 compatible system, which Qt's own build for
+Linux is made for, and lays out the program with the parts of Qt it needs: the QML modules
+`qmlimportscanner` finds, a list of plugins (`lay_out.py`), and every library those are linked to. `outside.txt`
+is what is left for the system to have. Two tables answer for each of its lines, and the build stops when one is
+missing or too many: `deb/depends.txt` (which Debian package has it) and `appimage/carried.txt` (whether the AppImage carries it).
+
+**The `.rpm`** is linked to a part of Qt that belongs to one minor version (`Qt_6.12_PRIVATE_API`; the interface
+compiled ahead of time uses it), so it has to be built again when Fedora moves to the next. openSUSE Tumbleweed has the same Qt but names that
+part otherwise, and refuses the package (tried on 2026-12-23): there it is the AppImage or the Flatpak.
+
+**Which package a copy came with** is one word (`deb`, `rpm`, `AppImage`) in `../share/my-mail/package`, seen from the
+folder of the program. In the Flatpak there is `/.flatpak-info` instead, and a build of one's own has neither.
+
+**Sandbox.** It is never turned off. The `.deb` brings an AppArmor profile for Ubuntu (`packaging/apparmor`). An AppImage
+cannot: on Ubuntu 24.04 and later it says that the system doesn't allow a sandbox and shows no formatted
+messages. There the `.deb` or the Flatpak is the way.
+
+**Fonts and dictionaries.** The `.deb` and the `.rpm` install Ubuntu Sans for the messages too. The engine finds fonts
+through fontconfig only, so in the AppImage a message without a font of its own is shown in the system's
+sans-serif. Spelling uses the dictionaries that are installed; none is shipped.
+
+**Removing** a package leaves mail, settings and sign-ins where they are, a purge too: they are the user's.
+
+**Updates.** The `.deb` and the AppImage carry a browser engine, and nobody updates it but us: a release follows every
+security release of Qt WebEngine within days. New versions go into `bundle/qt.txt` and `sources.txt` together. my-mail
+itself asks nobody whether there is a new one; the AppImage's update address is for tools the user starts.
+
+**Licences and source.** The licence texts of everything in the `.deb` and the AppImage are in `/opt/my-mail/licences`
+(`usr/licences` in the AppImage), except those of the Rust libraries, which the program shows itself (Settings, About). Qt's
+are its own lists of its parts and their authors (SPDX), Chromium's included, and in `qt/texts` the texts those lists only
+name; the build stops when one is missing (`bundle/licences.py`). `runtime` has those of the program at the start of the
+AppImage and of the libraries linked into it, libfuse (LGPL) among them; when its version changes in
+`Containerfile.wrap`, they and `sources.txt` are to be looked at again by hand.
+
+Qt, libfuse and some of the AppImage's libraries come under terms that ask for their source: `collect-sources.sh` puts
+the exact archives (checked by checksum; Rocky Linux's by its signature, `bundle/check-signatures.sh`) into `my-mail-<version>-sources.tar`, and a release has it on the
+same page as the packages. `licences/SOURCES.txt` in the package says so.
+
+**To be done in a virtual machine**, because containers share this computer's kernel, which has no AppArmor. On a fresh
+Ubuntu 24.04 desktop, and again on 26.04, with a copy of `packaging/` and of the `--work` folder of a `--test-build` in `~/p`:
+
+1. `sysctl kernel.apparmor_restrict_unprivileged_userns` answers 1: the restriction is on.
+2. `sudo ln -s ~/p/packaging/tests /tests; sudo ln -s ~/p/packaging/check-release-binary.sh /check; sudo ln -s ~/p/work/src /src; sudo ln -s ~/p/work/build/tests /built`,
+   then `sudo MY_MAIL_THROWAWAY_MACHINE=yes bash /tests/package.sh ~/p/work/packages/my-mail_*_amd64.deb`. It has to end with "the user's mail is still
+   there": a formatted message was shown, so the profile works. (`package.sh` needs a machine that can be thrown away.)
+3. `sudo apt install ~/p/work/packages/my-mail_*_amd64.deb`, then `sudo aa-status | grep my-mail` names `my-mail` and
+   `my-mail-engine`. After `sudo reboot` it still does.
+4. Without the profile (`sudo apparmor_parser -R /etc/apparmor.d/my-mail`), run the test program of step 2 again: it must
+   fail, and my-mail must say that the system doesn't allow a sandbox.
+5. The same command as in step 2 with the `.AppImage` must fail in the same way. Then try whether a profile for the file's
+   own path, with `userns,`, reaches what it starts; if so, the guide can name that way.
+6. `sudo apt purge my-mail`: `aa-status` names neither, and `/etc/apparmor.d/my-mail` is gone.
+7. By hand on Wayland and on X11: the window, its icon and title bar, a `mailto:` link from the browser.
+
 ## Releases
 
 Only the owner releases, after testing the build on real accounts (CLAUDE.md). The versions follow
@@ -471,10 +575,11 @@ When the owner says to release `X.Y.Z`:
 2. Commit "Release X.Y.Z: <headline>", tag `vX.Y.Z` on it, push both.
 3. `.github/workflows/release.yml` runs the whole CI on the tag, checks that the tag, `Cargo.toml` and
    `CHANGELOG.md` agree (`packaging/release-notes.sh X.Y.Z` prints that version's notes), and
-   creates a **draft** GitHub release with those notes, `my-mail-X.Y.Z-x86_64.flatpak` and
+   creates a **draft** GitHub release with those notes, the packages (`.flatpak`, `.deb`, `.AppImage` with its
+   `.zsync`, `.rpm`), built from the tag and tried on clean systems, `my-mail-X.Y.Z-sources.tar` and
    `SHA256SUMS`. The owner publishes the draft.
-4. Flathub (from R1): the Flathub repository's manifest is this one with the `dir` source replaced
-   by a `git` source pinned to the tag and its commit.
+4. my-mail is not submitted to Flathub: its rules accept no manifest written with AI help (2026-12-23). The Flatpak
+   on the release page fetches its runtime from there all the same.
 
 ## Rules for changes
 

@@ -1,0 +1,49 @@
+From: Ada Okafor <ada@example.com>
+Content-Type: multipart/alternative;
+	boundary="Apple-Mail=_EXAMPLE1"
+Mime-Version: 1.0 (Mac OS X Mail 16.0 \(3800.1.1\))
+Subject: Photos from Saturday
+Message-Id: <EXAMPLE-0001@example.com>
+Date: Sat, 5 Dec 2026 18:03:02 +0100
+To: Mara Weber <mara@example.com>
+X-Mailer: Apple Mail (2.3800.1.1)
+
+--Apple-Mail=_EXAMPLE1
+Content-Transfer-Encoding: 7bit
+Content-Type: text/plain;
+	charset=us-ascii
+
+Here they are:
+
+Bye
+
+--Apple-Mail=_EXAMPLE1
+Content-Type: multipart/mixed;
+	boundary="Apple-Mail=_EXAMPLE2"
+
+--Apple-Mail=_EXAMPLE2
+Content-Transfer-Encoding: 7bit
+Content-Type: text/html;
+	charset=us-ascii
+
+<html><body>Here they are:<br></body></html>
+--Apple-Mail=_EXAMPLE2
+Content-Disposition: inline;
+	filename*=utf-8''Foto%CC%81.png
+Content-Type: image/png;
+	x-unix-mode=0644;
+	name="=?utf-8?Q?Foto=CC=81=2Epng?="
+Content-Transfer-Encoding: base64
+Content-Id: <EXAMPLE-IMAGE@example.com>
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9
+awAAAABJRU5ErkJggg==
+--Apple-Mail=_EXAMPLE2
+Content-Transfer-Encoding: 7bit
+Content-Type: text/html;
+	charset=us-ascii
+
+<html><body>Bye</body></html>
+--Apple-Mail=_EXAMPLE2--
+
+--Apple-Mail=_EXAMPLE1--

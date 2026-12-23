@@ -16,14 +16,17 @@ use std::rc::Rc;
 
 use my_mail_core::{
     AccountId, Activity, AnswerProgress, Attachments, BodyState, Chosen, Command, FileChoice,
-    FileId, FileKind, FileState, FlagStatus, Folded, FolderRole, Invitation, InvitationAnswer,
-    InvitationState, Mailbox, MessageId, PaneId, ParentWindow, ReadMessage, ReadingCommand,
-    ReadingEvent, ReadingTarget, RemotePictures, Shown, Timestamp,
+    FileId, FileKind, FileState, FlagStatus, Folded, FolderRole, HtmlBody, Invitation,
+    InvitationAnswer, InvitationState, InvitationTime, Mailbox, MessageId, PaneId, ParentWindow,
+    ReadMessage, ReadingCommand, ReadingEvent, ReadingTarget, RemotePictures, Shown, Timestamp,
 };
+use my_mail_sanitize::ReadAloud;
 
 use super::list_rows::common;
-use super::mail_page::{Page, PublishedPage, SharedRoom, publish};
+use super::mail_page::{Missing, Page, PublishedPage, SharedRoom, publish};
+use super::meeting_proposal_view::{About, Proposal};
 use super::message_text::first_name;
+use super::reading_aloud::{self, ReadingAloud, Wanted};
 use super::reading_text as words;
 use super::when::Calendar;
 
@@ -111,6 +114,9 @@ pub(crate) struct Row {
     pub(crate) spoken_name: String,
     pub(crate) name_mismatch: bool,
     pub(crate) pictures_blocked: bool,
+    /// Pictures left out for lack of room, while none are blocked: "askable" when they come on demand, "full"
+    /// when the message has too many itself, "files" when those are among its files. Empty for none.
+    pub(crate) pictures_missing: &'static str,
     /// Empty when "Always for …" cannot be offered.
     pub(crate) pictures_from: String,
     pub(crate) body_state: &'static str,
@@ -132,6 +138,8 @@ pub(crate) struct Gist {
     /// Of the first open message.
     pub(crate) body: &'static str,
     pub(crate) pictures_blocked: bool,
+    /// Of each open message: what of its pictures is missing for lack of room.
+    pub(crate) pictures_missing: String,
     pub(crate) answer: String,
     /// The files' states.
     pub(crate) files: String,
@@ -158,6 +166,12 @@ pub(crate) fn gist(rows: &[Rc<Row>]) -> Gist {
         open: rows.iter().filter(|row| row.open).count(),
         body: row.body_state,
         pictures_blocked: row.pictures_blocked,
+        pictures_missing: rows
+            .iter()
+            .filter(|row| row.open)
+            .map(|row| row.pictures_missing)
+            .collect::<Vec<_>>()
+            .join(","),
         answer: text(row.parts[1].first(), INVITATION, "answer"),
         files: files
             .map(|file| text(Some(file), ATTACHMENTS, "status"))
@@ -228,6 +242,8 @@ pub(crate) struct Face {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Offer {
     Send(Command),
+    /// All of these, in this order.
+    SendAll(Vec<Command>),
     Copy(String),
     /// Shows this message in the outbox.
     Outbox(my_mail_core::writing::DraftId),
@@ -274,6 +290,9 @@ pub(crate) enum Effect {
     Announce(String),
     Tell(Notice),
     Copy(String),
+    /// Collects what these messages say, away from the interface; the answers go to
+    /// [`ReadingView::collected`].
+    Collect(Vec<Wanted>),
 }
 
 /// A message on screen.
@@ -281,6 +300,13 @@ struct Message {
     read: ReadMessage,
     body: BodyState,
     page: Option<PublishedPage>,
+    /// What its view was shown without when it last said so: it holds while the view is gone.
+    missing: Missing,
+    /// What an HTML body says to a screen reader. While another body of the same message is looked at, it
+    /// is still that of the one before.
+    aloud: Option<ReadAloud>,
+    /// It was asked for the body that is shown now.
+    aloud_asked: bool,
     attachments: Attachments,
     invitation: Option<Invitation>,
 }
@@ -291,6 +317,9 @@ impl Message {
             read,
             body: BodyState::Loading,
             page: None,
+            missing: Missing::Nothing,
+            aloud: None,
+            aloud_asked: false,
             attachments: Attachments::default(),
             invitation: None,
         }
@@ -314,7 +343,21 @@ impl Message {
             ))),
             _ => None,
         };
+        self.missing = Missing::Nothing;
+        if !matches!(body, BodyState::Html(_)) {
+            self.aloud = None;
+        }
+        self.aloud_asked = false;
         self.body = body;
+    }
+
+    /// What an HTML body says to a screen reader.
+    fn aloud(&self) -> reading_aloud::Body<'_> {
+        match (&self.body, &self.aloud) {
+            (BodyState::Html(_), Some(aloud)) => reading_aloud::Body::Here(aloud),
+            (BodyState::Html(_), None) => reading_aloud::Body::Coming,
+            _ => reading_aloud::Body::None,
+        }
     }
 }
 
@@ -364,18 +407,30 @@ pub(crate) struct ReadingView {
     asked: HashMap<FileId, Asked>,
     requests: u64,
     choosing: HashMap<u64, Purpose>,
-    /// The invitations answered, by their titles, and how their answers did when last heard of.
+    /// It is a window's own.
+    in_window: bool,
+    /// The answers on their way, whichever window or run of my-mail gave them, by the titles of their
+    /// invitations, and how they did when last heard of. The reading pane's alone says how they end.
     answered: HashMap<MessageId, (String, AnswerProgress)>,
     effects: Vec<Effect>,
+    /// Chooses the word that marks where messages begin and end for a screen reader.
+    seed: usize,
 }
 
 impl ReadingView {
+    /// Lets nobody know the word before.
+    pub(crate) const fn seeded(mut self, seed: usize) -> Self {
+        self.seed = seed;
+        self
+    }
+
     /// What a window of its own shows, for as long as that is open.
     pub(crate) fn of_window(pane: PaneId, message: MessageId) -> Self {
         let target = ReadingTarget::Message(message);
         let mut view = Self {
             wanted: Some(pane),
             target: Some(target.clone()),
+            in_window: true,
             // The answers of the file chooser go to every `Reading`, so the numbers differ.
             requests: pane.0 << REQUESTS_OF_A_WINDOW,
             ..Self::default()
@@ -482,6 +537,62 @@ impl ReadingView {
             .collect()
     }
 
+    /// Everything that is shown as one text for a screen reader; `rows` are what is drawn.
+    pub(crate) fn aloud(&self, rows: &[Rc<Row>]) -> ReadingAloud {
+        let bodies = self.lines().into_iter().map(|line| match line {
+            Line::Message(message) if self.is_open(message) => message.aloud(),
+            _ => reading_aloud::Body::None,
+        });
+        ReadingAloud::new(
+            self.shown,
+            rows.iter().map(Rc::as_ref).zip(bodies),
+            self.seed,
+        )
+    }
+
+    /// Asks for what the open messages say, each once: only while a screen reader runs.
+    pub(crate) fn collect_aloud(&mut self) {
+        let wanted: Vec<bool> = self
+            .messages
+            .iter()
+            .map(|message| !message.aloud_asked && self.is_open(message))
+            .collect();
+        let mut all = Vec::new();
+        for (message, wanted) in self.messages.iter_mut().zip(wanted) {
+            if let BodyState::Html(html) = &message.body
+                && wanted
+            {
+                all.push(Wanted::new(message.read.message.id, &html.message));
+                message.aloud_asked = true;
+            }
+        }
+        if !all.is_empty() {
+            self.effects.push(Effect::Collect(all));
+        }
+    }
+
+    /// What a message says is known. It comes late when another one is shown, or this one has another body.
+    pub(crate) fn collected(&mut self, wanted: &Wanted, aloud: ReadAloud) {
+        let mut messages = self.messages.iter_mut();
+        if let Some(message) = messages.find(|message| message.id() == wanted.message)
+            && let BodyState::Html(html) = &message.body
+            && wanted.is_of(&html.message)
+        {
+            message.aloud = Some(aloud);
+        }
+    }
+
+    /// The view of a page says what it is shown without.
+    pub(crate) fn pictures_missing(&mut self, page: &str, missing: Missing) {
+        let is_it = |message: &&mut Message| {
+            let own = message.page.as_ref();
+            own.is_some_and(|own| own.name() == page)
+        };
+        if let Some(message) = self.messages.iter_mut().find(is_it) {
+            message.missing = missing;
+        }
+    }
+
     /// The rows from top to bottom.
     fn lines(&self) -> Vec<Line<'_>> {
         let here = |at: usize| {
@@ -519,6 +630,7 @@ impl ReadingView {
             spoken_name: String::new(),
             name_mismatch: message.read.name_claims.is_some(),
             pictures_blocked: false,
+            pictures_missing: "",
             pictures_from: from
                 .filter(|_| message.read.can_always_show_pictures)
                 .map_or_else(String::new, |who| first_name(who).to_owned()),
@@ -547,6 +659,9 @@ impl ReadingView {
         match body {
             BodyState::Html(html) => {
                 row.pictures_blocked = html.pictures == RemotePictures::Blocked;
+                if !row.pictures_blocked {
+                    row.pictures_missing = missing(html, message.missing);
+                }
                 row.paper = html.message.report().wants_paper();
             }
             BodyState::Text(text) => {
@@ -755,6 +870,14 @@ impl ReadingView {
     }
 
     fn invited(&mut self, message: MessageId, invitation: Invitation) {
+        let on_its_way = matches!(
+            invitation.progress,
+            AnswerProgress::Waiting { .. } | AnswerProgress::Sending
+        );
+        if on_its_way && !self.in_window {
+            let known = (invitation.title.clone(), AnswerProgress::None);
+            self.answered.entry(message).or_insert(known);
+        }
         if let Some((title, before)) = self.answered.get_mut(&message) {
             let after = invitation.progress.clone();
             let changed = std::mem::replace(before, after.clone()) != after;
@@ -1067,14 +1190,66 @@ impl ReadingView {
         };
         // It shows at once; the core's own word follows.
         invitation.answer = Some(answer);
+        invitation.proposed = None;
         let title = invitation.title.clone();
         let text = format!("{}{}", words::answer(answer), words::quoted(&title));
-        self.answered.insert(message, (title, AnswerProgress::None));
+        self.send_answer(message, title, text, (answer, None, String::new()));
+    }
+
+    /// The meeting another time can be proposed for.
+    pub(crate) fn to_propose(&self, row: usize) -> Option<About> {
+        let (_, message) = self.at(row)?;
+        let invitation = message.invitation.as_ref()?;
+        match invitation.time? {
+            InvitationTime::Timed { start, end } if invitation.can_propose => Some(About {
+                message: message.id(),
+                start,
+                end,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Sends the answer with the time that was chosen; also when its message is not shown any more.
+    pub(crate) fn propose(&mut self, proposal: Proposal) {
+        let Proposal {
+            message,
+            answer,
+            start,
+            end,
+            note,
+        } = proposal;
+        let mut shown = self.messages.iter_mut();
+        let shown = shown.find(|shown| shown.id() == message);
+        let mut title = String::new();
+        if let Some(invitation) = shown.and_then(|shown| shown.invitation.as_mut()) {
+            invitation.answer = Some(answer);
+            invitation.proposed = Some((start, end));
+            title.clone_from(&invitation.title);
+        }
+        let about = match words::quoted(&title) {
+            quoted if quoted.is_empty() => String::new(),
+            quoted => format!(" for{quoted}"),
+        };
+        let text = format!("Proposed a new time{about}");
+        self.send_answer(message, title, text, (answer, Some((start, end)), note));
+    }
+
+    fn send_answer(
+        &mut self,
+        message: MessageId,
+        title: String,
+        text: String,
+        (answer, propose, comment): (InvitationAnswer, Option<(Timestamp, Timestamp)>, String),
+    ) {
+        if !self.in_window {
+            self.answered.insert(message, (title, AnswerProgress::None));
+        }
         self.send(ReadingCommand::AnswerInvitation {
             message,
             answer,
-            propose: None,
-            comment: String::new(),
+            propose,
+            comment,
         });
         let undo = Command::Reading(ReadingCommand::UndoAnswer { message });
         self.effects.push(Effect::Tell(Notice {
@@ -1110,6 +1285,18 @@ impl ReadingView {
 }
 
 /// The row in place of messages that are folded away.
+/// The word for the pictures a message is shown without, by what its view says and what never came to it.
+fn missing(html: &HtmlBody, in_view: Missing) -> &'static str {
+    match in_view {
+        Missing::Askable => "askable",
+        // Some of them are not among its files.
+        Missing::TooMany => "full",
+        Missing::Nothing if html.message.report().data_left_out => "full",
+        Missing::Nothing if html.parts_left_out => "files",
+        Missing::Nothing => "",
+    }
+}
+
 fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
     Row {
         id: (pane, RowId::More(folded.from)),
@@ -1126,6 +1313,7 @@ fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
         spoken_name: String::new(),
         name_mismatch: false,
         pictures_blocked: false,
+        pictures_missing: "",
         pictures_from: String::new(),
         body_state: "loading",
         body_text: "".into(),
@@ -1139,4 +1327,4 @@ fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
 
 #[cfg(test)]
 #[path = "reading_view_tests.rs"]
-mod tests;
+pub(crate) mod tests;

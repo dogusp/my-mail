@@ -1,6 +1,11 @@
 //! Properties of the result for any input, over random markup made of the pieces that matter.
 
+// Helpers outside #[test] functions may unwrap too: a failure there is a failing test.
+#![allow(clippy::unwrap_used)]
+
 mod common;
+
+use std::fmt::Write as _;
 
 use common::check;
 use proptest::prelude::*;
@@ -255,6 +260,124 @@ fn piece() -> impl Strategy<Value = String> {
     ]
 }
 
+/// Elements that can be plain and some that never are, with their attributes.
+fn drawing_tag() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec![
+        "p",
+        "div",
+        "span",
+        "blockquote",
+        "a href=https://example.com/",
+        "li",
+        "td",
+        "td width=1",
+        "table",
+        "table border=0",
+        "table border=1",
+        "table rules=all",
+        "table width=100%",
+        "tr bgcolor=red",
+        "hr",
+        "img src=cid:a",
+        "mark",
+        "font color=black",
+        "font color=red",
+        "font size=7",
+        "h6",
+        "small",
+        "p hidden",
+        "body bgcolor=white",
+        "body text=#000000",
+        "div align=right",
+    ])
+}
+
+fn declaration() -> impl Strategy<Value = String> {
+    let property = prop::sample::select(vec![
+        "border",
+        "border-left",
+        "border-top",
+        "border-right",
+        "border-style",
+        "border-width",
+        "background",
+        "background-color",
+        "color",
+        "outline",
+        "box-shadow",
+        "width",
+        "height",
+        "max-width",
+        "min-height",
+        "overflow",
+        "float",
+        "display",
+        "position",
+        "transform",
+        "white-space",
+        "word-break",
+        "overflow-wrap",
+        "letter-spacing",
+        "word-spacing",
+        "line-height",
+        "font-size",
+        "font",
+        "margin",
+        "margin-left",
+        "padding",
+        "text-indent",
+        "text-decoration",
+        "vertical-align",
+        "list-style",
+        "visibility",
+        "opacity",
+        "flex",
+        "gap",
+        "text-overflow",
+        "unknown",
+    ]);
+    let value = prop::sample::select(vec![
+        "0",
+        "none",
+        "1px",
+        "600px",
+        "-9px",
+        "50%",
+        "100%",
+        "1.5",
+        "normal",
+        "nowrap",
+        "auto",
+        "inherit",
+        "initial",
+        "1px solid",
+        "solid blue 1.5pt",
+        "solid",
+        "red",
+        "black",
+        "transparent",
+        "hidden",
+        "left",
+        "block",
+        "inline",
+        "inline-block",
+        "absolute",
+        "underline",
+        "overline",
+        "12px a",
+        "12px/0 a",
+        "url(cid:a)",
+        "calc(1px * 2)",
+        "none none none solid",
+    ]);
+    (property, value, prop::bool::weighted(0.1)).prop_map(|(property, value, important)| {
+        format!(
+            "{property}:{value}{}",
+            if important { " !important" } else { "" }
+        )
+    })
+}
+
 proptest! {
     // Markup has more ways to combine than 256 cases reach; `PROPTEST_CASES` asks for still more.
     #![proptest_config(ProptestConfig::with_cases(ProptestConfig::default().cases.max(1000)))]
@@ -294,6 +417,23 @@ proptest! {
     #[test]
     fn any_style_becomes_safe_and_stable(a in css(), b in css(), c in css()) {
         check(&format!("<style>{a}{{{b}}}{c}</style><p style=\"{}\">x", b.replace('"', "&quot;")));
+    }
+
+    /// What a plain message must not have is looked for by the checker.
+    #[test]
+    fn what_is_drawn_with_never_stays_in_a_plain_message(
+        parts in prop::collection::vec((drawing_tag(), prop::collection::vec(declaration(), 0..3)), 1..5),
+        rule in prop::option::weighted(0.3, (drawing_tag(), declaration())),
+    ) {
+        let mut html = String::new();
+        if let Some((tag, declaration)) = rule {
+            let name = tag.split(' ').next().unwrap_or(tag);
+            html = format!("<style>{name}{{{declaration}}}</style>");
+        }
+        for (tag, style) in parts {
+            write!(html, "<{tag} style=\"{}\">x", style.join(";")).unwrap();
+        }
+        check(&html);
     }
 
     #[test]

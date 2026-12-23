@@ -5,7 +5,7 @@
 use my_mail_core::commands::{
     COMMANDS, Command, CommandId, availability, flags, in_message_window,
 };
-use my_mail_core::writing::AnswerKind;
+use my_mail_core::writing::{AnswerKind, DraftId};
 use my_mail_core::{
     AccountId, ActionCommand, Classification, FlagChange, FolderId, InvitationAnswer, ListScope,
     MailAction, MessageId, ThemePreference,
@@ -38,6 +38,8 @@ pub(crate) enum Does {
     Core(ActionCommand),
     /// Gives this message a window of its own.
     OpenWindow(MessageId),
+    /// Goes on writing this draft, which only this computer has.
+    GoOn(DraftId),
     /// Shows this message as it is on the wire.
     ViewSource(MessageId),
     /// Saves this message, whose subject is this, as a file.
@@ -50,6 +52,8 @@ pub(crate) enum Does {
     Name(Naming),
     /// Answers the invitation shown.
     Answer(InvitationAnswer),
+    /// Another time for it is chosen.
+    ProposeTime,
     /// The pictures of the sender shown do not load by themselves any more.
     BlockPictures,
     Theme(ThemePreference),
@@ -146,7 +150,10 @@ pub(crate) fn does(id: CommandId, folder: Option<FolderId>, acting: &Acting) -> 
         C::Archive => Does::Act(MailAction::Archive),
         C::Delete => Does::Act(MailAction::Delete),
         C::DeleteForever => Does::Act(MailAction::DeleteForever),
-        C::OpenWindow => Does::OpenWindow(acting.to_answer()?),
+        C::OpenWindow => match &now.selection.drafts_here[..] {
+            [draft] if now.selection.messages == 0 => Does::GoOn(*draft),
+            _ => Does::OpenWindow(acting.to_answer()?),
+        },
         C::ViewSource => Does::ViewSource(acting.to_answer()?),
         C::SaveAs => {
             let subject = &acting.facts().subject;
@@ -175,6 +182,7 @@ pub(crate) fn does(id: CommandId, folder: Option<FolderId>, acting: &Acting) -> 
         C::AcceptInvitation => Does::Answer(InvitationAnswer::Accepted),
         C::TentativeInvitation => Does::Answer(InvitationAnswer::Tentative),
         C::DeclineInvitation => Does::Answer(InvitationAnswer::Declined),
+        C::ProposeTime => Does::ProposeTime,
         C::BlockPictures => Does::BlockPictures,
         C::NewFolder => Does::Name(Naming::New(acting.account(false)?)),
         C::NewFolderInside => Does::Name(Naming::Inside(about?)),

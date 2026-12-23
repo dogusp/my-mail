@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -18,6 +19,7 @@ use crate::GraphEndpoint;
 use crate::delta::{self, DeltaLink, NextLink, Page, PageNext, RawNext, Round};
 use crate::error::{GraphError, ServiceError};
 use crate::folders::{self, FOLDER_SELECT, FolderChange, FolderId, FolderRecord, WellKnownFolder};
+use crate::in_hand::InHand;
 use crate::limiter::Limiter;
 use crate::messages::{self, MESSAGE_SELECT, MessageChange, MessageId, MessageRecord};
 use crate::retry::{self, RetryPolicy};
@@ -27,6 +29,8 @@ use crate::{challenge, profile, text};
 /// The largest answer read. A page of 100 messages with their recipients is well under a
 /// megabyte; a mailing list with thousands of recipients on every message is not.
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// What is said of an answer that is longer.
+const TOO_LARGE: &str = "the answer is too large";
 /// The largest error answer read; Graph's are a few hundred bytes.
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// The longest a download may take in all; what ends one that hangs is
@@ -224,14 +228,15 @@ pub(crate) enum Repeat {
     Never,
     /// Doing it twice is doing it once, but it is right only because of what was found out just
     /// before (deleting for good what is still in Deleted Items, writing over a draft nobody changed). Sent at most once and only soon
-    /// after that ([`CHECK_HOLDS`], or the moment its caller names: [`Call::not_after`]), whatever the
+    /// after that ([`CHECK_HOLDS`], or the moment its caller names: [`Call::leaves_by`], [`Call::not_after`]), whatever the
     /// answer: turned away or late, it is not done, and the caller finds out again before it asks again.
     Checked,
 }
 
-/// How long what a [`Repeat::Checked`] request rests on is taken to hold, unless its caller says: enough
-/// for one request on a slow connection, far less than Microsoft asks a throttled mailbox to wait.
-const CHECK_HOLDS: Duration = Duration::from_secs(15);
+/// How long a look at the server is taken to hold: what rests on it (writing over a draft, sending it) leaves
+/// within this time or not at all. Another device may change it meanwhile and nobody would see that, so it is
+/// enough for the request to leave, and not for a token to be renewed or for others to be done.
+pub const CHECK_HOLDS: Duration = Duration::from_secs(3);
 
 /// One request to Microsoft Graph.
 pub(crate) struct Call {
@@ -245,6 +250,10 @@ pub(crate) struct Call {
     /// requests at a time).
     weight: usize,
     upload: bool,
+    /// With `ConsistencyLevel: eventual`, which searching the directory needs.
+    eventual: bool,
+    /// Texts too long for an answer are left out of it instead of refusing it ([`shortened`]).
+    shortens: bool,
     /// Not sent after this moment.
     latest: Option<Instant>,
     /// Not waited for after this moment.
@@ -262,6 +271,8 @@ impl Call {
             repeat,
             weight: 1,
             upload: false,
+            eventual: false,
+            shortens: false,
             latest: (repeat == Repeat::Checked).then(|| Instant::now() + CHECK_HOLDS),
             answer_by: None,
         }
@@ -311,10 +322,22 @@ impl Call {
         self
     }
 
+    /// Answered from the directory's search index (`ConsistencyLevel: eventual`), which may be a little behind.
+    pub(crate) fn eventual(mut self) -> Self {
+        self.eventual = true;
+        self
+    }
+
     /// Not sent after `moment`, and given up then if there is no answer.
     pub(crate) fn not_after(mut self, moment: Instant) -> Self {
         self.latest = Some(moment);
         self.answer_by = Some(moment);
+        self
+    }
+
+    /// Not sent after `moment`; its answer is waited for as long as any other's.
+    pub(crate) fn leaves_by(mut self, moment: Instant) -> Self {
+        self.latest = Some(moment);
         self
     }
 
@@ -331,6 +354,8 @@ impl Call {
 /// the access tokens and the mailbox's limit of four requests at a time.
 pub struct GraphClient<T> {
     pub(crate) inner: Arc<Inner<T>>,
+    /// Got in advance ([`GraphClient::in_hand`]).
+    pub(crate) in_hand: Option<Arc<InHand>>,
 }
 
 pub(crate) struct Inner<T> {
@@ -338,7 +363,10 @@ pub(crate) struct Inner<T> {
     pub(crate) config: GraphConfig,
     pub(crate) tokens: T,
     pub(crate) limiter: Limiter,
-    page_size: HeaderValue,
+    /// How many items a delta page is asked to hold, and one whose items bring their whole text. Lowered when a
+    /// page was too large to read.
+    page_items: PageSize,
+    whole_items: PageSize,
     pub(crate) downloads: Semaphore,
     /// Held by the batch on its way: each may take all of the mailbox's requests.
     pub(crate) batching: Semaphore,
@@ -348,6 +376,7 @@ impl<T> Clone for GraphClient<T> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            in_hand: self.in_hand.clone(),
         }
     }
 }
@@ -380,9 +409,7 @@ impl<T: AccessTokens> GraphClient<T> {
             builder = builder.https_only(true);
         }
         let http = builder.build().map_err(GraphError::HttpClient)?;
-        let page_size =
-            HeaderValue::from_str(&format!("odata.maxpagesize={}", config.page_size.max(1)))
-                .unwrap_or_else(|_| unreachable!("digits are a valid header value"));
+        let page_items = config.page_size.max(1);
         // At least one request at a time stays free for everything that is not a download.
         let downloads = Semaphore::new(config.max_downloads());
         Ok(Self {
@@ -391,10 +418,12 @@ impl<T: AccessTokens> GraphClient<T> {
                 limiter: Limiter::new(config.max_concurrent_requests),
                 config,
                 tokens,
-                page_size,
+                page_items: PageSize::new(page_items),
+                whole_items: PageSize::new(page_items),
                 downloads,
                 batching: Semaphore::new(1),
             }),
+            in_hand: None,
         })
     }
 
@@ -658,15 +687,60 @@ impl<T: AccessTokens> GraphClient<T> {
     /// A page holds at most what `Prefer: odata.maxpagesize` asked for, which Graph may lower
     /// but not raise; one with more than ten times that (and at least 1 000) is refused rather
     /// than read, whatever its size in bytes.
-    async fn delta_page<C>(
+    pub(crate) async fn delta_page<C>(
         &self,
         url: Url,
         prefer: &[HeaderValue],
         parse: fn(&serde_json::Value) -> Result<C, &'static str>,
     ) -> Result<Page<C>, GraphError> {
-        let mut preferences = vec![self.inner.page_size.clone()];
-        preferences.extend_from_slice(prefer);
-        let body = self.get(url, Request::Delta, &preferences).await?;
+        self.page_of(url, prefer, parse, &self.inner.page_items, false)
+            .await
+    }
+
+    /// The same for items that come with their whole text (events, contacts). When a page is larger than an answer
+    /// may be, it is asked for again with fewer items, down to one, and so are the next few. One item that is too
+    /// large by itself is given to `parse` as its id alone, so that everything behind it is read all the same.
+    pub(crate) async fn whole_items_page<C>(
+        &self,
+        url: Url,
+        prefer: &[HeaderValue],
+        parse: fn(&serde_json::Value) -> Result<C, &'static str>,
+    ) -> Result<Page<C>, GraphError> {
+        self.page_of(url, prefer, parse, &self.inner.whole_items, true)
+            .await
+    }
+
+    async fn page_of<C>(
+        &self,
+        url: Url,
+        prefer: &[HeaderValue],
+        parse: fn(&serde_json::Value) -> Result<C, &'static str>,
+        size: &PageSize,
+        leaves_out: bool,
+    ) -> Result<Page<C>, GraphError> {
+        let mut shortens = false;
+        let body = loop {
+            let asked = size.now();
+            let mut preferences = vec![
+                HeaderValue::from_str(&format!("odata.maxpagesize={asked}"))
+                    .unwrap_or_else(|_| unreachable!("digits are a valid header value")),
+            ];
+            preferences.extend_from_slice(prefer);
+            let mut call = Call::get(url.clone());
+            call.kind = Request::Delta;
+            call.prefer = preferences;
+            call.shortens = shortens;
+            match self.call(&call).await {
+                Err(GraphError::UnexpectedResponse {
+                    problem: TOO_LARGE, ..
+                }) if asked > 1 => size.too_large(asked),
+                Err(GraphError::UnexpectedResponse {
+                    problem: TOO_LARGE, ..
+                }) if leaves_out && !shortens => shortens = true,
+                answer => break answer?,
+            }
+        };
+        size.fitted(self.inner.config.page_size);
         let status = body.status;
         let frame =
             delta::parse_frame(&body.bytes).map_err(|problem| unexpected(status, problem))?;
@@ -683,7 +757,13 @@ impl<T: AccessTokens> GraphClient<T> {
         let changes = frame
             .items
             .iter()
-            .map(parse)
+            .map(|item| {
+                if shortens && is_shortened(item) {
+                    parse(&serde_json::json!({ "id": item.get("id") }))
+                } else {
+                    parse(item)
+                }
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|problem| unexpected(status, problem))?;
         let next = match frame.next {
@@ -704,7 +784,7 @@ impl<T: AccessTokens> GraphClient<T> {
 
     /// A link the caller kept, if it is under the configured Graph address: one stored for
     /// another address is unusable, and the round starts again.
-    fn stored(&self, url: &Url) -> Result<Url, GraphError> {
+    pub(crate) fn stored(&self, url: &Url) -> Result<Url, GraphError> {
         if self.inner.config.endpoint.owns(url) {
             Ok(url.clone())
         } else {
@@ -740,11 +820,15 @@ impl<T: AccessTokens> GraphClient<T> {
         let opened = self.open(call).await?;
         // The slot is held until the answer is read. It was done, whatever becomes of the answer;
         // only what it says can still be lost.
+        let status = opened.response.status().as_u16();
+        let bytes = if call.shortens {
+            read_shortened(opened.response).await
+        } else {
+            read_body(opened.response, MAX_BODY_BYTES).await
+        };
         Ok(Body {
-            status: opened.response.status().as_u16(),
-            bytes: read_body(opened.response, MAX_BODY_BYTES)
-                .await
-                .map_err(|error| call.failed(error))?,
+            status,
+            bytes: bytes.map_err(|error| call.failed(error))?,
         })
     }
 
@@ -783,7 +867,7 @@ impl<T: AccessTokens> GraphClient<T> {
         if !self.inner.config.endpoint.owns(&call.url) {
             return Err(GraphError::ForeignLink);
         }
-        let token = self.inner.tokens.access_token().await?;
+        let token = self.token().await?;
         match self.send(call, &token).await? {
             Answer::Opened(opened) => return Ok(opened),
             Answer::Unauthorized {
@@ -798,13 +882,13 @@ impl<T: AccessTokens> GraphClient<T> {
             }
             Answer::Unauthorized { claims: None, .. } => {
                 tracing::debug!("Microsoft Graph refused the access token; refreshing it once");
-                self.inner.tokens.reject(&token).await;
+                self.reject(&token).await;
                 if call.repeat == Repeat::Checked {
                     return Err(GraphError::CheckAgain);
                 }
             }
         }
-        let token = self.inner.tokens.access_token().await?;
+        let token = self.token().await?;
         match self.send(call, &token).await? {
             Answer::Opened(opened) => Ok(opened),
             Answer::Unauthorized { error, claims } => {
@@ -824,8 +908,6 @@ impl<T: AccessTokens> GraphClient<T> {
                 None => policy.max_delay,
             };
             let slot = self
-                .inner
-                .limiter
                 .slots(call.weight, longest_wait)
                 .await
                 .map_err(|left| GraphError::MailboxPaused { retry_after: left })?;
@@ -928,6 +1010,9 @@ impl<T: AccessTokens> GraphClient<T> {
                 .header(CONTENT_TYPE, "application/json")
                 .timeout(limit)
         };
+        if call.eventual {
+            builder = builder.header("ConsistencyLevel", "eventual");
+        }
         for preference in &call.prefer {
             builder = builder.header("Prefer", preference.clone());
         }
@@ -1077,6 +1162,11 @@ fn any_cause(
     false
 }
 
+/// Whether an answer came and could not be understood: about one item, this is a fault of that item.
+pub(crate) fn makes_no_sense(error: &GraphError) -> bool {
+    matches!(error, GraphError::UnexpectedResponse { status: 200, .. })
+}
+
 /// The answer's body, at most `limit` bytes.
 pub(crate) async fn read_body(
     mut response: reqwest::Response,
@@ -1088,7 +1178,7 @@ pub(crate) async fn read_body(
         if body.len() + chunk.len() > limit {
             return Err(GraphError::UnexpectedResponse {
                 status,
-                problem: "the answer is too large",
+                problem: TOO_LARGE,
             });
         }
         body.extend_from_slice(&chunk);
@@ -1096,9 +1186,175 @@ pub(crate) async fn read_body(
     Ok(body)
 }
 
+/// How many items pages are asked to hold: fewer after one that was too large, and more again after some that were not.
+/// Without that, one large item would make every later round one of single items.
+struct PageSize {
+    items: AtomicU32,
+    /// Pages read since it last changed.
+    fitted: AtomicU32,
+}
+
+impl PageSize {
+    fn new(items: u32) -> Self {
+        Self {
+            items: AtomicU32::new(items),
+            fitted: AtomicU32::new(0),
+        }
+    }
+
+    fn now(&self) -> u32 {
+        self.items.load(Ordering::Relaxed)
+    }
+
+    fn too_large(&self, asked: u32) {
+        self.items.fetch_min((asked / 4).max(1), Ordering::Relaxed);
+        self.fitted.store(0, Ordering::Relaxed);
+    }
+
+    /// `most` is what the configuration says.
+    fn fitted(&self, most: u32) {
+        let now = self.now();
+        if now >= most {
+            return;
+        }
+        if self.fitted.fetch_add(1, Ordering::Relaxed) + 1 >= PAGES_UNTIL_LARGER {
+            self.fitted.store(0, Ordering::Relaxed);
+            let larger = now.saturating_mul(4).min(most);
+            self.items.store(larger, Ordering::Relaxed);
+        }
+    }
+}
+
+/// So many pages must have fitted before larger ones are asked for.
+const PAGES_UNTIL_LARGER: u32 = 8;
+/// The longest text kept of an answer that is shortened.
+const MAX_KEPT_TEXT: usize = 4 * 1024 * 1024;
+/// How much is received of such an answer; none of it is held but what stays.
+const MAX_SHORTENED_BYTES: usize = 256 * 1024 * 1024;
+/// What stands in the place of a text that was left out. Not a text, so that nobody can write it into one.
+const LEFT_OUT: &str = "@my-mail.leftOut";
+
+/// The answer's body without the texts longer than [`MAX_KEPT_TEXT`]; what is left is at most
+/// [`MAX_BODY_BYTES`], as in every answer.
+async fn read_shortened(mut response: reqwest::Response) -> Result<Vec<u8>, GraphError> {
+    let too_large = GraphError::UnexpectedResponse {
+        status: response.status().as_u16(),
+        problem: TOO_LARGE,
+    };
+    let mut shortener = Shortener::new(MAX_KEPT_TEXT);
+    let mut received = 0_usize;
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        received = received.saturating_add(chunk.len());
+        shortener.add(&chunk);
+        if received > MAX_SHORTENED_BYTES || shortener.kept.len() > MAX_BODY_BYTES {
+            return Err(too_large);
+        }
+    }
+    Ok(shortener.kept)
+}
+
+/// Takes the long texts out of JSON while it arrives.
+struct Shortener {
+    kept: Vec<u8>,
+    longest: usize,
+    /// Where the text begins that is being read.
+    text: Option<usize>,
+    is_escaped: bool,
+    is_left_out: bool,
+}
+
+impl Shortener {
+    fn new(longest: usize) -> Self {
+        Self {
+            kept: Vec::new(),
+            longest,
+            text: None,
+            is_escaped: false,
+            is_left_out: false,
+        }
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let Some(start) = self.text else {
+                if byte == b'"' {
+                    self.text = Some(self.kept.len());
+                }
+                self.kept.push(byte);
+                continue;
+            };
+            let is_end = byte == b'"' && !self.is_escaped;
+            self.is_escaped = byte == b'\\' && !self.is_escaped;
+            if !self.is_left_out {
+                self.kept.push(byte);
+                if self.kept.len() - start > self.longest.saturating_add(2) {
+                    self.kept.truncate(start);
+                    self.kept
+                        .extend_from_slice(format!("{{\"{LEFT_OUT}\":true}}").as_bytes());
+                    self.is_left_out = true;
+                }
+            }
+            if is_end {
+                self.text = None;
+                self.is_left_out = false;
+            }
+        }
+    }
+}
+
+/// Whether a text was left out of this, wherever in it.
+fn is_shortened(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.contains_key(LEFT_OUT) || object.values().any(is_shortened)
+        }
+        serde_json::Value::Array(items) => items.iter().any(is_shortened),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_texts_are_left_out_wherever_the_answer_is_cut() {
+        let json =
+            r#"{"a":"12345","b":["123456","\"\\\"\"\\",{"c":"123456789"}],"d":"","e":"\u00e9"}"#;
+        let expected = serde_json::json!({
+            "a": "12345", "b": [{LEFT_OUT: true}, {LEFT_OUT: true}, {"c": {LEFT_OUT: true}}],
+            "d": "", "e": {LEFT_OUT: true}
+        });
+        for size in 1..json.len() {
+            let mut shortener = Shortener::new(5);
+            json.as_bytes()
+                .chunks(size)
+                .for_each(|chunk| shortener.add(chunk));
+            let read: serde_json::Value = serde_json::from_slice(&shortener.kept).unwrap();
+            assert_eq!(read, expected, "{size}");
+            assert!(
+                is_shortened(&read) && is_shortened(&read["b"][2]) && !is_shortened(&read["a"])
+            );
+        }
+        let mut shortener = Shortener::new(100);
+        shortener.add(json.as_bytes());
+        assert_eq!(shortener.kept, json.as_bytes());
+    }
+
+    #[test]
+    fn pages_grow_again() {
+        let size = PageSize::new(100);
+        for smaller in [25, 6, 1, 1] {
+            size.too_large(size.now());
+            assert_eq!(size.now(), smaller);
+        }
+        for larger in [4, 16, 64, 100, 100] {
+            for _ in 0..PAGES_UNTIL_LARGER {
+                size.fitted(100);
+            }
+            assert_eq!(size.now(), larger);
+        }
+    }
 
     #[test]
     fn the_configuration_keeps_its_limits() {

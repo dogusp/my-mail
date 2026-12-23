@@ -5,21 +5,22 @@ use std::fmt::Write as _;
 
 use html5ever::Attribute;
 
+use crate::aloud::{Aloud, Gap, ReadAloud};
 use crate::css::{
-    Context, Display, Drawn, Known, Size, Style, StyleSheets, THICKEST_LINE, is_colour,
-    write_string,
+    Context, Display, Known, Place, Resize, Scale, Sight, Size, Style, StyleSheets, write_string,
 };
 use crate::dom::{DOCUMENT, Node, NodeData, NodeId, attribute};
 use crate::found::Found;
 use crate::links::LinkText;
 use crate::names::{
-    BODY_ELEMENT, allowed_element, attribute_allowed, dropped_with_content, grows, is_block,
-    is_reserved, is_void,
+    BODY_ELEMENT, allowed_element, attribute_allowed, dropped_with_content, is_block, is_reserved,
+    is_void,
 };
-use crate::policy::Policy;
+use crate::plain;
+use crate::policy::{Policy, Purpose};
 use crate::report::LimitsReached;
-use crate::text::{clean_attribute, clean_chars};
-use crate::urls::{ImageSource, LinkTarget, first_candidate, image_source, is_remote, link_target};
+use crate::text::{Drawing, clean_attribute, clean_chars};
+use crate::urls::{LinkTarget, first_candidate, image_source, is_remote, link_target};
 
 /// The result of a walk.
 pub(crate) struct Written {
@@ -30,10 +31,17 @@ pub(crate) struct Written {
     pub(crate) found: Found,
     /// In the order the links start.
     pub(crate) links: Vec<LinkText>,
+    /// Everything in it is on the list of a plain message ([`crate::plain`]), and it is written as one.
+    pub(crate) plain: bool,
+    /// What a screen reader says of it.
+    aloud: ReadAloud,
 }
 
 /// Writes the message in `nodes`. `source_len` is the length of the HTML it was parsed from. In the
 /// `last_rounds` a value that is not yet as it would be written is left out.
+///
+/// For our viewer it is written as a plain message first. What is not one stops at the first thing that is not on the
+/// list, and is written as its sender made it.
 pub(crate) fn write(
     nodes: &[Node],
     source_len: usize,
@@ -41,19 +49,61 @@ pub(crate) fn write(
     last_rounds: bool,
     reached: &mut LimitsReached,
 ) -> Written {
+    if policy.purpose == Purpose::Writing {
+        return write_as(nodes, source_len, policy, last_rounds, false, None, reached);
+    }
+    let mut reached_plain = *reached;
+    let written = write_as(
+        nodes,
+        source_len,
+        policy,
+        last_rounds,
+        true,
+        None,
+        &mut reached_plain,
+    );
+    if written.plain {
+        *reached = reached_plain;
+        return written;
+    }
+    write_as(nodes, source_len, policy, last_rounds, false, None, reached)
+}
+
+/// The text of the message in `nodes` for a screen reader: what is seen of it, `most` bytes at most.
+pub(crate) fn aloud(nodes: &[Node], source_len: usize, policy: &Policy, most: usize) -> ReadAloud {
+    let reached = &mut LimitsReached::default();
+    // As it was made: a plain message leaves out nothing that is read.
+    write_as(nodes, source_len, policy, false, false, Some(most), reached).aloud
+}
+
+/// Writes the message as a `plain` one, or as its sender made it. The result says when it is not plain;
+/// then there is not all of it. When it is to be read `aloud`, so many bytes of its text for a screen
+/// reader are collected.
+fn write_as(
+    nodes: &[Node],
+    source_len: usize,
+    policy: &Policy,
+    last_rounds: bool,
+    plain: bool,
+    aloud: Option<usize>,
+    reached: &mut LimitsReached,
+) -> Written {
     let write_with = |known: Known, reached: &mut LimitsReached| {
         let mut writer = Writer {
             nodes,
             policy,
             last_rounds,
+            plain,
+            beyond_plain: false,
             reached,
             out: String::new(),
             found: Found::default(),
-            sheets: StyleSheets::with(known),
+            sheets: StyleSheets::with(known, plain),
             sheets_in_head: 0,
             links: Vec::new(),
             open_links: Vec::new(),
             seen: Seen::default(),
+            aloud: aloud.map(Aloud::new),
             steps: Vec::new(),
             depth: 0,
             elements: 0,
@@ -61,6 +111,7 @@ pub(crate) fn write(
             // a formatting element again (`<b><p>x</b><p>y`). Only hostile mail repeats much that
             // way.
             attribute_bytes_left: source_len.saturating_mul(2),
+            drawing: Drawing::default(),
             at_start_of_pre: false,
             full: false,
         };
@@ -73,14 +124,21 @@ pub(crate) fn write(
             css: writer.sheets.css,
             found: writer.found,
             links: writer.links,
+            plain: plain && !writer.beyond_plain,
+            aloud: writer.aloud.map(Aloud::finish).unwrap_or_default(),
         };
         (written, known)
     };
-    let (written, known) = write_with(Known::default(), reached);
+    let first = if aloud.is_some() {
+        Known::for_reading()
+    } else {
+        Known::default()
+    };
+    let (written, known) = write_with(first, reached);
     match known {
         // A sheet in the body counts for what stands before it too.
-        Some(known) => write_with(known, reached).0,
-        None => written,
+        Some(known) if written.plain || !plain => write_with(known, reached).0,
+        _ => written,
     }
 }
 
@@ -91,15 +149,13 @@ enum Step {
     /// Look through nodes that are not written, and their next siblings. The flag says whether
     /// style sheets count there.
     Dropped(NodeId, bool),
-    /// A line under what was written.
-    Separator,
     /// Write an end tag.
     Close(&'static str),
     /// The innermost link ends.
     EndLink,
-    /// What stood in an element is over: things are as visible as before it. The flag says whether
-    /// it was a block, and the name whether what follows stands beside it.
-    Leave(Seen, bool, &'static str),
+    /// What stood in an element is over: things are as visible as before it. What stands between it and
+    /// what follows comes with it.
+    Leave(Seen, Gap),
 }
 
 /// What hides the place in the message that is being written, as far as styles tell.
@@ -112,12 +168,14 @@ struct Seen {
     invisible: bool,
     /// The text is too small to read.
     unreadable: bool,
-    /// The text takes less room than its length says.
-    dense: bool,
-    /// In a cell of a table.
+    /// What is seen, for a screen reader.
+    sight: Sight,
+    /// How many lists it is in, for a screen reader.
+    lists: usize,
+    /// In a table, for a plain message.
     in_cell: bool,
-    /// How wide the bars of the quotes around it are together, in pixels.
-    bars: f64,
+    /// How small or large the text is, for a plain message.
+    scale: Scale,
 }
 
 impl Seen {
@@ -148,10 +206,15 @@ struct Look {
     shows_nothing: bool,
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent facts, not a state.
 struct Writer<'a> {
     nodes: &'a [Node],
     policy: &'a Policy,
     last_rounds: bool,
+    /// The message is written as a plain one.
+    plain: bool,
+    /// It is not: what is written of it is of no use.
+    beyond_plain: bool,
     reached: &'a mut LimitsReached,
     out: String,
     found: Found,
@@ -163,11 +226,14 @@ struct Writer<'a> {
     /// link may hold links of its own.
     open_links: Vec<usize>,
     seen: Seen,
+    aloud: Option<Aloud>,
     steps: Vec<Step>,
     /// How many elements are open inside the body.
     depth: usize,
     elements: usize,
     attribute_bytes_left: usize,
+    /// Whether the text so far draws, for a plain message.
+    drawing: Drawing,
     /// Whether nothing was written since a `<pre>` tag: the parser drops a line feed there.
     at_start_of_pre: bool,
     /// Whether a limit was reached: nothing more is written, only closed.
@@ -208,7 +274,7 @@ impl<'a> Writer<'a> {
                 Some(inner) => (inner, self.nodes[inner].first_child),
                 None => (body, self.nodes[body].first_child),
             };
-            self.body_attributes(self.nodes[html].attrs(), self.nodes[container].attrs());
+            self.body_attributes(self.nodes[html].attrs(), container);
             self.out.push('>');
             self.steps.extend(first.map(Step::Siblings));
             self.run();
@@ -254,14 +320,15 @@ impl<'a> Writer<'a> {
                     self.out.push_str(name);
                     self.out.push('>');
                 }
-                Step::Separator => self.found.separator(),
                 Step::EndLink => {
                     self.open_links.pop();
                 }
-                Step::Leave(seen, block, name) => {
+                Step::Leave(seen, gap) => {
+                    // It is over as something that is there, or was not.
+                    self.edge(gap);
                     self.seen = seen;
-                    if block {
-                        self.block_edge(name);
+                    if let Some(aloud) = &mut self.aloud {
+                        aloud.close_lists(seen.lists);
                     }
                 }
             }
@@ -283,7 +350,7 @@ impl<'a> Writer<'a> {
                     return self.dropped(id, true);
                 }
                 match allowed_element(name) {
-                    Some(name) => self.element(name, attrs, node.first_child),
+                    Some(name) => self.element(name, attrs, id),
                     // Its content stays.
                     None => self.steps.extend(node.first_child.map(Step::Siblings)),
                 }
@@ -292,8 +359,8 @@ impl<'a> Writer<'a> {
     }
 
     /// Writes an allowed element's start tag and plans the rest of it.
-    fn element(&mut self, name: &'static str, attrs: &[Attribute], first_child: Option<NodeId>) {
-        let content = first_child.map(Step::Siblings);
+    fn element(&mut self, name: &'static str, attrs: &[Attribute], id: NodeId) {
+        let content = self.nodes[id].first_child.map(Step::Siblings);
         if self.depth >= self.policy.limits.max_depth && !is_void(name) {
             self.reached.depth = true;
             self.steps.extend(content);
@@ -313,9 +380,18 @@ impl<'a> Writer<'a> {
         self.attribute_bytes_left = left;
 
         let outside = self.seen;
-        let look = self.look(name, attrs);
-        let mut tag = format!("<{name}");
+        let look = self.look(name, attrs, id);
+        let mut name = name;
+        let mut tag = String::from("<");
         let mut target = None;
+        if self.plain && !self.is_tracker(name, attrs, &look) {
+            let Some(written) = self.plain_element(name, attrs, &look, id, &mut tag) else {
+                return self.give_up();
+            };
+            name = written;
+        } else {
+            tag.push_str(name);
+        }
         if name == "img" {
             let kept = self.image(attrs, &look, &mut tag);
             self.seen = outside;
@@ -323,8 +399,10 @@ impl<'a> Writer<'a> {
                 return;
             }
         } else {
-            for attr in attrs {
-                self.attribute(name, attr, &look, &mut tag);
+            if !self.plain {
+                for attr in attrs {
+                    self.attribute(name, attr, &look, &mut tag);
+                }
             }
             if name == "a"
                 && let Some(LinkTarget::Url(url)) = attribute(attrs, "href").and_then(link_target)
@@ -345,23 +423,20 @@ impl<'a> Writer<'a> {
         self.out.push_str(&tag);
         self.elements += 1;
         self.at_start_of_pre = name == "pre";
-        let block = match look.size.display {
-            Some(display) => display == Display::Block,
-            None => is_block(name) || matches!(name, "br" | "td" | "th"),
+        let gap = match look.size.display {
+            Some(Display::Block) => Gap::Line,
+            None if is_block(name) || name == "br" => Gap::Line,
+            None if matches!(name, "td" | "th") => Gap::Cell,
+            Some(_) | None => Gap::None,
         };
-        if block {
-            self.block_edge(name);
-        }
-        let underlined = name != "img" && self.lines(name, attrs, &look);
+        self.edge(gap);
+        self.read_list(name, attrs);
         if is_void(name) {
             self.seen = outside;
             return;
         }
         self.depth += 1;
-        self.steps.push(Step::Leave(outside, block, name));
-        if underlined {
-            self.steps.push(Step::Separator);
-        }
+        self.steps.push(Step::Leave(outside, gap));
         self.steps.push(Step::Close(name));
         if let Some(target) = target {
             self.open_links.push(self.links.len());
@@ -372,7 +447,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Reads what styles say about an element and enters it.
-    fn look(&mut self, name: &str, attrs: &[Attribute]) -> Look {
+    fn look(&mut self, name: &str, attrs: &[Attribute], id: NodeId) -> Look {
         let style = attribute(attrs, "style").map_or_else(Style::default, |css| {
             Style::of_attribute(css, &mut self.found)
         });
@@ -389,6 +464,7 @@ impl<'a> Writer<'a> {
             .overridden_by(self.sheets.size_of(name, attrs))
             .overridden_by(style.size);
         self.seen = self.seen.inside(&size, attrs);
+        self.see(id, &style);
         Look {
             shows_nothing: size.is_pixel() || self.is_never_seen(),
             style,
@@ -396,100 +472,108 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// A block begins or ends.
-    fn block_edge(&mut self, name: &str) {
-        self.link_text("\n");
-        // The cells of a row stand beside each other.
-        if !matches!(name, "td" | "th") {
-            self.found.new_line();
+    /// Notes what is seen inside an element, for a screen reader.
+    fn see(&mut self, id: NodeId, style: &Style) {
+        if let Some(rules) = &mut self.sheets.known.sight {
+            self.seen.sight = self.seen.sight.inside(rules, self.nodes, id, style);
         }
     }
 
-    /// Notes the lines an element draws; whether there is one under it, which is yet to come.
-    fn lines(&mut self, name: &str, attrs: &[Attribute], look: &Look) -> bool {
-        self.found.side_by_side |= look.style.puts_side_by_side();
-        let flow = look.style.flow();
-        self.found.boxes |= flow.overlays || (flow.fixed_height && !grows(name));
-        self.seen.dense |= flow.dense
-            || matches!(name, "pre" | "nobr" | "small" | "sub" | "sup" | "h5" | "h6")
-            || attribute(attrs, "nowrap").is_some();
-        self.seen.in_cell |= matches!(name, "td" | "th");
-        let number = |name| attribute(attrs, name).map(|value| dimension(value).unwrap_or(1.0));
-        let given = |name, nothing: &str| {
-            attribute(attrs, name).is_some_and(|value| !value.trim().eq_ignore_ascii_case(nothing))
-        };
-        self.found.boxes |= match name {
-            "table" => {
-                number("border").is_some_and(|border| border != 0.0)
-                    || given("frame", "void")
-                    || given("rules", "none")
-            }
-            // Black on yellow in every browser.
-            "mark" => true,
-            "hr" => {
-                look.size.maybe_higher
-                    || look
-                        .size
-                        .height
-                        .is_some_and(|height| height > THICKEST_LINE)
-                    || number("size").is_some_and(|size| size > THICKEST_LINE)
-            }
-            _ => false,
-        };
-        let drawn = look.style.frame().drawn();
-        if name == "hr" {
-            // Its own border is the line, on however many of its sides.
-            self.found.boxes |= drawn == Drawn::Box && look.style.frame().is_thick();
-            self.found.separator();
-            return false;
+    /// Something begins or ends that stands apart from what is around it.
+    fn edge(&mut self, gap: Gap) {
+        if gap >= Gap::Cell {
+            self.link_text("\n");
         }
-        let quotes =
-            matches!(name, "blockquote" | "div") && look.size.display != Some(Display::Inline);
-        match drawn {
-            Drawn::Nothing => {}
-            // The lines of cells make a grid.
-            _ if matches!(name, "td" | "th" | "tr") => self.found.boxes = true,
-            Drawn::Top => self.found.separator(),
-            Drawn::Bottom => return true,
-            Drawn::Left | Drawn::Right if quotes => {
-                self.seen.bars += look.style.frame().width();
-                self.found.boxes |= self.seen.in_cell;
-                self.found.quote_bar(drawn == Drawn::Left, self.seen.bars);
-            }
-            Drawn::Left | Drawn::Right | Drawn::Box => self.found.boxes = true,
+        if !self.seen.sight.gone
+            && let Some(aloud) = &mut self.aloud
+        {
+            aloud.gap(gap);
         }
-        false
     }
 
-    /// Notes a picture that can be a bar of ours as a whole.
-    fn picture_as_a_box(&mut self, attrs: &[Attribute], look: &Look, source: &ImageSource) {
-        if matches!(source, ImageSource::Refused | ImageSource::RefusedRemote) {
+    /// Notes a list or an item of one, for a screen reader.
+    fn read_list(&mut self, name: &str, attrs: &[Attribute]) {
+        let is_read = self.is_read();
+        let Some(aloud) = &mut self.aloud else {
             return;
+        };
+        let number = |name| attribute(attrs, name).and_then(|number| number.trim().parse().ok());
+        match name {
+            "ol" => aloud.open_list(Some(number("start").unwrap_or(1))),
+            "ul" => aloud.open_list(None),
+            "li" if is_read => aloud.item(number("value")),
+            _ => {}
         }
-        self.found.boxes |= look.style.frame().drawn() != Drawn::Nothing
-            || attribute(attrs, "border")
-                .and_then(dimension)
-                .is_some_and(|border| border != 0.0);
-        let size = &look.size;
-        let unsure = size.maybe_wider || self.sheets.known.widths_elsewhere;
-        let own = match source {
-            ImageSource::Data { width, height, .. } => {
-                Some((f64::from(*width), f64::from(*height)))
+        self.seen.lists = aloud.depth();
+    }
+
+    /// Whether a screen reader is to say what is written now.
+    fn is_read(&self) -> bool {
+        self.seen.sight.is_seen()
+    }
+
+    /// The message is not plain: nothing more is written of it as one.
+    fn give_up(&mut self) {
+        self.beyond_plain = true;
+        self.full = true;
+        self.steps.clear();
+    }
+
+    /// Whether an element is a remote picture that shows nothing, of which nothing is left.
+    fn is_tracker(&self, name: &str, attrs: &[Attribute], look: &Look) -> bool {
+        name == "img"
+            && self.shows_nothing(&look.size)
+            && image_source(picture_of(attrs), self.policy).is_remote()
+    }
+
+    /// Writes the name and the attributes of an element as a plain message has them, enters it and
+    /// returns what it is written as; `None` when it is not on the list.
+    fn plain_element(
+        &mut self,
+        name: &'static str,
+        attrs: &[Attribute],
+        look: &Look,
+        id: NodeId,
+        tag: &mut String,
+    ) -> Option<&'static str> {
+        let nodes = self.nodes;
+        if name == "hr" {
+            // Outlook on the web puts one above the message that was answered.
+            return plain::starts_with_a_label(nodes, nodes[id].next).then(|| {
+                tag.push_str("br");
+                "br"
+            });
+        }
+        let in_link = name == "a" || !self.open_links.is_empty();
+        let in_table = plain::is_of_a_table(name);
+        let style = look.style.plain(Place {
+            in_sheet: false,
+            block: is_block(name),
+            cell: in_table,
+            link: in_link,
+        })?;
+        let written = plain::element(name, &style, self.seen.in_cell, || {
+            plain::starts_with_a_label(nodes, nodes[id].first_child)
+        })?;
+        tag.push_str(written);
+        self.seen.in_cell |= in_table;
+        let has_size = name == "font" && attribute(attrs, "size").is_some();
+        self.seen.scale = self
+            .seen
+            .scale
+            .inside(name)?
+            .after(has_size.then_some(Resize::To))?
+            .after(style.step)?;
+        for attr in attrs {
+            if &*attr.name.local == "style" && attr.name.ns.is_empty() {
+                if !style.css.is_empty() && self.is_final(&style.css, &attr.value) {
+                    push_attribute("style", &style.css, tag);
+                }
+            } else if plain::attribute(written, attr, in_link)? {
+                self.attribute(written, attr, look, tag);
             }
-            _ => None,
-        };
-        let width = size.width.filter(|_| !unsure);
-        let height = size.height.filter(|_| !size.maybe_higher);
-        let (width, height) = match (width, height, own) {
-            // The other side follows the one that is given.
-            (Some(width), None, Some((w, h))) => (Some(width), Some(width * h / w.max(1.0))),
-            (None, Some(height), Some((w, h))) if !unsure => {
-                (Some(height * w / h.max(1.0)), Some(height))
-            }
-            (None, None, Some((w, h))) if !unsure => (Some(w), Some(h)),
-            given => (given.0, given.1),
-        };
-        self.found.picture_of_size(width, height);
+        }
+        Some(written)
     }
 
     /// Whether what is written now is hidden, and no rule could show it at another width.
@@ -549,13 +633,7 @@ impl<'a> Writer<'a> {
                 let value = raw.to_ascii_lowercase();
                 matches!(&*value, "ltr" | "rtl" | "auto").then_some(value)
             }
-            _ => {
-                // Only colours of text and backgrounds decide about the paper, as in CSS.
-                if name == "bgcolor" || (element == "font" && name == "color") {
-                    self.found.sets_colours |= is_colour(raw);
-                }
-                Some(clean_attribute(raw))
-            }
+            _ => Some(clean_attribute(raw)),
         };
         if let Some(value) = value.filter(|value| self.is_final(value, raw)) {
             push_attribute(name, &value, tag);
@@ -570,18 +648,12 @@ impl<'a> Writer<'a> {
 
     /// Writes the attributes of an `<img>`; `false` when the picture is not kept at all.
     fn image(&mut self, attrs: &[Attribute], look: &Look, tag: &mut String) -> bool {
-        // `srcset` offers the same picture in other sizes. One is enough, and the fewer addresses
-        // there are, the fewer can be told apart by the sender.
-        let raw = attribute(attrs, "src")
-            .filter(|src| !src.trim_ascii().is_empty())
-            .or_else(|| attribute(attrs, "srcset").map(first_candidate))
-            .unwrap_or("");
+        let raw = picture_of(attrs);
         let source = image_source(raw, self.policy);
         if source.is_remote() && self.shows_nothing(&look.size) {
             self.found.remote.tracking_pixels += 1;
             return false;
         }
-        self.picture_as_a_box(attrs, look, &source);
         let mut url = self
             .found
             .picture(source)
@@ -602,6 +674,11 @@ impl<'a> Writer<'a> {
             && !self.shows_nothing(&look.size)
         {
             self.link_text(&format!(" {alt} "));
+            if self.is_read()
+                && let Some(aloud) = &mut self.aloud
+            {
+                aloud.words(&clean_attribute(alt));
+            }
         }
         true
     }
@@ -619,7 +696,8 @@ impl<'a> Writer<'a> {
 
     /// Writes the attributes of the body's stand-in: those of any element, and the old ones for
     /// colours, which only `<body>` knows, as a style.
-    fn body_attributes(&mut self, html: &[Attribute], body: &[Attribute]) {
+    fn body_attributes(&mut self, html: &[Attribute], id: NodeId) {
+        let body = self.nodes[id].attrs();
         let mut tag = String::new();
         let mut style = String::new();
         for (name, property) in [("bgcolor", "background-color"), ("text", "color")] {
@@ -645,12 +723,28 @@ impl<'a> Writer<'a> {
             size: Size::default(),
             shows_nothing: false,
         };
-        self.found.boxes |= look.style.frame().drawn() != Drawn::Nothing;
-        self.found.side_by_side |= look.style.puts_side_by_side();
-        let flow = look.style.flow();
-        self.found.boxes |= flow.overlays || flow.fixed_height;
-        self.seen.dense |= flow.dense;
+        self.see(id, &look.style);
+        let plain = if self.plain {
+            let place = Place {
+                block: true,
+                ..Place::default()
+            };
+            let style = look.style.plain(place).filter(|style| style.line.is_none());
+            let scale = style
+                .as_ref()
+                .and_then(|style| Scale::default().after(style.step));
+            let (Some(style), Some(scale)) = (style, scale) else {
+                return self.give_up();
+            };
+            self.seen.scale = scale;
+            Some(style.css)
+        } else {
+            None
+        };
         for attr in body.iter().filter(|attr| &*attr.name.local != "style") {
+            if self.plain && plain::attribute(BODY_ELEMENT, attr, false).is_none() {
+                return self.give_up();
+            }
             self.attribute(BODY_ELEMENT, attr, &look, &mut tag);
         }
         for attr in html {
@@ -659,13 +753,15 @@ impl<'a> Writer<'a> {
                 self.attribute(BODY_ELEMENT, attr, &look, &mut tag);
             }
         }
-        let css = look.style.write(
-            &mut Context {
-                policy: self.policy,
-                found: &mut self.found,
-            },
-            false,
-        );
+        let css = plain.unwrap_or_else(|| {
+            look.style.write(
+                &mut Context {
+                    policy: self.policy,
+                    found: &mut self.found,
+                },
+                false,
+            )
+        });
         if !css.is_empty() && settled && self.is_final(&css, own) {
             push_attribute("style", &css, &mut tag);
         }
@@ -677,12 +773,19 @@ impl<'a> Writer<'a> {
     }
 
     fn text(&mut self, text: &str) {
+        if self.plain && self.drawing.draws(text) {
+            return self.give_up();
+        }
         let max = self.policy.limits.max_output_bytes;
         let start = self.out.len();
-        let mut link_text = (!self.open_links.is_empty()).then(String::new);
-        if !self.seen.text_is_hidden() && !self.seen.dense {
-            self.found.read(text);
+        if self.is_read()
+            && let Some(aloud) = &mut self.aloud
+        {
+            let clean: String = clean_chars(text).collect();
+            aloud.text(&clean, self.seen.sight.keeps_lines);
+            self.full |= aloud.is_full();
         }
+        let mut link_text = (!self.open_links.is_empty()).then(String::new);
         for c in clean_chars(text) {
             if std::mem::take(&mut self.at_start_of_pre) && c == '\n' {
                 self.at_start_of_pre = true;
@@ -748,6 +851,9 @@ impl<'a> Writer<'a> {
                 &mut context,
             );
         }
+        if self.sheets.beyond_plain {
+            self.give_up();
+        }
     }
 }
 
@@ -793,8 +899,17 @@ fn fetches(name: &str, attrs: &[Attribute]) -> bool {
     }
 }
 
+/// The address of an `<img>`'s picture. `srcset` offers the same picture in other sizes: one is enough,
+/// and the fewer addresses there are, the fewer can be told apart by the sender.
+fn picture_of(attrs: &[Attribute]) -> &str {
+    attribute(attrs, "src")
+        .filter(|src| !src.trim_ascii().is_empty())
+        .or_else(|| attribute(attrs, "srcset").map(first_candidate))
+        .unwrap_or("")
+}
+
 /// A `width` or `height` attribute in pixels, read as browsers do: the digits at its start.
-fn dimension(value: &str) -> Option<f64> {
+pub(crate) fn dimension(value: &str) -> Option<f64> {
     let value = value.trim_ascii_start();
     let digits = value.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
     if digits.starts_with('%') {

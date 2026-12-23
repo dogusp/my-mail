@@ -27,12 +27,12 @@ use crate::text;
 use crate::tokens::AccessTokens;
 
 /// The properties of an attachment asked for: everything but its content.
-const ATTACHMENT_SELECT: &str =
+pub(crate) const ATTACHMENT_SELECT: &str =
     "id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId";
 /// `$expand`: the item an attachment is.
 const EXPAND_ITEM: &str = "microsoft.graph.itemattachment/item";
 /// The most attachments of one message. Exchange Online allows 250 on a message.
-const MAX_ATTACHMENTS: usize = 1_000;
+pub(crate) const MAX_ATTACHMENTS: usize = 1_000;
 /// The longest name shown, in characters.
 const MAX_SHOWN_NAME_CHARS: usize = 512;
 /// The longest media type and the longest content id kept, in bytes (a header line's limit).
@@ -300,7 +300,7 @@ impl<T: AccessTokens> GraphClient<T> {
         self.me(path.into_iter().chain(part))
     }
 
-    async fn download<W>(
+    pub(crate) async fn download<W>(
         &self,
         url: Url,
         to: &mut W,
@@ -500,6 +500,15 @@ mod tests {
         assert_eq!(odd.size, 0);
         assert!(!odd.is_inline);
         assert_eq!(odd.content_id, None);
+        // A device on Windows, and a letter as macOS writes it.
+        for (name, expected) in [
+            ("COM\u{b9}.txt", "_COM\u{b9}.txt"),
+            ("CONIN$", "_CONIN$"),
+            ("cafe\u{301}.pdf", "caf\u{e9}.pdf"),
+        ] {
+            let named = parse_attachment(&json!({"id": "a", "name": name})).unwrap();
+            assert_eq!(named.file_name().as_str(), expected);
+        }
         assert_eq!(
             parse_attachment(&json!({"name": "x"})).err(),
             Some("an attachment has no usable id")

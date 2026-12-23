@@ -982,6 +982,66 @@ TestCase {
         compare(findChild(row(host, 1), "rowPreview").x, 0)
     }
 
+    function test_a_draft_of_this_computer_data() {
+        const rows = []
+        for (const compact of [false, true])
+            for (const dark of [false, true])
+                for (const width of [320, 384])
+                    rows.push({ tag: (compact ? "compact" : "comfortable") + (dark ? ", dark, " : ", light, ") + width,
+                                compact: compact, dark: dark, width: width })
+        return rows
+    }
+
+    function test_a_draft_of_this_computer(data) {
+        Session.dark = data.dark
+        Session.compactDensity = data.compact
+        const host = make()
+        host.width = data.width
+        const messages = host.messages
+        messages.setProperty(0, "draft", true)
+        messages.setProperty(0, "subject", "Agenda for the offsite in Lisbon, with everything we talked about")
+        messages.setProperty(0, "hereText", "On this computer")
+        messages.setProperty(0, "attachments", true)
+        const shown = row(host, 0)
+        const here = findChild(shown, "rowHere")
+        const subject = findChild(shown, "rowSubject")
+        const marks = findChild(shown, "rowMarks")
+        verify(here.visible && !here.truncated)
+        compare(here.font.pixelSize, Theme.textSm)
+        // Between the subject and the marks, on the line of both.
+        verify(subject.width > 0 && subject.x + subject.width <= here.x)
+        verify(here.x + here.width <= marks.x)
+        compare(here.y, subject.y)
+        // Its contrast is checked with every colour of the theme (`theme_contrast` in app/tests/qml.rs).
+        compare(here.color, Theme.muted)
+        messages.selectRow(0)
+        compare(here.color, Theme.textSoft)
+        // Once the server has it the words go, and the subject has their room.
+        const before = subject.width
+        messages.setProperty(0, "hereText", "")
+        verify(!here.visible && subject.width > before)
+    }
+
+    function test_a_draft_of_this_computer_opens_at_once() {
+        const host = make()
+        host.messages.setProperty(2, "hereText", "On this computer")
+        mouseClick(findChild(row(host, 2), "rowSubject"))
+        compare(host.messages.calls, ["selectRow 2", "openDraft 2"])
+        // The keys pass over it; Enter opens it.
+        host.messages.calls = []
+        list(host).forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Up)
+        keyClick(Qt.Key_Down)
+        compare(host.messages.calls, ["selectRow 1", "selectRow 2"])
+        keyClick(Qt.Key_Return)
+        verify(host.messages.calls.includes("openDraft 2"))
+        // While several are being selected a click is one more.
+        host.messages.calls = []
+        host.actions.selecting = true
+        mouseClick(findChild(row(host, 2), "rowSubject"))
+        verify(!host.messages.calls.includes("openDraft 2"))
+    }
+
     function test_the_keyboard_comes_back_with_what_is_undone() {
         const host = make()
         const chips = findChild(host, "filterChips")

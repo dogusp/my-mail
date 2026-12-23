@@ -1,0 +1,39 @@
+[package]
+name = "my-mail-imap"
+description = "IMAP client for my-mail: folders, messages, changes and push from any IMAP server, with the server treated as untrusted input."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Modified UTF-7 in folder names, and the sign-in's challenges.
+base64.workspace = true
+# Timestamps and days.
+my-mail-model.workspace = true
+# TLS and SASL, shared with the SMTP client.
+my-mail-net.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "io-util", "net"] }
+tracing.workspace = true
+
+[features]
+# Lets the client reach the tests' fake server on the loopback interface without TLS (see
+# crates/mail-net). Off in every build of the app.
+test-endpoints = ["my-mail-net/test-endpoints"]
+# Exposes the parsers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = []
+
+[dev-dependencies]
+my-mail-imap = { path = ".", features = ["test-endpoints"] }
+proptest.workspace = true
+rcgen = "0.14.12"
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws-lc-rs", "tls12"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+
+[lints]
+workspace = true

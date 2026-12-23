@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use my_mail_auth::CredentialStoreError;
 use my_mail_model::{AccountId, AppRegistration, DisplayName, NewAccount};
-use my_mail_store::{NewDraft, OutboxRow, Store, StoreError};
+use my_mail_store::{Agreed, NewDraft, OutboxRow, Store, StoreError};
 
 use super::support::{Bench, Call, FakeVault, FaultyRecords, Op, Person, Platform, failed};
 use crate::accounts::manager::moved;
@@ -538,6 +538,11 @@ async fn what_a_removal_would_lose_is_told_before_it() {
         unanswered: false,
         uploads_pending: false,
         queued_at: my_mail_model::Timestamp::now(),
+        agreed: Agreed {
+            version: 1,
+            account: accounts[0].id,
+            files: Vec::new(),
+        },
     };
     store.write_outbox(draft.await.unwrap(), row).await.unwrap();
     bench.send(ask(0));

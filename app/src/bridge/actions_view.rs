@@ -4,17 +4,18 @@
 
 use my_mail_core::commands::{
     AccountRow, CommandId, FavouriteRow, MenuLine, PaneLine, PaneRow, Situation, command, label,
-    message_menu, more_menu, pane_menu, several_actions,
+    message_menu, more_menu, pane_menu, selected, several_actions,
 };
 use my_mail_core::{
     AccountId, ActionCommand, CategoryName, FolderId, FolderProblem, FolderRole, Question,
     QuestionKind, SelectionFacts, category_colour_id, drag_text, message_count, question_words,
 };
 
-use super::acting::Acting;
+use super::acting::{Acting, RowMarks};
 use super::actions_text::{flagged, folder_problem, snoozed};
 use super::commands_view::Naming;
 use super::folders_view::Key;
+use super::message_text::HERE;
 use super::when::Calendar;
 
 /// A line of a menu, a quick action, or a button of the selection.
@@ -271,7 +272,7 @@ impl ActionsView {
         let choice = acting.choice();
         let facts = acting.facts();
         let selecting = choice.selecting && !acting.agenda;
-        let count = if selecting { facts.messages } else { 0 };
+        let count = if selecting { selected(facts) } else { 0 };
         let mut face = Face {
             count: i32::try_from(count).unwrap_or(i32::MAX),
             selecting,
@@ -318,6 +319,9 @@ impl ActionsView {
 
 /// "5 unread · all in Inbox".
 fn note(facts: &SelectionFacts, acting: &Acting) -> String {
+    if facts.messages == 0 {
+        return HERE.to_owned();
+    }
     let unread = match facts.unread {
         0 => "All read".to_owned(),
         unread if unread == facts.messages => "All unread".to_owned(),
@@ -402,9 +406,10 @@ pub(crate) fn folder_entries(row: i32, acting: &Acting) -> Vec<Entry> {
     }
 }
 
-/// What the pointer finds on a row of the list: archive, delete and flag.
+/// What the pointer finds on a row of the list: archive, delete and flag. A draft that only this computer
+/// has is deleted, and nothing else.
 pub(crate) fn quick_actions(row: i32, acting: &Acting) -> Vec<Entry> {
-    let flagged = acting.row_flagged(row);
+    let RowMarks { flagged, here } = acting.row_marks(row);
     let open = acting.situation().folder;
     let now = Situation {
         selection: SelectionFacts {
@@ -420,6 +425,7 @@ pub(crate) fn quick_actions(row: i32, acting: &Acting) -> Vec<Entry> {
     [CommandId::Archive, CommandId::Delete, CommandId::ToggleFlag]
         .into_iter()
         .filter(|id| !(archived && *id == CommandId::Archive))
+        .filter(|id| !here || *id == CommandId::Delete)
         .map(|id| {
             let one = command(id);
             Entry {
@@ -446,7 +452,8 @@ pub(crate) fn drop_text(row: i32, acting: &Acting) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use my_mail_core::{Day, FlagDates, ListScope, QuestionId, Timestamp};
+    use my_mail_core::writing::DraftId;
+    use my_mail_core::{Day, FlagDates, ListScope, QuestionId, Selection, Timestamp};
 
     use super::super::acting::PaneRow as PaneRowOf;
     use super::super::acting::tests::{acting, choose};
@@ -487,6 +494,31 @@ mod tests {
         assert_eq!(view.face(&acting).select_all_text, "Select all");
         acting.agenda = true;
         assert_eq!(view.face(&acting).count, 0);
+    }
+
+    #[test]
+    fn drafts_of_this_computer_are_counted_and_only_deleted() {
+        let (mut acting, work, _) = acting();
+        let draft = |id| DraftId::from_raw(id).unwrap();
+        choose(&mut acting, work.id, 1, 0);
+        let mut choice = acting.choice().clone();
+        choice.selecting = true;
+        choice.known.drafts_here = vec![draft(4), draft(5)];
+        choice.selection = None;
+        acting.choose(choice.clone());
+        let face = ActionsView::default().face(&acting);
+        assert_eq!((face.count, face.selected_text.as_str()), (2, "2 selected"));
+        assert_eq!(face.several_text, "2 messages selected");
+        assert_eq!(face.several_note, "On this computer");
+        assert_eq!(face.drag_text, "", "they go nowhere");
+        // With messages of the server.
+        choice.known.messages = 3;
+        choice.selection = Some(Selection::Messages(Vec::new()));
+        acting.choose(choice);
+        let face = ActionsView::default().face(&acting);
+        assert_eq!(face.count, 5);
+        let actions = commands(&face.several_actions);
+        assert!(actions.contains(&"archive") && actions.contains(&"delete"));
     }
 
     #[test]
@@ -614,11 +646,16 @@ mod tests {
     #[test]
     fn the_quick_actions_are_those_of_the_row() {
         let (mut acting, ..) = acting();
-        acting.rows = (0, vec![false, true]);
+        let marks = |flagged, here| RowMarks { flagged, here };
+        acting.rows = (
+            0,
+            vec![marks(false, false), marks(true, false), marks(false, true)],
+        );
         let entries = quick_actions(1, &acting);
         assert_eq!(commands(&entries), ["archive", "delete", "toggle-flag"]);
         assert!(entries[2].on && entries[2].text == "Clear flag");
         assert!(!quick_actions(0, &acting)[2].on);
+        assert_eq!(commands(&quick_actions(2, &acting)), ["delete"], "a draft");
         acting.list.scope = Some(ListScope::Folder(folder_id(2)));
         assert_eq!(
             commands(&quick_actions(0, &acting)),

@@ -14,7 +14,7 @@ use my_mail_compose::{
 };
 use my_mail_graph::{BodyContent, Importance as GraphImportance, Mailbox as GraphMailbox};
 use my_mail_model::{Account, Importance, MessageId, ServerId, Subject, Timestamp};
-use my_mail_store::{DraftFile, DraftRow, OutboxRow};
+use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -441,7 +441,7 @@ pub(super) fn graph_id(id: &ServerId) -> Option<my_mail_graph::MessageId> {
 }
 
 /// The words for why a message was not sent.
-const REASONS: [(FailureReason, &str); 9] = [
+const REASONS: [(FailureReason, &str); 10] = [
     (FailureReason::RecipientRefused, "recipient"),
     (FailureReason::TooLarge, "too_large"),
     (FailureReason::SendingNotAllowed, "not_allowed"),
@@ -451,10 +451,23 @@ const REASONS: [(FailureReason, &str); 9] = [
     (FailureReason::TriedTooOften, "too_often"),
     (FailureReason::SentElsewhere, "sent_elsewhere"),
     (FailureReason::DeletedElsewhere, "deleted_elsewhere"),
+    (FailureReason::NotAsAgreed, "not_agreed"),
 ];
 
+/// The word for a reason, as it is written down.
+pub(super) fn reason_word(reason: FailureReason) -> &'static str {
+    let word = REASONS.iter().find(|(known, _)| *known == reason);
+    word.map_or("refused", |(_, word)| word)
+}
+
+/// The reason a word stands for.
+pub(super) fn reason_of(word: &str) -> Option<FailureReason> {
+    let known = REASONS.iter().find(|(_, known)| *known == word);
+    known.map(|(reason, _)| *reason)
+}
+
 /// A message on its way, for the store.
-pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp) -> OutboxRow {
+pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp, agreed: Agreed) -> OutboxRow {
     let Record {
         state,
         attempts,
@@ -470,10 +483,7 @@ pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp) -> OutboxRow
         State::Queued(Wait::Until(time)) => format!("queued:{}", time.unix_millis()),
         State::Sending(attempt) => format!("sending:{}", attempt.raw()),
         State::Unknown(attempt) => format!("unknown:{}", attempt.raw()),
-        State::Failed(reason) => {
-            let word = REASONS.iter().find(|(known, _)| *known == reason);
-            format!("failed:{}", word.map_or("refused", |(_, word)| word))
-        }
+        State::Failed(reason) => format!("failed:{}", reason_word(reason)),
         State::Sent => "sent".to_owned(),
         State::TakenBack => "taken_back".to_owned(),
     };
@@ -484,6 +494,7 @@ pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp) -> OutboxRow
         unanswered,
         uploads_pending,
         queued_at,
+        agreed,
     }
 }
 
@@ -514,10 +525,7 @@ fn state(text: &str) -> Option<State> {
         ("queued", _) => State::Queued(Wait::Until(time()?)),
         ("sending", _) => State::Sending(attempt()?),
         ("unknown", _) => State::Unknown(attempt()?),
-        ("failed", word) => {
-            let (reason, _) = REASONS.iter().find(|(_, known)| *known == word)?;
-            State::Failed(*reason)
-        }
+        ("failed", word) => State::Failed(reason_of(word)?),
         ("sent", "") => State::Sent,
         ("taken_back", "") => State::TakenBack,
         _ => return None,
@@ -543,6 +551,15 @@ mod tests {
             unanswered: false,
             uploads_pending: false,
             queued_at: at(1),
+            agreed: agreed(),
+        }
+    }
+
+    fn agreed() -> Agreed {
+        Agreed {
+            version: 1,
+            account: my_mail_model::AccountId::from_bytes([1; 16]).unwrap(),
+            files: Vec::new(),
         }
     }
 
@@ -577,7 +594,7 @@ mod tests {
                     state: state_was,
                     ..item.record()
                 };
-                write_outbox(&OutboxItem::restored(record), at(1)).state
+                write_outbox(&OutboxItem::restored(record), at(1), agreed()).state
             };
             let expected = OutboxItem::restored(Record {
                 state: state_was,
@@ -586,7 +603,10 @@ mod tests {
             assert_eq!(read_outbox(&row(&text, 1)).state(), expected.state());
         }
         let held = OutboxItem::new(at(0), UndoWindow::Seconds5, false);
-        assert_eq!(state(&write_outbox(&held, at(1)).state), Some(held.state()));
+        assert_eq!(
+            state(&write_outbox(&held, at(1), agreed()).state),
+            Some(held.state())
+        );
     }
 
     #[test]

@@ -17,6 +17,26 @@ pub struct CalendarDate {
 }
 
 impl CalendarDate {
+    /// The day of this year, month (1 to 12) and day of the month; `None` when there is none such.
+    #[must_use]
+    pub fn new(year: u16, month: u8, day: u8) -> Option<Self> {
+        Self::parse(&format!("{year:04}-{month:02}-{day:02}"))
+    }
+
+    /// The day so many days later, or earlier.
+    #[must_use]
+    pub fn plus_days(self, days: i64) -> Self {
+        Self {
+            days: self.days.saturating_add(days),
+        }
+    }
+
+    /// How many days it is from `earlier` to this one.
+    #[must_use]
+    pub fn days_since(self, earlier: Self) -> i64 {
+        self.days.saturating_sub(earlier.days)
+    }
+
     /// The date in `yyyy-mm-dd`, alone or with something after it.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let date = text.get(..10)?;
@@ -64,7 +84,7 @@ pub enum Weekday {
 }
 
 impl Weekday {
-    const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Sunday,
         Self::Monday,
         Self::Tuesday,
@@ -73,7 +93,7 @@ impl Weekday {
         Self::Friday,
         Self::Saturday,
     ];
-    const NAMES: [&str; 7] = [
+    pub(crate) const NAMES: [&str; 7] = [
         "sunday",
         "monday",
         "tuesday",
@@ -83,7 +103,7 @@ impl Weekday {
         "saturday",
     ];
 
-    fn parse(value: &Value) -> Option<Self> {
+    pub(crate) fn parse(value: &Value) -> Option<Self> {
         let name = value.as_str()?;
         let index = Self::NAMES
             .iter()

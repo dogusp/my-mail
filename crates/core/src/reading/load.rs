@@ -12,9 +12,9 @@ use futures_util::{StreamExt as _, stream};
 use my_mail_graph::{
     AttachmentId, BodyContent, GraphClient, GraphError, MessageId as GraphMessageId,
 };
-use my_mail_model::{MessageId, ServerId};
+use my_mail_model::{Account, AccountKind, MessageId, ServerId};
 use my_mail_pictures::{MAX_PICTURE_BYTES, Picture, PictureRoom};
-use my_mail_sanitize::{Limits, Policy, RemoteContent, Sanitized, sanitize};
+use my_mail_sanitize::{Policy, RemoteContent, Sanitized, draws, sanitize};
 use my_mail_store::{
     AttachmentKind, AttachmentRecord, BodyKind, Keeping, KeptBody, MessageToRead, Store, StoreError,
 };
@@ -371,7 +371,7 @@ impl<M: Mailbox> Reader<M> {
             .map(|(_, record)| record.server_id.clone())
             .collect();
         self.tell_files(id, body, &inside, problem.clone());
-        let page = |parts: &HashMap<String, Picture>| {
+        let page = |parts: &HashMap<String, Picture>, parts_left_out: bool| {
             let found = message.report().remote.pictures > 0;
             Told::Body(BodyState::Html(HtmlBody {
                 message: Arc::clone(&message),
@@ -382,18 +382,24 @@ impl<M: Mailbox> Reader<M> {
                     RemoteContent::Block => RemotePictures::Blocked,
                     RemoteContent::Allow => RemotePictures::Allowed,
                 },
+                parts_left_out,
             }))
         };
         let mut parts = HashMap::new();
         let mut missing = Vec::new();
+        let mut left_out = false;
         let mut room = MAX_PARTS_BYTES;
         let mut space = PictureRoom::beside(message.report().data_pixels);
         for (content_id, record) in wanted {
             match self.store.part(id, record.server_id.clone()).await {
                 Ok(Some(bytes)) => {
                     room = room.saturating_sub(bytes.len());
-                    if let Some(picture) = picture(bytes, &mut space).await {
-                        parts.insert(content_id, picture);
+                    match read(bytes).await {
+                        Some(picture) if fits(&picture, &mut space) => {
+                            parts.insert(content_id, picture);
+                        }
+                        Some(_) => left_out = true,
+                        None => {}
                     }
                 }
                 Ok(None) => missing.push((content_id, record)),
@@ -407,15 +413,15 @@ impl<M: Mailbox> Reader<M> {
             let kept = parts.clone();
             let mut fetching =
                 std::pin::pin!(self.fetch_parts(job, missing, (room, space), &mut parts));
-            if tokio::time::timeout(self.pictures_patience, &mut fetching)
-                .await
-                .is_err()
-            {
-                self.tell(id, page(&kept));
-                fetching.await;
+            let in_time = tokio::time::timeout(self.pictures_patience, &mut fetching).await;
+            if let Ok(others) = in_time {
+                left_out |= others;
+            } else {
+                self.tell(id, page(&kept, left_out));
+                left_out |= fetching.await;
             }
         }
-        self.tell(id, page(&parts));
+        self.tell(id, page(&parts, left_out));
         // What could not be shown inside the text is a file like any other: nothing is lost.
         let shown = |record: &AttachmentRecord| {
             record
@@ -433,19 +439,21 @@ impl<M: Mailbox> Reader<M> {
         }
     }
 
-    /// Fetches the pictures that are not kept, and keeps those that are pictures.
+    /// Fetches the pictures that are not kept, and keeps those that are pictures. Whether there was no
+    /// room for some.
     async fn fetch_parts(
         &self,
         job: &Job,
         missing: Vec<(String, AttachmentRecord)>,
         (mut room, mut space): (usize, PictureRoom),
         parts: &mut HashMap<String, Picture>,
-    ) {
+    ) -> bool {
         let id = job.message.message.id;
         let Some(message) = GraphMessageId::from_stored(job.message.message.server_id.as_str())
         else {
-            return;
+            return false;
         };
+        let mut left_out = false;
         let mut fetching = stream::iter(missing)
             .map(|(content_id, record)| {
                 let message = &message;
@@ -461,6 +469,7 @@ impl<M: Mailbox> Reader<M> {
                 continue;
             };
             if bytes.len() > room || !fits(&picture, &mut space) {
+                left_out = true;
                 continue;
             }
             room -= bytes.len();
@@ -469,6 +478,7 @@ impl<M: Mailbox> Reader<M> {
                 tracing::warn!(%error, "a picture could not be kept");
             }
         }
+        left_out
     }
 
     async fn fetch_part(
@@ -506,13 +516,8 @@ impl<M: Mailbox> Reader<M> {
     /// Asks the calendar about the message's meeting; what is new to keep, if anything.
     async fn meeting(&self, job: &Job, old: Option<Meeting>) -> Option<Meeting> {
         let message = &job.message.message;
-        // An answer somebody gave has no card.
-        if !matches!(
-            message.meeting,
-            Some(my_mail_model::MeetingMessage::Request | my_mail_model::MeetingMessage::Notice)
-        ) {
-            return None;
-        }
+        // Somebody's answer may propose another time, which only its own properties say.
+        message.meeting?;
         let server_id = GraphMessageId::from_stored(message.server_id.as_str())?;
         let answer = match self.client.meeting_message(&server_id).await {
             Ok(answer) => answer?,
@@ -521,7 +526,15 @@ impl<M: Mailbox> Reader<M> {
                 return None;
             }
         };
-        let new = Meeting::of(&answer, message.subject.as_str())?;
+        let new = Meeting::of(&answer, message.subject.as_str())?.following(old.as_ref());
+        // Microsoft has proposals for accounts of work and school only.
+        let account = self.store.account(message.account).await;
+        let personal = |account: Account| account.kind() == AccountKind::Personal;
+        let new = if account.ok().flatten().is_none_or(personal) {
+            new.without_proposals()
+        } else {
+            new
+        };
         if self.hub.is_some() {
             let availability = meeting::availability(&self.client, &new).await;
             self.tell(message.id, Told::Meeting(new.clone(), availability));
@@ -530,18 +543,26 @@ impl<M: Mailbox> Reader<M> {
     }
 }
 
-/// Makes `body` safe to show, off the runtime. `Err` is what shows as it is: a plain text, or that
+/// Makes `body` safe to show, off the runtime. `Err` is what shows as it is: a plain text, unless it is
+/// too much for a view of text or draws, or that
 /// it could not be done.
 async fn prepare(body: Arc<KeptBody>, remote: RemoteContent) -> Result<Sanitized, BodyState> {
-    let made = tokio::task::spawn_blocking(move || match body.kind {
-        BodyKind::Text => Err(BodyState::Text(plain::read(&body.content))),
-        BodyKind::Html => Ok(sanitize(
-            &body.content,
-            &Policy {
-                remote_content: remote,
-                limits: Limits::default(),
-            },
-        )),
+    let made = tokio::task::spawn_blocking(move || {
+        let policy = Policy {
+            remote_content: remote,
+            ..Policy::default()
+        };
+        match body.kind {
+            BodyKind::Text => {
+                let text = plain::read(&body.content);
+                if plain::is_light(&text) && !draws(&text.text) {
+                    Err(BodyState::Text(text))
+                } else {
+                    Ok(sanitize(&plain::as_html(&text, &body.content), &policy))
+                }
+            }
+            BodyKind::Html => Ok(sanitize(&body.content, &policy)),
+        }
     });
     made.await.unwrap_or_else(|error| {
         tracing::error!(panicked = error.is_panic(), "a body could not be made safe");

@@ -1,0 +1,72 @@
+[package]
+name = "my-mail-import"
+description = "Old mail in files (.pst, .mbox, .eml, and what Thunderbird, Google Takeout and Apple Mail save), as one kind of source."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The number of a message (`Message-ID`).
+my-mail-compose.workspace = true
+# How the process that reads Outlook files can fail.
+my-mail-confine.workspace = true
+# mbox files, line ends and the header of a message.
+my-mail-mime.workspace = true
+my-mail-model.workspace = true
+# The words for what is in an Outlook file. It is read by the process of `my-mail-pst-helper`, not here.
+my-mail-pst.workspace = true
+my-mail-pst-helper.workspace = true
+# Two folder names that look the same are told apart as `my-mail-model` does it.
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# The ends of lines in files of many GB: everything that is read is looked through for signs of damage.
+memchr = "2.8.4"
+serde.workspace = true
+# Whether a file is still the one that was looked at.
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"] }
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Files are opened without following a link and without waiting for a pipe.
+libc.workspace = true
+
+[features]
+# Builds the program of the tests that reads Outlook files, and shows the fuzz targets what they need. Not for the app.
+test-helpers = ["my-mail-pst-helper/fuzzing"]
+
+[dev-dependencies]
+my-mail-import = { path = ".", features = ["test-helpers"] }
+# For the Outlook files the tests of the reader make.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+proptest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# `my-mail-pst` for the tests: a test can only start programs of its own package.
+[[bin]]
+name = "import-test-pst"
+path = "tests/helpers/pst.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+# In its place, a program that says less than there is.
+[[bin]]
+name = "import-test-liar"
+path = "tests/helpers/liar.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+# An mbox file of several GB (`cargo bench -p my-mail-import --bench large`), with the standard library only.
+[[bench]]
+name = "large"
+harness = false
+
+[lints]
+workspace = true

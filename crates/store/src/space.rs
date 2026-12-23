@@ -174,6 +174,7 @@ impl Store {
                  FROM messages m WHERE m.folder_id IN (SELECT f.id FROM folders f \
                      WHERE f.account_id = ?1 AND f.role NOT IN ('deleted_items', 'junk_email')) \
                  AND m.received_at >= ?2 AND (m.received_at, m.id) < (?3, ?4) \
+                 AND m.server_id NOT LIKE 'my-mail:draft:%' \
                  AND (NOT has_body OR EXISTS (SELECT 1 FROM message_attachments p \
                      WHERE p.message_id = m.id AND p.kind = 0 AND p.content IS NULL)) \
                  ORDER BY m.received_at DESC, m.id DESC LIMIT ?5",

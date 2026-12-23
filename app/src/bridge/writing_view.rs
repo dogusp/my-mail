@@ -112,6 +112,10 @@ impl WritingView {
                 let text = format!("Couldn't save the signatures. {}", reason(problem.reason));
                 self.effects.push(Effect::Tell(Notice::error(text)));
             }
+            Event::Writing(WritingEvent::SignaturePictureRefused { .. }) => {
+                let text = "This picture can't be shown in a signature.".to_owned();
+                self.effects.push(Effect::Tell(Notice::error(text)));
+            }
             Event::FileChosen { request, chosen } => self.chosen(*request, chosen),
             _ => {}
         }

@@ -20,6 +20,16 @@
 //! - **Meetings**: [`GraphClient::meeting_message`] opens an invitation with its event,
 //!   [`GraphClient::answer_meeting`] answers it, and [`GraphClient::calendar_view`] reads the
 //!   calendar for [`conflicts`], the day's agenda and the [`next_meeting`].
+//! - **Calendars**: [`GraphClient::calendars`] lists them, [`GraphClient::events_in`] and
+//!   [`GraphClient::event_round`] read what is in one, [`GraphClient::create_event`],
+//!   [`GraphClient::change_event`] and [`GraphClient::cancel_event`] write it, and
+//!   [`GraphClient::split_series`] changes one meeting of a series and all later ones. Every call
+//!   takes a [`CalendarPlace`]: the main calendar, another one, or a colleague's.
+//! - **Contacts**: [`GraphClient::contact_round`] follows a folder of them,
+//!   [`GraphClient::create_contact`] and [`GraphClient::change_contact`] write them, and
+//!   [`GraphClient::search_directory`] asks the user's organisation.
+//! - **Rules**: [`GraphClient::rules`] reads those that run at Microsoft;
+//!   [`RuleWish::for_microsoft`] says whether one can.
 //! - **Actions**: [`GraphClient::act`] reads, flags, categorises, moves, copies and
 //!   deletes (to Deleted Items) any number of messages, twenty per request, and says what became of each;
 //!   [`GraphClient::mark_all_read`] does a folder. Folders, the category list, Focused and Other
@@ -78,14 +88,17 @@ mod automatic_replies;
 mod batch;
 mod bodies;
 mod calendar;
+mod calendars;
 mod challenge;
 mod client;
+mod contacts;
 mod deletion;
 mod delta;
 mod drafts;
 mod endpoint;
 mod error;
 mod folders;
+mod in_hand;
 mod limiter;
 mod meetings;
 mod messages;
@@ -94,6 +107,7 @@ mod pages;
 mod profile;
 mod recurrence;
 mod retry;
+mod rules;
 mod search;
 mod text;
 mod tokens;
@@ -112,14 +126,32 @@ pub use attachments::{
     AttachedItem, AttachedMessage, Attachment, AttachmentId, AttachmentKind, DownloadError,
     DownloadProgress,
 };
-pub use automatic_replies::{AutomaticReplies, OutsideAudience, ReplyPeriod};
+pub use automatic_replies::{
+    AutomaticReplies, AutomaticRepliesChange, OutsideAudience, ReplyPeriod,
+};
 pub use bodies::{BodyContent, MessageBody};
 pub use calendar::{
     CalendarEvent, EventId, EventKind, MeetingTime, OrganizerAsks, ResponseState, ShowAs, TimeSpan,
     conflicts, next_meeting, upcoming_meeting,
 };
+pub use calendars::{
+    Attendee, AttendeeKind, BusyTime, Calendar, CalendarAbilities, CalendarChanges, CalendarColor,
+    CalendarGroup, CalendarGroupId, CalendarId, CalendarPlace, CalendarRights, ChangeOutcome,
+    EventChange, EventChanges, EventDeletion, EventDelta, EventDraft, EventProblem, EventRecord,
+    EventTime, EventsInSpan, FreeBusy, Invitee, MeetingWish, NoTime, OnlineMeetingProvider, Place,
+    PlaceDetails, Reminder, Reminders, SHARED_CALENDARS_PERMISSION, SUGGESTIONS_PERMISSION,
+    Sensitivity, SeriesCut, SeriesDates, SeriesExceptions, SeriesRule, SeriesSplit, Settled,
+    SuggestedTime, Suggestions, TransactionId, UsedPlace, WorkingHours, Zone, iana_zone,
+    places_used, windows_zone,
+};
 pub use client::{
-    FolderDelta, GraphClient, GraphConfig, MessageDelta, MessageWindow, WellKnownFolders,
+    CHECK_HOLDS, FolderDelta, GraphClient, GraphConfig, MessageDelta, MessageWindow,
+    WellKnownFolders,
+};
+pub use contacts::{
+    CONTACTS_PERMISSION, ContactAbilities, ContactCard, ContactChange, ContactDelta, ContactField,
+    ContactFolder, ContactFolderId, ContactId, ContactLimits, ContactOutcome, ContactPlace,
+    ContactRecord, DIRECTORY_PERMISSION, DirectoryAnswer, DirectoryPerson, PostalAddress,
 };
 pub use deletion::Erased;
 pub use delta::{DeltaLink, NextLink, Page, PageNext, RemovalReason, Round};
@@ -141,6 +173,10 @@ pub use recurrence::{
     CalendarDate, Recurrence, RecurrenceEnd, RecurrencePattern, WeekOfMonth, Weekday,
 };
 pub use retry::RetryPolicy;
+pub use rules::{
+    Forward, ForwardKind, MailKind, RuleAction, RuleDraft, RuleId, RuleLine, RuleLock,
+    RuleObstacle, RuleOutcome, RuleRecord, RuleTest, RuleWish, ToMe, WishedAction,
+};
 pub use search::{MAX_SEARCH_RESULTS, ServerFound};
 pub use tokens::{AccessTokens, TokenProblem, TokenUnavailable};
 pub use uploads::{AttachmentUpload, MAX_ATTACHMENT_BYTES, NewAttachment};

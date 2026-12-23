@@ -564,6 +564,10 @@ mod tests {
         assert_eq!(taken("plan.pdf"), "plan (3).pdf");
         assert_eq!(taken("README"), "README");
         assert_eq!(taken("README"), "README (2)");
+        // A device on Windows, and the same name as macOS and others write it.
+        assert_eq!(taken("COM\u{b9}.txt"), "_COM\u{b9}.txt");
+        assert_eq!(taken("caf\u{e9}.pdf"), "caf\u{e9}.pdf");
+        assert_eq!(taken("cafe\u{301}.pdf"), "caf\u{e9} (2).pdf");
         drop(reserve(folder.path(), &SafeFileName::new("gone.txt")).unwrap());
         assert!(!folder.path().join("gone.txt").exists());
         let missing = reserve(&folder.path().join("none"), &SafeFileName::new("a"));

@@ -1,0 +1,10 @@
+# The machine that builds the .rpm: the Fedora that CI tests on (.github/workflows/ci.yml), with its own Qt.
+FROM registry.fedoraproject.org/fedora@sha256:dc4565da9a995282fb0de7fbb78f1d7b6d1c7c50289019a3e4a1a7dc6c8145a0
+RUN dnf -y --setopt=install_weak_deps=False install \
+      qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ \
+      rpm-build rpmlint desktop-file-utils appstream git-core rustup \
+ && dnf clean all
+
+ARG RUST=1.100.1
+ENV LANG=C.UTF-8 RUSTUP_HOME=/opt/rustup RUSTUP_TOOLCHAIN=${RUST} PATH=/opt/rustup/bin:/usr/local/bin:/usr/bin:/usr/sbin
+RUN CARGO_HOME=/opt/rustup rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST}"

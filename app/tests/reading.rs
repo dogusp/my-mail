@@ -15,10 +15,11 @@
 mod desk;
 mod pictures;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk::{App, Desk, Visit, fake, first_sign_in, keysym, open_accounts};
 use fake::Message;
+use my_mail_core::Day;
 use serde_json::{Value, json};
 use wiremock::ResponseTemplate;
 
@@ -54,14 +55,23 @@ fn file(id: &str, name: &str, size: usize, content_id: Option<&str>) -> Value {
     })
 }
 
+/// The day of the meeting, and those after it: near enough for the calendar to go there.
+fn meeting_day(later: i64) -> String {
+    let today = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let today = i64::try_from(today.as_secs() / 86_400).unwrap();
+    let (year, month, day) = Day::from_epoch_days(today + 30 + later).unwrap().date();
+    format!("{year}-{month:02}-{day:02}")
+}
+
 fn event() -> Value {
+    let day = meeting_day(0);
     json!({
         "id": "e", "subject": "Q1 planning", "isAllDay": false, "isCancelled": false,
         "isOrganizer": false, "responseRequested": true, "allowNewTimeProposals": true,
         "seriesMasterId": null, "showAs": "tentative", "type": "singleInstance",
         "responseStatus": {"response": "notResponded", "time": "0001-01-01T00:00:00Z"},
-        "start": {"dateTime": "2099-12-17T13:00:00.0000000", "timeZone": "UTC"},
-        "end": {"dateTime": "2099-12-17T14:00:00.0000000", "timeZone": "UTC"},
+        "start": {"dateTime": format!("{day}T13:00:00.0000000"), "timeZone": "UTC"},
+        "end": {"dateTime": format!("{day}T14:00:00.0000000"), "timeZone": "UTC"},
         "location": {"displayName": "Room 4"},
         "organizer": {"emailAddress": {"name": "Priya", "address": "priya@example.com"}},
     })
@@ -159,6 +169,10 @@ fn fill(desk: &Desk) {
     mailbox.serve("GET /events/e", json_answer(&event()));
     mailbox.serve("GET /calendarView", json_answer(&json!({"value": []})));
     mailbox.serve("POST /events/e/accept", ResponseTemplate::new(202));
+    mailbox.serve(
+        "POST /events/e/tentativelyAccept",
+        ResponseTemplate::new(202),
+    );
 }
 
 /// The app with the whole Inbox in its list.
@@ -365,6 +379,66 @@ fn files_are_opened_and_saved_and_an_invitation_answered() {
 }
 
 #[test]
+fn another_time_is_proposed_with_the_keyboard() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = start(&desk);
+    read(&mut app, MEETING, "text");
+    let to_the_button = [
+        "senderRow",
+        "acceptButton",
+        "maybeButton",
+        "declineButton",
+        "proposeButton",
+    ];
+    tab_to(&mut app, &to_the_button);
+    app.press(&[keysym::SPACE]);
+    app.focus("dayGrid");
+    // Left without proposing, nothing is answered and the button has the keyboard again.
+    app.press(&[keysym::ESCAPE]);
+    app.focus("proposeButton");
+    app.press(&[keysym::SPACE]);
+    app.focus("dayGrid");
+
+    // The next day at the same time, with a note.
+    app.press(&[keysym::RIGHT]);
+    tab_on(
+        &mut app,
+        &["usualTimes", "timeField", "proposalAnswer", "fieldInput"],
+    );
+    app.type_text("later");
+    tab_on(&mut app, &["proposalConfirm"]);
+    app.press(&[keysym::SPACE]);
+    app.expect("answer=\"tentative\"");
+    app.focus("changeAnswer");
+    app.expect("toast shown");
+    let sent = "/events/e/tentativelyAccept";
+    assert_eq!(desk.graph.mailbox().asked(sent), 0, "it can be taken back");
+    // Quitting sends it.
+    app.quit();
+    let requests = desk
+        .runtime
+        .block_on(desk.graph.server().received_requests())
+        .unwrap();
+    let bodies: Vec<Value> = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with(sent))
+        .map(|request| request.body_json().unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["sendResponse"], json!(true));
+    assert_eq!(bodies[0]["comment"], json!("later"));
+    let proposed = &bodies[0]["proposedNewTime"];
+    let day = meeting_day(1);
+    for (side, time) in [("start", "13:00:00"), ("end", "14:00:00")] {
+        let said = proposed[side]["dateTime"].as_str().unwrap();
+        assert!(said.starts_with(&format!("{day}T{time}")), "{proposed}");
+        assert_eq!(proposed[side]["timeZone"], json!("UTC"));
+    }
+}
+
+#[test]
 fn without_a_connection_and_without_the_account() {
     let Some(desk) = Desk::new() else {
         return;
@@ -450,4 +524,101 @@ fn a_hundred_messages_are_passed_over_quickly() {
     let asked = desk.graph.mailbox().asked("/messages/f-inbox-");
     println!("290 rows passed over: {asked} requests for bodies");
     app.quit();
+}
+
+/// A picture of 64 million pixels, by what its beginning says: two fill a message, and two such messages
+/// the room of a conversation.
+fn large_picture() -> Vec<u8> {
+    let mut picture = PNG[..16].to_vec();
+    picture.extend([8000_u32.to_be_bytes(), 8000_u32.to_be_bytes()].concat());
+    picture.extend(&PNG[24..]);
+    picture
+}
+
+/// What has no room is said, and shown when another message can make way.
+#[test]
+fn too_many_pictures_are_said_and_make_way_for_each_other() {
+    use base64::Engine as _;
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let picture = base64::engine::general_purpose::STANDARD.encode(large_picture());
+    let picture =
+        format!("<img src=\"data:image/png;base64,{picture}\" width=\"20\" height=\"20\">");
+    {
+        let mut mailbox = desk.graph.mailbox();
+        for (id, order, pictures) in [
+            ("talk-1", 1, 2),
+            ("talk-2", 2, 2),
+            ("talk-3", 3, 2),
+            ("alone", 0, 3),
+        ] {
+            mailbox.add_message(id, "f-inbox", 1_000 + order);
+            let message = mailbox.messages.get_mut(id).unwrap();
+            // The unread ones of a conversation are open.
+            message.read = id == "alone";
+            if id != "alone" {
+                "c-talk".clone_into(&mut message.conversation);
+            }
+            let text = format!("<p>Hello</p>{}", picture.repeat(pictures));
+            body(message, "html", &text);
+        }
+    }
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    app.press(&[keysym::HOME]);
+    // The first two on screen have the room, and the third says so.
+    app.expect("pictures_missing=\",,askable\"");
+    tab_to(
+        &mut app,
+        // Each page is a stop of its own, which has no name.
+        &[
+            "senderRow",
+            "",
+            "senderRow",
+            "",
+            "senderRow",
+            "picturesOnce",
+        ],
+    );
+    app.press(&[keysym::SPACE]);
+    // It has it now, and one that made way says so.
+    let shown = app.expect_all(&["message shown", "askable", ",\" answer"]);
+    assert_eq!(shown.matches("askable").count(), 1, "{shown}");
+    back_to_the_list(&mut app);
+    // Alone it has too many itself.
+    app.press(&[keysym::DOWN]);
+    app.expect("pictures_missing=\"full\"");
+}
+
+/// A megabyte without a space, as text: laid out by the window itself it would not answer for a quarter of a
+/// minute.
+#[test]
+fn an_endless_word_does_not_stop_the_window() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    {
+        let mut mailbox = desk.graph.mailbox();
+        mailbox.add_message("other", "f-inbox", 1_000);
+        mailbox.add_message("word", "f-inbox", 999);
+        let message = mailbox.messages.get_mut("word").unwrap();
+        body(message, "text", &"x".repeat(1_000_000));
+    }
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    app.press(&[keysym::HOME]);
+    app.expect("message shown");
+    app.press(&[keysym::DOWN]);
+    app.expect_all(&["message shown", "body=\"html\""]);
+    let started = std::time::Instant::now();
+    app.press(&[keysym::RETURN]);
+    app.focus("readingScroller");
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "it took {took:?}");
+    // Without a screen reader nothing is read for one.
+    let is_collected = |line: &String| line.contains("collected for a screen reader");
+    assert!(!app.seen.iter().any(is_collected));
 }

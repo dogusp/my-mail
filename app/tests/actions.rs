@@ -180,13 +180,15 @@ fn deleting_for_good_asks_first() {
     };
     app.press(&[keysym::SHIFT, keysym::DELETE]);
     app.expect("question asking=true");
-    // Cancel has the keyboard: Return deletes nothing.
+    // Cancel has the keyboard once the question is open: Return deletes nothing.
+    app.focus("confirmCancel");
     app.press(&[keysym::RETURN]);
     app.expect_each(&["question asking=false", "focus moved item=messageList "]);
     assert_eq!(desk.graph.mailbox().messages[NEWEST].folder, "f-inbox");
 
     app.press(&[keysym::SHIFT, keysym::DELETE]);
     app.expect("question asking=true");
+    app.focus("confirmCancel");
     app.press(&[keysym::TAB]);
     app.focus("confirmAct");
     app.press(&[keysym::RETURN]);

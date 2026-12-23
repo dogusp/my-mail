@@ -21,6 +21,12 @@ TestCase {
         Icon {}
     }
 
+    Component {
+        id: markComponent
+
+        AppMark {}
+    }
+
     function makeIcon(properties) {
         const icon = createTemporaryObject(iconComponent, testCase, properties || {})
         verify(icon, "the icon is created")
@@ -117,7 +123,7 @@ TestCase {
 
     function test_every_shipped_icon_is_known() {
         const icon = makeIcon()
-        compare(icon.shipped.length, 71)
+        compare(icon.shipped.length, 74)
         for (const name of icon.shipped) {
             icon.glyph = name
             verify(icon.known, name)
@@ -194,5 +200,63 @@ TestCase {
                 verify(!(p.r < 0.1 && p.g < 0.1 && p.b < 0.1 && p.a > 0.9),
                        "a black source pixel at " + x + "," + y)
             }
+    }
+
+    // --- The app mark (§2.11) ----------------------------------------------------------------------
+
+    function test_the_app_mark_follows_the_accent_data() {
+        return [
+            { tag: "Orange, dark", dark: true, accent: "#ef845e" },
+            { tag: "Orange, light", dark: false, accent: "#a53c17" },
+            { tag: "Blue, dark", dark: true, accent: "#62a9ef" },
+            { tag: "Blue, light", dark: false, accent: "#005db9" },
+            { tag: "Purple, dark", dark: true, accent: "#aa9ee6" },
+            { tag: "Purple, light", dark: false, accent: "#6051af" },
+            { tag: "Red, dark", dark: true, accent: "#e98798" },
+            { tag: "Red, light", dark: false, accent: "#b12a41" },
+            { tag: "Magenta, dark", dark: true, accent: "#d08fd0" },
+            { tag: "Magenta, light", dark: false, accent: "#8f3d8f" },
+            { tag: "Sage, dark", dark: true, accent: "#9daba0" },
+            { tag: "Sage, light", dark: false, accent: "#516254" },
+            { tag: "Olive, dark", dark: true, accent: "#8eb25f" },
+            { tag: "Olive, light", dark: false, accent: "#3c6a01" },
+            { tag: "Warty Brown, dark", dark: true, accent: "#c6ac8e" },
+            { tag: "Warty Brown, light", dark: false, accent: "#715b42" },
+            { tag: "Prussian Green, dark", dark: true, accent: "#7bb0ae" },
+            { tag: "Prussian Green, light", dark: false, accent: "#266866" },
+            { tag: "Yellow, dark", dark: true, accent: "#d6a640" },
+            { tag: "Yellow, light", dark: false, accent: "#805700" },
+        ]
+    }
+
+    function test_the_app_mark_follows_the_accent(data) {
+        Session.dark = data.dark
+        Session.accent = data.accent
+        const mark = createTemporaryObject(markComponent, testCase)
+        verify(mark)
+        compare(mark.width, Theme.appMarkSize)
+        compare(mark.radius, Theme.radiusTile)
+        for (const part of ["markLetter", "markLines", "markEnvelope"])
+            tryCompare(findChild(mark, part), "status", Image.Ready)
+        waitForRendering(mark)
+        const image = grabImage(mark)
+        // Places in the icon's drawing, a tile of 112 that starts at 8.
+        const at = (x, y) => image.pixel(Math.floor((x - 8) / 2), Math.floor((y - 8) / 2))
+        const luminance = (colour) => {
+            const line = (value) => value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4)
+            return 0.2126 * line(colour.r) + 0.7152 * line(colour.g) + 0.0722 * line(colour.b)
+        }
+        const contrast = (one, other) => {
+            const both = [luminance(one), luminance(other)]
+            return (Math.max(...both) + 0.05) / (Math.min(...both) + 0.05)
+        }
+        const tile = at(16, 64)
+        const letter = at(64, 62)
+        const envelope = at(64, 90)
+        verify(Qt.colorEqual(tile, Theme.accent), "tile " + tile)
+        verify(Qt.colorEqual(letter, Theme.accentOn), "letter " + letter)
+        verify(Qt.colorEqual(at(64, 40), Theme.accent), "line " + at(64, 40))
+        verify(contrast(envelope, tile) >= 1.9, "envelope on its tile " + contrast(envelope, tile))
+        verify(contrast(envelope, letter) >= 1.9, "envelope before the letter " + contrast(envelope, letter))
     }
 }

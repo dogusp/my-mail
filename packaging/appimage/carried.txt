@@ -1,0 +1,76 @@
+# <system|carry> <library>
+# Every library of the system that the prepared folder is linked to (outside.txt of the build), those that
+# the carried ones need in turn, and those that are loaded by their name. collect.py stops when one is
+# missing here or not needed any more.
+#
+# system: every desktop has it, and the graphics driver or another library of the system uses it too. An older
+#         copy of ours, loaded first, would break those.
+# carry:  not on every computer, and nothing of the system shares it.
+system ld-linux-x86-64.so.2
+system libc.so.6
+system libdl.so.2
+system libm.so.6
+system libpthread.so.0
+system libresolv.so.2
+system libgcc_s.so.1
+system libstdc++.so.6
+system libEGL.so.1
+system libGL.so.1
+system libgbm.so.1
+system libwayland-client.so.0
+system libX11.so.6
+system libX11-xcb.so.1
+system libxcb.so.1
+system libXau.so.6
+system libxcb-dri3.so.0
+system libxcb-glx.so.0
+system libxcb-randr.so.0
+system libxcb-shm.so.0
+system libxcb-sync.so.1
+system libxcb-xfixes.so.0
+system libasound.so.2
+system libbrotlicommon.so.1
+system libbrotlidec.so.1
+system libdbus-1.so.3
+system libexpat.so.1
+system libfontconfig.so.1
+system libfreetype.so.6
+system libglib-2.0.so.0
+system libgssapi_krb5.so.2
+system libgthread-2.0.so.0
+system libudev.so.1
+system libz.so.1
+system libzstd.so.1
+carry libXcomposite.so.1
+carry libXdamage.so.1
+carry libXext.so.6
+carry libXfixes.so.3
+carry libXrandr.so.2
+carry libXrender.so.1
+carry libXi.so.6
+carry libXtst.so.6
+carry libwayland-cursor.so.0
+carry libwayland-egl.so.1
+carry libxcb-cursor.so.0
+carry libxcb-icccm.so.4
+carry libxcb-image.so.0
+carry libxcb-keysyms.so.1
+carry libxcb-render-util.so.0
+carry libxcb-render.so.0
+carry libxcb-shape.so.0
+carry libxcb-util.so.1
+carry libxcb-xkb.so.1
+# These two share their insides, so they come together.
+carry libxkbcommon-x11.so.0
+carry libxkbcommon.so.0
+carry libxkbfile.so.1
+# The engine's certificates code, and what it loads by name.
+carry libnspr4.so
+carry libplc4.so
+carry libplds4.so
+carry libnss3.so
+carry libnssutil3.so
+carry libsmime3.so
+carry libsoftokn3.so
+carry libfreeblpriv3.so
+carry libsqlite3.so.0

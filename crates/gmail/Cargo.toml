@@ -1,0 +1,62 @@
+[package]
+name = "my-mail-gmail"
+description = "Gmail API client for my-mail: Google sign-in with the user's own client, labels, messages, history, drafts and sending, within Google's quotas."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Messages and files travel as base64url inside JSON.
+base64.workspace = true
+# A request body that can be sent again without copying it (reqwest's own body type).
+bytes = "1.12.2"
+# PKCE, `state` and the jitter of the back-off come from the operating system's random numbers.
+getrandom = { workspace = true, features = ["std"] }
+http-body-util.workspace = true
+# `Retry-After` may be an HTTP date.
+httpdate.workspace = true
+# The loopback listener of the sign-in, and the tests' fake Gmail (`test-endpoints`).
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+# Access and refresh tokens as every other crate holds them, and the tests' guard.
+my-mail-auth.workspace = true
+# Timestamps, and the tests for invisible characters in text that reaches the interface.
+my-mail-model.workspace = true
+# Only for the fake Gmail, which takes a message apart as Gmail does.
+my-mail-mime = { workspace = true, optional = true }
+# As in crates/graph: rustls, the system's certificates and proxies. gzip: Google compresses its
+# answers when asked.
+reqwest = { workspace = true, features = ["rustls", "http2", "form", "system-proxy", "gzip"] }
+# Only to recognise a TLS failure in reqwest's error chain; the same rustls reqwest already uses.
+rustls = { version = "0.23.49", default-features = false }
+secrecy.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt", "io-util"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[features]
+# Lets the endpoints be on this computer without TLS and brings the fake Gmail (`fake`), for the
+# tests of this crate and of those above it. Off in every build of the app: there Google is only ever
+# reached over HTTPS (see crates/graph).
+test-endpoints = ["my-mail-auth/test-endpoints", "dep:my-mail-mime"]
+# Exposes the parsers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = []
+
+[dev-dependencies]
+my-mail-gmail = { path = ".", features = ["test-endpoints"] }
+my-mail-mime.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "net", "io-util"] }
+# To read what is logged.
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

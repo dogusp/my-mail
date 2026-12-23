@@ -1,0 +1,34 @@
+# Fuzz target for my-mail-pst-helper (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the nightly
+# toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run answers -- -max_total_time=120 -max_len=2000
+#
+# (run from crates/pst-helper; see the `testing` skill). No process is started. What the program itself is given is
+# fuzzed in crates/pst.
+
+[package]
+name = "my-mail-pst-helper-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-confine = { path = "../../confine", features = ["fuzzing"] }
+my-mail-pst-helper = { path = "..", features = ["fuzzing"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "io-util"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "answers"
+path = "fuzz_targets/answers.rs"
+test = false
+doc = false
+bench = false

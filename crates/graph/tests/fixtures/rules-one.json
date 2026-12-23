@@ -1,0 +1,23 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('FAKE')/mailFolders('inbox')/messageRules/$entity",
+  "id": "AQAAFAKErule1=",
+  "displayName": "Travel",
+  "sequence": 1,
+  "isEnabled": true,
+  "hasError": false,
+  "isReadOnly": false,
+  "conditions": {
+    "fromAddresses": [
+      {
+        "emailAddress": {
+          "name": "Green Line Travel",
+          "address": "mail@example.org"
+        }
+      }
+    ]
+  },
+  "actions": {
+    "moveToFolder": "AAMkAGFAKEtravel00AAA=",
+    "stopProcessingRules": true
+  }
+}

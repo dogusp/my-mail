@@ -1,0 +1,9 @@
+{
+  "kind": "calendar#freeBusy",
+  "timeMin": "2026-12-15T00:00:00.000Z",
+  "timeMax": "2026-12-16T00:00:00.000Z",
+  "calendars": {
+    "jonas@example.com": { "busy": [{ "start": "2026-12-15T12:00:00Z", "end": "2026-12-15T13:00:00Z" }] },
+    "mira@example.com": { "errors": [{ "domain": "global", "reason": "notFound" }], "busy": [] }
+  }
+}

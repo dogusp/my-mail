@@ -35,15 +35,16 @@ FocusScope {
     // How far the page is scrolled in here. Set before it is shown, it begins there.
     property point place: Qt.point(0, 0)
 
-    // Loads a `starved` page again, for the room there is now.
-    function feed() {
-        mail.feed()
+    // Loads a page that lacks pictures again, for the room there is now. Only when the reader `asked`
+    // may that fetch any once more.
+    function feed(asked: bool) {
+        mail.feed(asked)
     }
 
     // The page is over, before this view is destroyed: its room is free at once.
     function close() {
         loading.stop()
-        mail.show("", background, background, background, false)
+        mail.show("", background, background, background, background, false)
     }
 
     signal linkActivated(string url)
@@ -81,6 +82,7 @@ FocusScope {
 
     // Scrolls a message that is higher than this view; false when it was at its end, or has none.
     function scrollPage(distance: real): bool {
+        wanted = -1
         if (!shown || !scrolls)
             return false
         const end = contentHeight - engine.height
@@ -90,6 +92,37 @@ FocusScope {
         mail.scroll(engine, 0, target - engine.scrollPosition.y)
         return true
     }
+
+    // Brings `y` of the message to the top of this view. The engine moves the page by a distance, and later:
+    // one move at a time, and the next from where that one ended, or quick jumps would add up to another place.
+    function scrollTo(y: real) {
+        if (!shown || !scrolls)
+            return
+        wanted = Math.max(0, y)
+        movesLeft = mostMoves
+        if (!arriving.running)
+            approach()
+    }
+
+    function approach() {
+        const target = Math.min(contentHeight - engine.height, wanted)
+        const distance = target - engine.scrollPosition.y
+        if (!shown || Math.abs(distance) < 2 || movesLeft === 0) {
+            wanted = -1
+            return
+        }
+        --movesLeft
+        mail.scroll(engine, 0, distance)
+        arriving.interval = answerTime
+        arriving.restart()
+    }
+
+    // Where `scrollTo` is going; -1 when it is there.
+    property real wanted: -1
+    property int movesLeft: 0
+    readonly property int mostMoves: 10
+    // A page that did not move in this time will not.
+    readonly property int answerTime: 200
 
     // Qt's numbers, which only the engine's own module has names for: that module is loaded with the
     // first message, and this one with the window.
@@ -109,6 +142,7 @@ FocusScope {
     property bool measuring: false
     // Whether it said so while it was asked; if not, the answer is still to come.
     property bool sized: false
+    readonly property bool laidOut: sized && !measuring
     property real lastWidth: 0
     // The engine tells a new size of the page only together with one of its view: a pixel less or
     // more makes it tell what the pictures that came since have changed.
@@ -184,7 +218,7 @@ FocusScope {
     function load() {
         loading.stop()
         mail.show(page, background, paper ? Theme.paperText : Theme.textSoft,
-                  paper ? Theme.paperLink : Theme.link, !paper && Theme.dark)
+                  paper ? Theme.paperLink : Theme.link, Theme.borderStrong, !paper && Theme.dark)
     }
 
     function start() {
@@ -226,6 +260,7 @@ FocusScope {
             view.pageLoaded = false
             view.selected = false
             view.marked = false
+            view.wanted = -1
             ++view.markRound
             view.asking = 0
         }
@@ -247,6 +282,12 @@ FocusScope {
 
         interval: 0
         onTriggered: view.load()
+    }
+
+    Timer {
+        id: arriving
+
+        onTriggered: if (view.wanted >= 0) view.approach()
     }
 
     Timer {
@@ -440,6 +481,10 @@ FocusScope {
 
         function onScrollPositionChanged() {
             scrolling.restart()
+            if (arriving.running) {
+                arriving.interval = view.settleTime
+                arriving.restart()
+            }
             if (view.shown)
                 view.place = Qt.point(view.engine.scrollPosition.x, view.engine.scrollPosition.y)
         }
@@ -479,8 +524,10 @@ FocusScope {
         size: view.shown && view.scrolls ? height / view.contentHeight : 1
         active: hovered || pressed || scrolling.running
         onPositionChanged: {
-            if (pressed)
-                mail.scroll(view.engine, 0, position * view.contentHeight - view.engine.scrollPosition.y)
+            if (!pressed)
+                return
+            view.wanted = -1
+            mail.scroll(view.engine, 0, position * view.contentHeight - view.engine.scrollPosition.y)
         }
     }
 

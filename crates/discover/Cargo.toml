@@ -1,0 +1,72 @@
+[package]
+name = "my-mail-discover"
+description = "From a mail address to its servers and its way to sign in: a table inside the app, then the domain's own DNS and web server, and a check of both sign-ins."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Several ways to a server tried side by side.
+futures-util = { workspace = true, features = ["alloc"] }
+# MX and SRV records, which the system's own resolver has no portable call for. It reads the name
+# servers from /etc/resolv.conf, from Windows' network adapters or from macOS' configuration.
+# MIT or Apache-2.0; no TLS, no DNSSEC, no cache of ours.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+# Only with `test-endpoints`: the guard that ends a test which would reach a real server.
+my-mail-auth = { workspace = true, optional = true }
+# The two sign-ins that are checked.
+my-mail-imap.workspace = true
+my-mail-smtp.workspace = true
+my-mail-net.workspace = true
+# The checked address.
+my-mail-model.workspace = true
+# The registrable domain of a host (`example.co.uk` of `imap.example.co.uk`), as crates/sanitize.
+psl = "2.1.282"
+# The settings file of a domain. MIT, no unsafe code, no expansion of entities (read before it was
+# chosen); only the plain reader over a slice is used.
+quick-xml = { version = "0.43.0", default-features = false }
+# As crates/pictures: rustls with the platform's certificates; system proxies are honoured.
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"] }
+# A look at a server's certificate without signing in: the versions crates/mail-net uses.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws-lc-rs", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+secrecy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time", "io-util", "macros"] }
+tracing.workspace = true
+url.workspace = true
+
+[features]
+# Tests answer names themselves, trust a certificate of their own and use other ports
+# (`Discoverer::for_tests`). Off in every build of the app.
+test-endpoints = [
+    "dep:my-mail-auth",
+    "my-mail-auth/test-endpoints",
+    "my-mail-net/test-endpoints",
+]
+# Exposes the readers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = []
+# What `table/update.sh` makes the table with. Not for the app.
+table-tool = []
+
+[dev-dependencies]
+my-mail-discover = { path = ".", features = ["test-endpoints", "fuzzing", "table-tool"] }
+base64.workspace = true
+proptest.workspace = true
+rcgen = "0.14.12"
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "net", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+# To read what is logged.
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+[[example]]
+name = "table"
+required-features = ["table-tool"]
+
+[lints]
+workspace = true

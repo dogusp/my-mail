@@ -9,11 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Which characters are invisible, for the text of links.
+# Which characters are invisible, for the text of links, and which addresses are public.
 my-mail-model.workspace = true
 # The last line of defence: our own pass writes allow-listed HTML, and ammonia parses and cleans
 # it again with the same allow-list before anything is returned (ARCHITECTURE §7).
-ammonia = "4.2.6"
+ammonia = "4.2.7"
 # Servo's CSS Syntax Level 3 tokenizer and rule parser, the one Firefox uses. ammonia depends on it
 # already; the sanitiser uses it directly to read style attributes and style sheets the way a
 # browser does (escapes, comments, bad tokens) instead of guessing with string matching.
@@ -30,9 +30,6 @@ percent-encoding = "2.3.2"
 # all. Releases follow the list; its author also wrote the `publicsuffix` crate, which would need
 # the list as a file.
 psl = "2.1.282"
-# Letters as they are seen: marks on a letter take no room. The unicode-rs project's crate (MIT or
-# Apache-2.0, no dependencies), in the build already.
-unicode-segmentation = "1.14.0"
 # Checking and rewriting `data:` pictures.
 base64.workspace = true
 thiserror.workspace = true

@@ -42,8 +42,9 @@ pub use my_mail_compose::{
 pub use my_mail_model::DraftId;
 pub use view::{
     AccountSignatures, Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress,
-    FileRow, Notice, OutboxMessage, OutboxState, PictureFrom, Question, SaveState, SendBlocker,
-    ShownSignature, SignatureRow, Signatures, Start, Suggestion, WritingCommand, WritingEvent,
+    FileRow, MailTask, Notice, OutboxMessage, OutboxState, OutboxTask, PictureFrom, Question,
+    SaveState, SendBlocker, ShownSignature, SignatureRow, Signatures, Start, Suggestion,
+    WritingCommand, WritingEvent,
 };
 
 use crate::Settings;
@@ -75,6 +76,14 @@ pub struct WritingConfig {
     pub undo_discard: Duration,
     /// How long is looked for a message whose sending got no answer before the user is asked.
     pub send_patience: Duration,
+    /// How long a draft that was thrown away, and whose creation got no answer, is looked for: the server may
+    /// make it after all.
+    pub late_patience: Duration,
+    /// How long a look at the server's copy is taken to hold: the message leaves within this time after it, or
+    /// it is looked at again.
+    pub look_holds: Duration,
+    /// How long each second of the time to undo a sending takes: a second, but in tests.
+    pub undo_second: Duration,
     /// How long quitting waits for messages on their way.
     pub quit_patience: Duration,
 }
@@ -94,6 +103,9 @@ impl Default for WritingConfig {
             ],
             undo_discard: Duration::from_secs(30),
             send_patience: my_mail_graph::SEND_PATIENCE,
+            late_patience: Duration::from_mins(10),
+            look_holds: my_mail_graph::CHECK_HOLDS,
+            undo_second: Duration::from_secs(1),
             // The core's whole shutdown has five.
             quit_patience: Duration::from_millis(2_500),
         }

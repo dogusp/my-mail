@@ -1,11 +1,13 @@
 //! Automatic replies ("out of office") of the accounts (`docs/ARCHITECTURE.md` §9.11): the page that sets
 //! them, and the reminder while they go out.
 //!
-//! - **the hub** ([`hub`]), one task that reads them, keeps what is not saved, and sends;
+//! - **the hub** ([`hub`]), one task that reads, sends and keeps them;
+//! - **the course** ([`course`]) of an account's changes: what is known, wanted and on its way, and what follows;
 //! - **the form** ([`form`]) and what is true at Microsoft, and the way between them;
 //! - **the zones** ([`zones`], [`windows_zones`]): finding one, and Microsoft's names of them;
 //! - **the values** the interface sends and receives ([`view`]).
 
+mod course;
 mod form;
 mod hub;
 mod view;
@@ -14,6 +16,7 @@ mod zones;
 
 use std::time::Duration;
 
+use my_mail_model::AccountId;
 use my_mail_store::Store;
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -47,6 +50,11 @@ pub(crate) struct Pace {
     pub(crate) every: Duration,
     /// After a failure that passes.
     pub(crate) again: Duration,
+    /// The longest a reading may take, with every repetition and every wait for its turn. After that
+    /// the page says so and offers "Try again".
+    pub(crate) read_last: Duration,
+    /// The longest a change may take on its way: it is then not known to have arrived.
+    pub(crate) send_last: Duration,
 }
 
 impl Default for Pace {
@@ -54,6 +62,8 @@ impl Default for Pace {
         Self {
             every: Duration::from_mins(30),
             again: Duration::from_mins(2),
+            read_last: Duration::from_secs(30),
+            send_last: Duration::from_mins(1),
         }
     }
 }
@@ -86,12 +96,11 @@ pub(crate) fn open<M: Mailbox, D: Desktop>(parts: Parts<M, D>) -> Opened {
     }
 }
 
-/// Answers `command` in a core that has no mail.
-pub(crate) fn answer_without_mail(command: &RepliesCommand, events: &EventSink) {
-    events.emit(Event::Replies(match command {
-        RepliesCommand::Query => RepliesEvent::On(Vec::new()),
-        RepliesCommand::Open { account } => RepliesEvent::Page(Box::new(RepliesPage {
-            account: *account,
+impl RepliesPage {
+    /// Nothing can be asked for `account` now: it is not signed in, or not here.
+    fn no_account(account: AccountId) -> Self {
+        Self {
+            account,
             state: RepliesState::Unavailable(Problem::no_account()),
             form: None,
             revision: 0,
@@ -99,10 +108,21 @@ pub(crate) fn answer_without_mail(command: &RepliesCommand, events: &EventSink) 
             changed: false,
             saving: false,
             problem: None,
+            in_doubt: false,
             mistake: None,
             one_text: false,
             outside_refused: false,
-        })),
+        }
+    }
+}
+
+/// Answers `command` in a core that has no mail.
+pub(crate) fn answer_without_mail(command: &RepliesCommand, events: &EventSink) {
+    events.emit(Event::Replies(match command {
+        RepliesCommand::Query => RepliesEvent::On(Vec::new()),
+        RepliesCommand::Open { account } => {
+            RepliesEvent::Page(Box::new(RepliesPage::no_account(*account)))
+        }
         RepliesCommand::FindZone { .. } => RepliesEvent::Zones(Vec::new()),
         _ => return,
     }));

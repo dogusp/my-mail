@@ -1,0 +1,35 @@
+From: Ada Okafor <ada@example.com>
+To: Mara Weber <mara@example.com>
+Subject: Contract
+Date: Tue, 1 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/signed; protocol="application/x-pkcs7-signature";
+	micalg=sha-256; boundary="----EXAMPLE"
+
+This is an S/MIME signed message
+
+------EXAMPLE
+Content-Type: multipart/mixed; boundary="inner"
+
+--inner
+Content-Type: text/plain
+
+Please sign.
+
+--inner
+Content-Type: application/pdf; name="contract.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQK
+
+--inner--
+
+------EXAMPLE
+Content-Type: application/x-pkcs7-signature; name="smime.p7s"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7s"
+
+MIIBAAA=
+
+------EXAMPLE--
+

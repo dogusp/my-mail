@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Templates as T
 import QtTest
 import MyMail
 import "mock" as Core
@@ -52,6 +53,7 @@ TestCase {
             Core.FolderPicker { id: folderPicker }
             Core.CategoryPicker { id: categoryPicker }
             Core.TimeChoices { id: timeChoices }
+            Core.MeetingProposal { id: meetingProposal }
             Core.CommandPalette { id: commandPalette }
             Core.Shortcuts { id: shortcuts }
             Core.MessageSource { id: messageSource }
@@ -65,7 +67,7 @@ TestCase {
                 commands: commands
                 compose: compose
                 tools: ({ actions: actions, folderPicker: folderPicker, categoryPicker: categoryPicker,
-                          timeChoices: timeChoices, commandPalette: commandPalette, shortcuts: shortcuts,
+                          timeChoices: timeChoices, meetingProposal: meetingProposal, commandPalette: commandPalette, shortcuts: shortcuts,
                           messageSource: messageSource })
                 partsOf: (draftId, owner) => {
                     // Not a binding's: the card asks for its parts in one.
@@ -98,6 +100,34 @@ TestCase {
         compare(findChild(window.contentItem, "windowTitle").text, window.reading.subject)
         verify(window.pane.hasMessage)
         verify(window.pane.activeFocus, "the arrows scroll at once")
+    }
+
+    // In the lowest window the panel scrolls: everything in it is reached with the keyboard.
+    function test_another_time_is_proposed_in_its_window() {
+        const h = make()
+        const window = shown(h.open("a", "invitation"))
+        window.width = Theme.messageWindowMinWidth
+        window.height = Theme.messageWindowMinHeight
+        tryCompare(window, "height", Theme.messageWindowMinHeight)
+        const button = findChild(window.contentItem, "proposeButton")
+        tryVerify(() => button.visible)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(window.reading.calls.slice(-1), ["proposeTime 0"])
+        h.commands.requested("propose-time")
+        const overlay = window.T.Overlay.overlay
+        const find = name => findChild(overlay, name)
+        tryVerify(() => find("dayGrid")?.activeFocus ?? false)
+        const stops = []
+        for (let at = 0; at < 12 && !stops.includes("proposalConfirm"); ++at) {
+            keyClick(Qt.Key_Right)
+            keyClick(Qt.Key_Tab)
+            const item = window.activeFocusItem
+            stops.push(item.objectName)
+            const top = item.mapToItem(null, 0, 0).y
+            verify(top >= 0 && top + item.height <= window.height, item.objectName + " at " + top)
+        }
+        compare(stops, ["usualTimes", "timeField", "proposalAnswer", "fieldInput", "proposalConfirm"])
     }
 
     function test_closing_data() {

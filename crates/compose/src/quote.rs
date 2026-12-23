@@ -172,7 +172,7 @@ impl fmt::Debug for Quote {
 /// The body of an HTML original as a `div`, its style sheet, whether its end is missing, and the
 /// pictures that were in it.
 fn sanitised(html: &str) -> (String, String, bool, Vec<EmbeddedPicture>) {
-    let safe = sanitize(html, &Policy::allowing_remote_pictures());
+    let safe = sanitize(html, &Policy::for_writing());
     let mut tree = Tree::parse(safe.body());
     restore_content_ids(&mut tree);
     let embedded = take_embedded(&mut tree);

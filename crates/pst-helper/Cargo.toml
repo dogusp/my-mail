@@ -1,0 +1,53 @@
+[package]
+name = "my-mail-pst-helper"
+description = "Outlook's data files, read in a process of their own (the program my-mail-pst)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The process without rights, and the channel to it.
+my-mail-confine.workspace = true
+my-mail-model.workspace = true
+# The reader. The program runs it; my-mail has only its words for what is in a file.
+my-mail-pst = { workspace = true, features = ["serde"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
+tracing.workspace = true
+
+[features]
+# Exposes what is said on the channel to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = ["my-mail-confine/fuzzing"]
+# Builds the helper of the tests that lies. Not for the app.
+test-helpers = []
+
+[dev-dependencies]
+# For the files the tests of the reader make, packed blocks among them.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+my-mail-pst-helper = { path = ".", features = ["fuzzing", "test-helpers"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The program every package has beside my-mail.
+[[bin]]
+name = "my-mail-pst"
+path = "src/main.rs"
+test = false
+# The library of the reader has the same name.
+doc = false
+
+# A helper that says whatever a file tells it to, or ends.
+[[bin]]
+name = "pst-test-liar"
+path = "tests/helpers/liar.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+[lints]
+workspace = true

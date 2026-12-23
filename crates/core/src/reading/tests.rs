@@ -315,6 +315,10 @@ impl Bench {
     /// Stops the hub and starts another over the same store.
     async fn restart(&mut self) {
         self.stop().await;
+        self.restart_after_stop();
+    }
+
+    fn restart_after_stop(&mut self) {
         let (inputs, events, hub) = start(
             &self.config,
             &self.store,
@@ -518,11 +522,16 @@ fn start(
 }
 
 pub(crate) async fn add_account(store: &Store, n: u8) -> AccountId {
-    let guid = |tail: u8| format!("00000000-0000-4000-8000-0000000000{tail:02x}");
+    add_account_of(store, n, "00000000-0000-4000-8000-0000000000aa").await
+}
+
+async fn add_account_of(store: &Store, n: u8, tenant: &str) -> AccountId {
     let new = NewAccount {
         identity: IdentityKey {
-            tenant_id: guid(0xaa).parse().unwrap(),
-            object_id: guid(n).parse().unwrap(),
+            tenant_id: tenant.parse().unwrap(),
+            object_id: format!("00000000-0000-4000-8000-0000000000{n:02x}")
+                .parse()
+                .unwrap(),
         },
         address: format!("me{n}@example.com").parse().unwrap(),
         display_name: DisplayName::new("Test Person"),
@@ -643,6 +652,52 @@ async fn plain_text_has_its_quotes_and_links() {
     };
     assert_eq!(text.text, "See www.example.com\nyes");
     assert_eq!((text.quotes.len(), text.links.len()), (1, 1));
+}
+
+/// A view of text would keep the window from answering while it lays out a word of a megabyte.
+#[tokio::test]
+async fn a_text_that_is_too_much_for_a_view_of_text_is_a_page() {
+    let mut bench = Bench::new().await;
+    let mut plain = html_body("unused");
+    let content = format!("See www.example.com {}", "x".repeat(1_000_000));
+    plain["body"] = json!({"contentType": "text", "content": content});
+    bench.fake.json("/messages/m", &plain);
+    let id = bench.message("m", |_| {}).await;
+    bench.open(id);
+    let BodyState::Html(html) = bench.body(id).await else {
+        panic!("not a page");
+    };
+    assert!(html.message.body().len() > 1_000_000);
+    assert_eq!(html.message.report().links.len(), 1);
+    assert_eq!(html.pictures, RemotePictures::None);
+}
+
+/// Letters that draw can make a box that looks like ours: such a text goes on paper, like a message with markup.
+#[tokio::test]
+async fn a_text_that_draws_is_a_page_on_paper() {
+    let mut bench = Bench::new().await;
+    for (name, content, draws) in [
+        (
+            "frame",
+            "\u{256d}\u{2500}\u{256e}\r\n> \u{2502}Show once\u{2502}",
+            true,
+        ),
+        ("signs", "- one | two\r\n_____\r\n\u{2022} three", false),
+    ] {
+        let mut plain = html_body("unused");
+        plain["body"] = json!({"contentType": "text", "content": content});
+        bench.fake.json(&format!("/messages/{name}"), &plain);
+        let id = bench.message(name, |_| {}).await;
+        bench.open(id);
+        match bench.body(id).await {
+            BodyState::Html(html) => {
+                assert!(draws && html.message.report().wants_paper(), "{name}");
+                assert!(html.message.body().contains("\u{2502}Show once\u{2502}"));
+            }
+            BodyState::Text(_) => assert!(!draws, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
 }
 
 /// Only a 404 says that the message went away between the two answers. After any other failure its
@@ -1231,12 +1286,17 @@ async fn pictures_beyond_the_messages_room_stay_files() {
     let id = bench.message("m", |_| {}).await;
     bench.open(id);
     assert_eq!(bench.attachments().await.files.len(), 0);
-    let shown = bench.html(id).await.parts.len();
-    assert_eq!((shown, bench.attachments().await.files.len()), (2, 2));
+    let shown = bench.html(id).await;
+    assert!(shown.parts_left_out);
+    assert_eq!(
+        (shown.parts.len(), bench.attachments().await.files.len()),
+        (2, 2)
+    );
     // The same when they are kept, and for whoever asks which files the message has.
     bench.restart().await;
     bench.open(id);
-    assert_eq!(bench.html(id).await.parts.len(), 2);
+    let shown = bench.html(id).await;
+    assert_eq!((shown.parts.len(), shown.parts_left_out), (2, true));
 }
 
 #[tokio::test]
@@ -1252,7 +1312,8 @@ async fn a_slow_picture_does_not_hold_the_message() {
     let id = bench.message("m", |_| {}).await;
     bench.open(id);
     assert!(bench.html(id).await.parts.is_empty());
-    assert_eq!(bench.html(id).await.parts.len(), 1);
+    let shown = bench.html(id).await;
+    assert_eq!((shown.parts.len(), shown.parts_left_out), (1, false));
 }
 
 // ----- Links -----
@@ -1835,29 +1896,321 @@ async fn an_answer_waits_for_undo_and_is_sent() {
     assert_eq!(card.availability, Availability::Unknown);
 }
 
+/// From and to: an hour, a day after the meeting of [`event`].
+fn another_time() -> (Timestamp, Timestamp) {
+    let at = Timestamp::from_unix_millis;
+    let start = 4_101_195_600_000 + 86_400_000; // 2099-12-18 13:00 UTC
+    (at(start), at(start + 3_600_000))
+}
+
+fn propose(message: MessageId, answer: InvitationAnswer) -> ReadingCommand {
+    ReadingCommand::AnswerInvitation {
+        message,
+        answer,
+        propose: Some(another_time()),
+        comment: "Later?".into(),
+    }
+}
+
+const MAYBE: &str = "POST /events/e/tentativelyAccept";
+
+fn takes_maybe(bench: &Bench) {
+    let path = "/events/e/tentativelyAccept";
+    bench.fake.serve("POST", path, ResponseTemplate::new(202));
+}
+
 #[tokio::test]
-async fn another_time_is_proposed_with_a_no_and_a_comment() {
+async fn another_time_is_proposed_with_a_maybe_that_can_be_taken_back() {
+    let mut bench = Bench::new().await;
+    let id = invited(&mut bench).await;
+    takes_maybe(&bench);
+    bench.send(propose(id, InvitationAnswer::Tentative));
+    let card = bench.card(|_| true).await;
+    assert!(matches!(card.progress, AnswerProgress::Waiting { .. }));
+    assert_eq!(card.answer, Some(InvitationAnswer::Tentative));
+    assert_eq!(card.proposed, Some(another_time()));
+    bench.send(ReadingCommand::UndoAnswer { message: id });
+    let card = bench.card(|_| true).await;
+    assert_eq!((card.answer, card.proposed), (None, None));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(bench.fake.asked(MAYBE), 0);
+
+    bench.send(propose(id, InvitationAnswer::Tentative));
+    assert_eq!(bench.find(is_sent).await, InvitationAnswer::Tentative);
+    let sent = json!({
+        "comment": "Later?",
+        "sendResponse": true,
+        "proposedNewTime": {
+            "start": {"dateTime": "2099-12-18T13:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2099-12-18T14:00:00", "timeZone": "UTC"},
+        },
+    });
+    assert_eq!(bench.fake.sent(MAYBE), [sent]);
+    let card = bench.card(over).await;
+    assert_eq!(card.proposed, Some(another_time()));
+    assert!(card.can_propose, "it can be changed");
+    // The server has the answer and says nothing of the time: the card still does, and at the next
+    // start too.
+    invite(&bench.fake, &event("tentativelyAccepted"));
+    bench.restart().await;
+    bench.open(id);
+    let known = |card: &Invitation| card.availability != Availability::Unknown;
+    assert_eq!(bench.card(known).await.proposed, Some(another_time()));
+    // Another answer proposes nothing any more.
+    accepts(&bench, ResponseTemplate::new(202));
+    bench.send(answer(id, InvitationAnswer::Accepted));
+    assert_eq!(bench.card(|_| true).await.proposed, None);
+}
+
+#[tokio::test]
+async fn another_time_is_proposed_with_a_no() {
     let mut bench = Bench::new().await;
     let id = invited(&mut bench).await;
     let decline = "/events/e/decline";
     bench
         .fake
         .serve("POST", decline, ResponseTemplate::new(202));
-    let at = Timestamp::from_unix_millis;
-    let propose = Some((at(4_000_000_000_000), at(4_000_003_600_000)));
-    bench.send(ReadingCommand::AnswerInvitation {
-        message: id,
-        answer: InvitationAnswer::Declined,
-        propose,
-        comment: "Later?".into(),
-    });
+    bench.send(propose(id, InvitationAnswer::Declined));
     bench.find(is_sent).await;
     let sent = bench.fake.sent("POST /events/e/decline");
     assert_eq!(sent[0]["comment"], "Later?");
     assert!(sent[0]["proposedNewTime"].is_object(), "{sent:?}");
     let card = bench.card(over).await;
     assert_eq!(card.state, InvitationState::NotInCalendar);
-    assert!(!card.can_answer);
+    assert_eq!(card.proposed, Some(another_time()));
+    assert!(!card.can_answer && !card.can_propose);
+}
+
+#[tokio::test]
+async fn a_proposal_waits_for_the_connection_and_is_checked_again_when_it_goes() {
+    let change = |config: &mut ReadingConfig| config.retry_after = Duration::from_hours(1);
+    let delayed =
+        |card: &Invitation| matches!(card.progress, AnswerProgress::Waiting { delayed: true, .. });
+    let reason = |card: Invitation| match card.progress {
+        AnswerProgress::Failed(problem) => problem.reason,
+        other => panic!("{other:?}"),
+    };
+
+    let mut bench = Bench::with(change).await;
+    let id = invited(&mut bench).await;
+    takes_maybe(&bench);
+    bench.tokens().problem(Some(TokenProblem::Offline));
+    bench.send(propose(id, InvitationAnswer::Tentative));
+    let card = bench.card(delayed).await;
+    assert_eq!(card.proposed, Some(another_time()));
+    bench.restart().await;
+    bench.tokens().problem(None);
+    bench.find(is_sent).await;
+    assert!(bench.fake.sent(MAYBE)[0]["proposedNewTime"].is_object());
+
+    // Meanwhile the organiser takes no other time any more: the answer alone is not sent instead.
+    let mut bench = Bench::with(change).await;
+    let id = invited(&mut bench).await;
+    let mut closed = event("notResponded");
+    closed["allowNewTimeProposals"] = json!(false);
+    bench.fake.json(EVENT, &closed);
+    bench.send(propose(id, InvitationAnswer::Tentative));
+    let card = bench.card(over).await;
+    assert_eq!((card.answer, card.proposed), (None, None));
+    assert_eq!(reason(card), ProblemReason::NoProposals);
+
+    // The time came while it waited.
+    let pending = PendingAnswer {
+        account: bench.account(),
+        event: "e".parse().unwrap(),
+        message: id,
+        answer: InvitationAnswer::Tentative,
+        before: None,
+        propose: Some((
+            Timestamp::from_unix_millis(1),
+            Timestamp::from_unix_millis(2),
+        )),
+        comment: String::new(),
+        due_at: Timestamp::from_unix_millis(1),
+        asked_at: None,
+    };
+    bench.stop().await;
+    bench.store.put_answer(pending).await.unwrap();
+    bench.fake.json(EVENT, &event("notResponded"));
+    bench.restart_after_stop();
+    // Its message is not open: the interface hears of it all the same, before and after.
+    let waits = |card: &Invitation| matches!(card.progress, AnswerProgress::Waiting { .. });
+    bench.card(waits).await;
+    let card = bench.card(over).await;
+    assert_eq!(reason(card), ProblemReason::ProposalPassed);
+    assert_eq!(bench.fake.asked(MAYBE), 0);
+    assert_eq!(bench.store.pending_answers().await.unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn another_time_is_proposed_only_where_it_can_be() {
+    let whole_days = json!({
+        "isAllDay": true,
+        "start": {"dateTime": "2099-12-17T00:00:00.0000000", "timeZone": "UTC"},
+        "end": {"dateTime": "2099-12-18T00:00:00.0000000", "timeZone": "UTC"},
+    });
+    for change in [
+        json!({"allowNewTimeProposals": false}),
+        json!({"type": "occurrence", "seriesMasterId": "s"}),
+        json!({"type": "exception", "seriesMasterId": "s"}),
+        json!({"type": "seriesMaster"}),
+        json!({"isOrganizer": true}),
+        json!({"responseRequested": false}),
+        whole_days,
+    ] {
+        let mut bench = Bench::new().await;
+        let mut not_open = event("notResponded");
+        for (name, value) in change.as_object().unwrap() {
+            not_open[name] = value.clone();
+        }
+        invite(&bench.fake, &not_open);
+        bench.fake.json("/calendarView", &json!({"value": []}));
+        takes_maybe(&bench);
+        let id = bench
+            .message("m", |message| {
+                message.meeting = Some(MeetingMessage::Request);
+            })
+            .await;
+        bench.open(id);
+        let card = bench.card(|_| true).await;
+        assert!(!card.can_propose, "{change}");
+        bench.send(propose(id, InvitationAnswer::Tentative));
+        let card = bench.card(|_| true).await;
+        if card.can_answer {
+            assert!(matches!(card.progress, AnswerProgress::Failed(_)));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(bench.fake.asked(MAYBE), 0, "{change}");
+    }
+    // Never with an acceptance, and never backwards.
+    let mut bench = Bench::new().await;
+    let id = invited(&mut bench).await;
+    bench.send(propose(id, InvitationAnswer::Accepted));
+    let failed = |card: &Invitation| matches!(card.progress, AnswerProgress::Failed(_));
+    bench.card(failed).await;
+    let (start, end) = another_time();
+    bench.send(ReadingCommand::AnswerInvitation {
+        message: id,
+        answer: InvitationAnswer::Tentative,
+        propose: Some((end, start)),
+        comment: String::new(),
+    });
+    bench.card(failed).await;
+    assert_eq!(bench.store.pending_answers().await.unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn an_account_of_a_person_proposes_no_other_time() {
+    let mut bench = Bench::new().await;
+    // The tenant of every personal account.
+    let personal = "9188040d-6c67-4c5b-b112-36a304b66dad";
+    let account = add_account_of(&bench.store, 3, personal).await;
+    let folder = add_folder(&bench.store, account, "inbox", FolderRole::Inbox).await;
+    bench
+        .mailboxes
+        .send_replace(vec![(account, Tokens::default())]);
+    invite(&bench.fake, &event("notResponded"));
+    let mut message = remote("m", 1);
+    message.meeting = Some(MeetingMessage::Request);
+    let id = put(&bench.store, folder, message).await;
+    bench.open(id);
+    let card = bench.card(|_| true).await;
+    assert!(card.can_answer && !card.can_propose);
+}
+
+/// Somebody's answer to the user's own meeting, as Microsoft documents it.
+fn answered_with(fake: &Fake, change: impl FnOnce(&mut Value)) {
+    let time = |day: u32, hour: u32| {
+        let at = format!("2099-12-{day}T{hour}:00:00.0000000");
+        json!({"dateTime": at, "timeZone": "UTC"})
+    };
+    let mut message = html_body("Can you make the next day instead?");
+    let mut own = event("organizer");
+    own["isOrganizer"] = json!(true);
+    for (name, value) in [
+        (
+            "@odata.type",
+            json!("#microsoft.graph.eventMessageResponse"),
+        ),
+        ("meetingMessageType", json!("meetingTenativelyAccepted")),
+        ("startDateTime", time(17, 13)),
+        ("endDateTime", time(17, 14)),
+        ("location", json!({"displayName": "Room 4"})),
+        (
+            "proposedNewTime",
+            json!({"start": time(18, 13), "end": time(18, 14)}),
+        ),
+        ("event", own),
+    ] {
+        message[name] = value;
+    }
+    change(&mut message);
+    fake.json("/messages/m", &message);
+}
+
+#[tokio::test]
+async fn the_time_somebody_proposes_is_shown_to_read() {
+    for (kind, answer) in [
+        ("meetingTenativelyAccepted", InvitationAnswer::Tentative),
+        ("meetingDeclined", InvitationAnswer::Declined),
+    ] {
+        let mut bench = Bench::new().await;
+        answered_with(&bench.fake, |message| {
+            message["meetingMessageType"] = json!(kind);
+        });
+        let id = bench
+            .message("m", |message| {
+                message.meeting = Some(MeetingMessage::Response);
+            })
+            .await;
+        bench.open(id);
+        let card = bench.card(|_| true).await;
+        // It is kept by then.
+        bench.quiet(|_| true).await;
+        assert_eq!(card.state, InvitationState::Proposal);
+        assert_eq!(
+            (card.title.as_str(), card.answer),
+            ("Q1 planning", Some(answer))
+        );
+        let (start, end) = another_time();
+        assert_eq!(card.time, Some(InvitationTime::Timed { start, end }));
+        let day = |at: Timestamp| Timestamp::from_unix_millis(at.unix_millis() - 86_400_000);
+        let (start, end) = (day(start), day(end));
+        assert_eq!(card.instead_of, Some(InvitationTime::Timed { start, end }));
+        assert!(!card.can_answer && !card.can_propose);
+        // Without a connection as well.
+        bench.stop().await;
+        bench.tokens().problem(Some(TokenProblem::Offline));
+        bench.restart_after_stop();
+        bench.open(id);
+        assert_eq!(bench.card(|_| true).await, card);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_another_time_has_no_card() {
+    for change in [
+        json!({"proposedNewTime": null}),
+        json!({"proposedNewTime": {"start": {"dateTime": "soon"}}}),
+        json!({"meetingMessageType": "meetingAccepted"}),
+    ] {
+        let mut bench = Bench::new().await;
+        answered_with(&bench.fake, |message| {
+            for (name, value) in change.as_object().unwrap() {
+                message[name] = value.clone();
+            }
+        });
+        let id = bench
+            .message("m", |message| {
+                message.meeting = Some(MeetingMessage::Response);
+            })
+            .await;
+        bench.open(id);
+        bench.html(id).await;
+        bench
+            .quiet(|event| !matches!(event, ReadingEvent::Invitation { .. }))
+            .await;
+    }
 }
 
 #[tokio::test]
@@ -2071,6 +2424,34 @@ async fn an_account_that_goes_takes_everything_of_its_own_and_nothing_else() {
     bench.open(theirs);
     assert!(bench.html(theirs).await.message.body().contains("theirs"));
     bench.stop().await;
+}
+
+#[test]
+fn free_is_what_nothing_in_the_calendar_overlaps() {
+    let at = Timestamp::from_unix_millis;
+    let busy = |title: &str, start, end, tentative| BusyTime {
+        title: title.to_owned(),
+        start: at(start),
+        end: at(end),
+        all_day: false,
+        tentative,
+    };
+    let calendar = [
+        busy("perhaps", 10, 30, true),
+        busy("stand-up", 20, 30, false),
+        busy("lunch", 40, 50, false),
+    ];
+    let among = |start, end| match Availability::among(&calendar, at(start), at(end)) {
+        Availability::Conflicts(with) => with.into_iter().map(|busy| busy.title).collect(),
+        Availability::Free => vec!["free".to_owned()],
+        Availability::Unknown => Vec::new(),
+    };
+    // One that ends when the other starts leaves room; what is certain is said first.
+    assert_eq!(among(30, 40), ["free"]);
+    assert_eq!(among(0, 10), ["free"]);
+    assert_eq!(among(0, 60), ["stand-up", "lunch", "perhaps"]);
+    assert_eq!(among(12, 13), ["perhaps"]);
+    assert_eq!(among(9, 3), Vec::<String>::new());
 }
 
 #[test]

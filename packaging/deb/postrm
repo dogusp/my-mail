@@ -1,0 +1,8 @@
+#!/bin/sh
+# Mail, settings and sign-ins are the user's and stay: ~/.local/share/my-mail, ~/.config/my-mail,
+# ~/.cache/my-mail, ~/.local/state/my-mail and the keyring are not touched, not by a purge either.
+set -e
+
+if [ "$1" = purge ]; then
+    rm -f /etc/apparmor.d/local/my-mail /etc/apparmor.d/local/my-mail-engine
+fi

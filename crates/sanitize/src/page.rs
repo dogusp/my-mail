@@ -9,6 +9,11 @@ use crate::names::BODY_ELEMENT;
 use crate::policy::RemoteContent;
 use crate::urls::CID_SCHEME;
 
+/// The line beside a quote and the room between it and the text, in pixels, as in plain text
+/// (`quoteBarWidth`, DESIGN §3).
+const QUOTE_LINE: u8 = 2;
+const QUOTE_PADDING: u8 = 10;
+
 /// An opaque colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Colour {
@@ -37,6 +42,8 @@ pub struct PageColours {
     pub text: Colour,
     /// Links.
     pub link: Colour,
+    /// The line beside a quote.
+    pub quote: Colour,
     /// Whether the background is dark, so scroll bars match it.
     pub dark: bool,
 }
@@ -68,11 +75,23 @@ impl Sanitized {
             background,
             text,
             link,
+            quote,
             dark,
         } = colours;
         let scheme = if *dark { "dark" } else { "light" };
         let policy = self.content_security_policy();
         let (css, body) = (scoped(self.css(), &self.policy), self.body());
+        // One line for each level, on one side in the whole message: lines at both sides could be a box.
+        let quotes = if self.draws_quotes {
+            format!(
+                "blockquote{{margin:8px 0!important;padding:0 0 0 {QUOTE_PADDING}px!important;\
+                 border-left:{QUOTE_LINE}px solid {quote}}}\
+                 {BODY_ELEMENT}[dir=rtl] blockquote{{padding:0 {QUOTE_PADDING}px 0 0!important;\
+                 border-left:0;border-right:{QUOTE_LINE}px solid {quote}}}pre{{white-space:pre-wrap}}"
+            )
+        } else {
+            String::new()
+        };
         format!(
             "<!DOCTYPE html><html aria-label=\"Message text\"><head><meta charset=\"utf-8\">\
              <meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">\
@@ -80,7 +99,7 @@ impl Sanitized {
              <style>:root{{color-scheme:{scheme};background:{background};color:{text}}}\
              body{{margin:0}}{BODY_ELEMENT}{{display:block;overflow-wrap:break-word;\
              font:15px/1.6 \"Ubuntu Sans\",sans-serif}}:where(:any-link){{color:{link};\
-             text-decoration:underline}}</style>\
+             text-decoration:underline}}{quotes}</style>\
              <style>{css}</style></head><body>{body}</body></html>"
         )
     }
@@ -106,6 +125,11 @@ mod tests {
             red: 0,
             green: 0x0a,
             blue: 0xff,
+        },
+        quote: Colour {
+            red: 0x4a,
+            green: 0x53,
+            blue: 0x61,
         },
         dark: true,
     };

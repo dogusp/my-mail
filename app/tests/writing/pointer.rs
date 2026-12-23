@@ -10,7 +10,7 @@ fn a_mail_is_written_with_the_pointer() {
     };
     let click = |app: &App, name: &str| {
         let place = eyes.place(&desk, name);
-        app.keys.as_ref().unwrap().x11().click(place, 1);
+        app.keys.as_ref().unwrap().click(place);
     };
     click(&app, "New mail");
     app.expect("writing windows shown windows=1");

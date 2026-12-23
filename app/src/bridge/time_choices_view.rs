@@ -176,8 +176,29 @@ impl TimesView {
         self.pick(day);
     }
 
+    /// The month alone, on this day and at this time (`meeting_proposal_view.rs`).
+    pub(crate) fn start_at(&mut self, day: Day, time: (u8, u8)) {
+        self.dating = true;
+        self.unread = false;
+        self.time = time;
+        self.pick(day);
+    }
+
     pub(crate) fn back(&mut self) {
         self.dating = false;
+    }
+
+    /// The day that is chosen.
+    pub(crate) fn date(&self) -> Day {
+        self.date
+    }
+
+    /// The moment that is chosen; `None` for one that is over, or while what was typed is no time.
+    pub(crate) fn moment(&self, now: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+        if self.unread {
+            return None;
+        }
+        times::at(self.date, self.time.0, self.time.1, now, zone)
     }
 
     fn pick(&mut self, day: Day) {
@@ -252,10 +273,7 @@ impl TimesView {
             Kind::Flag => Some(MailAction::Flag(FlagChange::Until(FlagDates::until(
                 self.date, self.today,
             )))),
-            Kind::Snooze if self.unread => None,
-            Kind::Snooze => {
-                times::at(self.date, self.time.0, self.time.1, now, zone).map(MailAction::Snooze)
-            }
+            Kind::Snooze => self.moment(now, zone).map(MailAction::Snooze),
         }
     }
 

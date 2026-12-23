@@ -1,0 +1,16 @@
+BEGIN:VCARD
+VERSION:3.0
+FN:Jonas Lind
+N:Lind;Jonas;;;
+EMAIL;TYPE=INTERNET:jonas@example.com
+item1.EMAIL;TYPE=INTERNET:jonas@example.net
+item1.X-ABLabel:Sailing club
+TEL;TYPE=CELL:+46 70 555 01 00
+ORG:Example Ltd
+BDAY:--0715
+NOTE:
+CATEGORIES:myContacts,Platform team
+PHOTO:https://photos.example.com/p/1
+UID:1a2b3c4d5e6f
+REV:2026-11-01T10:00:00Z
+END:VCARD

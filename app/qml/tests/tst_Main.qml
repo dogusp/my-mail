@@ -173,9 +173,19 @@ TestCase {
         compare(find("windowButtonsZone").width, Theme.windowButtonsZone)
     }
 
-    function test_the_window_uses_the_bundled_font() {
-        compare(window.font.family, Theme.fontFamily)
-        compare(window.font.pixelSize, Theme.textMd)
+    function test_everything_uses_the_bundled_font() {
+        // The window hands no font down: every text and field says its own.
+        const others = []
+        const look = (item) => {
+            // What draws words: a button only has them for its label and its name.
+            if (item.text !== undefined && item.contentHeight !== undefined && item.font.family !== Theme.fontFamily
+                    && item.font.family !== Theme.monoFontFamily)
+                others.push(item + " " + item.text + " " + item.font.family)
+            for (const child of item.children)
+                look(child)
+        }
+        look(window.contentItem)
+        compare(others, [])
     }
 
     // --- Theme -----------------------------------------------------------------------------------
@@ -691,6 +701,63 @@ TestCase {
         tryCompare(page.list, "currentIndex", 2)
         tryVerify(() => page.listControl.activeFocus)
         verify(page.listControl.visualFocus, "opened from the keyboard: the ring shows")
+    }
+
+    // The search ended under Settings, with the results that had the keyboard: it goes to the list, right
+    // away and not at the end of the fade, and the hidden results never have it.
+    function test_the_keyboard_does_not_go_back_to_results_that_are_gone_data() {
+        return [{ tag: "a result", from: "resultsControl", waits: false },
+                { tag: "the button under them", from: "searchServer", waits: false },
+                { tag: "the filters", from: "searchFilters", waits: false },
+                { tag: "the list has no rows yet", from: "resultsControl", waits: true },
+                { tag: "closed with the pointer", from: "resultsControl", waits: false, pointer: true },
+                { tag: "gone while it fades", from: "resultsControl", waits: false, late: true }]
+    }
+
+    function test_the_keyboard_does_not_go_back_to_results_that_are_gone(data) {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        const list = findChild(window.mainScreen, "messageList")
+        tryVerify(() => list.activeFocus)
+        Search.setText("budget")
+        const from = findChild(window.mainScreen, data.from)
+        tryVerify(() => from.visible)
+        from.forceActiveFocus(Qt.TabFocusReason)
+        verify(from.activeFocus)
+        window.openSettings()
+        const dialog = window.settingsDialog
+        tryVerify(() => dialog.opened)
+        if (data.waits)
+            Messages.state = "loading"
+        if (!data.late) {
+            Search.close()
+            // What the window does of itself when a search ends is over, and could do nothing.
+            tryVerify(() => !from.visible)
+            wait(0)
+        }
+        const hidden = []
+        const record = () => {
+            if (window && window.activeFocusItem && !window.activeFocusItem.visible)
+                hidden.push(window.activeFocusItem.objectName)
+        }
+        window.activeFocusItemChanged.connect(record)
+        if (data.pointer)
+            mouseClick(dialog.closeButton)
+        else
+            keyClick(Qt.Key_Escape)
+        if (data.late)
+            Search.close()
+        verify(dialog.visible, "it still fades")
+        if (data.waits) {
+            tryVerify(() => findChild(window.mainScreen, "filterChips").activeFocus)
+            Messages.state = "rows"
+        }
+        tryVerify(() => list.activeFocus)
+        tryVerify(() => !dialog.visible)
+        wait(0)
+        verify(list.activeFocus, "the end of the fade moves nothing")
+        window.activeFocusItemChanged.disconnect(record)
+        compare(hidden, [])
     }
 
     // Add an account or sign in again from the main screen: the card opens over it, and an added

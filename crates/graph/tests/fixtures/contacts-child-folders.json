@@ -1,0 +1,10 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('FAKE')/contactFolders('FAKE')/childFolders",
+  "value": [
+    {
+      "id": "AAMkAGFAKEcontacts02AAA=",
+      "parentFolderId": "AAMkAGFAKEcontacts01AAA=",
+      "displayName": "Rowing"
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+[package]
+name = "my-mail-seal"
+description = "Signed and encrypted mail: what my-mail itself does with it, which is everything but computing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# No cryptography but hashes for names, and no C library in here: my-mail itself links this crate. What computes is the program
+# `my-mail-seal` (`crates/seal-helper`), and it runs without rights.
+[dependencies]
+base64.workspace = true
+my-mail-cms-envelope.workspace = true
+my-mail-confine.workspace = true
+# The passphrase of a key whose owner chose none, from the kernel. No cryptography of its own.
+getrandom.workspace = true
+serde.workspace = true
+# The names of keys, which OpenPGP computes with these: nothing here proves anything with them.
+sha1 = { version = "0.11.0", default-features = false }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+# Domains are compared as the network writes them (IDNA). In the tree already.
+url.workspace = true
+
+[features]
+# Builds the helper of the tests. Not for the app.
+test-helpers = []
+
+[dev-dependencies]
+my-mail-seal = { path = ".", features = ["test-helpers"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
+
+# A helper that a message has taken over: it says what it may not say.
+[[bin]]
+name = "seal-test-liar"
+path = "tests/helpers/liar.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+[lints]
+workspace = true

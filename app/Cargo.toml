@@ -24,6 +24,8 @@ cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml", "qt_quickcontrols"] }
 # What is pasted into and copied from the editor, and link addresses.
+# The number a screen reader hears around a message, which nobody may guess.
+getrandom = { workspace = true, features = ["std"] }
 my-mail-compose.workspace = true
 my-mail-core.workspace = true
 # Only with `test-endpoints`: the identity platform the tests fake on this computer.

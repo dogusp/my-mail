@@ -1,0 +1,20 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(contact)",
+  "@odata.deltaLink": "{{base}}/me/contactFolders/AAMkAGFAKEcontacts00AAA=/contacts/delta?$deltatoken=FAKE2",
+  "value": [
+    {
+      "id": "AAkALgAAFAKEcontact002AAA=",
+      "mobilePhone": "+44 20 7946 0111"
+    },
+    {
+      "id": "AAkALgAAFAKEcontact001AAA=",
+      "mobilePhone": "1"
+    },
+    {
+      "id": "AAkALgAAFAKEcontact003AAA=",
+      "@removed": {
+        "reason": "deleted"
+      }
+    }
+  ]
+}

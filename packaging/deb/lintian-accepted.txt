@@ -1,0 +1,11 @@
+# The package is for direct download and not for Debian's archive: it keeps its own Qt in /opt.
+dir-or-file-in-opt
+# Chromium's and Qt's own copies, as Qt builds them. Their security repairs come with Qt's.
+embedded-library
+# ICU, as Qt ships it: its libraries are not ours to change, and one of them is all data.
+unstripped-binary-or-object
+shared-library-lacks-prerequisites
+# `my-mail --help` says it all.
+no-manual-page
+# There is no bug to close: the package is not in Debian.
+initial-upload-closes-no-bugs

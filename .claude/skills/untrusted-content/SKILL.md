@@ -7,7 +7,7 @@ description: How my-mail handles mail content safely: parsing, HTML sanitising, 
 
 Every message is written by a stranger who may be an attacker.
 
-- **Parse in Rust** (`mail-parser` for MIME), with size limits; never in QML or C++.
+- **Parse in Rust** (our own `crates/mime` for MIME, without `unsafe`), with size limits; never in QML or C++.
 - **Sanitise HTML in Rust** (`crates/sanitize`, ARCHITECTURE §7.1): our own writer with allow-lists,
   `ammonia` as a second opinion. No scripts, event handlers, forms, iframes/objects/embeds or
   `javascript:` URLs; CSS limited to presentation. A message may carry its own `data:` pictures

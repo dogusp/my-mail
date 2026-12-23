@@ -455,6 +455,29 @@ TestCase {
         compare(Editor.ink, "")
     }
 
+    // The keys are on the colour from the start, not from the end of the fade, and stay where they went.
+    function test_a_key_while_the_colours_open() {
+        const view = make(["a@example.com"])
+        mouseClick(part(view, "formatColour"))
+        const picker = part(view, "colourPicker")
+        verify(picker.visible && !picker.opened, "it still fades in")
+        compare(focusName(), "colourAutomatic")
+        keyClick(Qt.Key_Up)
+        compare(focusName(), "colour5")
+        tryCompare(picker, "opened", true)
+        compare(focusName(), "colour5")
+        // Taken in the middle of the next fade.
+        keyClick(Qt.Key_Escape)
+        tryCompare(picker, "visible", false)
+        mouseClick(part(view, "formatColour"))
+        verify(!picker.opened)
+        keyClick(Qt.Key_Up)
+        keyClick(Qt.Key_Return)
+        tryCompare(picker, "visible", false)
+        compare(Editor.ink, Theme.inkGreen.toString())
+        compare(focusName(), "bodyArea")
+    }
+
     function test_a_link_is_put_in() {
         const view = make(["a@example.com"])
         type("see")

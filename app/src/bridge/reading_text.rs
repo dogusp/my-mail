@@ -243,6 +243,10 @@ pub(crate) fn reason(reason: ProblemReason) -> &'static str {
         ProblemReason::NotAllowed => {
             "This account doesn't let my-mail do that: your organisation decides it."
         }
+        ProblemReason::NoProposals => {
+            "The organiser takes no other time for this meeting. You can still answer it."
+        }
+        ProblemReason::ProposalPassed => "The time you proposed is over by now.",
         ProblemReason::MailboxUnavailable => "This account has no mailbox my-mail can reach.",
         ProblemReason::Storage => "my-mail couldn't read its data on this computer.",
         _ => "Something unexpected went wrong. Trying again usually helps.",
@@ -420,6 +424,67 @@ pub(crate) fn answer(answer: InvitationAnswer) -> &'static str {
     }
 }
 
+/// The answer's name in the interface.
+pub(crate) fn answer_id(answer: InvitationAnswer) -> &'static str {
+    match answer {
+        InvitationAnswer::Accepted => "accepted",
+        InvitationAnswer::Tentative => "tentative",
+        InvitationAnswer::Declined => "declined",
+    }
+}
+
+/// What the calendar has at the time of a meeting: `free` or `conflict`, and its words.
+pub(crate) fn availability(availability: &Availability) -> (&'static str, String) {
+    match availability {
+        Availability::Unknown => ("", String::new()),
+        Availability::Free => ("free", "You are free then".to_owned()),
+        Availability::Conflicts(with) => {
+            let title = with.first().map(|busy| clean(&busy.title));
+            let title = title.filter(|title| !title.is_empty());
+            let title = title.as_deref().unwrap_or("something in your calendar");
+            let text = match with.len().saturating_sub(1) {
+                0 => format!("Conflicts with {title}"),
+                more => format!("Conflicts with {title} and {more} more"),
+            };
+            ("conflict", text)
+        }
+    }
+}
+
+/// When a meeting is: its words, and the first day for the tile.
+fn meeting_time(time: InvitationTime, calendar: &Calendar) -> (String, Tile) {
+    match time {
+        InvitationTime::Timed { start, end } => calendar.meeting(start, end),
+        InvitationTime::AllDay { first, last } => calendar.whole_days(first, last),
+    }
+}
+
+/// What was answered, or what became of the meeting; empty while it waits for an answer.
+fn outcome(invitation: &Invitation, calendar: &Calendar) -> String {
+    match (invitation.state, invitation.answer) {
+        (InvitationState::OutOfDate, _) => "A newer invitation replaced this one".to_owned(),
+        (InvitationState::Proposal, given) => {
+            let said = match given {
+                Some(InvitationAnswer::Declined) => "Declined and proposes this time",
+                _ => "Said maybe and proposes this time",
+            };
+            invitation.instead_of.map_or_else(
+                || said.to_owned(),
+                |time| format!("{said} instead of {}", meeting_time(time, calendar).0),
+            )
+        }
+        (_, Some(given)) => match invitation.proposed {
+            Some((start, end)) => {
+                let (when, _) = calendar.meeting(start, end);
+                format!("{} and proposed {when}", answer(given))
+            }
+            None => answer(given).to_owned(),
+        },
+        (InvitationState::NotInCalendar, None) => "This meeting isn't in your calendar".to_owned(),
+        _ => String::new(),
+    }
+}
+
 /// " “Q1 planning”" for a sentence, or nothing without a title.
 pub(crate) fn quoted(title: &str) -> String {
     match clean(title) {
@@ -430,11 +495,10 @@ pub(crate) fn quoted(title: &str) -> String {
 
 /// The row of an invitation.
 pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Cell> {
-    let (mut when, date) = match invitation.time {
-        Some(InvitationTime::Timed { start, end }) => calendar.meeting(start, end),
-        Some(InvitationTime::AllDay { first, last }) => calendar.whole_days(first, last),
-        None => (String::new(), Tile::default()),
-    };
+    let (mut when, date) = invitation
+        .time
+        .map(|time| meeting_time(time, calendar))
+        .unwrap_or_default();
     let place = clean(&invitation.location);
     for part in [
         invitation.repeats.then_some("Repeats"),
@@ -448,27 +512,11 @@ pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Ce
         }
         when.push_str(part);
     }
-    let (availability, availability_text) = match &invitation.availability {
-        Availability::Unknown => ("", String::new()),
-        Availability::Free => ("free", "You are free then".to_owned()),
-        Availability::Conflicts(with) => {
-            let title = with.first().map(|busy| clean(&busy.title));
-            let title = title.filter(|title| !title.is_empty());
-            let title = title.as_deref().unwrap_or("something in your calendar");
-            let text = match with.len().saturating_sub(1) {
-                0 => format!("Conflicts with {title}"),
-                more => format!("Conflicts with {title} and {more} more"),
-            };
-            ("conflict", text)
-        }
-    };
-    let given = invitation.answer;
-    let answer_text = match (invitation.state, given) {
-        (InvitationState::OutOfDate, _) => "A newer invitation replaced this one",
-        (_, Some(given)) => answer(given),
-        (InvitationState::NotInCalendar, None) => "This meeting isn't in your calendar",
-        _ => "",
-    };
+    let (availability, availability_text) = availability(&invitation.availability);
+    // What somebody else answered is not the user's to change.
+    let given = invitation
+        .answer
+        .filter(|_| invitation.state != InvitationState::Proposal);
     let title = clean(&invitation.title);
     let cancelled = matches!(invitation.state, InvitationState::Cancelled { .. });
     let in_calendar = invitation.state == InvitationState::Cancelled { in_calendar: true };
@@ -485,14 +533,8 @@ pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Ce
         availability.into(),
         availability_text.into(),
         Cell::Flag(invitation.can_answer),
-        match given {
-            None => "",
-            Some(InvitationAnswer::Accepted) => "accepted",
-            Some(InvitationAnswer::Tentative) => "tentative",
-            Some(InvitationAnswer::Declined) => "declined",
-        }
-        .into(),
-        answer_text.into(),
+        given.map_or("", answer_id).into(),
+        outcome(invitation, calendar).into(),
         Cell::Flag(invitation.can_propose),
         Cell::Flag(cancelled),
         Cell::Flag(in_calendar),

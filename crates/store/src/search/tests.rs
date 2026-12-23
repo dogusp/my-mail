@@ -13,7 +13,7 @@ use super::*;
 use crate::testing::{in_conversation, person, remote_folder, remote_message};
 use crate::{
     AttachmentKind, AttachmentRecord, BodyKind, FolderChange, FolderPage, KeptBody, MessageChange,
-    MessagePage, Store,
+    MessagePage, NewDraft, ServerCopy, Store,
 };
 
 /// 1 December 2026, 00:00 UTC, in seconds; the messages come a minute after each other.
@@ -682,4 +682,53 @@ fn the_migration_queues_the_mail_that_is_there() {
         })
         .unwrap();
     assert_eq!(indexed, 2);
+}
+
+/// It is out of Drafts at once, though the server and the index have it until the time to undo is over.
+#[tokio::test]
+async fn a_draft_that_was_thrown_away_is_not_found() {
+    let bench = Bench::new().await;
+    let drafts = add_folder(&bench.store, bench.account, "drafts", FolderRole::Drafts).await;
+    let there = MessageChange::Upsert(mail("d1", 3, "harvest plan"));
+    let written = bench.change(drafts, vec![there]).await[0];
+    let kept = bench.write(mail("m1", 1, "harvest news")).await;
+    let draft = NewDraft {
+        account: bench.account,
+        key: "k".to_owned(),
+        fields: "{}".to_owned(),
+        body: String::new(),
+        server: Some(ServerCopy {
+            id: "d1".parse().unwrap(),
+            seen_at: None,
+            seen: None,
+        }),
+    };
+    let draft = bench.store.add_draft(draft).await.unwrap();
+    bench.index().await;
+    let marks = || Highlighter::new(&Query::parse("harvest"));
+    let shown = async || {
+        let ids = vec![written, kept];
+        bench
+            .store
+            .found_messages(ids, marks())
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!(bench.found("harvest").await, [written, kept]);
+    assert_eq!(shown().await, 2);
+    bench.store.drop_draft(draft, true).await.unwrap();
+    assert_eq!(bench.found("harvest").await, [kept]);
+    assert_eq!(shown().await, 1);
+    for order in [SearchOrder::Newest, SearchOrder::Best] {
+        // It takes no place of those that are asked for.
+        let first = bench
+            .store
+            .find_messages(query("harvest"), order, 1)
+            .await
+            .unwrap();
+        assert_eq!(first, [kept], "{order:?}");
+    }
+    bench.store.drop_draft(draft, false).await.unwrap();
+    assert_eq!(bench.found("harvest").await, [written, kept]);
 }

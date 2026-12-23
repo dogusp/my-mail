@@ -1,14 +1,13 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // A message in its own window (DESIGN §3.26): the reading pane in the frame of the writing window, with the
 // subject in its title bar. It has its own `Reading` and commands, so nothing here follows the list. It
 // closes when its message is archived, deleted or moved here (the core takes it from the open windows), and
 // stays when that happened elsewhere, saying so.
-T.ApplicationWindow {
+Window {
     id: window
 
     // What the window shows and does (ARCHITECTURE §9.13).
@@ -16,7 +15,7 @@ T.ApplicationWindow {
     required property var commands
     required property Component htmlView
     // What its commands open (ARCHITECTURE §9.6): `actions`, `folderPicker`, `categoryPicker`,
-    // `timeChoices`, `commandPalette` and `shortcuts`; null where nothing does.
+    // `timeChoices`, `meetingProposal`, `commandPalette` and `shortcuts`; null where nothing does.
     property var tools: null
     // The answer that is written in it, and what makes the ComposeParts of a draft (§9.7).
     property string replyDraft
@@ -39,7 +38,6 @@ T.ApplicationWindow {
     signal closeRequested()
     // The size the user gave it, for the next one.
     signal resized(int width, int height)
-    signal proposeRequested(int row)
     signal signaturesRequested()
 
     readonly property ComposeInline reply: readingPane.reply as ComposeInline
@@ -85,8 +83,6 @@ T.ApplicationWindow {
     // With the desktop's title bar the desktop draws the frame, the subject and the buttons.
     flags: Session.ownTitleBar ? Qt.Window | Qt.FramelessWindowHint : Qt.Window
     color: Theme.none
-    font.family: Theme.fontFamily
-    font.pixelSize: Theme.textMd
 
     onClosing: (close) => {
         if (released)
@@ -138,7 +134,8 @@ T.ApplicationWindow {
             onDatesRequested: (button, byKeyboard) => (overlay.item as ActionsHost)?.openFlagDates(button, byKeyboard)
             onSnoozeRequested: (button, byKeyboard) => (overlay.item as ActionsHost)?.openSnoozeTimes(button, byKeyboard)
             onLeaveRequested: window.closeRequested()
-            onProposeRequested: (row) => window.proposeRequested(row)
+            onProposeRequested: (row, button, byKeyboard) =>
+                (overlay.item as ActionsHost)?.openProposal(window.reading, row, button, byKeyboard)
         }
 
         Item {
@@ -220,6 +217,7 @@ T.ApplicationWindow {
             folderPicker: window.tools.folderPicker
             categoryPicker: window.tools.categoryPicker
             timeChoices: window.tools.timeChoices
+            meetingProposal: window.tools.meetingProposal
             commandPalette: window.tools.commandPalette
             shortcuts: window.tools.shortcuts
             messageSource: window.tools.messageSource

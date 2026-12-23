@@ -1,0 +1,28 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(event)",
+  "@odata.deltaLink": "{{base}}/me/calendarView/delta?$deltatoken=FAKEdelta2",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.event",
+      "id": "AAkALgAAFAKEevent0101AAA=",
+      "@removed": {
+        "reason": "deleted"
+      }
+    },
+    {
+      "@odata.type": "#microsoft.graph.event",
+      "@odata.etag": "W/\"FAKEkey0106==\"",
+      "seriesMasterId": "AAkALgAAFAKEseries0100AAA=",
+      "type": "occurrence",
+      "id": "AAkALgAAFAKEevent0106AAA=",
+      "start": {
+        "dateTime": "2026-12-09T08:30:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-12-09T08:45:00.0000000",
+        "timeZone": "UTC"
+      }
+    }
+  ]
+}

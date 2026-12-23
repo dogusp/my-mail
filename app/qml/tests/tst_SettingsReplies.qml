@@ -141,6 +141,31 @@ TestCase {
         verify(calls[calls.length - 2].startsWith("setHtml"), calls.join(", "))
     }
 
+    // A page that is read anew while somebody types does not take the typing away.
+    function test_what_is_typed_stands_when_the_text_is_replaced() {
+        const h = make("between")
+        const editor = find(h, "replyEditor")
+        editor.forceActiveFocus()
+        keyClick("x")
+        const typed = editor.html()
+        h.replies.html = "Something else"
+        h.replies.contentReplaced()
+        compare(editor.html(), typed)
+        verify(h.replies.calls[h.replies.calls.length - 1].startsWith("setHtml"), "the core hears of it")
+        // Nothing is typed: the other text comes.
+        h.replies.contentReplaced()
+        verify(editor.html().includes("Something else"))
+    }
+
+    function test_what_is_typed_is_handed_over_before_another_account_comes() {
+        const h = make("between")
+        const editor = find(h, "replyEditor")
+        editor.forceActiveFocus()
+        keyClick("x")
+        h.replies.leaving()
+        verify(h.replies.calls[h.replies.calls.length - 1].startsWith("setHtml"), h.replies.calls.join(", "))
+    }
+
     function test_discarding_drops_what_is_typed() {
         const h = make("changed")
         const editor = find(h, "replyEditor")

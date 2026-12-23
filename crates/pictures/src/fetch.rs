@@ -6,7 +6,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use my_mail_sanitize::{is_public_address, remote_picture_url};
+use my_mail_model::is_public_address;
+use my_mail_sanitize::remote_picture_url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, LOCATION};
 use tokio::sync::Semaphore;

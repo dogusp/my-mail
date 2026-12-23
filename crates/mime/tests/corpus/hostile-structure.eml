@@ -1,0 +1,27 @@
+From: attacker@example.com
+Subject: Boxes
+Content-Type: multipart/mixed; boundary=x
+Content-Type: text/plain
+
+--x
+Content-Type: multipart/alternative; boundary=x
+
+--x
+Content-Type: text/plain
+
+one
+--x--
+--x
+Content-Type: message/rfc822
+
+Content-Type: multipart/mixed; boundary=xx
+
+--xx
+Content-Type: text/html
+Content-Transfer-Encoding: base64
+
+PHA+aW5zaWRl!!!=
+--x
+Content-Type: multipart/mixed
+
+no boundary here

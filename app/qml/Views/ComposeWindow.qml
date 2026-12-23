@@ -1,11 +1,10 @@
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // The writing window (DESIGN §3.2): the same frame as the main window's, the subject in its title
 // bar, and the writing view. Closing it keeps the draft and asks nothing, unless the core cannot keep
 // it anywhere: then it stays open and says what would be lost.
-T.ApplicationWindow {
+Window {
     id: window
 
     required property ComposeParts parts
@@ -48,8 +47,6 @@ T.ApplicationWindow {
     // With the desktop's title bar the desktop draws the frame, the subject and the buttons.
     flags: Session.ownTitleBar ? Qt.Window | Qt.FramelessWindowHint : Qt.Window
     color: Theme.none
-    font.family: Theme.fontFamily
-    font.pixelSize: Theme.textMd
 
     onClosing: (close) => {
         if (released)

@@ -106,7 +106,7 @@ mod tests {
 
     /// Every table. One that is new belongs here and in ARCHITECTURE §9.2, once it is decided whether
     /// the question before an account is removed has to count it.
-    const TABLES: [(&str, Fate); 45] = [
+    const TABLES: [(&str, Fate); 46] = [
         ("account_addresses", Elsewhere),
         ("accounts", Elsewhere),
         ("action_steps", Counted),
@@ -120,6 +120,7 @@ mod tests {
         ("contents", Elsewhere),
         ("draft_files", Counted),
         ("drafts", Counted),
+        ("drafts_to_list", Elsewhere),
         ("favourite_folders", Taste),
         ("folder_changes", Counted),
         ("folder_list_sync", Elsewhere),

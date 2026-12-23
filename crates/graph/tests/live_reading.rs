@@ -26,8 +26,8 @@ use live_support::{Live, PREFIX, Raw, client, live, session, unique};
 use my_mail_auth::LiveTestSlot;
 use my_mail_graph::{
     AttachedItem, AttachmentKind, BodyContent, CalendarDate, CalendarEvent, DownloadError,
-    ErrorKind, EventKind, GraphClient, GraphError, MeetingAnswer, MeetingReply, MeetingState,
-    MeetingTime, MessageId, ResponseState, TimeSpan, conflicts,
+    ErrorKind, EventKind, GraphClient, GraphError, MeetingAnswer, MeetingMessageKind, MeetingReply,
+    MeetingState, MeetingTime, MessageId, ResponseState, TimeSpan, conflicts,
 };
 use my_mail_model::Timestamp;
 use serde_json::{Value, json};
@@ -361,17 +361,7 @@ async fn invitation() {
     let start = midnight_in(41) + 13 * HOUR;
     let address = graph.mailbox_addresses().await.unwrap().remove(0);
     let meeting = organizer_raw
-        .post(
-            "/me/events",
-            json!({
-                "subject": subject,
-                "start": moment(start),
-                "end": moment(start + HOUR),
-                "location": {"displayName": "Room 4"},
-                "allowNewTimeProposals": true,
-                "attendees": [{"type": "required", "emailAddress": {"address": address}}]
-            }),
-        )
+        .post("/me/events", invited_to(&subject, start, &address))
         .await;
 
     let id = eventually("the invitation", || {
@@ -436,6 +426,66 @@ async fn invitation() {
     graph.remove_event(&event).await.unwrap();
     assert_eq!(graph.event(&event.id).await.unwrap(), None);
     for raw in [&organizer_raw, &invited_raw] {
+        delete_mail_about(raw, &subject).await;
+    }
+    decline_with_another_time(&organizer_raw, &invited_raw, &organizer, &graph).await;
+}
+
+/// A meeting that takes proposals, with `address` invited.
+fn invited_to(subject: &str, start: i64, address: &str) -> Value {
+    json!({
+        "subject": subject,
+        "start": moment(start),
+        "end": moment(start + HOUR),
+        "location": {"displayName": "Room 4"},
+        "allowNewTimeProposals": true,
+        "attendees": [{"type": "required", "emailAddress": {"address": address}}]
+    })
+}
+
+/// Another time can go with a no too.
+async fn decline_with_another_time(
+    organizer_raw: &Raw,
+    invited_raw: &Raw,
+    organizer: &GraphClient<Live>,
+    graph: &GraphClient<Live>,
+) {
+    let subject = unique();
+    let start = midnight_in(42) + 13 * HOUR;
+    let address = graph.mailbox_addresses().await.unwrap().remove(0);
+    let meeting = organizer_raw
+        .post("/me/events", invited_to(&subject, start, &address))
+        .await;
+    let id = eventually("the second invitation", || {
+        meeting_mail(invited_raw, graph, &subject, |state| {
+            matches!(state, MeetingState::Open(_))
+        })
+    })
+    .await;
+    let read = graph.meeting_message(&id).await.unwrap().unwrap();
+    let other = span(start + DAY, start + DAY + HOUR);
+    let answer = MeetingAnswer {
+        reply: MeetingReply::Decline {
+            propose: Some(other),
+        },
+        comment: String::new(),
+        tell_organizer: true,
+    };
+    let event = read.event.unwrap();
+    graph.answer_meeting(&event.id, &answer).await.unwrap();
+    let notice = eventually("the no at the organiser", || {
+        meeting_mail(organizer_raw, organizer, &subject, |state| {
+            state == MeetingState::Notice
+        })
+    })
+    .await;
+    let notice = organizer.meeting_message(&notice).await.unwrap().unwrap();
+    assert_eq!(notice.kind, MeetingMessageKind::Declined);
+    assert_eq!(notice.proposed_time, Some(MeetingTime::Timed(other)));
+    organizer_raw
+        .delete(&format!("/me/events/{}", meeting["id"].as_str().unwrap()))
+        .await;
+    for raw in [organizer_raw, invited_raw] {
         delete_mail_about(raw, &subject).await;
     }
 }

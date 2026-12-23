@@ -3,8 +3,8 @@
 //! here has no control characters and nothing that turns text around. Plain Rust, tested without Qt.
 
 use my_mail_core::writing::{
-    FailureReason, Field, FileFault, FileProgress, FileRow, Notice, OutboxMessage, OutboxState,
-    Question, RecipientEntry, SaveState, SendBlocker,
+    FailureReason, Field, FileFault, FileProgress, FileRow, MailTask, Notice, OutboxMessage,
+    OutboxState, OutboxTask, Question, RecipientEntry, SaveState, SendBlocker,
 };
 use my_mail_core::{Mailbox, Problem, ProblemReason, Recipient, SafeFileName};
 
@@ -267,7 +267,7 @@ pub(crate) fn card(file: &FileRow) -> Card {
                 FileFault::DiskFull => "This computer has no room for it.",
                 FileFault::TooLarge => "Too large for this account.",
                 FileFault::Gone => "It isn't in the mailbox any more.",
-                FileFault::CutOff => "my-mail was closed before this was copied. Attach it again.",
+                FileFault::CutOff => "This wasn't copied completely. Attach it again.",
                 FileFault::Refused => "Couldn't upload.",
                 _ => {
                     tracing::warn!("a file failed for a reason that has no words");
@@ -448,11 +448,77 @@ fn why(reason: FailureReason, account: &str) -> String {
         FailureReason::TriedTooOften => "Microsoft didn't take it after many tries".to_owned(),
         FailureReason::SentElsewhere => "it was already sent from another device".to_owned(),
         FailureReason::DeletedElsewhere => "it was deleted on another device".to_owned(),
+        FailureReason::NotAsAgreed => "something unexpected went wrong".to_owned(),
         _ => {
             tracing::warn!("a message failed for a reason that has no words");
             "something unexpected went wrong".to_owned()
         }
     }
+}
+
+/// Why drafts were not thrown away from the list; `others` were.
+pub(crate) fn not_discarded(why: ProblemReason, others: bool) -> String {
+    if others {
+        return "Couldn't discard all of them.".to_owned();
+    }
+    let why = match why {
+        // It waits in the outbox, or was sent or thrown away meanwhile.
+        ProblemReason::NotFound => "It isn't a draft any more.",
+        why => reason(why),
+    };
+    format!("Couldn't discard the draft. {why}")
+}
+
+/// The cause, where the user can do something about it.
+fn cause(why: ProblemReason) -> &'static str {
+    match why {
+        ProblemReason::Storage => ": the disk may be full",
+        _ => "",
+    }
+}
+
+/// What was not done with a message of the outbox, or with a draft that is in no window (`is_draft`), and
+/// where it is now.
+pub(crate) fn not_answered(to: OutboxTask, why: ProblemReason, is_draft: bool) -> String {
+    let (what, after) = match to {
+        OutboxTask::UndoDiscard if is_draft => ("bring back the draft", "It stays discarded."),
+        OutboxTask::UndoDiscard => ("bring back the message", "It stays deleted."),
+        OutboxTask::DropOtherVersion => ("delete the other version", "Both are in Drafts."),
+        OutboxTask::Text => {
+            return format!("Couldn't show the text of the message. {}", reason(why));
+        }
+        OutboxTask::DeleteUnsent => ("delete the message", STILL_THERE),
+        OutboxTask::WasSent => ("remove the message", STILL_THERE),
+        OutboxTask::SendAgain => ("send the message", STILL_THERE),
+        OutboxTask::SendWithoutFiles => ("send the message without its files", STILL_THERE),
+        OutboxTask::Look => ("look in Sent Items again", STILL_THERE),
+        _ => return reason(why).to_owned(),
+    };
+    let after = match why {
+        // It is not what it was when the button was pressed, and may be gone.
+        ProblemReason::NotFound if after == STILL_THERE => "The message has changed meanwhile.",
+        _ => after,
+    };
+    format!("Couldn't {what}{}. {after}", cause(why))
+}
+
+/// A message that was deleted from the outbox while nobody knew whether it had been sent.
+pub(crate) const SENT_THOUGH_DELETED: &str =
+    "The message you deleted had been sent already. It is in Sent Items.";
+
+const STILL_THERE: &str = "It is still in the Outbox.";
+
+/// What was not done in a mail that is open.
+pub(crate) fn not_done(task: MailTask, why: ProblemReason) -> String {
+    let (what, after) = match task {
+        MailTask::SetAccount => ("change the account", " The message keeps the one it had."),
+        MailTask::AttachPicture => ("add the picture", ""),
+        MailTask::PictureAsFile => ("attach the picture as a file", ""),
+        MailTask::RemoveFile => ("remove the file", " It is still attached."),
+        MailTask::TryFileAgain => ("upload the file again", ""),
+        _ => return reason(why).to_owned(),
+    };
+    format!("Couldn't {what}{}.{after}", cause(why))
 }
 
 /// What a toast says about a message on its way.
@@ -468,6 +534,10 @@ pub(crate) fn notice(notice: &Notice, account: &str) -> String {
         }
         Notice::WaitsForConnection { .. } => "Will send when you're back online".to_owned(),
         Notice::Sent { .. } => "Sent".to_owned(),
+        Notice::SentChanged { subject, .. } => format!(
+            "{} was sent with a change made on another device. Sent Items has what was sent.",
+            upper(&named(subject))
+        ),
         Notice::Failed {
             subject, reason, ..
         } => {
@@ -490,7 +560,8 @@ pub(crate) fn notice(notice: &Notice, account: &str) -> String {
             "{} was deleted on another device, so it wasn't sent.",
             upper(&named(subject))
         ),
-        Notice::TooLate { .. } => "Too late to take it back: it is on its way.".to_owned(),
+        // It was to be taken back, deleted or sent without its files.
+        Notice::TooLate { .. } => "Too late: the message is on its way.".to_owned(),
         Notice::OtherNotDeleted { problem, .. } => format!(
             "Couldn't delete the other version. {} Both are in Drafts.",
             reason(problem.reason)
@@ -503,7 +574,20 @@ pub(crate) fn notice(notice: &Notice, account: &str) -> String {
             "{} was sent or changed on another device. What is written here is a draft of its own now.",
             upper(&named(subject))
         ),
-        Notice::OtherKept { subject, .. } => format!(
+        Notice::OtherKept {
+            subject,
+            was_sent: true,
+            ..
+        }
+        | Notice::CopyKept {
+            subject,
+            was_sent: true,
+            ..
+        } => format!(
+            "{} was sent from another device. It is in Sent Items.",
+            upper(&named(subject))
+        ),
+        Notice::OtherKept { subject, .. } | Notice::CopyKept { subject, .. } => format!(
             "{} was changed on another device too. That version is still in Drafts.",
             upper(&named(subject))
         ),
@@ -627,7 +711,7 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
             &format!(
                 "{} Nobody has received it yet.{}",
                 failed(*reason, names, account),
-                advice(*reason)
+                advice(*reason, names)
             ),
             &[("edit", "Edit and send"), ("again", "Try again")],
         ),
@@ -687,10 +771,11 @@ fn failed(reason: FailureReason, names: &[SafeFileName], account: &str) -> Strin
     }
 }
 
-fn advice(reason: FailureReason) -> &'static str {
+fn advice(reason: FailureReason, names: &[SafeFileName]) -> &'static str {
     match reason {
         FailureReason::RecipientRefused => " Check the addresses.",
         FailureReason::TooLarge => " Remove a file, or send it in two parts.",
+        FailureReason::AttachmentFailed if names.len() > 1 => " Try again, or remove the files.",
         FailureReason::AttachmentFailed => " Try again, or remove the file.",
         FailureReason::FromRefused => " Choose another account.",
         FailureReason::SendingNotAllowed => " Try again later, or from another account.",

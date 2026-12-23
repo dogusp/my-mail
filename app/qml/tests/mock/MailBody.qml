@@ -10,11 +10,11 @@ QtObject {
     readonly property bool canRetry: false
     readonly property bool starved: false
 
-    function show(page: string, background: color, text: color, link: color, dark: bool) {
+    function show(page: string, background: color, text: color, link: color, quote: color, dark: bool) {
     }
     function retry() {
     }
-    function feed() {
+    function feed(asked: bool) {
     }
     function startEngine(): var {
         return null

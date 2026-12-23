@@ -49,6 +49,15 @@ pub(super) async fn send<M: Mailbox>(
         Ok(_) => return Outcome::NoMeeting,
         Err(error) => return failed(&error),
     };
+    if let Some((start, _)) = pending.propose {
+        // Both may have changed while it waited for a connection.
+        if !now.asks.allows_proposals {
+            return Outcome::Refused(Problem::no_proposals());
+        }
+        if start <= Timestamp::now() {
+            return Outcome::Refused(Problem::proposal_passed());
+        }
+    }
     let plain = pending.propose.is_none() && pending.comment.is_empty();
     if plain && answer_of(now.response) == Some(pending.answer) {
         return Outcome::Sent;

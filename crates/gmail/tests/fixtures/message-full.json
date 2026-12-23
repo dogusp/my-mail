@@ -1,0 +1,122 @@
+{
+  "id": "19b4000000000001",
+  "threadId": "19b4000000000001",
+  "labelIds": [
+    "IMPORTANT",
+    "CATEGORY_PERSONAL",
+    "INBOX"
+  ],
+  "snippet": "Hi Ada, here&#39;s the plan &amp; the budget.",
+  "payload": {
+    "partId": "",
+    "mimeType": "multipart/mixed",
+    "filename": "",
+    "headers": [
+      {
+        "name": "From",
+        "value": "=?UTF-8?Q?Jos=C3=A9?= <jose@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "ada@example.com"
+      },
+      {
+        "name": "Subject",
+        "value": "Plan for Monday"
+      },
+      {
+        "name": "Date",
+        "value": "Mon, 1 Dec 2025 10:00:00 +0000"
+      },
+      {
+        "name": "Message-ID",
+        "value": "<plan@example.com>"
+      },
+      {
+        "name": "Content-Type",
+        "value": "multipart/mixed; boundary=\"b1\""
+      }
+    ],
+    "body": {
+      "size": 0
+    },
+    "parts": [
+      {
+        "partId": "0",
+        "mimeType": "multipart/alternative",
+        "filename": "",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "multipart/alternative; boundary=\"b2\""
+          }
+        ],
+        "body": {
+          "size": 0
+        },
+        "parts": [
+          {
+            "partId": "0.0",
+            "mimeType": "text/plain",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "text/plain; charset=\"UTF-8\""
+              }
+            ],
+            "body": {
+              "size": 12,
+              "data": "SGkgQWRhLCDwn5iA"
+            }
+          },
+          {
+            "partId": "0.1",
+            "mimeType": "text/html",
+            "filename": "",
+            "headers": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=\"UTF-8\""
+              }
+            ],
+            "body": {
+              "size": 18,
+              "data": "PHA-SGkgQWRhPC9wPg0KDQo="
+            }
+          }
+        ]
+      },
+      {
+        "partId": "1",
+        "mimeType": "application/pdf",
+        "filename": "plan.pdf",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "application/pdf; name=\"plan.pdf\""
+          },
+          {
+            "name": "Content-Disposition",
+            "value": "attachment; filename=\"plan.pdf\""
+          },
+          {
+            "name": "Content-Transfer-Encoding",
+            "value": "base64"
+          },
+          {
+            "name": "X-Attachment-Id",
+            "value": "f_made_up"
+          }
+        ],
+        "body": {
+          "attachmentId": "ANGjdJ9made-up_attachment-id",
+          "size": 35120
+        }
+      }
+    ]
+  },
+  "sizeEstimate": 48213,
+  "historyId": "987654320001",
+  "internalDate": "1764583200000"
+}

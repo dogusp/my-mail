@@ -18,7 +18,7 @@ use my_mail_core::commands::CommandId;
 use my_mail_core::writing::DraftId;
 use my_mail_core::{
     AccountId, ActionCommand, AppCommand, Command, Day, FolderId, ListScope, MessageId,
-    ReadingTarget, SearchCommand, SettingChange, Settings,
+    ReadingTarget, SearchCommand, SelectionFacts, SettingChange, Settings,
 };
 
 use super::acting::{self, Read};
@@ -36,8 +36,10 @@ use super::draft_files::qobject::DraftFiles;
 use super::draft_notes::qobject::DraftNotes;
 use super::folder_picker::qobject::FolderPicker;
 use super::folders::qobject::Folders;
+use super::mail_page::Missing;
 use super::mail_status::qobject::MailStatus;
 use super::main_view::qobject::MainView;
+use super::meeting_proposal::qobject::MeetingProposal;
 use super::message_source::qobject::MessageSource;
 use super::messages::qobject::Messages;
 use super::next_meeting::qobject::NextMeeting;
@@ -154,6 +156,9 @@ struct Hub {
     selection: Selection,
     /// What is read in place of that: a result, while a search is shown over the list.
     instead: Option<Selection>,
+    /// The result that is chosen, as commands take it: before it is read, and when there is nothing of it
+    /// to read.
+    result: Option<(MessageId, SelectionFacts)>,
     /// The number of the last search, for a `Search` that comes later.
     last_search: u64,
     /// The results stand in the list's place.
@@ -192,6 +197,7 @@ struct Hub {
     folder_pickers: Vec<CxxQtThread<FolderPicker>>,
     category_pickers: Vec<CxxQtThread<CategoryPicker>>,
     message_sources: Vec<CxxQtThread<MessageSource>>,
+    meeting_proposals: Vec<CxxQtThread<MeetingProposal>>,
     command_palettes: Vec<CxxQtThread<CommandPalette>>,
     composes: Vec<CxxQtThread<Compose>>,
     drafts: Vec<CxxQtThread<Draft>>,
@@ -255,6 +261,13 @@ pub(crate) fn attach_reading(thread: CxxQtThread<Reading>) {
 
 pub(crate) fn attach_window_reading(thread: CxxQtThread<Reading>) {
     with(|hub| hub.window_readings.push(thread));
+}
+
+/// A screen reader began or ended.
+pub(crate) fn screen_reader_changed(active: bool) {
+    let tell = move |reading: Pin<&mut Reading>| reading.set_read_aloud(active);
+    reading(tell);
+    post(|hub| &mut hub.window_readings, tell);
 }
 
 pub(crate) fn attach_open_messages(thread: CxxQtThread<OpenMessages>) {
@@ -363,6 +376,10 @@ pub(crate) fn search(call: impl FnOnce(Pin<&mut Search>) + Clone + Send + 'stati
 
 pub(crate) fn attach_actions(thread: CxxQtThread<Actions>) {
     with(|hub| hub.actions.push(thread));
+}
+
+pub(crate) fn attach_meeting_proposal(thread: CxxQtThread<MeetingProposal>) {
+    with(|hub| hub.meeting_proposals.push(thread));
 }
 
 pub(crate) fn attach_message_source(thread: CxxQtThread<MessageSource>) {
@@ -509,6 +526,13 @@ pub(crate) fn actions(call: impl FnOnce(Pin<&mut Actions>) + Clone + Send + 'sta
     post(|hub| &mut hub.actions, call);
 }
 
+/// Calls `MeetingProposal` after the current call.
+pub(crate) fn meeting_proposal(
+    call: impl FnOnce(Pin<&mut MeetingProposal>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.meeting_proposals, call);
+}
+
 /// Calls `MessageSource` after the current call.
 pub(crate) fn message_source(call: impl FnOnce(Pin<&mut MessageSource>) + Clone + Send + 'static) {
     post(|hub| &mut hub.message_sources, call);
@@ -615,6 +639,15 @@ pub(crate) fn commands(call: impl FnOnce(Pin<&mut Commands>) + Clone + Send + 's
     post(|hub| &mut hub.commands, call);
 }
 
+/// A page is shown without pictures there was no room for, or with all of them.
+pub(crate) fn pictures_missing(page: String, missing: Missing) {
+    let tell = move |reading: Pin<&mut Reading>| {
+        reading.with(|view| view.pictures_missing(&page, missing));
+    };
+    reading(tell.clone());
+    post(|hub| &mut hub.window_readings, tell);
+}
+
 /// Calls `Reading` after the current call.
 pub(crate) fn reading(call: impl FnOnce(Pin<&mut Reading>) + Clone + Send + 'static) {
     post(|hub| &mut hub.readings, call);
@@ -649,19 +682,36 @@ fn read_now(selection: Selection) {
 
 /// A result is read, in place of what the list has selected.
 pub(crate) fn read_instead(selection: Selection) {
-    with(|hub| hub.instead = Some(selection.clone()));
+    with(|hub| {
+        hub.instead = Some(selection.clone());
+        let read = selection.target.as_ref();
+        hub.result
+            .take_if(|(message, _)| read != Some(&ReadingTarget::Message(*message)));
+    });
     act_on_what_is_read();
     read_now(selection);
 }
 
-/// Commands act on the message of the window in front, else on the result that is read, else on what
-/// the list has selected.
+/// A result is chosen: commands are about it from now on, whenever it is read.
+pub(crate) fn act_on_result(message: MessageId, known: SelectionFacts) {
+    with(|hub| hub.result = Some((message, known)));
+    act_on_what_is_read();
+}
+
+/// Commands act on the message of the window in front, else on the result that is chosen or read, else on
+/// what the list has selected.
 fn act_on_what_is_read() {
     let (another, read) = with(|hub| {
         let shown = hub.instead.as_ref().unwrap_or(&hub.selection);
         let read = match hub.front {
             Some(message) => Some(ReadingTarget::Message(message)),
-            None => shown.target.clone(),
+            None => match &hub.result {
+                // Nothing is read of a draft that only this computer has.
+                Some((message, known)) => {
+                    (known.messages > 0).then_some(ReadingTarget::Message(*message))
+                }
+                None => shown.target.clone(),
+            },
         };
         let result = |selection: &Selection| match selection.target {
             Some(ReadingTarget::Message(message)) => Read::Message(message),
@@ -669,7 +719,10 @@ fn act_on_what_is_read() {
         };
         let another = match hub.front {
             Some(message) => Read::Message(message),
-            None => hub.instead.as_ref().map_or(Read::Selected, result),
+            None => match &hub.result {
+                Some((message, known)) => Read::Result(*message, known.clone()),
+                None => hub.instead.as_ref().map_or(Read::Selected, result),
+            },
         };
         (another, read)
     });
@@ -691,9 +744,14 @@ fn act_on_another(read: Read) {
 
 /// The search is over: what the list has selected is read again.
 pub(crate) fn give_reading_back() {
-    let back = with(|hub| hub.instead.take().map(|_| hub.selection.clone()));
-    if let Some(selection) = back {
+    let (chosen, back) = with(|hub| {
+        let chosen = hub.result.take().is_some();
+        (chosen, hub.instead.take().map(|_| hub.selection.clone()))
+    });
+    if chosen || back.is_some() {
         act_on_what_is_read();
+    }
+    if let Some(selection) = back {
         read_now(selection);
     }
 }

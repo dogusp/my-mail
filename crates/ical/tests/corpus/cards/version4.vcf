@@ -1,0 +1,30 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+KIND:individual
+FN;PREF=1:Mateo Ortiz
+N;SORT-AS="Ortiz,Mateo":Ortiz;Mateo;Juan,Luis;;
+EMAIL;PREF=1;TYPE=work:mateo@example.com
+EMAIL;PREF=2;TYPE=home:mateo.home@example.org
+TEL;VALUE=uri;PREF=1;TYPE="voice,home":tel:+34-555-0100;ext=5
+TEL;TYPE=cell:+34 555 0101
+ADR;TYPE=work;LABEL="Calle Mayor 1\n28013 Madrid";GEO="geo:40.4,-3.7":;;Cal
+ le Mayor 1;Madrid;;28013;Spain
+BDAY:19850412
+ANNIVERSARY:20090808T1430-0500
+GENDER:M
+LANG;PREF=1:es
+RELATED;TYPE=friend:urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf7
+PHOTO:data:image/png;base64,iVBORw0KGgo=
+CLIENTPIDMAP:1;urn:uuid:53e374d9-337e-4727-8803-a1e9c14e0556
+REV:20261101T100000Z
+END:VCARD
+BEGIN:VCARD
+VERSION:4.0
+UID:urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf8
+KIND:group
+FN:Board
+MEMBER:urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+MEMBER;PREF=1:mailto:sam@example.com
+MEMBER:sip:meeting@example.com
+END:VCARD

@@ -5,11 +5,10 @@ use cssparser::{
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, Token,
 };
 
-use super::flow::Flow;
 use super::frame::Frame;
+use super::plain::has_meaning;
 use super::tables::{
-    COLOUR_FUNCTIONS, COLOUR_PROPERTIES, GRADIENT_FUNCTIONS, IMAGE_PROPERTIES, MATH_FUNCTIONS,
-    NAMED_COLOURS, PROPERTIES, UNITS, has,
+    COLOUR_FUNCTIONS, GRADIENT_FUNCTIONS, IMAGE_PROPERTIES, MATH_FUNCTIONS, PROPERTIES, UNITS, has,
 };
 use super::write::{write_ident, write_number, write_string};
 use super::{Context, MAX_NESTING, count_remote, nested, refused};
@@ -56,10 +55,6 @@ pub(crate) struct Size {
     pub(crate) readable: Option<bool>,
     /// Whether a height is given that is lower than a line.
     pub(crate) low: bool,
-    /// Whether it may be wider than `width` says.
-    pub(crate) maybe_wider: bool,
-    /// Whether it may be higher than `height` says.
-    pub(crate) maybe_higher: bool,
 }
 
 impl Size {
@@ -72,32 +67,6 @@ impl Size {
             visible: stronger.visible.or(self.visible),
             readable: stronger.readable.or(self.readable),
             low: stronger.low || self.low,
-            maybe_wider: stronger.maybe_wider || self.maybe_wider,
-            maybe_higher: stronger.maybe_higher || self.maybe_higher,
-        }
-    }
-
-    /// Notes that a declaration (`value` as it is written) may make an element larger than `width` and
-    /// `height` say, which are the smallest that was given; `before` is without it.
-    fn note_stretching(&mut self, name: &str, value: &str, before: &Self) {
-        // A length in pixels that says the same as those before, and wins over none that follows.
-        let same = |known: Option<f64>| {
-            length(value)
-                .is_some_and(|length| known.is_none_or(|known| (known - length).abs() < 0.01))
-        };
-        match name {
-            "width" => self.maybe_wider |= !same(before.width),
-            "height" => self.maybe_higher |= !same(before.height),
-            "min-width" | "aspect-ratio" | "flex" | "flex-basis" | "flex-grow" => {
-                self.maybe_wider = true;
-                self.maybe_higher = true;
-            }
-            "min-height" | "padding" | "padding-top" | "padding-bottom" => {
-                self.maybe_higher |= !value
-                    .split(' ')
-                    .all(|part| part.starts_with('0') && !part.contains('.'));
-            }
-            _ => {}
         }
     }
 
@@ -114,13 +83,13 @@ struct Declaration {
     /// The value, with [`PICTURE`] in the place of each picture.
     value: String,
     urls: Vec<String>,
-    sets_colour: bool,
 }
 
 /// The declarations that are kept of a `style` attribute or a rule.
 #[derive(Default)]
 pub(crate) struct Style {
     declarations: Vec<Declaration>,
+    more: bool,
     pub(crate) size: Size,
 }
 
@@ -139,24 +108,16 @@ impl Style {
         )
     }
 
-    /// How it changes where text goes.
-    pub(crate) fn flow(&self) -> Flow {
-        Flow::of(
-            self.declarations
-                .iter()
-                .map(|one| (&*one.name, &*one.value)),
-        )
+    /// What it says, by name and value as they are written, with a control character for each picture.
+    pub(super) fn declarations(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.declarations
+            .iter()
+            .map(|one| (&*one.name, &*one.value))
     }
 
-    /// Whether it can put blocks beside each other.
-    pub(crate) fn puts_side_by_side(&self) -> bool {
-        self.declarations.iter().any(|one| match &*one.name {
-            "float" => !one.value.starts_with("none"),
-            "display" => ["flex", "grid", "table", "inline"]
-                .iter()
-                .any(|kind| one.value.contains(kind)),
-            _ => false,
-        })
+    /// Whether something was left out of it that could have changed the look of the message.
+    pub(super) const fn has_more(&self) -> bool {
+        self.more
     }
 
     /// Writes the declarations. Pictures behind an element that shows nothing only report that the
@@ -164,7 +125,6 @@ impl Style {
     pub(crate) fn write(&self, context: &mut Context<'_>, shows_nothing: bool) -> String {
         let mut out = String::new();
         for declaration in &self.declarations {
-            context.found.sets_colours |= declaration.sets_colour;
             if !out.is_empty() {
                 out.push(';');
             }
@@ -208,7 +168,6 @@ pub(super) fn declarations(input: &mut Parser<'_>, found: &mut Found, interactiv
             name: "overflow".to_owned(),
             value: "hidden".to_owned(),
             urls: Vec::new(),
-            sets_colour: false,
         });
     }
     style
@@ -237,9 +196,10 @@ impl<'i> DeclarationParser<'i> for Declarations<'_> {
         if name == "opacity" {
             if is_see_through(input) == Some(true) {
                 self.style.size.visible = Some(false);
-                self.keep("visibility", "hidden".to_owned(), Vec::new(), false);
+                self.keep("visibility", "hidden".to_owned(), Vec::new());
                 return Ok(());
             }
+            self.style.more = true;
             return Err(refused());
         }
         if has(PROPERTIES, &name) && !(self.interactive && name == "display") {
@@ -248,38 +208,32 @@ impl<'i> DeclarationParser<'i> for Declarations<'_> {
                 interactive: self.interactive,
                 out: String::new(),
                 urls: Vec::new(),
-                sets_colour: false,
                 size: self.style.size,
                 font_size_read: false,
             };
             if value.read(input, Place::Top, 0).is_some() && !value.out.is_empty() {
                 let Value {
-                    out,
-                    urls,
-                    sets_colour,
-                    mut size,
-                    ..
+                    out, urls, size, ..
                 } = value;
-                size.note_stretching(&name, &out, &self.style.size);
                 self.style.size = size;
                 self.clipped |= matches!(&*name, "overflow" | "overflow-y");
-                self.keep(&name, out, urls, sets_colour);
+                self.keep(&name, out, urls);
                 return Ok(());
             }
             input.reset(&start);
         }
+        self.style.more |= has_meaning(&name);
         count_remote(input, self.found, 0);
         Err(refused())
     }
 }
 
 impl Declarations<'_> {
-    fn keep(&mut self, name: &str, value: String, urls: Vec<String>, sets_colour: bool) {
+    fn keep(&mut self, name: &str, value: String, urls: Vec<String>) {
         self.style.declarations.push(Declaration {
             name: name.to_owned(),
             value,
             urls,
-            sets_colour,
         });
     }
 }
@@ -336,7 +290,6 @@ struct Value<'a> {
     interactive: bool,
     out: String,
     urls: Vec<String>,
-    sets_colour: bool,
     size: Size,
     /// Whether the size in a `font` was read: the line height comes after it.
     font_size_read: bool,
@@ -373,7 +326,6 @@ impl Value<'_> {
                     }
                     self.word("#");
                     self.out.push_str(&digits.to_ascii_lowercase());
-                    self.colour();
                 }
                 Token::Number { value, .. } => self.number(f64::from(value), "", place)?,
                 Token::Percentage { unit_value, .. } => {
@@ -426,9 +378,6 @@ impl Value<'_> {
         } else {
             return None;
         };
-        if inner != Place::Math {
-            self.colour();
-        }
         // It could come to nothing.
         self.size.low |= inner == Place::Math && self.is_height();
         self.word(&name);
@@ -486,9 +435,6 @@ impl Value<'_> {
             // `small`, `larger`…
             "font-size" if !inherits => self.size.readable = Some(true),
             _ => {}
-        }
-        if has(NAMED_COLOURS, &name) {
-            self.colour();
         }
         self.word(&name);
         Some(())
@@ -559,10 +505,6 @@ impl Value<'_> {
         Some(())
     }
 
-    fn colour(&mut self) {
-        self.sets_colour |= has(COLOUR_PROPERTIES, self.property);
-    }
-
     /// Writes a word, apart from the one in front of it.
     fn word(&mut self, word: &str) {
         self.space();
@@ -599,12 +541,6 @@ fn function_alpha(inside: &str) -> Option<f64> {
         Some(percentage) => Some(percentage.parse::<f64>().ok()? / 100.0),
         None => alpha.parse().ok(),
     }
-}
-
-/// A value that is a single length of a fixed size, in pixels.
-fn length(value: &str) -> Option<f64> {
-    let unit = value.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
-    pixels(value[..value.len() - unit.len()].parse().ok()?, unit)
 }
 
 /// The smaller of what was known and what is new.
@@ -805,7 +741,6 @@ mod tests {
                 ..RemoteFound::default()
             }
         );
-        assert!(found.sets_colours);
 
         let allowed = Policy::allowing_remote_pictures();
         let (css, _, found) = read(
@@ -850,32 +785,6 @@ mod tests {
     }
 
     #[test]
-    fn a_message_with_its_own_colours_is_told_from_one_without() {
-        let own = |css| read(css, &Policy::default()).2.sets_colours;
-        for css in [
-            "color:red",
-            "color:#000",
-            "background:rgb(0,0,0)",
-            "background-color:white",
-            "background:linear-gradient(red,blue)",
-        ] {
-            assert!(own(css), "{css}");
-        }
-        for css in [
-            "color:inherit",
-            "background:none",
-            "color:windowtext",
-            "border:1px solid red",
-            "background:transparent",
-            "color:position",
-            "font-family:red",
-            "color:red foo(",
-        ] {
-            assert!(!own(css), "{css}");
-        }
-    }
-
-    #[test]
     fn sizes_are_read_for_tracking_pixels() {
         let size = |css| read(css, &Policy::default()).1;
         let tiny = size("width:1px;height:0");
@@ -884,13 +793,7 @@ mod tests {
         assert!(!size("width:1px").is_pixel() && !size("width:1px;height:2px").is_pixel());
         assert_eq!(size("width:100px;max-width:1px").width, Some(1.0));
         assert_eq!(size("width:1in").width, Some(96.0));
-        // No size at all, which is said: it could be any.
-        let unknown = Size {
-            maybe_wider: true,
-            maybe_higher: true,
-            ..Size::default()
-        };
-        assert_eq!(size("width:100%;height:auto"), unknown);
+        assert_eq!(size("width:100%;height:auto"), Size::default());
         let hidden = |css| {
             let size = size(css);
             size.display == Some(Display::Gone) || size.visible == Some(false)
@@ -916,41 +819,6 @@ mod tests {
         assert_eq!(both.width, Some(9.0));
         assert_eq!(both.display, Some(Display::Gone));
         assert_eq!(both.visible, Some(true));
-    }
-
-    #[test]
-    fn a_size_that_may_be_larger_is_told() {
-        let larger = |css| {
-            let size = read(css, &Policy::default()).1;
-            (size.maybe_wider, size.maybe_higher)
-        };
-        for css in [
-            "width:9px;height:1in",
-            "max-width:100%;max-height:1px",
-            "padding:0 0",
-        ] {
-            assert_eq!(larger(css), (false, false), "{css}");
-        }
-        for css in [
-            "width:50%",
-            "width:auto",
-            "width:calc(1px * 9)",
-            "width:1px;width:9px",
-            "width:9px !important",
-        ] {
-            assert_eq!(larger(css), (true, false), "{css}");
-        }
-        for css in [
-            "height:1px;height:9px",
-            "min-height:9px",
-            "padding:9px 0",
-            "padding-top:.5em",
-        ] {
-            assert_eq!(larger(css), (false, true), "{css}");
-        }
-        for css in ["min-width:9px", "flex:1", "aspect-ratio:9"] {
-            assert_eq!(larger(css), (true, true), "{css}");
-        }
     }
 
     #[test]

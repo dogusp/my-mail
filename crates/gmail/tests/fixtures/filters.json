@@ -1,0 +1,20 @@
+{
+  "filter": [
+    {
+      "id": "ANe1Bmmade-up",
+      "criteria": {
+        "from": "news@example.com",
+        "size": 5000,
+        "sizeComparison": "larger"
+      },
+      "action": {
+        "addLabelIds": [
+          "Label_12"
+        ],
+        "removeLabelIds": [
+          "INBOX"
+        ]
+      }
+    }
+  ]
+}

@@ -17,12 +17,14 @@ TestCase {
 
     // What the web view's stand-in begins with.
     property string engineState: "shown"
+    property bool engineLaidOut: true
     // How high each page is, by its name, and those whose views were closed.
     property var pageHeights: ({})
     property var closed: []
 
     function init() {
         engineState = "shown"
+        engineLaidOut = true
         pageHeights = {}
     }
 
@@ -41,11 +43,13 @@ TestCase {
             property real pageHeight: testCase.pageHeights[page] ?? 120
             property bool starved: page.startsWith("starved")
             property bool inUse: false
+            property int asked: 0
             property point place: Qt.point(0, 0)
             property int fed: 0
 
-            function feed() {
+            function feed(byReader: bool) {
                 ++fed
+                asked += byReader ? 1 : 0
             }
             function close() {
                 testCase.closed.push(page)
@@ -61,8 +65,15 @@ TestCase {
             function scrollPage(distance: real): bool {
                 const before = position
                 position = Math.max(0, Math.min(pageHeight - most, position + distance))
+                place = Qt.point(0, position)
                 return position !== before
             }
+
+            function scrollTo(y: real) {
+                scrollPage(y - position)
+            }
+
+            property bool laidOut: testCase.engineLaidOut
 
             signal linkActivated(string url)
             signal linkPointed(string url)
@@ -405,6 +416,33 @@ TestCase {
         verify(!bar.visible)
     }
 
+    // A message that has too many itself: nothing to press would help.
+    function test_too_many_pictures_in_one_message() {
+        const host = make("html")
+        const bar = find(host, "picturesBar")
+        host.reading.setProperty(0, "picturesBlocked", false)
+        verify(!bar.visible)
+        for (const [missing, more] of [["full", ""], ["files", " They are among the files."]]) {
+            host.reading.setProperty(0, "picturesMissing", missing)
+            verify(bar.visible)
+            compare(find(host, "picturesText").text, "Some pictures are not shown because there are too many." + more)
+            compare(bar.Accessible.name, find(host, "picturesText").text)
+            verify(!find(host, "picturesOnce").visible)
+            verify(!find(host, "picturesAlways").visible)
+            compare(bar.height, 40)
+        }
+        // Narrow, the words take the lines they need and the bar goes around them.
+        const narrow = make("html", { width: 330 })
+        narrow.reading.setProperty(0, "picturesBlocked", false)
+        narrow.reading.setProperty(0, "picturesMissing", "files")
+        const words = find(narrow, "picturesText")
+        waitForRendering(narrow)
+        verify(words.lineCount > 1)
+        const around = find(narrow, "picturesBar")
+        verify(!around.stacked)
+        compare(around.height, words.height + 2 * Theme.space4)
+    }
+
     // A sender who may be somebody else is not offered "Always".
     function test_pictures_only_this_once() {
         const host = make("html")
@@ -482,15 +520,58 @@ TestCase {
         const host = make("invitation")
         const button = find(host, "proposeButton")
         verify(button.visible)
-        verify(!button.enabled)
-        host.commands.available = ["propose-time"]
-        verify(button.enabled)
         const asked = spy(host.pane, "proposeRequested")
         mouseClick(button)
         compare(asked.count, 1)
-        compare(asked.signalArguments[0][0], 0)
+        compare(Array.from(asked.signalArguments[0]), [0, button, false])
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(Array.from(asked.signalArguments[1]), [0, button, true])
         host.reading.get(0).invitation.setProperty(0, "canPropose", false)
         verify(!button.visible)
+    }
+
+    // The panel has given the focus back to its button when the core says the answer: the button goes, and
+    // the keyboard with it to Change.
+    function test_invitation_proposed_keeps_the_keyboard() {
+        const host = make("invitation")
+        const invitation = host.reading.get(0).invitation
+        const say = (answer, words) => {
+            invitation.setProperty(0, "answer", answer)
+            invitation.setProperty(0, "answerText", words)
+        }
+        find(host, "proposeButton").forceActiveFocus(Qt.TabFocusReason)
+        const words = "You said maybe and proposed Friday 18 December, 14:00–15:00"
+        say("tentative", words)
+        compare(find(host, "invitationOutcomeText").text, words)
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+        // Changed to another time: the answers go again, though the answer is the same.
+        keyClick(Qt.Key_Return)
+        tryVerify(() => find(host, "acceptButton").activeFocus)
+        find(host, "proposeButton").forceActiveFocus(Qt.TabFocusReason)
+        say("tentative", "You said maybe and proposed Monday 21 December, 14:00–15:00")
+        verify(!find(host, "invitationActions").visible)
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+        // Somewhere else, the keyboard stays there.
+        host.before.forceActiveFocus(Qt.TabFocusReason)
+        say("", "")
+        say("declined", "You declined and proposed Monday 21 December, 14:00–15:00")
+        wait(0)
+        verify(host.before.activeFocus)
+    }
+
+    // The time somebody proposes for the user's own meeting: to be read, with nothing to press.
+    function test_a_proposal_of_somebody_else() {
+        const host = make("invitation")
+        const invitation = host.reading.get(0).invitation
+        const words = "Said maybe and proposes this time instead of Thursday 17 December, 14:00–15:00"
+        for (const [name, value] of Object.entries({ canAnswer: false, canPropose: false, answer: "",
+                                                     availability: "", availabilityText: "", answerText: words,
+                                                     when: "Friday 18 December, 14:00–15:00 · Room 4" }))
+            invitation.setProperty(0, name, value)
+        compare(find(host, "invitationOutcomeText").text, words)
+        for (const name of ["invitationActions", "changeAnswer", "removeFromCalendar"])
+            verify(!find(host, name).visible, name)
     }
 
     function test_invitation_cancelled() {
@@ -1125,6 +1206,36 @@ TestCase {
         compare(view.fed, 1)
     }
 
+    function test_a_message_without_room_for_its_pictures_says_so() {
+        const host = pages(3, (at) => at === 2 ? { page: "starved", picturesMissing: "askable" } : {})
+        tryVerify(() => live(host).length === 3)
+        const messages = all(host, "readingMessage")
+        const bars = messages.map((message) => find(message, "picturesBar"))
+        compare(bars.map((bar) => bar.visible).join(), "false,false,true")
+        compare(find(bars[2], "picturesText").text, "Some pictures are not shown because there are too many.")
+        compare(find(bars[2], "picturesOnce").text, "Show them")
+        verify(!find(bars[2], "picturesAlways").visible)
+
+        // Asked for, it gets the room of the others, which come back when it is drawn.
+        const view = find(messages[2], "htmlStandIn")
+        const fed = view.fed
+        engineState = "loading"
+        closed = []
+        find(bars[2], "picturesOnce").clicked()
+        compare(view.asked, 1)
+        compare(view.fed, fed + 1)
+        tryVerify(() => live(host).join() === "2")
+        wait(50)
+        compare(live(host).join(), "2")
+        compare(closed.sort().join(), "page-0,page-1")
+        view.starved = false
+        host.reading.setProperty(2, "picturesMissing", "")
+        engineState = "shown"
+        tryVerify(() => live(host).length === 3)
+        verify(!bars[2].visible)
+        compare(view.asked, 1)
+    }
+
     function test_a_folded_page_has_no_view() {
         const host = pages(3)
         tryVerify(() => live(host).length === 3)
@@ -1164,7 +1275,7 @@ TestCase {
 
     function test_tab_order() {
         const host = make("invitation")
-        host.commands.available = ["reply", "propose-time"]
+        host.commands.available = ["reply"]
         compare(walk(host, 20), ["reply", "senderRow", "acceptButton", "maybeButton", "declineButton", "proposeButton",
                                  "picturesOnce", "picturesAlways", "attachmentCard", "attachmentAction"])
     }
@@ -1201,6 +1312,158 @@ TestCase {
         keyClick(Qt.Key_PageDown)
         // At once, without a frame between.
         compare(view.contentY, view.height - 48)
+    }
+
+    // While a screen reader runs the keyboard is on the text it reads, and everything else is as before.
+    function test_a_screen_reader_reads_on_from_the_pane() {
+        const host = make("invitation")
+        const scroller = find(host, "readingScroller")
+        host.reading.aloudText = "Priya\nHello\nBye"
+        host.pane.focusReading(Qt.TabFocusReason)
+        verify(scroller.activeFocus)
+        tryVerify(() => !findChild(host, "readingAloud"))
+        compare(host.reading.calls.filter((call) => call === "beginAloud").length, 0)
+
+        // It starts while the message is read.
+        host.reading.readAloud = true
+        const text = find(host, "readingAloud")
+        verify(text.activeFocus)
+        verify(find(host, "readingFocus").visible)
+        compare(text.text, "Priya\nHello\nBye")
+        compare(text.cursorPosition, 0)
+        compare(text.Accessible.role, Accessible.StaticText)
+        compare(text.height, 1)
+        // Nobody sees it.
+        for (const color of [text.color, text.selectionColor, text.selectedTextColor])
+            compare(color.a, 0)
+
+        // The keys of the pane.
+        host.reading.setProperty(0, "bodyText", "A line\n".repeat(200))
+        tryVerify(() => scroller.contentHeight > 2000)
+        keyClick(Qt.Key_PageDown)
+        tryCompare(scroller, "contentY", scroller.height - 48)
+        compare(text.cursorPosition, 0)
+        compare(text.y + text.parent.y, scroller.contentY)
+        keyClick(Qt.Key_Home)
+        tryCompare(scroller, "contentY", 0)
+        keyClick(Qt.Key_Tab)
+        verify(find(host, "senderRow").activeFocus)
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(!text.activeFocus)
+        host.pane.focusReading(Qt.TabFocusReason)
+        verify(text.activeFocus)
+        const leaving = spy(host.pane, "leaveRequested")
+        keyClick(Qt.Key_Escape)
+        compare(leaving.count, 1)
+
+        // It goes: the keyboard stays on the message.
+        host.reading.readAloud = false
+        verify(scroller.activeFocus)
+        tryVerify(() => !findChild(host, "readingAloud"))
+    }
+
+    function test_what_is_read_aloud_comes_on_screen() {
+        const host = make("plain")
+        host.reading.setProperty(0, "bodyText", "A line\n".repeat(200))
+        host.reading.aloudText = "0123456789"
+        host.reading.readAloud = true
+        const scroller = find(host, "readingScroller")
+        tryVerify(() => scroller.contentHeight > 2000)
+        const text = find(host, "readingAloud")
+        // Only what is being read.
+        host.reading.aloudPlace = Qt.point(0, 0.5)
+        text.cursorPosition = 5
+        compare(host.reading.calls.slice(-1)[0], "readAt 5")
+        compare(scroller.contentY, 0)
+        host.pane.focusReading(Qt.OtherFocusReason)
+        text.cursorPosition = 6
+        const middle = scroller.contentHeight / 2
+        tryVerify(() => Math.abs(scroller.contentY - middle) < 200)
+        // On screen already.
+        const there = scroller.contentY
+        host.reading.aloudPlace = Qt.point(0, 0.51)
+        text.cursorPosition = 7
+        compare(scroller.contentY, there)
+        // No such row, and none at all.
+        for (const row of [7, -1]) {
+            host.reading.aloudPlace = Qt.point(row, 0)
+            text.cursorPosition = row === 7 ? 8 : 9
+            compare(scroller.contentY, there)
+        }
+    }
+
+    // A page that is higher than the window scrolls in its own view.
+    function test_a_high_page_is_followed_in_its_view() {
+        pageHeights = { "page-1": 5000 }
+        const host = make("html")
+        const scroller = find(host, "readingScroller")
+        host.reading.aloudText = "0123456789"
+        host.reading.readAloud = true
+        host.pane.focusReading(Qt.OtherFocusReason)
+        const page = find(host, "readingMessage").pageView
+        tryVerify(() => page && page.scrolls)
+        host.reading.aloudPlace = Qt.point(0, 0.5)
+        find(host, "readingAloud").cursorPosition = 5
+        verify(page.position > 1500 && page.position < 2600, page.position)
+        const top = page.mapToItem(scroller.contentItem, 0, 0).y
+        verify(top < scroller.contentY + scroller.height && top + 1000 > scroller.contentY)
+        host.reading.aloudPlace = Qt.point(0, 1)
+        find(host, "readingAloud").cursorPosition = 9
+        compare(page.position, 4000)
+    }
+
+    // A jump that comes before the page has its height is made when it has.
+    function test_a_page_is_followed_once_it_is_laid_out() {
+        pageHeights = { "page-1": 5000 }
+        engineState = "loading"
+        engineLaidOut = false
+        const host = make("html")
+        host.reading.aloudText = "0123456789"
+        host.reading.readAloud = true
+        host.pane.focusReading(Qt.OtherFocusReason)
+        const page = find(host, "readingMessage").pageView
+        tryVerify(() => page && page.scrolls)
+        host.reading.aloudPlace = Qt.point(0, 1)
+        find(host, "readingAloud").cursorPosition = 9
+        page.position = 0
+        engineState = "shown"
+        wait(0)
+        compare(page.position, 0)
+        engineLaidOut = true
+        tryCompare(page, "position", 4000)
+        // Once: what is laid out again later stays where the reader has it.
+        page.position = 10
+        engineLaidOut = false
+        engineLaidOut = true
+        wait(0)
+        compare(page.position, 10)
+    }
+
+    function test_the_text_for_a_screen_reader_changes() {
+        const host = make("plain")
+        host.reading.aloudText = "Priya\nHello\nBye"
+        host.reading.readAloud = true
+        const text = find(host, "readingAloud")
+        text.cursorPosition = 12
+        host.reading.aloudChanged(6, 5, "Good morning")
+        compare(text.text, "Priya\nGood morning\nBye")
+        compare(text.cursorPosition, 19)
+        host.reading.aloudChanged(0, 0, "New\n")
+        compare(text.text, "New\nPriya\nGood morning\nBye")
+        // Another one: the reader gets another object, with the keyboard only if it had that.
+        host.reading.aloudText = "Mara"
+        host.reading.aloudAnew()
+        compare(find(host, "readingAloud").text, "Mara")
+        verify(!find(host, "readingAloud").activeFocus)
+        host.pane.focusReading(Qt.OtherFocusReason)
+        const before = find(host, "readingAloud")
+        host.reading.aloudAnew()
+        verify(find(host, "readingAloud") !== before)
+        verify(find(host, "readingAloud").activeFocus)
+        // Nothing is shown any more.
+        host.reading.fill("none")
+        tryCompare(host.pane, "hasMessage", false)
+        tryVerify(() => !findChild(host, "readingAloud"))
     }
 
     function test_enter_from_the_list_then_tab() {

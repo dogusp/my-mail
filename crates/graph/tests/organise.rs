@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use common::{client, fixture, json};
 use my_mail_graph::{
-    CategoryColor, CategoryId, Destination, ErrorKind, FolderId, FolderRecord, GraphError,
-    Inference, Mailbox, OutsideAudience, ReplyPeriod, SenderInferenceId, WellKnownFolder,
+    AutomaticRepliesChange, CategoryColor, CategoryId, Destination, ErrorKind, FolderId,
+    FolderRecord, GraphError, Inference, Mailbox, OutsideAudience, ReplyPeriod, SenderInferenceId,
+    WellKnownFolder,
 };
 use serde_json::{Value, json as value};
 use wiremock::matchers::{body_json, method, path};
@@ -333,9 +334,6 @@ async fn automatic_replies_are_read_and_set() {
         .and(path("/v1.0/me/mailboxSettings"))
         .and(body_json(value!({"automaticRepliesSetting": {
             "status": "disabled",
-            "externalAudience": "contactsOnly",
-            "internalReplyMessage": replies.inside_reply,
-            "externalReplyMessage": replies.outside_reply,
         }})))
         .respond_with(json(
             200,
@@ -344,15 +342,48 @@ async fn automatic_replies_are_read_and_set() {
         .expect(1)
         .mount(&server)
         .await;
-    assert_eq!(
-        graph.set_automatic_replies(&replies).await.unwrap(),
-        replies
-    );
-    replies.inside_reply = "x".repeat(2 * 1024 * 1024);
-    assert!(matches!(
-        graph.set_automatic_replies(&replies).await,
-        Err(GraphError::InvalidInput(_))
-    ));
+    // What stays as it is does not go along.
+    let off = AutomaticRepliesChange {
+        period: Some(ReplyPeriod::Off),
+        ..AutomaticRepliesChange::default()
+    };
+    assert_eq!(graph.change_automatic_replies(&off).await.unwrap(), replies);
+    let long = AutomaticRepliesChange {
+        outside_reply: Some("x".repeat(2 * 1024 * 1024)),
+        ..AutomaticRepliesChange::default()
+    };
+    for bad in [long, AutomaticRepliesChange::default()] {
+        assert!(matches!(
+            graph.change_automatic_replies(&bad).await,
+            Err(GraphError::InvalidInput(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn an_answer_with_the_changed_replies_alone_is_not_taken_for_all() {
+    for left_out in ["internalReplyMessage", "externalReplyMessage"] {
+        let server = MockServer::start().await;
+        let mut setting: Value =
+            serde_json::from_str(&fixture("automatic-replies.json", &server)).unwrap();
+        setting.as_object_mut().unwrap().remove(left_out);
+        Mock::given(method("PATCH"))
+            .respond_with(json(
+                200,
+                value!({"automaticRepliesSetting": setting}).to_string(),
+            ))
+            .mount(&server)
+            .await;
+        let change = AutomaticRepliesChange {
+            outside: Some(OutsideAudience::Nobody),
+            ..AutomaticRepliesChange::default()
+        };
+        let answer = client(&server).change_automatic_replies(&change).await;
+        assert!(
+            matches!(answer, Err(GraphError::UnexpectedResponse { .. })),
+            "{left_out}"
+        );
+    }
 }
 
 #[tokio::test]

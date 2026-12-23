@@ -37,6 +37,7 @@ FocusScope {
     required property var folderPicker
     required property var categoryPicker
     required property var timeChoices
+    required property var meetingProposal
     required property var commandPalette
     required property var shortcuts
     required property var messageSource
@@ -208,6 +209,9 @@ FocusScope {
         const name = paneOf(focusItem)
         if (name.length > 0)
             lastFocus[name] = focusItem
+        // What had it is gone and left it to the screen, where no key does anything.
+        if (focusItem === screen)
+            leftFocus.start()
     }
 
     function within(item: Item, ancestor: Item): bool {
@@ -542,6 +546,7 @@ FocusScope {
             onBoxRequested: header.focusSearch(Qt.TabFocusReason)
             onMessageRequested: readingPane.focusReading(Qt.TabFocusReason)
             onBackRequested: screen.focusList(Qt.TabFocusReason)
+            onMenuRequested: (item, at, byKeyboard) => host.openMessageMenu(item, at, byKeyboard)
         }
 
         OutboxList {
@@ -605,6 +610,7 @@ FocusScope {
             actions: screen.actions
             onSnoozeRequested: (button, byKeyboard) => host.openSnoozeTimes(button, byKeyboard)
             onDatesRequested: (button, byKeyboard) => host.openFlagDates(button, byKeyboard)
+            onProposeRequested: (row, button, byKeyboard) => host.openProposal(screen.reading, row, button, byKeyboard)
         }
 
         OutboxMessage {
@@ -668,6 +674,7 @@ FocusScope {
         folderPicker: screen.folderPicker
         categoryPicker: screen.categoryPicker
         timeChoices: screen.timeChoices
+        meetingProposal: screen.meetingProposal
         commandPalette: screen.commandPalette
         shortcuts: screen.shortcuts
         messageSource: screen.messageSource

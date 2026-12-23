@@ -32,7 +32,7 @@ pub(super) fn open_outbox(app: &mut App) {
 }
 
 /// Writes a mail and presses Send; the keyboard is in the main window again.
-fn send(app: &mut App) {
+pub(super) fn send(app: &mut App) {
     write(app, "plan", "hello");
     app.press(&[keysym::CONTROL, keysym::RETURN]);
     app.expect("writing windows shown windows=0");

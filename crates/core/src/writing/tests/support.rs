@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -63,24 +64,74 @@ pub(super) struct Mail {
     pub(super) is_gone: bool,
     /// What it answers.
     pub(super) answers: Option<String>,
-    key: Option<String>,
+    pub(super) key: Option<String>,
+    /// Whose mailbox it is in, by [`Tokens::of`]: nobody else finds it there. 0 is everybody's.
+    pub(super) owner: u8,
     modified: u64,
     pub(super) files: Vec<Attached>,
     /// What another device did that no request has asked for since.
     unseen: Unseen,
+    looked: Looked,
+    /// The files that were there when those of an answer were listed right after it was made, again when that had no
+    /// answer: before anything else was asked about it.
+    at_first: Vec<String>,
 }
 
 /// Graph has no "only if unchanged", so what another device does between my-mail's last look and the
-/// write right after it is not seen. This tells that gap from any other: a request that takes its time in
-/// between makes the change one that has to be seen.
+/// write right after it is not seen. [`Looked`] tells that gap from any other.
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 struct Unseen {
     text: bool,
     files: bool,
     sending: bool,
-    /// Something else was asked for since.
-    is_late: bool,
+}
+
+/// How a message was looked at last. A write is excused for what it did not see only when nothing lay between:
+/// it had its token already at that look, was not sent before in vain, and a file is only added or taken out
+/// right after it was asked whether the message still is a draft.
+#[derive(Debug, Clone, Default)]
+struct Looked {
+    /// The number of the token that asked for its text, and for its files.
+    text: usize,
+    files: usize,
+    /// It was asked whether it is a draft and for nothing else, and no file was added or taken out since.
+    is_draft: bool,
+    /// The kinds of writing that were turned away or got no answer since.
+    in_vain: Vec<&'static str>,
+}
+
+/// What another device does to a draft, as far as it matters here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Act {
+    Text,
+    Person,
+    File,
+    /// It adds a file that looks like the last one there, or like the one that is just being uploaded.
+    Alike,
+    Sent,
+    /// The first and the fifth.
+    TextAndSent,
+    Deleted,
+}
+
+/// Something [`Graph`] does to the message of a request itself: before the next one with this in it is
+/// answered, or right after that.
+struct Meanwhile {
+    what: &'static str,
+    is_after: bool,
+    act: Act,
+    /// The word of its own that it writes.
+    word: String,
+}
+
+fn kind_of(method: &str, rest: &[&str]) -> Option<&'static str> {
+    Some(match (method, rest) {
+        ("PATCH", []) => "text",
+        ("POST", ["send"]) => "send",
+        ("POST", ["move"]) => "move",
+        ("POST" | "DELETE", ["attachments", ..]) => "files",
+        _ => return None,
+    })
 }
 
 /// What became of the messages, for a test that looks at all of it in the end.
@@ -92,6 +143,10 @@ pub(super) struct Record {
     pub(super) excused: Vec<String>,
     /// The messages my-mail moved to Deleted Items.
     pub(super) moved: Vec<String>,
+    /// The words of the [`Act`]s that were done. `Sent` and `Deleted` have none in the message.
+    pub(super) acts: Vec<(Act, String)>,
+    /// The sendings that were neither accepted nor turned away.
+    pub(super) unanswered: usize,
 }
 
 /// What another device does to a message.
@@ -106,6 +161,8 @@ pub(super) enum Fault {
     NotDone,
     /// It is refused with this status and code.
     Refused(u16, &'static str),
+    /// It is done, but only after three more requests, and the answer does not say so.
+    Late,
     /// It is done, and nothing is answered; [`Graph::struck`] says so.
     DoneAndSilent,
     /// It is not done, nothing is answered; [`Graph::struck`] says so.
@@ -135,6 +192,10 @@ struct Served {
     slow: Option<(String, Duration)>,
     /// The requests that got no answer and that no test has waited for yet.
     struck: Vec<String>,
+    acts: Vec<Meanwhile>,
+    /// The requests that arrive once so many were asked for ([`Fault::Late`]).
+    late: Vec<(usize, Request, String)>,
+    is_late: bool,
     /// The request with this number does.
     fault_at: Option<(usize, Fault)>,
 }
@@ -164,7 +225,46 @@ fn addresses(list: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Whether `line` has `what` in it; a `*` in that is anything.
+fn has(line: &str, what: &str) -> bool {
+    let mut rest = line;
+    what.split('*').all(|part| match rest.split_once(part) {
+        Some((_, after)) => {
+            rest = after;
+            true
+        }
+        None => false,
+    })
+}
+
+/// Whose token a request came with ([`Tokens::of`]).
+fn owner_of(request: &Request) -> u8 {
+    let token = request.headers.get("authorization");
+    let token = token.and_then(|token| token.to_str().ok());
+    let owner = token.and_then(|token| token.rsplit('-').nth(1)?.parse().ok());
+    owner.unwrap_or_default()
+}
+
+/// The number of the token a request came with.
+fn token_of(request: &Request) -> usize {
+    let token = request.headers.get("authorization");
+    let token = token.and_then(|token| token.to_str().ok());
+    let number = token.and_then(|token| token.rsplit('-').next()?.parse().ok());
+    number.unwrap_or_default()
+}
+
+impl Attached {
+    /// What it says, which tells it from every other: its name may be another's, too.
+    pub(super) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
 impl Mail {
+    fn is_seen_by(&self, owner: u8) -> bool {
+        self.owner == 0 || owner == 0 || self.owner == owner
+    }
+
     fn json(&self) -> Value {
         json!({
             "id": self.id, "subject": self.subject, "isDraft": self.is_draft, "isRead": true,
@@ -297,6 +397,7 @@ impl Served {
                 let mut mail = Mail {
                     id: id.clone(),
                     is_draft: true,
+                    owner: owner_of(request),
                     modified: self.last,
                     key: body["singleValueExtendedProperties"][0]["value"]
                         .as_str()
@@ -313,6 +414,7 @@ impl Served {
                 let found: Vec<Value> = self
                     .mails
                     .values()
+                    .filter(|mail| mail.is_seen_by(owner_of(request)))
                     .filter(|mail| mail.key.as_ref().is_some_and(|key| query.contains(key)))
                     .map(Mail::json)
                     .collect();
@@ -320,7 +422,9 @@ impl Served {
             }
             (_, [id, rest @ ..]) => {
                 let id = (*id).to_owned();
-                if self.mails.get(&id).is_none_or(|mail| mail.is_gone) {
+                let owner = owner_of(request);
+                let mail = self.mails.get(&id);
+                if mail.is_none_or(|mail| mail.is_gone || !mail.is_seen_by(owner)) {
                     return error(404, "ErrorItemNotFound");
                 }
                 self.about(method, &id, rest, &body, (request, address))
@@ -329,39 +433,208 @@ impl Served {
         }
     }
 
-    /// Keeps [`Unseen`], and notes what this request does without anybody having seen it.
+    /// Keeps [`Unseen`] and [`Looked`], and notes what this request does without anybody having seen it.
     fn note_gap(&mut self, method: &str, id: &str, rest: &[&str], request: &Request) {
+        let token = token_of(request);
+        let is_late = self.is_late;
         let mail = self.mails.get_mut(id).unwrap();
-        let unseen = mail.unseen;
+        let unseen = if is_late {
+            // Nobody can stop it any more, whatever was seen since.
+            Unseen {
+                text: true,
+                files: true,
+                sending: true,
+            }
+        } else {
+            mail.unseen
+        };
         match (method, rest) {
             ("GET", []) => {
                 let asked: String = request.url.query_pairs().map(|(_, value)| value).collect();
                 let asks = |what| asked.split(',').any(|one| one == what);
-                mail.unseen.text &= !asks("body");
-                mail.unseen.sending &= !asks("isDraft");
+                if asks("body") {
+                    mail.unseen.text = false;
+                    mail.looked.text = token;
+                }
+                if asks("lastModifiedDateTime") {
+                    // Its date says whether it was changed, for one that is only thrown away.
+                    mail.looked.text = token;
+                }
+                if asks("isDraft") {
+                    mail.unseen.sending = false;
+                    mail.looked.is_draft |= asked == "isDraft";
+                }
+                mail.looked.in_vain.clear();
             }
-            ("GET", ["attachments"]) => mail.unseen.files = false,
-            ("GET" | "DELETE", _) => mail.unseen.is_late = true,
+            ("GET", ["attachments"]) => {
+                if mail.answers.is_some() && mail.looked.text == 0 {
+                    mail.at_first = mail.files.iter().map(|file| file.id.clone()).collect();
+                }
+                mail.unseen.files = false;
+                mail.looked.files = token;
+            }
             _ => {}
         }
-        if !(mail.unseen.text || mail.unseen.files || mail.unseen.sending) {
-            mail.unseen.is_late = false;
-        }
-        // What is written, sent or thrown away now, or added to and taken from it.
-        let (text, files) = match (method, rest) {
-            ("PATCH", []) => (unseen.text, false),
-            ("POST", ["send" | "move"]) => (unseen.text, unseen.files),
-            ("POST" | "DELETE", ["attachments", ..]) => (false, unseen.sending),
-            _ => (false, false),
+        let Some(kind) = kind_of(method, rest) else {
+            return;
         };
-        if !unseen.is_late {
-            let texts = text.then(|| mail.html.clone());
-            let names = mail.files.iter().filter(|_| files);
-            let names = names.map(|file| file.name.clone());
-            self.record.excused.extend(texts.into_iter().chain(names));
-            if unseen.sending {
+        // An answer the server made a moment ago has files of the original that do not go along, and nobody can
+        // tell one from them that another device adds in that moment.
+        if let ("DELETE", ["attachments", gone]) = (method, rest)
+            && mail.at_first.iter().any(|file| file == gone)
+        {
+            let gone = mail.files.iter().filter(|file| file.id == *gone);
+            self.record.excused.extend(gone.map(Attached::text));
+        }
+        // One that arrives late was right when it was asked for.
+        let is_first = is_late || !mail.looked.in_vain.contains(&kind);
+        let had_token = |look: usize| is_late || token <= look;
+        // What is written, sent or thrown away now, or added to and taken from it.
+        let (text, files, sending) = match kind {
+            "text" => (unseen.text, false, unseen.sending),
+            "files" => (false, false, unseen.sending),
+            _ => (unseen.text, unseen.files, unseen.sending),
+        };
+        let has_looked = if kind == "files" {
+            std::mem::take(&mut mail.looked.is_draft) || is_late
+        } else {
+            had_token(mail.looked.text)
+        };
+        if is_first && has_looked {
+            if text {
+                let words = format!("{} {}", mail.html, mail.to.join(" "));
+                self.record.excused.push(words);
+            }
+            if files && had_token(mail.looked.files) {
+                let names = mail
+                    .files
+                    .iter()
+                    .flat_map(|file| [file.name.clone(), file.text()]);
+                self.record.excused.extend(names);
+            }
+            if sending {
                 self.record.excused.push(id.to_owned());
             }
+        }
+        if is_late && !mail.is_draft {
+            self.record.excused.push(id.to_owned());
+        }
+    }
+
+    /// Lets arrive what comes late.
+    fn arrive(&mut self, number: usize, address: &str) {
+        while let Some(at) = self.late.iter().position(|one| one.0 <= number) {
+            let (_, request, path) = self.late.remove(at);
+            self.is_late = true;
+            self.answer(request.method.as_str(), &path, &request, address);
+            self.is_late = false;
+        }
+    }
+
+    /// Another device changes messages: they get a new date, and what was done is unseen.
+    fn elsewhere(&mut self, change: impl FnOnce(&mut BTreeMap<String, Mail>)) {
+        self.last += 1;
+        let last = self.last;
+        let before: Vec<Mail> = self.mails.values().cloned().collect();
+        change(&mut self.mails);
+        for was in before {
+            let Some(mail) = self.mails.get_mut(&was.id) else {
+                continue;
+            };
+            let files = |mail: &Mail| -> Vec<_> {
+                let ids = mail.files.iter().map(|file| file.id.clone());
+                ids.collect()
+            };
+            let has_words = mail.html != was.html || mail.to != was.to;
+            if has_words || mail.touched {
+                mail.touched = false;
+                mail.modified = last;
+            }
+            let sending = was.is_draft && !mail.is_draft;
+            mail.unseen.text |= has_words;
+            mail.unseen.files |= files(mail) != files(&was);
+            mail.unseen.sending |= sending;
+            if sending {
+                self.record.went.push((false, mail.clone()));
+            }
+        }
+    }
+
+    /// Does `act` to the message `id`, if it is a draft where drafts are. `uploading` is the name of a file on
+    /// its way there.
+    fn act(&mut self, id: &str, act: Act, word: &str, uploading: Option<&str>) -> bool {
+        let is_there = |mail: &Mail| mail.is_draft && !mail.is_deleted && !mail.is_gone;
+        let Some(mail) = self.mails.get(id).filter(|mail| is_there(mail)) else {
+            return false;
+        };
+        let alike = uploading.map(str::to_owned).or_else(|| {
+            let last = mail.files.last()?;
+            Some(last.name.clone())
+        });
+        if act == Act::Alike && alike.is_none() {
+            return false;
+        }
+        self.record.acts.push((act, word.to_owned()));
+        self.asked
+            .push(format!("another device: {act:?} {word} in {id}"));
+        self.elsewhere(|mails| {
+            let Some(mail) = mails.get_mut(id) else {
+                return;
+            };
+            if matches!(act, Act::Text | Act::TextAndSent) {
+                mail.html += &["<p>", word, "</p>"].concat();
+            }
+            if matches!(act, Act::Sent | Act::TextAndSent) {
+                mail.is_draft = false;
+            }
+            let mut add = |name: String, text: String| {
+                mail.files.push(Attached {
+                    id: format!("other-{word}"),
+                    name,
+                    bytes: text.into_bytes(),
+                    content_id: None,
+                });
+            };
+            match act {
+                Act::Person => mail.to.push(format!("{word}@example.com")),
+                Act::File => add(format!("{word}.txt"), format!("{word}.txt")),
+                Act::Alike => add(alike.unwrap_or_default(), format!("{word}.txt")),
+                Act::Deleted => mail.is_deleted = true,
+                Act::Text | Act::Sent | Act::TextAndSent => {}
+            }
+        });
+        true
+    }
+
+    /// A request goes wrong: whoever sends it again has to look again first.
+    fn note_vain(&mut self, line: &str, fault: Option<Fault>) {
+        let mut parts = line.split(['/', ' ']).filter(|part| !part.is_empty());
+        let method = parts.next().unwrap_or_default().to_owned();
+        let rest: Vec<&str> = parts.skip(1).collect();
+        let Some((id, rest)) = rest.split_first() else {
+            return;
+        };
+        let kind = kind_of(&method, rest);
+        if kind == Some("send") && !matches!(fault, Some(Fault::Refused(..))) {
+            self.record.unanswered += 1;
+        }
+        if let Some((mail, kind)) = self.mails.get_mut(*id).zip(kind) {
+            mail.looked.in_vain.push(kind);
+        }
+    }
+
+    /// Does what was asked for around a request like this one.
+    fn act_around(&mut self, line: &str, is_after: bool, body: &Value) {
+        let is_now = |one: &Meanwhile| one.is_after == is_after && line.contains(one.what);
+        let Some(at) = self.acts.iter().position(is_now) else {
+            return;
+        };
+        let id = line.split('/').nth(2).unwrap_or_default().to_owned();
+        let name = body["name"].as_str();
+        let one = self.acts.remove(at);
+        if !self.act(&id, one.act, &one.word, name) && !self.mails.contains_key(&id) {
+            // It was not about a message: the next one may be.
+            self.acts.push(one);
         }
     }
 
@@ -405,6 +678,7 @@ impl Served {
                     subject: format!("RE: {}", mail.subject),
                     html: "<p>Exchange's own quote</p>".to_owned(),
                     is_draft: true,
+                    owner: owner_of(request),
                     answers: Some(id.to_owned()),
                     files: if *verb == "createForward" {
                         mail.files.clone()
@@ -485,6 +759,9 @@ impl Respond for Graph {
         let line = format!("{method} {path}");
         let number = served.asked.len();
         served.asked.push(line.clone());
+        served.arrive(number, &address);
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        served.act_around(&line, false, &body);
         if let Some((_, change)) = served.meanwhile.take_if(|(what, _)| line.contains(&*what)) {
             served.mails.values_mut().for_each(change);
         }
@@ -492,10 +769,7 @@ impl Respond for Graph {
             .fault_at
             .filter(|(at, _)| *at == number)
             .map(|(_, fault)| fault);
-        let by_name = served
-            .faults
-            .iter()
-            .position(|(what, _)| line.contains(what));
+        let by_name = served.faults.iter().position(|(what, _)| has(&line, what));
         let fault = at_number.or_else(|| by_name.map(|at| served.faults.remove(at).1));
         let never = || ResponseTemplate::new(200).set_delay(Duration::from_secs(600));
         let answer = match fault {
@@ -510,6 +784,15 @@ impl Respond for Graph {
                 served.answer(&method, &path, request, &address);
                 error(503, "ServiceUnavailable")
             }
+            Some(Fault::Late) => {
+                // A question does nothing when it arrives, and its answer reaches nobody.
+                if method != "GET" {
+                    served
+                        .late
+                        .push((number + 3, request.clone(), path.clone()));
+                }
+                error(503, "ServiceUnavailable")
+            }
             Some(Fault::NotDone) => error(503, "ServiceUnavailable"),
             Some(Fault::Refused(status, code)) => error(status, code),
             Some(Fault::DoneAndSilent) => {
@@ -522,9 +805,13 @@ impl Respond for Graph {
                 never()
             }
         };
+        if fault.is_some() {
+            served.note_vain(&line, fault);
+        }
         if let Some((_, change)) = served.afterwards.take_if(|(what, _)| line.contains(&*what)) {
             served.mails.values_mut().for_each(change);
         }
+        served.act_around(&line, true, &body);
         let after = served
             .faults_after
             .take_if(|(first, ..)| line.contains(&*first));
@@ -598,6 +885,16 @@ impl Graph {
         }
     }
 
+    /// Waits until a request with `what` in it was asked for.
+    pub(super) async fn was_asked(&self, what: &str) {
+        let end = tokio::time::Instant::now() + PATIENCE;
+        while self.count(what) == 0 {
+            let now = tokio::time::Instant::now();
+            assert!(now < end, "{what} was not asked for: {:#?}", self.asked());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     pub(super) fn sent(&self) -> Vec<Mail> {
         self.served.lock().unwrap().sent.clone()
     }
@@ -633,28 +930,23 @@ impl Graph {
 
     /// Changes something as another device would.
     pub(super) fn elsewhere(&self, change: impl FnOnce(&mut BTreeMap<String, Mail>)) {
-        let mut served = self.served.lock().unwrap();
-        served.last += 1;
-        let last = served.last;
-        let served = &mut *served;
-        let before: Vec<Mail> = served.mails.values().cloned().collect();
-        change(&mut served.mails);
-        for was in before {
-            let Some(mail) = served.mails.get_mut(&was.id) else {
-                continue;
-            };
-            if mail.html != was.html || mail.touched {
-                mail.touched = false;
-                mail.modified = last;
-            }
-            let sending = was.is_draft && !mail.is_draft;
-            mail.unseen.text |= mail.html != was.html;
-            mail.unseen.files |= mail.files.len() != was.files.len();
-            mail.unseen.sending |= sending;
-            if sending {
-                served.record.went.push((false, mail.clone()));
-            }
-        }
+        self.served.lock().unwrap().elsewhere(change);
+    }
+
+    /// Another device does this to the draft `id` now.
+    pub(super) fn act(&self, id: &str, act: Act, word: &str) {
+        self.served.lock().unwrap().act(id, act, word, None);
+    }
+
+    /// Another device does this to a draft just before the next request with `what` in it that is about one is
+    /// answered, or right after that.
+    pub(super) fn act_around(&self, what: &'static str, is_after: bool, act: Act, word: String) {
+        self.served.lock().unwrap().acts.push(Meanwhile {
+            what,
+            is_after,
+            act,
+            word,
+        });
     }
 
     pub(super) fn record(&self) -> Record {
@@ -665,7 +957,11 @@ impl Graph {
     pub(super) fn heal(&self) {
         let mut served = self.served.lock().unwrap();
         served.faults.clear();
+        served.faults_after = None;
+        served.acts.clear();
         served.slow = None;
+        let address = self.address.lock().unwrap().clone();
+        served.arrive(usize::MAX, &address);
     }
 
     pub(super) fn put(&self, id: &str, html: &str, is_draft: bool, files: &[(&str, &[u8])]) {
@@ -687,13 +983,23 @@ impl Graph {
 
 // ----- The account -----
 
+/// After how many requests more one is held, and by what.
+type Held = (usize, Arc<Gate>);
+
 /// A mailbox's token source, which can be told to fail and notes when its sign-in is refused.
 #[derive(Clone, Default)]
 pub(super) struct Tokens {
     pub(super) problem: Arc<Mutex<Option<TokenProblem>>>,
     pub(super) refused: Arc<Mutex<u32>>,
-    gate: Arc<Mutex<Option<Arc<Gate>>>>,
+    /// It holds the request for a token after this many.
+    gate: Arc<Mutex<Option<Held>>>,
+    /// How long each takes.
+    pub(super) wait: Arc<Mutex<Duration>>,
+    owner: u8,
 }
+
+/// How many tokens there were: each request says when it got its own.
+static TOKENS: AtomicUsize = AtomicUsize::new(1);
 
 /// Holds the next request that asks for a token until it is opened.
 #[derive(Default)]
@@ -714,13 +1020,26 @@ impl Gate {
 }
 
 impl Tokens {
+    /// Those of an account whose mail no other sees.
+    pub(super) fn of(owner: u8) -> Self {
+        Self {
+            owner,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn problem(&self, problem: Option<TokenProblem>) {
         *self.problem.lock().unwrap() = problem;
     }
 
     pub(super) fn hold_next(&self) -> Arc<Gate> {
+        self.hold_after(0)
+    }
+
+    /// The same for the one after the next `number`.
+    pub(super) fn hold_after(&self, number: usize) -> Arc<Gate> {
         let gate = Arc::<Gate>::default();
-        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        *self.gate.lock().unwrap() = Some((number, Arc::clone(&gate)));
         gate
     }
 }
@@ -728,16 +1047,32 @@ impl Tokens {
 impl AccessTokens for Tokens {
     fn access_token(&self) -> impl Future<Output = Result<AccessToken, TokenUnavailable>> + Send {
         let problem = *self.problem.lock().unwrap();
-        let gate = self.gate.lock().unwrap().take();
+        let (wait, owner) = (*self.wait.lock().unwrap(), self.owner);
+        let gate = {
+            let mut gate = self.gate.lock().unwrap();
+            match &mut *gate {
+                Some((left @ 1.., _)) => {
+                    *left -= 1;
+                    None
+                }
+                _ => gate.take().map(|(_, gate)| gate),
+            }
+        };
         async move {
             if let Some(gate) = gate {
                 gate.reached.notify_one();
                 gate.opened.notified().await;
             }
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
             match problem {
                 Some(problem) => Err(TokenUnavailable::bare(problem)),
                 None => Ok(AccessToken::new(
-                    "fake-token".to_owned(),
+                    format!(
+                        "fake-token-{owner}-{}",
+                        TOKENS.fetch_add(1, Ordering::SeqCst)
+                    ),
                     SystemTime::now() + Duration::from_secs(3600),
                 )),
             }
@@ -858,6 +1193,9 @@ fn quick() -> WritingConfig {
         pauses: [Duration::from_millis(50); 4],
         undo_discard: Duration::from_millis(300),
         send_patience: Duration::from_millis(100),
+        late_patience: Duration::from_millis(400),
+        look_holds: my_mail_graph::CHECK_HOLDS,
+        undo_second: Duration::from_secs(1),
         quit_patience: Duration::from_secs(2),
     }
 }
@@ -1177,9 +1515,19 @@ impl Bench {
 
     /// Renames a column of the database, so that what needs it fails.
     pub(super) fn rename(&self, table: &str, from: &str, to: &str) {
-        rusqlite::Connection::open(self.dir.path().join("data").join("mail.db"))
+        self.execute(&format!("ALTER TABLE {table} RENAME COLUMN {from} TO {to}"));
+    }
+
+    /// Where my-mail keeps its data.
+    pub(super) fn data(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    /// Does this to the database, beside my-mail.
+    pub(super) fn execute(&self, sql: &str) {
+        rusqlite::Connection::open(self.data().join("mail.db"))
             .unwrap()
-            .execute_batch(&format!("ALTER TABLE {table} RENAME COLUMN {from} TO {to}"))
+            .execute_batch(sql)
             .unwrap();
     }
 

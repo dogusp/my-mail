@@ -11,17 +11,36 @@ repository = "https://github.com/dogusp/my-mail"
 publish = false
 
 [workspace.dependencies]
+my-mail-cms-envelope = { path = "crates/cms-envelope" }
 my-mail-compose = { path = "crates/compose" }
 my-mail-core = { path = "crates/core" }
 my-mail-auth = { path = "crates/auth" }
+my-mail-confine = { path = "crates/confine" }
+my-mail-dav = { path = "crates/dav" }
+my-mail-discover = { path = "crates/discover" }
+my-mail-gmail = { path = "crates/gmail" }
+my-mail-google = { path = "crates/google" }
 my-mail-graph = { path = "crates/graph" }
+my-mail-ical = { path = "crates/ical" }
+my-mail-imap = { path = "crates/imap" }
+my-mail-import = { path = "crates/import" }
+my-mail-key-lookup = { path = "crates/key-lookup" }
+my-mail-layers = { path = "crates/layers" }
+my-mail-mime = { path = "crates/mime" }
 my-mail-model = { path = "crates/mail-model" }
+my-mail-net = { path = "crates/mail-net" }
+my-mail-openssl-cms = { path = "crates/openssl-cms" }
 my-mail-pictures = { path = "crates/pictures" }
+my-mail-pst = { path = "crates/pst" }
+my-mail-pst-helper = { path = "crates/pst-helper" }
 my-mail-sanitize = { path = "crates/sanitize" }
 my-mail-search = { path = "crates/search" }
+my-mail-seal = { path = "crates/seal" }
+my-mail-smtp = { path = "crates/smtp" }
 my-mail-spell = { path = "crates/spell" }
 my-mail-store = { path = "crates/store" }
 my-mail-sync = { path = "crates/sync" }
+my-mail-trust = { path = "crates/trust" }
 
 cxx = "1.0.206"
 cxx-qt = "0.10.0"
@@ -72,3 +91,11 @@ dbg_macro = "warn"
 print_stdout = "warn"
 todo = "warn"
 unimplemented = "warn"
+
+# Turning a passphrase into a key is slow on purpose. Without this it takes a second and more for each part of a key in
+# the tests, and nothing is learned from it.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

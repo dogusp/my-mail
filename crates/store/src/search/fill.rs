@@ -46,6 +46,8 @@ pub(super) struct Waiting {
     /// What it had in it when it was indexed.
     before: Option<[u8; 32]>,
     print: [u8; 32],
+    /// The text of a draft that only this computer has, as HTML.
+    draft: Option<String>,
     /// Its text, once it was read.
     text: Option<String>,
     /// The beginning of it, which the list shows, for while the text is not here.
@@ -55,6 +57,10 @@ pub(super) struct Waiting {
 impl Waiting {
     fn is_indexed(&self) -> bool {
         self.before == Some(self.print)
+    }
+
+    fn has_text(&self) -> bool {
+        self.body.is_some() || self.draft.is_some()
     }
 
     /// A hash of everything that is indexed of it as text.
@@ -73,12 +79,13 @@ impl Waiting {
                 add(person.address.as_str().as_bytes());
             }
         }
-        match &self.body {
-            Some((content, is_html, _)) => {
+        match (&self.body, &self.draft) {
+            (_, Some(html)) => add(html.as_bytes()),
+            (Some((content, is_html, _)), None) => {
                 add(&content.0);
                 add(&[u8::from(*is_html)]);
             }
-            None => add(self.preview.as_bytes()),
+            (None, None) => add(self.preview.as_bytes()),
         }
         for name in &self.attachments {
             add(name.as_bytes());
@@ -89,6 +96,10 @@ impl Waiting {
     /// Reads its text. A file that is broken or cannot be read is as good as none: the message is found
     /// by its beginning and the rest, and by its text when that was fetched again.
     fn read_text(&mut self, contents: &Contents) {
+        if let Some(html) = self.draft.take() {
+            self.text = Some(plain(&html));
+            return;
+        }
         let Some((hash, is_html, _)) = self.body else {
             return;
         };
@@ -135,7 +146,7 @@ impl Store {
         };
         if piece
             .iter()
-            .any(|message| message.body.is_some() && !message.is_indexed())
+            .any(|message| message.has_text() && !message.is_indexed())
         {
             let contents = Arc::clone(self.contents());
             piece = tokio::task::spawn_blocking(move || {
@@ -224,11 +235,14 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
     let db = Db::new(connection, path);
     let rows = db.all(
         "SELECT q.message_id, q.news, coalesce(m.arrived_at, m.received_at), m.subject, m.from_name, \
-         m.from_address, m.sender_name, m.sender_address, b.content, b.kind, c.size, p.print, m.preview \
+         m.from_address, m.sender_name, m.sender_address, b.content, b.kind, c.size, p.print, m.preview, \
+         d.body, d.id \
          FROM search_queue q JOIN messages m ON m.id = q.message_id \
          LEFT JOIN message_bodies b ON b.message_id = q.message_id \
          LEFT JOIN contents c ON c.hash = b.content \
          LEFT JOIN search_prints p ON p.message_id = q.message_id \
+         LEFT JOIN drafts d ON m.server_id LIKE 'my-mail:draft:%' \
+           AND d.id = CAST(substr(m.server_id, 15) AS INTEGER) \
          ORDER BY q.received_at DESC, q.message_id DESC LIMIT ?1",
         [PIECE],
         |row| {
@@ -241,7 +255,8 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
             let Some(id) = MessageId::from_raw(row.get(0)?) else {
                 return Ok(None);
             };
-            Ok(Some(Waiting {
+            let draft: Option<i64> = row.get(14)?;
+            Ok(Some((draft, Waiting {
                 id,
                 news: row.get(1)?,
                 received_at: Timestamp::from_unix_millis(row.get(2)?),
@@ -254,14 +269,15 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
                 body: content.map(|content| (Hash(content), kind != Some(0), size)),
                 before: row.get(11)?,
                 print: [0; 32],
+                draft: row.get(13)?,
                 text: None,
                 preview: row.get(12)?,
-            }))
+            })))
         },
     )?;
     let mut piece = Vec::new();
     let mut bytes = 0_u64;
-    for mut message in rows.into_iter().flatten() {
+    for (draft, mut message) in rows.into_iter().flatten() {
         let id = message.id.raw();
         let people = db.all(
             "SELECT kind, name, address FROM recipients WHERE message_id = ?1 ORDER BY kind, position",
@@ -288,9 +304,18 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
             [id],
             |row| row.get(0),
         )?;
+        if let Some(draft) = draft {
+            message.attachments = db.all(
+                "SELECT name FROM draft_files WHERE draft_id = ?1 AND dropped = 0 \
+                 AND content_id IS NULL ORDER BY id",
+                [draft],
+                |row| row.get(0),
+            )?;
+        }
         message.print = message.print_of();
         if !message.is_indexed() {
             bytes += message.body.as_ref().map_or(0, |(_, _, size)| *size);
+            bytes += message.draft.as_ref().map_or(0, |html| html.len() as u64);
         }
         let full = bytes > PIECE_BYTES;
         if full && !piece.is_empty() {

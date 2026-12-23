@@ -28,7 +28,7 @@ personal Microsoft accounts (Outlook.com, Hotmail, Live).
 
 ## Installing
 
-There is no ready package yet. When my-mail is released it will be a Flatpak on Flathub. Until then
+There is no ready package yet. When my-mail is released, its packages will be on the project's GitHub release page. Until then
 you can build it yourself: see [the README](../README.md#building-it).
 
 my-mail needs a **keyring**: the program that keeps your sign-ins safe. GNOME Keyring, KWallet and
@@ -228,6 +228,8 @@ the dictionary. The dictionaries are those installed on your computer (their pac
 
 **Drafts.** my-mail saves while you write, on this computer and at Microsoft. You can go on in Outlook on
 another device. Closing the window keeps the draft. **Discard draft** throws it away, and has Undo.
+A draft marked **On this computer**, in Drafts or among search results, has not reached Microsoft yet, for example
+because you are offline. You can open it and delete it like the others.
 
 If the draft was changed on another device too, a bar says so. You choose which one to keep.
 
@@ -279,6 +281,14 @@ for Microsoft Teams, Zoom, Google Meet, Webex and GoTo Meeting. For others, use 
 
 **Invitations.** A message with an invitation has Accept, Maybe and Decline, and says whether you are free
 then. Your answer goes out after 10 seconds, so you can undo it.
+
+**Propose a new time** asks the organiser for another one. Choose a day and a time: my-mail says whether you are
+free then, and the meeting stays as long as it is. It goes with a Maybe, which keeps the meeting in your
+calendar, or with a Decline, which takes it out. You can add a note. The button is not there when the organiser does not
+allow it, for meetings that repeat or last whole days, and for personal accounts, as in Outlook.
+
+When somebody proposes another time for your own meeting, the message shows it. To take it, move the meeting in
+Outlook.
 
 ## Notifications
 
@@ -471,7 +481,6 @@ names, addresses or texts from your mail in them.
 
 - Gmail, IMAP and other accounts.
 - Making or changing meetings, and contacts.
-- Proposing another time for a meeting.
 - Encrypted or signed mail, rules, and importing mail.
 - Shared mailboxes.
 - Printing.

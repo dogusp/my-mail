@@ -1,0 +1,165 @@
+//! Adding a message to a folder: a draft, or the copy of a sent mail.
+
+use my_mail_model::Timestamp;
+use tokio::io::AsyncRead;
+
+use crate::act::{Flag, NewPlace};
+use crate::capability::Feature;
+use crate::command::Command;
+use crate::connection::{Connection, Failure, FolderRef, keep_nothing};
+use crate::error::ImapError;
+use crate::mutf7::MailboxName;
+use crate::response::{Code, Status, StatusLine, write_date};
+use crate::uids::{Uid, UidSet};
+
+/// A message to add. It is read from `source` as it is sent, so it can be a file.
+pub struct NewMessage<'a> {
+    /// The message, with CRLF at the end of its lines and no NUL.
+    pub source: &'a mut (dyn AsyncRead + Send + Unpin),
+    /// Its exact size in bytes.
+    pub size: u64,
+    /// The flags it gets.
+    pub flags: &'a [Flag],
+    /// When it arrived or was sent; `None` for now.
+    pub date: Option<Timestamp>,
+}
+
+/// What became of a draft that was to replace another.
+#[derive(Debug)]
+pub struct Replaced {
+    /// Where the new one is, when the server said so.
+    pub place: Option<NewPlace>,
+    /// Whether the old one is gone, or at least marked as deleted. If not, `error` says why, and there
+    /// are two.
+    pub old_removed: bool,
+    /// Why the old one is still there.
+    pub error: Option<ImapError>,
+}
+
+impl Connection {
+    fn check_size(&self, size: u64) -> Result<(), ImapError> {
+        match self.capabilities().append_limit() {
+            Some(limit) if size > limit => Err(ImapError::OverLimit { size, limit }),
+            _ => Ok(()),
+        }
+    }
+
+    fn with_message(command: Command, message: &NewMessage<'_>) -> Command {
+        let words: Vec<&str> = message.flags.iter().map(Flag::as_str).collect();
+        let mut command = command;
+        if !words.is_empty() {
+            command = command.word(format!("({})", words.join(" ")));
+        }
+        if let Some(date) = message.date.and_then(write_date) {
+            command = command.word(format!("\"{date}\""));
+        }
+        command.upload(message.size)
+    }
+
+    async fn upload(
+        &mut self,
+        command: Command,
+        message: NewMessage<'_>,
+    ) -> Result<StatusLine, ImapError> {
+        let name = command.name();
+        let slow = self.timeouts().slow;
+        let mut place = None;
+        let mut line = self
+            .run(command, Some(message.source), slow, &mut |incoming| {
+                // `REPLACE` tells the new place before its result.
+                if let crate::connection::Incoming::Data(crate::response::Untagged::Status(line)) =
+                    &incoming
+                    && matches!(line.code, Some(Code::AppendUid { .. }))
+                {
+                    place.clone_from(&line.code);
+                }
+                keep_nothing(incoming)
+            })
+            .await
+            .map_err(Failure::of_change)?;
+        if line.status != Status::Ok {
+            return Err(ImapError::refused(name, &line));
+        }
+        if !matches!(line.code, Some(Code::AppendUid { .. })) {
+            line.code = place;
+        }
+        Ok(line)
+    }
+
+    /// Adds a message to a folder and says where it is, if the server does.
+    ///
+    /// # Errors
+    ///
+    /// [`ImapError::OutcomeUnknown`] when the whole message was sent and no result came: look for it
+    /// ([`Connection::find_message`]) before adding it again. If the connection broke earlier, the
+    /// message is certainly not there. [`ImapError::OverLimit`] or [`ImapError::TooLarge`],
+    /// [`ImapError::NotFound`] when there is no such folder, [`ImapError::QuotaExceeded`],
+    /// [`ImapError::Source`] when `source` failed or was not `size` bytes long.
+    pub async fn append(
+        &mut self,
+        folder: &MailboxName,
+        message: NewMessage<'_>,
+    ) -> Result<Option<NewPlace>, ImapError> {
+        self.check_size(message.size)?;
+        let command = Self::with_message(self.command("APPEND").folder(folder)?, &message);
+        let line = self.upload(command, message).await?;
+        Ok(new_place(&line))
+    }
+
+    /// Saves a new version of a draft and removes the old one, in one step where the server can. The new
+    /// one is safe before the old one is touched.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::append`], and [`ImapError::Renumbered`]; the old draft is then still
+    /// there, unless the outcome is unknown. A failure to remove the old one is in
+    /// [`Replaced::error`].
+    pub async fn replace_message(
+        &mut self,
+        folder: FolderRef<'_>,
+        old: Uid,
+        message: NewMessage<'_>,
+    ) -> Result<Replaced, ImapError> {
+        self.check_size(message.size)?;
+        self.at_for_change(folder).await?;
+        if self.can(Feature::Replace) {
+            let command = self
+                .command("UID REPLACE")
+                .word(old.to_string())
+                .folder(folder.name)?;
+            let line = self
+                .upload(Self::with_message(command, &message), message)
+                .await?;
+            return Ok(Replaced {
+                place: new_place(&line),
+                old_removed: true,
+                error: None,
+            });
+        }
+        let place = self.append(folder.name, message).await?;
+        Ok(match self.finish_move(folder, &UidSet::from(old)).await {
+            Ok(acted) => Replaced {
+                place,
+                old_removed: !acted.done.is_empty(),
+                error: acted.error,
+            },
+            Err(error) => Replaced {
+                place,
+                old_removed: false,
+                error: Some(error),
+            },
+        })
+    }
+}
+
+fn new_place(line: &StatusLine) -> Option<NewPlace> {
+    match &line.code {
+        Some(Code::AppendUid { validity, uids }) if uids.len() == 1 => {
+            uids.iter().next().map(|uid| NewPlace {
+                validity: *validity,
+                uid,
+            })
+        }
+        _ => None,
+    }
+}

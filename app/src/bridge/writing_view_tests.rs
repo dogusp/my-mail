@@ -230,3 +230,18 @@ fn a_failure_is_said() {
     assert!(notice.error);
     assert!(notice.text.starts_with("Couldn't save the signatures."));
 }
+
+#[test]
+fn a_file_that_is_no_picture_is_refused_with_words() {
+    let mut bench = Bench::new();
+    let refused = WritingEvent::SignaturePictureRefused {
+        signature: row(1, "Work").id,
+    };
+    bench.view.apply(&Event::Writing(refused));
+    let effects = bench.view.take_effects();
+    let [Effect::Tell(notice)] = &effects[..] else {
+        panic!("a toast");
+    };
+    assert!(notice.error);
+    assert_eq!(notice.text, "This picture can't be shown in a signature.");
+}

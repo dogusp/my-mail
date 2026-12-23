@@ -10,6 +10,7 @@
 //! says nothing and changes nothing, and stops when the answer arrived, when the sign-in is
 //! stopped, or when it is dropped. It waits for the user as long as needed: no timeout.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -24,16 +25,17 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot};
-use tokio::task::JoinSet;
+use tokio::sync::oneshot;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::callback::{self, Callback, Rejection};
 use crate::pkce::State;
 
-/// How many connections are served at once; more wait in the kernel's queue. A browser opens a
-/// few; anything beyond that is not a browser.
-const MAX_CONNECTIONS: usize = 8;
+/// How many connections are served at once. A browser opens a few. When there are more, the oldest
+/// has to go: any program on this computer can open some and say nothing, and must not keep the
+/// browser waiting.
+const MAX_CONNECTIONS: usize = 32;
 /// How long a connection may take to send its request head.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one connection may live in total.
@@ -196,8 +198,9 @@ async fn serve(
     shared: Arc<Shared>,
     stop: CancellationToken,
 ) {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
+    // The same connections, oldest first.
+    let mut open: VecDeque<AbortHandle> = VecDeque::new();
     loop {
         let accepted = tokio::select! {
             biased;
@@ -214,17 +217,14 @@ async fn serve(
                 continue;
             }
         };
-        let permit = tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            permit = Arc::clone(&permits).acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => break,
-            },
-        };
+        open.retain(|connection| !connection.is_finished());
+        if open.len() == MAX_CONNECTIONS
+            && let Some(oldest) = open.pop_front()
+        {
+            oldest.abort();
+        }
         let shared = Arc::clone(&shared);
-        connections.spawn(async move {
-            let _permit = permit;
+        open.push_back(connections.spawn(async move {
             let service = service_fn(move |request| {
                 let shared = Arc::clone(&shared);
                 async move { Ok::<_, Infallible>(respond(&shared, &request)) }
@@ -240,7 +240,7 @@ async fn serve(
                 Ok(Err(error)) => tracing::debug!(%error, "a loopback connection failed"),
                 Err(_) => tracing::debug!("a loopback connection took too long"),
             }
-        });
+        }));
     }
     drop(v4);
     drop(v6);
@@ -435,6 +435,55 @@ mod tests {
         let second = respond(&shared, &get(&format!("/?code=xyz&state={STATE}")));
         assert_eq!(second.status(), StatusCode::OK);
         assert_eq!(body(second).await, PAGE_ALREADY);
+    }
+
+    #[tokio::test]
+    async fn idle_connections_do_not_keep_the_browser_waiting() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let loopback = Loopback::open(State::from_value(STATE)).await.unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, loopback.port()));
+        let mut idle = Vec::new();
+        for _ in 0..70 {
+            idle.push(TcpStream::connect(address).await.unwrap());
+        }
+        let page = async {
+            let mut browser = TcpStream::connect(address).await.unwrap();
+            let request =
+                format!("GET /?code=abc&state={STATE} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            browser.write_all(request.as_bytes()).await.unwrap();
+            let mut page = String::new();
+            browser.read_to_string(&mut page).await.unwrap();
+            page
+        };
+        let never = CancellationToken::new();
+        let (page, answer) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(page, loopback.answer(&never))
+        })
+        .await
+        .expect("the browser is answered at once");
+        assert!(page.ends_with(PAGE_DONE), "{page}");
+        assert_eq!(answer.unwrap().unwrap().code(), Some("abc"));
+        drop(idle);
+    }
+
+    /// It is closed at once. Were it left to the time a request head may take, the others would be closed
+    /// with it.
+    #[tokio::test]
+    async fn the_oldest_connection_gives_way() {
+        use tokio::io::AsyncReadExt as _;
+
+        let loopback = Loopback::open(State::from_value(STATE)).await.unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, loopback.port()));
+        let mut oldest = TcpStream::connect(address).await.unwrap();
+        let mut others = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            others.push(TcpStream::connect(address).await.unwrap());
+        }
+        assert!(oldest.read_u8().await.is_err());
+        let second = others[0].read_u8();
+        let waited = tokio::time::timeout(Duration::from_millis(500), second).await;
+        assert!(waited.is_err(), "the next one was closed too");
     }
 
     #[tokio::test]

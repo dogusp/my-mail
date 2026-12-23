@@ -565,11 +565,12 @@ FocusScope {
                         onDragEnded: pane.dragEnded()
                         onPressed: {
                             pane.takeKeys()
-                            // While selecting, a click is one more; otherwise it opens the message.
+                            // While selecting, a click is one more; otherwise it opens the message, or
+                            // the draft that can only be written on.
                             if (pane.actions.selecting)
                                 pane.actions.toggleRow(index)
                             else
-                                pane.messages.selectRow(index)
+                                pane.messages.clickRow(index)
                         }
                         onOpenRequested: {
                             // A draft is written on; anything else opens in its own window.

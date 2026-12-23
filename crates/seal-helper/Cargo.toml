@@ -1,0 +1,59 @@
+[package]
+name = "my-mail-seal-helper"
+description = "The program my-mail-seal: signs, checks, encrypts and opens mail, in a process without rights."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Everything here is only for the helper. my-mail itself never links this crate.
+[dependencies]
+my-mail-cms-envelope = { workspace = true, optional = true }
+my-mail-confine = { workspace = true, optional = true }
+my-mail-openssl-cms = { workspace = true, optional = true }
+my-mail-seal = { workspace = true, optional = true }
+# OpenPGP, by the people who wrote much of its standard. It judges what a signature means, not only whether it fits.
+# LGPL-2.0-or-later. Its backend is the OpenSSL that S/MIME uses.
+sequoia-openpgp = { version = "2.6.0", default-features = false, features = ["compression", "crypto-openssl"], optional = true }
+zeroize = { version = "1.9.0", optional = true }
+# Points on curves. The same OpenSSL as everything here.
+openssl = { version = "0.10.83", default-features = false, optional = true }
+
+[features]
+# The program. **Not on by itself, so that the workspace builds without libclang**, which Sequoia's way to OpenSSL
+# needs at build time. There is no my-mail-seal without it, so none can be shipped that lacks OpenPGP. Packages and CI build
+# it with `-p my-mail-seal-helper --features program`.
+program = [
+    "dep:my-mail-cms-envelope",
+    "dep:my-mail-confine",
+    "dep:my-mail-openssl-cms",
+    "dep:my-mail-seal",
+    "dep:openssl",
+    "dep:sequoia-openpgp",
+    "dep:zeroize",
+]
+# Lets the fuzz target in. Not for the program.
+fuzzing = ["program"]
+
+[dev-dependencies]
+my-mail-key-lookup = { workspace = true, features = ["test-endpoints"] }
+my-mail-layers.workspace = true
+my-mail-mime.workspace = true
+my-mail-trust = { workspace = true, features = ["test-roots"] }
+openssl = { version = "0.10.83", default-features = false }
+proptest.workspace = true
+# The small internet of crates/key-lookup, for whole searches with real keys.
+rcgen = "0.14.12"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+
+[[bin]]
+name = "my-mail-seal"
+path = "src/main.rs"
+required-features = ["program"]
+doc = false
+
+[lints]
+workspace = true

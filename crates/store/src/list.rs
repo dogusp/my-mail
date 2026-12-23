@@ -37,6 +37,7 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::StoreError;
 use crate::db::Db;
+use crate::draft_rows::ROWS_HERE;
 use crate::messages::{self, classification_to_column};
 use crate::{folders, sync};
 
@@ -431,8 +432,15 @@ fn arms(
 /// when that is undone, though the server has them until the time to undo it is over. One list for a whole
 /// query, and by the id alone, so that every index still covers what it covered.
 const THROWN_AWAY: &str = "SELECT x.id FROM drafts AS d \
-     JOIN messages AS x ON x.account_id = d.account_id AND x.server_id = d.server_id \
+     JOIN messages AS x ON x.account_id = d.account_id \
+       AND x.server_id = coalesce(d.server_id, 'my-mail:draft:' || d.id) \
      JOIN folders AS y ON y.id = x.folder_id AND y.role = 'drafts' WHERE d.dropped = 1";
+
+/// The messages of [`THROWN_AWAY`], which no search finds either.
+pub(crate) fn thrown_away(db: Db<'_>) -> Result<HashSet<MessageId>, StoreError> {
+    let ids = db.all(THROWN_AWAY, [], |row| row.get(0))?;
+    Ok(ids.into_iter().filter_map(MessageId::from_raw).collect())
+}
 
 /// The conditions of the filter and of Focused/Other on the message `alias`. They are written as
 /// constants, never parameters, so SQLite can pick the partial indexes they match.
@@ -1018,6 +1026,18 @@ fn folder_counts(
         count(connection, path, &unread)?,
         count(connection, path, &all)?,
     );
+    // The server does not count the drafts it does not have.
+    let here = if complete || folder.role != FolderRole::Drafts {
+        0
+    } else {
+        Db::new(connection, path).count(
+            &format!(
+                "SELECT count(*) FROM messages AS m WHERE m.folder_id = ?1 \
+                 AND m.id IN ({ROWS_HERE}) AND m.id NOT IN ({THROWN_AWAY})"
+            ),
+            [folder.id.raw()],
+        )?
+    };
     Ok(FolderCounts {
         folder: folder.id,
         unread: if complete {
@@ -1028,7 +1048,7 @@ fn folder_counts(
         total: if complete {
             total
         } else {
-            total.max(folder.total)
+            total.max(folder.total.saturating_add(here))
         },
         from_server: !complete,
     })

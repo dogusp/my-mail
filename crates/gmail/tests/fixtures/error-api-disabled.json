@@ -1,0 +1,25 @@
+{
+  "error": {
+    "code": 403,
+    "message": "Gmail API has not been used in project 123456789012 before or it is disabled.",
+    "errors": [
+      {
+        "message": "Gmail API has not been used in project 123456789012 before or it is disabled.",
+        "domain": "usageLimits",
+        "reason": "accessNotConfigured"
+      }
+    ],
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "SERVICE_DISABLED",
+        "domain": "googleapis.com",
+        "metadata": {
+          "service": "gmail.googleapis.com",
+          "consumer": "projects/123456789012"
+        }
+      }
+    ]
+  }
+}

@@ -10,8 +10,8 @@ use std::fmt;
 
 use crate::text::clean_line;
 use crate::{
-    AccountId, CategoryName, ConversationId, DisplayName, EmailAddress, FlagDates, FolderId,
-    MessageId, ServerId, Timestamp,
+    AccountId, CategoryName, ConversationId, DisplayName, DraftId, EmailAddress, FlagDates,
+    FolderId, MessageId, ServerId, Timestamp,
 };
 
 /// The longest subject kept, in characters (RFC 5322's longest line); a longer one is cut.
@@ -459,6 +459,13 @@ impl RemoteMessage {
 }
 
 impl MessageSummary {
+    /// The draft it stands for while only this computer has that: the list says so, and it is opened and
+    /// thrown away as the draft, never as a message.
+    #[must_use]
+    pub fn draft_here(&self) -> Option<DraftId> {
+        self.server_id.as_draft()
+    }
+
     /// The time it stands at in a list sorted by date: when it comes back while it is snoozed, when
     /// it came back after that, and when it was received otherwise.
     #[must_use]

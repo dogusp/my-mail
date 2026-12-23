@@ -1,4 +1,4 @@
-//! Attaching files to a draft: small ones in one request, larger ones in an upload session.
+//! Attaching files to a draft or an event: small ones in one request, larger ones in an upload session.
 //!
 //! Microsoft's pages, read 2026-12-22: `message-post-attachments` (under 3 MB),
 //! `attachment-createuploadsession` and "Attach large files to Outlook messages" (3 MB to 150 MB),
@@ -44,6 +44,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncSeek, AsyncSeekExt as _};
 use url::Url;
 
 use crate::attachments::AttachmentId;
+use crate::calendar::EventId;
 use crate::client::{
     Call, GraphClient, IMMUTABLE_IDS, MAX_ERROR_BODY_BYTES, Repeat, read_body, transport_error,
     unexpected,
@@ -99,11 +100,31 @@ impl fmt::Debug for NewAttachment {
     }
 }
 
-/// One file on its way to one draft. Keep it when [`GraphClient::attach`] fails for lack of a
+/// What a file is attached to.
+#[derive(Debug, Clone)]
+enum Target {
+    /// A message, as long as it is a draft.
+    Draft(MessageId),
+    /// An event of the user's own mailbox.
+    Event(EventId),
+}
+
+impl Target {
+    /// Where its attachments are, under `/me`.
+    fn path<'a>(&'a self, rest: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        let (kind, id) = match self {
+            Self::Draft(message) => ("messages", message.as_str()),
+            Self::Event(event) => ("events", event.as_str()),
+        };
+        [kind, id, "attachments"].into_iter().chain(rest)
+    }
+}
+
+/// One file on its way to one draft, or to one event. Keep it when [`GraphClient::attach`] fails for lack of a
 /// connection, and call that again with it: it goes on where it stopped.
 #[derive(Debug)]
 pub struct AttachmentUpload {
-    draft: MessageId,
+    to: Target,
     file: NewAttachment,
     session: Option<UploadSession>,
     /// How many sessions were opened.
@@ -123,28 +144,28 @@ impl AttachmentUpload {
     /// [`GraphError::AttachmentTooLarge`] over [`MAX_ATTACHMENT_BYTES`];
     /// [`GraphError::InvalidInput`] without a name or with an unusable content id. A media type
     /// that is none is left out.
-    pub fn new(draft: MessageId, mut file: NewAttachment) -> Result<Self, GraphError> {
-        if file.size > MAX_ATTACHMENT_BYTES {
-            return Err(GraphError::AttachmentTooLarge {
-                size: file.size,
-                limit: MAX_ATTACHMENT_BYTES,
-            });
-        }
-        file.name = text::one_line(&file.name, MAX_NAME_CHARS);
-        if file.name.is_empty() {
-            return Err(GraphError::InvalidInput("an attachment needs a name"));
-        }
-        if let Some(id) = &file.content_id
-            && (text::identifier(id, MAX_HEADER_LEN).is_none() || id.contains(['<', '>', '"']))
-        {
-            return Err(GraphError::InvalidInput(
-                "the content id of an inline attachment is unusable",
-            ));
-        }
-        file.media_type = file.media_type.filter(|media| is_media_type(media));
+    pub fn new(draft: MessageId, file: NewAttachment) -> Result<Self, GraphError> {
+        Self::to(Target::Draft(draft), file)
+    }
+
+    /// A file for an event of the user's own mailbox; nothing is sent yet. (Outlook opens no upload session
+    /// for an event in somebody else's: a known issue of Microsoft Graph.)
+    ///
+    /// Attaching tells nobody. The invited get the file with the next change of the event
+    /// ([`EventDraft::without_people`](crate::EventDraft::without_people) says how to send it with the
+    /// invitation).
+    ///
+    /// # Errors
+    ///
+    /// As [`AttachmentUpload::new`].
+    pub fn for_event(event: EventId, file: NewAttachment) -> Result<Self, GraphError> {
+        Self::to(Target::Event(event), file)
+    }
+
+    fn to(to: Target, file: NewAttachment) -> Result<Self, GraphError> {
         Ok(Self {
-            draft,
-            file,
+            to,
+            file: checked(file)?,
             session: None,
             sessions: 0,
             doubt: None,
@@ -245,7 +266,7 @@ enum RangeAnswer {
 }
 
 impl<T: AccessTokens> GraphClient<T> {
-    /// Attaches a file to its draft, reading it from `source`, and returns the attachment's id
+    /// Attaches a file to its draft or its event, reading it from `source`, and returns the attachment's id
     /// as [`GraphClient::attachments`] gives it, or `None` when that list has to be asked: a file
     /// that went up in ranges is attached under an id that may be written in another form.
     ///
@@ -303,8 +324,8 @@ impl<T: AccessTokens> GraphClient<T> {
                 if upload.session.is_none() {
                     // A session opened and not used expires by itself.
                     let opening = async {
-                        self.still_a_draft(&upload.draft).await?;
-                        self.open_session(&upload.draft, &upload.file).await
+                        self.still_takes_files(&upload.to).await?;
+                        self.open_session(&upload.to, &upload.file).await
                     };
                     let opened = tokio::select! {
                         biased;
@@ -338,15 +359,12 @@ impl<T: AccessTokens> GraphClient<T> {
             "contentBytes": BASE64.encode(&content),
         });
         describe(&upload.file, &mut body);
-        self.still_a_draft(&upload.draft).await?;
+        self.still_takes_files(&upload.to).await?;
         // Once, and right after that look. Turned away, it is looked at again before the next attempt.
-        let call = Call::post(
-            self.me(["messages", upload.draft.as_str(), "attachments"]),
-            Repeat::Checked,
-        )
-        .prefer(IMMUTABLE_IDS)
-        .json(&body)
-        .upload();
+        let call = Call::post(self.me(upload.to.path(None)), Repeat::Checked)
+            .prefer(IMMUTABLE_IDS)
+            .json(&body)
+            .upload();
         let attached = async {
             let answer = self.answer(&call, |attachment| {
                 attachment
@@ -397,6 +415,14 @@ impl<T: AccessTokens> GraphClient<T> {
         match self.send_state(message).await? {
             SendState::StillDraft => Ok(()),
             SendState::Sent | SendState::Gone => Err(GraphError::NotADraft),
+        }
+    }
+
+    /// A file goes only to a draft. An event takes files at any time.
+    async fn still_takes_files(&self, to: &Target) -> Result<(), GraphError> {
+        match to {
+            Target::Draft(message) => self.still_a_draft(message).await,
+            Target::Event(_) => Ok(()),
         }
     }
 
@@ -461,7 +487,11 @@ impl<T: AccessTokens> GraphClient<T> {
     ) -> Result<(), GraphError> {
         // Before asking, for a caller who does not wait for the answer.
         upload.leftover = Some(id.clone());
-        match self.remove_attachment(&upload.draft, &id).await {
+        let removed = match &upload.to {
+            Target::Draft(message) => self.remove_attachment(message, &id).await,
+            Target::Event(event) => self.remove_event_attachment(event, &id).await,
+        };
+        match removed {
             Ok(()) => {
                 upload.leftover = None;
                 Ok(())
@@ -478,7 +508,7 @@ impl<T: AccessTokens> GraphClient<T> {
     /// asking twice is harmless.
     async fn open_session(
         &self,
-        draft: &MessageId,
+        to: &Target,
         file: &NewAttachment,
     ) -> Result<UploadSession, GraphError> {
         let mut item = json!({
@@ -488,12 +518,7 @@ impl<T: AccessTokens> GraphClient<T> {
         });
         describe(file, &mut item);
         let call = Call::post(
-            self.me([
-                "messages",
-                draft.as_str(),
-                "attachments",
-                "createUploadSession",
-            ]),
+            self.me(to.path(Some("createUploadSession"))),
             Repeat::Harmless,
         )
         .prefer(IMMUTABLE_IDS)
@@ -526,8 +551,8 @@ impl<T: AccessTokens> GraphClient<T> {
             let length = RANGE_BYTES.min(size - start);
             let last = start + length == size;
             let content = read_range(source, start, length, size).await?;
-            let draft = upload.draft.clone();
-            let makes = last.then_some(&draft);
+            let to = upload.to.clone();
+            let makes = last.then_some(&to);
             let range = self.put_range(&url, start, size, content, makes, upload.doubt.is_some());
             let answer = if last {
                 self.make(upload, range, cancel).await
@@ -589,16 +614,16 @@ impl<T: AccessTokens> GraphClient<T> {
         start: u64,
         size: u64,
         content: Bytes,
-        makes: Option<&MessageId>,
+        makes: Option<&Target>,
         mut in_doubt: bool,
     ) -> Result<RangeAnswer, GraphError> {
         let policy = self.inner.config.retry;
         let end = start + u64::try_from(content.len()).unwrap_or(u64::MAX);
         let mut retry = 0;
         loop {
-            if let Some(draft) = makes {
+            if let Some(to) = makes {
                 // Minutes may have passed since the first range, or the last attempt.
-                let still = self.still_a_draft(draft).await;
+                let still = self.still_takes_files(to).await;
                 still.map_err(|error| doubted(error, in_doubt))?;
             }
             let slot = self
@@ -715,6 +740,29 @@ fn doubted(error: GraphError, in_doubt: bool) -> GraphError {
     } else {
         error
     }
+}
+
+/// A file as it may be sent, for a message or an event.
+fn checked(mut file: NewAttachment) -> Result<NewAttachment, GraphError> {
+    if file.size > MAX_ATTACHMENT_BYTES {
+        return Err(GraphError::AttachmentTooLarge {
+            size: file.size,
+            limit: MAX_ATTACHMENT_BYTES,
+        });
+    }
+    file.name = text::one_line(&file.name, MAX_NAME_CHARS);
+    if file.name.is_empty() {
+        return Err(GraphError::InvalidInput("an attachment needs a name"));
+    }
+    if let Some(id) = &file.content_id
+        && (text::identifier(id, MAX_HEADER_LEN).is_none() || id.contains(['<', '>', '"']))
+    {
+        return Err(GraphError::InvalidInput(
+            "the content id of an inline attachment is unusable",
+        ));
+    }
+    file.media_type = file.media_type.filter(|media| is_media_type(media));
+    Ok(file)
 }
 
 /// The properties `fileAttachment` and `attachmentItem` share.

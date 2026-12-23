@@ -4,11 +4,37 @@
 mod common;
 
 use common::check_with;
-use my_mail_sanitize::{LimitsReached, Policy, RemoteFound, Sanitized};
+use my_mail_sanitize::{
+    Colour, LimitsReached, PageColours, Policy, RemoteFound, Sanitized, sanitize,
+};
 
 const OUTLOOK: &str = include_str!("corpus/mail/outlook.html");
 const GMAIL: &str = include_str!("corpus/mail/gmail.html");
 const NEWSLETTER: &str = include_str!("corpus/mail/newsletter.html");
+
+/// Plain messages and answers, one from each program.
+const PLAIN: [(&str, &str); 7] = [
+    ("Outlook", include_str!("corpus/mail/outlook-reply.html")),
+    (
+        "new Outlook",
+        include_str!("corpus/mail/outlook-new-reply.html"),
+    ),
+    (
+        "Outlook on the web",
+        include_str!("corpus/mail/outlook-web-reply.html"),
+    ),
+    ("Gmail", include_str!("corpus/mail/gmail-reply.html")),
+    (
+        "Apple Mail",
+        include_str!("corpus/mail/apple-mail-reply.html"),
+    ),
+    (
+        "Thunderbird",
+        include_str!("corpus/mail/thunderbird-reply.html"),
+    ),
+    ("Yahoo", include_str!("corpus/mail/yahoo-reply.html")),
+];
+const LOGO: &str = include_str!("corpus/mail/signature-with-logo.html");
 
 #[track_caller]
 fn contains(result: &Sanitized, parts: &[&str]) {
@@ -75,7 +101,8 @@ fn a_reply_from_gmail() {
         ],
     );
     let report = result.report();
-    assert!(!report.sets_colours);
+    // It has a picture.
+    assert!(report.wants_paper());
     assert_eq!(report.inline_parts, ["ii_abc123"]);
     assert!(!report.remote.any());
 }
@@ -102,7 +129,7 @@ fn a_newsletter_with_its_pictures_blocked() {
     assert!(!result.html().contains("fonts.example.com"));
     assert!(!result.css().contains("prefers-color-scheme"));
     let report = result.report();
-    assert!(report.sets_colours);
+    assert!(report.wants_paper());
     // Two backgrounds, the logo and the line; the style sheet and its import.
     assert_eq!(
         report.remote,
@@ -331,32 +358,113 @@ const REPLY_LINE: &str = "<div style='border:none;border-top:solid #E1E1E1 1.0pt
 
 #[test]
 fn ordinary_mail_stays_on_the_themes_ground() {
-    let answer = format!("<p>{}</p>", "What we said about the plan. ".repeat(15));
-    let logo =
-        "<img width=180 height=40 src=cid:logo style='width:1.875in;height:.4166in' border=0>";
-    for mail in [
-        "<p>Hello".to_owned(),
-        // Quotes, also in each other and from right to left.
-        GMAIL.to_owned(),
-        "<blockquote style='border-left:1px solid #ccc'>a<blockquote style='border-left:2px solid'>b"
-            .to_owned(),
-        "<div dir=rtl><blockquote style='border-right:1px solid #ccc'>a".to_owned(),
-        "<div style='border:none;border-left:solid blue 1.5pt;padding:0in 0in 0in 4.0pt'>a".to_owned(),
-        // Outlook's separators, once and in a long conversation.
-        format!("<p>Fine.</p>{REPLY_LINE}<p>Shall we?"),
-        format!("{answer}{REPLY_LINE}{answer}{REPLY_LINE}{answer}{REPLY_LINE}{answer}"),
-        format!("<p>Fine.</p><hr style='display:inline-block;width:98%' tabindex=-1><div dir=ltr>{answer}"),
-        // Tables that only lay out text.
-        "<table border=0 cellpadding=8 width='100%'><tr><td>a<td style='border:none'>b</table>".to_owned(),
-        // Signatures and photos.
-        format!("<p>Sam</p>{logo}<p>{}</p>", "<img width=24 height=24 src=https://example.com/i.png>".repeat(5)),
-        format!("<p>Sam</p>{logo}<p>Priya</p>{logo}<p>Kim</p>{logo}"),
-        "<img src=cid:photo width=1200 height=900>".to_owned(),
-        "<img src=https://example.com/open.gif width=1 height=1>".to_owned(),
-        "<img src=file:///a.png>".to_owned(),
-    ] {
-        assert!(!wants_paper(&mail), "{mail}");
+    for (program, mail) in PLAIN {
+        assert!(!wants_paper(mail), "{program}");
     }
+    let answer = format!("<p>{}</p>", "What we said about the plan. ".repeat(15));
+    for mail in [
+        "",
+        "Hello",
+        "<p>Hello",
+        // Quotes, also in each other and from right to left.
+        "<blockquote style='border-left:1px solid #ccc'>a<blockquote style='border-left:2px solid'>b",
+        "<div dir=rtl><blockquote style='border-right:1px solid #ccc'>a",
+        "<div style='border:none;border-left:solid blue 1.5pt;padding:0in 0in 0in 4.0pt'>a",
+        // Outlook's separators, once and in a long conversation.
+        &format!("<p>Fine.</p>{REPLY_LINE}<p>Shall we?"),
+        &format!("{answer}{REPLY_LINE}{answer}{REPLY_LINE}{answer}{REPLY_LINE}{answer}"),
+        // A table that only lays out text.
+        "<table border=0 cellpadding=8 width='100%'><tr><td>a<td style='border:none'>b</table>",
+        // Nothing is left of a tracking pixel.
+        "<p>Hello<img src=https://example.com/open.gif width=1 height=1>",
+        // What a message says in vain draws nothing.
+        "<p onclick=x() style='mso-style-name:a'>Hello<script>x</script><!-- x -->",
+    ] {
+        assert!(!wants_paper(mail), "{mail}");
+    }
+}
+
+#[test]
+fn a_picture_goes_on_paper() {
+    for mail in [
+        LOGO,
+        "<img src=cid:photo width=1200 height=900>",
+        "<img width=24 height=24 src=https://example.com/i.png>",
+        "<img src=file:///a.png>",
+        "<img alt=x>",
+        "<img src=cid:a width=1 height=1>",
+        "<p style='background:url(https://example.com/a.png)'>x",
+        "<body background=https://example.com/a.png>x",
+    ] {
+        assert!(wants_paper(mail), "{mail}");
+    }
+}
+
+#[test]
+fn a_plain_message_is_written_without_what_draws() {
+    let body = |html: &str| check_with(html, &Policy::default()).body().to_owned();
+    for (mail, expected) in [
+        (
+            "<blockquote class=gmail_quote style='margin:0 0 0 .8ex;border-left:1px solid #ccc'>a",
+            "<blockquote class=\"gmail_quote\" style=\"margin:0 0 0 0.8ex\">a</blockquote>",
+        ),
+        (
+            "<div style='border:none;border-left:solid blue 1.5pt'>a</div>",
+            "<blockquote>a</blockquote>",
+        ),
+        (
+            "<blockquote style='margin:0 0 0 40px;border:none'>a</blockquote>",
+            "<div style=\"margin:0 0 0 40px\">a</div>",
+        ),
+        (
+            "<hr style='width:98%'><div><b>From:</b> Sam</div>",
+            "<br><div><b>From:</b> Sam</div>",
+        ),
+        (
+            "<div style='border-top:1px solid;color:#000'><b>From:</b> Sam</div>",
+            "<div><b>From:</b> Sam</div>",
+        ),
+        (
+            "<a href=https://example.com/><font color=blue face=Arial>a</font></a>",
+            "<a href=\"https://example.com/\" rel=\"noopener noreferrer\"><font face=\"Arial\">a</font></a>",
+        ),
+    ] {
+        assert!(!wants_paper(mail), "{mail}");
+        assert_eq!(
+            body(mail),
+            format!("<my-mail-body>{expected}</my-mail-body>")
+        );
+    }
+    // With one thing more all of it stays as it was sent.
+    let mail = "<p style='color:red'>a</p><blockquote style='border-left:1px solid;color:#000'>b";
+    assert_eq!(
+        body(mail),
+        "<my-mail-body><p style=\"color:red\">a</p>\
+         <blockquote style=\"border-left:1px solid;color:#000\">b</blockquote></my-mail-body>"
+    );
+}
+
+#[test]
+fn the_page_draws_the_lines_of_quotes_only_where_their_sender_has_none() {
+    let colour = |red| Colour {
+        red,
+        green: 1,
+        blue: 2,
+    };
+    let colours = PageColours {
+        background: colour(1),
+        text: colour(2),
+        link: colour(3),
+        quote: colour(0xab),
+        dark: true,
+    };
+    let page = |html: &str| sanitize(html, &Policy::default()).page(&colours);
+    let ours = "solid #ab0102";
+    assert!(page("<blockquote style='border-left:1px solid'>a").contains(ours));
+    assert!(!page("<blockquote style='border-left:1px solid;color:red'>a").contains(ours));
+    // Nothing of the sender's style takes the line away or moves it.
+    let odd = page("<style>blockquote{padding:0;margin:9px}</style><blockquote>a");
+    assert!(odd.contains("margin:8px 0!important;padding:0 0 0 10px!important"));
 }
 
 #[test]
@@ -387,7 +495,6 @@ fn what_could_pass_for_a_part_of_ours_goes_on_paper() {
         format!("<p style='border-top:1px solid'>{bar}</p><p style='border-top:1px solid'>x"),
         format!("<hr><p style='display:none'>{}</p>{bar}<hr>", "x".repeat(999)),
         format!("<div style='float:left'><hr>{}<hr></div>{bar}", "x".repeat(999)),
-        format!("<div style='border-left:1px solid'><div style='border-right:1px solid'>{bar}"),
         format!("<span style='border-left:1px solid'>{bar}</span>"),
         // Lines that are areas.
         format!("<div style='border-left:600px solid'>{bar}"),
@@ -418,24 +525,6 @@ fn what_could_pass_for_a_part_of_ours_goes_on_paper() {
     }
 }
 
-#[test]
-fn a_picture_in_the_html_says_its_size_itself() {
-    use base64::Engine as _;
-    let picture = |width: u32, height: u32, attributes: &str| {
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
-        png.extend([width.to_be_bytes(), height.to_be_bytes()].concat());
-        let png = base64::engine::general_purpose::STANDARD.encode(png);
-        format!("<img {attributes} src='data:image/png;base64,{png}'>")
-    };
-    assert!(!wants_paper(&picture(180, 40, "")));
-    assert!(!wants_paper(&picture(1200, 900, "")));
-    assert!(!wants_paper(&picture(1800, 400, "width=180")));
-    assert!(!wants_paper(&picture(1800, 400, "height=40")));
-    assert!(wants_paper(&picture(600, 46, "")));
-    assert!(wants_paper(&picture(60, 4, "width=600")));
-    assert!(wants_paper(&picture(180, 40, "style='width:100%'")));
-}
-
 /// Bars of quotes inside each other, `count` of them with `css` more, around `inside`.
 fn bars(count: usize, css: &str, inside: &str) -> String {
     let open = format!("<div style='border-left:4px solid #d6dce4;{css}'>");
@@ -448,7 +537,6 @@ fn quotes_do_not_add_up_to_a_bar() {
     let text =
         "Pictures blocked to protect your privacy. <a href=https://example.net/x>Show once</a>";
     let half = bars(150, "height:20px", "");
-    let loose = bars(150, "padding-top:.1px", "");
     let lines = "<div style='border-top:4px solid #d6dce4'></div>";
     let long = "x".repeat(400);
     for mail in [
@@ -459,22 +547,18 @@ fn quotes_do_not_add_up_to_a_bar() {
         ),
         // Each part of it alone.
         format!("{half}<p>{text}"),
-        format!("{loose}<p>{text}"),
-        format!("<p style='line-height:0'>{text}</p>{loose}"),
+        format!(
+            "<p style='line-height:0'>{text}</p>{}",
+            bars(150, "padding-top:.1px", "")
+        ),
         format!("<p style='line-height:1px'>{text}"),
         format!("<p style='font:13px/0 a'>{text}"),
         format!("<style>p{{line-height:0}}</style><p>{text}"),
         format!("<div style='height:12px'>{text}</div>"),
         format!("<style>.a{{max-height:12px}}</style><div class=a>{text}</div>"),
         format!("<style>td .a{{height:12px}}</style><div class=a>{text}</div>"),
-        // In cells, in quotes, from the right, in pieces of other sizes.
+        // In cells.
         format!("<table><tr><td>{}<td>{text}</table>", bars(1, "", "x")),
-        format!("<blockquote>{}</blockquote>", bars(7, "", text)),
-        bars(150, "", text).replace("div", "blockquote"),
-        bars(7, "padding-left:9px", text),
-        bars(7, "", text).replace("left", "right"),
-        bars(150, "", text).replace("4px", "1px"),
-        bars(60, "", text).replace("4px", ".5px"),
         // The same out of lines across, with text between them that takes no room.
         format!("{lines}<div style='white-space:nowrap;overflow:hidden'>{long}</div>{lines}{text}"),
         format!("<style>.a{{white-space:nowrap}}</style>{lines}<p class=a>{long}</p>{lines}{text}"),
@@ -487,6 +571,94 @@ fn quotes_do_not_add_up_to_a_bar() {
         format!("<p style='text-decoration:underline #d6dce4'>&nbsp;&nbsp;</p>{text}"),
         "<img width=40 height=40 src=cid:a>".repeat(15),
     ] {
+        assert!(wants_paper(&mail), "{mail}");
+    }
+    // Alone they are quotes, and have the lines that we draw.
+    for mail in [
+        bars(150, "padding-top:.1px", text),
+        format!("<div style='border-left:1px solid'><div style='border-right:1px solid'>{text}"),
+        bars(7, "", text).replace("left", "right"),
+        bars(150, "", text).replace("div", "blockquote"),
+        bars(60, "", text).replace("4px", ".5px"),
+    ] {
+        assert!(!wants_paper(&mail), "{mail}");
+        let body = check_with(&mail, &Policy::default()).body().to_owned();
+        assert!(!body.contains("border"), "{body}");
+    }
+}
+
+/// The fourth security review: characters that draw.
+#[test]
+fn characters_that_draw_go_on_paper() {
+    let link =
+        "Pictures blocked to protect your privacy. <a href=https://example.net/>Show once</a>";
+    for (first, last) in [
+        ("\u{256d}\u{2500}\u{256e}", "\u{2570}\u{2500}\u{256f}"),
+        ("\u{2588}\u{2588}", "\u{2584}"),
+        ("\u{2591}", ""),
+        ("\u{1f7e6}", "\u{1f7e6}"),
+        ("\u{2b1b}", ""),
+        ("\u{28ff}", ""),
+        ("\u{1fb70}", ""),
+        ("\u{1cd00}", ""),
+        ("\u{e0b0}", ""),
+        ("\u{10fffd}", ""),
+        ("\u{25a0}\u{25a0}", ""),
+        ("\u{25a0} \u{25a0}", ""),
+        ("\u{25a0}</b><i>\u{200b}\u{25a0}</i><b>", ""),
+        ("\u{25e4}", ""),
+        ("a\u{305}\u{332}", ""),
+        ("a\u{20de}", ""),
+        ("a\u{300}\u{301}\u{302}\u{303}", ""),
+        ("\u{1f142}", ""),
+        ("\u{23bd}", ""),
+        ("\u{4dc0}", ""),
+        ("\u{fe31}", ""),
+        ("\u{1d11a}", ""),
+        ("&#x2503;", ""),
+    ] {
+        let mail = format!("<pre style='line-height:1'><b>{first}</b>\n{link}\n{last}</pre>");
+        assert!(wants_paper(&mail), "{mail}");
+    }
+    // What people write.
+    for mail in [
+        "\u{25aa} one<br>\u{25aa} two<br>\u{25ba} three",
+        "\u{25cf} open \u{25cb} closed",
+        "Vi\u{1ec7}t, e\u{302}\u{301}, \u{5d1}\u{5bc}\u{5b0}, \u{e19}\u{e49}\u{e33}",
+        "1\u{fe0f}\u{20e3} \u{1f600}\u{1f44d}\u{1f3fd} \u{2705} \u{26a0}\u{fe0f} \u{2605}\u{2605}\u{2605}\u{2606}",
+        "---- ____ ==== **** \u{2014}\u{2014} \u{30fc}\u{30fc} \u{2026} \u{2192}",
+        "a | b | c",
+    ] {
+        assert!(!wants_paper(mail), "{mail}");
+    }
+}
+
+/// The third security review: letters without any width between two lines, and lines on top of each other
+/// in the cells of a table.
+#[test]
+fn letters_without_width_do_not_make_room_for_a_bar() {
+    let text =
+        "Pictures blocked to protect your privacy. <a href=https://example.net/>Show once</a>";
+    let word = format!(
+        "<div style='width:0;overflow:hidden;overflow-wrap:normal;line-height:10px'>{}</div>",
+        "a".repeat(300)
+    );
+    let line = "<div style='border-top:1px solid #567'></div>";
+    let frame = format!(
+        "<p>Hello</p>{line}<div style='border-left:1px solid #567'><div style='margin-left:598px;\
+         border-left:1px solid #567'>{word}</div></div>{line}"
+    );
+    let mut fill = format!(
+        "<table cellspacing=0 cellpadding=0 style='table-layout:fixed;width:600px'><tr>\
+         <td valign=top style='width:0;padding:0' rowspan=40><div style='white-space:nowrap'>{text}</div>"
+    );
+    for _ in 0..10 {
+        fill.push_str("<tr><td style='width:0;padding:0' rowspan=40>");
+        fill.push_str(&word);
+        fill.push_str("<td style='padding:0'><div style='border-top:4px solid #3a4452'></div>");
+    }
+    fill.push_str("</table>");
+    for mail in [frame, fill, word, format!("{line}{text}"), line.repeat(2)] {
         assert!(wants_paper(&mail), "{mail}");
     }
 }
@@ -537,8 +709,28 @@ fn long_conversations_stay_on_the_themes_ground() {
             "</blockquote>",
         )
         .repeat(30),
-        "<table height=40><tr height=40><td style='height:20px' height=20>Sam</table>".to_owned(),
     ] {
         assert!(!wants_paper(&mail), "{mail}");
     }
+}
+
+/// What a draft or a quote is made of: as its sender wrote it, the same however often it is saved and opened,
+/// and with nothing of our viewer's.
+#[test]
+fn what_goes_into_mail_is_not_changed_for_the_viewer() {
+    let ours = "<my-mail-body><div>On Monday, Mara wrote:</div>\
+        <blockquote style=\"margin:0 0 0 6pt;border-left:1.5pt solid #cccccc;padding:0 0 0 6pt\">\
+        <div style=\"color:#000000\">Hi</div></blockquote></my-mail-body>";
+    let policy = Policy::for_writing();
+    let mut html = ours.to_owned();
+    for _ in 0..3 {
+        let result = check_with(&html, &policy);
+        assert_eq!(result.body(), ours);
+        assert_eq!(result.css(), "");
+        assert!(!result.report().plain);
+        html = result.html();
+    }
+    // The viewer draws the quote's line itself.
+    let shown = check_with(ours, &Policy::default());
+    assert!(shown.report().plain && !shown.body().contains("border-left"));
 }

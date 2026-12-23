@@ -92,7 +92,7 @@ fn test_import_tree() -> PathBuf {
 
 /// The core's objects besides `Session` that Main.qml takes as `MyMail` singletons; the tests
 /// register their stand-ins (`qml/tests/mock/singletons/`) under the same names.
-const STAND_IN_SINGLETONS: [&str; 36] = [
+const STAND_IN_SINGLETONS: [&str; 37] = [
     "MessageSource",
     "Preferences",
     "PictureSenders",
@@ -111,6 +111,7 @@ const STAND_IN_SINGLETONS: [&str; 36] = [
     "FolderPicker",
     "CategoryPicker",
     "TimeChoices",
+    "MeetingProposal",
     "CommandPalette",
     "Shortcuts",
     "Editor",
@@ -390,7 +391,9 @@ fn qmltypes_members(qmltypes: &str, component: &str) -> BTreeSet<Member> {
         for (index, _) in block.match_indices(&format!("{kind} {{")) {
             let member = braced(block, index + kind.len() + 1);
             let name = quoted(member, "name").expect("every member has a name");
-            if (kind == "Signal" && name.ends_with("Changed"))
+            // A property's own signal, which the stand-in has by itself, tells nothing else.
+            let notifies = name.ends_with("Changed") && !member.contains("Parameter {");
+            if (kind == "Signal" && notifies)
                 || (kind == "Method" && ["data", "roleNames", "rowCount"].contains(&name.as_str()))
             {
                 continue;
@@ -430,6 +433,7 @@ fn qml_type(cpp: &str) -> &'static str {
         "QList_bool" | "list<bool>" => "list<bool>",
         "QColor" | "color" => "color",
         "QUrl" | "url" => "url",
+        "QPointF" | "point" => "point",
         "QQuickTextDocument" | "TextDocument" => "TextDocument",
         // JavaScript's ArrayBuffer; an array or an object; a model inside an object, and an item or a
         // profile handed on.
@@ -560,7 +564,9 @@ const MAIN_WINDOW: [MainWindowObject; 5] = [
 ];
 
 /// What the stand-in `Reading` adds for the tests.
-const READING_HELPERS: [&str; 10] = [
+const READING_HELPERS: [&str; 12] = [
+    "aloudText",
+    "aloudPlace",
     "answersMore",
     "calls",
     "notes",
@@ -700,7 +706,7 @@ fn the_stand_ins_match_the_real_objects() {
 }
 
 /// The objects of §9.6, and what their stand-ins have for the tests.
-const ACTING: [(&str, &[&str]); 7] = [
+const ACTING: [(&str, &[&str]); 8] = [
     ("MessageSource", &["calls"]),
     (
         "Actions",
@@ -753,6 +759,25 @@ const ACTING: [(&str, &[&str]); 7] = [
             "build",
             "pick",
             "sum",
+        ],
+    ),
+    (
+        "MeetingProposal",
+        &[
+            "calls",
+            "today",
+            "month",
+            "monthNames",
+            "dayNames",
+            "record",
+            "iso",
+            "parse",
+            "plus",
+            "spokenDay",
+            "build",
+            "pick",
+            "sum",
+            "start",
         ],
     ),
 ];
@@ -1037,6 +1062,7 @@ const DAILY: [(&str, &[&str], &str, &str); 6] = [
         &[
             "calls",
             "record",
+            "fetching",
             "names",
             "choices",
             "put",
@@ -1460,6 +1486,24 @@ fn the_icon_list_matches_the_shipped_icons() {
         in_module, on_disk,
         "qml_module.rs and app/resources/icons disagree"
     );
+}
+
+/// The app mark is the drawing of the package's icon, piece by piece: neither changes without the other.
+#[test]
+fn the_app_mark_is_the_package_s_icon() {
+    let icon =
+        fs::read_to_string(app_dir().join("../packaging/flatpak/io.github.dogusp.my-mail.svg"))
+            .expect("the package's icon");
+    for (part, shape) in [("letter", "rect"), ("lines", "path"), ("envelope", "path")] {
+        let file = app_dir().join(format!("resources/icons/app-mark-{part}.svg"));
+        let drawing = fs::read_to_string(file).expect("a part of the mark");
+        let start = drawing.find(&format!("<{shape} ")).expect("its shape");
+        let end = start + drawing[start..].find(" fill=").expect("its fill");
+        assert!(icon.contains(&drawing[start..end]), "{part} differs");
+        // The tile alone, without the empty edge of the icon.
+        assert!(drawing.contains("viewBox=\"8 8 112 112\""), "{part}");
+    }
+    assert!(icon.contains("<rect x=\"8\" y=\"8\" width=\"112\" height=\"112\" rx=\"28\""));
 }
 
 // --- Theme against DESIGN.md ---------------------------------------------------------------------
@@ -1919,8 +1963,8 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
     ),
     ("menuGap", "§3.10 the row's menu: gap 1"),
     (
-        "appMarkGlyph",
-        "§3.3 first start: the app mark's mail glyph 30",
+        "appMarkEnvelope",
+        "§2.11: halfway between accent and accentOn",
     ),
     (
         "monoWrapLine",
@@ -1938,7 +1982,7 @@ const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
     ("2.7", 112),
     ("2.8", 5),
     ("2.9", 16),
-    ("2.12", 109),
+    ("2.12", 110),
     ("2.13", 83),
     ("2.14", 14),
     ("2.15", 54),

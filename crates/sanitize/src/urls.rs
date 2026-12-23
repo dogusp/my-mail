@@ -5,10 +5,11 @@
 //! percent-encoded, so no address can carry look-alike letters or characters that reorder text.
 
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use my_mail_model::is_public_address;
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
@@ -131,10 +132,6 @@ pub(crate) enum ImageSource {
         url: String,
         /// What it counts for among the message's pictures.
         pixels: u64,
-        /// In pixels.
-        width: u32,
-        /// In pixels.
-        height: u32,
     },
     /// A remote picture the policy allows.
     Remote(String),
@@ -162,8 +159,6 @@ pub(crate) fn image_source(raw: &str, policy: &Policy) -> ImageSource {
             |(url, measure)| ImageSource::Data {
                 url,
                 pixels: measure.pixels,
-                width: measure.width,
-                height: measure.height,
             },
         );
     }
@@ -218,17 +213,6 @@ pub fn remote_picture_url(url: &str) -> Option<Url> {
         .and_then(remote_picture)
 }
 
-/// Whether `address` is on the public internet, and not on this computer or the user's own network.
-/// A name with a public look can still resolve to such an address; whoever fetches a picture
-/// checks each address it resolves to.
-#[must_use]
-pub fn is_public_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => is_public(&Host::Ipv4(address)),
-        IpAddr::V6(address) => is_public(&Host::Ipv6(address)),
-    }
-}
-
 /// Whether a host is on the public internet, as far as its name or number says.
 fn is_public(host: &Host<&str>) -> bool {
     match host {
@@ -240,29 +224,9 @@ fn is_public(host: &Host<&str>) -> bool {
                         .is_some_and(|rest| rest.ends_with('.'))
                 })
         }
-        Host::Ipv4(address) => is_public_v4(*address),
-        // Global unicast addresses, without 6to4 (2002::/16) and Teredo (2001:0::/32), which wrap
-        // any IPv4 address.
-        Host::Ipv6(address) => {
-            let [first, second, ..] = address.segments();
-            first & 0xe000 == 0x2000 && first != 0x2002 && (first, second) != (0x2001, 0)
-        }
+        Host::Ipv4(address) => is_public_address(IpAddr::V4(*address)),
+        Host::Ipv6(address) => is_public_address(IpAddr::V6(*address)),
     }
-}
-
-fn is_public_v4(address: Ipv4Addr) -> bool {
-    let [a, b, c, _] = address.octets();
-    !(address.is_private()
-        || address.is_loopback()
-        || address.is_link_local()
-        || address.is_multicast()
-        || a == 0
-        || a >= 240
-        || (a == 100 && (64..128).contains(&b))
-        // Protocol assignments, the old 6to4 relays and benchmarks.
-        || [a, b, c] == [192, 0, 0]
-        || [a, b, c] == [192, 88, 99]
-        || (a == 198 && (18..20).contains(&b)))
 }
 
 /// The Content-ID a `cid:` URL (RFC 2392) or one of ours names.
@@ -636,8 +600,6 @@ mod tests {
         let kept = |url: &str| ImageSource::Data {
             url: url.to_owned(),
             pixels: 6,
-            width: 3,
-            height: 2,
         };
         for (media_type, bytes) in [
             ("image/png", PNG),
@@ -721,15 +683,6 @@ mod tests {
             "a.png",
         ] {
             assert_eq!(fetched(refused), None, "{refused}");
-        }
-        for (address, public) in [
-            ("93.184.215.14", true),
-            ("10.0.0.1", false),
-            ("::ffff:10.0.0.1", false),
-            ("2606:4700::1", true),
-            ("fe80::1", false),
-        ] {
-            assert_eq!(is_public_address(address.parse().unwrap()), public);
         }
     }
 

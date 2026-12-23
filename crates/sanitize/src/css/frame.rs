@@ -1,11 +1,11 @@
-//! The lines a style draws around an element: what tells a message that draws boxes of its own from one
-//! that only has quotes and a line above them (ARCHITECTURE §7.2). In doubt a line is there.
+//! The lines a style draws around an element: how a plain message's quotes, and the line above a message
+//! that was answered, are known (ARCHITECTURE §7.2). In doubt a line is there.
 
-use super::tables::{COLOUR_FUNCTIONS, NAMED_COLOURS, has};
+use super::tables::{COLOUR_FUNCTIONS, has};
 use super::value::pixels;
 
 /// A line thicker than this, in pixels, is an area.
-pub(crate) const THICKEST_LINE: f64 = 4.0;
+const THICKEST_LINE: f64 = 4.0;
 
 const TOP: usize = 0;
 const RIGHT: usize = 1;
@@ -25,8 +25,6 @@ struct Side {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Frame {
     sides: [Side; 4],
-    /// An outline, a shadow, a line above text: more than a border.
-    more: bool,
 }
 
 /// What of a frame is seen.
@@ -54,9 +52,7 @@ enum Word {
 impl Frame {
     /// Of declarations, by name and value as they are written, in their order.
     pub(super) fn of<'a>(declarations: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Self {
-        let borders = declarations
-            .clone()
-            .filter(|(name, _)| name.starts_with("border"));
+        let borders = declarations.filter(|(name, _)| name.starts_with("border"));
         // Which of them wins is then not told by their order.
         let only_adds = borders
             .clone()
@@ -66,19 +62,10 @@ impl Frame {
                 styled: false,
                 width: MEDIUM,
             }; 4],
-            more: false,
         };
         for (name, value) in borders {
             frame.border(name, value, only_adds);
         }
-        frame.more = declarations.into_iter().any(|(name, value)| match name {
-            "box-shadow" | "text-shadow" => plain(value) != "none",
-            "outline" | "outline-style" => {
-                value.contains("auto") || words(value).any(|word| matches!(word, Word::Styled))
-            }
-            "text-decoration" | "text-decoration-line" => value.contains("overline"),
-            _ => false,
-        });
         frame
     }
 
@@ -164,21 +151,13 @@ impl Frame {
         }
     }
 
-    /// Whether it is more than thin lines.
-    pub(crate) fn is_thick(&self) -> bool {
-        let thick = |side: &Side| side.styled && side.width > THICKEST_LINE;
-        self.more || self.sides.iter().any(thick)
-    }
-
-    /// How wide the widest of its lines is, in pixels.
-    pub(crate) fn width(&self) -> f64 {
-        let widths = self.sides.iter().filter(|side| side.styled);
-        widths.map(|side| side.width).fold(0.0, f64::max)
-    }
-
     pub(crate) fn drawn(&self) -> Drawn {
         let seen = |side: &Side| side.styled && side.width > 0.0;
-        if self.is_thick() {
+        if self
+            .sides
+            .iter()
+            .any(|side| seen(side) && side.width > THICKEST_LINE)
+        {
             return Drawn::Box;
         }
         match self.sides.each_ref().map(seen) {
@@ -195,14 +174,6 @@ impl Frame {
 /// A value without its `!important`.
 pub(super) fn plain(value: &str) -> &str {
     value.strip_suffix("!important").unwrap_or(value).trim_end()
-}
-
-/// Whether a value gives a colour that is not the text's own.
-pub(super) fn is_a_colour(value: &str) -> bool {
-    value.starts_with('#')
-        || value.split([' ', '(']).any(|word| {
-            word.starts_with('#') || has(COLOUR_FUNCTIONS, word) || has(NAMED_COLOURS, word)
-        })
 }
 
 fn words(value: &str) -> impl Iterator<Item = Word> {
@@ -287,7 +258,6 @@ mod tests {
                 "border-color:red;border-radius:8px;border-collapse:collapse",
                 "border:1px solid;border:none",
                 "border-style:solid;border-style:none",
-                "outline:none;box-shadow:none;text-decoration:underline",
             ],
         );
         check(
@@ -320,10 +290,6 @@ mod tests {
                 "border-left:99vw solid",
                 "border-left-width:calc(40px);border-left-style:solid",
                 "border-left:1px solid;border-left-width:40px",
-                "box-shadow:0 0 0 1px",
-                "outline:1px solid",
-                "outline-style:auto",
-                "text-decoration:underline overline",
                 "border:inherit",
                 // What a browser passes over, or what does not win, takes nothing away.
                 "border:1px solid;border:none none",

@@ -1,0 +1,9 @@
+{
+  "contactGroups": [
+    { "resourceName": "contactGroups/myContacts", "groupType": "SYSTEM_CONTACT_GROUP", "name": "myContacts", "formattedName": "My Contacts", "memberCount": 2 },
+    { "resourceName": "contactGroups/starred", "groupType": "SYSTEM_CONTACT_GROUP", "name": "starred", "formattedName": "Starred" },
+    { "resourceName": "contactGroups/1a2b3c", "etag": "bWFkZS11cA==", "metadata": { "updateTime": "2026-12-01T09:00:00Z" }, "groupType": "USER_CONTACT_GROUP", "name": "Rowing", "formattedName": "Rowing", "memberCount": 1 }
+  ],
+  "totalItems": 3,
+  "nextSyncToken": "made-up"
+}

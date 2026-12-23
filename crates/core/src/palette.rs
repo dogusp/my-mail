@@ -330,7 +330,7 @@ impl Palette {
     /// What the chip before the field says: how many messages are selected, when several are.
     #[must_use]
     pub fn chip(&self) -> String {
-        match self.situation.selection.messages {
+        match commands::selected(&self.situation.selection) {
             0 | 1 => String::new(),
             messages => format!("{messages} messages"),
         }
@@ -365,7 +365,7 @@ impl Palette {
     /// Nothing typed yet: what was used last, then what the situation is for.
     fn start(&self) -> Vec<Hit> {
         use CommandId as C;
-        let messages = self.situation.selection.messages;
+        let messages = commands::selected(&self.situation.selection);
         let mut recent: Vec<Hit> = self
             .recents
             .0
@@ -459,7 +459,7 @@ impl Palette {
     /// Everything there is.
     fn candidates(&self) -> Vec<Candidate> {
         let now = &self.situation;
-        let about = match now.selection.messages {
+        let about = match commands::selected(&now.selection) {
             0 => String::new(),
             1 => "This message".to_owned(),
             messages => format!("{messages} messages"),
@@ -715,7 +715,7 @@ fn best(text: &str, typed: &[char]) -> Option<(u32, Range<usize>)> {
 
 #[cfg(test)]
 mod tests {
-    use my_mail_model::FolderName;
+    use my_mail_model::{DraftId, FolderName};
     use proptest::prelude::*;
 
     use super::*;
@@ -960,6 +960,24 @@ mod tests {
             Some("For 12 messages")
         );
         assert_eq!(palette(1).chip(), "");
+        // A draft that only this computer has: what can be done to it, and no folder to move it to.
+        let mut here = selected(0);
+        here.selection.drafts_here = vec![DraftId::from_raw(4).unwrap()];
+        let here = Palette::new(here, places(), Recents::default(), all());
+        let hits = here.search("", 9);
+        assert_eq!(names(&hits), ["Delete"]);
+        assert_eq!(hits[0].heading.as_deref(), Some("For this message"));
+        let hits = here.search("archive", 9);
+        let archive = hits.iter().find(|hit| hit.name == "Archive");
+        assert_eq!(
+            archive.and_then(|hit| hit.unavailable.clone()),
+            Some(Unavailable::OnlyHere)
+        );
+        assert!(
+            here.search("move", 99)
+                .iter()
+                .all(|hit| !matches!(hit.target, Target::MoveToFolder(_)))
+        );
         assert_eq!(
             palette(0).search("", 9)[0].heading.as_deref(),
             Some("For Inbox")

@@ -27,6 +27,8 @@ Item {
     required property string subject
     required property string preview
     required property bool draft
+    // "On this computer" for a draft that the server does not have yet.
+    required property string hereText
     required property int conversationCount
     required property bool expanded
     required property bool importance
@@ -329,8 +331,8 @@ Item {
                 visible: !row.child
                 anchors.left: parent.left
                 anchors.leftMargin: draftLabel.visible ? draftLabel.width + Theme.space6 : 0
-                anchors.right: row.quickShown ? quick.left : marks.left
-                anchors.rightMargin: row.quickShown || marks.width > 0 ? Theme.space6 : 0
+                anchors.right: row.quickShown ? quick.left : hereWords.visible ? hereWords.left : marks.left
+                anchors.rightMargin: row.quickShown || hereWords.visible || marks.width > 0 ? Theme.space6 : 0
                 y: Theme.textBaseLine + (Theme.messageRowLines > 2 ? Theme.rowLineGap : 0)
                 height: Theme.textMdLine
                 verticalAlignment: Text.AlignVCenter
@@ -341,6 +343,26 @@ Item {
                 font.pixelSize: Theme.textMd
                 font.weight: row.lineWeight
                 color: Theme.text
+                elide: Text.ElideRight
+            }
+
+            // Where a draft is until the server has it; the message inside a conversation has one line.
+            Text {
+                id: hereWords
+
+                objectName: "rowHere"
+                visible: text.length > 0 && !row.quickShown
+                anchors.right: row.child ? parent.right : marks.left
+                anchors.rightMargin: !row.child && marks.width > 0 ? Theme.space6 : 0
+                width: Math.min(implicitWidth, parent.width / 2)
+                y: subject.y
+                height: subject.height
+                verticalAlignment: Text.AlignVCenter
+                text: row.hereText
+                textFormat: Text.PlainText
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.textSm
+                color: row.secondary
                 elide: Text.ElideRight
             }
 
@@ -431,7 +453,8 @@ Item {
                 anchors.left: parent.left
                 anchors.leftMargin: categoryMark.visible ? categoryMark.x + categoryMark.width + Theme.space8
                                                      : categoryMark.x
-                anchors.right: parent.right
+                anchors.right: row.child && hereWords.visible ? hereWords.left : parent.right
+                anchors.rightMargin: row.child && hereWords.visible ? Theme.space6 : 0
                 y: row.child ? subject.y : subject.y + subject.height + Theme.rowLineGap
                 height: Theme.textMdLine
                 verticalAlignment: Text.AlignVCenter

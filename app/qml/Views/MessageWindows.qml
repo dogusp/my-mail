@@ -17,7 +17,6 @@ Instantiator {
     property var partsOf: null
     required property Component htmlView
 
-    signal proposeRequested(string windowId, int row)
     signal signaturesRequested()
 
     // The window in front, empty while that is another one.
@@ -53,7 +52,6 @@ Instantiator {
         onSignaturesRequested: windows.signaturesRequested()
         onCloseRequested: windows.messageWindows.close(windowId)
         onResized: (width, height) => windows.messageWindows.keepSize(width, height)
-        onProposeRequested: (row) => windows.proposeRequested(windowId, row)
         // The core has let it go; what is still shown must not ask it again.
         Component.onDestruction: {
             released = true

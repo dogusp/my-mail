@@ -57,6 +57,7 @@ async fn writing_child() {
         unanswered: true,
         uploads_pending: false,
         queued_at: Timestamp::from_unix_millis(7),
+        agreed: store.draft(id).await.unwrap().unwrap().as_it_is(),
     };
     assert!(store.write_outbox(id, row).await.unwrap());
     // A copy no draft has yet.

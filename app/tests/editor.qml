@@ -264,6 +264,52 @@ Window {
         equal("shown short", Editor.shownLink("https://example.com/plan"), "example.com/plan")
     }
 
+    // Qt lays such a word out in the square of its length, at every key: 400 KB took seconds each time.
+    function endless() {
+        const word = "x".repeat(400000)
+        const times = []
+        let started = Date.now()
+        const lap = (what) => {
+            const now = Date.now()
+            times.push(what + " " + (now - started))
+            check("a word without an end keeps nobody waiting: " + times.join(", "), now - started < 1500)
+            started = Date.now()
+        }
+        load("<p>" + word + "</p>")
+        lap("loaded")
+        area.cursorPosition = 200000
+        lap("moved")
+        type("Y")
+        lap("typed")
+        area.selectAll()
+        area.copySelection()
+        lap("copied")
+        area.pasteFrom(false, false)
+        lap("pasted")
+        const html = area.html()
+        lap("read")
+        area.selectAll()
+        area.pasteFrom(false, true)
+        lap("pasted as text")
+        const text = area.html()
+        console.log("milliseconds: " + times.join(", "))
+        // What another program gets. (A text of Qt's own takes its time with it.)
+        plain.clear()
+        plain.visible = false
+        plain.paste()
+        for (const [name, given] of [["copied", plain.text], ["pasted", html], ["pasted as text", text]]) {
+            check(name + " whole", given.includes("Y") && given.replace(/<[^>]*>/g, "").split("x").length > 400000)
+            check(name + " without a sign of ours", !given.includes("\u2060") && !given.includes("\u200b"))
+        }
+        check("the text has them", words().includes("\u2060\u200b"))
+        // The signs of a text's own stay.
+        load("<p>a\u2060\u200bb</p>")
+        check("its own stay", area.html().includes("a\u2060\u200bb"))
+        plain.visible = true
+        plain.clear()
+        load("")
+    }
+
     function nothing() {
         // No text, no crash.
         equal("no text", Array.from(Editor.states(null, 0, 1)), [])
@@ -353,6 +399,7 @@ Window {
         links()
         pictures()
         clipboard()
+        endless()
         nothing()
         const before = edits
         load("<p>new</p>")

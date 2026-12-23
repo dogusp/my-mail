@@ -156,3 +156,10 @@ pub(crate) fn query(request: &Request) -> Vec<(String, String)> {
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect()
 }
+
+/// What `work` comes to, which must not take for ever: a circle of links that is not noticed has no end.
+pub(crate) async fn in_time<F: Future>(work: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(30), work)
+        .await
+        .expect("it never ends")
+}

@@ -1,0 +1,49 @@
+Return-Path: <>
+From: MAILER-DAEMON@mx.example.com (Mail Delivery System)
+Subject: Undelivered Mail Returned to Sender
+To: mara@example.com
+Auto-Submitted: auto-replied
+Date: Wed,  2 Dec 2026 07:00:00 +0000 (UTC)
+Message-Id: <20261202070000.ABC@mx.example.com>
+MIME-Version: 1.0
+Content-Type: multipart/report; report-type=delivery-status;
+	boundary="ABC.1/mx.example.com"
+
+This is a MIME-encapsulated message.
+
+--ABC.1/mx.example.com
+Content-Description: Notification
+Content-Type: text/plain; charset=us-ascii
+
+I'm sorry to have to inform you that your message could not be delivered.
+
+--ABC.1/mx.example.com
+Content-Description: Delivery report
+Content-Type: message/delivery-status
+
+Reporting-MTA: dns; mx.example.com
+
+Final-Recipient: rfc822; nobody@example.net
+Action: failed
+Status: 5.1.1
+
+--ABC.1/mx.example.com
+Content-Description: Undelivered Message
+Content-Type: message/rfc822
+
+From: Mara <mara@example.com>
+To: nobody@example.net
+Subject: Hello?
+Date: Wed, 2 Dec 2026 06:59:59 +0000
+Content-Type: multipart/alternative; boundary=in
+
+--in
+
+Are you there?
+--in
+Content-Type: text/html
+
+<p>Are you there?
+--in--
+
+--ABC.1/mx.example.com--

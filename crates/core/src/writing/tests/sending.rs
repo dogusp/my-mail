@@ -166,7 +166,7 @@ async fn offline_a_message_waits_and_can_be_taken_back() {
 }
 
 /// A message whose sending got no answer, and that was not found among the sent ones.
-async fn unsure(bench: &mut Bench) -> DraftId {
+pub(super) async fn unsure(bench: &mut Bench) -> DraftId {
     let compose = bench.written("did it go?").await;
     bench.saved(compose).await;
     bench.graph.fail("/send", Fault::NotDone);
@@ -394,7 +394,7 @@ async fn a_file_that_cannot_be_uploaded_holds_the_message_and_can_be_left_out() 
         bench.graph.sent().is_empty(),
         "never without the file by itself"
     );
-    bench.send(WritingCommand::SendWithoutFiles { draft });
+    bench.send(WritingCommand::SendWithoutFiles { draft, files });
     bench
         .notice(|notice| *notice == Notice::Sent { draft })
         .await;

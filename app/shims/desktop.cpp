@@ -1,10 +1,15 @@
 #include "desktop.h"
 
+#include <QtCore/QBuffer>
 #include <QtCore/QByteArray>
 #include <QtCore/QLocale>
 #include <QtCore/QObject>
+#include <QtGui/QAccessible>
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QIcon>
+#include <QtGui/QImageReader>
+#include <QtGui/QPixmap>
 #include <QtGui/QWindow>
 
 namespace mymail {
@@ -55,6 +60,26 @@ void followActiveWindow(rust::Fn<void(bool)> changed)
     tell(QGuiApplication::focusWindow());
 }
 
+bool screenReaderActive()
+{
+    return QAccessible::isActive();
+}
+
+void followScreenReader(rust::Fn<void(bool)> changed)
+{
+    class Observer final : public QAccessible::ActivationObserver {
+    public:
+        explicit Observer(rust::Fn<void(bool)> told) : m_told(told) {}
+        void accessibilityActiveChanged(bool active) override { m_told(active); }
+
+    private:
+        rust::Fn<void(bool)> m_told;
+    };
+    // Qt keeps the pointer for as long as it runs.
+    static Observer observer(changed);
+    QAccessible::installActivationObserver(&observer);
+}
+
 std::uint64_t raiseMainWindow(const QString& token, bool activate)
 {
     QWindow* window = mainWindow();
@@ -90,6 +115,24 @@ QString systemDateFormat()
 QString systemTimeFormat()
 {
     return QLocale::system().timeFormat(QLocale::ShortFormat);
+}
+
+bool setWindowIcon(rust::Slice<const std::uint8_t> svg)
+{
+    QByteArray data(reinterpret_cast<const char*>(svg.data()), static_cast<qsizetype>(svg.size()));
+    QIcon icon;
+    // What title bars, taskbars and window switchers ask for, up to twice their size.
+    for (const int size : {16, 22, 24, 32, 48, 64, 128, 256}) {
+        QBuffer buffer(&data);
+        QImageReader reader(&buffer, "svg");
+        reader.setScaledSize(QSize(size, size));
+        const QImage image = reader.read();
+        if (image.isNull())
+            return false;
+        icon.addPixmap(QPixmap::fromImage(image));
+    }
+    QGuiApplication::setWindowIcon(icon);
+    return true;
 }
 
 QString qtVersion()

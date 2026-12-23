@@ -239,6 +239,17 @@ TestCase {
         verify(item(h, "remove").visualFocus, "Down stays at the end")
     }
 
+    function test_a_key_while_it_fades_in_moves_from_the_first() {
+        const h = make()
+        findChild(h, "opener").forceActiveFocus(Qt.TabFocusReason)
+        h.menu.openFromKeyboard()
+        verify(!h.menu.opened)
+        keyClick(Qt.Key_Down)
+        verify(item(h, "keys").activeFocus)
+        tryVerify(() => h.menu.opened)
+        verify(item(h, "keys").visualFocus, "opening does not go back to the first")
+    }
+
     function test_escape_closes() {
         const h = make()
         h.menu.openFromKeyboard()

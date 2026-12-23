@@ -10,7 +10,7 @@ use reqwest::header::HeaderValue;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::client::{GraphClient, Request, unexpected};
+use crate::client::{Call, GraphClient, Request, unexpected};
 use crate::error::GraphError;
 use crate::tokens::AccessTokens;
 
@@ -52,6 +52,41 @@ impl<T: AccessTokens> GraphClient<T> {
                 .transpose()?;
         }
         Ok(items)
+    }
+}
+
+impl<T: AccessTokens> GraphClient<T> {
+    /// The first `most` items of a list, and whether there are more. An empty page with a link to another says
+    /// nothing yet ("even if the current response contains an empty result"), so it is read on until there are
+    /// enough or the list is over. `ask` makes the request for each page.
+    pub(crate) async fn first_items(
+        &self,
+        url: Url,
+        most: usize,
+        ask: impl Fn(Url) -> Call,
+    ) -> Result<(Vec<Value>, bool), GraphError> {
+        let mut next = Some(url);
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        while let Some(url) = next {
+            if seen.len() == MAX_PAGES || !seen.insert(url.as_str().to_owned()) {
+                return Err(GraphError::EndlessRound);
+            }
+            let body = self.call(&ask(url)).await?;
+            let mut page =
+                parse_list(&body.bytes).map_err(|problem| unexpected(body.status, problem))?;
+            items.append(&mut page.items);
+            next = page
+                .next
+                .map(|link| self.checked_answer_link(link))
+                .transpose()?;
+            if items.len() >= most {
+                let is_cut = next.is_some() || items.len() > most;
+                items.truncate(most);
+                return Ok((items, is_cut));
+            }
+        }
+        Ok((items, false))
     }
 }
 

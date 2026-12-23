@@ -31,6 +31,14 @@ pub mod ffi {
         #[cxx_name = "followActiveWindow"]
         fn follow_active_window(changed: fn(bool));
 
+        /// Whether a screen reader asks for what is on the screen.
+        #[cxx_name = "screenReaderActive"]
+        fn screen_reader_active() -> bool;
+
+        /// Calls `changed` whenever one begins to, or none does any more. To be called once.
+        #[cxx_name = "followScreenReader"]
+        fn follow_screen_reader(changed: fn(bool));
+
         /// Brings the main window up; its X11 id, 0 on other window systems.
         #[cxx_name = "raiseMainWindow"]
         fn raise_main_window(token: &QString, activate: bool) -> u64;
@@ -43,6 +51,10 @@ pub mod ffi {
         #[cxx_name = "systemTimeFormat"]
         fn system_time_format() -> QString;
 
+        /// Makes the drawing the picture of every window; false when it cannot be drawn.
+        #[cxx_name = "setWindowIcon"]
+        fn set_window_icon(svg: &[u8]) -> bool;
+
         /// Qt's version, as it runs.
         #[cxx_name = "qtVersion"]
         fn qt_version() -> QString;
@@ -54,6 +66,18 @@ pub mod ffi {
         /// Gives the next window the desktop's permission to come to the front.
         #[cxx_name = "allowNewWindow"]
         fn allow_new_window(token: &QString);
+    }
+}
+
+/// The icon of the package, for the desktops that do not find it by our name: one that is not installed there, or
+/// that asks the window for its picture (X11).
+const WINDOW_ICON: &[u8] =
+    include_bytes!("../../../packaging/flatpak/io.github.dogusp.my-mail.svg");
+
+/// Gives every window our icon.
+pub(crate) fn set_window_icon() {
+    if !ffi::set_window_icon(WINDOW_ICON) {
+        tracing::warn!("the window icon could not be drawn");
     }
 }
 

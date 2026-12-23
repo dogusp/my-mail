@@ -1,0 +1,332 @@
+//! What an attacker sends: it is refused, cut or understood, always soon, and never with a panic.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "the helpers of tests")]
+
+mod common;
+
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use common::{berlin, series, window};
+use my_mail_ical::{
+    Address, Calendar, Contact, Ignored, Message, Parties, ReadError, Rule, Verdict, Window,
+};
+
+/// A test build is some ten times slower than a real one, and other work runs beside it.
+const SOON: Duration = Duration::from_secs(10);
+
+fn soon<T>(what: &str, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    assert!(start.elapsed() < SOON, "{what}: {:?}", start.elapsed());
+    result
+}
+
+#[test]
+fn too_much_is_refused() {
+    let deep = "BEGIN:VCALENDAR\n".repeat(100_000);
+    assert_eq!(
+        soon("deep", || Calendar::read(deep.as_bytes())),
+        Err(ReadError::TooDeep)
+    );
+    let large = vec![b'a'; 64 * 1024 * 1024 + 1];
+    assert_eq!(
+        soon("large", || Calendar::read(&large)),
+        Err(ReadError::TooLarge)
+    );
+    let mut many = String::from("BEGIN:VCALENDAR\n");
+    many.push_str(&"A:\n".repeat(3_000_001));
+    assert_eq!(
+        soon("pieces", || Calendar::read(many.as_bytes())),
+        Err(ReadError::TooManyPieces)
+    );
+    let parameters = format!("BEGIN:VCALENDAR\nX{}:1\n", ";A=1".repeat(3_000_001));
+    assert_eq!(
+        soon("parameters", || Calendar::read(parameters.as_bytes())),
+        Err(ReadError::TooManyPieces)
+    );
+}
+
+#[test]
+fn long_lines_and_open_quotes() {
+    let around = |line: String| {
+        format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\n{line}\nEND:VEVENT\nEND:VCALENDAR")
+    };
+    for line in [
+        format!(
+            "ATTENDEE;CN={}:mailto:a@example.com",
+            "\"".repeat(1_000_001)
+        ),
+        format!("ATTENDEE;CN=\"{}", "a:\"b;".repeat(300_000)),
+        format!("SUMMARY:{}", "\\".repeat(2_000_001)),
+        format!("SUMMARY:{}", "x\n ".repeat(1_000_000)),
+        format!("SUMMARY:{}", "\n".repeat(3_000_000)),
+        format!("CATEGORIES:{}", "a,".repeat(500_000)),
+        format!("DESCRIPTION:{}", "https://zoom.us/j/1 ".repeat(200_000)),
+        format!("DESCRIPTION:{}", "https:".repeat(500_000)),
+        format!("DESCRIPTION:{}", "<https://".repeat(500_000)),
+        format!(
+            "X-ALT-DESC;FMTTYPE=text/html:{}",
+            "<a href=\"https://zoom.us/j/1?a=".repeat(100_000)
+        ),
+        format!("RRULE:FREQ=DAILY;BYHOUR={}", "1,".repeat(1_000_000)),
+        format!("RDATE:{}", "20261201T000000Z,".repeat(200_000)),
+        format!("DURATION:P{}D", "9".repeat(1_000_000)),
+        "ATTENDEE:mailto:a@example.com\n".repeat(100_000),
+        "BEGIN:VALARM\nTRIGGER:-PT5M\nEND:VALARM\n".repeat(100_000),
+    ] {
+        let what: String = line.chars().take(40).collect();
+        soon(&what, || {
+            let mut calendar = Calendar::read(around(line).as_bytes()).unwrap();
+            let one = &mut calendar.series[0];
+            let _ = one.expand(&window("2026-12-01", "2027-01-01"));
+            let event = one.master_mut().unwrap();
+            let _ = (
+                event.meeting_links(),
+                event.alarms(),
+                event.summary(),
+                event.categories(),
+                event.end(),
+            );
+            let people = event.attendees();
+            event.set_attendees(&people);
+            event.set_reminders(&[]);
+            calendar.to_text()
+        });
+    }
+}
+
+#[test]
+fn rules_that_never_meet_or_never_end() {
+    for rule in [
+        "FREQ=SECONDLY",
+        "FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30",
+        "FREQ=SECONDLY;INTERVAL=4294967295",
+        "FREQ=MINUTELY;BYSECOND=59;BYHOUR=3;BYMONTH=2;BYMONTHDAY=31",
+        "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
+        "FREQ=YEARLY;INTERVAL=4294967295",
+        "FREQ=YEARLY;COUNT=4294967295",
+        "FREQ=HOURLY;INTERVAL=2;BYHOUR=1",
+        "FREQ=MONTHLY;BYSETPOS=366;BYDAY=MO",
+        "FREQ=WEEKLY;INTERVAL=4294967295;WKST=SU",
+        "FREQ=DAILY;UNTIL=99991231T235959Z",
+        "FREQ=DAILY;UNTIL=00010101T000000Z",
+    ] {
+        for start in [
+            "20261201T100000Z",
+            "00010101T000000",
+            "99991231T235959",
+            "19000101",
+        ] {
+            let series = series(&format!("DTSTART:{start}\nRRULE:{rule}"));
+            soon(rule, || {
+                let expansion = series.expand(&window("2026-12-01", "2027-02-01"));
+                assert!(expansion.instances.len() <= 1000);
+                let _ = series.bounds(&berlin());
+            });
+        }
+    }
+    let all: Vec<String> = (0..60).map(|number| number.to_string()).collect();
+    let (hours, all) = (all[..24].join(","), all.join(","));
+    let full = format!(
+        "FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR={hours};BYMINUTE={all};BYSECOND={all};BYSETPOS=-1,1,366"
+    );
+    let series = series(&format!("DTSTART:20261201T100000Z\nRRULE:{full}"));
+    soon("every second by position", || {
+        series.expand(&window("2026-12-01", "2036-12-01"))
+    });
+}
+
+#[test]
+fn many_rules_and_many_changes_in_one_event() {
+    let mut lines = String::from("DTSTART:20200101T100000Z\n");
+    lines.push_str(&"RRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=30\n".repeat(20_000));
+    soon("rules", || {
+        series(&lines).expand(&window("2026-12-01", "2027-01-01"))
+    });
+
+    let mut text = String::from(
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nDTSTART:20200101T100000Z\nRRULE:FREQ=HOURLY\nEND:VEVENT\n",
+    );
+    for number in 0..30_000 {
+        let at = format!(
+            "2026{:02}{:02}T{:02}0000Z",
+            number / 672 % 12 + 1,
+            number / 24 % 28 + 1,
+            number % 24
+        );
+        let _ = write!(
+            text,
+            "BEGIN:VEVENT\nUID:1\nRECURRENCE-ID;RANGE=THISANDFUTURE:{at}\nDTSTART:{at}\nEND:VEVENT\n"
+        );
+    }
+    text.push_str("END:VCALENDAR");
+    soon("changes", || {
+        let calendar = Calendar::read(text.as_bytes()).unwrap();
+        calendar.series[0].expand(&window("2026-12-01", "2027-01-01"))
+    });
+}
+
+#[test]
+fn zones_that_change_all_the_time() {
+    let mut text = String::from("BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Mad\n");
+    for number in 0..2_000 {
+        let _ = write!(
+            text,
+            "BEGIN:STANDARD\nDTSTART:18000101T0000{:02}\nTZOFFSETFROM:+{:02}00\nTZOFFSETTO:-{:02}00\nRRULE:FREQ=SECONDLY\nEND:STANDARD\n",
+            number % 60,
+            number % 24,
+            number % 24
+        );
+    }
+    text.push_str("END:VTIMEZONE\nBEGIN:VEVENT\nUID:1\nDTSTART;TZID=Mad:20261215T100000\nRRULE:FREQ=DAILY\nEND:VEVENT\nEND:VCALENDAR");
+    soon("zone", || {
+        let calendar = Calendar::read(text.as_bytes()).unwrap();
+        let _ = calendar.series[0].expand(&window("2026-12-01", "2027-01-01"));
+        calendar.to_text()
+    });
+    let many: String = (0..50_000).fold(String::from("BEGIN:VCALENDAR\n"), |mut text, number| {
+        let _ = write!(text, "BEGIN:VTIMEZONE\nTZID:Z{number}\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\nUID:{number}\nDTSTART;TZID=Z{number}:20261215T100000\nEND:VEVENT\n");
+        text
+    }) + "END:VCALENDAR";
+    soon("many zones", || {
+        let calendar = Calendar::read(many.as_bytes()).unwrap();
+        calendar.to_text()
+    });
+}
+
+#[test]
+fn text_from_outside_cannot_add_lines() {
+    let evil = "a\r\nBEGIN:VALARM\rX\n:;,\\\"\u{0}\u{7f}\u{85}\u{2028}^n^'";
+    let mut series = series("DTSTART:20261201T100000Z");
+    let event = series.master_mut().unwrap();
+    event.set_summary(evil);
+    event.set_categories(&[evil, "b"]);
+    let mut person =
+        my_mail_ical::Attendee::new(my_mail_ical::Address::mailbox("a@example.com\r\nX:1"), evil);
+    person.comment = evil.to_owned();
+    event.set_attendees(&[person]);
+    let text = series.to_calendar().to_text();
+    assert_eq!(text.matches("\r\nBEGIN:").count(), 1);
+    assert!(!text.contains("\r\nX"));
+    assert!(
+        !text
+            .replace("\r\n", "")
+            .contains(|letter: char| letter.is_ascii_control())
+    );
+
+    let mut card = Contact::new("a\r\nX:1", my_mail_ical::CardVersion::V4);
+    card.set_emails(&[my_mail_ical::Email {
+        address: evil.to_owned(),
+        label: my_mail_ical::Label::Custom(evil.to_owned()),
+        is_preferred: true,
+    }]);
+    card.set_pages(&[my_mail_ical::Page {
+        address: evil.to_owned(),
+        label: my_mail_ical::Label::Home,
+    }]);
+    let text = card.to_text();
+    assert!(!text.contains("\r\nBEGIN:"));
+    assert!(!text.contains("\r\nX:1"));
+}
+
+#[test]
+fn cards_with_thousands_of_everything() {
+    let mut text = String::from("BEGIN:VCARD\nVERSION:3.0\n");
+    for number in 0..100_000 {
+        let _ = write!(
+            text,
+            "item{number}.EMAIL:{number}@example.com\nitem{number}.X-ABLabel:{number}\nMEMBER:{number}\n"
+        );
+    }
+    text.push_str("END:VCARD");
+    soon("card", || {
+        let mut card = Contact::read_all(text.as_bytes()).unwrap().remove(0);
+        let mut emails = card.emails();
+        assert_eq!(emails.len(), 200, "the rest stays in the card");
+        emails.reverse();
+        emails[0].address = "new@example.com".to_owned();
+        card.set_emails(&emails);
+        assert_eq!(card.emails(), emails);
+        let mut members = card.members();
+        members.reverse();
+        card.set_members(&members);
+        card.to_text()
+    });
+}
+
+#[test]
+fn nothing_at_the_ends_of_time_breaks() {
+    let zone = berlin();
+    for start in ["00010101T000000", "99991231T235959", "00010101", "99991231"] {
+        for more in [
+            "",
+            "DURATION:P9999999W",
+            "DURATION:-P9999999W",
+            "DTEND:99991231T235959Z",
+            "RRULE:FREQ=DAILY;COUNT=5",
+        ] {
+            let mut series = series(&format!("DTSTART:{start}\n{more}"));
+            let everything = Window {
+                from: jiff::Timestamp::MIN,
+                until: jiff::Timestamp::MAX,
+                zone: zone.clone(),
+                most: 10,
+            };
+            let expansion = series.expand(&everything);
+            for one in &expansion.instances {
+                let _ = one.time.moments(&zone);
+                let _ = series.split_at(one.id, "two", jiff::Timestamp::MAX, &zone);
+                let _ = series.change(one.id, &zone);
+            }
+            let end = my_mail_ical::CalendarTime::parse("99991231T235959Z", None).unwrap();
+            series.move_to(&end, &end, &zone);
+            let _ = series.to_calendar().to_text();
+        }
+    }
+    assert!(Rule::parse(&"X=1;".repeat(1_000_000)).is_err());
+}
+
+#[test]
+fn a_message_about_thousands_of_occurrences() {
+    let message = |method: &str, summary: &str| {
+        let mut text = format!("BEGIN:VCALENDAR\nMETHOD:{method}\n");
+        for number in 0..20_000 {
+            let _ = write!(
+                text,
+                "BEGIN:VEVENT\nUID:1\nSEQUENCE:2\nDTSTAMP:20261201T000000Z\nORGANIZER:mailto:mara@example.com\nATTENDEE:mailto:jonas@example.com\n\
+                 RECURRENCE-ID:20{:02}{:02}{:02}T{:02}0000Z\nDTSTART:20261215T100000Z\nSUMMARY:{summary}\nEND:VEVENT\n",
+                20 + number / 8064,
+                number / 672 % 12 + 1,
+                number / 24 % 28 + 1,
+                number % 24
+            );
+        }
+        text.push_str("END:VCALENDAR");
+        Message::read(text.as_bytes()).unwrap().unwrap()
+    };
+    let request = message("REQUEST", "a");
+    let held = request.calendar.series[0].clone();
+    let (mara, jonas) = (
+        Address::mailbox("mara@example.com"),
+        [Address::mailbox("jonas@example.com")],
+    );
+    let parties = Parties {
+        me: &jonas,
+        from: &mara,
+        zone: &berlin(),
+    };
+    for method in ["REQUEST", "CANCEL", "REPLY", "ADD"] {
+        let message = message(method, "b");
+        let verdicts = soon(method, || {
+            message
+                .judge(parties, |_| Some(held.clone()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(verdicts.len(), 1);
+        assert!(matches!(
+            verdicts[0],
+            Verdict::Ignore(Ignored::Known | Ignored::TooMany)
+        ));
+    }
+}

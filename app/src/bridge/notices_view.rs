@@ -181,6 +181,13 @@ impl NoticesView {
             RepliesEvent::UndoFailed { .. } => vec![error(
                 "Couldn't turn the automatic replies on again. They are still off.",
             )],
+            // What became of it is told when it is known.
+            RepliesEvent::Unsure { off: true, .. } => {
+                vec![error("my-mail isn't sure the automatic replies are off.")]
+            }
+            RepliesEvent::Unsure { off: false, .. } => vec![error(
+                "my-mail isn't sure the automatic replies are on again.",
+            )],
             _ => return None,
         })
     }
@@ -419,6 +426,17 @@ mod tests {
             (
                 RepliesEvent::UndoFailed { account, problem },
                 "Couldn't turn the automatic replies on again. They are still off.",
+            ),
+            (
+                RepliesEvent::Unsure { account, off: true },
+                "my-mail isn't sure the automatic replies are off.",
+            ),
+            (
+                RepliesEvent::Unsure {
+                    account,
+                    off: false,
+                },
+                "my-mail isn't sure the automatic replies are on again.",
             ),
         ] {
             let effects = view.apply(&Event::Replies(event));

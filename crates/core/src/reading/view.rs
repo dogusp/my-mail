@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use my_mail_graph::TimeSpan;
 use my_mail_model::{
     AccountId, ClaimedAddress, ConversationKey, Day, FolderRole, Mailbox, MessageId,
     MessageSummary, SafeFileName, ServerId, Timestamp,
@@ -186,7 +187,8 @@ pub enum ReadingCommand {
         message: MessageId,
         /// The answer.
         answer: InvitationAnswer,
-        /// Another time, from and to; not with an acceptance.
+        /// Another time, from and to; not with an acceptance, and only while
+        /// [`can_propose`](Invitation::can_propose). Where it cannot be proposed nothing is sent.
         propose: Option<(Timestamp, Timestamp)>,
         /// A few words to the organiser; may be empty.
         comment: String,
@@ -556,6 +558,8 @@ pub struct HtmlBody {
     pub parts: Arc<HashMap<String, Picture>>,
     /// What there is to say about remote pictures.
     pub pictures: RemotePictures,
+    /// There was no room for all of the pictures inside it: the others are among its files.
+    pub parts_left_out: bool,
 }
 
 impl fmt::Debug for HtmlBody {
@@ -563,6 +567,7 @@ impl fmt::Debug for HtmlBody {
         f.debug_struct("Html")
             .field("pictures", &self.pictures)
             .field("parts", &self.parts.len())
+            .field("parts_left_out", &self.parts_left_out)
             .finish_non_exhaustive()
     }
 }
@@ -748,6 +753,10 @@ pub enum ProblemReason {
     NotFound,
     /// The organisation or the mailbox does not allow it.
     NotAllowed,
+    /// The organiser takes no other time for the meeting.
+    NoProposals,
+    /// The time that was proposed is over before it could be sent.
+    ProposalPassed,
     /// The mailbox cannot be reached.
     MailboxUnavailable,
     /// The mail kept on this computer could not be read.
@@ -771,10 +780,15 @@ pub struct Invitation {
     pub location: String,
     /// Whether an answer can be given now.
     pub can_answer: bool,
-    /// Whether the organiser takes proposals of another time.
+    /// Whether another time can be proposed now: the organiser takes proposals, the meeting is a single
+    /// one with times, and the account is of work or school.
     pub can_propose: bool,
-    /// The answer given, or on its way.
+    /// The answer given, or on its way; with [`InvitationState::Proposal`] the sender's.
     pub answer: Option<InvitationAnswer>,
+    /// The time the user proposed with it, from and to.
+    pub proposed: Option<(Timestamp, Timestamp)>,
+    /// With [`InvitationState::Proposal`], the time the meeting had: `time` is the one proposed.
+    pub instead_of: Option<InvitationTime>,
     /// How the answer on its way does.
     pub progress: AnswerProgress,
     /// What the calendar has at that time.
@@ -809,6 +823,8 @@ pub enum InvitationState {
     NotInCalendar,
     /// The user's own meeting.
     Own,
+    /// Somebody's answer to the user's own meeting that proposes another time.
+    Proposal,
 }
 
 /// When a meeting is.
@@ -860,6 +876,27 @@ pub enum Availability {
     Free,
     /// This, what is certain first.
     Conflicts(Vec<BusyTime>),
+}
+
+impl Availability {
+    /// Whether the user is free from `start` to `end`, going by what the calendar has around it
+    /// ([`ReadingEvent::Calendar`]).
+    #[must_use]
+    pub fn among(busy: &[BusyTime], start: Timestamp, end: Timestamp) -> Self {
+        let Some(span) = TimeSpan::new(start, end) else {
+            return Self::Unknown;
+        };
+        let taken = |busy: &&BusyTime| {
+            TimeSpan::new(busy.start, busy.end).is_some_and(|taken| taken.overlaps(span))
+        };
+        let mut with: Vec<BusyTime> = busy.iter().filter(taken).cloned().collect();
+        with.sort_by_key(|busy| (busy.tentative, busy.start));
+        if with.is_empty() {
+            Self::Free
+        } else {
+            Self::Conflicts(with)
+        }
+    }
 }
 
 impl fmt::Debug for Availability {

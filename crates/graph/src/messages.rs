@@ -665,7 +665,7 @@ fn flag_dates(value: &Value) -> Option<(WallTime, WallTime)> {
     day("startDateTime").zip(day("dueDateTime"))
 }
 
-fn importance(value: &Value) -> Option<Importance> {
+pub(crate) fn importance(value: &Value) -> Option<Importance> {
     let value = value.as_str()?;
     if value.eq_ignore_ascii_case("low") {
         Some(Importance::Low)
@@ -689,7 +689,7 @@ pub(crate) fn inference(value: &Value) -> Option<Inference> {
     }
 }
 
-fn categories(value: &Value) -> Option<Vec<String>> {
+pub(crate) fn categories(value: &Value) -> Option<Vec<String>> {
     Some(
         value
             .as_array()?

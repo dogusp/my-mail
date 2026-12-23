@@ -152,6 +152,7 @@ impl cxx_qt::Initialize for qobject::Writing {
                     | Event::Writing(
                         WritingEvent::Signatures(_)
                             | WritingEvent::SignaturePicture { .. }
+                            | WritingEvent::SignaturePictureRefused { .. }
                             | WritingEvent::SignaturesFailed(_)
                     )
             ) {

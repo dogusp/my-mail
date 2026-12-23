@@ -1,0 +1,54 @@
+# Fuzz targets for the parsers of my-mail-gmail that read untrusted input: the answers to a batch, files
+# inside JSON, messages, the history, errors, and what a sign-in gets (cargo-fuzz, libFuzzer). Not a
+# workspace member: fuzzing needs the nightly toolchain, everything else builds on stable.
+#
+#   cargo +nightly fuzz run batch -- -max_total_time=120
+#
+# (run from crates/gmail; see the `testing` skill).
+
+[package]
+name = "my-mail-gmail-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-gmail = { path = "..", features = ["fuzzing"] }
+serde_json = "1.0.157"
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "batch"
+path = "fuzz_targets/batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "large_field"
+path = "fuzz_targets/large_field.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "answers"
+path = "fuzz_targets/answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "words"
+path = "fuzz_targets/words.rs"
+test = false
+doc = false
+bench = false

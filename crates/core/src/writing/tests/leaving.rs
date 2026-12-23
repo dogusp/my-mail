@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 use super::super::*;
 use super::support::{Bench, Fault};
+use crate::ProblemReason;
 
 impl Bench {
     /// How many changes and drafts, and how many unsent mails.
@@ -203,5 +204,154 @@ async fn a_discard_leaves_the_lists_at_once_and_undo_brings_it_back() {
     assert_eq!(bench.told_lists().await, (vec![listed], vec![]));
     assert!(bench.graph.mails()[0].is_deleted);
     assert_eq!(bench.store.message(listed).await.unwrap(), None);
+    bench.stop().await;
+}
+
+/// What the list hears of a draft it threw away.
+async fn discarded(bench: &mut Bench, draft: DraftId) -> Result<(), ProblemReason> {
+    bench.send(WritingCommand::DiscardDraft { draft });
+    bench
+        .find(|event| match event {
+            WritingEvent::DraftDiscarded { draft: told } if *told == draft => Some(Ok(())),
+            WritingEvent::DraftNotDiscarded {
+                draft: told,
+                problem,
+            } if *told == draft => Some(Err(problem.reason)),
+            _ => None,
+        })
+        .await
+}
+
+/// Without a window, whether the server has it or only this computer.
+#[tokio::test]
+async fn a_draft_is_thrown_away_from_the_list() {
+    for is_there in [true, false] {
+        let mut bench = Bench::new().await;
+        if !is_there {
+            bench.network.send_replace(Connectivity::Offline);
+        }
+        let compose = bench.written("words").await;
+        let saved = bench
+            .state(compose, |state| match state.save {
+                SaveState::Saved { .. } => is_there,
+                SaveState::Local { .. } => !is_there,
+                _ => false,
+            })
+            .await;
+        let draft = saved.draft.unwrap();
+        bench.send(WritingCommand::Close {
+            compose,
+            lose: false,
+        });
+        bench.closed(compose).await;
+        assert_eq!(discarded(&mut bench, draft).await, Ok(()));
+        // It is hidden already, and one that is hidden is not thrown away twice.
+        assert_eq!(
+            discarded(&mut bench, draft).await,
+            Err(ProblemReason::NotFound)
+        );
+        bench.send(WritingCommand::UndoDiscard {
+            draft,
+            compose: None,
+        });
+        bench
+            .until("it is back", async || {
+                !bench.store.draft(draft).await.unwrap().unwrap().dropped
+            })
+            .await;
+        assert_eq!(discarded(&mut bench, draft).await, Ok(()));
+        bench.network.send_replace(Connectivity::Online);
+        bench
+            .until("it is gone", async || {
+                bench.store.draft(draft).await.unwrap().is_none()
+            })
+            .await;
+        assert!(bench.graph.drafts().is_empty());
+        assert_eq!(bench.graph.mails().len(), usize::from(is_there));
+        assert_eq!(
+            discarded(&mut bench, draft).await,
+            Err(ProblemReason::NotFound)
+        );
+        bench.stop().await;
+    }
+}
+
+/// Its window is what is thrown away, with the last words; while it opens, it does not open any more.
+#[tokio::test]
+async fn an_open_draft_is_thrown_away_with_its_window() {
+    let mut bench = Bench::new().await;
+    let compose = bench.written("first").await;
+    let draft = bench.saved(compose).await.draft.unwrap();
+    bench.write(compose, "first and last");
+    bench.send(WritingCommand::DiscardDraft { draft });
+    assert_eq!(bench.closed(compose).await, Closed::Discarded(draft));
+    let compose = bench.next_compose();
+    bench.send(WritingCommand::UndoDiscard {
+        draft,
+        compose: Some(compose),
+    });
+    assert!(bench.content(compose).await.body.contains("last"));
+    bench.send(WritingCommand::Close {
+        compose,
+        lose: false,
+    });
+    bench.closed(compose).await;
+
+    let compose = bench.next_compose();
+    bench.send(WritingCommand::Open {
+        compose,
+        start: Start::Draft(draft),
+    });
+    assert_eq!(discarded(&mut bench, draft).await, Ok(()));
+    let closed = bench.heard.iter().any(
+        |event| matches!(event, WritingEvent::Closed { compose: one, how: Closed::Nothing } if *one == compose),
+    );
+    assert!(closed, "the opening is over: {:?}", bench.heard);
+    bench.stop().await;
+}
+
+/// It is on its way: the outbox takes it out, or says that it is too late.
+#[tokio::test]
+async fn a_message_of_the_outbox_is_no_draft_to_throw_away() {
+    let mut bench = Bench::new().await;
+    bench.network.send_replace(Connectivity::Offline);
+    let compose = bench.written("words").await;
+    let draft = bench.sends(compose).await;
+    assert_eq!(
+        discarded(&mut bench, draft).await,
+        Err(ProblemReason::NotFound)
+    );
+    assert!(!bench.store.draft(draft).await.unwrap().unwrap().dropped);
+    bench.stop().await;
+}
+
+/// A text the server refused is not offered to it for a while. Throwing the draft away does not wait for that.
+#[tokio::test]
+async fn a_refused_text_does_not_put_the_discard_off() {
+    let mut bench = Bench::new().await;
+    let compose = bench.written("words").await;
+    let draft = bench.saved(compose).await.draft.unwrap();
+    bench
+        .graph
+        .fail("PATCH", Fault::Refused(400, "ErrorInvalidRequest"));
+    bench
+        .graph
+        .slow("GET /messages", Duration::from_millis(200));
+    bench.write(compose, "words it refuses");
+    let looks = bench.graph.count("GET /messages");
+    bench
+        .until("the text is on its way", async || {
+            bench.graph.count("GET /messages") > looks
+        })
+        .await;
+    bench.send(WritingCommand::Discard { compose });
+    bench.closed(compose).await;
+    bench
+        .until("it is gone", async || {
+            bench.store.draft(draft).await.unwrap().is_none()
+        })
+        .await;
+    assert_eq!(bench.graph.count("PATCH"), 1, "it was refused");
+    assert!(bench.graph.mails()[0].is_deleted);
     bench.stop().await;
 }

@@ -1,0 +1,45 @@
+# Fuzz targets for what a mail server says (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing
+# needs the nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run session -- -max_total_time=120
+#
+# (run from crates/smtp; see the `testing` skill).
+
+[package]
+name = "my-mail-smtp-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-smtp = { path = "..", features = ["fuzzing"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "reply"
+path = "fuzz_targets/reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ehlo"
+path = "fuzz_targets/ehlo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false

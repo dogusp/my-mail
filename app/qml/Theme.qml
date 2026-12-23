@@ -41,6 +41,9 @@ QtObject {
     readonly property color accent: Session.accent
     readonly property color accentOn: Session.accentOn
     readonly property color accentHover: Session.accentHover
+    // The envelope of the app mark: halfway between its tile and its letter, whatever the accent (§2.11).
+    readonly property color appMarkEnvelope: Qt.rgba((accent.r + accentOn.r) / 2, (accent.g + accentOn.g) / 2,
+                                                     (accent.b + accentOn.b) / 2, 1)
     readonly property color link: accent
 
     // Selection, and the neutral fills that sit at the same level. A disabled primary button is
@@ -364,7 +367,6 @@ QtObject {
     readonly property int composeAttachmentMaxWidth: 300
     readonly property int dateTileWidth: 46
     readonly property int appMarkSize: 56
-    readonly property int appMarkGlyph: 30
     readonly property int bodyMaxWidth: 600
     readonly property int toolbarLabelsMinWidth: 560
     readonly property int quoteBarWidth: 2
@@ -425,6 +427,7 @@ QtObject {
     readonly property int outboxRowHeight: 78
     readonly property int outboxPadding: 28
     readonly property int signatureListWidth: 176
+    readonly property int signatureEditorLeast: scaled(240)
     readonly property int signatureBoxHeight: scaled(178)
     readonly property int signatureChoiceWidth: 176
     readonly property int signatureChoiceHeight: scaled(42)

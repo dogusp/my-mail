@@ -2,8 +2,8 @@
 //!
 //! An invitation comes from anybody, and "Join" is pressed in a hurry, without looking where it
 //! leads. So it is offered only for an address of a meeting service that is known here
-//! ([`MeetingService`]): `https`, no user name in it, no port of its own, and the service's host
-//! exactly or under its domain. Anything else is no join link; it stays an ordinary link of the
+//! ([`MeetingService`]): `https`, no user name in it, no port of its own, the service's host
+//! exactly or under its domain, and a path its meetings have. Anything else is no join link; it stays an ordinary link of the
 //! invitation's mail, which the reading pane shows with its address. The links are looked for where
 //! invitations carry them, in this order: the online meeting Exchange knows, the place, the first
 //! words of the description. The first good one counts.
@@ -66,8 +66,6 @@ pub(super) fn service(url: &Url) -> Option<MeetingService> {
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
-        // A service's front page is no meeting.
-        && url.path().len() > 1
         && url.as_str().len() <= MAX_LINK_BYTES;
     let Some(Host::Domain(host)) = url.host().filter(|_| plain) else {
         return None;
@@ -82,6 +80,85 @@ pub(super) fn service(url: &Url) -> Option<MeetingService> {
                         .is_some_and(|rest| rest.ends_with('.')))
         })
         .map(|(_, _, service)| *service)
+        .filter(|service| is_meeting(*service, url))
+}
+
+/// Whether the path is one that meetings of the service have. The services have other pages too: some send on to
+/// any address (`meet.google.com/linkredirect`), others ask for a password. Read on 2026-12-23:
+///
+/// - Teams `/l/meetup-join/{thread}/{message}`: `joinWebUrl` in
+///   <https://learn.microsoft.com/graph/api/onlinemeeting-get>.
+/// - Zoom `/j/{number}` (`join_url`) and `/s/{number}` (`start_url`):
+///   <https://developers.zoom.us/docs/api/meetings/>; `/wc/{number}/join`, and companies under a name of their
+///   own: <https://support.zoom.com> (KB0064261, KB0061540).
+/// - Meet `/abc-mnop-xyz`: `meetingUri` in
+///   <https://developers.google.com/workspace/meet/api/reference/rest/v2/spaces>.
+/// - Webex `/{site}/j.php?MTID=…` (`webLink`) and `/meet/{name}` (`personalMeetingRoomLink`):
+///   <https://developer.webex.com/meeting/docs/api/v1/meetings>. `j.php?RGID=…` is for signing up.
+///
+/// In use without a page of the service that shows them: Teams `/meet/{number}`, Zoom `/w/`, `/my/` and `/wc/join/`,
+/// Meet `/lookup/`, Webex `/join/`, `/m/` and `/webappng/`, and those of `GoTo` (its help could not be read).
+fn is_meeting(service: MeetingService, url: &Url) -> bool {
+    let mut parts: Vec<&str> = url
+        .path_segments()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    // One slash at the end changes nothing; an empty part anywhere else is no page of theirs.
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    // What a part would be to a server that decodes it: a slash or a percent sign hidden in it could make
+    // another page of it.
+    let is_id = |text: &str| {
+        let mut bytes = text.bytes();
+        !text.is_empty()
+            && std::iter::from_fn(|| {
+                let byte = bytes.next()?;
+                if byte != b'%' {
+                    return Some(byte);
+                }
+                let mut digit = || char::from(bytes.next()?).to_digit(16);
+                let both = digit().zip(digit());
+                Some(
+                    both.and_then(|(high, low)| u8::try_from(high * 16 + low).ok())
+                        .unwrap_or(b'%'),
+                )
+            })
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~:@=+".contains(&byte))
+    };
+    let is_number = |text: &str| {
+        (1..=20).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    // `abc-defg-hij`.
+    let is_code = |text: &str| {
+        text.split('-').map(str::len).eq([3, 4, 3])
+            && text
+                .bytes()
+                .all(|byte| byte == b'-' || byte.is_ascii_alphabetic())
+    };
+    if !parts.iter().all(|part| is_id(part)) {
+        return false;
+    }
+    match (service, parts.as_slice()) {
+        (MeetingService::Teams, ["l", "meetup-join", _] | ["l", "meetup-join", _, _])
+        | (MeetingService::Zoom, ["my", _])
+        | (MeetingService::GoogleMeet, ["lookup", _])
+        | (
+            MeetingService::Webex,
+            ["meet" | "join" | "m", _]
+            | ["webappng", "sites", _, "meeting", "info" | "download", _],
+        ) => true,
+        (MeetingService::Teams, ["meet", id])
+        | (MeetingService::Zoom, ["j" | "w" | "s", id] | ["wc", "join", id] | ["wc", id, "join"])
+        | (MeetingService::GoTo, ["join", id]) => is_number(id),
+        (MeetingService::GoogleMeet, [code]) => is_code(code),
+        (MeetingService::Webex, [_, "j.php"]) => url
+            .query_pairs()
+            .any(|(name, value)| name.eq_ignore_ascii_case("MTID") && !value.is_empty()),
+        // Under this one people have rooms by a name of their own, and there is nothing else.
+        (MeetingService::GoTo, [id]) => is_number(id) || url.host_str() == Some("gotomeet.me"),
+        _ => false,
+    }
 }
 
 /// The join link written as `text`, checked again: it has been in the database.
@@ -149,9 +226,40 @@ mod tests {
     fn known_services_can_be_joined() {
         for (link, expected) in [
             (
-                "https://teams.microsoft.com/l/meetup-join/19%3ameeting",
+                "https://teams.microsoft.com/l/meetup-join/19%3ameeting_FAKE%40thread.v2/0?context=%7b%7d",
                 MeetingService::Teams,
             ),
+            (
+                "https://teams.microsoft.com/l/meetup-join/19:meeting_FAKE@thread.v2/0",
+                MeetingService::Teams,
+            ),
+            (
+                "https://teams.microsoft.com/meet/123?p=x",
+                MeetingService::Teams,
+            ),
+            ("https://zoom.us/j/1/", MeetingService::Zoom),
+            ("https://example.zoom.us/my/ann.lee", MeetingService::Zoom),
+            ("https://example.zoom.us/s/1", MeetingService::Zoom),
+            ("https://zoom.us/w/1", MeetingService::Zoom),
+            ("https://zoom.us/wc/join/1", MeetingService::Zoom),
+            ("https://app.zoom.us/wc/1/join", MeetingService::Zoom),
+            (
+                "https://meet.google.com/lookup/abc",
+                MeetingService::GoogleMeet,
+            ),
+            (
+                "https://example.webex.com/example/j.php?MTID=m1",
+                MeetingService::Webex,
+            ),
+            (
+                "https://example.webex.com/webappng/sites/example/meeting/info/1",
+                MeetingService::Webex,
+            ),
+            (
+                "https://global.gotomeeting.com/join/1",
+                MeetingService::GoTo,
+            ),
+            ("https://gotomeet.me/ann", MeetingService::GoTo),
             ("https://teams.live.com/meet/123", MeetingService::Teams),
             ("https://zoom.us/j/1", MeetingService::Zoom),
             ("https://us02web.zoom.us/j/1?pwd=x", MeetingService::Zoom),
@@ -179,6 +287,45 @@ mod tests {
             "http://zoom.us/j/1",
             "https://zoom.us",
             "https://zoom.us/",
+            // Pages of the services that are no meetings; some send on to anywhere.
+            "https://meet.google.com/linkredirect?dest=https://evil.example/",
+            "https://meet.google.com/linkredirect/abc-defg-hij",
+            "https://meet.google.com/abc-defg-hij/linkredirect",
+            "https://meet.google.com/abcd-efg-hij",
+            "https://meet.google.com/ab1-defg-hij",
+            "https://meet.google.com/lookup/",
+            "https://teams.microsoft.com/l/1",
+            "https://teams.microsoft.com/l/meetup-join/",
+            "https://teams.microsoft.com/l/meetup-join/a/b/c",
+            "https://teams.microsoft.com/l/message/19:x@thread.v2/1",
+            "https://teams.microsoft.com/meet/abc",
+            "https://zoom.us/signin",
+            "https://zoom.us/j/",
+            "https://zoom.us/j/abc",
+            "https://zoom.us/j/123456789012345678901",
+            "https://zoom.us/rec/share/abc",
+            "https://zoom.us/webinar/register/WN_1",
+            "https://example.webex.com/example/j.php?RGID=r1",
+            "https://example.webex.com/example/j.php?MTID=",
+            "https://example.webex.com/webappng/sites/example/meeting/surveyPage/1",
+            "https://signin.webex.com/join",
+            "https://meet.goto.com/ann",
+            "https://gotomeet.me/",
+            // Written so that a server could read another page out of it.
+            "https://zoom.us//j/1",
+            "https://zoom.us/j//1",
+            "https://zoom.us/j/1/../../signin",
+            "https://zoom.us/j/1%2f..%2f..%2fsignin",
+            "https://zoom.us/my/a%2Fb",
+            "https://zoom.us/my/a%5Cb",
+            "https://zoom.us/my/a%252Fb",
+            "https://zoom.us/my/a%zz",
+            "https://zoom.us/my/a%2",
+            "https://zoom.us/my/a%00",
+            "https://zoom.us/my/%C3%A4",
+            "https://zoom.us./j/1",
+            "https://zoom.us%2eexample.com/j/1",
+            "https://\u{442}eams.microsoft.com/meet/1",
             "https://zoom.us:8443/j/1",
             "https://user@zoom.us/j/1",
             "https://user:pass@zoom.us/j/1",
@@ -202,10 +349,10 @@ mod tests {
     #[test]
     fn the_first_good_link_counts() {
         let url = |text: &str| Url::parse(text).unwrap();
-        let teams = url("https://teams.microsoft.com/l/1");
+        let teams = url("https://teams.microsoft.com/meet/1");
         let elsewhere = url("https://meet.example.com/1");
         let place = "Room 4 / https://zoom.us/j/2.";
-        let words = "Join: <https://meet.google.com/abc>, or https://zoom.us/j/3";
+        let words = "Join: <https://meet.google.com/abc-defg-hij>, or https://zoom.us/j/3";
         assert_eq!(find(Some(&teams), [place, words]), Some(teams));
         assert_eq!(
             find(Some(&elsewhere), [place, words]),
@@ -213,7 +360,7 @@ mod tests {
         );
         assert_eq!(
             find(None, ["Room 4", words]),
-            Some(url("https://meet.google.com/abc"))
+            Some(url("https://meet.google.com/abc-defg-hij"))
         );
         assert_eq!(
             find(

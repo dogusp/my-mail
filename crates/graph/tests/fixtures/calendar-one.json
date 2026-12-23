@@ -1,0 +1,23 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/calendars/$entity",
+  "id": "AAMkAGFAKEcalendar02AAA=",
+  "name": "Team events",
+  "color": "lightTeal",
+  "hexColor": "#0F6CBD",
+  "isDefaultCalendar": false,
+  "changeKey": "FAKEkey02==",
+  "canShare": true,
+  "canViewPrivateItems": true,
+  "canEdit": true,
+  "allowedOnlineMeetingProviders": [
+    "teamsForBusiness"
+  ],
+  "defaultOnlineMeetingProvider": "teamsForBusiness",
+  "isTallyingResponses": false,
+  "isRemovable": true,
+  "isSharedWithMe": false,
+  "owner": {
+    "name": "Test User",
+    "address": "user@example.com"
+  }
+}

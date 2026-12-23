@@ -35,14 +35,13 @@ use tokio::time::Instant;
 
 use crate::actions::importance_name;
 use crate::bodies::{BodyContent, MessageBody, parse_body};
-use crate::client::{Call, GraphClient, IMMUTABLE_IDS, Repeat, Request, unexpected};
+use crate::client::{Call, GraphClient, IMMUTABLE_IDS, Repeat, unexpected};
 use crate::error::GraphError;
 use crate::folders::{WellKnownFolder, boolean};
 use crate::messages::{
     self, Importance, MESSAGE_SELECT, Mailbox, MessageChange, MessageId, MessageRecord,
 };
 use crate::organise::email_address;
-use crate::pages::parse_list;
 use crate::retry;
 use crate::text;
 use crate::tokens::AccessTokens;
@@ -57,6 +56,8 @@ pub const SEND_PATIENCE: Duration = Duration::from_mins(2);
 
 /// The longest pause between two looks at a message being sent.
 const LONGEST_LOOK: Duration = Duration::from_secs(15);
+/// How often a message is read until its two halves belong together.
+const WHOLE_READS: u32 = 3;
 /// How often a draft whose creation got no answer is looked up.
 const KEY_LOOKUPS: u32 = 3;
 /// The named property a draft's key is kept in: a string in a property set of our own.
@@ -237,7 +238,8 @@ impl<T: AccessTokens> GraphClient<T> {
         Err(unknown)
     }
 
-    /// The message made with `key`, wherever it is now, if there is one.
+    /// The message made with `key`, wherever it is now, if there is one. `None` only when Microsoft's list of such
+    /// messages was read to its end.
     ///
     /// # Errors
     ///
@@ -254,11 +256,12 @@ impl<T: AccessTokens> GraphClient<T> {
                     key.as_str()
                 ),
             );
-        let body = self.get(url, Request::Plain, &[IMMUTABLE_IDS]).await?;
-        let page = parse_list(&body.bytes).map_err(|problem| unexpected(body.status, problem))?;
-        page.items
+        // An empty page with a link to another is no answer yet: taken for one, the mail would be made twice.
+        let ask = |url| Call::get(url).prefer(IMMUTABLE_IDS);
+        let (found, _) = self.first_items(url, 1, ask).await?;
+        found
             .first()
-            .map(|item| parse_saved(item).map_err(|problem| unexpected(body.status, problem)))
+            .map(|item| parse_saved(item).map_err(|problem| unexpected(200, problem)))
             .transpose()
             .map(|found| {
                 found.map(|found| SavedDraft {
@@ -347,6 +350,10 @@ impl<T: AccessTokens> GraphClient<T> {
     /// token) the caller compares the draft again before it asks again, since the wait may have been
     /// long.
     ///
+    /// It leaves by `latest` or not at all ([`GraphError::CheckAgain`]): [`CHECK_HOLDS`](crate::CHECK_HOLDS) after
+    /// the draft was compared. Compare and send it with a client that has all it needs
+    /// ([`GraphClient::in_hand`]), so that nothing holds it up in between.
+    ///
     /// Success means Microsoft took it ("202 Accepted"); a message that cannot be delivered comes
     /// back to the Inbox as a report. Dropping the future while it runs leaves the outcome as
     /// unknown as a lost answer does.
@@ -355,8 +362,9 @@ impl<T: AccessTokens> GraphClient<T> {
     ///
     /// Any [`GraphError`]. After [`GraphError::OutcomeUnknown`], ask
     /// [`GraphClient::settle_send`] before anything else. Every other error means it was not sent.
-    pub async fn send_draft(&self, id: &MessageId) -> Result<(), GraphError> {
+    pub async fn send_draft(&self, id: &MessageId, latest: Instant) -> Result<(), GraphError> {
         let call = Call::post(self.me(["messages", id.as_str(), "send"]), Repeat::Checked)
+            .leaves_by(latest)
             .prefer(IMMUTABLE_IDS);
         self.done(&call).await.map_err(in_doubt)
     }
@@ -380,6 +388,31 @@ impl<T: AccessTokens> GraphClient<T> {
                 "the answer does not say whether the message is a draft",
             )),
         }
+    }
+
+    /// A message with its text and all it is addressed to, as it was at one moment; `None` when it is gone.
+    ///
+    /// They are two requests, and another device may change it in between. Then the two do not belong together: a
+    /// new recipient would be missing from what looks like the newest text, and be written over. So both are
+    /// asked for again until they are of the same date.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GraphError`]; [`GraphError::CheckAgain`] when it is changed faster than it can be read.
+    pub async fn whole_message(
+        &self,
+        id: &MessageId,
+    ) -> Result<Option<(MessageRecord, MessageBody)>, GraphError> {
+        for _ in 0..WHOLE_READS {
+            let read = tokio::try_join!(self.fetch_message(id), self.message_body(id))?;
+            let (Some(record), Some(body)) = read else {
+                return Ok(None);
+            };
+            if record.modified_at == body.modified_at {
+                return Ok(Some((record, body)));
+            }
+        }
+        Err(GraphError::CheckAgain)
     }
 
     /// Finds out whether a message whose send got no answer was sent: watches it until it is, or

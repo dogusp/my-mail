@@ -1,0 +1,22 @@
+From: "Old Exchange" <old@example.com>
+To: mara@example.com
+Subject: Minutes
+Date: Tue, 1 Dec 26 12:00 EST
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="----_=_NextPart_000_01"
+
+This message is in MIME format.
+
+------_=_NextPart_000_01
+Content-Type: text/plain
+
+The minutes are attached.
+
+------_=_NextPart_000_01
+Content-Type: application/ms-tnef; name="winmail.dat"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="winmail.dat"
+
+eJ8+IgAA
+
+------_=_NextPart_000_01--

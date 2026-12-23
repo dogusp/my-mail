@@ -14,15 +14,15 @@ use my_mail_core::{
     ActionCommand, Command, Event, ListScope, MailCommand, MessageId, SettingChange, Timestamp,
 };
 
-use super::acting::{self, Choice, OpenList};
+use super::acting::{self, Choice, OpenList, RowMarks};
 use super::actions_text::act;
 use super::commands::{act_on, perform};
 use super::commands_view::{Does, does};
 use super::compose::run;
 use super::hub;
 use super::list_rows::{Edit, Row as _, Rows, Signal};
-use super::message_text::Shown;
-use super::messages_view::{Effect, Face, Item, MessagesView};
+use super::message_text::{HERE, Shown};
+use super::messages_view::{Effect, Face, Item, MessagesView, RowDraft};
 use super::reading_view::Selection;
 use super::sign_in::send;
 use super::when::Calendar;
@@ -88,6 +88,11 @@ pub mod qobject {
         /// Selects a row.
         #[qinvokable]
         fn select_row(self: Pin<&mut Messages>, row: i32);
+
+        /// A row was clicked: it is selected, and a draft that only this computer has opens in the writing
+        /// window, for there is nothing of it to read.
+        #[qinvokable]
+        fn click_row(self: Pin<&mut Messages>, row: i32);
 
         /// Goes on writing the draft of a row; false when it is none.
         #[qinvokable]
@@ -195,7 +200,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 26] = [
+const ROLES: [&str; 27] = [
     "loaded",
     "section",
     "sectionStart",
@@ -222,6 +227,7 @@ const ROLES: [&str; 26] = [
     "dueText",
     "overdue",
     "moreText",
+    "hereText",
 ];
 const FIRST_ROLE: i32 = 256;
 
@@ -263,7 +269,7 @@ pub struct MessagesRust {
 struct Told {
     list: OpenList,
     choice: Choice,
-    flagged: (usize, Vec<bool>),
+    marks: (usize, Vec<RowMarks>),
 }
 
 impl Default for MessagesRust {
@@ -416,12 +422,12 @@ impl qobject::Messages {
     fn show_choice(mut self: Pin<&mut Self>) {
         let list = self.view.open_list();
         let choice = self.view.choice();
-        let flagged = self.view.flagged_rows();
+        let marks = self.view.row_marks();
         let changes = self.view.changes();
         let told = &self.told;
         // Asked about again when the list changed: some may have come or gone.
         let again = choice.selection.is_some() && self.asked_at != changes;
-        if !again && told.flagged == flagged && told.list == list && told.choice == choice {
+        if !again && told.marks == marks && told.list == list && told.choice == choice {
             return;
         }
         let another = told.choice.selection != choice.selection;
@@ -430,7 +436,7 @@ impl qobject::Messages {
             || (choice.selecting && another);
         let request = acting::with(|acting| {
             acting.list = list;
-            acting.rows.clone_from(&flagged);
+            acting.rows.clone_from(&marks);
             acting.choose(choice.clone())
         });
         if let Some(selection) = choice.selection.clone().filter(|_| another || again) {
@@ -441,7 +447,7 @@ impl qobject::Messages {
         self.as_mut().rust_mut().told = Told {
             list,
             choice,
-            flagged,
+            marks,
         };
         let count = self.rows.held().len();
         if boxes && count > 0 {
@@ -662,8 +668,19 @@ impl qobject::Messages {
         let Some(draft) = row.and_then(|row| self.view.draft_at(row)) else {
             return false;
         };
-        run(|desk| desk.go_on(draft));
+        run(|desk| match draft {
+            RowDraft::Message(message) => desk.go_on(message),
+            RowDraft::Here(draft) => desk.go_on_here(draft),
+        });
         true
+    }
+
+    fn click_row(mut self: Pin<&mut Self>, row: i32) {
+        self.as_mut().select_row(row);
+        let at = usize::try_from(row).ok();
+        if let Some(draft) = at.and_then(|row| self.view.draft_here_at(row)) {
+            run(|desk| desk.go_on_here(draft));
+        }
     }
 
     fn set_expanded(self: Pin<&mut Self>, row: i32, expanded: bool) {
@@ -752,6 +769,7 @@ impl qobject::Messages {
                 0 => text(""),
                 more => text(&format!("Show {more} more")),
             },
+            26 => text(if shown.here { HERE } else { "" }),
             _ => QVariant::default(),
         }
     }

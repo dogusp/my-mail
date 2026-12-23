@@ -68,23 +68,23 @@ pub struct Report {
     /// What the pictures inside the HTML (`data:` URLs) take of the message's
     /// [`PictureRoom`](crate::PictureRoom).
     pub data_pixels: u64,
+    /// Whether some of them were left out because there was no room for all.
+    pub data_left_out: bool,
     /// The links in the result, in order.
     pub links: Vec<Link>,
-    /// Whether the message sets colours or backgrounds of its own: it is then shown on white paper in both
-    /// themes ([`wants_paper`](Self::wants_paper), DESIGN §3.1).
-    pub sets_colours: bool,
-    /// Whether it draws boxes, frames or bars, or shows pictures that can be some: on our own ground one
-    /// could pass for a part of my-mail. It is the same whether pictures are shown or not.
-    pub draws_boxes: bool,
+    /// Whether everything in the message is on the short list of what cannot draw: text and its size, lists,
+    /// links, quotes, plain tables (ARCHITECTURE §7.2). It is the same whether pictures are shown or not.
+    pub plain: bool,
     /// The limits the message reached.
     pub limits: LimitsReached,
 }
 
 impl Report {
-    /// Whether the interface shows the message on white paper instead of the theme's ground.
+    /// Whether the interface shows the message on white paper instead of the theme's ground: whatever could
+    /// have colours of its own, or draw something that passes for a part of my-mail (DESIGN §3.1).
     #[must_use]
     pub const fn wants_paper(&self) -> bool {
-        self.sets_colours || self.draws_boxes
+        !self.plain
     }
 }
 
@@ -95,9 +95,9 @@ impl fmt::Debug for Report {
             .field("remote", &self.remote)
             .field("inline_parts", &self.inline_parts.len())
             .field("data_pixels", &self.data_pixels)
+            .field("data_left_out", &self.data_left_out)
             .field("links", &self.links.len())
-            .field("sets_colours", &self.sets_colours)
-            .field("draws_boxes", &self.draws_boxes)
+            .field("plain", &self.plain)
             .field("limits", &self.limits)
             .finish()
     }

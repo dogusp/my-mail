@@ -10,7 +10,8 @@ import MyMail
 // found: it is told what is on screen and reads the rest later.
 //
 // Keys: Up, Down, Page Up, Page Down, Home and End move; Up on the first row goes back to the box;
-// Enter goes to the message, or takes "Mail from Mara"; Esc closes the search.
+// Enter goes to the message, or takes "Mail from Mara"; Menu or Shift+F10 opens the message's menu; Esc
+// closes the search.
 FocusScope {
     id: pane
 
@@ -26,6 +27,8 @@ FocusScope {
     signal boxRequested()
     // The keyboard wants to go to the message.
     signal messageRequested()
+    // The menu of the chosen message, at a point of `item`.
+    signal menuRequested(Item item, var at, bool byKeyboard)
     // The search was closed: the folder is back, and the keyboard with it.
     signal backRequested()
 
@@ -48,6 +51,16 @@ FocusScope {
             return
         search.selectRow(target)
         rows.show(target)
+    }
+
+    // Where the menu goes that was asked for.
+    property var menuAt: null
+    property bool menuByKeyboard: false
+
+    function openMenu(row: int, at: var, byKeyboard: bool) {
+        menuAt = at
+        menuByKeyboard = byKeyboard
+        search.openMenu(row)
     }
 
     Keys.onEscapePressed: (event) => {
@@ -252,7 +265,12 @@ FocusScope {
                 onPressed: {
                     listControl.forceActiveFocus(Qt.MouseFocusReason)
                     listControl.focusReason = Qt.MouseFocusReason
-                    pane.search.selectRow(index)
+                    pane.search.clickRow(index)
+                }
+                onMenuRequested: (at) => {
+                    listControl.forceActiveFocus(Qt.MouseFocusReason)
+                    listControl.focusReason = Qt.MouseFocusReason
+                    pane.openMenu(index, at, false)
                 }
                 onActionRequested: pane.search.mailFrom(index)
             }
@@ -301,6 +319,18 @@ FocusScope {
         }
 
         Keys.onPressed: (event) => {
+            if ((event.key === Qt.Key_Menu && event.modifiers === Qt.NoModifier)
+                    || (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier)) {
+                const row = pane.search.currentRow
+                if (row >= 0) {
+                    rows.show(row)
+                    const shown = rows.itemAtIndex(row) as SearchRow
+                    if (shown)
+                        pane.openMenu(row, Qt.point(Theme.avatarSm, shown.body.height), true)
+                }
+                event.accepted = true
+                return
+            }
             if (event.modifiers !== Qt.NoModifier && event.modifiers !== Qt.KeypadModifier)
                 return
             const at = pane.search.currentRow
@@ -335,7 +365,7 @@ FocusScope {
         const item = rows.itemAtIndex(row) as SearchRow
         if (item && item.person)
             pane.search.mailFrom(row)
-        else
+        else if (!pane.search.openDraft(row))
             pane.messageRequested()
     }
 
@@ -349,6 +379,12 @@ FocusScope {
             else
                 rows.positionViewAtIndex(row, ListView.Contain)
             rows.look()
+        }
+        // The message is there: it may have come from the server first, and the keys gone elsewhere since.
+        function onMenuReady(row: int) {
+            const shown = rows.itemAtIndex(row) as SearchRow
+            if (shown && listControl.activeFocus)
+                pane.menuRequested(shown.body, pane.menuAt, pane.menuByKeyboard)
         }
         function onAnnouncement(text: string) {
             pane.Accessible.announce(text)

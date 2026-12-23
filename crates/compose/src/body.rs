@@ -127,7 +127,7 @@ pub(crate) fn whole_draft() -> Policy {
             max_css_bytes: 8 * 1024 * 1024,
             ..Limits::default()
         },
-        ..Policy::allowing_remote_pictures()
+        ..Policy::for_writing()
     }
 }
 

@@ -1,0 +1,7 @@
+# 3.7: a node inside a node
+# From [MS-PST], Microsoft Corporation, whose notice allows samples of the document in implementations.
+# Lines of zeros are left out.
+@594d80 40
+000 02000100000000007f81000000000000
+010 80130000000000000000000000000000
+030 20005f5e505ed4d98613000000000000

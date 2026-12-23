@@ -1,5 +1,5 @@
 //! Any JSON value as what opening a message reads: its body, an attachment, an attached item, a
-//! meeting message, an event of the calendar, or a list of them.
+//! meeting message, an event of the calendar, a contact, a rule, or a list of them.
 
 #![no_main]
 

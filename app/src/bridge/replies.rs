@@ -135,6 +135,10 @@ pub mod qobject {
         #[qsignal]
         fn content_replaced(self: Pin<&mut Replies>);
 
+        /// Another account comes now: what is typed in the editor belongs to the one before.
+        #[qsignal]
+        fn leaving(self: Pin<&mut Replies>);
+
         /// The dates cannot be saved: the focus goes to them.
         #[qsignal]
         fn dates_refused(self: Pin<&mut Replies>);
@@ -287,7 +291,10 @@ impl qobject::Replies {
         picker(&self.zones)
     }
 
-    fn apply(self: Pin<&mut Self>, event: &Event) {
+    fn apply(mut self: Pin<&mut Self>, event: &Event) {
+        if matches!(event, Event::Accounts(_)) {
+            self.as_mut().leaving();
+        }
         let calendar = Calendar::system(Timestamp::now());
         if let Some(effects) = with(|view| view.apply(event, &calendar)) {
             self.run(effects);
@@ -301,12 +308,14 @@ impl qobject::Replies {
     }
 
     /// The reminder leads to the page: to the first account that has them on.
-    pub(crate) fn show_on(self: Pin<&mut Self>) {
+    pub(crate) fn show_on(mut self: Pin<&mut Self>) {
+        self.as_mut().leaving();
         self.change(RepliesView::show_on);
     }
 
     /// The page of this account.
-    pub(crate) fn show(self: Pin<&mut Self>, account: AccountId) {
+    pub(crate) fn show(mut self: Pin<&mut Self>, account: AccountId) {
+        self.as_mut().leaving();
         self.change(|view| view.show(account));
     }
 

@@ -39,6 +39,7 @@ fn page(account: AccountId, mode: RepliesMode) -> RepliesPage {
         changed: false,
         saving: false,
         problem: None,
+        in_doubt: false,
         mistake: None,
         one_text: false,
         outside_refused: false,
@@ -106,6 +107,18 @@ impl Bench {
             form,
         })
     }
+}
+
+/// The dialog makes a page anew before the old one has gone, when both happen in one turn.
+#[test]
+fn a_page_that_goes_late_does_not_empty_the_new_one() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let account = bench.work;
+    assert_eq!(bench.view.open(), [send(RepliesCommand::Open { account })]);
+    assert_eq!(bench.view.close(), Vec::new());
+    assert_eq!(bench.face().state, "form");
+    assert_eq!(bench.view.close(), [send(RepliesCommand::Close)]);
+    assert_eq!(bench.face().state, "loading");
 }
 
 #[test]
@@ -209,7 +222,8 @@ fn what_is_off_is_turned_on() {
     assert_eq!(bench.told(saving), [] as [Effect; 0]);
     let face = bench.face();
     assert!(face.saving && !face.can_save && !face.can_discard);
-    assert_eq!(bench.view.set_html("late".to_owned()), [] as [Effect; 0]);
+    // What was typed last, before the editor closed, is kept all the same.
+    assert_eq!(bench.view.set_html("late".to_owned()).len(), 1);
     let mut on = page(work, RepliesMode::On);
     on.on = RepliesOn::On {
         since: Some(Timestamp::from_unix_millis(NOW)),
@@ -426,7 +440,8 @@ fn offline_the_form_rests() {
         ("", "", "")
     );
     assert_eq!(bench.view.set_mode(0), [] as [Effect; 0]);
-    assert_eq!(bench.view.set_html("new".to_owned()), [] as [Effect; 0]);
+    // What was typed last, before the editor closed, is kept all the same.
+    assert_eq!(bench.view.set_html("new".to_owned()).len(), 1);
     assert_eq!(bench.view.save(), [] as [Effect; 0]);
     assert_eq!(bench.view.discard(), [] as [Effect; 0]);
 }
@@ -561,4 +576,80 @@ fn the_zones_that_match_stand_over_ones_own() {
     view.search("berl");
     view.told(&[berlin(), london()]);
     assert_eq!(view.face().empty_text, "", "one's own matches");
+}
+
+#[test]
+fn what_became_of_a_save_is_not_claimed_before_it_is_known() {
+    let mut bench = Bench::with(RepliesMode::Off);
+    let work = bench.work;
+    let effects = bench.view.set_mode(1);
+    assert_eq!(effects.len(), 1);
+    let form = bench.view.form.clone();
+    let page = |change: fn(&mut RepliesPage)| {
+        let mut page = RepliesPage {
+            form: form.clone(),
+            changed: true,
+            ..page(work, RepliesMode::Off)
+        };
+        change(&mut page);
+        page
+    };
+    bench.told(page(|_| {}));
+    assert_eq!(bench.view.save().len(), 1);
+    bench.told(page(|page| page.saving = true));
+    let unsure = "my-mail isn't sure your last change was saved.";
+    let effects = bench.told(page(|page| page.in_doubt = true));
+    assert_eq!(effects, [Effect::Announce(unsure.to_owned())]);
+    let face = bench.face();
+    assert_eq!((face.state, face.notice.as_str()), ("form", unsure));
+    assert_eq!(
+        (face.notice_kind, face.notice_action, face.mode_note),
+        ("warning", "Look again", "")
+    );
+    assert_eq!(face.foot_text, "Your text is kept.");
+    let look = send(RepliesCommand::TryAgain { account: work });
+    assert_eq!(bench.view.act(ParentWindow::none()), [look]);
+    // Told once, however often it is looked for.
+    assert_eq!(bench.told(page(|page| page.in_doubt = true)), []);
+    let effects = bench.told(page(|page| {
+        page.changed = false;
+        page.on = RepliesOn::On { since: None };
+    }));
+    assert_eq!(effects, [Effect::Announce("On".to_owned())]);
+    assert_eq!(bench.face().notice, "");
+}
+
+#[test]
+fn what_was_typed_last_is_kept_whatever_the_page_shows() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let account = bench.work;
+    let typed = |bench: &mut Bench, text: &str| {
+        let mut form = form(RepliesMode::On);
+        text.clone_into(&mut form.organisation);
+        let kept = send(RepliesCommand::Edit { account, form });
+        assert_eq!(bench.view.set_html(text.to_owned()), [kept], "{text}");
+    };
+    // The connection went while the typing did not rest yet.
+    bench.told(RepliesPage {
+        state: RepliesState::AsOf {
+            read_at: my_mail_core::Timestamp::now(),
+        },
+        ..page(account, RepliesMode::On)
+    });
+    typed(&mut bench, "offline");
+    for state in [
+        RepliesState::Loading,
+        RepliesState::Unavailable(problem(ProblemReason::NoAnswer)),
+    ] {
+        bench.told(RepliesPage {
+            state,
+            form: None,
+            ..page(account, RepliesMode::On)
+        });
+        let shown = bench.face().state;
+        typed(&mut bench, shown);
+    }
+    // Of another account it is not.
+    bench.view.show(bench.own);
+    assert_eq!(bench.view.set_html("late".to_owned()), []);
 }

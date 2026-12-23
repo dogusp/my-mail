@@ -1,0 +1,38 @@
+# Fuzz targets for what a stranger's domain says (cargo-fuzz, libFuzzer). Not a workspace member:
+# fuzzing needs the nightly toolchain, everything else in the workspace builds on stable.
+#
+#   cargo +nightly fuzz run settings_file -- -max_total_time=120 -dict=fuzz/settings_file.dict
+#
+# (run from crates/discover; see the `testing` skill).
+
+[package]
+name = "my-mail-discover-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-discover = { path = "..", features = ["fuzzing"] }
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "settings_file"
+path = "fuzz_targets/settings_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certificate"
+path = "fuzz_targets/certificate.rs"
+test = false
+doc = false
+bench = false

@@ -8,6 +8,7 @@ use my_mail_core::{
     AccountKind, AccountSummary, Activity, ConversationId, ConversationSummary, ConversationWindow,
     Window, WindowProblem,
 };
+use my_mail_model::ServerId;
 use proptest::prelude::*;
 
 use super::super::list_rows::Signal;
@@ -34,6 +35,8 @@ struct Mail {
     talk: i64,
     read: bool,
     other: bool,
+    /// A draft that only this computer has, in no conversation.
+    here: bool,
 }
 
 /// The core.
@@ -82,6 +85,11 @@ impl World {
         summary.folder = folder_id(mail.folder);
         summary.conversation = Some(talk(mail.talk));
         summary.read = mail.read;
+        if mail.here {
+            summary.draft = true;
+            summary.conversation = None;
+            summary.server_id = ServerId::of_draft(draft(mail.id));
+        }
         summary
     }
 
@@ -310,6 +318,7 @@ fn mail(id: i64, back: i64) -> Mail {
         talk: id,
         read: true,
         other: false,
+        here: false,
     }
 }
 
@@ -1221,6 +1230,112 @@ fn the_selection_moves_to_the_next_row_when_its_message_goes() {
     assert_eq!(run.view.current(), None);
     run.with(|view, _| view.step(1));
     assert_eq!(run.view.current(), None);
+}
+
+fn draft(id: i64) -> DraftId {
+    DraftId::from_raw(id).expect("an id")
+}
+
+/// Ten messages, of which these are drafts that only this computer has.
+fn with_drafts(here: &[i64]) -> Run {
+    let mut mail = many(10);
+    for one in &mut mail {
+        one.here = here.contains(&one.id);
+    }
+    Run::open(mail)
+}
+
+#[test]
+fn a_draft_of_this_computer_is_opened_and_never_read() {
+    let mut run = with_drafts(&[8]);
+    assert!(run.rows.get(2).is_some_and(|row| row.shown.here));
+    assert_eq!(run.view.draft_at(2), Some(RowDraft::Here(draft(8))));
+    assert_eq!(run.view.draft_here_at(2), Some(draft(8)));
+    assert_eq!(
+        (run.view.draft_at(1), run.view.draft_here_at(1)),
+        (None, None)
+    );
+    run.with(|view, _| view.select(1));
+    let ahead = run.view.reading().ahead;
+    assert!(!ahead.contains(&ids(&[8])[0]), "nothing of it is fetched");
+    run.with(|view, _| view.step(1));
+    assert_eq!(run.current(), Some(8));
+    assert_eq!(run.view.reading(), reading_view::Selection::default());
+    let choice = run.view.choice();
+    assert!(choice.selection.is_some());
+    assert_eq!(choice.known.messages, 0);
+    assert_eq!(choice.known.drafts_here, [draft(8)]);
+    let (_, marks) = run.view.row_marks();
+    assert!(marks[2].here && !marks[1].here);
+}
+
+#[test]
+fn a_draft_the_server_has_now_stays_the_selected_row() {
+    let mut run = with_drafts(&[8, 5]);
+    run.with(|view, _| view.select(2));
+    let revealed = run.revealed.len();
+    run.world
+        .mail
+        .iter_mut()
+        .for_each(|mail| mail.here &= mail.id != 8);
+    run.tell(changed(&[8]));
+    assert_eq!(run.view.current(), Some(2));
+    assert_eq!(run.current(), Some(8));
+    assert_eq!(run.revealed.len(), revealed, "nothing moves");
+    assert!(run.rows.get(2).is_some_and(|row| !row.shown.here));
+    assert!(matches!(
+        run.view.reading().target,
+        Some(ReadingTarget::Conversation(_))
+    ));
+    assert_eq!(run.view.choice().known.messages, 1);
+    // One of several selected stays selected, and a range starts at it.
+    run.with(|view, _| view.toggle(5));
+    assert_eq!(run.view.choice().known.drafts_here, [draft(5)]);
+    run.world.mail.iter_mut().for_each(|mail| mail.here = false);
+    run.tell(changed(&[5]));
+    assert_eq!(acted_on(&run), ids(&[5, 8]));
+    run.with(|view, _| view.extend_to(6));
+    run.answer_all();
+    assert_eq!(acted_on(&run), ids(&[4, 5]));
+}
+
+#[test]
+fn nothing_opens_by_itself_after_a_draft_of_this_computer() {
+    // It goes elsewhere: the next row is selected, and stays unread whatever changes then.
+    let mut run = with_drafts(&[8]);
+    run.with(|view, _| view.select(2));
+    run.world.mail.retain(|mail| mail.id != 8);
+    run.tell(removed(&[8]));
+    assert_eq!(run.current(), Some(7));
+    run.tell(changed(&[7]));
+    assert_eq!(run.view.reading().target, None);
+    // Nor what the keys stand on while several are being selected.
+    let mut run = with_drafts(&[8]);
+    run.with(|view, _| view.select(2));
+    run.with(|view, _| view.extend_to(3));
+    run.world.mail.iter_mut().for_each(|mail| mail.here = false);
+    run.tell(changed(&[8]));
+    assert_eq!(run.view.reading().target, None);
+    // Deleted here, the setting says what opens.
+    let mut run = with_drafts(&[8]);
+    run.with(|view, _| view.select(2));
+    run.with(|view, _| view.taken_out(AfterRemoving::Next));
+    run.world.mail.retain(|mail| mail.id != 8);
+    run.tell(removed(&[8]));
+    assert!(run.view.reading().target.is_some());
+}
+
+#[test]
+fn drafts_of_this_computer_are_counted_apart() {
+    let mut run = with_drafts(&[8, 5]);
+    run.with(|view, _| view.select(1));
+    run.with(|view, _| view.toggle(2));
+    let known = run.view.choice().known;
+    assert_eq!((known.messages, known.drafts_here), (1, vec![draft(8)]));
+    run.with(|view, _| view.select_all());
+    let known = run.view.choice().known;
+    assert_eq!(known.messages, 8);
+    assert_eq!(known.drafts_here, [draft(8), draft(5)]);
 }
 
 /// The rows a command would act on.

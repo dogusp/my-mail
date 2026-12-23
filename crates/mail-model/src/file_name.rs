@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use icu_normalizer::ComposingNormalizerBorrowed;
+
 use crate::text::is_default_ignorable;
 
 /// The longest file name made, in bytes. Linux file systems take 255; the rest is left for what
@@ -11,12 +13,13 @@ pub const MAX_FILE_NAME_LEN: usize = 200;
 const MAX_EXTENSION_LEN: usize = 16;
 /// The name of a file whose own name leaves nothing to use.
 const UNNAMED: &str = "attachment";
-/// Names that mean a device on a DOS-derived system, with any extension. They are harmless on
-/// Linux, but a USB stick or a share made there may be read elsewhere, where they cannot be opened
-/// or deleted.
+/// Names that mean a device on Windows, with any extension: a file called so cannot be made, opened or
+/// deleted there. They are harmless on Linux and macOS, but a USB stick or a share made there may be read
+/// elsewhere. The digits written above the line count as digits.
 const DEVICE_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
     "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³", "conin$", "conout$", "clock$",
 ];
 
 /// One file's name, safe to join to a folder the user chose.
@@ -31,6 +34,8 @@ const DEVICE_NAMES: &[&str] = &[
 ///   space, which could push the extension out of sight, are one space;
 /// - the characters FAT and NTFS refuse (`< > : " | ? *`) become `_`, and a device name (`CON`,
 ///   `nul.txt`) gets a `_` in front;
+/// - its letters are written in one way (Unicode's NFC): macOS writes `é` as two characters and others as
+///   one, and the same name should be the same text;
 /// - it is at most [`MAX_FILE_NAME_LEN`] bytes, cut before the extension, not through it.
 ///
 /// It says nothing about whether the file is safe to open. `Debug` does not show the name: it is
@@ -122,7 +127,10 @@ fn clean(untrusted: &str) -> String {
     }
     let name = name.trim_start_matches(['.', ' ']);
     // FAT and NTFS drop trailing dots and spaces, which would make two names one.
-    name.trim_end_matches(['.', ' ']).to_owned()
+    let name = name.trim_end_matches(['.', ' ']);
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(name)
+        .into_owned()
 }
 
 /// The characters of `text`, without the middle of one far longer than a file name.
@@ -218,7 +226,23 @@ mod tests {
         assert_eq!(safe("nul.txt"), "_nul.txt");
         assert_eq!(safe("aux .txt"), "_aux .txt");
         assert_eq!(safe("console.txt"), "console.txt");
+        assert_eq!(safe("COM¹.txt"), "_COM¹.txt");
+        assert_eq!(safe("lpt³"), "_lpt³");
+        assert_eq!(safe("CONIN$"), "_CONIN$");
+        assert_eq!(safe("conout$ .txt"), "_conout$ .txt");
+        assert_eq!(safe("clock$"), "_clock$");
+        assert_eq!(safe("com¹x"), "com¹x");
+        assert_eq!(safe("a.txt:hidden.exe"), "a.txt_hidden.exe");
         assert_eq!(safe("a<b>c:d\"e|f?g*h"), "a_b_c_d_e_f_g_h");
+    }
+
+    #[test]
+    fn a_letter_is_written_in_one_way() {
+        assert_eq!(safe("cafe\u{301}.pdf"), "caf\u{e9}.pdf");
+        // Also when something invisible stood between the letter and its accent.
+        assert_eq!(safe("cafe\u{200b}\u{301}.pdf"), "caf\u{e9}.pdf");
+        // The Kelvin sign is a K.
+        assert_eq!(safe("\u{212a}.txt"), "K.txt");
     }
 
     #[test]

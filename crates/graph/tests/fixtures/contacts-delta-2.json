@@ -1,0 +1,52 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(contact)",
+  "@odata.deltaLink": "{{base}}/me/contactFolders/AAMkAGFAKEcontacts00AAA=/contacts/delta?$deltatoken=FAKE1",
+  "value": [
+    {
+      "@odata.etag": "W/\"FAKEkey2==\"",
+      "id": "AAkALgAAFAKEcontact002AAA=",
+      "createdDateTime": "2026-09-04T15:54:01Z",
+      "lastModifiedDateTime": "2026-12-04T15:54:02Z",
+      "changeKey": "FAKEkey2==",
+      "categories": [],
+      "parentFolderId": "AAMkAGFAKEcontacts00AAA=",
+      "birthday": null,
+      "fileAs": "Falk, Oskar",
+      "displayName": "Oskar Falk",
+      "givenName": "Oskar",
+      "surname": "Falk",
+      "title": null,
+      "generation": null,
+      "nickName": null,
+      "initials": null,
+      "yomiGivenName": null,
+      "yomiSurname": null,
+      "yomiCompanyName": null,
+      "officeLocation": null,
+      "profession": null,
+      "manager": null,
+      "assistantName": null,
+      "businessHomePage": null,
+      "middleName": null,
+      "spouseName": null,
+      "department": null,
+      "emailAddresses": [
+        {
+          "name": "Oskar Falk",
+          "address": "oskar.falk@example.net"
+        }
+      ],
+      "imAddresses": [],
+      "jobTitle": null,
+      "companyName": null,
+      "homePhones": [],
+      "mobilePhone": null,
+      "businessPhones": [],
+      "personalNotes": "",
+      "children": [],
+      "homeAddress": {},
+      "businessAddress": {},
+      "otherAddress": {}
+    }
+  ]
+}

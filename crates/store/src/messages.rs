@@ -128,7 +128,7 @@ pub(crate) fn flag_from_column(value: i64) -> Option<FlagStatus> {
     })
 }
 
-fn importance_to_column(importance: Importance) -> i64 {
+pub(crate) fn importance_to_column(importance: Importance) -> i64 {
     match importance {
         Importance::Low => 0,
         Importance::Normal => 1,

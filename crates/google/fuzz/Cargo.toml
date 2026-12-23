@@ -1,0 +1,33 @@
+# The fuzz target for the parsers of my-mail-google that read untrusted input: events, calendars and people
+# (cargo-fuzz, libFuzzer). Not a workspace member: fuzzing needs the nightly toolchain, everything else
+# builds on stable.
+#
+#   cargo +nightly fuzz run answers -- -max_total_time=120
+#
+# (run from crates/google; see the `testing` skill).
+
+[package]
+name = "my-mail-google-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-mail-google = { path = "..", features = ["fuzzing"] }
+serde_json = "1.0.157"
+
+# Its own workspace, so the main workspace neither builds it nor claims it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "answers"
+path = "fuzz_targets/answers.rs"
+test = false
+doc = false
+bench = false

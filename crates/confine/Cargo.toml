@@ -1,0 +1,93 @@
+[package]
+name = "my-mail-confine"
+description = "A helper process without rights: started, talked to and ended by my-mail, for work on a stranger's bytes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The form of a request and of an answer: small, without a schema, and no memory is taken on the word of a
+# length (serde's own rule). MIT or Apache-2.0; its one dependency is `cobs`, by the same author.
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+# A request can hold a passphrase: the buffers it went through are wiped. In the tree already.
+zeroize = "1.9.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# No files and no network, by the kernel's own access control. Written by Landlock's author. MIT or Apache-2.0.
+landlock = "0.4.8"
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "mm", "param", "process", "stdio", "thread"] }
+# The list of system calls that are left, as a seccomp filter. From Firecracker; no C library, unlike
+# libseccomp. Apache-2.0 or BSD-3-Clause.
+seccompiler = "0.5.0"
+
+[features]
+# Exposes both readers of the channel to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = []
+# Builds the helpers of the tests. Not for the app.
+test-helpers = []
+
+[dev-dependencies]
+my-mail-confine = { path = ".", features = ["fuzzing", "test-helpers"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "test-util"] }
+# To read what is logged.
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+# A helper that does what a request asks, breaking out among it.
+[[bin]]
+name = "confine-test-prisoner"
+path = "tests/helpers/prisoner.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+# A helper that says whatever a file tells it to, and is not locked in.
+[[bin]]
+name = "confine-test-liar"
+path = "tests/helpers/liar.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+# It stands in for my-mail, so that a test can kill it.
+[[bin]]
+name = "confine-test-app"
+path = "tests/helpers/app.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+# It takes system calls away before it becomes the prisoner, as an old kernel would.
+[[bin]]
+name = "confine-test-old-kernel"
+path = "tests/helpers/old_kernel.rs"
+required-features = ["test-helpers"]
+test = false
+doc = false
+
+# The workspace's lints, but `unsafe` is refused and not forbidden: `sys/linux/raw.rs` needs it for four
+# system calls nobody offers a safe function for, and says why.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"

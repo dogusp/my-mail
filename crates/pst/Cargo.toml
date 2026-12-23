@@ -1,0 +1,45 @@
+[package]
+name = "my-mail-pst"
+description = "Reading Outlook's data files (.pst, .ost)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+my-mail-model.workspace = true
+# Recipients and message ids, as the writer of messages takes them.
+my-mail-compose.workspace = true
+# It writes the message, and it knows the charsets.
+my-mail-mime.workspace = true
+# The text of a message that has only HTML, for programs that show no HTML.
+my-mail-sanitize.workspace = true
+# Files are written as base64.
+base64.workspace = true
+# Packed blocks of the layout with 4K pages (deflate, RFC 1951). Safe Rust, by the authors of `flate2`, which uses
+# it and brings it into the tree already. MIT, Apache-2.0 or zlib.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+# The number of a message that has none is made from what is in it, so it is the same every time.
+sha2.workspace = true
+# What is said about a file, between the process that reads it and my-mail (`crates/pst-helper`).
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+tracing.workspace = true
+
+[features]
+# What is said about a file can be sent to another process.
+serde = ["dep:serde"]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# A file of several GB, sound and broken, and messages built to take long, timed
+# (`cargo bench -p my-mail-pst --bench large`), with the standard library only.
+[[bench]]
+name = "large"
+harness = false

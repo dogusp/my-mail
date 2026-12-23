@@ -31,6 +31,17 @@ QtObject {
         return !(own && isAbove(now, own))
     }
 
+    // Something in the popup has the focus already, not only the popup itself.
+    function isInside(): bool {
+        const window = item ? item.Window.window : null
+        const now = window ? window.activeFocusItem : null
+        for (let one = now; one; one = one.parent) {
+            if (one === item)
+                return now !== item
+        }
+        return false
+    }
+
     function isAbove(item: Item, below: Item): bool {
         for (let one = below.parent; one; one = one.parent) {
             if (one === item)
@@ -75,26 +86,40 @@ QtObject {
         }
     }
 
-    // The content is a focus scope and would hand the focus back to the hidden item.
-    function leaveHidden(window: var): Item {
-        hidden.focus = false
-        return window ? window.contentItem : null
+    // `from` had the focus and is not shown any more: the nearest scope above it that is shown takes it. The
+    // scopes between them are hidden too, and the outermost must let go, or the focus would only fall back
+    // through it to `from`.
+    function leaveHidden(from: Item) {
+        let outermost = null
+        let scope = from
+        while (scope && !(scope.visible && (scope.focus || scope as FocusScope))) {
+            if (!scope.visible && scope.focus)
+                outermost = scope
+            scope = scope.parent
+        }
+        if (outermost)
+            outermost.focus = false
+        if (!scope)
+            return
+        // The content of a window is a scope, and the popup is in it: while the popup has its focus, asking
+        // for it changes nothing.
+        if (item && isAbove(scope, item))
+            item.focus = false
+        scope.forceActiveFocus(reason)
     }
 
     function giveBack() {
         const window = popup.parent ? popup.parent.Window.window : null
-        let target = returnFocusTo
+        const target = returnFocusTo
         returnFocusTo = null
         if (!target || taken(window, target))
             return
-        // It may be gone meanwhile (a page the window no longer shows): the window's content takes the
-        // focus then, so Tab starts from the window again.
+        // It may be gone meanwhile (a page the window no longer shows).
         if (!target.visible) {
             hidden = target
-            target = leaveHidden(window)
-        }
-        if (!target)
+            leaveHidden(target)
             return
+        }
         target.forceActiveFocus(reason)
         // Qt may have given the focus back already, with its own reason.
         const control = target as T.Control
@@ -182,8 +207,10 @@ QtObject {
             keeper.leaving = false
             // At the end of the fade Qt gives the focus to what had it, seen or not.
             const hidden = keeper.hidden
-            if (hidden && hidden.activeFocus && !hidden.visible)
-                keeper.leaveHidden(hidden.Window.window)?.forceActiveFocus(keeper.reason)
+            const window = keeper.popup.parent ? keeper.popup.parent.Window.window : null
+            const now = window ? window.activeFocusItem : null
+            if (now && !now.visible)
+                keeper.leaveHidden(now)
             keeper.hidden = null
             // Or, from a menu in a dialog that was open before, to the window behind the dialog.
             const last = keeper.last

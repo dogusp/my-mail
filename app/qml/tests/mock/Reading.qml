@@ -21,11 +21,28 @@ ListModel {
 
     property var calls: []
 
+    // Everything shown as one text, for a screen reader.
+    property bool readAloud: false
+    property string aloudText
+    property point aloudPlace: Qt.point(0, 0)
+
+    signal aloudChanged(int at, int removed, string text)
+    signal aloudAnew()
     signal revealRequested(int row)
     signal announcement(string text)
 
     function record(call: string) {
         calls = calls.concat([call])
+    }
+
+    function beginAloud(): string {
+        record("beginAloud")
+        return aloudText
+    }
+
+    function readAt(position: int): point {
+        record("readAt " + position)
+        return aloudPlace
     }
 
     function setOpen(row: int, open: bool) {
@@ -88,6 +105,9 @@ ListModel {
         record("tryAttachmentAgain " + row + " " + attachment)
     }
 
+    function proposeTime(row: int) {
+        record("proposeTime " + row)
+    }
     function answerInvitation(row: int, answer: string) {
         record("answerInvitation " + row + " " + answer)
         const words = { "accepted": "You accepted", "tentative": "You said maybe", "declined": "You declined" }
@@ -126,7 +146,7 @@ ListModel {
                 { label: "To", who: "You <you@example.com>", address: "you@example.com" },
                 { label: "Cc", who: "Sam Lee <sam.lee@example.org>", address: "sam.lee@example.org" },
                 { label: "Date", who: "Tuesday 15 December 2026, 08:05", address: "" }],
-            invitation: [], picturesBlocked: false, picturesFrom: "Aiko", attachments: [],
+            invitation: [], picturesBlocked: false, picturesMissing: "", picturesFrom: "Aiko", attachments: [],
             bodyState: "text", bodyText: notes, quotes: [], links: [], page: "", paper: false,
             errorReason: "", errorDetails: ""
         }, changes)

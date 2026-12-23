@@ -15,6 +15,9 @@ Impl.IconImage {
     // Every file in app/resources/icons, without extension. A test keeps this list, the files
     // and the module's resources the same.
     readonly property var shipped: [
+        "app-mark-envelope",
+        "app-mark-letter",
+        "app-mark-lines",
         "appearance",
         "archive",
         "attachment",

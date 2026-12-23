@@ -18,21 +18,10 @@ SettingsPage {
         width: parent.width
         implicitHeight: Math.max(mark.height, words.implicitHeight, copy.height) + 2 * Theme.space6
 
-        Rectangle {
+        AppMark {
             id: mark
 
             anchors.verticalCenter: parent.verticalCenter
-            width: Theme.appMarkSize
-            height: Theme.appMarkSize
-            radius: Theme.radiusTile
-            color: Theme.accent
-
-            Icon {
-                anchors.centerIn: parent
-                glyph: "mail"
-                size: Theme.appMarkGlyph
-                color: Theme.accentOn
-            }
         }
 
         Column {
@@ -102,8 +91,10 @@ SettingsPage {
         Label {
             id: strong
 
+            objectName: "promiseStart"
             x: promise.x
-            anchors.baseline: promise.baseline
+            y: promise.y
+            onLineLaidOut: (line) => line.y = promise.placeOf(line)
             textStyle: Label.Note
             weight: Theme.weightSemiBold
             text: "Nothing is tracked."
@@ -127,7 +118,20 @@ SettingsPage {
             readonly property real indent: strong.implicitWidth + Theme.space4
 
             onIndentChanged: forceLayout()
+            // A text whose lines are laid out by hand is told by Qt to begin somewhere else each time its size
+            // changes, and has a wrong baseline: both texts put their lines here.
+            function placeOf(line: var): real {
+                return line.number * lineHeight + lineHeight - metrics.height
+            }
+
+            FontMetrics {
+                id: metrics
+
+                font: promise.font
+            }
+
             onLineLaidOut: (line) => {
+                line.y = placeOf(line)
                 if (line.number === 0) {
                     line.x = indent
                     line.width -= indent
@@ -216,6 +220,6 @@ SettingsPage {
         textStyle: Label.Note
         tone: Label.Muted
         wrapMode: Text.Wrap
-        text: "New versions come with your system's app updates."
+        text: "my-mail doesn't look for new versions by itself. They are on the project's page."
     }
 }

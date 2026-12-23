@@ -352,7 +352,7 @@ async fn what_else_rests_on_a_look_is_not_sent_late() {
     );
     for paused in [
         graph.discard_draft(&message()).await,
-        graph.send_draft(&message()).await,
+        graph.send_draft(&message(), soon()).await,
     ] {
         assert!(
             matches!(paused, Err(GraphError::MailboxPaused { .. })),

@@ -1,0 +1,15 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Me/mailboxSettings/workingHours",
+  "daysOfWeek": [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday"
+  ],
+  "startTime": "08:00:00.0000000",
+  "endTime": "17:00:00.0000000",
+  "timeZone": {
+    "name": "Turkey Standard Time"
+  }
+}

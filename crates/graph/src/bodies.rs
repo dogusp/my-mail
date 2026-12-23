@@ -136,7 +136,7 @@ pub(crate) fn parse_body(message: &Value) -> Result<OpenedMessage, &'static str>
 
 /// An `itemBody`. A null body or null content is an empty message; an unknown type is refused, as
 /// neither showing it as text nor as HTML would be right.
-fn content(body: Option<&Value>) -> Result<BodyContent, &'static str> {
+pub(crate) fn content(body: Option<&Value>) -> Result<BodyContent, &'static str> {
     let object = match body {
         Some(Value::Object(object)) => object,
         Some(Value::Null) => return Ok(BodyContent::Text(String::new())),

@@ -139,9 +139,29 @@ impl Eyes {
             .unwrap()
     }
 
-    /// Everything that shows: its role, its name and its middle. Something may go while it is looked
-    /// at: that is not there.
-    async fn look(&self) -> Vec<(String, String, (i32, i32))> {
+    /// Whether the button with this name is on, for a screen reader; `None` when it is none that can be on.
+    pub(crate) fn is_on(&self, desk: &Desk, name: &str) -> Option<bool> {
+        const CHECKED: u32 = 1 << 4;
+        const CHECKABLE: u32 = 1 << (41 - 32);
+        let states: Vec<u32> = desk.runtime.block_on(async {
+            for object in self.showing().await {
+                let it = self.proxy(&object, "org.a11y.atspi.Accessible").await;
+                let said: String = it.get_property("Name").await.unwrap_or_default();
+                if said == name {
+                    return it.call("GetState", &()).await.unwrap_or_default();
+                }
+            }
+            Vec::new()
+        });
+        let [low, high] = states[..] else {
+            panic!("nothing is called {name:?}");
+        };
+        (high & CHECKABLE != 0).then_some(low & CHECKED != 0)
+    }
+
+    /// Everything that shows, what stands above the rest last. Something may go while it is looked at: that is
+    /// not there.
+    async fn showing(&self) -> Vec<Object> {
         let root = OwnedObjectPath::try_from("/org/a11y/atspi/accessible/root").unwrap();
         let mut left = vec![("org.a11y.atspi.Registry".to_owned(), root)];
         let mut seen = Vec::new();
@@ -154,6 +174,20 @@ impl Eyes {
             if !shows && !matches!(&*role, "desktop frame" | "application") {
                 continue;
             }
+            let children: Vec<Object> = it.call("GetChildren", &()).await.unwrap_or_default();
+            // The windows that opened last come last, and stand above the others.
+            left.extend(children.into_iter().rev());
+            seen.push(object);
+        }
+        seen
+    }
+
+    /// Everything that shows: its role, its name and its middle.
+    async fn look(&self) -> Vec<(String, String, (i32, i32))> {
+        let mut seen = Vec::new();
+        for object in self.showing().await {
+            let it = self.proxy(&object, "org.a11y.atspi.Accessible").await;
+            let role: String = it.call("GetRoleName", &()).await.unwrap_or_default();
             let name: String = it.get_property("Name").await.unwrap_or_default();
             let place = self.proxy(&object, "org.a11y.atspi.Component").await;
             let place: Result<((i32, i32, i32, i32),), _> =
@@ -161,9 +195,6 @@ impl Eyes {
             if let Ok(((x, y, width, height),)) = place {
                 seen.push((role, name, (x + width / 2, y + height / 2)));
             }
-            let children: Vec<Object> = it.call("GetChildren", &()).await.unwrap_or_default();
-            // The windows that opened last come last, and stand above the others.
-            left.extend(children.into_iter().rev());
         }
         seen
     }

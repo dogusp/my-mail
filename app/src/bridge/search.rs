@@ -11,9 +11,10 @@ use cxx_qt_lib::{
 };
 use my_mail_core::{Command, Day, Event, ListScope, MailCommand, Timestamp};
 
+use super::compose::run;
 use super::hub;
 use super::list_rows::{Edit, Rows, Signal};
-use super::message_text::Shown;
+use super::message_text::{HERE, Shown};
 use super::search_view::{Effect, Face, Item, SearchView, filter_ids};
 use super::sign_in::send;
 use super::when::Calendar;
@@ -93,6 +94,19 @@ pub mod qobject {
         #[qinvokable]
         fn select_row(self: Pin<&mut Search>, row: i32);
 
+        /// A row was clicked: it is chosen, and a draft that only this computer has opens in the writing
+        /// window.
+        #[qinvokable]
+        fn click_row(self: Pin<&mut Search>, row: i32);
+
+        /// Goes on writing the draft of a row that only this computer has; false when it is none.
+        #[qinvokable]
+        fn open_draft(self: &Search, row: i32) -> bool;
+
+        /// Asks for the menu of a row: its message is chosen, and `menuReady` comes once commands are about it.
+        #[qinvokable]
+        fn open_menu(self: Pin<&mut Search>, row: i32);
+
         /// The rows on screen.
         #[qinvokable]
         fn show_rows(self: Pin<&mut Search>, first: i32, last: i32);
@@ -136,6 +150,10 @@ pub mod qobject {
         /// Bring `row` on screen; -1: another search, from its top.
         #[qsignal]
         fn reveal_requested(self: Pin<&mut Search>, row: i32);
+
+        /// The menu can open over this row.
+        #[qsignal]
+        fn menu_ready(self: Pin<&mut Search>, row: i32);
 
         /// Words for screen readers.
         #[qsignal]
@@ -199,7 +217,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 23] = [
+const ROLES: [&str; 24] = [
     "loaded",
     "kind",
     "heading",
@@ -223,6 +241,7 @@ const ROLES: [&str; 23] = [
     "conversationCount",
     "selected",
     "spokenName",
+    "hereText",
 ];
 const FIRST_ROLE: i32 = 256;
 
@@ -366,6 +385,8 @@ impl qobject::Search {
                     tracing::debug!(there = selection.target.is_some(), "result read");
                     hub::read_instead(selection);
                 }
+                Effect::Act(message, known) => hub::act_on_result(message, *known),
+                Effect::Menu(row) => self.as_mut().menu_ready(qt_index(row)),
                 Effect::GiveBack => hub::give_reading_back(),
                 Effect::Reveal(row) => {
                     self.as_mut().reveal_requested(row.map_or(-1, qt_index));
@@ -587,6 +608,26 @@ impl qobject::Search {
         }
     }
 
+    fn click_row(mut self: Pin<&mut Self>, row: i32) {
+        self.as_mut().select_row(row);
+        self.open_draft(row);
+    }
+
+    fn open_menu(self: Pin<&mut Self>, row: i32) {
+        if let Ok(row) = usize::try_from(row) {
+            self.with(|view, _| view.open_menu(row));
+        }
+    }
+
+    fn open_draft(&self, row: i32) -> bool {
+        let row = usize::try_from(row).ok();
+        let Some(draft) = row.and_then(|row| self.view.draft_here_at(row)) else {
+            return false;
+        };
+        run(|desk| desk.go_on_here(draft));
+        true
+    }
+
     fn show_rows(self: Pin<&mut Self>, first: i32, last: i32) {
         if let (Ok(first), Ok(last)) = (usize::try_from(first), usize::try_from(last)) {
             self.with(|view, _| view.show_rows(first, last));
@@ -681,6 +722,7 @@ impl qobject::Search {
             20 => QVariant::from(&i32::try_from(shown.count).unwrap_or(i32::MAX)),
             21 => QVariant::from(&(index.row() == self.current_row)),
             22 => text(&shown.spoken_name),
+            23 => text(if shown.here { HERE } else { "" }),
             _ => QVariant::default(),
         }
     }

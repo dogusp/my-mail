@@ -1,0 +1,34 @@
+Message-ID: <5b1f0000-0000-4000-8000-000000000001@example.com>
+Date: Fri, 4 Dec 2026 09:00:00 -0500
+MIME-Version: 1.0
+User-Agent: Mozilla Thunderbird
+Content-Language: en-US
+To: team@example.com
+From: Jonas Lind <jonas@example.com>
+Subject: Notes about the meeting that we had on Thursday in the large room on
+ the third floor
+Content-Type: multipart/mixed; boundary="------------example0"
+
+This is a multi-part message in MIME format.
+--------------example0
+Content-Type: text/plain; charset=UTF-8; format=flowed
+Content-Transfer-Encoding: 8bit
+
+A paragraph that is longer than a line, – and so it is put on 
+two of them.
+
+> A quoted paragraph that is longer than 
+> a line.
+-- 
+Jonas
+--------------example0
+Content-Type: text/x-log; charset=UTF-8;
+ name="a very long file name that is cut in pieces by Thunderbird.log"
+Content-Disposition: attachment;
+ filename*0="a very long file name that is cut in pieces by Thunderbird";
+ filename*1=".log"
+Content-Transfer-Encoding: base64
+
+bGluZQo=
+
+--------------example0--

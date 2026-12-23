@@ -31,7 +31,7 @@ use crate::{Event, Events, Settings};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(250);
-const TEAMS: &str = "https://teams.microsoft.com/l/1";
+const TEAMS: &str = "https://teams.microsoft.com/meet/1";
 
 /// An account's tokens: each account has its own, so the fake Graph can tell them apart.
 #[derive(Clone)]

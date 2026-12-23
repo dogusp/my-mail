@@ -19,6 +19,92 @@ const MAX_LINK_BYTES: usize = 2048;
 /// How an address in a text starts, compared without case.
 const STARTS: [&str; 4] = ["https://", "http://", "mailto:", "www."];
 
+/// What a view of text lays out in a moment. It works on the interface's thread: a word of a megabyte
+/// would keep the whole window from answering for a quarter of a minute.
+const MAX_SHOWN_BYTES: usize = 500_000;
+const MAX_SHOWN_LINES: usize = 10_000;
+const MAX_SHOWN_LINE_BYTES: usize = 20_000;
+const MAX_SHOWN_QUOTES: usize = 500;
+
+/// More quotes than this are shown with their marks (`>`) instead of lines beside them.
+const MAX_DRAWN_QUOTES: usize = 10_000;
+
+/// Whether a text can be shown as one. What cannot is shown as a page ([`as_html`]), which another process
+/// lays out.
+pub(super) fn is_light(body: &TextBody) -> bool {
+    body.text.len() <= MAX_SHOWN_BYTES
+        && body.quotes.len() <= MAX_SHOWN_QUOTES
+        && body.text.split('\n').count() <= MAX_SHOWN_LINES
+        && body
+            .text
+            .split('\n')
+            .all(|line| line.len() <= MAX_SHOWN_LINE_BYTES)
+}
+
+/// The text as HTML that shows the same: its lines, its quotes and its links. `raw` is what was read.
+/// The result is to be sanitised like any other.
+pub(super) fn as_html(body: &TextBody, raw: &str) -> String {
+    if body.quotes.len() > MAX_DRAWN_QUOTES {
+        let end = raw.floor_char_boundary(Limits::default().max_output_bytes);
+        let text = clean(&raw[..end]);
+        let links = links(&text);
+        return page(&TextBody {
+            text,
+            quotes: Vec::new(),
+            links,
+        });
+    }
+    page(body)
+}
+
+fn page(body: &TextBody) -> String {
+    let mut out = String::from("<div style=\"white-space:pre-wrap\">");
+    let mut quotes = body.quotes.iter().peekable();
+    let mut links = body.links.iter().peekable();
+    let (mut in_quote, mut in_link) = (None::<&Quote>, None::<&TextLink>);
+    let mut at = 0;
+    // The end of the text ends what is open.
+    for character in body.text.chars().map(Some).chain([None]) {
+        if in_link.is_some_and(|link| at >= link.start + link.length || character.is_none()) {
+            out.push_str("</a>");
+            in_link = None;
+        }
+        let mut is_edge = false;
+        if let Some(quote) = in_quote
+            && (at >= quote.start + quote.length || character.is_none())
+        {
+            out.push_str(&"</blockquote>".repeat(usize::from(quote.depth)));
+            in_quote = None;
+            // A quote is on lines of its own already.
+            is_edge = character == Some('\n');
+        }
+        let Some(character) = character else {
+            break;
+        };
+        if let Some(quote) = quotes.next_if(|quote| quote.start <= at) {
+            out.push_str(&"<blockquote>".repeat(usize::from(quote.depth)));
+            in_quote = Some(quote);
+        }
+        if let Some(link) = links.next_if(|link| link.start <= at) {
+            out.push_str("<a href=\"");
+            out.push_str(&escape(&link.link.target));
+            out.push_str("\">");
+            in_link = Some(link);
+        }
+        at += character.len_utf16();
+        is_edge |= character == '\n' && quotes.peek().is_some_and(|quote| quote.start == at);
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' if is_edge => {}
+            character => out.push(character),
+        }
+    }
+    out.push_str("</div>");
+    out
+}
+
 /// Reads a plain text: takes out what is not text, notes the quotes and finds the links.
 pub(super) fn read(raw: &str) -> TextBody {
     let end = raw.floor_char_boundary(Limits::default().max_output_bytes);
@@ -221,6 +307,63 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_text_is_the_same_as_a_page() {
+        let html = |raw: &str| as_html(&read(raw), raw);
+        let page = |inside: &str| format!("<div style=\"white-space:pre-wrap\">{inside}</div>");
+        assert_eq!(html(""), page(""));
+        assert_eq!(
+            html("a  <b> & \"c\"\n\nd"),
+            page("a  &lt;b&gt; &amp; \"c\"\n\nd")
+        );
+        assert_eq!(
+            html("Yes 🙂\n> one\n>> two\n> > too\n\nend"),
+            page(
+                "Yes 🙂<blockquote>one</blockquote>\
+                 <blockquote><blockquote>two\ntoo</blockquote></blockquote>\nend"
+            )
+        );
+        assert_eq!(
+            html("> see www.example.com/a?b&c, ok"),
+            page(
+                "<blockquote>see <a href=\"https://www.example.com/a?b&amp;c\">\
+                 www.example.com/a?b&amp;c</a>, ok</blockquote>"
+            )
+        );
+        assert_eq!(
+            html("https://example.com/"),
+            page("<a href=\"https://example.com/\">https://example.com/</a>")
+        );
+        // It stays on the theme's ground, with our lines beside the quotes, and says where its links go.
+        let shown = sanitize(&html("a\n> www.example.com"), &Policy::default());
+        assert!(!shown.report().wants_paper());
+        assert_eq!(shown.report().links.len(), 1);
+        assert_eq!(shown.read_aloud(100).text, "a\nwww.example.com");
+        let lines = sanitize(&html("a\nb"), &Policy::default());
+        assert_eq!(lines.read_aloud(100).text, "a\nb");
+        // Too many quotes keep their marks.
+        let many = ">a\nb\n".repeat(MAX_DRAWN_QUOTES + 1);
+        let inside = "&gt;a\nb\n".repeat(MAX_DRAWN_QUOTES + 1);
+        assert_eq!(html(&many), page(&inside));
+    }
+
+    #[test]
+    fn what_a_view_would_be_slow_with_is_not_light() {
+        for (raw, light) in [
+            (String::new(), true),
+            ("x".repeat(MAX_SHOWN_LINE_BYTES), true),
+            ("x".repeat(MAX_SHOWN_LINE_BYTES + 1), false),
+            ("a\n".repeat(MAX_SHOWN_LINES - 1), true),
+            ("a\n".repeat(MAX_SHOWN_LINES), false),
+            (format!("{}\n", "word ".repeat(200)).repeat(400), true),
+            (format!("{}\n", "word ".repeat(200)).repeat(600), false),
+            (">a\nb\n".repeat(MAX_SHOWN_QUOTES), true),
+            (">a\nb\n".repeat(MAX_SHOWN_QUOTES + 1), false),
+        ] {
+            assert_eq!(is_light(&read(&raw)), light, "{} bytes", raw.len());
+        }
     }
 
     #[test]

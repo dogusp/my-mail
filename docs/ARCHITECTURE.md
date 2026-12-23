@@ -5,8 +5,10 @@ fix it in the same change.
 
 ## 1. Goals that shape every decision
 
-1. **Linux only, the same on every desktop.** Any distribution, any desktop, Wayland first and X11
-   too. Windows and macOS are not targets (the owner's decision, 2026-12-15). The app draws its own
+1. **Linux first, the same on every desktop; then Windows and macOS.** Any distribution, any desktop, Wayland
+   first and X11 too. Windows and macOS follow from the same code (the owner's decision, 2026-12-23, which replaces
+   "Linux only" of 2026-12-15): what belongs to one system stands behind an interface of its own. Neither has been
+   built or run yet. The app draws its own
    controls; nothing depends on KDE, GNOME or any desktop's style.
 2. **Native and fast.** No Electron, no web view for the interface. Measured targets, checked in
    tests and before every milestone is marked done:
@@ -120,8 +122,9 @@ stays off: the authorisation code flow with PKCE does not need it (only device c
 - *The listener* takes exactly one answer: `GET /` with exactly one `state` equal to this
   sign-in's (constant-time) and exactly one of `code` or `error`. Anything else (favicons, another
   program on the port, repeated parameters, oversized requests, other methods) gets a static page
-  and changes nothing. It parses with `hyper`, reads at most 16 KiB per request, serves 8
-  connections at once with a 10 s header timeout, and stops when the answer arrives, on Cancel, or
+  and changes nothing. It parses with `hyper`, reads at most 16 KiB per request, serves 32
+  connections at once (the oldest gives way to a new one, so that idle connections of another program
+  never keep the browser waiting) with a 10 s header timeout, and stops when the answer arrives, on Cancel, or
   when dropped. There is no overall timeout: it waits as long as the user needs. Its pages are
   static English HTML with `default-src 'none'`, `no-referrer` and `no-store`. The browser is opened
   by the caller (the OpenURI portal); the crate starts no process.
@@ -422,7 +425,10 @@ accounts).
   the thing is, and a throttled client would repeat it minutes later. So the caller names the moment until
   which its look is good; the client sends nothing after that (a pause, no free slot, a token to renew: then
   `GraphError::CheckAgain`), waits for no answer longer than that, and never sends it again by itself: the
-  caller looks again first. Everything else that is `Checked` has 15 s.
+  caller looks again first. Everything else that is `Checked` leaves within 3 s of being asked for (`CHECK_HOLDS`).
+- *What must follow a look at once has what it needs before it* (`GraphClient::in_hand`): an access token and one
+  of the mailbox's four requests. Renewing a token, or waiting for others, then comes before the look and never
+  between it and `/send`, which leaves within 3 s of the look or not at all.
   The request is the last of a `$batch` whose parts run one after the other (`dependsOn`; a part whose
   predecessor failed is answered `424` and not run). Before it, each step of the way the caller saw is asked for
   once more through its parent: `GET /mailFolders/{bin}/childFolders/{folder}`, …,
@@ -472,8 +478,8 @@ accounts).
 - *Limits* are typed: message or attachment too large, sending limit, recipients refused, name
   taken. The mailbox's own message limit (35 MB by default) is known only to the server.
 - *Drafts*: the last writer wins; Microsoft documents no condition (`If-Match`) for a message.
-- *Categories* cannot be renamed on the server (only recoloured). *Automatic replies* are read and
-  set whole, times as local time and zone.
+- *Categories* cannot be renamed on the server (only recoloured). *Automatic replies* are read whole;
+  a change sends only what changed, and the rest stays (`user-update-mailboxsettings`, read 2026-12-23). Times go as local time and zone.
 
 **Changes on their way** (`crates/store/src/actions/`, `crates/sync/src/changes.rs`, 2026-12-22; M4).
 What the user does is applied to the store at once, kept there until the server has it, and taken back
@@ -607,6 +613,20 @@ The lists leave out what a draft with `drafts.dropped` stands for, so Undo bring
 it stays hidden and the discard is finished, as with messages the user deleted. When it is done its row goes in the same
 transaction (`Store::finish_discard`), so nothing reappears before the next look; when another device had written on and it stays, it is
 listed again. The writing hub tells the mail hub of each (`Input::Touched`).
+
+*A draft that is only on this computer* (the owner's decision, 2026-12-23) is in Drafts too: not saved yet, written offline, or refused by
+the server. It has a row in `messages` like any other, so lists, counts, conversations, sorting, filters, windows and the search index need
+no second way. Its `server_id` is one my-mail makes, `my-mail:draft:<DraftId>` (`ServerId::of_draft`), which no server gives out.
+- *Written:* triggers note in `drafts_to_list` every draft that changed, in the transaction of the change; the mail hub works that off
+  whenever the store was written to, and at its start. So a crash forgets nothing, drafts from before get their rows, and the writing
+  hub has nothing to call. The core reads subject, people and text from the draft; the row stands at the time of its last change. One that
+  is in the outbox has no row, and one that was thrown away keeps its row, hidden, for Undo.
+- *Taken over:* the transaction that notes the server's id (`Store::draft_saved`) writes it into the row. It is the same row with the same
+  `MessageId`: nothing is doubled, nothing flickers, and the selection stays. The next look at the folder brings the server's version of it.
+  Had such a look brought the message before the answer to our write came, the two become one, under the id of ours.
+- *Kept apart:* a sync pass never takes such a row for one the server deleted (`sync_mark` is the highest there is), no action takes it
+  (`choose` leaves it out), it is not read, not fetched and not part of a conversation in the reading pane.
+- *Not known:* a creation that got no answer may be on the server already; until the writing hub has found it by its key there can be two rows.
 
 *Order.* The folder list; then checks of the watched folders that are due; then, for what was never
 read in full: the Inbox's newest page, the folder the user opened, the rest of the Inbox, the
@@ -782,7 +802,17 @@ server did it or not.
   place only if nobody opened or changed the one that is here while the server was asked.
 - *A conflict* (409 or 412: something else was changing it at that moment) is tried again four times before it counts as refused.
 - *From another account*: the draft moves, and the one in the old account goes to its Deleted Items. Files
-  that were not on this computer are fetched from there.
+  that were not on this computer are fetched from there. The old one may have been sent from another device: which draft took its place is
+  written down in the same step (`drafts.left_for`, migration 16), and that one is not sent until the old one was looked at, also after a restart. It does not wait for
+  what only a sign-in helps, or once asking again did not help: the user may have left that account for that reason.
+- *What was agreed to is one record.* The outbox keeps what the user agreed to send: this version of the text, from this account, with these files
+  (`outbox.agreed_*`, migration 17). It is written in the same step as the message's state and as whatever changes it ("Send without the files" takes the
+  files out in that step), and the check right before the sending clears nothing else: what does not match it exactly fails (`NotAsAgreed`) and
+  waits for the user. A file the user refused stays refused: "Try again" sends without it, and `Failed` names it as long as it is still there.
+- *What the user takes back wins over the disk.* When a message must not go any more and the outbox cannot be told (the disk is full), it is
+  noted a second time in the name of a file, which needs no room (`withheld/`, §6), and the outbox is tried again every 5 s. After a restart what is noted there is
+  not sent and waits under "Needs you"; while the note cannot be read, nothing is sent. A disk on which not even a file can be renamed until my-mail ends
+  is the one case left: then the order stays as it was written.
 - *Files* are copied beside the database at once (`drafts/`, §6), so that what is sent is what was
   attached, whatever happens to the file. A file whose upload got no answer is looked for in the draft's list first,
   each time before it is sent again; when it arrives even later, the second copy is taken out before the message goes.
@@ -992,6 +1022,8 @@ server did it or not.
   are in `drafts/` (0700, files 0600), flushed before their row is written and removed after it is gone;
   what no row has is removed at the start. A draft the server has as it is goes a week after its last change.
   Signatures belong to the user, with their pictures inside; which one an account starts with belongs to the account.
+  `withheld/` (0700, `withheld.rs`) has one empty file whose name lists the messages that must not be sent although the outbox still says so
+  (`none`, or `12.attachment`: the draft and the reason; `12.without_files` and `12.f34`: none of its files, or not that one, is to go). It is made before the first message is sent and renamed when something changes.
 - **The agenda** (`crates/store/src/agenda.rs`): one whole reading for each account with its span and time, replaced in one
   transaction, and how the series in it repeat (§9.9).
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
@@ -1267,7 +1299,10 @@ Ordinary mail takes milliseconds and the slowest messages made to be slow one to
 about 110 MB at most: one more reason for `spawn_blocking`. `cargo bench -p my-mail-sanitize` has the
 numbers.
 
-**Plain-text bodies** do not come here: they are shown as text by the interface, without the web view.
+**Plain-text bodies** do not come here: they are shown as text by the interface, without the web view. Except those that are too much for
+that (or that hold characters that draw, which belong on paper; `plain::is_light`: over 500 KB, 10,000 lines, 500 quotes, or a line over 20 KB). Qt lays text out on the interface's thread, and a word of
+a megabyte takes it 15 seconds, for everybody, with a screen reader or without (measured 2026-12-23). They become a page with the same lines, quotes and
+links, sanitised like any other, which the engine lays out in its own process.
 
 ### 7.2 The message view
 
@@ -1295,7 +1330,7 @@ left gets nothing. Nothing is cached, so the same Content-ID in the next message
 | `main` sets the engine's environment before any thread starts (`web_engine.rs`) and removes `QTWEBENGINE_DISABLE_SANDBOX` and `QTWEBENGINE_REMOTE_DEBUGGING`; an engine whose environment is not ours is not started | Chromium takes its switches from there, the user's as well. `LaunchEnvironment` gives the user's values back to what my-mail starts. |
 | Without a sandbox no HTML is shown, and the view says why | Chromium's sandbox needs unprivileged user namespaces, which some systems forbid. It would end the application; so it is tried first in a short-lived child. |
 | The engine starts with the first HTML message; the library is linked | Linking costs 11 MB and 10 to 20 ms at the start; the engine's processes come later, and only for who needs them. |
-| As high as the message up to `maximumHeight` (the window's height), then it scrolls inside | Every 1000 px of view cost about 7 MB of memory at 900 px wide (measured offscreen), and textures end at 16 384 px. In a view no higher than the window, Tab and find bring what they reach on screen by themselves. At either end, and when the message fits, the wheel goes on to the pane (the shim decides it, the engine would keep it); `scrollPage` lets the pane's keys do the same. |
+| As high as the message up to `maximumHeight` (the window's height), then it scrolls inside | Every 1000 px of view cost about 7 MB of memory at 900 px wide (measured offscreen), and textures end at 16 384 px. In a view no higher than the window, Tab and find bring what they reach on screen by themselves. At either end, and when the message fits, the wheel goes on to the pane (the shim decides it, the engine would keep it); `scrollPage` lets the pane's keys do the same. `scrollTo` goes to a place, for a screen reader: the engine only moves by a distance and answers later, so one move is made at a time and checked when it has ended. |
 | The engine is asked for the height with a view of one pixel, and nudged by a pixel when pictures have come | It never says less than its view's height, and tells a new size only with a new size of the view. |
 | While the engine's view changes its size, the page is held on screen as a picture until the engine has drawn it again | For some frames the engine's view is empty, which is a hole in the window (measured on Wayland). Whether it is drawn is seen in the pixels: a page has a solid ground. |
 | The page is covered with its ground until the engine has left the page before and drawn this one | No flash of white, and never the previous message under this one's header. |
@@ -1306,7 +1341,7 @@ left gets nothing. Nothing is cached, so the same Content-ID in the next message
 | No core dumps (`core_dumps.rs`), for the engine's processes too | A dump holds open messages and tokens. The limit is 1 byte: at 0 Linux still runs a crash reporter that dumps are piped to. Not `PR_SET_DUMPABLE`: portals could not read who calls them, and Chromium could not make its sandbox. |
 | `unknownUrlSchemePolicy` lets a user's click through, and the navigation is then refused | With unknown schemes disallowed the engine drops a click on `mailto:` and tells nobody. |
 | The words of a search are marked with the CSS Custom Highlight API by two scripts of ours (`mail_marks_read.js`, `mail_marks_show.js`) in the isolated world | JavaScript stays off for the page, and its policy still forbids scripts; the isolated world is the engine's own way in and sees the page only from outside. A highlight adds no element and no attribute, so no rule of a message can tell (elements around the words would change `:first-child`, `+` and flex rows). Members are taken from where they are defined, since a message's `name="…"` can take their place. Only numbers and colours go into a script. Without a search none runs. The engine's own find marks one text, in its own colours. |
-| A message that draws a box stands on white paper (`Report::wants_paper`), decided by the sanitiser from the markup alone, so showing pictures never changes it. See "What counts as a box" below | On the theme's ground it could imitate one of our bars, "Show pictures" for example. |
+| Only a plain message stands on the theme's ground, every other one on white paper (`Report::wants_paper`), decided by the sanitiser from the markup alone, so showing pictures never changes it. See "What a plain message is" below | On the theme's ground a message could imitate one of our bars, "Show pictures" for example. |
 | A marked word is written in the page's text colour (`textSoft`, on paper `paperText`), on `selection` or `paperSelection`; not on paper that is printed | White words on a message's dark button would not read on the light band. |
 | At most the first million characters of a message are searched, fewer when Unicode takes them apart (`U+FDFA` is 18 letters; half a million Cyrillic ones), and 10,000 places marked (`SearchMarks`) | They are read and searched on Qt's thread: a million `U+FDFA` held it for 1.6 s. |
 | A pointer that comes into the view is told to the engine as a move as well (`Climber`) | The engine only listens to moves: straight from the scroll bar onto a link, it saw nothing until the next one. |
@@ -1314,26 +1349,43 @@ left gets nothing. Nothing is cached, so the same Content-ID in the next message
 | Pages are drawn with the graphics card only where every card has a driver of Mesa's (`amdgpu`, `i915`, `nouveau`, `radeon`, `xe`); with any other, NVIDIA's own above all, without (`--disable-gpu`, `web_engine.rs`; decided on 2026-12-23) | Qt WebEngine can stop the whole application for good when a view is drawn while another begins. See "The freeze" below. |
 | When the page's process ends, the view says so and offers "Try again" | It never reloads on its own: a message that crashes it would do it again. |
 
-**What counts as a box** (`found.rs`, `css/frame.rs`). In doubt it is one: paper is never wrong, only less dark.
+**What a plain message is** (`plain.rs`, `css/plain.rs`; decided on 2026-12-23). Until then boxes were recognised, and three
+security reviews each drew our bar out of something that was not: 300 quote bars, lines in the cells of a table, letters without
+any width between two lines. Now it is the other way round: everything a message uses has to be on a short list of what cannot
+draw, and whatever is not on it, known or unknown, makes the message white. In doubt that is right: paper is never wrong, only less dark.
 
-- Borders on two or more sides, any border thicker than 4 px, outlines, shadows, lines above text; any border in a
-  `<style>` sheet, on the body, a table cell or a picture; `border`, `frame` and `rules` of a table; `<mark>`, which browsers fill.
-- Lines across the message (`hr`, a border above or below) with less than 300 visible letters between two of them, or two that may
-  stand beside each other (`float`, flex, tables by CSS). One line, or those between the messages of a long conversation, is none.
-- A bar beside text is a quote only on one side of a `blockquote` or `div` that is a block, outside table cells, and
-  with the bars around it at most 24 px wide together: 24 quotes of Gmail's inside each other, 12 of Outlook's. Every other bar is a box.
-- What can lay text or lines over each other (`css/flow.rs`): a height of its own on anything but a table, its parts or a
-  picture, lines lower than their text (`line-height` below 1 or 10 px), letters or words pulled together by a pixel, a colour for
-  underlines. The security review drew our bar, fill and all, from 300 quote bars and one line of no height (2026-12-23).
-- Text between two lines counts as letters that are seen: not marks, invisible characters, small text, or text that does not wrap.
-- A picture at least 240 px wide and three times as wide as high, alone or with those beside it (tiles up to 100 px high of any shape), or one whose size
-  is not certain (`width:100%`, no size). A logo is smaller, a photo is higher. A `data:` picture is measured; a `cid:` or a
-  remote one is taken by what the message says of it.
-- Forms and `fieldset` are never left; backgrounds and colours are the older rule (`sets_colours`).
+- *Elements*: text and its emphasis, headings, paragraphs, lists, links, quotes, `pre`, tables of plain cells. Not on it: pictures of
+  any kind, `hr`, `mark`, captions and columns.
+- *Attributes*: names, languages, alignment, `font` with a size or a face, `border=0`, cell spacing up to 40 px, `width=100%` of a table.
+- *Styles*: fonts, weight, slant, a size from 9 to 48 px (at most 2.6 times larger or 0.6 times smaller through elements in each
+  other), a line height from 1 to 3, alignment, list marks, underlines and lines through text in its own colour, margins, paddings and
+  indents from 0 to 200 px (hanging up to 48 px), `pre-wrap`. In a sheet, sizes are absolute, since nobody works out what a rule is for.
+- *Everything else is white*: borders, backgrounds, colours, widths and heights, overflow, floats, `display`, `nowrap`, letter and word
+  spacing, `!important`, computed values, `position` and every other property we remove, unless only Word or another engine reads it.
+- *Quotes get a line of ours*, one for each level, 2 px wide with 10 px beside it, in `borderStrong`, as in plain text. The sender's
+  line only says that it is a quote; it is not written. All of them are on one side (the right one when the whole message is written from the
+  right), and none stands in a table, so no two can be the sides of a box.
+- *Habits of mail programs are left out instead of listed*: `border:none`, `letter-spacing:normal` and what else Chrome copies along, black
+  text (`#222`, Yahoo's `#26282a`), the colours Outlook and Gmail give links, Outlook's line above an answered message (known by what
+  follows: a name in bold with a colon), `line-height:107%` (written as 1.07). Gmail's way to indent, a `blockquote` with `border:none`, becomes a `div`.
+- It is one or the other: a message is written as a plain one until something is not on the list, and then once more, as it was sent.
 
-It leaves open: a bar inside a large picture of another shape, which can look exactly like ours; frames and patterns made of
-letters (`─`, `░`, coloured squares) or of underlined spaces, which only have the text's own colour or an emoji's; and words with
-a link and no box at all, which a plain message can have too.
+Measured on one made-up answer each from Outlook, the new Outlook, Outlook on the web, Gmail, Apple Mail, Thunderbird and Yahoo
+(`tests/corpus/mail`): all seven stay on the theme's ground. A logo in the signature, a photo, a table with lines or a newsletter
+makes a message white. The samples were written after what these programs send, not taken from real mail; real ones may show more habits.
+
+`what_is_drawn_with_never_stays_in_a_plain_message` looks for anything that draws in whatever is called plain (so do all other tests and
+the fuzzer), and `a_plain_message_draws_neither_an_area_nor_a_frame` has Chrome draw 300 messages put together from the ends of the list
+and looks at the pixels: no filled area of 60 × 8, no closed frame of 100 × 12.
+
+- *Characters that draw make it white too* (`Drawing` in `text.rs`; the fourth review drew a rounded frame with `╭─╮`): box drawing and
+  blocks, coloured and large squares, Braille patterns, the pictures of old computers, private use (whatever a font has there), letters
+  in boxes, lines over and through letters, more than three marks on one letter, tiles, staves, the signs of the I Ching, upright bars
+  other than `|`. Geometric shapes (`▪`, `●`) are fine alone, as in front of an item, and not two in a row.
+
+It leaves open: lines of underlined spaces, `_` or `—`, which only have the text's own colour, and words with a link and no box at all.
+`|` and `_` close no frame, whatever the font, even with lines as close as the list allows (drawn by Chrome in six fonts and four sizes,
+2026-12-23). A message without markup goes the same way when it holds such characters: it becomes a page, on paper.
 
 **The freeze** (measured on 2026-12-23, Qt WebEngine 6.140.1; its development branch has the same code). Without buffers that Qt
 and the engine can share (GBM, which Qt never uses with NVIDIA's own driver), the thread that draws the window takes the lock of all
@@ -1362,9 +1414,46 @@ screen reader only once it is told that one has started (`AccessibilityActivatio
 ours does with the first HTML message, it never hears that, and every message is empty. So `mailEngineProfile` tells it with Qt's own
 call (`QAccessible::setActive`), only when a screen reader runs. Nothing is forced on: without one no page is described and nothing
 is paid for it. No switch, door or setting changes. What a screen reader presses is a click, which is reported and goes nowhere. The
-page is named "Message text"; what the sanitiser takes out is not in it. Qt gives the words of a page a name but no
-text to walk through, so Orca reads them by review and from link to link, not with the arrow keys.
-`tests/read_aloud.rs` reads the messages on a real display, with the screen reader there before the engine and after it.
+page is named "Message text"; what the sanitiser takes out is not in it.
+
+Qt gives the words of a page a name but no text to walk through (AT-SPI's `Text`), and a screen reader walks by line, word and letter,
+and reads on by itself, only in the object that has the keyboard. So while one runs (`QAccessible::isActive`, told by an
+`ActivationObserver`) the pane has one more item, `ReadingAloud.qml`: a read-only text edit, drawn in no colour, with everything the
+pane shows as plain text, from the sender's line of the first message to the end of the last. The keyboard is on it wherever it would be
+on the pane itself, and its keys go to the pane, so for the eyes nothing differs. It is the last thing in the document, so reading on
+ends with it; it is one pixel high, so a review of the screen finds the message itself. What it reads comes on screen, about: a row is
+scrolled as far as its text was read. Links and headings are only words in it; the real ones stay where they were, and
+`Tab` goes from link to link. Orca's own keys for them (`K`, `H`) stop at the first one: outside a browser it moves on only from what has
+the keyboard.
+
+The text is made in Rust (`reading_aloud.rs`), an HTML body's by `Sanitized::read_aloud`: one more walk of the sanitiser's writer. It
+has a line for each block, marks for the items of lists, `, ` between cells and what pictures say of themselves.
+When something changes elsewhere, only that is replaced and the reader stays where it is; another message, or a body that
+was waited for, is another object with the keyboard, which is read from its start.
+
+*It costs the window nothing.* A message made to be slow takes up to a second to read, so that happens on a thread of its own
+(`read-aloud`), and an answer for a body that is not shown any more is dropped; until it comes the text says "Getting this message…". All of it is at most
+200 KB and 10,000 lines, and says so when that cuts it short. A line over 2,000 characters is parted at a space, a word over 200 anywhere:
+Qt lays a paragraph out whole at every change. Without a screen reader there is neither item, text nor thread. (Qt says that one runs for any program that
+asks for the accessibility tree, a test tool too.)
+
+*A message cannot speak for my-mail.* What it says stands between "Message text begins, amber." and "Message text ends, amber."
+The word is chosen by chance from forty, one that is in nothing of what is shown. A sender could list the others and so choose it. So when
+several of them are there, or the message speaks of a "message text" or its end, the mark is six digits by chance instead ("4 8 2 9 1 7", from the
+system's random numbers), which nobody can know. A line that speaks of the "message text" begins with "The message says:". Compared is what is
+heard: consonants without what stands between them, those that sound alike as one, across lines and elements, and a letter of another alphabet as any (`massage tekst`,
+"Message" and "text" on two lines). It is a rough ear: it can take an ordinary sentence for such words, which costs nothing but the number.
+Names and titles that others wrote stay on their line.
+
+*The ear gets what the eye gets* (`css/sight.rs`). Not read: what is hidden, cut off, smaller than 3 px, or in the colour of what is behind it (a contrast under
+1.1). Rules are applied by their weight, with names, classes and ids alone or inside each other. Read although the sender keeps it from
+screen readers: `aria-hidden`. Not known without laying the page out, and so read in doubt: what a rule hides through `:first-child`, an attribute, a neighbour (`+`,
+`~`) or the width of the page; text on a picture, a gradient or a half transparent colour; an inline element with a height of nothing.
+
+Directly after `Tab` to a link in a page the arrow keys have nothing to walk through and Orca says "blank"; `Escape` and `Enter` go back to the text.
+`tests/read_aloud.rs` reads the messages on a real display, with the screen reader there before the engine and after it, and walks through
+their text, one of 100 KB too.
+Heard with Orca 51 on KWin (2026-12-23), on X11 and on Wayland: by line, and with "Say All"; by word on X11.
 
 The engine never shows anything of its own: no menu, tooltip, dialog, error page or scroll bar. The menu key
 and the right button are reported (`contextMenuRequested`) for a menu of ours, and `printToPdf` gives the
@@ -1444,11 +1533,14 @@ What whoever keeps the draft has to do:
 | Arial, 11 pt, on each part; no colour | Without a font Outlook shows Times New Roman. Black on white is left out so that dark mode works for the reader. Black on a highlight stays. |
 | A link has no colour or underline of its own | Qt writes its theme's link colour into every link, and the reader's program has its own. A colour the user gave to a link is lost with it: the two cannot be told apart. |
 | Fonts other than monospaced are dropped | The editor offers none. |
+| A word over 1000 characters gets places where a line may end (`U+2060 U+200B`) while it is in an editor (`long_words.rs`) | Qt lays such a word out in the square of its length, at every key: 400 KB took 2.4 s, now under 0.1 s (2026-12-23). Nobody sees them; everything an editor gives out, to a mail, a draft or the clipboard, is without them, and the same two signs in a text itself stay. |
 | Pasted HTML loses sizes, fonts, colours and pictures | As drawn (DESIGN §3.2). The colours of a page belong to it: white text from a dark one would be unseen. |
 | Links go to `http`, `https` and `mailto` only | The same as in shown mail (§7.1): others would be removed at the other end. |
 | Content-IDs are random | A file or computer name in one would leave with the message. |
 
-**The quote** is the sanitised original as it was, not what the editor could hold of it. It is changed
+**The quote** is the sanitised original as it was, not what the editor could hold of it. The sanitiser is told what its result is for
+(`Purpose`): only for the viewer is a plain message written in the viewer's own form (§7.2); drafts, quotes and pasted text (`Policy::for_writing`)
+keep their sender's lines and margins, and are the same however often they are saved and opened. It is changed
 only when the user asks to (`Quote::to_fragment`, `Quote::edited`). Its style sheet goes into the
 message's `<head>` with `.mail-original` in front of every selector, since Gmail and Outlook do not read
 the `:where()` of the viewer's page. Rules that match nothing in the quote and `url()` are left out, and
@@ -1730,6 +1822,7 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `meeting_answers` | `changes` | An answer, its comment and the time it proposes, until the server has confirmed it; also when it was sent and nobody knows whether it arrived. |
 | `automatic_replies` | `changes`, when there is `unsaved` | What the user wrote and has not saved, or what could not be saved. `known` is the server's; `turned_off` only serves the Undo of "Turn off", which the user did on purpose. |
 | `drafts`, `draft_files` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
+| `drafts_to_list` | no | Which drafts' rows in Drafts are to be written again; the drafts themselves are counted above. |
 | `outbox` | `unsent` | Mail that would never be sent. |
 | `snoozes` | `snoozed` | Only my-mail knows when a message comes back. Counted when the server has it in the Snoozed folder; before that the snooze is a step, and when that is lost the message is where it was. |
 | `snoozed_folders` | no | Which folder is the Snoozed one; found again by its name. |
@@ -1847,6 +1940,7 @@ first row of its section, so each window is read with one row before it.
 | `categoryOthers` | `int` | How many categories it has besides. |
 | `dueText` | `QString` | "Due Fri", "Overdue": only in Flagged. |
 | `overdue` | `bool` | Its date is gone by. |
+| `hereText` | `QString` | "On this computer" for a draft that the server does not have yet (§9.4), else empty. |
 | `moreText` | `QString` | "Show 29 more" under the last message shown of a long conversation (DESIGN §3.25), else empty. |
 
 | Member | Kind | Meaning |
@@ -1867,6 +1961,7 @@ first row of its section, so each window is read with one row before it.
 | `signInText`, `signInAccount` | `QString` properties | The bar over the list, empty for none, and the account it signs in. |
 | `showRows(first, last)` | invokable | The rows on screen. |
 | `selectRow(row)` | invokable | Selects it. |
+| `clickRow(row)` | invokable | Selects it, and opens a draft that only this computer has in the writing window. |
 | `openDraft(row)` | invokable, `bool` | Goes on writing the message of this row; false when it is no draft. Enter and a double click ask first. |
 | `setExpanded(row, expanded)` | invokable | Opens or closes a conversation: its messages are inserted under it or removed. A selection inside moves to the conversation. |
 | `showMore(row)` | invokable | Shows the rest of the conversation that ends in this row (`moreText`). |
@@ -1992,6 +2087,17 @@ core).
 is answered with `Event::Settings(Settings)` when something changed; `Command::QuerySettings` asks
 for them again. A width of `None` is the design's.
 
+**A draft that is only on this computer** is a row of Drafts like the others (§5). What is different:
+
+| What | Contract |
+| --- | --- |
+| The row | `MessageSummary::draft_here()` is `Some(DraftId)`: show "On this computer". It is `None` once the server has the draft; the row then comes as *changed*, with the same `MessageId`. A search result has the same method on its `message`. |
+| Its values | `to` (only what is an address), `subject`, `preview`, `received_at` (the last change here), `importance`, `has_attachments`; `conversation` is that of the message it answers. Always read, never flagged, no categories. |
+| Counts | In the folder's and the favourite's `total`, whether or not the folder has been read in full. |
+| Opening it | `WritingCommand::Open { start: Start::Draft(id) }`, never `Start::Message` and never the reading pane: both answer that there is no such message. |
+| Throwing it away | `WritingCommand::DiscardDraft { draft }`, then `UndoDiscard { draft, compose: None }`, with the toast of the writing window. The row goes at once and Undo brings the same one back. |
+| Actions | `SelectionFacts::drafts_here` lists the chosen ones; every other number is of the other messages. Offer read, flag, category, move, snooze, junk and archive only while `messages > 0`. A command on a mixed selection leaves them out; Delete sends the command for the messages and one `DiscardDraft` for each of `drafts_here`. |
+
 ### 9.5 The reading pane's contract
 
 Written on 2026-12-22 from the approved board (M3Reading; DESIGN §3.1), before the bridge. The stand-in
@@ -2025,6 +2131,7 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `people` | list model | The rows of Details, below. |
 | `invitation` | list model | None, or one row: the invitation. |
 | `picturesBlocked` | `bool` | The message has remote pictures that were not loaded: the bar shows. |
+| `picturesMissing` | `QString` | Pictures left out for lack of room; empty while any are blocked. `askable`: they come when asked for, `full`: the message has too many itself, `files`: and those are among its files. |
 | `picturesFrom` | `QString` | Who "Always for …" names; empty when it is not offered, because the sender may not be who the message says (§9.8). |
 | `attachments` | list model | The files, without the pictures shown inside the body. |
 | `bodyState` | `QString` | `loading`, `text`, `html`, `offline` (not downloaded yet, no connection), `error` or `gone` (moved or deleted elsewhere). |
@@ -2045,6 +2152,9 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `unread`, `flagged` | `bool` properties | Of what is selected: which of Mark as read or unread, and Flag or Clear flag, the buttons offer. |
 | `zoom` | `real` property | The body's size, 1.0 for none. |
 | `allowedSenders` | `QStringList` property | The names of the senders shown here whose pictures always load: "Block pictures from …" in the More menu. |
+| `readAloud` | `bool` property | A screen reader runs: the pane has the text it reads (§7.2). |
+| `beginAloud()` | invokable, `QString` | All that is shown as one text, to be read from its start. |
+| `readAt(position)` | invokable, `QPointF` | The screen reader is there: in this row (x, -1 for none), and how far into it (y, 0 to 1). |
 | `setOpen(row, open)` | invokable | Folds or unfolds a message of a conversation. |
 | `showMore(row)` | invokable | Unfolds up to 100 of the messages a line stands for. Their rows come in its place. |
 | `turnRound()` | invokable | The oldest at the top, or the newest again, from the top of the pane. It is of this showing: the next conversation begins with its newest. |
@@ -2057,9 +2167,12 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `saveAttachment(row, attachment)`, `saveAllAttachments(row)` | invokables | Through the portal's file chooser. |
 | `tryAttachmentAgain(row, attachment)` | invokable | Does again what failed, opening or saving. |
 | `answerInvitation(row, answer)` | invokable | `accepted`, `tentative` or `declined`. |
+| `proposeTime(row)` | invokable | Gives the meeting to `MeetingProposal` (§9.6), then asks the window for `propose-time`. |
 | `removeFromCalendar(row)` | invokable | For a cancelled meeting. |
 | `openLink(row, url)` | invokable | The core checks the link and opens it, or asks first when its words name another address. |
 | `pointAtLink(url)` | invokable | The link under the pointer or the keyboard, for the status bar; empty when there is none any more. |
+| `aloudChanged(at, removed, text)` | signal | `removed` characters of that text at `at` are now `text`. |
+| `aloudAnew()` | signal | It is another text: a new object takes `beginAloud()`. |
 | `revealRequested(row)` | signal | Bring the message on screen; -1: something else is shown, start at its top. |
 | `announcement(text)` | signal | Words for screen readers. |
 
@@ -2090,8 +2203,8 @@ a last row "… more" without an address.
 | `availability` | `QString` | `free`, `conflict`, or empty when it is not known. |
 | `availabilityText` | `QString` | "You are free then", "Conflicts with …". |
 | `canAnswer` | `bool` | False for one's own meeting and one that needs no answer. |
-| `answer`, `answerText` | `QString` | The answer given (as in `answerInvitation`; empty for none), and its words: "You accepted". |
-| `canPropose` | `bool` | The organiser takes other times: "Propose a new time" is offered. |
+| `answer`, `answerText` | `QString` | The answer given (as in `answerInvitation`; empty for none), and its words: "You accepted", with the time that was proposed. For a time somebody else proposes only the words. |
+| `canPropose` | `bool` | Another time can be proposed: "Propose a new time" is offered. |
 | `cancelled` | `bool` | |
 | `canRemove` | `bool` | The cancelled meeting is still in the calendar: "Remove from calendar" is offered. |
 
@@ -2146,10 +2259,15 @@ place. `ReadingPane` decides it with every quarter of a screen and whenever the 
 - *Pictures.* Messages of one line stand on a screen by the dozen, so the views there are share 256 million pixels
   (`SharedRoom`, one for each showing): two messages as full as one may be. A message whose own pictures do not fit is
   shown without them (its policy leaves out `data:`, its parts are refused), a remote picture is left out. That view is
-  `starved`: the views that are not on screen are let go for it, and it is loaded again once (`feed`). Honest
-  mail does not come near it.
-- *Remote pictures are not asked for twice*: up to 64 MB of them are kept for the showing. Otherwise the sender
-  would be told of the scrolling, and offline they would be lost.
+  `starved`: the views that are not on screen are let go for it, and it is loaded again once (`feed`). What still lacks
+  pictures says so in the bar (`picturesMissing`); its "Show them" lets go of the other views until this one is
+  drawn (`favour`), and they come back without what has no room now. A message that has too many itself (`PictureRoom`, 1000 remote
+  ones) says it without a button. The view tells `Reading` by the name of its page (`hub::pictures_missing`), which keeps it while the view is gone, and
+  the core what never came to the page (`HtmlBody.parts_left_out`, `Report.data_left_out`). Honest mail does not come near it.
+- *Remote pictures are asked for once in a showing* (`Kept`), whatever comes of it: up to 64 MB of them are kept, one that is not
+  there is remembered as missing, and one that is on its way when its view goes comes all the same, for the view that is back.
+  Otherwise the sender would be told of the scrolling, and offline they would be lost. What is beyond the 64 MB is shown
+  once; a view that comes back without it has the bar and its button too, and only that fetches it again.
 - *Measured* on 2026-12-23 (debug build, X11 in KWin, 1400 × 900; all processes together, proportional set size,
   of which my-mail alone is about 300 MB):
 
@@ -2304,6 +2422,11 @@ it is what commands act on until the search is over.
 (`open()`, `toggle(row)`) and of the mailbox (`manage()`, `recolour(row, colour)`, `deleteCategory(row)`).
 
 **`TimeChoices`** (`QObject`): `open("flag")` or `open("snooze")`; the short choices, then the month and the time (`page`).
+
+**`MeetingProposal`** (`QObject`): "Propose a new time" (DESIGN §3.13). It has `TimeChoices`' month and time (`monthTitle` to `ready`), `answer` (`tentative`
+or `declined`, `setAnswer(answer)`), `note` (`setNote(note)`), and `availability` with `availabilityText` as on the invitation, for the chosen time. The calendar is
+asked once for each month (`ReadingCommand::QueryCalendar`, from now on; `Availability::among` finds what overlaps), not for each day the keyboard passes. A
+`Reading` opens it with the meeting; `confirm()` gives what was chosen back to the `Reading` in front, which sends it as an answer with 10 s of Undo, then `finished()`.
 
 **`MessageSource`** (`QObject`): "View source" and "Save as file…" of the message that is read. `state` (`loading`, `shown`, `failed`, or empty
 while no source is open), `text` (plain text, never markup), `note` (when it is only the beginning), `problem`, `tryAgain()`, `close()`. The source is asked for
@@ -2571,7 +2694,7 @@ with each `Open`, since the views of the showing before may still be there for a
 | --- | --- | --- |
 | the rows, `open`, `unread`, `sender`, `address`, `people`, `subject`, `flagged` | `Open { pane, target }`, `Close`, `SetOpen` | `Shown { messages, folded, total, unread, people, more_people }`: first and whenever one came, went or changed (long conversations: §9.11). `Gone { pane }`: there is nothing to show |
 | `nameMismatch` | | `ReadMessage::name_claims` |
-| `bodyState`, `bodyText`, `quotes`, `links`, `page`, `paper`, `errorReason`, `errorDetails` | `TryAgain` | `Body { body }`: `Loading`, `Html`, `Text`, `Offline`, `Error(Problem)`, `Gone`; `paper` is `HtmlBody::message.report().sets_colours`. It can come more than once: a kept body before the new one, a page before its pictures |
+| `bodyState`, `bodyText`, `quotes`, `links`, `page`, `paper`, `errorReason`, `errorDetails` | `TryAgain` | `Body { body }`: `Loading`, `Html`, `Text`, `Offline`, `Error(Problem)`, `Gone`; `paper` is `HtmlBody::message.report().wants_paper()`. It can come more than once: a kept body before the new one, a page before its pictures |
 | `picturesBlocked`, `showPictures`, `alwaysShowPictures`, `allowedSenders`, `blockPictures` | `ShowPictures`, `AlwaysShowPictures`, `BlockPictures { account, sender }` | `HtmlBody::pictures`; `ReadMessage::pictures_allowed`, `can_always_show_pictures` (without it, "Always for …" is not offered) |
 | `attachments` | | `Attachments { files, problem }`, without the pictures shown inside the text |
 | `openAttachment`, `saveAttachment`, `saveAllAttachments`, `tryAttachmentAgain` | `OpenAttachment`, `SaveAttachment { to }`, `SaveAllAttachments { folder }`, `CancelAttachment`; trying again is the same command again | `File { file, state }`: `Downloading`, `Opened`, `Saved`, `Cancelled`, `Failed(FileProblem)`; also after the message was left. `SaveAllFailed` |
@@ -2633,6 +2756,14 @@ selected" come from §9.4.
   for a connection; quitting sends them. That one is about to be sent is written before it is. When its outcome is not known (a
   timeout, a crash in between), the calendar is asked and it is **never just sent again**: the organiser would get
   two mails. When the calendar does not tell either, `AnswerProgress::Unknown` says so and the user can answer again.
+- **Another time** goes with `tentativelyAccept` or `decline` as `proposedNewTime`, in UTC, always with `sendResponse: true`; Microsoft
+  answers 400 without it, or when the event's `allowNewTimeProposals` is false. `can_propose` is for a single
+  meeting with times, in an account of work or school (Outlook has no proposals for the others). Before it is sent the event is read
+  again: when the organiser takes none any more (`NoProposals`) or the time went by (`ProposalPassed`) nothing is sent, also not the answer
+  alone. The server does not say what was proposed, so it is kept with the invitation for as long as the answer is the
+  same. Somebody's own proposal is `InvitationState::Proposal`, from the `proposedNewTime` of their answer.
+- **How an answer ends is said wherever the user is**, after a restart too: the hub tells of every answer that waits
+  when it starts, and the reading pane's `Reading` alone keeps the list and shows the toast.
 - **The card** is kept with the body, so it shows offline, then without what the calendar has at that time. Only a
   meeting the calendar still calls cancelled is taken out of it.
 
@@ -2804,7 +2935,7 @@ rows change as ranges: those of the last search stay until the next one's are th
 | `address`, `addressMarks`, `action` | `QString` | Of a person; `action` is "Mail from Mara". |
 | `when` | `QString` | "9 Dec · Projects". |
 | `subject`, `subjectMarks`, `preview`, `previewMarks` | `QString` | `preview` is the part of the text that matched (`Highlighter::snippet`). |
-| `unread`, `draft`, `importance`, `invitation`, `attachments`, `flagged`, `conversationCount` | `bool`, `int` | As in `Messages`. |
+| `unread`, `draft`, `importance`, `invitation`, `attachments`, `flagged`, `conversationCount`, `hereText` | `bool`, `int`, `QString` | As in `Messages`. |
 | `selected` | `bool` | |
 | `spokenName` | `QString` | |
 
@@ -2818,6 +2949,8 @@ rows change as ranges: those of the last search stay until the next one's are th
 | `serverText`, `searchServer()` | `QString` property, invokable | "Search on the server" or "Try again", empty when there is nothing to do: offline, searching, done. |
 | `bestFirst`, `setBestFirst(best)` | `bool` property, invokable | Newest first otherwise. |
 | `currentRow`, `selectRow(row)` | `int` property, invokable | Choosing a message shows it in the reading pane; choosing a person does nothing else. |
+| `clickRow(row)`, `openDraft(row)` | invokables, the second `bool` | As in `Messages`, for drafts that only this computer has: a click opens them, and Enter asks first. |
+| `openMenu(row)`, `menuReady(row)` | invokable, signal | Chooses a message for its menu; the menu opens on `menuReady`, when commands are about that message. One that only the server has is fetched first. A person has no menu. |
 | `showRows(first, last)` | invokable | What is on screen, as in `Messages`. |
 | `mailFrom(row)` | invokable | "Mail from Mara": sets the `from` filter in place of the words. |
 | `filterIds`, `filterTexts`, `filtersSet` | `QStringList` properties | `from`, `date`, `folder`, `unread`, `flagged`, `files`; "Date" or "Last 30 days"; those that are set, also by typing (`Query::items`). |
@@ -2869,6 +3002,11 @@ filters are read from it and written into it.
 - **What is read** while results are shown is the chosen result, and actions are for it; the list keeps its own selection, which is read
   again when the search ends (`hub::read_instead`, `give_reading_back`). A result only the server has empties the pane until it is fetched:
   what was read before must not be taken for it.
+- **Commands are about the chosen result from the moment it is chosen** (`Effect::Act`, `hub::act_on_result`), before the core has answered
+  `Open`: a key pressed right after an arrow must not reach the message before it. Its row says what is known until
+  `DescribeSelection` is answered. A draft that only this computer has is never opened for reading, but chosen the same way, so
+  `Delete` and "Open in new window" are for it (§9.4). Thrown away or not found by the next search, it is let go of; saved to the
+  server meanwhile, it is read.
 - **When nothing was found** the page has no foot, so what is so about the server ("You're offline, …") is its note.
 - **"Between two dates…"** is `after:` the first day and `before:` the day after the last.
 - **How far back:** the later of the oldest message in the index and the start of the months that texts are kept.
@@ -2935,9 +3073,10 @@ account does, its mail is under Focused.
 
 | Event | Meaning |
 | --- | --- |
-| `Page(RepliesPage)` | `account`; `state`: `Loading`, `Current`, `AsOf { read_at }` (offline: shown, not changeable), `Unavailable(Problem)` (never a form), `NotAllowed`; `form: Option<RepliesForm>`; `on: RepliesOn` what is true at Microsoft now: `Off`, `On { since: Option }`, `Scheduled { from, until }`, `OnUntil { until }`; `changed` (not saved); `saving`; `revision`; `problem: Option<Problem>` of the last save; `mistake`: `EndBeforeStart`, `Over`; `one_text` (a personal account); `outside_refused`. |
+| `Page(RepliesPage)` | `account`; `state`: `Loading`, `Current`, `AsOf { read_at }` (offline: shown, not changeable), `Unavailable(Problem)` (never a form), `NotAllowed`; `form: Option<RepliesForm>`; `on: RepliesOn` what is true at Microsoft now: `Off`, `On { since: Option }`, `Scheduled { from, until }`, `OnUntil { until }`; `changed` (not saved); `saving`; `revision`; `problem: Option<Problem>` of the last save; `in_doubt` (nobody knows yet whether the last change arrived); `mistake`: `EndBeforeStart`, `Over`; `one_text` (a personal account); `outside_refused`. |
 | `On(Vec<ReminderOf>)` | The accounts whose replies go out now, with `until`. It comes at start, on every change and when a time is over. Empty: no bar. |
 | `TurnedOff { account }`, `TurnOffFailed { account, problem }`, `UndoFailed { account, problem }` | The toast with Undo; the bar that stays; Undo did not reach Microsoft and they are still off. |
+| `Unsure { account, off }` | Turning off (or Undo) had no answer and it cannot be read now what became of it. One of the events above follows once it is known. |
 | `Zones(Vec<Zone>)` | `id`, `city`, `offset_minutes` at the form's start, `is_computers`, `is_mailboxes`. |
 | `LinkFailed { url }` | Outlook on the web did not open. |
 
@@ -2986,9 +3125,25 @@ unfolds up to 100 of one, the newest. `total`, `unread`, `people` (up to three, 
   page says "Mail that came after you freed up space opens without a connection." (2026-12-23). When the disk is full, mail is still shown
   and only not kept.
 - **Automatic replies** are read at start, every 30 minutes, when the connection is back and when the page opens: Graph tells of no change.
+  *The page never waits for ever* (2026-12-23): a reading ends after 30 s with every repetition and every wait for its turn, a change after a
+  minute, and the page then says `NoAnswer` with "Try again"; the mailbox's time zone, which only helps choosing one, holds the page up for at most 2 s. A new
+  sign-in or connection asks again what hangs.
+  *A change without an answer* may have been made. One mechanism for saving, turning off and Undo: what was sent is kept, they are read, and what is read
+  decides (compared by its meaning, as Exchange writes HTML and times in its own way): made, it is told as any other; not made, it is told as failed, and looked at
+  once more after two minutes, as a server may be slow. Until then the page is `in_doubt` and claims neither. Every reading is judged against all changes that are still open, not the last alone: where the old text was saved again after a new one and neither was answered, a server that has the new one does not have the old one. Another time, audience or switch than asked for is not made; only a text that nobody here knows leaves it open, until the user decides. A refusal (`4xx`, no
+  connection, no sign-in) is told at once. *What the user did last wins*: a new change ends every older one that was
+  not saved, one asked for while another is on its way is sent after it (the last alone), and "Try again" sends only a save that failed for sure and is the last thing asked for. A failed reading in the background leaves a page that was read since it opened as it is: somebody may be writing. Discard ends what waits; what is on its way cannot be called back, and what became of it is looked for as ever. Removing an account ends what waits and what is on its way.
+  *All of this is one pure state machine* (`replies/course.rs`, 2026-12-23): what the server is known to have and every change it may have beside that, the user's last wish, and what is on its way. The page, the toasts and every request follow from it; the hub only carries them out. A property test runs it in random orders against a model of the server.
+  *Only what the user changed is sent* (2026-12-23): turning off and Undo send whether they go out and when, a save the parts changed in the form. The rest
+  may be up to 30 minutes old here, and sending it would undo what another device wrote since. Microsoft documents that what is left out keeps its value
+  (<https://learn.microsoft.com/graph/api/user-update-mailboxsettings>), and its first example sends the status and the times alone; the live test asks whether that is so for each part.
+  A draft remembers what the user changed; the rest of the form follows the server. An answer that has not all parts is not taken for the whole: they are read. An answer that says "done" and has the times or the audience as
+  they were is told as failed; a text in it is taken as it is there, for Exchange writes texts in its own way.
+  *When my-mail quits* (2026-12-23), what is on its way is waited for for at most 2 s, and what still waits for that is not sent any more: a change that goes out while the window closes could fail without anybody being told. A form stays kept and is there, not saved, at the next start; turning off that still waited is not done, and the reminder says at the next start that they are on. What was open is not kept either: they are read at the start.
+  A page whose account is not here (yet) is told so, and told again when it comes.
   Times are sent as UTC moments, computed with this computer's zone rules, because Microsoft knows zones by Windows' names; the zone that was
   chosen is kept here and shown again. The mailbox's own zone comes through CLDR's table. Turning off asks nothing; what it had is kept, so Undo gives back
-  the same dates and texts, or without an end when the time is over meanwhile. The outside text is kept when nobody outside gets it. "Not allowed outside" is
+  the same dates (the texts were never touched), or without an end when the time is over meanwhile. The outside text is kept when nobody outside gets it. "Not allowed outside" is
   what Microsoft stored after a save, compared with what was asked.
 - **Mail links** (RFC 6068) come from any web page. Taken: `to`, `cc`, `bcc`, `subject`, `body`. Refused and said: `attach` and `attachment`. Everything else is
   ignored without a word, as the RFC asks for unsafe headers. At most 64 KiB and 100 recipients; control characters are removed, addresses that are none are left out.
@@ -3028,6 +3183,7 @@ is answered by `Opened(Content)` with the texts for the three editors, then `Sta
 | `AttachFiles`, `AttachPicture`, `PictureAsFile`, `RemoveFile`, `TryFileAgain` | Pictures for the text come back as `Picture { place: true }`. |
 | `Send { anyway }` | `Closed(Sending)`, or `Blocked` with what has to be put right, or `Asked` (a file or a subject may be missing). While files are still being copied it waits for them, and what is typed meanwhile goes along. |
 | `DropOtherVersion { draft }` | After `ChangedElsewhere` with `still_draft`: this computer's draft stays and the other device's is deleted; `Notice::OtherNotDeleted` when that failed, and `ChangedElsewhere` once more, with the new time, when it was changed again since. `Start::OtherVersion` opens the other one as a mail of its own instead. |
+| `DiscardDraft { draft }` | For a row of the list, without a window: the draft is hidden and goes when the undo time is over. `DraftDiscarded`, then `UndoDiscard` as after `Discard`; or `DraftNotDiscarded` with why (it is gone, thrown away already, or in the outbox: that is `DeleteUnsent`). When its window is open, that one is thrown away and answers with `Closed(Discarded)`. |
 | `Save`, `Close { lose }`, `Discard`, `UndoDiscard` | `Closed` says what became of it; `CannotKeep` that it can be kept nowhere, and then only `lose` closes it. It also comes unasked, as soon as a text is longer than what can be kept (24 MiB). |
 
 `State(DraftState)` is everything but the texts, sent whole whenever some of it changed: the people, the files with their progress, and
@@ -3036,7 +3192,24 @@ too long. `Mention` has the words that speak of a file.
 
 **The outbox.** `Outbox` has every message, those that need the user first (`needs_you`: unsure, failed, sign-in), sent whole when it changed.
 `TakeBack` (Undo, "Open draft"), `Look`, `SendAgain`, `WasSent`, `SendWithoutFiles`, `DeleteUnsent` are the buttons; `QueryOutboxText`
-gives the text. Two states are about what another device did while the message waited, both among those that need the user:
+gives the text.
+
+`SendWithoutFiles` leaves out what the user was shown: while the files go up (`Files`) all of them, those that are there already, too; after a failure the
+ones `Failed { files }` names, which are all that are not with Microsoft and all that the user refused before, also after a restart; and all of them when it names none. The command
+carries the names that were shown (`files`, from `OutboxState::named_files`), so that they count, also when the message failed or went on in that moment. A picture in the text
+is left out only while it is not there. They are taken off the server's draft, the check before the sending has to find it without them, and otherwise nothing goes and it says `Failed`.
+Should an upload have had no answer and not be there, it may still arrive: then the mail becomes a new draft, and the old one is thrown away with whatever comes. When it is too late,
+`TooLate` answers. When it cannot be written down that they are left out, it says `Failed`, and it does not go after a restart either (§5). The time to undo begins again. A message that is deleted from the outbox and turns out to be sent is said to be: `OtherKept { was_sent }` when
+another device did it, `Sent` when it was an attempt of ours without an answer.
+
+Every command ends in something the interface can tell apart. `Answered { draft, to, result }` says it for those no window hears of (`UndoDiscard` without an opening,
+`DeleteUnsent`, `WasSent`, `SendAgain`, `SendWithoutFiles`, `Look`, a text of the outbox that cannot be read, the other version that is deleted): it is written down, or it is not and all is as
+before, except that files which could not be left out stay refused. Two other answers stand in its place: `TooLate`, and `Failed` for a message that waits when its files could not be left out. There is always exactly one: `TakeBack` that comes
+too late has only `TooLate`, which ends its opening too, and `UndoDiscard` with an opening for a message of the outbox only `Closed(Nothing)`. In an open mail `NotDone { compose, task, problem }`
+names what was not done (another account, a pasted picture without room, a picture as a file, a file taken out or tried again), and the mail's state follows as it still is. A failed `SetAccount` or `RemoveFile` is no failed
+saving, and `SaveState::Error` is not used for it. `SignaturePictureRefused` is for a picture no signature can show. `tests/answered.rs` has each.
+
+Two states are about what another device did while the message waited, both among those that need the user:
 
 | `OutboxState` and `Notice` | What happened | What helps |
 | --- | --- | --- |
@@ -3044,11 +3217,13 @@ gives the text. Two states are about what another device did while the message w
 | `DeletedElsewhere` | It was deleted there, so it was not sent. | `SendAgain` ("Send anyway"), `TakeBack`, `DeleteUnsent`. |
 
 They look like the other rows of "Needs you" and have a sentence of their own: "Already sent from another device" and "Deleted on another device, not
-sent". A file with `FileFault::CutOff` was still being copied when my-mail was closed: "my-mail was closed before this was copied. Attach it again."
+sent". A file with `FileFault::CutOff` was still being copied when my-mail was closed or the draft was thrown away: "This wasn't copied completely. Attach it again."
 What is unsent in an account, for the question before it is removed, is the rows of `Outbox` with that `account`; drafts and changes that wait for the server are not counted
 there. `Notice` is what toasts say: `Sending { left }` each second, `WaitsForFiles`, `WaitsForConnection`, `Sent`, `Failed`, `Unsure`, `TooLate`
-`ChangedElsewhere` (with when, and whether the other device still has a draft) and `OtherKept` (a draft that was thrown away here had been changed on
-another device: that version is still in Drafts). The number that needs the user goes to the notifications by itself (§9.9).
+`ChangedElsewhere` (with when, and whether the other device still has a draft), `SentChanged` and `OtherKept` (a draft that was thrown away here, or left behind by moving the mail
+to another account, had been changed or, `was_sent`, sent on another device: that version is still in Drafts or in Sent Items) and `CopyKept { subject, was_sent }` (the same of a
+copy that was saved with Microsoft alone because this computer had no room; it has no `DraftId`). A mail that went to another account while its old copy was sent from another device
+says `AlreadySent` as long as it still waits, and it waits until that is known; in an open window where Send was pressed it is `ChangedElsewhere` without `still_draft`. The number that needs the user goes to the notifications by itself (§9.9).
 
 **Signatures.** `QuerySignatures`, then `Signatures` after each change; `Add`, `Rename`, `Change`, `Remove` (with `UndoRemoveSignature`), `Choose` and
 `AttachSignaturePicture`. The undo time is the setting `SettingChange::UndoSend`.
@@ -3063,7 +3238,8 @@ text with its links and pictures, whatever the markup around them (`record::word
 | Request | Success proves | A refusal proves | No answer (lost, `408`, `5xx`, killed) proves |
 | --- | --- | --- | --- |
 | `POST` a new draft | It is there, and the answer is how it was at that moment. | `429`, `401`, `4xx`: nothing was made. | Nothing. It is looked for by its key. One that is found is ours only when it has the words we sent; otherwise somebody changed it since. |
-| `POST createReply…` | As above; what Exchange put into it is in the answer. | As above. | Nothing, and it has no key: a second one is made, and the first may stay in Drafts. |
+| `POST createReply…` | As above; what Exchange put into it is in the answer. | As above. | Nothing, and it has no key: a second one is made, and the first may stay in Drafts. With an answer its id is written down before its files are asked for, so that it stays the only one (`is_half_made`). |
+| The look for a new draft that is thrown away before its `POST` had an answer | It is thrown away. | - | Not there: it may still come. It is looked for again for ten minutes (`late_patience`), and anew after a restart. |
 | `PATCH` the text | The answer is the draft as **our** write left it: what every later look is compared with. | `429`, `401`, `4xx`: not written. | Nothing. The words were noted before the request. A draft that has them later is ours; one that is as before was not written; anything else is somebody's. |
 | The look after it | How the draft is **now**, which may be somebody's change already. It only says in which form our words are read back: it replaces the answer to the `PATCH` when the words are the same. | - | Nothing. The answer to the `PATCH` stays what is compared with. |
 | `POST` a file | It is there, under the id in the answer. That the message is still a draft was looked at right before. | Not there. | Nothing. A file of that name in the list is ours only when its content is. |
@@ -3080,7 +3256,7 @@ nobody received, or hides what they did. So files start only after the text was 
 (`POST`, `DELETE`, opening an upload session, its last range) the client looks whether it is still a draft (`GraphError::NotADraft` otherwise).
 
 A check is worth what it says for the one request that follows it. The client therefore never repeats `send`, the move to Deleted
-Items, the `PATCH` of the text, or a `POST` or `DELETE` of a file by itself, and none goes out later than 15 seconds after it was asked for (`Repeat::Checked`): turned
+Items, the `PATCH` of the text, or a `POST` or `DELETE` of a file by itself, and none goes out later than 3 seconds after it was asked for (`Repeat::Checked`): turned
 away or without an answer, the draft is compared again first. What the client does repeat on the way out:
 
 | Request | Repeated after | What the repeat can do |
@@ -3091,17 +3267,23 @@ away or without an answer, the draft is compared again first. What the client do
 
 **What waits, and what can happen meanwhile.** Text was lost, and mail sent unseen, wherever something waited and the rest of the world did not. These
 are all the places in the writing core that wait, and what holds in each. `tests/interleavings.rs` does these things in any order and at any moment, and
-checks after each run that no word is lost, nothing goes twice, nothing of another device goes unseen, and Sent Items says what was sent.
+checks after each run that no word is lost, nothing goes twice, nothing of another device goes unseen, Sent Items says what was sent, and what goes out is exactly what the
+user last saw and agreed to: recipients, text, files and account. Among the things it does are a disk that refuses what "Send without the files" changes, an old copy whose look-up takes
+longer than the sending, and another device's change to a copy that only Microsoft has. `tests/reviewed.rs` has what the review of 2026-12-23 found, each as a test of its own.
+
+How much that test sees was measured on 2026-12-23 by putting back 22 defects that reviews had found: it caught 16. Six it cannot express. Five have tests
+of their own: a kept body that says "no files", files that change while a draft is being opened, the other version opened in two ways at once, a half-typed address when the disk is
+full, and an account removed for good with a mail open. Nothing we write leads to the sixth, a stored draft that cannot be read whole, so only its refusal is there.
 
 | What waits | The user goes on (typing, a button) | Another device | A second opening | my-mail ends | The account goes |
 | --- | --- | --- | --- | --- | --- |
 | The editor's text (`ContentWanted`) | Heard; asked again before the window goes. | - | `Raise` | The interface gives it before it quits. After a crash: what was written down last. | The window goes on with another account. |
 | Writing down (the store) | Heard after it, before the window goes. The writing that closes the window is the last: the window takes no keys during it. | - | `Raise` | Done or not done, never half. | As above. |
-| Keeping it on the server because the store refuses | Stays unsaved here; written again, by the store too when it can. | Compared as any draft. | `Raise` | What the server took is there. | It is said that it is kept nowhere. |
+| Keeping it on the server because the store refuses | Stays unsaved here; written again, by the store too when it can. Send and Discard count when that is done. | Compared before it is written over or thrown away; what was made of it, a file added to it too, stays and is said (`CopyKept`). | `Raise` | What the server took is there. | It is said that it is kept nowhere. |
 | Copying a file | Send waits, and takes along what is typed. | - | `Raise` | "Attach it again"; with Send it is under "Needs you". | Goes on. |
 | Downloading a file to compare it | - (the text is stored) | Compared again after it. | Opening takes it out of the outbox. | Compared anew at the next start. | Stops; the draft stays. |
 | An upload | A file taken out is deleted after it. | "Still a draft?" before each request that attaches. | Shows the progress. | Looked for in the list, then sent again. | Stops; begins anew elsewhere. |
-| A request that writes or sends | Newer words are written after it. A mail being sent cannot be taken back (`TooLate`). | Compared before; the answer, or a look, says what happened. | Waits for the answer. | Found out at the next start. | The answer still counts. |
+| A request that writes or sends | Newer words are written after it. A mail being sent cannot be taken back (`TooLate`). | Compared before; the answer, or a look, says what happened. | Waits for the answer. A new draft that the list brings before its id is known here is found by its key; an answer has none, and there the one nobody wrote in gives way (`claim`). | Found out at the next start. | The answer still counts. |
 | Undo send, undo discard | Taken back, all of it. | Compared when the time is over, not when it began. | Opening takes it back. | Send: goes. Discard: is done at the next start. | Waits for the account. |
 | An opening | Discard and Close end it. | Read again when it is newer. | `Raise`, by draft and by message alike. | Nothing was changed. | `NotOpened`. |
 | Looking after a sending without an answer | "Needs you", at any time. | What went is compared with what is here. | Shows it as unsure. | Looked for again. | Waits for the account. |
@@ -3114,11 +3296,17 @@ my-mail ended before it.
 
 `DraftState::copying` names the files Send and Close wait for. While there are any the window can be written in; without one
 the next text is the last, so from the moment of Send, Close or Discard its fields take no more keys until the core says that the mail
-stays (`Blocked`, `Asked`, `CannotKeep`, `ChangedElsewhere`, or a `SaveState` that failed). A recipient who is half typed
+stays (`Blocked`, `Asked`, `CannotKeep`, a `SaveState` that failed, or after Send `ChangedElsewhere` without `still_draft`: what another
+device sent is not sent again unasked). `ChangedElsewhere` with `still_draft` stops nothing: Send, Close and Discard go on, and so do the locked fields. A recipient who is half typed
 is told as `Edited`, so that the core asks for the rest before the mail goes.
 
-Two gaps are left, and neither can be closed from here: what another device does between the last look and the request right after it (Graph has no "only if
-unchanged"), and the key pressed between the end of a copy and the moment the window hears of it.
+The last look and the request after it are asked with a token and a place among the mailbox's requests that were got before the look (`in_hand`), so nothing is waited for
+in between; `/send` leaves within 3 seconds of the look or not at all, and a look that took longer than that is repeated once. A message's text and addresses are two requests and
+are asked for again when their dates differ (`whole_message`). After a message went it is compared once more with what the last look saw; `Notice::SentChanged` says when it went with
+a change of another device.
+
+Three gaps are left, and none can be closed from here: what another device does between the last look and the request right after it (Graph has no "only if
+unchanged"), a file it adds to an answer in the moment in which the server makes it (it looks like one of the original's that do not go along), and the key pressed between the end of a copy and the moment the window hears of it.
 
 **How long a text may be.** To be sent, 8 MiB of the editor's HTML; to be kept, 24 MiB; and never more than 650 000 tags
 (`MAX_EDITOR_TAGS`). The tags are what costs: 24 MiB of nothing but short paragraphs or line breaks took up to 4.5 GB and 50 s to read back, too
@@ -3199,7 +3387,7 @@ in front, only the keys that work there.
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
-| `versionText`, `sourceText`, `madeWithText` | `QString` properties | "Version 1.0.0 · Flatpak from Flathub"; the address without "https://"; "Qt, SQLite, Ubuntu Sans and 214 Rust libraries". |
+| `versionText`, `sourceText`, `madeWithText` | `QString` properties | "Version 1.0.0 · Flatpak", or "Version 1.0.0" alone where how it was installed is not known; the address without "https://"; "Qt, SQLite, Ubuntu Sans and 214 Rust libraries". |
 | `copyDetails()` | invokable | `AppCommand::QueryDetails`, onto the clipboard. |
 | `openSource()`, `openReport()` | invokables | In the browser; the report carries nothing but the empty form. |
 
@@ -3228,7 +3416,8 @@ in front, only the keys that work there.
 | `fromDay`, `fromTime`, `untilDay`, `untilTime`, `zoneText`, `dateProblem` | `QString` properties | As written on the buttons, and what is wrong with them. |
 | `day`, `times`, `zones` | objects | `RepliesDay`, `RepliesTimes`, `RepliesZones`. |
 | `textNames`, `text`, `selectText(index)` | `QStringList` property, `int` property, invokable | Whose text is edited: none for a personal account, which has one text. |
-| `html`, `setHtml(text)`, `contentReplaced()` | `QString` property, invokable, signal | The text. The editor loads it when `contentReplaced` says so and never after its own change. |
+| `html`, `setHtml(text)`, `contentReplaced()` | `QString` property, invokable, signal | The text. The editor loads it when `contentReplaced` says so and never after its own change. What is typed at that moment stands, and is handed over (`setHtml`), which is taken whatever the page shows. |
+| `leaving()` | signal | Another account comes now: the editor hands over what was typed (`setHtml`) before that. |
 | `audience`, `setAudience(index)`, `unheardText` | `int` property, invokable, `QString` property | Anyone, only contacts, nobody; the sentence in place of the text when nobody gets it. |
 | `canCopyOther`, `copyOther()` | `bool` property, invokable | The organisation's text for everyone else. |
 | `saveText`, `canSave`, `save()`, `saving` | `QString` and `bool` properties, invokable | "Turn on" or "Save changes"; empty when there is nothing to save. "Off" is saved at once by `setMode(0)`, as the reminder's "Turn off" is. |
@@ -3316,7 +3505,10 @@ empty space under the folders (-1), and an entry may have `available: false`: it
 
 ## 10. Packaging
 
-One package: a **Flatpak** (`io.github.dogusp.my-mail`), published on Flathub. The KDE runtime
+Packages are downloaded from the project's GitHub release page (ROADMAP, phase 4). For Linux there are four: a
+`.deb` and an AppImage with a Qt of their own, an `.rpm` with Fedora's (DEVELOPMENT.md, "Packages"), and the
+**Flatpak** (`io.github.dogusp.my-mail`), the sandboxed way. The Flatpak is not on Flathub, whose rules accept no manifest written with AI help
+(2026-12-23). The KDE runtime
 only supplies Qt, WebEngine included (6.12, DEVELOPMENT.md, "Flatpak"); nothing of KDE's look is used. Distribution packages (Fedora, Arch…) are welcome
 from their packagers; the build needs nothing beyond `cargo` and Qt.
 

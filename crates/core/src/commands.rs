@@ -135,6 +135,7 @@ commands! {
     AcceptInvitation "accept-invitation" "Accept the invitation" Messages Messages "calendar" [] ["yes", "meeting", "rsvp"];
     TentativeInvitation "tentative-invitation" "Accept as tentative" Messages Messages "calendar" [] ["maybe", "meeting", "rsvp"];
     DeclineInvitation "decline-invitation" "Decline the invitation" Messages Messages "calendar" [] ["no", "meeting", "rsvp"];
+    ProposeTime "propose-time" "Propose a new time…" Messages Messages "calendar" [] ["meeting", "reschedule", "move", "another"];
     BlockPictures "block-pictures" "Block pictures from this sender" Messages Messages "block" [] ["images", "remote"];
     SaveAs "save-as" "Save as file…" Messages Messages "download" [] ["export", "eml", "download"];
     ViewSource "view-source" "View source" Messages Messages "code" [] ["headers", "raw", "original"];
@@ -234,6 +235,8 @@ pub struct Situation {
     pub tabs: bool,
     /// Whether the message shown is an invitation that can be answered.
     pub invitation: bool,
+    /// Whether another time can be proposed for it.
+    pub takes_proposals: bool,
     /// Whether pictures of its sender are always shown.
     pub pictures_allowed: bool,
     /// Whether there is something to undo.
@@ -248,6 +251,8 @@ pub struct Situation {
 pub enum Unavailable {
     /// Nothing is selected.
     NothingSelected,
+    /// Only drafts are that the server does not have: they are opened and thrown away, nothing else.
+    OnlyHere,
     /// It is for one message.
     OneMessage,
     /// No folder is open or in focus.
@@ -272,6 +277,8 @@ pub enum Unavailable {
     NoTabs,
     /// The message is no invitation.
     NoInvitation,
+    /// No other time can be proposed for the meeting.
+    NoProposals,
     /// The sender's pictures are blocked as it is.
     PicturesBlocked,
     /// The history is empty.
@@ -282,6 +289,7 @@ impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NothingSelected => f.write_str("Select a message first"),
+            Self::OnlyHere => f.write_str("Only on this computer"),
             Self::OneMessage => f.write_str("Select only one message"),
             Self::NoFolder => f.write_str("Open a folder first"),
             Self::KeepsName(name) => write!(f, "{} keeps its name", name.as_str()),
@@ -294,14 +302,53 @@ impl fmt::Display for Unavailable {
             Self::NotFrom(place) => write!(f, "Not from {place}"),
             Self::NoTabs => f.write_str("Only in the Inbox"),
             Self::NoInvitation => f.write_str("Not an invitation"),
+            Self::NoProposals => f.write_str("Not for this meeting"),
             Self::PicturesBlocked => f.write_str("Pictures are blocked already"),
             Self::NothingToUndo => f.write_str("Nothing to undo yet"),
         }
     }
 }
 
+/// How many are selected, with the drafts that only this computer has, which
+/// [`messages`](SelectionFacts::messages) does not count.
+#[must_use]
+pub fn selected(facts: &SelectionFacts) -> u32 {
+    let here = u32::try_from(facts.drafts_here.len()).unwrap_or(u32::MAX);
+    facts.messages.saturating_add(here)
+}
+
+/// Whether `id` can run on these drafts, which only this computer has.
+fn on_drafts_here(id: CommandId, drafts: usize) -> Result<(), Unavailable> {
+    match (id, drafts) {
+        (_, 0) => Err(Unavailable::NothingSelected),
+        (CommandId::Delete, _) | (CommandId::OpenWindow, 1) => Ok(()),
+        (CommandId::OpenWindow, _) => Err(Unavailable::OneMessage),
+        _ => Err(Unavailable::OnlyHere),
+    }
+}
+
 fn unless(problem: bool, why: Unavailable) -> Result<(), Unavailable> {
     if problem { Err(why) } else { Ok(()) }
+}
+
+/// Whether `id` can run on the open folder.
+fn on_folder(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
+    let Some(folder) = &now.folder else {
+        return Err(Unavailable::NoFolder);
+    };
+    let standard = folder.role != FolderRole::Regular;
+    match id {
+        CommandId::RenameFolder => unless(standard, Unavailable::KeepsName(folder.name.clone())),
+        CommandId::DeleteFolder => {
+            unless(standard, Unavailable::CannotBeDeleted(folder.name.clone()))
+        }
+        CommandId::EmptyFolder => unless(folder.total == 0, Unavailable::FolderEmpty),
+        CommandId::AddFavourite => unless(folder.favourite, Unavailable::Already("in Favourites")),
+        CommandId::RemoveFavourite => {
+            unless(!folder.favourite, Unavailable::Already("not in Favourites"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether `id` can run now.
@@ -311,8 +358,8 @@ fn unless(problem: bool, why: Unavailable) -> Result<(), Unavailable> {
 /// Why it cannot.
 pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
     let facts = &now.selection;
-    if command(id).on == On::Messages {
-        unless(facts.messages == 0, Unavailable::NothingSelected)?;
+    if command(id).on == On::Messages && facts.messages == 0 {
+        return on_drafts_here(id, facts.drafts_here.len());
     }
     let role = now.selected_in;
     let place = |wanted: FolderRole, name| unless(role == Some(wanted), Unavailable::NotFrom(name));
@@ -364,9 +411,12 @@ pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
         }
         CommandId::AcceptInvitation
         | CommandId::TentativeInvitation
-        | CommandId::DeclineInvitation => {
+        | CommandId::DeclineInvitation
+        | CommandId::ProposeTime => {
             unless(facts.messages > 1, Unavailable::OneMessage)?;
-            unless(!now.invitation, Unavailable::NoInvitation)
+            unless(!now.invitation, Unavailable::NoInvitation)?;
+            let proposes = id == CommandId::ProposeTime;
+            unless(proposes && !now.takes_proposals, Unavailable::NoProposals)
         }
         CommandId::NextTab | CommandId::PreviousTab => unless(!now.tabs, Unavailable::NoTabs),
         CommandId::MarkAllRead => {
@@ -382,28 +432,7 @@ pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
         | CommandId::DeleteFolder
         | CommandId::EmptyFolder
         | CommandId::AddFavourite
-        | CommandId::RemoveFavourite => {
-            let Some(folder) = &now.folder else {
-                return Err(Unavailable::NoFolder);
-            };
-            let standard = folder.role != FolderRole::Regular;
-            match id {
-                CommandId::RenameFolder => {
-                    unless(standard, Unavailable::KeepsName(folder.name.clone()))
-                }
-                CommandId::DeleteFolder => {
-                    unless(standard, Unavailable::CannotBeDeleted(folder.name.clone()))
-                }
-                CommandId::EmptyFolder => unless(folder.total == 0, Unavailable::FolderEmpty),
-                CommandId::AddFavourite => {
-                    unless(folder.favourite, Unavailable::Already("in Favourites"))
-                }
-                CommandId::RemoveFavourite => {
-                    unless(!folder.favourite, Unavailable::Already("not in Favourites"))
-                }
-                _ => Ok(()),
-            }
-        }
+        | CommandId::RemoveFavourite => on_folder(id, now),
         _ => Ok(()),
     }
 }
@@ -423,7 +452,10 @@ pub fn label(id: CommandId, now: &Situation) -> String {
         CommandId::Delete if now.selected_in_trash => {
             command(CommandId::DeleteForever).name.to_owned()
         }
-        CommandId::Delete if messages > 1 => format!("Delete {messages} messages"),
+        // It throws the drafts away too that only this computer has.
+        CommandId::Delete if selected(&now.selection) > 1 => {
+            format!("Delete {} messages", selected(&now.selection))
+        }
         CommandId::ToggleFlag if !flags(now) => "Clear flag".to_owned(),
         CommandId::Snooze if now.selection.snoozed > 0 => "Change the time…".to_owned(),
         CommandId::EmptyFolder => match &now.folder {
@@ -962,6 +994,8 @@ pub fn find_shortcuts(
 mod tests {
     use std::collections::HashSet;
 
+    use my_mail_model::DraftId;
+
     use super::*;
 
     fn folder(role: FolderRole, name: &str) -> FolderFacts {
@@ -976,7 +1010,7 @@ mod tests {
         }
     }
 
-    fn selected(messages: u32, role: FolderRole) -> Situation {
+    fn selected_in(messages: u32, role: FolderRole) -> Situation {
         Situation {
             selection: SelectionFacts {
                 messages,
@@ -1047,8 +1081,40 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_of_this_computer_is_opened_and_deleted_and_nothing_else() {
+        let drafts = |ids: &[i64]| {
+            let ids = ids.iter().map(|id| DraftId::from_raw(*id).unwrap());
+            ids.collect::<Vec<_>>()
+        };
+        let mut now = Situation::default();
+        now.selection.drafts_here = drafts(&[4]);
+        for command in COMMANDS.iter().filter(|command| command.on == On::Messages) {
+            match command.id {
+                CommandId::Delete | CommandId::OpenWindow => {
+                    assert_eq!(availability(command.id, &now), Ok(()));
+                }
+                id => assert_eq!(why(id, &now), "Only on this computer"),
+            }
+        }
+        assert_eq!(label(CommandId::Delete, &now), "Delete");
+        assert_eq!(ids(&message_menu(&now, |_| true)), [(0, "delete")]);
+        assert_eq!(ids(&several_actions(&now, |_| true)), [(0, "delete")]);
+        assert_eq!(ids(&more_menu(&now, |_| true)), []);
+        now.selection.drafts_here = drafts(&[4, 5]);
+        assert_eq!(why(CommandId::OpenWindow, &now), "Select only one message");
+        assert_eq!(label(CommandId::Delete, &now), "Delete 2 messages");
+        // Beside messages of the server, what is done to those is offered; Delete takes all.
+        let mut mixed = selected_in(2, FolderRole::Drafts);
+        mixed.selection.drafts_here = drafts(&[4]);
+        assert_eq!(selected(&mixed.selection), 3);
+        assert_eq!(label(CommandId::Archive, &mixed), "Archive 2 messages");
+        assert_eq!(label(CommandId::Delete, &mixed), "Delete 3 messages");
+        assert_eq!(availability(CommandId::ToggleFlag, &mixed), Ok(()));
+    }
+
+    #[test]
     fn what_does_not_apply_says_why() {
-        let mut now = selected(2, FolderRole::Inbox);
+        let mut now = selected_in(2, FolderRole::Inbox);
         assert_eq!(why(CommandId::Reply, &now), "Select only one message");
         // A conversation is answered at its newest message.
         now.one_to_answer = true;
@@ -1056,7 +1122,7 @@ mod tests {
         assert_eq!(why(CommandId::SaveAs, &now), "Select only one message");
         now.one_to_answer = false;
         assert_eq!(
-            why(CommandId::Forward, &selected(1, FolderRole::Drafts)),
+            why(CommandId::Forward, &selected_in(1, FolderRole::Drafts)),
             "Not from Drafts"
         );
         assert_eq!(
@@ -1082,11 +1148,15 @@ mod tests {
             "Pictures are blocked already"
         );
         assert_eq!(why(CommandId::DeclineInvitation, &now), "Not an invitation");
+        assert_eq!(why(CommandId::ProposeTime, &now), "Not an invitation");
         now.invitation = true;
+        assert_eq!(why(CommandId::ProposeTime, &now), "Not for this meeting");
+        now.takes_proposals = true;
         now.pictures_allowed = true;
         now.can_undo = true;
         for id in [
             CommandId::AcceptInvitation,
+            CommandId::ProposeTime,
             CommandId::BlockPictures,
             CommandId::Undo,
             CommandId::Reply,
@@ -1094,15 +1164,15 @@ mod tests {
             assert_eq!(availability(id, &now), Ok(()));
         }
         assert_eq!(
-            why(CommandId::Snooze, &selected(1, FolderRole::DeletedItems)),
+            why(CommandId::Snooze, &selected_in(1, FolderRole::DeletedItems)),
             "Not from Deleted Items"
         );
         assert_eq!(
-            why(CommandId::Junk, &selected(1, FolderRole::SentItems)),
+            why(CommandId::Junk, &selected_in(1, FolderRole::SentItems)),
             "Not from Sent Items"
         );
         assert_eq!(
-            why(CommandId::Archive, &selected(1, FolderRole::Archive)),
+            why(CommandId::Archive, &selected_in(1, FolderRole::Archive)),
             "Already in Archive"
         );
     }
@@ -1143,7 +1213,7 @@ mod tests {
     #[test]
     fn the_menus_are_the_boards() {
         let all = |_| true;
-        let one = message_menu(&selected(1, FolderRole::Inbox), all);
+        let one = message_menu(&selected_in(1, FolderRole::Inbox), all);
         assert_eq!(
             ids(&one),
             [
@@ -1167,32 +1237,32 @@ mod tests {
             ("Archive", "Backspace")
         );
         // What the interface does not have leaves no hole in the groups.
-        let without = message_menu(&selected(1, FolderRole::Inbox), |id| {
+        let without = message_menu(&selected_in(1, FolderRole::Inbox), |id| {
             command(id).group != Group::Writing
         });
         assert_eq!(ids(&without)[0], (0, "archive"));
 
-        let several = message_menu(&selected(12, FolderRole::Inbox), all);
+        let several = message_menu(&selected_in(12, FolderRole::Inbox), all);
         assert_eq!(several[0].text, "Archive 12 messages");
         assert_eq!(several[1].text, "Delete 12 messages");
-        let buttons = several_actions(&selected(12, FolderRole::Inbox), all);
+        let buttons = several_actions(&selected_in(12, FolderRole::Inbox), all);
         assert_eq!(buttons[0].text, "Archive");
         assert_eq!(buttons.last().unwrap().command, CommandId::Junk);
 
-        let deleted = message_menu(&selected(1, FolderRole::DeletedItems), all);
+        let deleted = message_menu(&selected_in(1, FolderRole::DeletedItems), all);
         assert_eq!(ids(&deleted)[0], (0, "move-to-inbox"));
         let last = deleted.last().unwrap();
         assert_eq!(
             (last.text.as_str(), last.destructive),
             ("Delete permanently…", true)
         );
-        let junk = message_menu(&selected(1, FolderRole::JunkEmail), all);
+        let junk = message_menu(&selected_in(1, FolderRole::JunkEmail), all);
         assert_eq!(ids(&junk)[..2], [(0, "not-junk"), (0, "delete")]);
         assert!(!junk[1].destructive && junk.last().unwrap().destructive);
-        let archive = message_menu(&selected(1, FolderRole::Archive), all);
+        let archive = message_menu(&selected_in(1, FolderRole::Archive), all);
         assert_eq!(ids(&archive)[0], (0, "move-to-inbox"));
 
-        let more = more_menu(&selected(1, FolderRole::Inbox), all);
+        let more = more_menu(&selected_in(1, FolderRole::Inbox), all);
         assert_eq!(
             ids(&more),
             [
@@ -1359,7 +1429,7 @@ mod tests {
 
     #[test]
     fn labels_say_what_happens() {
-        let mut now = selected(2, FolderRole::Inbox);
+        let mut now = selected_in(2, FolderRole::Inbox);
         now.selection.flagged = 1;
         assert!(flags(&now));
         assert_eq!(label(CommandId::ToggleFlag, &now), "Flag");

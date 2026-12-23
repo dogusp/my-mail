@@ -28,7 +28,8 @@ Toolbar {
 
     name: "Formatting"
     enabled: area !== null
-    height: Theme.headerHeight
+    // Large text in a narrow place gives it a second line.
+    height: Math.max(Theme.headerHeight, lines * Theme.control + (lines - 1) * Theme.space2 + 2 * Theme.space6)
 
     component Line: Item {
         implicitWidth: Theme.borderWidth + 2 * Theme.space6

@@ -70,6 +70,16 @@ FocusScope {
             accountsPage.accounts.answerRemoval(false)
     }
 
+    // Nothing has the keyboard but what this page is in.
+    function focusIsLost(): bool {
+        const now = accountsPage.Window.activeFocusItem
+        for (let item = accountsPage.parent; now && item; item = item.parent) {
+            if (item === now)
+                return true
+        }
+        return !now
+    }
+
     onVisibleChanged: if (!visible) leaveRemoval()
     Component.onDestruction: accounts.answerRemoval(false)
 
@@ -341,7 +351,8 @@ FocusScope {
         readonly property bool last: accountsPage.menuRow === rows.count - 1
 
         onClosed: {
-            if (rows.count > 0 && !accountsPage.activeFocus && !question.visible)
+            // Its row may be gone, and the focus with it. What a line of the menu opened keeps the focus.
+            if (rows.count > 0 && accountsPage.focusIsLost())
                 accountListControl.forceActiveFocus(accountsPage.returnReason)
         }
 

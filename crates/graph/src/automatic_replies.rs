@@ -70,6 +70,48 @@ impl fmt::Debug for AutomaticReplies {
     }
 }
 
+/// A change of the automatic replies. What is `None` stays as the mailbox has it.
+///
+/// Microsoft: "Existing properties that are not included in the request body will maintain their previous values
+/// [...]. For best performance you shouldn't include existing values that haven't changed"; its first example sets
+/// the status and the two times alone and gets the whole setting back
+/// (<https://learn.microsoft.com/graph/api/user-update-mailboxsettings>, read 2026-12-23).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct AutomaticRepliesChange {
+    /// When.
+    pub period: Option<ReplyPeriod>,
+    /// Who outside the organisation.
+    pub outside: Option<OutsideAudience>,
+    /// The answer to colleagues, as HTML.
+    pub inside_reply: Option<String>,
+    /// The answer to everybody else, as HTML.
+    pub outside_reply: Option<String>,
+}
+
+impl From<AutomaticReplies> for AutomaticRepliesChange {
+    /// All of them.
+    fn from(all: AutomaticReplies) -> Self {
+        Self {
+            period: Some(all.period),
+            outside: Some(all.outside),
+            inside_reply: Some(all.inside_reply),
+            outside_reply: Some(all.outside_reply),
+        }
+    }
+}
+
+impl fmt::Debug for AutomaticRepliesChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = |text: &Option<String>| text.as_ref().map(String::len);
+        f.debug_struct("AutomaticRepliesChange")
+            .field("period", &self.period)
+            .field("outside", &self.outside)
+            .field("inside_reply_bytes", &bytes(&self.inside_reply))
+            .field("outside_reply_bytes", &bytes(&self.outside_reply))
+            .finish()
+    }
+}
+
 impl<T: AccessTokens> GraphClient<T> {
     /// The mailbox's automatic replies.
     ///
@@ -98,53 +140,73 @@ impl<T: AccessTokens> GraphClient<T> {
         Ok(zone.map(|time| time.zone().to_owned()))
     }
 
-    /// Sets the mailbox's automatic replies, all of them; the answer is what the mailbox keeps.
+    /// Changes the mailbox's automatic replies; the answer is all that the mailbox keeps then.
     ///
     /// While they are off, or on without an end, a period the mailbox had stays stored there
     /// unused.
     ///
     /// # Errors
     ///
-    /// Any [`GraphError`]; Graph refuses a period that is over.
-    pub async fn set_automatic_replies(
+    /// Any [`GraphError`]; Graph refuses a period that is over. An answer that leaves out what was not changed
+    /// is refused too: taken for the whole, it would show empty texts.
+    pub async fn change_automatic_replies(
         &self,
-        replies: &AutomaticReplies,
+        change: &AutomaticRepliesChange,
     ) -> Result<AutomaticReplies, GraphError> {
-        if replies.inside_reply.len().max(replies.outside_reply.len()) > MAX_REPLY_BYTES {
+        let texts = [&change.inside_reply, &change.outside_reply];
+        if texts.iter().any(|text| {
+            text.as_ref()
+                .is_some_and(|text| text.len() > MAX_REPLY_BYTES)
+        }) {
             return Err(GraphError::InvalidInput("the automatic reply is too long"));
+        }
+        if *change == AutomaticRepliesChange::default() {
+            return Err(GraphError::InvalidInput(
+                "nothing of the automatic replies is to be changed",
+            ));
         }
         let call = Call::patch(self.me(["mailboxSettings"]), Repeat::Harmless)
             .prefer(HeaderValue::from_static("return=representation"))
-            .json(&json!({ "automaticRepliesSetting": to_json(replies) }));
+            .json(&json!({ "automaticRepliesSetting": to_json(change) }));
         self.answer(&call, |settings| {
-            parse(
-                settings
-                    .get("automaticRepliesSetting")
-                    .ok_or("the answer has no automatic replies")?,
-            )
+            let setting = settings
+                .get("automaticRepliesSetting")
+                .ok_or("the answer has no automatic replies")?;
+            let has = |name| setting.get(name).is_some();
+            if !has("internalReplyMessage") || !has("externalReplyMessage") {
+                return Err("the answer has not all of the automatic replies");
+            }
+            parse(setting)
         })
         .await
     }
 }
 
-fn to_json(replies: &AutomaticReplies) -> Value {
-    let mut setting = json!({
-        "status": match &replies.period {
+fn to_json(change: &AutomaticRepliesChange) -> Value {
+    let mut setting = json!({});
+    if let Some(period) = &change.period {
+        setting["status"] = json!(match period {
             ReplyPeriod::Off => "disabled",
             ReplyPeriod::Always => "alwaysEnabled",
             ReplyPeriod::Between { .. } => "scheduled",
-        },
-        "externalAudience": match replies.outside {
+        });
+        if let ReplyPeriod::Between { start, end } = period {
+            setting["scheduledStartDateTime"] = start.to_json();
+            setting["scheduledEndDateTime"] = end.to_json();
+        }
+    }
+    if let Some(outside) = change.outside {
+        setting["externalAudience"] = json!(match outside {
             OutsideAudience::Nobody => "none",
             OutsideAudience::Contacts => "contactsOnly",
             OutsideAudience::Everybody => "all",
-        },
-        "internalReplyMessage": replies.inside_reply,
-        "externalReplyMessage": replies.outside_reply,
-    });
-    if let ReplyPeriod::Between { start, end } = &replies.period {
-        setting["scheduledStartDateTime"] = start.to_json();
-        setting["scheduledEndDateTime"] = end.to_json();
+        });
+    }
+    if let Some(text) = &change.inside_reply {
+        setting["internalReplyMessage"] = json!(text);
+    }
+    if let Some(text) = &change.outside_reply {
+        setting["externalReplyMessage"] = json!(text);
     }
     setting
 }
@@ -217,19 +279,19 @@ mod tests {
                 outside,
                 ..away()
             };
-            assert_eq!(parse(&to_json(&replies)), Ok(replies));
+            assert_eq!(parse(&to_json(&replies.clone().into())), Ok(replies));
         }
         // A period belongs to the scheduled ones only.
         let always = AutomaticReplies {
             period: ReplyPeriod::Always,
             ..away()
         };
-        assert_eq!(to_json(&always).get("scheduledStartDateTime"), None);
+        assert_eq!(to_json(&always.into()).get("scheduledStartDateTime"), None);
     }
 
     #[test]
     fn what_cannot_be_read_is_refused() {
-        let good = to_json(&away());
+        let good = to_json(&away().into());
         for (field, bad, problem) in [
             (
                 "status",
@@ -273,5 +335,7 @@ mod tests {
         }
         assert!(parse(&json!([])).is_err());
         assert!(!format!("{:?}", away()).contains("January"));
+        let change = AutomaticRepliesChange::from(away());
+        assert!(!format!("{change:?}").contains("January"));
     }
 }

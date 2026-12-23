@@ -16,7 +16,7 @@ people who want their Microsoft 365 mail without Outlook.
 - **A day at a glance:** today's agenda and the next 7 days (read only), the next meeting, notifications.
 - **Undo** for what you do to your mail, sending included; only permanent deletion cannot be taken back. A
   command palette has every command.
-- **Linux only, done properly.** No Windows or macOS version, ever: every hour goes into Linux. It draws
+- **Linux first, done properly.** Windows and macOS versions are planned from the same code; neither exists yet. It draws
   its own interface, so GNOME, KDE Plasma, Xfce or a bare Wayland compositor show the same window;
   Wayland first, X11 too.
 - **Safe with what strangers send.** Mail content is untrusted: HTML is sanitised, scripts never run,
@@ -37,7 +37,7 @@ and JMAP accounts.
 
 Rust (core: accounts, sync, storage, search) · Qt 6 Qt Quick (interface, drawn by our own controls) ·
 `cxx-qt` (the bridge) · SQLite (local cache and FTS5 full-text search) · Qt WebEngine (showing
-HTML mail, sandboxed). The package will be a Flatpak on Flathub.
+HTML mail, sandboxed). The packages will be on the project's GitHub release page.
 
 How it is made is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), how it looks and behaves in
 [docs/DESIGN.md](docs/DESIGN.md).

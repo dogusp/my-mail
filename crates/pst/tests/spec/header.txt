@@ -1,0 +1,37 @@
+# 3.2: a header
+# From [MS-PST], Microsoft Corporation, whose notice allows samples of the document in implementations.
+# Lines of zeros are left out.
+@0 234
+000 2142444e0ea99a37534d170013000101
+010 5c070000d07b990b0400000001000000
+020 54020000000000004500000000040000
+030 00040000040400000040000002000100
+040 04040000000400000004000000800000
+050 00040000000400000004000000040000
+060 04040000040400000404000000040000
+070 00040000000400000004000000040000
+080 00040000000400000004000000040000
+090 00040000000400000004000000040000
+0a0 00040000000400000f04000000000000
+0b0 000000000000000000249f0000000000
+0c0 00449b000000000040f2120000000000
+0d0 00000000000000004b02000000000000
+0e0 00529000000000005302000000000000
+0f0 000a9000000000000200000000000000
+100 ffffffffffffffffffffffffffffffff
+110 ffffffffffffffffffffffffffffffff
+120 ffffffffffffffffffffffffffffffff
+130 ffffffffffffffffffffffffffffffff
+140 ffffffffffffffffffffffffffffffff
+150 ffffffffffffffffffffffffffffffff
+160 ffffffffffffffffffffffffffffffff
+170 ffffffffffffffffffffffffffffffff
+180 ffffffffffffffffffffffffffffffff
+190 ffffffffffffffffffffffffffffffff
+1a0 ffffffffffffffffffffffffffffffff
+1b0 ffffffffffffffffffffffffffffffff
+1c0 ffffffffffffffffffffffffffffffff
+1d0 ffffffffffffffffffffffffffffffff
+1e0 ffffffffffffffffffffffffffffffff
+1f0 ffffffffffffffffffffffffffffffff
+200 800100003414000000000000d683d21f

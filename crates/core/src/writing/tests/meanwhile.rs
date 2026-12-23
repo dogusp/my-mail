@@ -7,7 +7,7 @@ use super::super::*;
 use super::elsewhere::{
     change, is_changed_elsewhere, late, ours_went_and_theirs_stays, server_has_it,
 };
-use super::support::{Bench, Fault, Mail, Tokens};
+use super::support::{Act, Bench, Fault, Mail, Tokens};
 use crate::Event;
 
 fn undo(bench: &Bench) {
@@ -272,6 +272,7 @@ async fn a_discarded_draft_that_was_changed_elsewhere_stays_there() {
             matches!(
                 told,
                 Notice::OtherKept {
+                    was_sent: false,
                     changed_at: Some(_),
                     ..
                 }
@@ -283,6 +284,34 @@ async fn a_discarded_draft_that_was_changed_elsewhere_stays_there() {
         bench.store.drafts().await.unwrap().is_empty(),
         "ours is gone"
     );
+}
+
+/// What another device sent is no draft to throw away. The user hears of it, above all when the mail went on
+/// from another account and would reach everybody twice.
+#[tokio::test]
+async fn a_copy_that_was_sent_elsewhere_is_told_when_it_is_left_behind() {
+    for is_moved in [false, true] {
+        let mut bench = Bench::new().await;
+        let second = bench.second_account().await;
+        let compose = bench.written("mine").await;
+        bench.saved(compose).await;
+        bench
+            .graph
+            .elsewhere(|mails| mails.values_mut().for_each(|mail| mail.is_draft = false));
+        if is_moved {
+            bench.send(WritingCommand::SetAccount {
+                compose,
+                account: second,
+            });
+        } else {
+            bench.send(WritingCommand::Discard { compose });
+        }
+        bench
+            .notice(|told| matches!(told, Notice::OtherKept { was_sent: true, .. }))
+            .await;
+        assert!(!bench.graph.mails()[0].is_deleted);
+        bench.stop().await;
+    }
 }
 
 /// The account goes and comes back while the message is being sent.
@@ -378,14 +407,9 @@ async fn account_removed_for_good_with_a_mail_open() {
         compose,
         anyway: true,
     });
-    let end = tokio::time::Instant::now() + Duration::from_secs(3);
-    let _ = tokio::time::timeout_at(end, async {
-        loop {
-            bench.event().await;
-        }
-    })
-    .await;
-    assert_eq!(bench.graph.sent().first().map(|m| m.files.len()), Some(1));
+    bench.notice(|n| matches!(n, Notice::Sent { .. })).await;
+    let sent = bench.graph.sent();
+    assert_eq!((sent.len(), sent[0].files.len()), (1, 1));
 }
 
 /// Send waits for a copy; the user goes on typing meanwhile.
@@ -979,6 +1003,32 @@ async fn another_version_that_changed_again_is_asked_about_again() {
     bench.send(WritingCommand::DropOtherVersion { draft });
     bench
         .until("it is deleted", async || is_deleted(&bench))
+        .await;
+}
+
+/// A file that another device adds changes no date. The version it is in is not thrown away for one without it.
+#[tokio::test]
+async fn another_version_that_got_a_file_is_asked_about_again() {
+    let mut bench = Bench::new().await;
+    let compose = bench.written("first").await;
+    let draft = bench.saved(compose).await.draft.unwrap();
+    bench
+        .graph
+        .elsewhere(|mails| mails.values_mut().for_each(change));
+    let id = bench.graph.mails()[0].id.clone();
+    bench.write(compose, "mine");
+    let first = bench.notice(is_changed_elsewhere).await;
+    bench.graph.act(&id, Act::File, "theirs");
+    bench.send(WritingCommand::DropOtherVersion { draft });
+    assert_eq!(bench.notice(is_changed_elsewhere).await, first);
+    let of_other = |bench: &Bench| {
+        let mails = bench.graph.mails();
+        mails.into_iter().find(|mail| mail.id == id).unwrap()
+    };
+    assert!(!of_other(&bench).is_deleted);
+    bench.send(WritingCommand::DropOtherVersion { draft });
+    bench
+        .until("it is deleted", async || of_other(&bench).is_deleted)
         .await;
 }
 

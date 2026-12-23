@@ -1,0 +1,159 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('00000000-0000-4000-8000-000000000001')/calendarView",
+  "value": [
+    {
+      "@odata.etag": "W/\"FAKEkey0103==\"",
+      "id": "AAkALgAAFAKEevent0103AAA=",
+      "changeKey": "FAKEkey0103==",
+      "categories": [],
+      "transactionId": null,
+      "originalStartTimeZone": "W. Europe Standard Time",
+      "originalEndTimeZone": "W. Europe Standard Time",
+      "iCalUId": "040000008200E00074C5B7101A82E008FAKE0103",
+      "reminderMinutesBeforeStart": 15,
+      "isReminderOn": true,
+      "hasAttachments": false,
+      "subject": "Stand-up",
+      "bodyPreview": "",
+      "importance": "normal",
+      "sensitivity": "normal",
+      "isAllDay": false,
+      "isCancelled": false,
+      "isOrganizer": true,
+      "responseRequested": true,
+      "seriesMasterId": "AAkALgAAFAKEseries0100AAA=",
+      "showAs": "busy",
+      "type": "occurrence",
+      "webLink": "https://outlook.office365.com/owa/?itemid=FAKE",
+      "onlineMeetingUrl": null,
+      "isOnlineMeeting": false,
+      "onlineMeetingProvider": "unknown",
+      "allowNewTimeProposals": true,
+      "isDraft": false,
+      "hideAttendees": false,
+      "recurrence": null,
+      "responseStatus": {
+        "response": "organizer",
+        "time": "0001-01-01T00:00:00Z"
+      },
+      "start": {
+        "dateTime": "2026-12-16T08:30:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-12-16T08:45:00.0000000",
+        "timeZone": "UTC"
+      },
+      "location": {
+        "displayName": "",
+        "locationType": "default",
+        "uniqueIdType": "unknown",
+        "address": {},
+        "coordinates": {}
+      },
+      "locations": [],
+      "attendees": [],
+      "organizer": {
+        "emailAddress": {
+          "name": "Test User",
+          "address": "user@example.com"
+        }
+      },
+      "onlineMeeting": null
+    },
+    {
+      "@odata.etag": "W/\"FAKEkey0101==\"",
+      "id": "AAkALgAAFAKEevent0101AAA=",
+      "changeKey": "FAKEkey0101==",
+      "categories": [],
+      "transactionId": null,
+      "originalStartTimeZone": "W. Europe Standard Time",
+      "originalEndTimeZone": "W. Europe Standard Time",
+      "iCalUId": "040000008200E00074C5B7101A82E008FAKE0101",
+      "reminderMinutesBeforeStart": 15,
+      "isReminderOn": true,
+      "hasAttachments": false,
+      "subject": "Design review",
+      "bodyPreview": "Please bring the drawings.\r\n________________________________\r\nJoin the meeting",
+      "importance": "normal",
+      "sensitivity": "normal",
+      "isAllDay": false,
+      "isCancelled": false,
+      "isOrganizer": true,
+      "responseRequested": true,
+      "seriesMasterId": null,
+      "showAs": "busy",
+      "type": "singleInstance",
+      "webLink": "https://outlook.office365.com/owa/?itemid=FAKE",
+      "onlineMeetingUrl": null,
+      "isOnlineMeeting": true,
+      "onlineMeetingProvider": "teamsForBusiness",
+      "allowNewTimeProposals": true,
+      "isDraft": false,
+      "hideAttendees": false,
+      "recurrence": null,
+      "responseStatus": {
+        "response": "organizer",
+        "time": "0001-01-01T00:00:00Z"
+      },
+      "start": {
+        "dateTime": "2026-12-15T12:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-12-15T13:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "location": {
+        "displayName": "Room 4",
+        "locationType": "conferenceRoom",
+        "uniqueId": "room4@example.com",
+        "uniqueIdType": "directory",
+        "locationEmailAddress": "room4@example.com"
+      },
+      "locations": [
+        {
+          "displayName": "Room 4",
+          "locationType": "conferenceRoom",
+          "uniqueId": "room4@example.com",
+          "uniqueIdType": "directory",
+          "locationEmailAddress": "room4@example.com"
+        }
+      ],
+      "attendees": [
+        {
+          "type": "required",
+          "status": {
+            "response": "accepted",
+            "time": "2026-12-14T09:12:00Z"
+          },
+          "emailAddress": {
+            "name": "Jonas Weber",
+            "address": "jonas@example.com"
+          }
+        },
+        {
+          "type": "optional",
+          "status": {
+            "response": "none",
+            "time": "0001-01-01T00:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Lena Fuchs",
+            "address": "lena@example.com"
+          }
+        }
+      ],
+      "organizer": {
+        "emailAddress": {
+          "name": "Test User",
+          "address": "user@example.com"
+        }
+      },
+      "onlineMeeting": {
+        "joinUrl": "https://teams.example.com/l/meetup-join/FAKE3"
+      }
+    }
+  ],
+  "@odata.nextLink": "{{base}}/me/calendar/calendarView?startDateTime=FAKE&$skip=2"
+}

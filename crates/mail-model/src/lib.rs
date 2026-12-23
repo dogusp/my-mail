@@ -22,6 +22,7 @@ mod file_name;
 mod folder;
 mod guid;
 mod ids;
+mod internet;
 mod list;
 mod message;
 mod text;
@@ -50,6 +51,7 @@ pub use ids::{
     ConversationId, DeltaCursor, DeltaLink, DraftId, FolderId, MAX_DELTA_LINK_LEN,
     MAX_SERVER_ID_LEN, MessageId, ParseIdError, ServerId, StepId,
 };
+pub use internet::is_public_address;
 pub use list::{ConversationKey, Grouping, ListFilter, ListScope, ListView, SortBy};
 pub use message::{
     CONVERSATION_PARTICIPANTS, ClaimedAddress, Classification, ConversationSummary, FlagStatus,

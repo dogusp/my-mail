@@ -1,0 +1,73 @@
+[package]
+name = "my-mail-dav"
+description = "Calendars and contacts at servers that speak CalDAV and CardDAV: finding them, what is in them, what changed, and changing them without writing over anybody."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes = "1.12.2"
+# Nonces of the digest sign-in.
+getrandom.workspace = true
+# SRV and TXT records, as crates/discover, which says why.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+httpdate.workspace = true
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+# The digest sign-in, which Baïkal has on by default, is MD5 at most servers (RFC 7616). In the tree
+# already, MIT or Apache-2.0. Nothing else is made with it.
+md-5 = { version = "0.11.0", default-features = false }
+# Only with `test-endpoints`: the guard that ends a test which would reach a real server.
+my-mail-auth = { workspace = true, optional = true }
+# What calendars and contacts say.
+my-mail-ical.workspace = true
+# Which addresses are on the public internet.
+my-mail-model.workspace = true
+# Host names, passwords and servers' texts as every other crate holds them.
+my-mail-net.workspace = true
+# The registrable domain of a host, as crates/discover.
+psl = "2.1.282"
+# WebDAV's answers, a stranger's XML. As crates/discover: no DTD, no expansion of entities.
+quick-xml = { version = "0.43.0", default-features = false }
+# As crates/discover: rustls with the platform's certificates; system proxies are honoured.
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"] }
+# To tell why a certificate was refused; the version reqwest has.
+rustls = { version = "0.23.49", default-features = false, features = ["std"] }
+secrecy.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros"] }
+tracing.workspace = true
+url.workspace = true
+
+# Only with `test-endpoints`: the fake server.
+rcgen = { version = "0.14.12", optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"], optional = true }
+
+[features]
+# Tests answer names themselves, trust a certificate of their own and use other ports; brings the
+# fake server (`fake`) for the crates above. Off in every build of the app.
+test-endpoints = [
+    "dep:my-mail-auth",
+    "dep:rcgen",
+    "dep:tokio-rustls",
+    "my-mail-auth/test-endpoints",
+    "my-mail-net/test-endpoints",
+    "tokio/io-util",
+]
+# Exposes the readers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
+fuzzing = []
+
+[dev-dependencies]
+my-mail-dav = { path = ".", features = ["test-endpoints", "fuzzing"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "net", "sync"] }
+# To read what is logged.
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

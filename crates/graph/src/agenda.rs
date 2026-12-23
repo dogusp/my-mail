@@ -31,7 +31,7 @@ const MAX_EVENTS: usize = 2_500;
 const MAX_PREVIEW_CHARS: usize = 255;
 /// How many underscores in a row begin what Teams adds under an invitation's own words (how to
 /// join, the meeting's number and passcode).
-const RULE: &str = "__________";
+pub(crate) const RULE: &str = "__________";
 
 /// Somebody invited to a meeting. `Debug` shows no name and no address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,7 +136,7 @@ fn people(value: Option<&Value>) -> Vec<Invited> {
 }
 
 /// A description's own words: what is above the rule Teams draws.
-fn own_words(preview: &str) -> String {
+pub(crate) fn own_words(preview: &str) -> String {
     let own = preview.split(RULE).next().unwrap_or_default();
     text::one_line(own, MAX_PREVIEW_CHARS)
 }

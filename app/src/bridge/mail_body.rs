@@ -4,7 +4,7 @@
 use my_mail_sanitize::PageColours;
 
 use super::mail_engine::EngineProblem;
-use super::mail_page::{Deliver, Load};
+use super::mail_page::{Deliver, Load, Missing, ask_again};
 
 /// What the engine shows when there is no page: the message before is gone from its memory.
 const EMPTY_PAGE: &str = "about:blank";
@@ -131,9 +131,26 @@ impl Body {
         self.load.as_ref().is_some_and(Load::is_starved)
     }
 
-    /// Loads the page again for the pictures there may be room for now. False when it lacks none.
-    pub(crate) fn feed(&mut self, deliver: Deliver) -> bool {
-        let again = self.is_starved();
+    /// Whether it is shown without pictures that [`feed`](Self::feed) may bring when the reader asks.
+    pub(crate) fn lacks_pictures(&self) -> bool {
+        self.load.as_ref().is_some_and(Load::lacks_pictures)
+    }
+
+    /// The page's name and what is to be said of its pictures. `None` while that is not known: with no page,
+    /// and until it is drawn, when nothing was missed so far.
+    pub(crate) fn missing(&self) -> Option<(&str, Missing)> {
+        let missing = self.load.as_ref()?.missing();
+        let is_known = missing != Missing::Nothing || self.stage == Stage::Shown;
+        is_known.then_some((&*self.page, missing))
+    }
+
+    /// Loads the page again for the pictures there may be room for now: by itself those that are here,
+    /// and when the reader `asked` also those that have to be fetched once more. False when it lacks none.
+    pub(crate) fn feed(&mut self, asked: bool, deliver: Deliver) -> bool {
+        let again = self.is_starved() || (asked && self.lacks_pictures());
+        if again && asked {
+            ask_again(&self.page);
+        }
         if again {
             self.start(deliver);
         }
@@ -231,6 +248,7 @@ mod tests {
         background: BLACK,
         text: BLACK,
         link: BLACK,
+        quote: BLACK,
         dark: true,
     };
     const LIGHT: PageColours = PageColours {
@@ -271,18 +289,33 @@ mod tests {
             .collect();
         let mut bodies = [Body::default(), Body::default(), Body::default()];
         for (body, page) in bodies.iter_mut().zip(&pages) {
-            assert!(!body.is_starved() && !body.feed(nobody()));
+            assert!(!body.is_starved() && !body.feed(false, nobody()));
             body.show(page.name(), DARK, nobody());
         }
         let [first, second, third] = &mut bodies;
         assert!(!first.is_starved() && !second.is_starved() && third.is_starved());
-        assert!(third.feed(nobody()) && third.is_starved(), "still no room");
+        assert_eq!(first.missing(), None, "it is not drawn yet");
+        assert_eq!(third.missing(), Some((pages[2].name(), Missing::Askable)));
+        assert!(
+            third.feed(true, nobody()) && third.lacks_pictures(),
+            "still no room"
+        );
         let before = third.address();
         first.show("", DARK, nobody());
-        assert!(third.feed(nobody()) && !third.is_starved());
+        assert!(third.feed(false, nobody()) && !third.is_starved());
         assert_ne!(third.address(), before);
         assert_eq!(third.stage(), Stage::Loading);
-        assert!(!third.feed(nobody()), "it has them all");
+        assert!(
+            !third.lacks_pictures() && !third.feed(true, nobody()),
+            "it has them all"
+        );
+        assert_eq!(third.missing(), None);
+        serve(third);
+        third.arrived();
+        third.drawn();
+        assert_eq!(third.missing(), Some((pages[2].name(), Missing::Nothing)));
+        first.show("", LIGHT, nobody());
+        assert_eq!(first.missing(), None, "it shows nothing");
     }
 
     /// The engine asks for the page.
