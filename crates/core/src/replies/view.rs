@@ -216,10 +216,12 @@ pub enum RepliesCommand {
     },
     /// The page closed.
     Close,
-    /// The form as it is now. It is kept, also over a restart, until it is saved or discarded.
+    /// The user changed the form. It is kept, also over a restart, until it is saved or discarded.
     Edit {
         /// The account.
         account: AccountId,
+        /// The form as it was on the page before this change: only what differs from it is a change of the user's.
+        before: RepliesForm,
         /// The form.
         form: RepliesForm,
     },

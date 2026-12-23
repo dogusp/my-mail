@@ -157,6 +157,31 @@ TestCase {
         verify(editor.html().includes("Something else"))
     }
 
+    function test_the_caret_stays_when_another_device_changed_the_text() {
+        const h = make("between")
+        const editor = find(h, "replyEditor")
+        // The stand-in leaves the document as it is; here the caret needs a text to stand in.
+        const fill = () => { editor.text = Editor.texts[Editor.texts.length - 1].html }
+        Editor.textsChanged.connect(fill)
+        h.replies.html = "Something else"
+        h.replies.contentReplaced()
+        editor.forceActiveFocus()
+        editor.cursorPosition = 6
+        h.replies.html = "Something quite else"
+        h.replies.contentReplaced()
+        verify(editor.html().includes("quite"))
+        compare(editor.cursorPosition, 6)
+        h.replies.html = "Some"
+        h.replies.contentReplaced()
+        compare(editor.cursorPosition, 4, "no further than there is text")
+        verify(editor.activeFocus)
+        // The other text is read from its start.
+        editor.cursorPosition = 3
+        h.replies.selectText(1)
+        compare(editor.cursorPosition, 0)
+        Editor.textsChanged.disconnect(fill)
+    }
+
     function test_what_is_typed_is_handed_over_before_another_account_comes() {
         const h = make("between")
         const editor = find(h, "replyEditor")

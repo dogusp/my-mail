@@ -17,6 +17,18 @@ SettingsPage {
     readonly property bool speaking: formShown && replies.mode > 0
     readonly property alias editor: replyText
 
+    // Which text the editor has.
+    property string loaded: ""
+
+    // Where another device changed the text that is edited, the caret stays where it was, as far as there is text.
+    function load() {
+        const at = replyText.cursorPosition
+        const which = replies.account + " " + replies.text
+        replyText.load(replies.html)
+        replyText.cursorPosition = loaded === which ? Math.min(at, replyText.length) : 0
+        loaded = which
+    }
+
     // What is written so far is kept before anything replaces it.
     function keep() {
         settle.stop()
@@ -47,7 +59,7 @@ SettingsPage {
                 return
             }
             settle.stop()
-            replyText.load(page.replies.html)
+            page.load()
             replyText.dirty = false
         }
 
@@ -458,7 +470,7 @@ SettingsPage {
                     font.pixelSize: Theme.textBase
                     minimumLineHeight: Theme.paragraphLine
                     readOnly: page.fixed || page.replies.saving
-                    Component.onCompleted: load(page.replies.html)
+                    Component.onCompleted: page.load()
                     onEdited: {
                         dirty = true
                         settle.restart()

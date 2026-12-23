@@ -541,9 +541,13 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 self.asked(account, |course, _| course.opened());
             }
             RepliesCommand::Close => self.page = None,
-            RepliesCommand::Edit { account, form } => {
+            RepliesCommand::Edit {
+                account,
+                before,
+                form,
+            } => {
                 self.asked(account, |course, _| {
-                    course.edit(form);
+                    course.edit(&before, form);
                     Step::default()
                 });
                 self.keep(account).await;

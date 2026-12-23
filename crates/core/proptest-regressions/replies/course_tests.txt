@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 94ecb3f94004ffded5d43307d2d1778b7d83d3e7c555c2dcc5c6119b1b4084ec # shrinks to acts = [Write(Outside(Contacts)), TryAgain, Ends { way: Ignored, altered: false }, Other(Outside(Nobody))]

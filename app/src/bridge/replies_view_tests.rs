@@ -100,10 +100,12 @@ impl Bench {
     }
 
     fn edit(&self, change: impl FnOnce(&mut RepliesForm)) -> Effect {
-        let mut form = self.view.form.clone().expect("a form");
+        let before = self.view.form.clone().expect("a form");
+        let mut form = before.clone();
         change(&mut form);
         send(RepliesCommand::Edit {
             account: self.work,
+            before,
             form,
         })
     }
@@ -489,9 +491,10 @@ fn what_cannot_be_read_is_never_a_form() {
         [Effect::Tell(Notice { error: true, offer: Some(("Copy the link", Offer::Copy(link))), .. })]
             if *link == url
     ));
-    // The form comes back with its text.
+    // The form comes back with its text, which the editor still has.
     let back = page(account, RepliesMode::On);
-    assert_eq!(bench.told(back), [Effect::ContentReplaced]);
+    assert_eq!(bench.told(back), []);
+    assert_eq!(bench.face().state, "form");
 }
 
 #[test]
@@ -624,9 +627,15 @@ fn what_was_typed_last_is_kept_whatever_the_page_shows() {
     let mut bench = Bench::with(RepliesMode::On);
     let account = bench.work;
     let typed = |bench: &mut Bench, text: &str| {
+        let view = &bench.view;
+        let before = view.form.clone().or(view.hidden.clone()).unwrap();
         let mut form = form(RepliesMode::On);
         text.clone_into(&mut form.organisation);
-        let kept = send(RepliesCommand::Edit { account, form });
+        let kept = send(RepliesCommand::Edit {
+            account,
+            before,
+            form,
+        });
         assert_eq!(bench.view.set_html(text.to_owned()), [kept], "{text}");
     };
     // The connection went while the typing did not rest yet.
@@ -652,4 +661,38 @@ fn what_was_typed_last_is_kept_whatever_the_page_shows() {
     // Of another account it is not.
     bench.view.show(bench.own);
     assert_eq!(bench.view.set_html("late".to_owned()), []);
+}
+
+/// Another device changed something while the caret was in the text.
+#[test]
+fn only_another_text_is_loaded_again() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let mut now = page(bench.work, RepliesMode::On);
+    let mut tell = |change: &dyn Fn(&mut RepliesForm)| {
+        now.revision += 1;
+        change(now.form.as_mut().unwrap());
+        bench.told(now.clone())
+    };
+    assert_eq!(tell(&|form| form.outside = Outside::Nobody), []);
+    let other = |form: &mut RepliesForm| form.everyone_else = "elsewhere".to_owned();
+    assert_eq!(tell(&other), [], "it is not the one that is edited");
+    let this = |form: &mut RepliesForm| form.organisation = "elsewhere".to_owned();
+    assert_eq!(tell(&this), [Effect::ContentReplaced]);
+    let face = bench.face();
+    assert_eq!((face.audience, bench.view.html()), (2, "elsewhere"));
+}
+
+/// The editor may have more than was handed over: "Discard" loads the text even where it is the same here.
+#[test]
+fn discarding_loads_the_text_whatever_was_told_of_it() {
+    let mut bench = Bench::with(RepliesMode::On);
+    let mut changed = bench.page();
+    changed.changed = true;
+    bench.told(changed);
+    assert_eq!(bench.view.discard().len(), 1);
+    let mut back = page(bench.work, RepliesMode::On);
+    back.revision = 2;
+    assert_eq!(bench.told(back.clone()), [Effect::ContentReplaced]);
+    back.revision = 3;
+    assert_eq!(bench.told(back), [], "once");
 }

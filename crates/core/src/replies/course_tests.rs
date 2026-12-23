@@ -201,6 +201,8 @@ enum Way {
 #[derive(Debug, Clone)]
 enum Act {
     Edit(Part),
+    /// The server is read, and what the user changed on the page from before arrives after that.
+    Crosses(Part),
     Save,
     /// Edited and saved at once.
     Write(Part),
@@ -253,6 +255,7 @@ fn acts() -> impl Strategy<Value = Act> {
     ];
     prop_oneof![
         6 => part(3).prop_map(Act::Edit),
+        3 => part(3).prop_map(Act::Crosses),
         3 => Just(Act::Save),
         8 => part(2).prop_map(Act::Write),
         4 => Just(Act::TurnOff),
@@ -444,12 +447,9 @@ impl World {
         });
     }
 
-    fn edit(&mut self, part: Part) {
-        let page = self.page();
-        // Without a connection the page is shown and cannot be changed.
-        let Some(mut form) = page.form.filter(|_| page.state == RepliesState::Current) else {
-            return;
-        };
+    /// The user changes `part` of `before`, which was on the page.
+    fn edit(&mut self, before: &RepliesForm, part: Part) {
+        let mut form = before.clone();
         match &part {
             Part::When(when) => {
                 form.mode = match when {
@@ -467,10 +467,10 @@ impl World {
         }
         let place = place(&part);
         // Choosing what is there changes nothing.
-        if in_the_form(&self.page().form.unwrap())[place] != part {
+        if in_the_form(before)[place] != part {
             self.typed[place] = Some(part);
         }
-        self.course.edit(form);
+        self.course.edit(before, form);
     }
 
     fn try_again(&mut self) {
@@ -509,7 +509,28 @@ impl World {
     fn act(&mut self, act: Act) {
         let here = here();
         match act {
-            Act::Edit(part) => self.edit(part),
+            Act::Edit(part) => {
+                let page = self.page();
+                // Without a connection the page is shown and cannot be changed.
+                if page.state == RepliesState::Current {
+                    self.edit(&page.form.unwrap(), part);
+                }
+            }
+            Act::Crosses(part) => {
+                let before = self.page();
+                self.read();
+                if before.state == RepliesState::Current {
+                    let form = before.form.unwrap();
+                    let now = self.page();
+                    self.edit(&form, part);
+                    if now
+                        .form
+                        .is_some_and(|now| in_the_form(&now) != in_the_form(&form))
+                    {
+                        assert_ne!(self.page().revision, now.revision, "the page takes both");
+                    }
+                }
+            }
             Act::Save => {
                 if self.page().state == RepliesState::Current {
                     self.press_save();
@@ -917,6 +938,63 @@ fn what_an_earlier_version_kept_is_all_a_change_until_it_is_compared() {
     let again: Draft = serde_json::from_str(&serde_json::to_string(&draft).unwrap()).unwrap();
     assert_eq!(again.touched.texts, [true, false]);
     assert!(!again.touched.period && !again.touched.outside);
+}
+
+/// Found by the property test (2026-12-23). "Nobody" is also what an organisation leaves of an audience; this one
+/// is another device's, for the change was not made.
+#[test]
+fn an_audience_that_was_not_taken_is_not_called_saved_when_another_device_chooses_nobody() {
+    let (contacts, nobody) = (Outside::Contacts, Outside::Nobody);
+    for way in [Way::Ignored, Way::Refused] {
+        let mut world = run([Act::Write(Part::Outside(contacts)), ends(way)]);
+        world.act(Act::Other(Part::Outside(nobody)));
+        world.act(Act::Read);
+        let page = world.page();
+        assert!(page.changed && page.problem.is_some(), "{way:?}");
+        assert!(!page.outside_refused, "{way:?}");
+        assert_eq!(page.form.unwrap().outside, contacts, "{way:?}");
+    }
+    // Without an answer nobody can tell the two apart: it is not called saved, and no organisation is blamed.
+    let mut world = run([Act::Write(Part::Outside(contacts)), ends(Way::Lost)]);
+    world.act(Act::Other(Part::Outside(nobody)));
+    world.act(Act::Read);
+    let page = world.page();
+    assert!(page.changed && page.in_doubt && !page.outside_refused);
+    // Seen not to be made, and long enough ago to be over.
+    let mut world = run([Act::Write(Part::Outside(contacts)), ends(Way::Vanished)]);
+    world.act(Act::Read);
+    world.act(Act::Read);
+    world.act(Act::Other(Part::Outside(nobody)));
+    world.act(Act::Read);
+    let page = world.page();
+    assert!(page.changed && page.problem.is_some() && !page.outside_refused);
+}
+
+#[test]
+fn a_change_that_crosses_a_reading_leaves_what_another_device_wrote() {
+    let mut world = run([Act::Other(text(3))]);
+    world.act(Act::Crosses(ON));
+    let form = in_the_form(&world.page().form.unwrap());
+    assert_eq!((&form[0], &form[2]), (&ON, &text(3)));
+    world.act(Act::Save);
+    world.act(ends(Way::Made));
+    let server = at_the_server(&world.server);
+    assert_eq!((&server[0], &server[2]), (&ON, &text(3)));
+}
+
+/// The editor compares letters: a text in the server's own HTML would be loaded again, and the caret lost.
+#[test]
+fn a_text_that_says_the_same_stays_as_the_editor_has_it() {
+    let mut world = run([Act::Write(text(1))]);
+    let before = world.page();
+    world.act(ends(Way::Made));
+    world.server.inside_reply = format!("<html><body><p>{}</p></body></html>\r\n", TEXTS[1]);
+    world.act(Act::Other(Part::Outside(Outside::Nobody)));
+    world.act(Act::Read);
+    let now = world.page();
+    assert_ne!(now.revision, before.revision, "the audience is another one");
+    let text = |page: RepliesPage| page.form.unwrap().organisation;
+    assert_eq!(text(now), text(before));
 }
 
 #[test]

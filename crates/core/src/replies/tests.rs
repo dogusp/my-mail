@@ -44,6 +44,8 @@ struct Bench {
     events: Events,
     pace: Pace,
     hub: JoinHandle<()>,
+    /// The form as the page has it.
+    shown: std::sync::Mutex<Option<RepliesForm>>,
     _dir: tempfile::TempDir,
 }
 
@@ -108,6 +110,7 @@ impl Bench {
             events,
             pace,
             hub,
+            shown: std::sync::Mutex::default(),
             _dir: dir,
         }
     }
@@ -136,6 +139,11 @@ impl Bench {
             let event = tokio::time::timeout(PATIENCE, self.events.recv()).await;
             match event.expect("an event in time").unwrap() {
                 Event::Replies(event) => {
+                    if let RepliesEvent::Page(page) = &event
+                        && let Some(form) = &page.form
+                    {
+                        self.shown.lock().unwrap().replace(form.clone());
+                    }
                     if let Some(found) = wanted(event) {
                         return found;
                     }
@@ -173,7 +181,13 @@ impl Bench {
 
     fn edit(&self, form: &RepliesForm) {
         let (account, form) = (self.account, form.clone());
-        self.send(RepliesCommand::Edit { account, form });
+        let before = self.shown.lock().unwrap().replace(form.clone());
+        let before = before.expect("a page with a form was told");
+        self.send(RepliesCommand::Edit {
+            account,
+            before,
+            form,
+        });
     }
 
     fn save(&self) {
@@ -1263,6 +1277,8 @@ async fn two_wishes(first: (Asked, Ends), second: (Asked, Ends), at_once: bool) 
     if !one {
         wanted.push(second.0.status());
     }
+    // A busy machine takes its time; after that, nothing more may come.
+    bench.asked(PATCH, before + wanted.len()).await;
     tokio::time::sleep(over + if at_once { over } else { Duration::ZERO }).await;
     assert_eq!(bench.statuses(before), wanted, "{case}");
     let account = bench.account;
@@ -1271,6 +1287,7 @@ async fn two_wishes(first: (Asked, Ends), second: (Asked, Ends), at_once: bool) 
     let how = second.1;
     if second.0 == Asked::Save && how != Ends::Unknown {
         wanted.push(second.0.status());
+        bench.asked(PATCH, before + wanted.len()).await;
     }
     tokio::time::sleep(over).await;
     assert_eq!(bench.statuses(before), wanted, "{case}, and tried again");

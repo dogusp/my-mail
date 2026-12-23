@@ -324,7 +324,8 @@ pub(super) enum Outcome {
     Made,
     /// The server has something else.
     NotMade,
-    /// The server has a text that nobody here knows: Exchange may have changed the words, or somebody else did.
+    /// The server has a text that nobody here knows: Exchange may have changed the words, or somebody else did. Or it
+    /// lets nobody outside have an answer: the organisation may have left that of the change, or somebody else chose it.
     Unclear,
 }
 
@@ -384,9 +385,11 @@ pub(super) fn outcome(
     if parts.period && !same_period(wanted.period, stored.period) {
         return Outcome::NotMade;
     }
+    let mut found = [Outcome::Made; 3];
     if parts.outside && wanted.outside != stored.outside {
-        // The organisation leaves the people outside it out, whatever is asked. Where nobody outside may have got
-        // one without this change too, the rest has to say which of them this is.
+        // "Nobody" may be what the organisation left of it, or what another device chose since: only the answer to the
+        // change itself could tell. Where nobody outside may have got one without this change too, the rest has to
+        // say which of them this is.
         let texts = texts_of(wanted, one_text);
         let is_other = |(other, sent): &(&Known, Parts)| {
             sent.outside
@@ -399,14 +402,13 @@ pub(super) fn outcome(
         if stored.outside != Outside::Nobody || others.iter().any(is_other) {
             return Outcome::NotMade;
         }
+        found[2] = Outcome::Unclear;
     }
-    let found = [0, 1].map(|which| {
+    for which in 0..2 {
         if parts.texts[which] {
-            outcome_of_text(which, wanted, stored, others, one_text)
-        } else {
-            Outcome::Made
+            found[which] = outcome_of_text(which, wanted, stored, others, one_text);
         }
-    });
+    }
     if found.contains(&Outcome::NotMade) {
         Outcome::NotMade
     } else if found.contains(&Outcome::Unclear) {
@@ -921,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_audience_is_no_lost_change() {
+    fn nobody_outside_may_be_what_the_organisation_left_or_somebody_elses_choice() {
         let outside = |outside| Known {
             outside,
             ..known(Period::Always(None))
@@ -931,10 +933,8 @@ mod tests {
             outside(Outside::Contacts),
             outside(Outside::Nobody),
         );
-        assert!(
-            arrived(&some, &none, Some(&all), false),
-            "the organisation cut it"
-        );
+        let of = |wanted, before| judged(wanted, &none, Some(before), false);
+        assert_eq!(of(&some, &all), Outcome::Unclear);
         assert!(!arrived(&some, &none, Some(&none), false), "as before");
         assert!(!arrived(&some, &all, Some(&all), false), "as before");
         let on = Known {
@@ -945,7 +945,7 @@ mod tests {
             outside: Outside::Nobody,
             ..known(Period::Off)
         };
-        assert!(arrived(&on, &none, Some(&off), false), "on, and cut");
+        assert_eq!(of(&on, &off), Outcome::Unclear, "on, and cut or changed");
     }
 
     #[test]

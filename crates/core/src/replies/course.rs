@@ -248,13 +248,24 @@ impl Course {
         }
     }
 
-    pub(super) fn edit(&mut self, form: RepliesForm) {
+    /// The user changed the form from `before` to `form`. What the page shows may be another one by now, when a
+    /// reading crossed the change: then only the change is taken, and the page is to show both.
+    pub(super) fn edit(&mut self, before: &RepliesForm, form: RepliesForm) {
         let one_text = self.one_text;
-        let before = self.draft.as_ref().map(|draft| draft.touched);
-        let now = self
-            .form()
-            .map_or(Parts::ALL, |shown| form::difference(&form, shown, one_text));
-        let mut touched = before.unwrap_or(Parts::NONE).or(now);
+        let changed = form::difference(&form, before, one_text);
+        let form = if let Some(now) = self.form() {
+            let has_crossed = form::differs(before, now, one_text);
+            let mut now = now.clone();
+            form::take(&mut now, &form, changed);
+            if has_crossed {
+                self.revision += 1;
+            }
+            now
+        } else {
+            form
+        };
+        let earlier = self.draft.as_ref().map(|draft| draft.touched);
+        let mut touched = earlier.unwrap_or(Parts::NONE).or(changed);
         // Where something is on its way or open, the server may have something else than what is shown: then what is
         // as it was before is a change too.
         if let Some(shown) = &self.shown {
@@ -789,7 +800,16 @@ impl Course {
         let Some((known, _)) = &self.known else {
             return;
         };
-        let form = known.form(here.now, &here.zone, self.one_text);
+        let mut form = known.form(here.now, &here.zone, self.one_text);
+        // A text that says the same stays as the editor has it, or it would load it again under the user's hands.
+        if let Some(shown) = &self.shown {
+            let same = Parts {
+                texts: [true; 2],
+                ..Parts::NONE
+            };
+            let same = same.without(form::difference(shown, &form, self.one_text));
+            form::take(&mut form, shown, same);
+        }
         let differs = |other: &RepliesForm| form::difference(other, &form, self.one_text);
         // What the user did not change is as the server has it, on the page too.
         let is_another = if let Some(draft) = &mut self.draft {

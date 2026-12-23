@@ -91,6 +91,8 @@ pub(crate) struct RepliesView {
     form: Option<RepliesForm>,
     /// The form that was shown before a page without one: what was typed last still belongs to it.
     hidden: Option<RepliesForm>,
+    /// "Discard" waits for the core's form.
+    discarded: bool,
     /// The text for everyone else is edited.
     everyone_else: bool,
     /// "Save" waits for its answer.
@@ -170,6 +172,7 @@ impl RepliesView {
         self.page = None;
         self.form = None;
         self.hidden = None;
+        self.discarded = false;
         self.everyone_else = false;
         self.asked = false;
         self.turning_off = None;
@@ -192,12 +195,18 @@ impl RepliesView {
                 if self.form.is_some()
                     && before.as_ref().map(|page| page.revision) == Some(page.revision) => {}
             Some(form) => {
+                let text = |form: &RepliesForm| self.text_of(form).to_owned();
+                let shown = self.form.as_ref().or(self.hidden.as_ref()).map(text);
                 self.form = Some(form.clone());
                 self.hidden = None;
                 if page.one_text {
                     self.everyone_else = false;
                 }
-                effects.push(Effect::ContentReplaced);
+                // Another audience or time is no reason to load the text again: the caret would be lost.
+                let is_same = shown.is_some_and(|shown| shown == self.html());
+                if std::mem::take(&mut self.discarded) || !is_same {
+                    effects.push(Effect::ContentReplaced);
+                }
             }
         }
         if !self.asked || page.saving {
@@ -305,7 +314,11 @@ impl RepliesView {
             return Vec::new();
         }
         let form = form.clone();
-        vec![send(RepliesCommand::Edit { account, form })]
+        vec![send(RepliesCommand::Edit {
+            account,
+            before,
+            form,
+        })]
     }
 
     fn is_on(&self) -> bool {
@@ -350,13 +363,15 @@ impl RepliesView {
 
     /// The text that is edited.
     pub(crate) fn html(&self) -> &str {
-        self.form.as_ref().map_or("", |form| {
-            if self.everyone_else {
-                &form.everyone_else
-            } else {
-                &form.organisation
-            }
-        })
+        self.form.as_ref().map_or("", |form| self.text_of(form))
+    }
+
+    fn text_of<'a>(&self, form: &'a RepliesForm) -> &'a str {
+        if self.everyone_else {
+            &form.everyone_else
+        } else {
+            &form.organisation
+        }
     }
 
     pub(crate) fn set_html(&mut self, html: String) -> Vec<Effect> {
@@ -366,6 +381,7 @@ impl RepliesView {
         let (Some(form), Some(account)) = (form, self.account) else {
             return Vec::new();
         };
+        let before = form.clone();
         let text = if self.everyone_else {
             &mut form.everyone_else
         } else {
@@ -376,7 +392,11 @@ impl RepliesView {
         }
         *text = html;
         let form = form.clone();
-        vec![send(RepliesCommand::Edit { account, form })]
+        vec![send(RepliesCommand::Edit {
+            account,
+            before,
+            form,
+        })]
     }
 
     pub(crate) fn set_audience(&mut self, index: i32) -> Vec<Effect> {
@@ -411,7 +431,8 @@ impl RepliesView {
         if !self.open_to_change() {
             return Vec::new();
         }
-        // The core sends its form with a new revision.
+        // The core sends its form with a new revision. What is typed and was not handed over goes too.
+        self.discarded = true;
         let account = self.account;
         let discard = account.map(|account| send(RepliesCommand::Discard { account }));
         discard.into_iter().collect()
