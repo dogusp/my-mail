@@ -1,4 +1,5 @@
-/target/
+# Everywhere: cxx-qt also writes into app/ when CARGO_TARGET_DIR is a relative path.
+target/
 **/*.rs.bk
 .flatpak-builder/
 /build/
