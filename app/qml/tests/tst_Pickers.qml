@@ -129,8 +129,54 @@ TestCase {
         openFolders(w)
         type("zzz")
         compare(part(w.folder, "folderNone").text, "No folder matches “zzz”.")
-        compare(part(w.folder, "folderList").visible, false)
+        // A ListView counts its rows when it is laid out, before the next picture is drawn.
+        tryCompare(part(w.folder, "folderList"), "visible", false)
         verify(part(w.folder, "folderCreate").marked)
+        keyClick(Qt.Key_Return)
+        compare(w.folders.page, "create")
+        tryVerify(() => part(w.folder, "newFolderName").input.activeFocus)
+        compare(part(w.folder, "newFolderName").text, "zzz")
+    }
+
+    function test_enter_on_the_line_under_the_folders() {
+        const w = open()
+        openFolders(w)
+        type("rep")
+        for (let at = 0; at < 3; ++at)
+            keyClick(Qt.Key_Down)
+        verify(w.folders.createMarked)
+        keyClick(Qt.Key_Enter, Qt.ControlModifier)
+        compare(w.folders.page, "folders", "only Enter itself")
+        keyClick(Qt.Key_Enter)
+        compare(w.folders.page, "create")
+    }
+
+    // The list says its marked row itself; when it is gone, the panel does.
+    function test_nothing_found_is_said_data() {
+        return [{ tag: "folders", what: "folder", list: "folderList" },
+                { tag: "categories", what: "category", list: "categoryList" }]
+    }
+
+    function test_nothing_found_is_said(data) {
+        const w = open()
+        const popup = w[data.what]
+        if (data.what === "folder")
+            popup.show("move", w.anchor, true)
+        else
+            popup.show(w.anchor, true)
+        tryCompare(popup, "opened", true)
+        const said = []
+        popup.announced.connect(text => said.push(text))
+        type("zz")
+        tryCompare(part(popup, data.list), "visible", false)
+        type("z")
+        compare(said.slice(-1), ["No " + data.what + " matches “zzz”. Create “zzz”…"])
+        for (let at = 0; at < 3; ++at)
+            keyClick(Qt.Key_Backspace)
+        tryCompare(part(popup, data.list), "visible", true)
+        const before = said.length
+        keyClick(Qt.Key_Down)
+        compare(said.length, before, "a row of the list is the list's to say")
     }
 
     function test_create_a_folder() {
@@ -431,6 +477,8 @@ TestCase {
     function test_date_by_pointer() {
         const w = open()
         const panel = openDate(w, "snooze")
+        verify(!part(panel, "day-2026-12-10").enabled, "said to be unavailable")
+        verify(part(panel, "day-2026-12-24").enabled)
         mouseClick(part(panel, "day-2026-12-10"))
         compare(w.choices.date, "2026-12-22", "a day gone by cannot be chosen")
         mouseClick(part(panel, "day-2026-12-24"))

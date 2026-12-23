@@ -44,10 +44,12 @@ T.ApplicationWindow {
 
     readonly property ComposeInline reply: readingPane.reply as ComposeInline
 
-    // my-mail quits: the core gets the answer as it is now.
-    function settleReply() {
+    // my-mail quits: the core gets the answer as it is now, and nothing keeps the window.
+    function closeForQuit() {
         if (reply)
             reply.view.settle()
+        released = true
+        close()
     }
 
     // The answer gets the keyboard, on screen from its start.
@@ -220,6 +222,7 @@ T.ApplicationWindow {
             timeChoices: window.tools.timeChoices
             commandPalette: window.tools.commandPalette
             shortcuts: window.tools.shortcuts
+            messageSource: window.tools.messageSource
             anchorFor: (command) => {
                 // The dates belong to the flag's button, and to Snooze's.
                 const owner = { "flag-date": "toggle-flag", "snooze-date": "snooze" }[command] ?? command

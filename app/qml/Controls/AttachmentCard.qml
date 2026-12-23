@@ -19,8 +19,15 @@ Item {
 
     readonly property bool wrong: status === "failed" || status === "refused"
 
+    // The keyboard is on one of its buttons.
+    readonly property bool inUse: retry.activeFocus || remove.activeFocus
+
     signal removeRequested()
     signal retryRequested()
+
+    function focusRemove(reason: int) {
+        remove.forceActiveFocus(reason)
+    }
 
     implicitWidth: Theme.scaled(Theme.attachmentCardWidth)
     implicitHeight: Math.max(words.implicitHeight, buttons.implicitHeight) + 2 * Theme.space8
@@ -82,14 +89,23 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
 
         IconButton {
+            id: retry
+
             objectName: "fileRetry"
             visible: card.status === "failed"
             iconName: "retry"
             text: "Try again"
-            onClicked: card.retryRequested()
+            onClicked: {
+                // It goes when the upload starts.
+                if (activeFocus)
+                    card.focusRemove(focusReason)
+                card.retryRequested()
+            }
         }
 
         IconButton {
+            id: remove
+
             objectName: "fileRemove"
             iconName: "window-close"
             iconSize: Theme.iconSm

@@ -209,8 +209,13 @@ impl<M: Mailbox> Hub<M> {
         if !self.page {
             return;
         }
-        let accounts = match self.parts.store.space().await {
-            Ok(accounts) => accounts,
+        let store = &self.parts.store;
+        let known = async {
+            let accounts = store.space().await?;
+            Ok::<_, StoreError>((accounts, store.freed_within(self.keep.months()).await?))
+        };
+        let (accounts, freed) = match known.await {
+            Ok(known) => known,
             Err(error) => {
                 tracing::warn!(%error, "the room mail takes could not be read");
                 return;
@@ -221,6 +226,7 @@ impl<M: Mailbox> Hub<M> {
             accounts,
             free,
             nearly_full: free.is_some_and(|free| free < NEARLY_FULL),
+            freed,
         };
         if self.told.as_ref() != Some(&space) {
             self.told = Some(space.clone());

@@ -538,6 +538,7 @@ FocusScope {
 
                     delegate: MessageRow {
                         width: ListView.view.width
+                        rowCount: ListView.view.count
                         previews: pane.mainView.previews
                         windowActive: pane.windowActive
                         listFocused: listControl.activeFocus

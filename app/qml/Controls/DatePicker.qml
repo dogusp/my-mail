@@ -119,6 +119,8 @@ FocusScope {
                             readonly property bool chosen: modelData.date === picker.dates.date
 
                             objectName: "day-" + modelData.date
+                            // Said to be unavailable, too.
+                            enabled: modelData.available
                             width: grid.cellWidth
                             height: Theme.control
 

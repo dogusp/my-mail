@@ -8,15 +8,16 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::commands::{CommandId, find, pane};
 use my_mail_core::{
-    AccountId, ActionEvent, CategoryName, Command, Event, MailAction, MailCommand, MailEvent,
-    Timestamp,
+    AccountId, ActionCommand, ActionEvent, CategoryName, Command, Event, ListScope, MailAction,
+    MailCommand, MailEvent, Timestamp,
 };
 
-use super::acting::{self, Acting};
+use super::acting::{self, Acting, PaneRow};
 use super::actions_text::{act, done, failed, not_done, undone};
 use super::actions_view::{self as entries, ActionsView, Entry, Face, Notes, Typed};
 use super::commands::{act_on, perform};
 use super::commands_view::Naming;
+use super::folders_view::Key;
 use super::hub;
 use super::sign_in::send;
 use super::values::{list, object, text};
@@ -461,8 +462,8 @@ impl qobject::Actions {
                     QString::from(&account.to_string()),
                 );
             }
-            (pane::MOVE_UP, Some(account)) => move_account(account, -1),
-            (pane::MOVE_DOWN, Some(account)) => move_account(account, 1),
+            (pane::MOVE_UP, _) => move_row(&at, -1),
+            (pane::MOVE_DOWN, _) => move_row(&at, 1),
             ("new-folder", Some(account)) => hub::name_folder(Naming::New(account)),
             (command, _) => {
                 let Some(command) = find(command) else {
@@ -472,8 +473,11 @@ impl qobject::Actions {
                 if folder.is_some() {
                     perform(command.id, folder);
                 } else if command.id == CommandId::MarkAllRead {
-                    send(act(my_mail_core::ActionCommand::MarkAllRead {
-                        scope: my_mail_core::ListScope::AllInboxes,
+                    send(act(match at.key {
+                        Key::Account(account) => ActionCommand::MarkAccountRead { account },
+                        _ => ActionCommand::MarkAllRead {
+                            scope: ListScope::AllInboxes,
+                        },
                     }));
                 }
             }
@@ -581,7 +585,19 @@ impl qobject::Actions {
     }
 }
 
-/// Moves an account up or down among the others.
+/// Moves an account or a favourite up or down among the others; no other row moves.
+fn move_row(row: &PaneRow, step: isize) {
+    match row.key {
+        Key::Account(account) => move_account(account, step),
+        Key::Favourite(one) => {
+            if let Some(other) = acting::with(|acting| acting.favourite_beside(one, step)) {
+                send(Command::Mail(MailCommand::SwapFavourites { one, other }));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn move_account(account: AccountId, step: isize) {
     let place = acting::with(|acting| {
         let accounts = acting.data.accounts();

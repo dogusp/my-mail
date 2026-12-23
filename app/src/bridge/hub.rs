@@ -38,6 +38,7 @@ use super::folder_picker::qobject::FolderPicker;
 use super::folders::qobject::Folders;
 use super::mail_status::qobject::MailStatus;
 use super::main_view::qobject::MainView;
+use super::message_source::qobject::MessageSource;
 use super::messages::qobject::Messages;
 use super::next_meeting::qobject::NextMeeting;
 use super::notifications::qobject::Notifications;
@@ -52,6 +53,7 @@ use super::search::qobject::Search;
 use super::session::qobject::Session;
 use super::sign_in::send;
 use super::sign_in_view::Start;
+use super::spelling::qobject::Spelling;
 use super::suggestions::qobject::Suggestions;
 use super::toasts::qobject::Toasts;
 use super::writing::qobject::Writing;
@@ -189,6 +191,7 @@ struct Hub {
     actions: Vec<CxxQtThread<Actions>>,
     folder_pickers: Vec<CxxQtThread<FolderPicker>>,
     category_pickers: Vec<CxxQtThread<CategoryPicker>>,
+    message_sources: Vec<CxxQtThread<MessageSource>>,
     command_palettes: Vec<CxxQtThread<CommandPalette>>,
     composes: Vec<CxxQtThread<Compose>>,
     drafts: Vec<CxxQtThread<Draft>>,
@@ -197,6 +200,7 @@ struct Hub {
     draft_files: Vec<CxxQtThread<DraftFiles>>,
     outboxes: Vec<CxxQtThread<Outbox>>,
     writings: Vec<CxxQtThread<Writing>>,
+    spellings: Vec<CxxQtThread<Spelling>>,
 }
 
 thread_local! {
@@ -361,6 +365,10 @@ pub(crate) fn attach_actions(thread: CxxQtThread<Actions>) {
     with(|hub| hub.actions.push(thread));
 }
 
+pub(crate) fn attach_message_source(thread: CxxQtThread<MessageSource>) {
+    with(|hub| hub.message_sources.push(thread));
+}
+
 pub(crate) fn attach_folder_picker(thread: CxxQtThread<FolderPicker>) {
     with(|hub| hub.folder_pickers.push(thread));
 }
@@ -399,6 +407,10 @@ pub(crate) fn attach_outbox(thread: CxxQtThread<Outbox>) {
 
 pub(crate) fn attach_writing(thread: CxxQtThread<Writing>) {
     with(|hub| hub.writings.push(thread));
+}
+
+pub(crate) fn attach_spelling(thread: CxxQtThread<Spelling>) {
+    with(|hub| hub.spellings.push(thread));
 }
 
 /// Calls `Compose` after the current call.
@@ -443,7 +455,7 @@ pub(crate) fn sending_over(draft: DraftId) {
 /// The outbox comes to stand in the list's place, with this message chosen or the first; the mail is
 /// shown for it when the agenda is.
 pub(crate) fn open_outbox(draft: Option<DraftId>) {
-    search(|search| search.close());
+    search(super::search::qobject::Search::close);
     set_outbox_shown(true);
     post(
         |hub| &mut hub.outboxes,
@@ -495,6 +507,11 @@ pub(crate) fn open_web_link(url: String) {
 /// Calls `Actions` after the current call.
 pub(crate) fn actions(call: impl FnOnce(Pin<&mut Actions>) + Clone + Send + 'static) {
     post(|hub| &mut hub.actions, call);
+}
+
+/// Calls `MessageSource` after the current call.
+pub(crate) fn message_source(call: impl FnOnce(Pin<&mut MessageSource>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.message_sources, call);
 }
 
 /// Calls `FolderPicker` after the current call.
@@ -699,7 +716,7 @@ pub(crate) fn open_list(scope: ListScope) {
 
 /// Shows a message from outside the list, over which no search stands then.
 pub(crate) fn open_message(message: MessageId) {
-    search(|search| search.close());
+    search(super::search::qobject::Search::close);
     close_outbox();
     messages(move |messages| messages.open_message(message));
 }
@@ -793,6 +810,7 @@ fn tell_settings() {
     notifications(Notifications::refresh_settings);
     post(|hub| &mut hub.preferences, Preferences::refresh_settings);
     post(|hub| &mut hub.writings, Writing::refresh_settings);
+    post(|hub| &mut hub.spellings, Spelling::refresh_settings);
 }
 
 /// Reads the shared state.

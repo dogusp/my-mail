@@ -6,6 +6,7 @@ use my_mail_core::{AccountId, ActionCommand, FolderId, FolderProblem, MailAction
 
 use super::acting::Acting;
 use super::actions_text::folder_problem;
+use super::shortcuts_view::heard;
 
 /// More folders than anybody looks through; typing finds the others.
 const MOST: usize = 2_000;
@@ -117,7 +118,10 @@ impl FolderPickerView {
         };
         let only = if inside { self.account } else { self.only };
         let asked = !self.query.trim().is_empty();
-        let hits = acting.places().pick(only, without, &self.query, MOST);
+        let to_open = !inside && self.purpose == Purpose::GoTo;
+        let hits = acting
+            .places()
+            .pick(only, without, to_open, &self.query, MOST);
         self.lines.clear();
         if inside && !asked {
             self.lines.push(line(None, top(acting, self.account)));
@@ -247,6 +251,11 @@ impl FolderPickerView {
             (_, false) => format!("Create “{query}”…"),
         };
         let marked = self.marked.and_then(|at| self.lines.get(at));
+        let empty_text = if self.lines.is_empty() && !query.is_empty() {
+            format!("No folder matches “{query}”.")
+        } else {
+            String::new()
+        };
         Face {
             page: match self.page {
                 Page::Folders => "folders",
@@ -263,14 +272,10 @@ impl FolderPickerView {
                 .unwrap_or(-1),
             marked_text: match marked {
                 Some(line) => line.spoken_name.clone(),
-                None if self.create_marked => create_text.clone(),
+                None if self.create_marked => heard(&empty_text, &create_text),
                 None => String::new(),
             },
-            empty_text: if self.lines.is_empty() && !query.is_empty() {
-                format!("No folder matches “{query}”.")
-            } else {
-                String::new()
-            },
+            empty_text,
             create_marked: self.create_marked,
             create_text,
             create_action_text: match self.purpose {
@@ -381,6 +386,7 @@ mod tests {
         // Going somewhere: every account.
         view.open(Purpose::GoTo, &acting);
         assert_eq!(view.face(&acting).title, "Go to a folder");
+        assert!(names(&view).contains(&"Snoozed"), "it can be looked at");
         let to = row(&view, "Travel");
         assert_eq!(view.choose(to, &acting), Some(Does::Open(folder_id(23))));
     }
@@ -409,6 +415,10 @@ mod tests {
         let face = view.face(&acting);
         assert_eq!(face.empty_text, "No folder matches “Offsite 2027”.");
         assert!(face.create_marked);
+        assert_eq!(
+            face.marked_text,
+            "No folder matches “Offsite 2027”. Create “Offsite 2027”…"
+        );
         view.move_mark(-1);
         assert!(view.face(&acting).create_marked, "there is nothing else");
         view.start_create();

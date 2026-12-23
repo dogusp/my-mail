@@ -30,9 +30,9 @@ Flickable {
 
     function add() {
         keep()
+        nameField.awaited = true
         writing.add()
         nameField.forceActiveFocus(Qt.TabFocusReason)
-        nameField.selectAll()
     }
 
     // The control with the focus stays in sight.
@@ -269,6 +269,20 @@ Flickable {
                     T.TextField {
                         id: nameField
 
+                        // A new signature was asked for: its name comes from the core, and what is typed then
+                        // takes its place.
+                        property bool awaited: false
+
+                        Connections {
+                            target: page.writing
+
+                            function onSignatureNamesChanged() {
+                                if (nameField.awaited)
+                                    Qt.callLater(nameField.selectAll)
+                                nameField.awaited = false
+                            }
+                        }
+
                         objectName: "signatureNameField"
                         anchors.left: nameLabel.right
                         anchors.leftMargin: Theme.space10
@@ -291,8 +305,14 @@ Flickable {
                         }
                         text: page.writing.signatureNames[page.writing.current] ?? ""
                         onEditingFinished: {
-                            if (text !== (page.writing.signatureNames[page.writing.current] ?? ""))
+                            if (!nameMenu.taken && text !== (page.writing.signatureNames[page.writing.current] ?? ""))
                                 page.writing.rename(text)
+                        }
+
+                        FieldMenu {
+                            id: nameMenu
+
+                            target: nameField
                         }
 
                         Accessible.role: Accessible.EditableText
@@ -522,6 +542,10 @@ Flickable {
             currentIndex: page.writing.undoTime
             onChosen: (index) => page.writing.setUndoTime(index)
             Accessible.name: "Undo send"
+        }
+
+        SettingsSpelling {
+            width: parent.width
         }
     }
 

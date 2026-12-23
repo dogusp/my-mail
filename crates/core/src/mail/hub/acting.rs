@@ -128,6 +128,10 @@ impl<M: Mailbox> Hub<M> {
                 let acted = self.store.mark_all_read(scope).await;
                 self.acted(acted);
             }
+            ActionCommand::MarkAccountRead { account } => {
+                let acted = self.store.mark_account_read(account).await;
+                self.acted(acted);
+            }
             ActionCommand::EmptyFolder { folder } => {
                 let acted = self.store.empty_folder(folder).await;
                 self.acted(acted);
@@ -233,6 +237,7 @@ impl<M: Mailbox> Hub<M> {
             | ActionCommand::Answer { .. }
             | ActionCommand::AlwaysForSender { .. }
             | ActionCommand::MarkAllRead { .. }
+            | ActionCommand::MarkAccountRead { .. }
             | ActionCommand::EmptyFolder { .. } => {}
         }
     }

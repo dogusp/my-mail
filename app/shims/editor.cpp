@@ -422,6 +422,12 @@ void loadText(QQuickTextDocument* document, const QString& html, double lineHeig
     editor->text->clearUndoRedoStacks();
 }
 
+int textRevision(QQuickTextDocument* document)
+{
+    const QTextDocument* text = document ? document->textDocument() : nullptr;
+    return text ? text->revision() : 0;
+}
+
 QString textHtml(QQuickTextDocument* document, int start, int end)
 {
     Editor* editor = Editor::of(document);

@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::fetch::{FetchError, Fetcher};
-use crate::image::Picture;
+use my_mail_sanitize::Picture;
 
 /// The loader's thread could not be started.
 #[derive(Debug, thiserror::Error)]

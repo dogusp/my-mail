@@ -65,13 +65,27 @@ pub struct Report {
     /// in the order they appear. The viewer asks for them as `my-mail-cid:` URLs
     /// ([`content_id_of`](crate::content_id_of)).
     pub inline_parts: Vec<String>,
+    /// What the pictures inside the HTML (`data:` URLs) take of the message's
+    /// [`PictureRoom`](crate::PictureRoom).
+    pub data_pixels: u64,
     /// The links in the result, in order.
     pub links: Vec<Link>,
-    /// Whether the message sets colours or backgrounds of its own. The interface then shows it on
-    /// white paper in both themes; otherwise it takes the theme's colours (DESIGN §3.1).
+    /// Whether the message sets colours or backgrounds of its own: it is then shown on white paper in both
+    /// themes ([`wants_paper`](Self::wants_paper), DESIGN §3.1).
     pub sets_colours: bool,
+    /// Whether it draws boxes, frames or bars, or shows pictures that can be some: on our own ground one
+    /// could pass for a part of my-mail. It is the same whether pictures are shown or not.
+    pub draws_boxes: bool,
     /// The limits the message reached.
     pub limits: LimitsReached,
+}
+
+impl Report {
+    /// Whether the interface shows the message on white paper instead of the theme's ground.
+    #[must_use]
+    pub const fn wants_paper(&self) -> bool {
+        self.sets_colours || self.draws_boxes
+    }
 }
 
 impl fmt::Debug for Report {
@@ -80,8 +94,10 @@ impl fmt::Debug for Report {
         f.debug_struct("Report")
             .field("remote", &self.remote)
             .field("inline_parts", &self.inline_parts.len())
+            .field("data_pixels", &self.data_pixels)
             .field("links", &self.links.len())
             .field("sets_colours", &self.sets_colours)
+            .field("draws_boxes", &self.draws_boxes)
             .field("limits", &self.limits)
             .finish()
     }

@@ -23,7 +23,7 @@ use super::text::escape_markup;
 use crate::accounts::Bus;
 
 /// The application's id, which the server finds its name and icon with.
-const APP_ID: &str = "io.github.dogusp.MyMail";
+const APP_ID: &str = "io.github.dogusp.my-mail";
 /// How long a server may take. One that hangs costs a notification, and nothing else.
 const PATIENCE: Duration = Duration::from_secs(3);
 /// The server's name for a click on the notification itself.

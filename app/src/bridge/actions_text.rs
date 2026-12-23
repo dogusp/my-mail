@@ -360,6 +360,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One list of sentences.
     fn what_was_done_is_said_as_on_the_board() {
         let tomorrow = Timestamp::from_unix_millis(NOW + 22 * 3_600_000);
         let projects = || folder("Projects");

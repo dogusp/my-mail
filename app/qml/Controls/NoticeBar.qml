@@ -36,8 +36,18 @@ Rectangle {
     radius: Theme.radiusControl
     color: Theme.selectionInactive
 
-    // Said when it comes, without taking the focus.
-    onVisibleChanged: if (visible) Accessible.announce(message)
+    // Said when it comes, without taking the focus, once its words are this one's: they may follow a
+    // moment after it shows.
+    onVisibleChanged: if (visible) Qt.callLater(say)
+
+    signal announced(string text)
+
+    function say() {
+        if (!visible)
+            return
+        Accessible.announce(message)
+        announced(message)
+    }
 
     Icon {
         id: icon

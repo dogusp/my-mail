@@ -66,7 +66,7 @@ ListModel {
 
     function mark(at: int) {
         markedRow = at
-        markedText = at < count ? get(at).spokenName : at === count ? createText : "Manage categories…"
+        markedText = at < count ? get(at).spokenName : at === count ? [emptyText, createText].join(" ").trim() : "Manage categories…"
     }
 
     function several() {

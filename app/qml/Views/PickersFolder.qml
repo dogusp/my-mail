@@ -18,6 +18,11 @@ PickerPopup {
     readonly property bool creating: picker.page === "create"
     readonly property bool choosingPlace: picker.page === "inside"
 
+    // What a screen reader is told beside what the list says of its marked row.
+    signal announced(string text)
+
+    onAnnounced: (text) => contentItem.Accessible.announce(text)
+
     // Shows it for `purpose` ("move" or "go-to") under `anchor`.
     function show(purpose: string, anchor: Item, fromKeyboard: bool) {
         picker.open(purpose)
@@ -37,6 +42,12 @@ PickerPopup {
 
         function onFinished() {
             popup.close()
+        }
+
+        // The list says what is marked; hidden, it cannot: nothing was found.
+        function onMarkedTextChanged() {
+            if (popup.opened && !popup.creating && !folders.visible && popup.picker.markedText.length > 0)
+                popup.announced(popup.picker.markedText)
         }
 
         function onPageChanged() {
@@ -97,7 +108,16 @@ PickerPopup {
                     placeholderText: "Find a folder"
                     onTextEdited: popup.picker.search(text)
 
-                    Keys.onPressed: (event) => folders.press(event)
+                    Keys.onPressed: (event) => {
+                        const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                        const plain = event.modifiers === Qt.NoModifier || event.modifiers === Qt.KeypadModifier
+                        if (enter && plain && popup.picker.createMarked) {
+                            popup.picker.startCreate()
+                            event.accepted = true
+                        } else {
+                            folders.press(event)
+                        }
+                    }
                 }
             }
 

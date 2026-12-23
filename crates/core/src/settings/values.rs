@@ -9,7 +9,7 @@ use std::ops::RangeInclusive;
 use my_mail_compose::UndoWindow;
 use serde_json::{Map, Value};
 
-use super::ThemePreference;
+use super::{SpellingLanguages, ThemePreference};
 use crate::accent::AccentColour;
 
 /// The widths a pane can have, in the interface's pixels. Far wider than any the interface
@@ -274,6 +274,10 @@ pub struct Settings {
     pub undo_send: UndoWindow,
     /// How large a message's own window is, as the user left the last one; `None` for the design's.
     pub message_window: Option<WindowSize>,
+    /// Whether what the user writes is checked for its spelling.
+    pub spelling: bool,
+    /// The dictionaries that check it; `None` for those of the desktop's languages.
+    pub spelling_languages: Option<SpellingLanguages>,
 }
 
 impl Default for Settings {
@@ -299,6 +303,8 @@ impl Default for Settings {
             body_zoom: 100,
             undo_send: UndoWindow::default(),
             message_window: None,
+            spelling: true,
+            spelling_languages: None,
         }
     }
 }
@@ -347,6 +353,10 @@ pub enum SettingChange {
     UndoSend(UndoWindow),
     /// [`Settings::message_window`].
     MessageWindow(WindowSize),
+    /// [`Settings::spelling`].
+    Spelling(bool),
+    /// [`Settings::spelling_languages`].
+    SpellingLanguages(Option<SpellingLanguages>),
 }
 
 const FOLDER_PANE_WIDTH: &str = "folder_pane_width";
@@ -369,6 +379,8 @@ const KEEP_OFFLINE: &str = "keep_offline";
 const BODY_ZOOM: &str = "body_zoom";
 const UNDO_SEND: &str = "undo_send_seconds";
 const MESSAGE_WINDOW: &str = "message_window";
+const SPELLING: &str = "spelling";
+const SPELLING_LANGUAGES: &str = "spelling_languages";
 
 impl Settings {
     /// The settings a file's JSON object says.
@@ -450,12 +462,17 @@ impl Settings {
                 .unwrap_or(default.undo_send),
             message_window: file.get(MESSAGE_WINDOW).and_then(|size| {
                 let side = |name| u32::try_from(size.get(name)?.as_u64()?).ok();
-                let size = WindowSize {
+                let kept = WindowSize {
                     width: side("width")?,
                     height: side("height")?,
                 };
-                Some(size).filter(|size| size.is_sane())
+                kept.is_sane().then_some(kept)
             }),
+            spelling: switch(SPELLING, default.spelling),
+            spelling_languages: file
+                .get(SPELLING_LANGUAGES)
+                .and_then(Value::as_array)
+                .and_then(|names| SpellingLanguages::new(names.iter().filter_map(Value::as_str))),
         }
     }
 
@@ -476,6 +493,13 @@ impl Settings {
                 file.insert(MESSAGE_WINDOW.to_owned(), size)
             }
             None => file.remove(MESSAGE_WINDOW),
+        };
+        match &self.spelling_languages {
+            Some(languages) => file.insert(
+                SPELLING_LANGUAGES.to_owned(),
+                languages.names().collect::<Vec<_>>().into(),
+            ),
+            None => file.remove(SPELLING_LANGUAGES),
         };
         for (name, value) in [
             (FOLDER_PANE_SHOWN, self.folder_pane_shown.into()),
@@ -498,6 +522,7 @@ impl Settings {
             (KEEP_OFFLINE, self.keep_offline.as_str().into()),
             (BODY_ZOOM, self.body_zoom.into()),
             (UNDO_SEND, self.undo_send.duration().as_secs().into()),
+            (SPELLING, self.spelling.into()),
         ] {
             file.insert(name.to_owned(), value);
         }
@@ -538,6 +563,8 @@ impl Settings {
             | SettingChange::BodyZoom(_)
             | SettingChange::MessageWindow(_) => {}
             SettingChange::UndoSend(window) => self.undo_send = window,
+            SettingChange::Spelling(on) => self.spelling = on,
+            SettingChange::SpellingLanguages(languages) => self.spelling_languages = languages,
         }
         self
     }
@@ -570,7 +597,8 @@ mod tests {
             "notifications": "off", "notification_content": "all of it", "next_meeting": 0,
             "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
             "desktop_title_bar": "yes", "mark_read": 3, "after_removing": "", "keep_offline": 12,
-            "body_zoom": 49, "undo_send_seconds": 7, "message_window": { "width": 0, "height": 700 }
+            "body_zoom": 49, "undo_send_seconds": 7, "message_window": { "width": 0, "height": 700 },
+            "spelling": "yes", "spelling_languages": ["../etc", 3]
         }));
         let expected = Settings {
             list_pane_width: Some(400),
@@ -619,6 +647,8 @@ mod tests {
                 width: 900,
                 height: 700,
             }),
+            SettingChange::Spelling(false),
+            SettingChange::SpellingLanguages(SpellingLanguages::new(["tr_TR", "en_US"])),
         ] {
             let after = settings.after(change);
             assert_ne!(after, settings, "{change:?}");
@@ -649,6 +679,8 @@ mod tests {
                 width: 900,
                 height: 700,
             }),
+            spelling: false,
+            spelling_languages: SpellingLanguages::new(["tr_TR", "en_US"]),
         };
         assert_eq!(settings, expected);
         for nonsense in [Some(0), Some(10_001)] {
@@ -703,34 +735,47 @@ mod tests {
         let size = proptest::option::of((WINDOW_SIDES, WINDOW_SIDES));
         let size = size.prop_map(|size| size.map(|(width, height)| WindowSize { width, height }));
         let widths = (width(), width(), size);
-        (widths, any::<[bool; 7]>(), content, BODY_ZOOMS, look, mail).prop_map(
-            |(widths, on, content, zoom, look, mail)| Settings {
-                folder_pane_width: widths.0,
-                list_pane_width: widths.1,
-                folder_pane_shown: on[0],
-                density: if on[1] {
-                    Density::Compact
-                } else {
-                    Density::Comfortable
-                },
-                previews: on[2],
-                conversations: on[3],
-                notifications: on[4],
-                notification_content: content,
-                next_meeting: on[5],
-                body_zoom: zoom,
-                theme: look.0,
-                accent: look.1,
-                text_size: look.2,
-                motion: look.3,
-                desktop_title_bar: on[6],
-                mark_read: mail.0,
-                after_removing: mail.1,
-                keep_offline: mail.2,
-                undo_send: mail.3,
-                message_window: widths.2,
-            },
+        let languages = proptest::sample::subsequence(vec!["tr_TR", "en_US", "de_DE"], 0..=3)
+            .prop_map(SpellingLanguages::new);
+        (
+            widths,
+            any::<[bool; 8]>(),
+            content,
+            BODY_ZOOMS,
+            look,
+            mail,
+            languages,
         )
+            .prop_map(
+                |(widths, on, content, zoom, look, mail, languages)| Settings {
+                    folder_pane_width: widths.0,
+                    list_pane_width: widths.1,
+                    folder_pane_shown: on[0],
+                    density: if on[1] {
+                        Density::Compact
+                    } else {
+                        Density::Comfortable
+                    },
+                    previews: on[2],
+                    conversations: on[3],
+                    notifications: on[4],
+                    notification_content: content,
+                    next_meeting: on[5],
+                    body_zoom: zoom,
+                    theme: look.0,
+                    accent: look.1,
+                    text_size: look.2,
+                    motion: look.3,
+                    desktop_title_bar: on[6],
+                    mark_read: mail.0,
+                    after_removing: mail.1,
+                    keep_offline: mail.2,
+                    undo_send: mail.3,
+                    message_window: widths.2,
+                    spelling: on[7],
+                    spelling_languages: languages,
+                },
+            )
     }
 
     proptest! {

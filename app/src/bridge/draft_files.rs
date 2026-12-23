@@ -11,7 +11,7 @@ use super::hub;
 use super::row_steps::{FIRST_ROLE, qt_index, replay, role_names, steps};
 use super::values::text;
 use super::writing_desk as desk;
-use super::writing_text::{Card, card};
+use super::writing_text::{Card, card, spoken_files};
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -44,10 +44,16 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(QString, draft_id, READ, WRITE = put_draft_id, NOTIFY)]
         #[qproperty(i32, count, READ, NOTIFY)]
+        #[qproperty(QString, problems, READ, NOTIFY)]
         type DraftFiles = super::DraftFilesRust;
 
         /// Which draft it is.
         fn put_draft_id(self: Pin<&mut DraftFiles>, id: QString);
+
+        /// Something to say to screen readers: a file came, or one failed. What was wrong when the draft was
+        /// opened is in `problems`: nobody listens yet then.
+        #[qsignal]
+        fn announcement(self: Pin<&mut DraftFiles>, text: QString);
 
         /// Takes a file out; one that is uploading stops.
         #[qinvokable]
@@ -121,6 +127,7 @@ const ROLES: [&str; 5] = ["name", "note", "shortNote", "status", "progress"];
 pub struct DraftFilesRust {
     draft_id: QString,
     count: i32,
+    problems: QString,
     of: Option<ComposeId>,
     rows: Vec<(i64, Card)>,
 }
@@ -137,12 +144,16 @@ impl qobject::DraftFiles {
             self.as_mut().rust_mut().of = draft_of(&id);
             self.as_mut().rust_mut().draft_id = id;
             self.as_mut().draft_id_changed();
-            self.refresh();
+            self.show(true);
         }
     }
 
     /// Shows the files the desk has now; those of a closed draft stay as they are.
-    pub(crate) fn refresh(mut self: Pin<&mut Self>) {
+    pub(crate) fn refresh(self: Pin<&mut Self>) {
+        self.show(false);
+    }
+
+    fn show(mut self: Pin<&mut Self>, opens: bool) {
         let next = self.of.and_then(|id| {
             desk::with(|desk| {
                 let files = desk.files(id)?.iter();
@@ -151,11 +162,24 @@ impl qobject::DraftFiles {
         });
         if let Some(next) = next {
             let steps = steps(&self.rows, &next, |(id, _)| *id);
+            if !steps.is_empty() {
+                let states: Vec<_> = next.iter().map(|(_, card)| card.status).collect();
+                tracing::debug!(?states, "draft files shown");
+            }
+            let words = spoken_files(&self.rows, &next);
             replay!(self, steps);
             let count = qt_index(self.rows.len());
             if self.count != count {
                 self.as_mut().rust_mut().count = count;
                 self.as_mut().count_changed();
+            }
+            if opens {
+                let wrong = |(_, card): &&(i64, Card)| matches!(card.status, "failed" | "refused");
+                let wrong: Vec<_> = self.rows.iter().filter(wrong).cloned().collect();
+                self.as_mut().rust_mut().problems = QString::from(&spoken_files(&[], &wrong));
+                self.as_mut().problems_changed();
+            } else if !words.is_empty() {
+                self.as_mut().announcement(QString::from(&words));
             }
         }
     }

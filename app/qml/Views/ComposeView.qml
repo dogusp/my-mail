@@ -30,6 +30,8 @@ FocusScope {
     // What is said over the text, with its distance.
     readonly property real noteSpace: (notes.item as Item)?.visible ? notes.height + Theme.space12 : 0
 
+    readonly property var inputMethod: Qt.inputMethod
+
     signal signaturesRequested()
 
     // Where writing starts: whom it is for, or the text when that is known.
@@ -46,6 +48,9 @@ FocusScope {
 
     // What is still in a field counts, and the core gets the text before it acts on it.
     function settle() {
+        // A word that an input method still holds is written, too.
+        if (listening && Window.active)
+            inputMethod.commit()
         for (const field of [toRow, ccField, bccField]) {
             if (field.input.text.length > 0)
                 field.commit()
@@ -117,6 +122,7 @@ FocusScope {
         labelWidth: view.labelWidth
         suggestions: view.parts.suggestions
         problem: view.draft.problemField === fieldName ? view.draft.problemText : ""
+        readOnly: view.draft.held
 
         Line {
             width: parent.width
@@ -131,6 +137,12 @@ FocusScope {
         // It is about to leave the screen, or to be thrown away.
         function onSettleWanted() {
             view.settle()
+        }
+
+        // The mail goes now: this is the last that is taken.
+        function onHeldChanged() {
+            if (view.draft.held)
+                view.settle()
         }
 
         // What has to be put right gets the focus.
@@ -287,9 +299,15 @@ FocusScope {
                     selectedTextColor: Theme.text
                     background: null
                     text: view.draft.subject
+                    readOnly: view.draft.held
                     onTextEdited: view.draft.setSubject(text)
                     Keys.onReturnPressed: view.text.focusText(Qt.TabFocusReason)
                     Keys.onEnterPressed: view.text.focusText(Qt.TabFocusReason)
+
+                    FieldMenu {
+                        target: subject
+                        spelling: true
+                    }
 
                     Accessible.role: Accessible.EditableText
                     Accessible.name: "Subject"
@@ -430,7 +448,22 @@ FocusScope {
                 spacing: Theme.space10
 
                 Repeater {
+                    id: fileCards
+
+                    // The keyboard goes from a file that left to the one in its place, or back to the text.
+                    function keepFocus(place: int) {
+                        const next = itemAt(Math.min(place, count - 1)) as AttachmentCard
+                        if (next)
+                            next.focusRemove(Qt.TabFocusReason)
+                        else
+                            textPart.focusText(Qt.OtherFocusReason)
+                    }
+
                     model: view.parts.files
+                    onItemRemoved: (index, item) => {
+                        if ((item as AttachmentCard)?.inUse)
+                            Qt.callLater(keepFocus, index)
+                    }
 
                     delegate: AttachmentCard {
                         objectName: "file" + index
@@ -443,6 +476,27 @@ FocusScope {
                         onRetryRequested: view.parts.files.tryAgain(index)
                     }
                 }
+            }
+        }
+
+        // What was wrong already when the draft was opened, once its window has the keyboard.
+        property string untold: view.parts.files.problems
+
+        function tell() {
+            if (untold.length > 0 && Window.active) {
+                Accessible.announce(untold)
+                untold = ""
+            }
+        }
+
+        Window.onActiveChanged: Qt.callLater(tell)
+        Component.onCompleted: Qt.callLater(tell)
+
+        Connections {
+            target: view.parts.files
+
+            function onAnnouncement(text: string) {
+                tray.Accessible.announce(text)
             }
         }
 
@@ -493,7 +547,9 @@ FocusScope {
         objectName: "dropArea"
         anchors.fill: parent
         placesTop: formatBar.y + formatBar.height
-        onFilesDropped: (urls, inText) => view.draft.attachUrls(urls, inText)
+        // Qt 6.12.0 hands a signal's `var` list on as an empty one where a list of strings is taken; one
+        // that is made here arrives (6.11.3 and 6.12.1 take both).
+        onFilesDropped: (urls, inText) => view.draft.attachUrls(Array.from(urls, String), inText)
     }
 
     Shortcut {

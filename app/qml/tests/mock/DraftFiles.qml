@@ -6,6 +6,10 @@ ListModel {
 
     property string draftId: "1"
 
+    property string problems
+
+    signal announcement(string text)
+
     property var calls: []
 
     function record(call: string) {

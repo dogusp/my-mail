@@ -96,11 +96,15 @@ T.AbstractButton {
         event.accepted = true
     }
 
+    readonly property SpokenCheck spokenCheck: SpokenCheck {
+        button: chip
+        checkable: chip.active || !chip.opens
+        on: chip.active
+    }
+
     Accessible.role: opens && !active ? Accessible.ButtonMenu : Accessible.CheckBox
     Accessible.name: text
     Accessible.description: active ? "Press to clear" : ""
-    Accessible.checkable: active || !opens
-    Accessible.checked: active
     Accessible.focusable: true
     Accessible.onPressAction: chip.click()
 }

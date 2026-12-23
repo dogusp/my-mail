@@ -52,6 +52,8 @@ QtObject {
     readonly property color paper: "#ffffff"
     readonly property color paperText: "#232831"
     readonly property color paperLink: "#005db9"
+    // The words that were searched for, on it.
+    readonly property color paperSelection: Session.paperSelection
 
     // State overlays, drawn over whatever is underneath (§2.12 opacities). A primary button
     // under the pointer is filled with `accentHover` instead; pressed, it gets `accentOn` at the

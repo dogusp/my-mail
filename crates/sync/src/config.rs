@@ -20,6 +20,11 @@ pub struct SyncConfig {
     pub categories_every: Duration,
     /// Opening a folder checks it at once unless it was checked this recently.
     pub fresh_for: Duration,
+    /// A folder something was just written to is looked at once, and again this long after the last
+    /// write: the server's list of changes can lag behind the write.
+    pub after_write: [Duration; 2],
+    /// How often a folder is looked at because of writes at most, however many there are.
+    pub writes_every: Duration,
     /// How long the server has to be slow (throttling, or failing for a moment) before the status
     /// says so.
     pub slow_after: Duration,
@@ -42,7 +47,9 @@ impl Default for SyncConfig {
             others_every: Duration::from_mins(15),
             addresses_every: Duration::from_hours(24),
             categories_every: Duration::from_hours(1),
-            fresh_for: Duration::from_secs(10),
+            fresh_for: Duration::from_secs(5),
+            after_write: [Duration::from_secs(5), Duration::from_secs(20)],
+            writes_every: Duration::from_secs(3),
             slow_after: Duration::from_mins(2),
             backoff: Backoff {
                 first: Duration::from_secs(30),

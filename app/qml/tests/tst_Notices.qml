@@ -337,7 +337,7 @@ TestCase {
     Component {
         id: menuComponent
 
-        ActionsMenu {}
+        ActionsMenu { name: "Message" }
     }
     Component {
         id: actionsComponent

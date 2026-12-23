@@ -100,6 +100,7 @@ pub mod qobject {
 }
 
 /// The Rust side of `TimeChoices`.
+#[allow(clippy::struct_excessive_bools)] // The QML properties.
 pub struct TimeChoicesRust {
     kind: QString,
     choices: QVariant,
@@ -183,7 +184,7 @@ impl qobject::TimeChoices {
         call(&mut self.as_mut().rust_mut().view, &calendar, now, &zone);
         let next = self.view.face(&calendar, now, &zone);
         self.as_mut().show_lists(&next);
-        self.show_face(next);
+        self.show_face(&next);
     }
 
     fn open(self: Pin<&mut Self>, kind: &QString) {
@@ -264,13 +265,13 @@ impl qobject::TimeChoices {
     }
 
     /// Copies the view's words into the properties and tells of those that changed.
-    fn show_face(mut self: Pin<&mut Self>, next: Face) {
+    fn show_face(mut self: Pin<&mut Self>, next: &Face) {
         let before = std::mem::replace(&mut self.as_mut().rust_mut().face, next.clone());
-        if before == next {
+        if before == *next {
             return;
         }
         if before.kind != next.kind {
-            self.as_mut().rust_mut().kind = QString::from(&*next.kind);
+            self.as_mut().rust_mut().kind = QString::from(next.kind);
             self.as_mut().kind_changed();
         }
         if before.can_clear != next.can_clear {
@@ -314,7 +315,7 @@ impl qobject::TimeChoices {
             self.as_mut().ready_changed();
         }
         if before.page != next.page {
-            self.as_mut().rust_mut().page = QString::from(&*next.page);
+            self.as_mut().rust_mut().page = QString::from(next.page);
             self.as_mut().page_changed();
         }
     }

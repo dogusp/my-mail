@@ -116,7 +116,7 @@ fn an_owner_of_the_name_that_does_not_serve_is_an_error() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _owner = runtime.block_on(async {
         zbus::connection::Builder::address(address.as_str())
-            .name("io.github.dogusp.MyMail")
+            .name("io.github.dogusp.my-mail")
             .build()
             .await
             .unwrap()

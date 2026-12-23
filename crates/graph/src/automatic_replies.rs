@@ -8,7 +8,7 @@ use std::fmt;
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
 
-use crate::client::{Call, GraphClient, Request, unexpected};
+use crate::client::{Call, GraphClient, Repeat, Request, unexpected};
 use crate::error::GraphError;
 use crate::tokens::AccessTokens;
 use crate::wall_time::WallTime;
@@ -113,7 +113,7 @@ impl<T: AccessTokens> GraphClient<T> {
         if replies.inside_reply.len().max(replies.outside_reply.len()) > MAX_REPLY_BYTES {
             return Err(GraphError::InvalidInput("the automatic reply is too long"));
         }
-        let call = Call::patch(self.me(["mailboxSettings"]))
+        let call = Call::patch(self.me(["mailboxSettings"]), Repeat::Harmless)
             .prefer(HeaderValue::from_static("return=representation"))
             .json(&json!({ "automaticRepliesSetting": to_json(replies) }));
         self.answer(&call, |settings| {

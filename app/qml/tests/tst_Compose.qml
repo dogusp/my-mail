@@ -332,6 +332,34 @@ TestCase {
         verify(!view.draft.calls.includes("edited body"))
     }
 
+    // The last text is taken when the mail goes, and no key after it.
+    function test_a_mail_that_goes_takes_nothing_more() {
+        const view = make([])
+        const field = view.toField.input
+        view.focusSubject()
+        type("Plan")
+        field.forceActiveFocus()
+        type("tom@example.com")
+        view.draft.calls = []
+        view.draft.held = true
+        compare(field.text, "")
+        compare(view.toField.recipients.count, 1)
+        verify(view.draft.calls.some(call => call.startsWith("setContent")))
+        type("x")
+        compare(field.text, "")
+        view.focusSubject()
+        type("x")
+        compare(view.draft.subject, "Plan")
+        view.text.focusText(Qt.TabFocusReason)
+        const before = view.text.bodyArea.length
+        type("x")
+        compare(view.text.bodyArea.length, before)
+        // It stays after all.
+        view.draft.held = false
+        type("x")
+        compare(view.text.bodyArea.length, before + 1)
+    }
+
     function test_formatting_keys_data() {
         const both = Qt.ControlModifier | Qt.ShiftModifier
         return [
@@ -476,6 +504,27 @@ TestCase {
         verify(!bar.visible)
     }
 
+    // What the bar does with the pointer: a link without an address is none.
+    function test_a_link_is_removed_with_the_keyboard() {
+        const view = make(["a@example.com"])
+        type("see")
+        Editor.target = "https://example.com/plan"
+        Editor.targetRange = [0, 3]
+        view.text.bodyArea.refresh()
+        keyClick(Qt.Key_K, Qt.ControlModifier)
+        const panel = part(view, "linkPanel")
+        tryCompare(panel, "opened", true)
+        compare(part(panel, "linkInsert").text, "Change link")
+        verify(part(panel, "linkTarget").input.activeFocus)
+        keyClick(Qt.Key_A, Qt.ControlModifier)
+        keyClick(Qt.Key_Delete)
+        compare(part(panel, "linkInsert").text, "Remove link")
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        verify(Editor.calls.includes("removeLink"))
+        compare(focusName(), "bodyArea")
+    }
+
     function test_a_picture_is_resized_described_and_attached() {
         const view = make(["a@example.com"])
         type("x")
@@ -618,6 +667,7 @@ TestCase {
             { tag: "saved", icon: "", text: "Draft saved 09:51 · also in Outlook on your phone" },
             { tag: "local", icon: "offline", text: "Saved on this computer · syncs when you're back online" },
             { tag: "warning", icon: "warning", text: "Couldn't save the draft online · kept on this computer" },
+            { tag: "waiting", icon: "clock", text: "Will send when photos.zip is attached" },
             { tag: "error", icon: "error", text: "Couldn't save" }]
     }
 
@@ -653,6 +703,24 @@ TestCase {
         tryVerify(() => part(view, "file0").name === "photos.zip")
         view.width = 480
         compare(part(part(view, "file0"), "fileNote").text, "uploading, 62%")
+    }
+
+    // The keyboard never stands on a button that went.
+    function test_files_leave_the_keyboard_a_place() {
+        const view = make(["a@example.com"])
+        view.parts.files.fill()
+        part(part(view, "file3"), "fileRetry").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(view.parts.files.get(3).status, "uploading")
+        verify(part(part(view, "file3"), "fileRemove").activeFocus, "\"Try again\" went")
+        for (let left = 3; left > 0; --left) {
+            keyClick(Qt.Key_Space)
+            compare(view.parts.files.count, left)
+            tryVerify(() => part(part(view, "file" + (left - 1)), "fileRemove").visualFocus)
+        }
+        keyClick(Qt.Key_Space)
+        compare(view.parts.files.count, 0)
+        tryVerify(() => part(view, "bodyArea").activeFocus)
     }
 
     // --- Small, and in the reading pane ---------------------------------------------------------------
@@ -699,6 +767,20 @@ TestCase {
         tryVerify(() => card.height > before + 80)
         card.maximumHeight = 250
         compare(card.height, 250)
+        // The bar is as tall as its buttons need.
+        for (const scale of [1, 1.5]) {
+            Session.textScale = scale
+            card.width = 300
+            waitForRendering(card)
+            const bar = part(card, "actionBar")
+            const send = part(card, "sendButton")
+            const top = send.mapToItem(bar, 0, 0).y
+            verify(top >= 8 && top + send.height <= bar.height - 8, scale)
+            const last = part(card, "attachIcon").mapToItem(bar, part(card, "attachIcon").width, 0).x
+            verify(last <= part(card, "popOutButton").mapToItem(bar, 0, 0).x, scale)
+        }
+        Session.textScale = 1
+        waitForRendering(card)
         mouseClick(part(card, "popOutButton"))
         compare(parts.draft.calls[parts.draft.calls.length - 1], "popOut")
     }

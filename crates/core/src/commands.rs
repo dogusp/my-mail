@@ -635,9 +635,9 @@ pub mod pane {
     pub const AUTOMATIC_REPLIES: &str = "automatic-replies";
     /// Signs an account in again.
     pub const SIGN_IN_AGAIN: &str = "sign-in-again";
-    /// Moves an account up.
+    /// Moves an account or a favourite up.
     pub const MOVE_UP: &str = "move-up";
-    /// Moves an account down.
+    /// Moves an account or a favourite down.
     pub const MOVE_DOWN: &str = "move-down";
     /// Opens a favourite where it is.
     pub const SHOW_IN_ACCOUNT: &str = "show-in-account";
@@ -694,8 +694,8 @@ pub enum PaneRow<'a> {
     AllInboxes(u32),
     /// Flagged or Drafts: they only open.
     Gathered,
-    /// A folder among the favourites, with its unread messages.
-    Favourite(u32),
+    /// A folder among the favourites.
+    Favourite(FavouriteRow),
     /// A folder in its account.
     Folder(&'a Situation),
     /// An account.
@@ -704,11 +704,25 @@ pub enum PaneRow<'a> {
     Space(Option<&'a str>),
 }
 
+/// A folder among the favourites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FavouriteRow {
+    /// Its unread messages.
+    pub unread: u32,
+    /// It is the first folder there.
+    pub first: bool,
+    /// It is the last one.
+    pub last: bool,
+}
+
 /// An account in the folder pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts, each about one line of the menu.
 pub struct AccountRow {
     /// Its folders are shown.
     pub expanded: bool,
+    /// Something in them is unread.
+    pub unread: bool,
     /// Its folders are known, so one can be added.
     pub has_folders: bool,
     /// It has to sign in again.
@@ -729,16 +743,23 @@ pub fn pane_menu(row: &PaneRow<'_>, offered: impl Fn(CommandId) -> bool) -> Vec<
         text,
         ..PaneLine::of(0, C::NewFolder)
     };
+    let move_up =
+        |group, first: bool| PaneLine::new(group, pane::MOVE_UP, "Move up", "Alt+Up").when(!first);
+    let move_down = |group, last: bool| {
+        PaneLine::new(group, pane::MOVE_DOWN, "Move down", "Alt+Down").when(!last)
+    };
     match *row {
         PaneRow::AllInboxes(unread) => {
             vec![open(), PaneLine::of(0, C::MarkAllRead).when(unread > 0)]
         }
         PaneRow::Gathered => vec![open()],
-        PaneRow::Favourite(unread) => vec![
+        PaneRow::Favourite(row) => vec![
             open(),
-            PaneLine::of(0, C::MarkAllRead).when(unread > 0),
-            PaneLine::new(1, pane::SHOW_IN_ACCOUNT, "Show in its account", ""),
-            PaneLine::of(1, C::RemoveFavourite),
+            PaneLine::of(0, C::MarkAllRead).when(row.unread > 0),
+            move_up(1, row.first),
+            move_down(1, row.last),
+            PaneLine::new(2, pane::SHOW_IN_ACCOUNT, "Show in its account", ""),
+            PaneLine::of(2, C::RemoveFavourite),
         ],
         PaneRow::Folder(now) => {
             let lines = folder_menu(now, offered).into_iter().map(|line| PaneLine {
@@ -753,11 +774,12 @@ pub fn pane_menu(row: &PaneRow<'_>, offered: impl Fn(CommandId) -> bool) -> Vec<
             } else {
                 PaneLine::new(0, pane::EXPAND, "Expand", "Right")
             },
+            PaneLine::of(0, C::MarkAllRead).when(account.unread),
             new_folder("New folder…".to_owned()).when(account.has_folders),
             PaneLine::new(1, pane::AUTOMATIC_REPLIES, "Automatic replies…", ""),
             PaneLine::new(1, pane::SIGN_IN_AGAIN, "Sign in again", "").when(account.needs_sign_in),
-            PaneLine::new(2, pane::MOVE_UP, "Move up", "Alt+Up").when(!account.first),
-            PaneLine::new(2, pane::MOVE_DOWN, "Move down", "Alt+Down").when(!account.last),
+            move_up(2, account.first),
+            move_down(2, account.last),
             PaneLine::new(3, pane::ACCOUNT_SETTINGS, "Account settings…", ""),
         ],
         PaneRow::Space(account) => account
@@ -821,7 +843,7 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
         (Group::Messages, {
             let mut lines = own(&[C::Archive, C::Delete, C::DeleteForever, C::Move, C::Snooze]);
             lines.push(named(C::ToggleFlag, "Flag or clear the flag"));
-            lines.extend(own(&[C::MarkRead, C::MarkUnread, C::Undo]));
+            lines.extend(own(&[C::MarkRead, C::MarkUnread, C::Undo, C::OpenWindow]));
             lines
         }),
         (
@@ -869,9 +891,54 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
     ]
 }
 
-/// The shortcuts whose name, keys, or other words have `text`; groups without any are left out.
+/// Whether the window of a single message has this command: what is done with a message, how large it
+/// is drawn, and the two lists of what can be done. The rest is about the main window.
 #[must_use]
-pub fn find_shortcuts(text: &str) -> Vec<(Group, Vec<Shortcut>)> {
+pub fn in_message_window(id: CommandId) -> bool {
+    use CommandId as C;
+    match id {
+        C::OpenWindow => false,
+        C::Undo
+        | C::NewMail
+        | C::ZoomIn
+        | C::ZoomOut
+        | C::ZoomReset
+        | C::CommandPalette
+        | C::Shortcuts => true,
+        id => command(id).on == On::Messages,
+    }
+}
+
+/// The shortcut list of the window of a single message: the keys that work there.
+#[must_use]
+pub fn message_window_shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
+    let mut groups = shortcuts();
+    groups.retain(|(group, _)| matches!(group, Group::Messages | Group::Writing | Group::Window));
+    for (group, lines) in &mut groups {
+        lines.retain(|line| {
+            let mut owners = COMMANDS
+                .iter()
+                .filter(|command| command.keys.first() == Some(&line.keys));
+            // Zooming in and out share a line.
+            owners.clone().next().is_none() || owners.any(|command| in_message_window(command.id))
+        });
+        if *group == Group::Window {
+            lines.push(Shortcut {
+                name: "Close this window",
+                keys: "Ctrl+W",
+            });
+        }
+    }
+    groups
+}
+
+/// The shortcuts of `groups` whose name, keys, or other words have `text`; groups without any are
+/// left out.
+#[must_use]
+pub fn find_shortcuts(
+    groups: Vec<(Group, Vec<Shortcut>)>,
+    text: &str,
+) -> Vec<(Group, Vec<Shortcut>)> {
     let wanted = text.trim().to_lowercase();
     let has = |text: &str| text.to_lowercase().contains(&wanted);
     let found = |line: &Shortcut| {
@@ -882,7 +949,7 @@ pub fn find_shortcuts(text: &str) -> Vec<(Group, Vec<Shortcut>)> {
                     && command.words.iter().any(|word| has(word))
             })
     };
-    shortcuts()
+    groups
         .into_iter()
         .filter_map(|(group, mut lines)| {
             lines.retain(found);
@@ -1152,14 +1219,26 @@ mod tests {
         );
         assert_eq!(ids(&menu(PaneRow::Gathered)), [(0, "open", true)]);
         assert_eq!(
-            ids(&menu(PaneRow::Favourite(0))),
+            ids(&menu(PaneRow::Favourite(FavouriteRow {
+                first: true,
+                ..FavouriteRow::default()
+            }))),
             [
                 (0, "open", true),
                 (0, "mark-all-read", false),
-                (1, "show-in-account", true),
-                (1, "remove-favourite", true)
+                (1, "move-up", false),
+                (1, "move-down", true),
+                (2, "show-in-account", true),
+                (2, "remove-favourite", true)
             ]
         );
+        let last = menu(PaneRow::Favourite(FavouriteRow {
+            unread: 2,
+            first: false,
+            last: true,
+        }));
+        let can: Vec<bool> = last.iter().map(|line| line.available).collect();
+        assert_eq!(can, [true, true, true, false, true, true]);
         let now = Situation {
             folder: Some(folder(FolderRole::JunkEmail, "Junk Email")),
             ..Situation::default()
@@ -1170,6 +1249,7 @@ mod tests {
         assert!(empty.destructive);
         let account = AccountRow {
             has_folders: true,
+            unread: true,
             first: true,
             ..AccountRow::default()
         };
@@ -1177,6 +1257,7 @@ mod tests {
             ids(&menu(PaneRow::Account(account))),
             [
                 (0, "expand", true),
+                (0, "mark-all-read", true),
                 (0, "new-folder", true),
                 (1, "automatic-replies", true),
                 (1, "sign-in-again", false),
@@ -1195,6 +1276,7 @@ mod tests {
             ids(&menu(PaneRow::Account(open))),
             [
                 (0, "collapse", true),
+                (0, "mark-all-read", false),
                 (0, "new-folder", false),
                 (1, "automatic-replies", true),
                 (1, "sign-in-again", true),
@@ -1320,7 +1402,7 @@ mod tests {
                 .all(|line| !line.keys.is_empty())
         );
         let names = |text: &str| -> Vec<&str> {
-            find_shortcuts(text)
+            find_shortcuts(shortcuts(), text)
                 .iter()
                 .flat_map(|(_, lines)| lines.iter().map(|line| line.name))
                 .collect()
@@ -1329,7 +1411,35 @@ mod tests {
         assert_eq!(names(" REPLY"), ["Reply", "Reply all"]);
         assert!(names("spam").is_empty(), "junk has no keys");
         assert!(names("trash").contains(&"Delete"));
-        assert_eq!(find_shortcuts("").len(), 6);
-        assert_eq!(find_shortcuts("xyz"), []);
+        assert_eq!(find_shortcuts(shortcuts(), "").len(), 6);
+        assert_eq!(find_shortcuts(shortcuts(), "xyz"), []);
+    }
+
+    #[test]
+    fn a_message_window_lists_the_keys_that_work_there_and_no_others() {
+        let groups = message_window_shortcuts();
+        let titles: Vec<_> = groups.iter().map(|(group, _)| group.title()).collect();
+        assert_eq!(titles, ["Messages", "Writing", "Window"]);
+        let listed: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, lines)| lines.iter().map(|line| line.keys))
+            .collect();
+        for command in COMMANDS {
+            let Some(keys) = command.keys.first() else {
+                continue;
+            };
+            let zoom = matches!(
+                command.id,
+                CommandId::ZoomIn | CommandId::ZoomOut | CommandId::ZoomReset
+            );
+            assert_eq!(
+                listed.contains(keys),
+                in_message_window(command.id) && !zoom,
+                "{:?}",
+                command.id
+            );
+        }
+        assert!(listed.contains(&"Ctrl++ / Ctrl+-") && listed.contains(&"Ctrl+W"));
+        assert_eq!(find_shortcuts(groups, "close").len(), 1);
     }
 }

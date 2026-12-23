@@ -175,6 +175,13 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
         Does::OpenWindow(message) => {
             hub::open_messages(move |windows| windows.open_message(message));
         }
+        Does::ViewSource(message) => {
+            hub::message_source(move |source| source.open(message));
+            hub::request(id.id());
+        }
+        Does::SaveAs(message, subject) => {
+            hub::message_source(move |source| source.save(message, &subject));
+        }
         Does::UndoToast => hub::undo_toast(),
         Does::Favourite(folder, favourite) => {
             send(Command::Mail(MailCommand::SetFavourite {
@@ -185,7 +192,7 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
         Does::Name(naming) => hub::name_folder(naming),
         Does::Answer(answer) => hub::reading_in_front(move |reading| reading.answer_shown(answer)),
         Does::BlockPictures => {
-            hub::reading_in_front(super::reading::qobject::Reading::block_all_pictures)
+            hub::reading_in_front(super::reading::qobject::Reading::block_all_pictures);
         }
         Does::Theme(theme) => hub::change_setting(SettingChange::Theme(theme)),
         Does::Write(account) => run(|desk| desk.write(account)),

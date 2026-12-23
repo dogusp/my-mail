@@ -1,4 +1,4 @@
-//! Recognising a picture by its bytes and reading how large it says it is, without decoding it.
+//! Recognising a picture by its bytes and reading how much memory it takes, without decoding it.
 
 use std::fmt;
 
@@ -9,6 +9,15 @@ pub const MAX_SIDE: u32 = 32_767;
 /// The most pixels a picture may have: 64 million are 256 MB once decoded. A file of a few
 /// kilobytes can claim gigabytes.
 pub const MAX_PIXELS: u64 = 64_000_000;
+
+/// The most pixels all pictures of one message may have together. The view's process took 1.2 GB for
+/// four pictures of 62 million pixels, whatever came on top: this is half of that, and ten
+/// photographs of 12 million.
+pub const MAX_MESSAGE_PIXELS: u64 = 128_000_000;
+
+/// How many times its pixels an animated picture counts: the view holds the frame shown and those the
+/// next one is made of, however many there are.
+const ANIMATED: u64 = 3;
 
 /// The raster formats that are shown. SVG is not among them: it is a document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,9 +57,91 @@ pub enum PictureProblem {
     /// It starts as one, but its size cannot be read.
     #[error("the picture is damaged")]
     Damaged,
-    /// It has more pixels than [`MAX_PIXELS`] or a side longer than [`MAX_SIDE`].
+    /// It has more pixels than [`MAX_PIXELS`] (an animated one a third of them) or a side longer than
+    /// [`MAX_SIDE`].
     #[error("the picture is too large to be shown")]
     TooLarge,
+    /// The pictures of the message before it left it no room ([`MAX_MESSAGE_PIXELS`]).
+    #[error("the message has too many large pictures")]
+    NoRoom,
+}
+
+/// What a picture says of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Measure {
+    pub(crate) format: Format,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// What it counts for: its pixels, or a multiple of them when it moves.
+    pub(crate) pixels: u64,
+}
+
+/// Reads the format and the size of `bytes`, and whether they may be shown.
+pub(crate) fn measure(bytes: &[u8]) -> Result<Measure, PictureProblem> {
+    let format = format_of(bytes).ok_or(PictureProblem::Unknown)?;
+    let size = match format {
+        Format::Png => png(bytes),
+        Format::Jpeg => jpeg(bytes),
+        Format::Gif => gif(bytes),
+        Format::Webp => webp(bytes),
+        Format::Bmp => bmp(bytes),
+    };
+    let (width, height) = size
+        .filter(|&(width, height)| width > 0 && height > 0)
+        .ok_or(PictureProblem::Damaged)?;
+    let moves = match format {
+        Format::Png => is_animated_png(bytes),
+        Format::Gif => is_animated_gif(bytes),
+        Format::Webp => is_animated_webp(bytes),
+        Format::Jpeg | Format::Bmp => false,
+    };
+    let pixels = u64::from(width) * u64::from(height) * if moves { ANIMATED } else { 1 };
+    if width > MAX_SIDE || height > MAX_SIDE || pixels > MAX_PIXELS {
+        return Err(PictureProblem::TooLarge);
+    }
+    Ok(Measure {
+        format,
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// What is left of [`MAX_MESSAGE_PIXELS`] for the pictures of one message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureRoom(u64);
+
+impl Default for PictureRoom {
+    fn default() -> Self {
+        Self(MAX_MESSAGE_PIXELS)
+    }
+}
+
+impl PictureRoom {
+    /// The room beside the pictures inside the message's HTML, which the sanitiser has counted
+    /// ([`Report::data_pixels`](crate::Report::data_pixels)).
+    #[must_use]
+    pub const fn beside(data_pixels: u64) -> Self {
+        Self(MAX_MESSAGE_PIXELS.saturating_sub(data_pixels))
+    }
+
+    /// Takes the room `picture` needs.
+    ///
+    /// # Errors
+    ///
+    /// [`PictureProblem::NoRoom`] when there is not enough; a smaller one may still find its place.
+    pub fn take(&mut self, picture: &Picture) -> Result<(), PictureProblem> {
+        self.take_pixels(picture.pixels)
+            .then_some(())
+            .ok_or(PictureProblem::NoRoom)
+    }
+
+    pub(crate) fn take_pixels(&mut self, pixels: u64) -> bool {
+        self.0
+            .checked_sub(pixels)
+            .map(|left| self.0 = left)
+            .is_some()
+    }
 }
 
 /// The bytes of a picture that may be shown.
@@ -59,6 +150,7 @@ pub struct Picture {
     format: Format,
     width: u32,
     height: u32,
+    pixels: u64,
     bytes: Vec<u8>,
 }
 
@@ -70,27 +162,17 @@ impl Picture {
     ///
     /// [`PictureProblem`] says why they may not.
     pub fn read(bytes: Vec<u8>) -> Result<Self, PictureProblem> {
-        let format = format_of(&bytes).ok_or(PictureProblem::Unknown)?;
-        let size = match format {
-            Format::Png => png(&bytes),
-            Format::Jpeg => jpeg(&bytes),
-            Format::Gif => gif(&bytes),
-            Format::Webp => webp(&bytes),
-            Format::Bmp => bmp(&bytes),
-        };
-        let (width, height) = size
-            .filter(|&(width, height)| width > 0 && height > 0)
-            .ok_or(PictureProblem::Damaged)?;
-        if width > MAX_SIDE
-            || height > MAX_SIDE
-            || u64::from(width) * u64::from(height) > MAX_PIXELS
-        {
-            return Err(PictureProblem::TooLarge);
-        }
+        let Measure {
+            format,
+            width,
+            height,
+            pixels,
+        } = measure(&bytes)?;
         Ok(Self {
             format,
             width,
             height,
+            pixels,
             bytes,
         })
     }
@@ -107,6 +189,12 @@ impl Picture {
         (self.width, self.height)
     }
 
+    /// How many pixels it counts for: more than it has when it moves.
+    #[must_use]
+    pub const fn pixels(&self) -> u64 {
+        self.pixels
+    }
+
     /// The bytes as they came.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
@@ -121,6 +209,7 @@ impl fmt::Debug for Picture {
             .field("format", &self.format)
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("pixels", &self.pixels)
             .field("bytes", &self.bytes.len())
             .finish()
     }
@@ -173,33 +262,75 @@ fn png(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((be32(bytes, 16)?, be32(bytes, 20)?))
 }
 
+/// Whether an `acTL` chunk comes before the picture's data: a decoder ignores a later one.
+fn is_animated_png(bytes: &[u8]) -> bool {
+    let mut at = 8_usize;
+    while let (Some(length), Some(kind)) = (be32(bytes, at), array::<4>(bytes, at + 4)) {
+        match &kind {
+            b"acTL" => return true,
+            b"IDAT" => return false,
+            // The length, the kind and a checksum are not counted.
+            _ => at = at.saturating_add(length as usize + 12),
+        }
+    }
+    false
+}
+
+/// The length of a GIF's colour table, by the flags in front of it.
+fn colours(flags: u8) -> usize {
+    if flags & 0x80 == 0 {
+        0
+    } else {
+        3 << ((flags & 7) + 1)
+    }
+}
+
+/// Behind the data blocks at `at` and the empty one that ends them.
+fn after_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let length = usize::from(*bytes.get(at)?);
+        at += 1 + length;
+        if length == 0 {
+            return Some(at);
+        }
+    }
+}
+
+/// Where the next frame of a GIF starts, from `at` on: extensions can come before it.
+fn gif_frame(bytes: &[u8], mut at: usize) -> Option<usize> {
+    while bytes.get(at) == Some(&0x21) {
+        at = after_blocks(bytes, at + 2)?;
+    }
+    (*bytes.get(at)? == 0x2c).then_some(at)
+}
+
+fn gif_first_frame(bytes: &[u8]) -> Option<usize> {
+    gif_frame(bytes, 13 + colours(*bytes.get(10)?))
+}
+
 /// The canvas, or the first frame where that reaches beyond it: decoders then enlarge the canvas.
 fn gif(bytes: &[u8]) -> Option<(u32, u32)> {
     let (width, height) = (le16(bytes, 6)?, le16(bytes, 8)?);
-    let flags = *bytes.get(10)?;
-    let colours = |flags: u8| {
-        if flags & 0x80 == 0 {
-            0
-        } else {
-            3_usize << ((flags & 7) + 1)
-        }
-    };
-    let mut at = 13 + colours(flags);
-    // Extensions come before the first frame.
-    while bytes.get(at) == Some(&0x21) {
-        at += 2;
-        loop {
-            let length = usize::from(*bytes.get(at)?);
-            at += 1 + length;
-            if length == 0 {
-                break;
-            }
-        }
-    }
-    (*bytes.get(at)? == 0x2c).then_some(())?;
+    let at = gif_first_frame(bytes)?;
     let right = le16(bytes, at + 1)? + le16(bytes, at + 5)?;
     let bottom = le16(bytes, at + 3)? + le16(bytes, at + 7)?;
     Some((width.max(right), height.max(bottom)))
+}
+
+/// Whether there is a second frame.
+fn is_animated_gif(bytes: &[u8]) -> bool {
+    gif_first_frame(bytes)
+        .and_then(|at| {
+            // The frame's own colours, the size of its codes, and its data.
+            let data = at + 11 + colours(*bytes.get(at + 9)?);
+            gif_frame(bytes, after_blocks(bytes, data)?)
+        })
+        .is_some()
+}
+
+/// Whether the extended header says so: a decoder ignores frames without it.
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 2 != 0)
 }
 
 fn webp(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -427,7 +558,7 @@ mod tests {
         assert_eq!(picture.bytes().len(), 24);
         assert_eq!(
             format!("{picture:?}"),
-            "Picture { format: Png, width: 3, height: 2, bytes: 24 }"
+            "Picture { format: Png, width: 3, height: 2, pixels: 6, bytes: 24 }"
         );
     }
 
@@ -449,5 +580,76 @@ mod tests {
                 prop_assert!(u64::from(width) * u64::from(height) <= MAX_PIXELS);
             }
         }
+    }
+
+    /// A GIF with `frames` frames of the canvas's size.
+    fn moving_gif(side: u16, frames: usize) -> Vec<u8> {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend([side.to_le_bytes(), side.to_le_bytes()].concat());
+        bytes.extend([0, 0, 0]);
+        for _ in 0..frames {
+            // A pause, then the frame with two colours of its own.
+            bytes.extend([0x21, 0xf9, 4, 0, 5, 0, 0, 0]);
+            bytes.extend([0x2c, 0, 0, 0, 0]);
+            bytes.extend([side.to_le_bytes(), side.to_le_bytes()].concat());
+            bytes.push(0x80);
+            bytes.extend([0; 6]);
+            bytes.extend([2, 2, 0x44, 1, 0]);
+        }
+        bytes.push(0x3b);
+        bytes
+    }
+
+    fn png_with(side: u32, chunks: &[&[u8; 4]]) -> Vec<u8> {
+        let mut bytes = png_of(side, side);
+        bytes.extend([8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for kind in chunks {
+            bytes.extend([0, 0, 0, 1]);
+            bytes.extend(*kind);
+            bytes.extend([0; 5]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_picture_that_moves_counts_three_times() {
+        let webp = |flags| {
+            let header = [flags, 0, 0, 0, 99, 0, 0, 99, 0, 0];
+            [b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".as_slice(), &header].concat()
+        };
+        for (bytes, pixels) in [
+            (moving_gif(100, 1), 10_000),
+            (moving_gif(100, 2), 30_000),
+            (moving_gif(100, 50), 30_000),
+            (png_with(100, &[b"IDAT"]), 10_000),
+            (png_with(100, &[b"gAMA", b"acTL", b"IDAT"]), 30_000),
+            (png_with(100, &[b"IDAT", b"acTL"]), 10_000),
+            (png_with(100, &[b"gAMA"]), 10_000),
+            (webp(0), 10_000),
+            (webp(0x12), 30_000),
+        ] {
+            assert_eq!(measure(&bytes).unwrap().pixels, pixels);
+        }
+        // 25 million pixels.
+        assert!(measure(&moving_gif(5000, 1)).is_ok());
+        assert_eq!(measure(&moving_gif(5000, 2)), Err(PictureProblem::TooLarge));
+    }
+
+    #[test]
+    fn the_pictures_of_a_message_share_its_room() {
+        let large = Picture::read(png_of(8000, 8000)).unwrap();
+        let small = Picture::read(png_of(10, 10)).unwrap();
+        let mut room = PictureRoom::default();
+        assert_eq!(room.take(&large), Ok(()));
+        assert_eq!(room.take(&large), Ok(()));
+        assert_eq!(room.take(&small), Err(PictureProblem::NoRoom));
+        let mut room = PictureRoom::beside(100);
+        assert_eq!(room.take(&large), Ok(()));
+        assert_eq!(room.take(&large), Err(PictureProblem::NoRoom));
+        assert_eq!(room.take(&small), Ok(()));
+        assert_eq!(
+            PictureRoom::beside(u64::MAX).take(&small),
+            Err(PictureProblem::NoRoom)
+        );
     }
 }

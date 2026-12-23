@@ -71,8 +71,11 @@ pub mod qobject {
         #[qproperty(QString, other_label, READ, NOTIFY)]
         #[qproperty(QString, filter, READ, NOTIFY)]
         #[qproperty(QString, sort, READ, NOTIFY)]
+        #[qproperty(QString, people_text, READ, NOTIFY)]
         #[qproperty(bool, reversed, READ, NOTIFY)]
         #[qproperty(bool, conversations, READ, NOTIFY)]
+        #[qproperty(QString, order_text, READ, NOTIFY)]
+        #[qproperty(QString, reversed_text, READ, NOTIFY)]
         #[qproperty(bool, can_group, READ, NOTIFY)]
         #[qproperty(QString, sign_in_text, READ, NOTIFY)]
         #[qproperty(QString, sign_in_account, READ, NOTIFY)]
@@ -236,8 +239,11 @@ pub struct MessagesRust {
     other_label: QString,
     filter: QString,
     sort: QString,
+    people_text: QString,
     reversed: bool,
     conversations: bool,
+    order_text: QString,
+    reversed_text: QString,
     can_group: bool,
     sign_in_text: QString,
     sign_in_account: QString,
@@ -277,8 +283,11 @@ impl Default for MessagesRust {
             other_label: QString::from(&face.other_label),
             filter: QString::from(face.filter),
             sort: QString::from(face.sort),
+            people_text: QString::from(face.people_text),
             reversed: face.reversed,
             conversations: face.conversations,
+            order_text: QString::from(face.order_text),
+            reversed_text: QString::from(face.reversed_text),
             can_group: face.can_group,
             sign_in_text: QString::from(&face.sign_in_text),
             sign_in_account: QString::from(&face.sign_in_account),
@@ -590,8 +599,11 @@ impl qobject::Messages {
         text!(other_label, other_label_changed);
         text!(filter, filter_changed);
         text!(sort, sort_changed);
+        text!(people_text, people_text_changed);
         flag!(reversed, reversed_changed);
         flag!(conversations, conversations_changed);
+        text!(order_text, order_text_changed);
+        text!(reversed_text, reversed_text_changed);
         flag!(can_group, can_group_changed);
         text!(sign_in_text, sign_in_text_changed);
         text!(sign_in_account, sign_in_account_changed);

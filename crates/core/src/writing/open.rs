@@ -36,6 +36,8 @@ pub(super) struct Fresh {
     pub(super) origin: Option<Origin>,
     /// Its content, for a picture that stood in the text itself.
     pub(super) bytes: Option<Vec<u8>>,
+    /// The copy it had in a stored draft that is gone, which stays on the disk until the next start.
+    pub(super) stored: Option<String>,
 }
 
 impl Fresh {
@@ -50,11 +52,20 @@ impl Fresh {
 
     /// The file for the store. Blocks when it has content.
     pub(super) fn into_new(self, store: &Store) -> Result<NewDraftFile, my_mail_store::CopyError> {
-        let copy = self
-            .bytes
-            .as_ref()
-            .map(|bytes| store.copy_for_draft(&mut bytes.as_slice(), u64::MAX, &|| true))
-            .transpose()?;
+        let copy = match (&self.bytes, &self.stored) {
+            (Some(bytes), _) => {
+                Some(store.copy_for_draft(&mut bytes.as_slice(), u64::MAX, &|| true)?)
+            }
+            (None, Some(stored)) => match store.open_draft_file(stored) {
+                Ok(mut source) => Some(store.copy_for_draft(&mut source, u64::MAX, &|| true)?),
+                Err(error) => {
+                    // It keeps its place, where it is shown as one to attach again.
+                    tracing::error!(%error, "a file of a draft that is gone is gone, too");
+                    None
+                }
+            },
+            (None, None) => None,
+        };
         Ok(NewDraftFile {
             name: self.name,
             media_type: self.media_type,
@@ -138,6 +149,7 @@ fn embedded(pictures: Vec<EmbeddedPicture>, fresh: &mut Vec<Fresh>) {
             content_id: Some(picture.content_id),
             origin: None,
             bytes: Some(picture.bytes),
+            stored: None,
         });
     }
 }
@@ -394,6 +406,7 @@ fn build_answer(
                     attachment: part.id,
                 }),
                 bytes: None,
+                stored: None,
             });
         }
     }
@@ -628,6 +641,7 @@ pub(super) async fn keep(store: &Store, fetched: Fetched) -> Result<Opening, Tro
                     attachment: part.id,
                 }),
                 bytes: None,
+                stored: None,
             });
         }
         embedded(read.embedded, &mut opening.fresh);

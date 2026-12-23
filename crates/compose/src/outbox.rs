@@ -779,8 +779,7 @@ mod tests {
                             prop_assert_eq!(copies, 0, "taken back after it was sent");
                         }
                     }
-                    Happens::Uploads(pending) => item.set_unanswered: false,
-            uploads_pending(pending),
+                    Happens::Uploads(pending) => item.set_uploads_pending(pending),
                     Happens::Wait(wait) => {
                         let wait = if wait { Wait::Connection } else { Wait::Nothing };
                         let _ = item.wait_for(wait);

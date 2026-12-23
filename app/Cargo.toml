@@ -34,6 +34,10 @@ url = { workspace = true, optional = true }
 # The message view: the page the sanitiser made, and the remote pictures the reader allowed.
 my-mail-pictures.workspace = true
 my-mail-sanitize.workspace = true
+# What is written is checked against the dictionaries on this computer.
+my-mail-spell.workspace = true
+# The limit that keeps mail out of core dumps.
+rustix = { workspace = true, features = ["process"] }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
@@ -60,6 +64,10 @@ name = "editor"
 harness = false
 
 [[test]]
+name = "spelling"
+harness = false
+
+[[test]]
 name = "network_policy"
 harness = false
 
@@ -69,6 +77,10 @@ harness = false
 
 [[test]]
 name = "mail_view"
+harness = false
+
+[[test]]
+name = "many_views"
 harness = false
 
 [dev-dependencies]
@@ -96,6 +108,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-
 # FIFOs that tell the network policy test whether a file was opened.
 libc.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
 # Theme's token dump in the DESIGN.md test, and the fake platform's answers.
 serde_json.workspace = true
 

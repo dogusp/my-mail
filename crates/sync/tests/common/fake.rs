@@ -21,6 +21,10 @@ use my_mail_graph::{
 use serde_json::{Value, json};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
+#[path = "fake_files.rs"]
+mod files;
+#[allow(unused_imports, reason = "each test file uses a different part")]
+pub(crate) use files::FileOn;
 #[path = "fake_writes.rs"]
 mod writes;
 #[allow(unused_imports, reason = "each test file uses a different part")]
@@ -102,6 +106,7 @@ pub(crate) struct Message {
     /// Properties it has instead of, or besides, the usual ones: who it is from, that it has
     /// attachments, its body.
     pub(crate) properties: serde_json::Map<String, Value>,
+    pub(crate) files: Vec<files::FileOn>,
 }
 
 /// Something that happened to a message, as the folder it concerns reports it.
@@ -167,6 +172,7 @@ pub(crate) struct State {
     /// Every change that was asked for: its method and path.
     pub(crate) writes: Vec<String>,
     write_faults: Vec<writes::WriteFault>,
+    files: files::Files,
     /// The messages deleted for good.
     pub(crate) destroyed: Vec<String>,
     /// The same, with where whoever deleted them had just been told that they are.
@@ -233,6 +239,7 @@ impl State {
             overrides: BTreeMap::new(),
             writes: Vec::new(),
             write_faults: Vec::new(),
+            files: files::Files::default(),
             destroyed: Vec::new(),
             destructions: Vec::new(),
             been: HashMap::new(),
@@ -447,11 +454,10 @@ impl State {
     /// Something was to be deleted for good and was not: it has to be looked for again first.
     pub(super) fn forget_look(&mut self, path: &str) {
         let parts: Vec<&str> = path.split('/').collect();
-        if let [.., kind, id, "permanentDelete"] = parts.as_slice() {
-            match *kind {
-                "messages" => drop(self.looks.remove(*id)),
-                _ => drop(self.folder_looks.remove(*id)),
-            }
+        match parts.as_slice() {
+            [.., "messages", id, "permanentDelete"] => drop(self.looks.remove(*id)),
+            [.., "childFolders", id] => drop(self.folder_looks.remove(*id)),
+            _ => {}
         }
     }
 
@@ -484,6 +490,7 @@ impl State {
                 focused: true,
                 conversation: format!("c-{id}"),
                 properties: serde_json::Map::new(),
+                files: Vec::new(),
             },
         );
         self.touch(folder, id, None);
@@ -595,7 +602,7 @@ impl State {
             "lastModifiedDateTime": time(message.received),
             "isRead": message.read,
             "isDraft": message.folder == "f-drafts",
-            "hasAttachments": false,
+            "hasAttachments": message.files.iter().any(|file| file.content_id.is_none()),
             "flag": flag,
             "importance": "normal",
             "inferenceClassification": if message.focused { "focused" } else { "other" },
@@ -801,6 +808,9 @@ impl State {
         if let Some(answer) = self.served.get(&call) {
             return answer.clone().set_delay(self.delay);
         }
+        if let Some(session) = path.strip_prefix("/v1.0/upload/") {
+            return self.upload(session, request);
+        }
         if request.method != wiremock::http::Method::GET {
             return self.answer_write(request).set_delay(self.delay);
         }
@@ -823,9 +833,8 @@ impl State {
                     let answer = ResponseTemplate::new(200).set_body_json(self.folder_json(id));
                     self.looked(id);
                     return answer.set_delay(delay);
-                } else {
-                    error(404, "ErrorItemNotFound")
                 }
+                error(404, "ErrorItemNotFound")
             }
             ["outlook", "masterCategories"] => {
                 let list: Vec<Value> = self
@@ -857,7 +866,12 @@ impl State {
                 return answer.set_delay(delay);
             }
             ["messages", id, "attachments"] if self.messages.contains_key(*id) => {
-                ResponseTemplate::new(200).set_body_json(json!({"value": []}))
+                ResponseTemplate::new(200).set_body_json(self.files_json(id))
+            }
+            ["messages", id, "attachments", file, "$value" | "%24value"]
+                if self.messages.contains_key(*id) =>
+            {
+                self.file_content(id, file)
             }
             _ => error(404, "ErrorItemNotFound"),
         };

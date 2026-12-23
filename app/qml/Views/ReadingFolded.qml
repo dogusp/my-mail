@@ -94,8 +94,8 @@ T.Button {
     Accessible.role: Accessible.Button
     Accessible.name: spokenName
     Accessible.description: "Open this message"
-    Accessible.checkable: true
-    Accessible.checked: false
+    Accessible.expandable: true
+    Accessible.expanded: false
     Accessible.focusable: true
     Accessible.onPressAction: folded.click()
 }

@@ -159,7 +159,7 @@ fn replay(rows: &mut Vec<Rc<Row>>, edits: &[Edit]) {
                 rows.drain(*at..at + count);
             }
             Edit::Insert { at, rows: new } => {
-                assert!(!new.is_empty());
+                assert_ne!(new.len(), 0);
                 rows.splice(*at..*at, new.iter().cloned());
             }
             Edit::Change { at, row } => {
@@ -223,11 +223,11 @@ fn nothing_is_selected_at_first() {
     let mut run = Run::new();
     run.view
         .set_folder_text("214 messages, 7 unread".to_owned());
-    assert!(run.settle().is_empty());
+    assert_eq!(run.settle(), Vec::new());
     let face = run.view.face();
     assert_eq!(face.state, "none");
     assert_eq!(face.folder_text, "214 messages, 7 unread");
-    assert!(run.held.is_empty());
+    assert_eq!(run.held, Vec::new());
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn a_message_is_opened_shown_and_closed() {
         ahead: vec![id(8), id(9)],
         ..one(7)
     });
-    assert!(run.settle().is_empty());
+    assert_eq!(run.settle(), Vec::new());
     run.body(7, plain("Hello"));
     assert_eq!(&*run.held[0].body_text, "Hello");
     assert_eq!(run.edits.len(), 1, "one row changes");
@@ -284,7 +284,7 @@ fn a_message_is_opened_shown_and_closed() {
             },
         ]
     );
-    assert!(run.held.is_empty());
+    assert_eq!(run.held, Vec::new());
     assert_eq!(run.view.face().state, "none");
 }
 
@@ -336,8 +336,8 @@ fn another_message_is_another_row_and_late_answers_are_dropped() {
             url: "https://example.org/".to_owned(),
         },
     ] {
-        assert!(run.tell(event).is_empty());
-        assert!(run.edits.is_empty());
+        assert_eq!(run.tell(event), Vec::new());
+        assert_eq!(run.edits, Vec::new());
     }
     assert_eq!(run.held[0].body_state, "loading");
     // The same message once more is another row again.
@@ -387,11 +387,11 @@ fn what_is_gone_leaves_nothing() {
     let mut run = Run::reading(read(1));
     let pane = run.pane();
     run.tell(ReadingEvent::Gone { pane });
-    assert!(run.held.is_empty());
+    assert_eq!(run.held, Vec::new());
     assert_eq!(run.view.face().state, "none");
     // The account left while its message was loading: nothing it still says is shown.
     run.body(1, plain("Late"));
-    assert!(run.held.is_empty());
+    assert_eq!(run.held, Vec::new());
 }
 
 #[test]
@@ -520,7 +520,7 @@ fn every_body_has_its_state() {
     // The body again: nothing changes, and a page keeps its name.
     run.body(1, html("<p>Hello</p>", RemotePictures::None));
     run.body(1, html("<p>Hello</p>", RemotePictures::None));
-    assert!(run.edits.is_empty());
+    assert_eq!(run.edits, Vec::new());
 }
 
 #[test]
@@ -586,7 +586,7 @@ fn blocked_pictures_are_let_in_once_or_for_good() {
     );
     assert!(run.held[0].pictures_blocked);
     assert!(run.held[0].paper);
-    let page = run.held[0].page.clone();
+    let before = run.held[0].page.clone();
     run.view.show_pictures(0);
     run.view.show_pictures(1);
     run.view.always_show_pictures(0);
@@ -608,10 +608,10 @@ fn blocked_pictures_are_let_in_once_or_for_good() {
     run.body(1, html("<p>Sale</p>", RemotePictures::Allowed));
     assert!(!run.held[0].pictures_blocked);
     assert!(!run.held[0].paper);
-    assert_ne!(run.held[0].page, page, "another page");
+    assert_ne!(run.held[0].page, before, "another page");
 
     // From now on: the More menu names the sender, once however many messages there are.
-    assert!(run.view.face().allowed_senders.is_empty());
+    assert_eq!(run.view.face().allowed_senders, Vec::<String>::new());
     message.pictures_allowed = true;
     let mut second = read(2);
     second.pictures_allowed = true;
@@ -637,7 +637,7 @@ fn pictures_of_a_sender_nobody_can_be_sure_of_are_not_let_in_for_good() {
     message.can_always_show_pictures = false;
     let mut run = Run::reading(message);
     run.view.always_show_pictures(0);
-    assert!(run.commands().is_empty());
+    assert_eq!(run.commands(), Vec::new());
 }
 
 // ----- Conversations -----
@@ -686,13 +686,13 @@ fn a_conversation_folds_and_unfolds() {
     // As it is already, and a row there is not.
     run.view.set_open(1, true);
     run.view.set_open(9, true);
-    assert!(run.commands().is_empty());
+    assert_eq!(run.commands(), Vec::new());
     // A new message on top, told by a core that has not heard of the unfolding: it stays.
     let mut older = read(2);
     older.open = false;
     let mut mine = read(3);
     mine.open = false;
-    assert!(run.shown(vec![read(4), read(1), older, mine]).is_empty());
+    assert_eq!(run.shown(vec![read(4), read(1), older, mine]), Vec::new());
     assert!(matches!(run.edits[0], Edit::Insert { at: 0, .. }));
     assert!(run.held[2].open);
 }
@@ -762,7 +762,7 @@ fn folded_messages_are_a_line_that_unfolds() {
     run.view.answer_invitation(2, "accepted");
     run.view.show_more(0);
     run.view.show_more(9);
-    assert!(run.settle().is_empty());
+    assert_eq!(run.settle(), Vec::new());
     let pane = run.pane();
     run.view.set_open(3, true);
     run.view.show_more(2);
@@ -799,10 +799,170 @@ fn folded_messages_are_a_line_that_unfolds() {
     let mut last = shown.clone();
     last.messages.pop();
     run.tell(ReadingEvent::Shown(last));
-    assert!(!run.held[2].more.is_empty());
+    assert_ne!(run.held[2].more, "");
     assert_eq!(run.held.len(), 3);
     run.shown(vec![read(1), read(2)]);
     assert!(run.held.iter().all(|row| row.more.is_empty()));
+}
+
+fn order(run: &Run) -> Vec<i64> {
+    let id = |row: &Rc<Row>| match row.id.1 {
+        RowId::Message(id) => id.raw(),
+        RowId::More(_) => 0,
+    };
+    run.held.iter().map(id).collect()
+}
+
+#[test]
+fn a_long_conversation_is_turned_round() {
+    let mut run = Run::new();
+    run.view.turn_round();
+    assert_eq!(run.settle(), Vec::new(), "nothing is shown");
+    run.view.select(talk());
+    let shown = folded(&run);
+    run.tell(ReadingEvent::Shown(shown.clone()));
+    assert_eq!(run.view.face().order_text, "Oldest first");
+    assert_eq!(order(&run), [1, 2, 0, 3]);
+    run.view.turn_round();
+    assert_eq!(
+        run.settle(),
+        [
+            Effect::Reveal,
+            Effect::Announce("The oldest message is at the top.".to_owned())
+        ]
+    );
+    assert_eq!(run.view.face().order_text, "Newest first");
+    assert_eq!(order(&run), [3, 0, 2, 1]);
+
+    // A row is what it says, and the line is still the core's.
+    let pane = run.pane();
+    run.view.set_open(0, true);
+    run.view.show_more(1);
+    let open = ReadingCommand::SetOpen {
+        pane,
+        message: id(3),
+        open: true,
+    };
+    let more = ReadingCommand::ShowMore { pane, position: 2 };
+    assert_eq!(run.commands(), [open, more]);
+    // What comes keeps the order; an answer is to the newest whichever way they stand.
+    let mut fewer = shown.clone();
+    fewer.messages.insert(2, read(4));
+    fewer.folded[0].position = 3;
+    run.tell(ReadingEvent::Shown(fewer));
+    assert_eq!(order(&run), [3, 0, 4, 2, 1]);
+    assert_eq!(
+        run.view.to_answer().map(|(_, message)| message),
+        Some(id(1))
+    );
+    run.view.turn_round();
+    assert_eq!(
+        run.settle()[1],
+        Effect::Announce("The newest message is at the top.".to_owned())
+    );
+    assert_eq!(order(&run), [1, 2, 4, 0, 3]);
+
+    // The next conversation begins with its newest, and a short one is not turned.
+    run.view.turn_round();
+    run.view.select(one(7));
+    run.view.select(talk());
+    run.shown(vec![read(1), read(2)]);
+    assert_eq!(run.view.face().order_text, "");
+    run.view.turn_round();
+    assert_eq!(run.settle(), Vec::new());
+    assert_eq!(order(&run), [1, 2]);
+}
+
+#[test]
+fn an_answer_is_to_the_newest_message_that_was_sent() {
+    let mut run = Run::new();
+    run.view.select(talk());
+    assert_eq!(run.view.to_answer(), None, "not shown yet");
+    let mut draft = read(1);
+    draft.folder_role = FolderRole::Drafts;
+    run.shown(vec![draft.clone(), read(2), read(3)]);
+    assert_eq!(
+        run.view.to_answer().map(|(_, message)| message),
+        Some(id(2))
+    );
+    run.shown(vec![draft]);
+    assert_eq!(run.view.to_answer(), None);
+
+    // The same for an invitation.
+    let many: Vec<_> = (1..=10).map(read).collect();
+    run.shown(many);
+    assert_eq!(run.view.invitation_row(), None);
+    let asked = Invitation {
+        can_answer: true,
+        ..meeting()
+    };
+    invite(&mut run, 3, asked.clone());
+    invite(&mut run, 6, asked);
+    assert_eq!(run.view.invitation_row(), Some(2));
+    run.view.turn_round();
+    run.settle();
+    assert_eq!(run.view.invitation_row(), Some(7));
+}
+
+#[test]
+fn all_of_a_long_conversation_stands_under_date_headings() {
+    const DAY: i64 = 86_400_000;
+    let mut run = Run::new();
+    run.view.select(talk());
+    let days = [0, 1, 3, 4, 10, 11, 16, 17, 20, 340];
+    let messages: Vec<_> = (1..)
+        .zip(days)
+        .map(|(raw, back)| {
+            let mut message = read(raw);
+            message.message.received_at = Timestamp::from_unix_millis(NOW - back * DAY);
+            message
+        })
+        .collect();
+    let headings =
+        |run: &Run| -> Vec<String> { run.held.iter().map(|row| row.heading.clone()).collect() };
+    run.shown(messages.clone());
+    // The lines of this week name their day themselves.
+    assert_eq!(
+        headings(&run),
+        [
+            "",
+            "",
+            "",
+            "Last week",
+            "",
+            "Earlier this month",
+            "",
+            "November",
+            "",
+            "January"
+        ]
+    );
+    // Below an old heading they need one, or they would stand under it.
+    run.view.turn_round();
+    run.settle();
+    assert_eq!(
+        headings(&run),
+        [
+            "January",
+            "November",
+            "",
+            "Earlier this month",
+            "",
+            "Last week",
+            "",
+            "Monday",
+            "Yesterday",
+            "Today"
+        ]
+    );
+    // None while some are folded, and none in a short one.
+    let mut shown = showing(run.pane(), messages[..9].to_vec());
+    run.tell(ReadingEvent::Shown(shown.clone()));
+    assert!(headings(&run).iter().all(String::is_empty));
+    shown.total = 12;
+    shown.folded = folded(&run).folded;
+    run.tell(ReadingEvent::Shown(shown));
+    assert!(headings(&run).iter().all(String::is_empty));
 }
 
 #[test]
@@ -879,9 +1039,9 @@ fn the_last_message_of_a_conversation_opens() {
     assert!(run.held[0].open);
     assert_eq!(run.view.face().state, "message");
     // Asked for once, and one message cannot be folded.
-    assert!(run.shown(vec![mine]).is_empty());
+    assert_eq!(run.shown(vec![mine]), Vec::new());
     run.view.set_open(0, false);
-    assert!(run.commands().is_empty());
+    assert_eq!(run.commands(), Vec::new());
     assert!(run.held[0].open);
 }
 
@@ -1129,17 +1289,17 @@ fn a_file_is_saved_where_the_user_chooses() {
     // One chooser at a time.
     run.view.save_attachment(0, 1, ParentWindow::none());
     run.view.save_all(0, ParentWindow::none());
-    assert!(chooser(&mut run).is_empty());
+    assert_eq!(chooser(&mut run), Vec::new());
     let to = PathBuf::from("/home/someone/My plan.pdf");
     run.view.chosen(1, Chosen::Path(to.clone()));
     let save = ReadingCommand::SaveAttachment {
         file: plan(),
         to: to.clone(),
     };
-    assert_eq!(run.commands(), [save.clone()]);
+    assert_eq!(run.commands(), std::slice::from_ref(&save));
     // An answer to no question.
     run.view.chosen(1, Chosen::Path(to.clone()));
-    assert!(run.commands().is_empty());
+    assert_eq!(run.commands(), Vec::new());
     note(&mut run, FileState::Failed(FileProblem::DiskFull));
     run.view.try_attachment_again(0, 0, ParentWindow::none());
     assert_eq!(run.commands(), [save], "to the same place");
@@ -1152,11 +1312,11 @@ fn a_file_is_saved_where_the_user_chooses() {
     // A program can be saved, a link cannot; not choosing saves nothing.
     run.view.save_attachment(0, 2, ParentWindow::none());
     run.view.save_attachment(0, 7, ParentWindow::none());
-    assert!(chooser(&mut run).is_empty());
+    assert_eq!(chooser(&mut run), Vec::new());
     run.view.save_attachment(0, 1, ParentWindow::none());
     let (request, _) = chooser(&mut run).remove(0);
     run.view.chosen(request, Chosen::Cancelled);
-    assert!(run.settle().is_empty());
+    assert_eq!(run.settle(), Vec::new());
     run.view.save_attachment(0, 0, ParentWindow::none());
     let (request, _) = chooser(&mut run).remove(0);
     run.view.chosen(request, Chosen::Failed);
@@ -1205,7 +1365,7 @@ fn all_files_are_saved_in_one_folder() {
     // Nothing to save.
     let mut run = Run::reading(read(1));
     run.view.save_all(0, ParentWindow::none());
-    assert!(run.settle().is_empty());
+    assert_eq!(run.settle(), Vec::new());
 }
 
 #[test]
@@ -1218,7 +1378,7 @@ fn files_that_are_not_known_are_asked_for_again() {
     let message = id(1);
     assert_eq!(run.commands(), [ReadingCommand::TryAgain { pane, message }]);
     run.view.try_attachment_again(0, 1, ParentWindow::none());
-    assert!(run.commands().is_empty());
+    assert_eq!(run.commands(), Vec::new());
 }
 
 // ----- Invitations -----
@@ -1266,9 +1426,10 @@ fn card(run: &Run, role: &str) -> Cell {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One list of cards.
 fn an_invitation_shows_its_card() {
     let mut run = Run::reading(read(1));
-    assert!(run.held[0].parts[1].is_empty());
+    assert_eq!(run.held[0].parts[1], Vec::<Vec<Cell>>::new());
     invite(&mut run, 1, meeting());
     assert_eq!(
         texts(&run.held[0].parts[1])[0],
@@ -1423,7 +1584,7 @@ fn an_answer_shows_at_once_and_can_be_undone() {
         },
     );
     run.view.answer_invitation(0, "accepted");
-    assert!(run.settle().is_empty());
+    assert_eq!(run.settle(), Vec::new());
 }
 
 #[test]
@@ -1447,7 +1608,7 @@ fn an_answer_that_did_not_arrive_is_said_wherever_the_user_is() {
             progress: AnswerProgress::Sending,
             ..meeting()
         };
-        assert!(invite(&mut run, 1, sending).is_empty());
+        assert_eq!(invite(&mut run, 1, sending), Vec::new());
         let ended = Invitation {
             progress,
             ..meeting()
@@ -1502,7 +1663,7 @@ fn a_cancelled_meeting_is_taken_out_of_the_calendar() {
     invite(&mut run, 1, cancelled(false));
     assert_eq!(card(&run, "canRemove"), Cell::Flag(false));
     run.view.remove_from_calendar(0);
-    assert!(run.settle().is_empty());
+    assert_eq!(run.settle(), Vec::new());
 }
 
 // ----- Links -----

@@ -86,16 +86,6 @@ pub struct Store {
     written: watch::Receiver<u64>,
 }
 
-/// What of an account is on this computer only: it goes with the account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NotOnServer {
-    /// How many things the user did are not on the server yet: steps, counted as in
-    /// [`Store::waiting_steps`].
-    pub changes: u32,
-    /// How many mails are in the outbox, those that failed or may have been sent included.
-    pub unsent: u32,
-}
-
 impl Store {
     /// Opens the database in `directory` (`mail.db` inside it), creating the directory and the
     /// database when they do not exist, and brings its schema up to date.
@@ -605,6 +595,16 @@ impl Store {
             .await
     }
 
+    /// Two favourites change places; nothing happens when one is not among them.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Store::add_account`].
+    pub async fn swap_favourites(&self, one: FolderId, other: FolderId) -> Result<(), StoreError> {
+        self.call(move |connection, path| pane::swap_favourites(connection, path, one, other))
+            .await
+    }
+
     /// The accounts and folders the user collapsed in the folder pane.
     ///
     /// # Errors
@@ -686,6 +686,16 @@ impl Store {
     /// As [`Store::act`].
     pub async fn mark_all_read(&self, scope: ListScope) -> Result<Acted, StoreError> {
         self.durable_step(move |db| actions::mark_all_read(db, scope, Timestamp::now()))
+            .await
+    }
+
+    /// Marks everything in every folder of `account` as read, what is still being read included.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn mark_account_read(&self, account: AccountId) -> Result<Acted, StoreError> {
+        self.durable_step(move |db| actions::mark_account_read(db, account, Timestamp::now()))
             .await
     }
 
@@ -873,26 +883,6 @@ impl Store {
     /// As [`Store::accounts`].
     pub async fn waiting_steps(&self) -> Result<u32, StoreError> {
         self.step(steps::waiting).await
-    }
-
-    /// What only this computer has of `account`, and what would be lost with it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Store::accounts`].
-    pub async fn not_on_server(&self, account: AccountId) -> Result<NotOnServer, StoreError> {
-        self.step(move |db| {
-            let account = account.to_string();
-            Ok(NotOnServer {
-                changes: steps::waiting_of(db, &account)?,
-                unsent: db.count(
-                    "SELECT count(*) FROM outbox AS o JOIN drafts AS d ON d.id = o.draft_id \
-                     WHERE d.account_id = ?1",
-                    [&account],
-                )?,
-            })
-        })
-        .await
     }
 
     /// The folder the snoozed messages of `account` wait in, and the folders last moved to.

@@ -763,6 +763,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "encoding_rs"
+version = "0.8.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
+]
+
+[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1565,6 +1579,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
 name = "my-mail"
 version = "0.1.0"
 dependencies = [
@@ -1582,11 +1602,14 @@ dependencies = [
  "my-mail-model",
  "my-mail-pictures",
  "my-mail-sanitize",
+ "my-mail-spell",
  "my-mail-store",
  "proptest",
  "rcgen",
  "reqwest",
+ "rustix",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -1742,7 +1765,9 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "psl",
+ "thiserror 2.0.21",
  "tracing",
+ "unicode-segmentation",
  "url",
 ]
 
@@ -1757,6 +1782,19 @@ dependencies = [
  "proptest",
  "rusqlite",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "my-mail-spell"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "icu_normalizer",
+ "proptest",
+ "spellbook",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1783,6 +1821,7 @@ dependencies = [
 name = "my-mail-sync"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
  "getrandom 0.4.4",
  "jiff",
@@ -2825,6 +2864,16 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spellbook"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
+dependencies = [
+ "foldhash",
+ "hashbrown",
 ]
 
 [[package]]

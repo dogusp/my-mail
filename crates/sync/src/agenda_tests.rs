@@ -214,7 +214,7 @@ fn the_intervals_are_kept() {
 fn opening_a_list_checks_its_folders_unless_they_just_were() {
     let mut table = Table::settled();
     let inbox = Some(ListScope::Folder(id(1)));
-    table.pass(9 * SECOND);
+    table.pass(4 * SECOND);
     table.agenda.open(inbox, table.now);
     assert_eq!(table.order(), []);
     table.pass(SECOND);
@@ -826,4 +826,150 @@ fn the_categories_are_asked_for_every_hour_and_on_request() {
     table.agenda.refresh();
     table.agenda.changes.check.asap = false;
     assert!(table.order().contains(&Job::Categories));
+}
+
+/// An answer to a request from before the network went away proves nothing about the connection now.
+#[test]
+fn an_answer_from_before_the_drop_does_not_end_offline() {
+    let offline = Activity::Offline { retry_at: None };
+    let account = |retries| {
+        Outcome::Failed(Fault::Account {
+            kind: ProblemKind::KeyringLocked,
+            details: details(),
+            retries,
+        })
+    };
+    let failing = Outcome::Failed(Fault::Failing { details: details() });
+    let busy = Outcome::Failed(Fault::Busy { wait: None });
+    for outcome in [page(true), page(false), busy, failing, account(true)] {
+        let mut table = Table::settled();
+        table.pass(30 * SECOND);
+        table.agenda.started(job(1), table.now);
+        table.agenda.network(Connectivity::Offline, table.now);
+        let said = format!("{outcome:?}");
+        table.agenda.finished(&job(1), outcome, table.now);
+        assert_eq!(table.activity(), offline, "{said}");
+        assert_eq!(table.wait(), None, "{said}");
+    }
+    // What only the user can end is said all the same.
+    for (outcome, signed_out) in [
+        (account(false), false),
+        (Outcome::Failed(Fault::SignInAgain), true),
+    ] {
+        let mut table = Table::settled();
+        table.agenda.started(job(1), table.now);
+        table.agenda.network(Connectivity::Offline, table.now);
+        table.agenda.finished(&job(1), outcome, table.now);
+        match table.activity() {
+            Activity::NeedsSignIn => assert!(signed_out),
+            Activity::Problem { .. } => assert!(!signed_out),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_answer_to_a_request_from_after_the_drop_ends_offline() {
+    let mut table = Table::settled();
+    table.agenda.network(Connectivity::Offline, table.now);
+    // The portal can be wrong, and the user can ask for a try.
+    table.agenda.refresh();
+    let Turn::Do(first) = table.turn() else {
+        panic!("a refresh tries");
+    };
+    table.done(&first, Outcome::Folders(table.same_folders()));
+    table.order();
+    assert_eq!(table.activity(), Activity::UpToDate);
+
+    // Back before the answer came: it counts.
+    table.agenda.network(Connectivity::Online, table.now);
+    table.order();
+    table.agenda.started(job(1), table.now);
+    table.agenda.network(Connectivity::Offline, table.now);
+    table.agenda.network(Connectivity::Online, table.now);
+    table.agenda.finished(&job(1), page(false), table.now);
+    assert_eq!(table.activity(), Activity::Syncing);
+    table.order();
+    assert_eq!(table.activity(), Activity::UpToDate);
+}
+
+/// The portal goes away while it said "offline": the old answer still proves nothing, and one new
+/// request finds out.
+#[test]
+fn without_the_portal_a_new_request_finds_out() {
+    let mut table = Table::settled();
+    table.agenda.started(job(1), table.now);
+    table.agenda.network(Connectivity::Offline, table.now);
+    table.agenda.network(Connectivity::Unknown, table.now);
+    table.agenda.finished(&job(1), page(false), table.now);
+    assert_eq!(table.activity(), Activity::Offline { retry_at: None });
+    assert_eq!(table.order(), [Job::Folders]);
+    assert_eq!(table.activity(), Activity::UpToDate);
+}
+
+const SENT: &[FolderRole] = &[FolderRole::SentItems];
+
+#[test]
+fn what_was_written_is_looked_for_at_once_and_again() {
+    let mut table = Table::settled();
+    table.pass(SECOND);
+    table.agenda.wrote(SENT, table.now);
+    // Only there, and before anything else.
+    assert_eq!(table.order(), [job(2)]);
+    for wait in [5, 15] {
+        assert_eq!(table.wait(), Some(wait * SECOND));
+        table.pass(wait * SECOND);
+        assert_eq!(table.order(), [job(2)]);
+    }
+    // Then it has its usual time again; the others kept theirs.
+    table.pass(9 * SECOND);
+    assert_eq!(table.order(), [job(1)]);
+}
+
+/// Somebody types for two minutes: every pause saves.
+#[test]
+fn many_writes_are_few_looks() {
+    let mut table = Table::settled();
+    let mut looks = Vec::new();
+    for second in 0..120 {
+        table.agenda.wrote(SENT, table.now);
+        let looked = table.order().iter().filter(|one| **one == job(2)).count();
+        if looked > 0 {
+            looks.push(second);
+        }
+        table.pass(SECOND);
+    }
+    let every: Vec<u32> = (0..120).step_by(3).collect();
+    assert_eq!(looks, every);
+}
+
+#[test]
+fn a_write_during_a_look_brings_another() {
+    let mut table = Table::settled();
+    table.agenda.wrote(SENT, table.now);
+    table.agenda.started(job(2), table.now);
+    table.agenda.wrote(SENT, table.now);
+    table.agenda.finished(&job(2), page(false), table.now);
+    assert_eq!(table.wait(), Some(3 * SECOND));
+    // The user looks: it does not wait for its time, however new the last look is.
+    let scope = ListScope::Folder(FolderId::from_raw(2).unwrap());
+    table.agenda.open(Some(scope), table.now);
+    assert_eq!(table.order(), [job(2)]);
+}
+
+#[test]
+fn a_write_does_not_shorten_the_wait_after_a_failure() {
+    let mut table = Table::settled();
+    let failing = Fault::Failing { details: details() };
+    table.fails(&job(2), failing);
+    let wait = table.wait().unwrap();
+    table.agenda.wrote(SENT, table.now);
+    assert_eq!(table.wait(), Some(wait));
+    // Nor is it lost while offline.
+    let mut table = Table::settled();
+    table.agenda.network(Connectivity::Offline, table.now);
+    table.agenda.wrote(SENT, table.now);
+    assert_eq!(table.wait(), None);
+    table.agenda.network(Connectivity::Online, table.now);
+    assert!(table.order().contains(&job(2)));
 }

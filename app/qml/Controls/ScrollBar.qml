@@ -3,7 +3,8 @@ import QtQuick.Templates as T
 import MyMail
 
 // The scroll bar: a 6 px round handle in `muted`, inside a 10 px strip over the content's edge.
-// It shows while the content scrolls or the pointer is over it, and fades 0.8 s later. The handle
+// It shows while the content scrolls or the pointer is over it, and fades 0.8 s later; `lasting` keeps
+// it, where nothing else tells that there is more below. The handle
 // never gets shorter than 32 px, so it can be grabbed in a list of 100 000 rows; pressing the
 // strip jumps there. Keys scroll the content itself, so it is not a Tab stop.
 T.ScrollBar {
@@ -15,7 +16,8 @@ T.ScrollBar {
                              implicitContentHeight + topPadding + bottomPadding)
 
     readonly property real length: horizontal ? availableWidth : availableHeight
-    readonly property bool wanted: size < 1 && (active || hovered || pressed)
+    property bool lasting: false
+    readonly property bool wanted: size < 1 && (lasting || active || hovered || pressed)
 
     padding: (Theme.scrollBarWidth - Theme.scrollBarHandle) / 2
     minimumSize: length > 0 ? Math.min(1, Theme.scrollBarMinHandle / length) : 0

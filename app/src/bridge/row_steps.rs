@@ -124,7 +124,7 @@ mod tests {
                     rows.drain(first..first + count);
                 }
                 Step::Insert { first, rows: come } => {
-                    assert!(!come.is_empty());
+                    assert_ne!(come, []);
                     rows.splice(first..first, come);
                 }
                 Step::Change { at, row } => rows[at] = row,
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn the_steps_lead_from_one_list_to_the_other() {
-        assert!(play(&[(1, 0), (2, 0)], &[(1, 0), (2, 0)]).is_empty());
+        assert_eq!(play(&[(1, 0), (2, 0)], &[(1, 0), (2, 0)]), []);
         assert_eq!(play(&[(1, 0), (2, 0), (3, 0)], &[(1, 0), (3, 0)]).len(), 1);
         assert_eq!(
             play(&[(1, 0)], &[(1, 5)]),

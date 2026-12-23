@@ -5,9 +5,15 @@
 //!
 //! What the pane shows is read in the debug log (`message shown state=… body=…`): states, never words.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stdout
+)]
 
 mod desk;
+mod pictures;
 
 use std::time::Duration;
 
@@ -107,8 +113,9 @@ fn fill(desk: &Desk) {
         body(message, "html", html);
     });
     change("shop", &|message| {
-        // A name that no server can ever have (RFC 6761): nothing is fetched from anywhere.
-        let html = "<p>Winter sale</p><img src=\"https://shop.invalid/sale.png\" width=\"80\">";
+        let address = format!("https://{}/sale.png", pictures::HOST);
+        let html = format!("<p>Winter sale</p><img src=\"{address}\" width=\"80\">");
+        let html = html.as_str();
         body(message, "html", html);
     });
     change("files", &|message| {
@@ -225,9 +232,11 @@ fn back_to_the_list(app: &mut App) {
 
 #[test]
 fn text_pictures_links_and_a_conversation() {
-    let Some(desk) = Desk::new() else {
+    let Some(mut desk) = Desk::new() else {
         return;
     };
+    let shop = pictures::Pictures::start(&desk.runtime, &desk.folder);
+    desk.pictures = Some(shop.setting.clone());
     let mut app = start(&desk);
 
     // Plain text: its link is a Tab stop and opens in the browser.
@@ -253,13 +262,18 @@ fn text_pictures_links_and_a_conversation() {
     // HTML with a picture from elsewhere: blocked, then let in this once, and again blocked the next time.
     let shown = read(&mut app, SHOP, "html");
     assert!(shown.contains("pictures_blocked=true"), "{shown}");
+    assert_eq!(shop.requests(), Vec::<String>::new(), "nobody was asked");
     tab_to(&mut app, &["senderRow", "picturesOnce"]);
     app.press(&[keysym::SPACE]);
     app.expect("pictures_blocked=false");
+    desk.wait_until("the picture was fetched", |_| {
+        shop.requests() == ["GET /sale.png HTTP/1.1"]
+    });
     back_to_the_list(&mut app);
     read(&mut app, HTML, "html");
     let shown = read(&mut app, SHOP, "html");
     assert!(shown.contains("pictures_blocked=true"), "{shown}");
+    assert_eq!(shop.requests().len(), 1, "blocked again");
 
     // Always from this sender: no more bar, for any message of theirs.
     tab_to(&mut app, &["senderRow", "picturesOnce", "picturesAlways"]);

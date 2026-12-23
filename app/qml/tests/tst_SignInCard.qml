@@ -449,11 +449,11 @@ TestCase {
         verify(!box.visible, "closed by default")
         compare(button.iconName, "chevron-right")
         compare(button.tone, TextButton.Soft)
-        verify(!button.Accessible.checked)
+        verify(button.Accessible.expandable && !button.Accessible.expanded)
         mouseClick(button)
         verify(box.visible)
         compare(button.iconName, "chevron-down")
-        verify(button.Accessible.checked)
+        verify(button.Accessible.expanded)
         verify(box.wrapping)
         compare(box.text, h.signIn.details)
         compare(box.button.text, "Copy details")
@@ -605,5 +605,21 @@ TestCase {
         h.signIn.state = "waiting"
         verify(!spinner.visible, "reduced motion shows the words alone")
         verify(!spinner.turning)
+    }
+
+    // Every state is said by its own title, an error above all: not by the one before it.
+    function test_each_state_says_its_own_title() {
+        const h = make("waiting")
+        const said = []
+        h.card.announced.connect(text => said.push(text))
+        const expected = []
+        for (const state of ["browser-failed", "failed", "waiting", "offline", "keyring-locked", "waiting"]) {
+            h.signIn.state = state
+            const title = h.card.titles[state]
+            verify(title.length > 0, state)
+            compare(h.card.title, title)
+            expected.push(title)
+        }
+        compare(said, expected)
     }
 }

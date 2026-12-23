@@ -44,6 +44,10 @@ pub mod qobject {
         #[qproperty(i32, accent, READ, NOTIFY)]
         #[qproperty(QString, accent_note, READ, NOTIFY)]
         #[qproperty(i32, density, READ, NOTIFY)]
+        #[qproperty(i32, text_size, READ, NOTIFY)]
+        #[qproperty(i32, text_smallest, READ, CONSTANT)]
+        #[qproperty(i32, text_largest, READ, CONSTANT)]
+        #[qproperty(i32, text_step, READ, CONSTANT)]
         #[qproperty(QString, text_size_text, READ, NOTIFY)]
         #[qproperty(bool, can_text_shrink, READ, NOTIFY)]
         #[qproperty(bool, can_text_grow, READ, NOTIFY)]
@@ -59,6 +63,7 @@ pub mod qobject {
         #[qproperty(QList_bool, focused_on, READ, NOTIFY)]
         #[qproperty(QString, senders_text, READ, NOTIFY)]
         #[qproperty(i32, keep_for, READ, NOTIFY)]
+        #[qproperty(QString, keep_text, READ, NOTIFY)]
         #[qproperty(QString, space_text, READ, NOTIFY)]
         #[qproperty(QString, space_warning, READ, NOTIFY)]
         #[qproperty(bool, can_free_space, READ, NOTIFY)]
@@ -139,6 +144,10 @@ pub struct PreferencesRust {
     accent: i32,
     accent_note: QString,
     density: i32,
+    text_size: i32,
+    text_smallest: i32,
+    text_largest: i32,
+    text_step: i32,
     text_size_text: QString,
     can_text_shrink: bool,
     can_text_grow: bool,
@@ -155,6 +164,7 @@ pub struct PreferencesRust {
     focused_on: QList<bool>,
     senders_text: QString,
     keep_for: i32,
+    keep_text: QString,
     space_text: QString,
     space_warning: QString,
     can_free_space: bool,
@@ -164,6 +174,7 @@ pub struct PreferencesRust {
 
 impl Default for PreferencesRust {
     fn default() -> Self {
+        let [text_smallest, text_largest, text_step] = choices::text_sizes();
         let view = PreferencesView::default();
         let face = view.face(&hub::settings());
         Self {
@@ -174,6 +185,10 @@ impl Default for PreferencesRust {
             accent: face.accent.to_qt(),
             accent_note: face.accent_note.to_qt(),
             density: face.density.to_qt(),
+            text_size: face.text_size.to_qt(),
+            text_smallest,
+            text_largest,
+            text_step,
             text_size_text: face.text_size_text.to_qt(),
             can_text_shrink: face.can_text_shrink.to_qt(),
             can_text_grow: face.can_text_grow.to_qt(),
@@ -189,6 +204,7 @@ impl Default for PreferencesRust {
             focused_on: face.focused_on.to_qt(),
             senders_text: face.senders_text.to_qt(),
             keep_for: face.keep_for.to_qt(),
+            keep_text: face.keep_text.to_qt(),
             space_text: face.space_text.to_qt(),
             space_warning: face.space_warning.to_qt(),
             can_free_space: face.can_free_space.to_qt(),
@@ -256,6 +272,7 @@ impl qobject::Preferences {
             accent => accent_changed,
             accent_note => accent_note_changed,
             density => density_changed,
+            text_size => text_size_changed,
             text_size_text => text_size_text_changed,
             can_text_shrink => can_text_shrink_changed,
             can_text_grow => can_text_grow_changed,
@@ -270,6 +287,7 @@ impl qobject::Preferences {
             focused_on => focused_on_changed,
             senders_text => senders_text_changed,
             keep_for => keep_for_changed,
+            keep_text => keep_text_changed,
             space_text => space_text_changed,
             space_warning => space_warning_changed,
             can_free_space => can_free_space_changed,

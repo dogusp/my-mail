@@ -64,8 +64,16 @@ pub enum WindowStart {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SortValue {
     None,
+    /// The day it is due, for the Flagged favourite; [`NO_DAY`] for none.
+    Due(i64),
     Text(String),
 }
+
+/// The day of what has none, after every other.
+const NO_DAY: i64 = i64::MAX;
+
+/// What the Flagged favourite is sorted by. The index `messages_flagged` is on the same expression.
+const DUE: &str = "coalesce(m.flag_due, 9223372036854775807)";
 
 /// A row's place in its list: what the list is sorted by, its date and its id. Rows are read on
 /// from it with [`WindowStart::After`] and [`WindowStart::Before`]; it stays valid when rows
@@ -89,6 +97,16 @@ impl RowKey {
             value: SortValue::None,
             received_at: message.listed_at().unix_millis(),
             id: message.id.raw(),
+        }
+    }
+
+    /// The same in the Flagged favourite, where what is due first comes first.
+    #[must_use]
+    pub fn by_due(message: &MessageSummary) -> Self {
+        let due = message.flag_dates.map(|dates| dates.due.epoch_days());
+        Self {
+            value: SortValue::Due(due.map_or(NO_DAY, i64::from)),
+            ..Self::by_date(message)
         }
     }
 
@@ -172,8 +190,8 @@ pub struct FolderCounts {
     /// All its messages.
     pub total: u32,
     /// Whether the counts are the server's, because the folder's messages have not been synced
-    /// in full yet; otherwise they are counted from the messages kept here, so they always agree
-    /// with the list.
+    /// in full yet, and then never less than what the list has; otherwise they are counted from
+    /// the messages kept here, so they always agree with the list.
     pub from_server: bool,
 }
 
@@ -202,28 +220,51 @@ pub struct FavouriteCounts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Order {
     /// The sort column and whether it is descending.
-    primary: Option<(&'static str, bool)>,
+    primary: Option<(Column, bool)>,
     /// Whether the date (and the id) are descending.
     date_descending: bool,
 }
 
+/// What a list is sorted by before the date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Due,
+    Correspondent,
+    Subject,
+}
+
+impl Column {
+    /// As a query of the messages `m` writes it.
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Due => DUE,
+            Self::Correspondent => "m.correspondent_key",
+            Self::Subject => "m.subject_key",
+        }
+    }
+
+    fn read(self, row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<SortValue> {
+        Ok(match self {
+            Self::Due => SortValue::Due(row.get(at)?),
+            Self::Correspondent | Self::Subject => SortValue::Text(row.get(at)?),
+        })
+    }
+}
+
 impl Order {
-    fn of(sort: SortBy, reversed: bool) -> Self {
-        let natural = match sort {
-            SortBy::Date => Self {
-                primary: None,
-                date_descending: true,
-            },
-            SortBy::From => Self {
-                primary: Some(("correspondent_key", false)),
-                date_descending: true,
-            },
-            SortBy::Subject => Self {
-                primary: Some(("subject_key", false)),
-                date_descending: true,
-            },
+    fn of(view: &ListView) -> Self {
+        let primary = match view.sort {
+            // What is due is what a flag is for: the first to do comes first.
+            SortBy::Date if view.scope == ListScope::Flagged => Some((Column::Due, false)),
+            SortBy::Date => None,
+            SortBy::From => Some((Column::Correspondent, false)),
+            SortBy::Subject => Some((Column::Subject, false)),
         };
-        if reversed {
+        let natural = Self {
+            primary,
+            date_descending: true,
+        };
+        if view.reversed {
             natural.reversed()
         } else {
             natural
@@ -257,6 +298,7 @@ impl Order {
         let later = if self.date_descending { "<" } else { ">" };
         let value = match &key.value {
             SortValue::None => None,
+            SortValue::Due(day) => Some(Value::Integer(*day)),
             SortValue::Text(text) => Some(Value::Text(text.clone())),
         };
         if let (Some((column, descending)), Some(value)) = (self.primary, value) {
@@ -264,9 +306,10 @@ impl Order {
             // say. The first term is the range the index seeks to; the second skips the rows of
             // the key's own value that come before it.
             let beyond = if descending { "<" } else { ">" };
+            let column = column.sql();
             values.extend([value.clone(), value, key.received_at.into(), key.id.into()]);
             format!(
-                "m.{column} {beyond}= ? AND (m.{column} {beyond} ? OR \
+                "{column} {beyond}= ? AND ({column} {beyond} ? OR \
                  (m.received_at, m.id) {later} (?, ?))"
             )
         } else {
@@ -384,10 +427,17 @@ fn arms(
     Ok(arms)
 }
 
+/// The drafts the user threw away, by the ids of their messages: they are out of Drafts at once, and back
+/// when that is undone, though the server has them until the time to undo it is over. One list for a whole
+/// query, and by the id alone, so that every index still covers what it covered.
+const THROWN_AWAY: &str = "SELECT x.id FROM drafts AS d \
+     JOIN messages AS x ON x.account_id = d.account_id AND x.server_id = d.server_id \
+     JOIN folders AS y ON y.id = x.folder_id AND y.role = 'drafts' WHERE d.dropped = 1";
+
 /// The conditions of the filter and of Focused/Other on the message `alias`. They are written as
 /// constants, never parameters, so SQLite can pick the partial indexes they match.
 fn selection(view: &ListView, alias: &str) -> String {
-    let mut terms = Vec::new();
+    let mut terms = vec![format!("{alias}.id NOT IN ({THROWN_AWAY})")];
     if let Some(focus) = view.focus {
         terms.push(format!(
             "{alias}.classification = {}",
@@ -433,7 +483,7 @@ fn arm_conditions(arm: Arm<'_>, view: &ListView, grouped: bool, values: &mut Vec
             "m.folder_id = ? AND m.conversation_id = ?".to_owned()
         }
         // The unary `+` keeps SQLite from looking the folders up in an index, so it walks the
-        // flagged messages' own index in date order instead of sorting what the folders hold.
+        // flagged messages' own index in its order instead of sorting what the folders hold.
         Arm::Flagged => "m.flag = 1 AND +m.folder_id IN (SELECT f.id FROM folders AS f \
              JOIN accounts AS a ON a.id = f.account_id WHERE a.removal_pending = 0 \
              AND f.role NOT IN ('deleted_items', 'junk_email'))"
@@ -465,7 +515,7 @@ fn window_query(
     let grouped = view.groups_conversations();
     let sort_value = order
         .primary
-        .map(|(column, _)| format!(", m.{column} AS sort_value"))
+        .map(|(column, _)| format!(", {} AS sort_value", column.sql()))
         .unwrap_or_default();
     let mut values = Vec::new();
     let selects: Vec<String> = arms
@@ -653,7 +703,7 @@ fn places(
     limit: usize,
 ) -> Result<Places, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
-    let natural = Order::of(view.sort, view.reversed);
+    let natural = Order::of(view);
     let (order, key, offset, backwards) = match start {
         WindowStart::Offset(offset) => (natural, None, *offset, false),
         WindowStart::OffsetFromEnd(offset) => (natural.reversed(), None, *offset, true),
@@ -670,7 +720,7 @@ fn places(
             .query_map(params_from_iter(values), |row| {
                 let value = match order.primary {
                     None => SortValue::None,
-                    Some(_) => SortValue::Text(row.get(2)?),
+                    Some((column, _)) => column.read(row, 2)?,
                 };
                 Ok(RowKey {
                     sort: view.sort,
@@ -946,37 +996,41 @@ fn conversation(
     })
 }
 
-/// The counts of `folder`: counted from its messages when they are synced in full, otherwise the
-/// server's.
+/// The counts of `folder`: counted from its messages when they are synced in full. Before, the
+/// server's, but never less than what is kept here: a message moved here, or read ahead of the
+/// folder list, is in the list already. What counts is what the list shows ([`selection`]).
 fn folder_counts(
     connection: &Connection,
     path: &Path,
     folder: &Folder,
 ) -> Result<FolderCounts, StoreError> {
-    let sqlite = |error| StoreError::from_sqlite(path, error);
     let complete = sync::read(connection, path, sync::Scope::Messages, &folder.id.raw())?
         .is_some_and(|row| row.state.is_complete());
-    if !complete {
-        return Ok(FolderCounts {
-            folder: folder.id,
-            unread: folder.unread,
-            total: folder.total,
-            from_server: true,
-        });
-    }
-    let count = |sql: &str| -> Result<u32, StoreError> {
-        let count: i64 = connection
-            .prepare_cached(sql)
-            .map_err(sqlite)?
-            .query_row([folder.id.raw()], |row| row.get(0))
-            .map_err(sqlite)?;
-        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    let all = ListView {
+        grouping: Grouping::Messages,
+        ..ListView::new(ListScope::Folder(folder.id))
     };
+    let unread = ListView {
+        filter: ListFilter::Unread,
+        ..all
+    };
+    let (unread, total) = (
+        count(connection, path, &unread)?,
+        count(connection, path, &all)?,
+    );
     Ok(FolderCounts {
         folder: folder.id,
-        unread: count("SELECT count(*) FROM messages WHERE folder_id = ?1 AND is_read = 0")?,
-        total: count("SELECT count(*) FROM messages WHERE folder_id = ?1")?,
-        from_server: false,
+        unread: if complete {
+            unread
+        } else {
+            unread.max(folder.unread)
+        },
+        total: if complete {
+            total
+        } else {
+            total.max(folder.total)
+        },
+        from_server: !complete,
     })
 }
 
@@ -1046,7 +1100,7 @@ pub(crate) mod plans {
     ) -> Vec<String> {
         let path = Path::new("/plan");
         let arms = arms(connection, path, view).unwrap();
-        let natural = Order::of(view.sort, view.reversed);
+        let natural = Order::of(view);
         let (order, key) = match start {
             WindowStart::Offset(_) => (natural, None),
             WindowStart::OffsetFromEnd(_) => (natural.reversed(), None),
@@ -1064,7 +1118,7 @@ pub(crate) mod plans {
         conversation: &ConversationKey,
     ) -> Vec<String> {
         let arm = Arm::Conversation(conversation.folder, Sorted::Yes, &conversation.conversation);
-        let order = Order::of(view.sort, view.reversed);
+        let order = Order::of(view);
         let view = ListView {
             grouping: Grouping::Messages,
             ..*view
@@ -1350,30 +1404,35 @@ mod tests {
         }
     }
 
+    fn order(sort: SortBy, reversed: bool) -> Order {
+        Order::of(&ListView {
+            sort,
+            reversed,
+            ..ListView::new(ListScope::AllInboxes)
+        })
+    }
+
     #[test]
     fn every_sort_has_a_natural_order_and_its_exact_reverse() {
         assert_eq!(
-            Order::of(SortBy::Date, false).order_by(),
+            order(SortBy::Date, false).order_by(),
             "received_at DESC, id DESC"
         );
         assert_eq!(
-            Order::of(SortBy::Date, true).order_by(),
+            order(SortBy::Date, true).order_by(),
             "received_at ASC, id ASC"
         );
         assert_eq!(
-            Order::of(SortBy::From, false).order_by(),
+            order(SortBy::From, false).order_by(),
             "sort_value ASC, received_at DESC, id DESC"
         );
         assert_eq!(
-            Order::of(SortBy::Subject, true).order_by(),
+            order(SortBy::Subject, true).order_by(),
             "sort_value DESC, received_at ASC, id ASC"
         );
         for sort in [SortBy::Date, SortBy::From, SortBy::Subject] {
-            assert_eq!(Order::of(sort, true), Order::of(sort, false).reversed());
-            assert_eq!(
-                Order::of(sort, false).reversed().reversed(),
-                Order::of(sort, false)
-            );
+            assert_eq!(order(sort, true), order(sort, false).reversed());
+            assert_eq!(order(sort, false).reversed().reversed(), order(sort, false));
         }
     }
 
@@ -1382,25 +1441,25 @@ mod tests {
         let mut values = Vec::new();
         let date = plans::key(SortBy::Date, "", 5, 9);
         assert_eq!(
-            Order::of(SortBy::Date, false).after(&date, &mut values),
+            order(SortBy::Date, false).after(&date, &mut values),
             "(m.received_at, m.id) < (?, ?)"
         );
         assert_eq!(values, [Value::Integer(5), Value::Integer(9)]);
         values.clear();
         assert_eq!(
-            Order::of(SortBy::Date, true).after(&date, &mut values),
+            order(SortBy::Date, true).after(&date, &mut values),
             "(m.received_at, m.id) > (?, ?)"
         );
         values.clear();
         let from = plans::key(SortBy::From, "mara", 5, 9);
         assert_eq!(
-            Order::of(SortBy::From, false).after(&from, &mut values),
+            order(SortBy::From, false).after(&from, &mut values),
             "m.correspondent_key >= ? AND (m.correspondent_key > ? OR (m.received_at, m.id) < (?, ?))"
         );
         assert_eq!(values.len(), 4);
         values.clear();
         assert_eq!(
-            Order::of(SortBy::From, true).after(&from, &mut values),
+            order(SortBy::From, true).after(&from, &mut values),
             "m.correspondent_key <= ? AND (m.correspondent_key < ? OR (m.received_at, m.id) > (?, ?))"
         );
     }
@@ -1417,6 +1476,12 @@ mod tests {
 
     #[test]
     fn selections_are_constants() {
+        // Every one starts with leaving out what was thrown away.
+        let selection = |view: &ListView, alias: &str| {
+            let all = selection(view, alias);
+            let hidden = format!(" AND {alias}.id NOT IN ({THROWN_AWAY})");
+            all.strip_prefix(&hidden).unwrap().to_owned()
+        };
         let mut view = ListView::new(ListScope::AllInboxes);
         assert_eq!(selection(&view, "m"), "");
         view.focus = Some(Classification::Other);

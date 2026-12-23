@@ -36,6 +36,7 @@ pub(crate) struct Face {
     pub(crate) accent: i32,
     pub(crate) accent_note: &'static str,
     pub(crate) density: i32,
+    pub(crate) text_size: i32,
     pub(crate) text_size_text: String,
     pub(crate) can_text_shrink: bool,
     pub(crate) can_text_grow: bool,
@@ -50,6 +51,7 @@ pub(crate) struct Face {
     pub(crate) focused_on: Switches,
     pub(crate) senders_text: String,
     pub(crate) keep_for: i32,
+    pub(crate) keep_text: &'static str,
     pub(crate) space_text: String,
     pub(crate) space_warning: String,
     pub(crate) can_free_space: bool,
@@ -61,6 +63,8 @@ struct Space {
     accounts: Vec<(AccountId, u64)>,
     free: Option<u64>,
     nearly_full: bool,
+    /// Mail from before "Free up space" is not fetched ahead.
+    freed: bool,
 }
 
 /// What the pages know besides the settings themselves.
@@ -116,19 +120,25 @@ pub(crate) fn density(index: i32) -> Option<SettingChange> {
 }
 
 pub(crate) fn motion(index: i32) -> Option<SettingChange> {
-    at(&MotionPreference::ALL, index).map(SettingChange::Motion)
+    at(MotionPreference::ALL, index).map(SettingChange::Motion)
 }
 
 pub(crate) fn mark_read(index: i32) -> Option<SettingChange> {
-    at(&MarkRead::ALL, index).map(SettingChange::MarkRead)
+    at(MarkRead::ALL, index).map(SettingChange::MarkRead)
 }
 
 pub(crate) fn after_move(index: i32) -> Option<SettingChange> {
-    at(&AfterRemoving::ALL, index).map(SettingChange::AfterRemoving)
+    at(AfterRemoving::ALL, index).map(SettingChange::AfterRemoving)
 }
 
 pub(crate) fn keep_for(index: i32) -> Option<SettingChange> {
-    at(&KeepOffline::ALL, index).map(SettingChange::KeepOffline)
+    at(KeepOffline::ALL, index).map(SettingChange::KeepOffline)
+}
+
+/// The smallest size of the text, the largest and the step between two, in percent.
+pub(crate) fn text_sizes() -> [i32; 3] {
+    [*TEXT_SIZES.start(), *TEXT_SIZES.end(), TEXT_SIZE_STEP]
+        .map(|percent| percent.try_into().unwrap_or(i32::MAX))
 }
 
 /// So many steps larger or smaller; `None` at the ends.
@@ -164,11 +174,13 @@ impl PreferencesView {
                 accounts,
                 free,
                 nearly_full,
+                freed,
             } => {
                 self.space = Some(Space {
                     accounts: accounts.clone(),
                     free: *free,
                     nearly_full: *nearly_full,
+                    freed: *freed,
                 });
                 None
             }
@@ -277,15 +289,16 @@ impl PreferencesView {
                 AccentPreference::Colour(colour) => colour.name(),
             },
             density: place(&DENSITIES, &settings.density),
+            text_size: settings.text_size.try_into().unwrap_or(i32::MAX),
             text_size_text: format!("{}%", settings.text_size),
             can_text_shrink: text_size(settings, -1).is_some(),
             can_text_grow: text_size(settings, 1).is_some(),
-            motion: place(&MotionPreference::ALL, &settings.motion),
+            motion: place(MotionPreference::ALL, &settings.motion),
             desktop_title_bar: settings.desktop_title_bar,
             conversations: settings.conversations,
             previews: settings.previews,
-            mark_read: place(&MarkRead::ALL, &settings.mark_read),
-            after_move: place(&AfterRemoving::ALL, &settings.after_removing),
+            mark_read: place(MarkRead::ALL, &settings.mark_read),
+            after_move: place(AfterRemoving::ALL, &settings.after_removing),
             focused_accounts: self
                 .focused()
                 .map(|(id, _)| self.mail.name(id).to_owned())
@@ -297,7 +310,12 @@ impl PreferencesView {
                 1 => "1 person or address".to_owned(),
                 many => format!("{many} people or addresses"),
             },
-            keep_for: place(&KeepOffline::ALL, &settings.keep_offline),
+            keep_for: place(KeepOffline::ALL, &settings.keep_offline),
+            keep_text: if self.space.as_ref().is_some_and(|space| space.freed) {
+                "Mail that came after you freed up space opens without a connection."
+            } else {
+                "Newer mail opens without a connection."
+            },
             space_text,
             space_warning,
             can_free_space: self.can_free(),
@@ -326,8 +344,9 @@ mod tests {
 
     #[test]
     fn every_choice_is_found_again_where_it_was_made() {
+        type Chosen = fn(i32) -> Option<SettingChange>;
         type Shown = fn(&Face) -> i32;
-        let cases: [(fn(i32) -> Option<SettingChange>, i32, Shown); 7] = [
+        let cases: [(Chosen, i32, Shown); 7] = [
             (theme, 3, |face| face.theme),
             (accent, 11, |face| face.accent),
             (density, 2, |face| face.density),
@@ -404,6 +423,7 @@ mod tests {
         let mut settings = Settings::default();
         let face = view.face(&settings);
         assert_eq!(face.text_size_text, "100%");
+        assert_eq!((face.text_size, text_sizes()), (100, [90, 150, 10]));
         assert!(face.can_text_shrink && face.can_text_grow);
         settings = settings.after(text_size(&settings, -1).expect("smaller"));
         assert_eq!(text_size(&settings, -1), None);
@@ -413,6 +433,7 @@ mod tests {
         }
         let face = view.face(&settings);
         assert_eq!(face.text_size_text, "150%");
+        assert_eq!(face.text_size, 150);
         assert!(!face.can_text_grow);
         assert_eq!(text_size(&settings, i32::MAX), None);
         assert_eq!(text_size(&settings, i32::MIN), None);
@@ -491,6 +512,28 @@ mod tests {
     }
 
     #[test]
+    fn what_opens_without_a_connection_is_true_after_space_was_freed() {
+        let (mut view, work, _) = view();
+        let text = |view: &PreferencesView| view.face(&Settings::default()).keep_text;
+        assert_eq!(text(&view), "Newer mail opens without a connection.");
+        for (freed, says) in [
+            (
+                true,
+                "Mail that came after you freed up space opens without a connection.",
+            ),
+            (false, "Newer mail opens without a connection."),
+        ] {
+            view.apply(&Event::Storage(StorageEvent::Space {
+                accounts: vec![(work, 0)],
+                free: None,
+                nearly_full: false,
+                freed,
+            }));
+            assert_eq!(text(&view), says);
+        }
+    }
+
+    #[test]
     fn the_space_is_told_and_freed_once() {
         let (mut view, work, own) = view();
         let face = |view: &PreferencesView| view.face(&Settings::default());
@@ -501,6 +544,7 @@ mod tests {
                 accounts: vec![(work, used), (own, used / 4)],
                 free,
                 nearly_full,
+                freed: false,
             })
         };
         view.apply(&space(2 * GB, Some(48 * GB), false));

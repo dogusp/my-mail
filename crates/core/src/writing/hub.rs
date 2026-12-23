@@ -7,6 +7,11 @@
 //! **A window goes when its text is safe.** Closing, sending and moving to another account wait for
 //! the store; when it refuses, the window stays and says so.
 //!
+//! **Whatever is typed while the window is there belongs to the mail.** Send, Close and Discard therefore do
+//! nothing at once: they are noted ([`After`]) and done by [`Hub::go_on`] when nothing the user said before is
+//! left to be heard, the files are copied and the editor gave its newest text. Each step in between lets
+//! the hub hear again, so nothing that comes meanwhile is missed (ARCHITECTURE §9.12, "What waits").
+//!
 //! **Quitting loses nothing.** What cannot be finished is kept as it is: a file that was still being copied
 //! stays in its draft as one to attach again, and a text that is too long to be sent is written down
 //! all the same.
@@ -23,19 +28,23 @@ use std::time::Duration;
 
 use my_mail_compose::{
     AttachmentWords, Blocker, Draft, DraftSignature, EmbeddedPicture, Field, Fragment,
-    MAX_EDITOR_BYTES, PictureSource, Quote, Recipient, RecipientList, SavedBody, Sender,
-    SignatureId, Warning, check, large_audience, new_content_id,
+    PictureSource, Quote, Recipient, RecipientList, SavedBody, Sender, SignatureId, Warning, check,
+    large_audience, new_content_id,
 };
-use my_mail_graph::{GraphClient, GraphError, MAX_ATTACHMENT_BYTES};
-use my_mail_model::{AccountId, DraftId, MessageId, SafeFileName, ServerId, Subject, Timestamp};
+use my_mail_graph::{GraphClient, GraphError, MAX_ATTACHMENT_BYTES, SavedDraft};
+use my_mail_model::{
+    AccountId, DraftId, FolderRole, MessageId, SafeFileName, ServerId, Subject, Timestamp,
+};
 use my_mail_pictures::{MAX_PICTURE_BYTES, Picture};
-use my_mail_store::{Copied, CopyError, DraftRow, NewDraft, NewDraftFile, Store};
+use my_mail_store::{
+    Copied, CopyError, DraftRow, NewDraft, NewDraftFile, NotOnServer, Store, StoreError, Touched,
+};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
-use super::courier::{End, Trouble, new_key, save_past_store};
+use super::courier::{End, Other, Thrown, Trouble, new_key, save_past_store, throw_away};
 use super::open::{self, Extra, Fetched, Found, Fresh, Opening, PictureAt};
 use super::parcels::Parcel;
 use super::people::People;
@@ -52,8 +61,8 @@ use super::view::{
 use super::{Input, Parts, WritingConfig};
 use crate::accounts::tokens::Mailboxes;
 use crate::event::EventSink;
-use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
+use crate::mail::{self, Mailbox};
 use crate::notify;
 use crate::reading::Problem;
 use crate::{Event, ProblemReason, Settings};
@@ -92,11 +101,16 @@ struct Loose {
     go_on: Arc<AtomicBool>,
 }
 
-/// What waits until the files are copied.
-#[derive(Clone, Copy)]
+/// What the user wants done with the window, once its text and files are here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum After {
-    Send { anyway: bool },
+    Send {
+        anyway: bool,
+    },
     Close,
+    Discard,
+    /// Its account was removed and there is no other.
+    NoAccount,
 }
 
 /// Whether the texts of the editors are longer than a mail can be.
@@ -170,11 +184,22 @@ pub(super) struct Window {
     kept_at: Option<Timestamp>,
     fault: Option<Problem>,
     length: Length,
+    /// Whether `draft` has a text that is too long to be sent. Not so when it is the one before a text that
+    /// could not be kept.
+    is_long: bool,
     loose: Vec<Loose>,
     last_id: i64,
     after: Option<After>,
+    /// Whether what can be asked or refused before sending was.
+    is_checked: bool,
+    /// Until when the text that was asked for is waited for.
+    text_by: Option<Instant>,
     /// It is being saved past the store, to be closed then.
     leaving: bool,
+    /// The user went on with it since that began.
+    went_on: bool,
+    /// The copy that was saved past the store, and when the server says it was changed.
+    past: Option<(my_mail_graph::MessageId, Option<Timestamp>)>,
     widths: HashMap<String, u32>,
     mention: Option<String>,
     told: Option<DraftState>,
@@ -206,11 +231,43 @@ impl Window {
             answers: self.extra.answers.clone(),
             quote_from: self.extra.quote_from.clone(),
             quote_at: self.extra.quote_at.map(Timestamp::unix_millis),
+            is_too_long: self.is_long,
         }
+    }
+
+    /// Notes that `draft` is given a text, which is as long as a mail can be or not. That is stored with it.
+    fn takes_text(&mut self, is_long: bool) {
+        self.length = if is_long { Length::Kept } else { Length::Usual };
+        self.unsaved |= self.is_long != is_long;
+        self.is_long = is_long;
+    }
+
+    /// Whether something the user wrote or added is not in the store. What was written and taken back
+    /// again is nothing.
+    fn has_more_than_store(&self) -> bool {
+        self.dirty
+            || self.length == Length::NotKept
+            || !self.loose.is_empty()
+            || (self.unsaved && !(self.id.is_none() && self.draft.is_untouched(&self.created)))
     }
 
     fn is_copying(&self) -> bool {
         self.loose.iter().any(|loose| loose.end.is_none())
+    }
+
+    /// Whether the next step of what it waits for can be made.
+    fn is_ready(&self) -> bool {
+        let Some(after) = self.after else {
+            return false;
+        };
+        if self.dirty && self.text_by.is_some() {
+            return false;
+        }
+        match after {
+            After::Send { .. } => !(self.is_checked && self.is_copying()),
+            After::Close | After::NoAccount => !self.is_copying(),
+            After::Discard => true,
+        }
     }
 
     /// Adds the pictures of a signature that is in the text now.
@@ -233,6 +290,7 @@ impl Window {
                 content_id: Some(picture.content_id),
                 origin: None,
                 bytes: Some(picture.bytes),
+                stored: None,
             };
             self.draft.attachments.push(fresh.attachment());
             self.fresh.push(fresh);
@@ -243,6 +301,8 @@ impl Window {
 /// What is being opened.
 struct Coming {
     what: Option<Start>,
+    /// The server's draft it is, whichever way it is opened.
+    there: Option<(AccountId, ServerId)>,
     work: AbortHandle,
 }
 
@@ -264,13 +324,20 @@ pub(super) enum Report {
         picture: Option<Picture>,
     },
     Copied(ComposeId, i64, Result<Taken, FileProgress>),
-    PastStore(ComposeId, Problem, Result<(), GraphError>),
+    PastStore(ComposeId, Problem, Box<Result<SavedDraft, GraphError>>),
     SignaturePicture(SignatureId, Option<Picture>),
     /// The version another device made of a draft was to be deleted.
-    OtherDropped(DraftId, Result<(), GraphError>),
+    OtherDropped(DraftId, Other, Result<Thrown, GraphError>),
+    /// A copy that was saved past the store, and is not needed any more.
+    PastDropped(AccountId, Result<Thrown, GraphError>),
     /// One of the parcels'.
     Ended(DraftId, End),
 }
+
+/// The folders a saved draft shows in, a sent message, and a draft that was thrown away.
+pub(super) const SAVED: &[FolderRole] = &[FolderRole::Drafts];
+pub(super) const SENT: &[FolderRole] = &[FolderRole::Drafts, FolderRole::SentItems];
+pub(super) const DISCARDED: &[FolderRole] = &[FolderRole::Drafts, FolderRole::DeletedItems];
 
 pub(super) struct Hub<M> {
     pub(super) config: WritingConfig,
@@ -280,6 +347,7 @@ pub(super) struct Hub<M> {
     pub(super) network: watch::Receiver<Connectivity>,
     settings: watch::Receiver<Settings>,
     notify: Option<mpsc::UnboundedSender<notify::Input>>,
+    mail: mpsc::UnboundedSender<mail::Input>,
     pub(super) events: EventSink,
     /// Those that are shown, in order.
     pub(super) accounts: Vec<Own<M>>,
@@ -330,6 +398,7 @@ impl<M: Mailbox> Hub<M> {
             network: parts.network,
             settings: parts.settings,
             notify: parts.notify,
+            mail: parts.mail,
             events: parts.events,
             accounts: Vec::new(),
             shelf: Shelf::default(),
@@ -391,15 +460,19 @@ impl<M: Mailbox> Hub<M> {
             self.advance_all(now).await;
             self.tell(now);
             if let Some(stop_at) = self.stop_at
-                && (now >= stop_at || self.tasks.is_empty())
+                && (now >= stop_at || (self.tasks.is_empty() && self.next_ready().is_none()))
             {
                 break;
             }
             let wake = self.next_wake(now);
+            let ready = self.next_ready();
             tokio::select! {
                 biased;
                 input = inputs.recv(), if inputs_come => match input {
                     Some(Input::Command(command)) => self.command(command).await,
+                    Some(Input::NotOnServer { account, reply }) => {
+                        let _ = reply.send(self.not_on_server(account).await);
+                    }
                     Some(Input::Shutdown(reply)) => {
                         stopped.push(reply);
                         self.stop().await;
@@ -430,9 +503,16 @@ impl<M: Mailbox> Hub<M> {
                         parcel.progressed(file, sent);
                     }
                 }
+                // The last one: what the user said before is heard first.
+                () = std::future::ready(()), if ready.is_some() => {
+                    if let Some(compose) = ready {
+                        self.go_on(compose).await;
+                    }
+                }
                 () = tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => {}
             }
         }
+        self.hold_unfinished().await;
         // What was cut off is written down as such, and goes on at the next start. A file that was still
         // being copied has its place in its draft, where it is shown as one to attach again.
         for loose in self.windows.values().flat_map(|window| &window.loose) {
@@ -471,7 +551,43 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    /// Keeps everything and lets what can go out go out, for a moment.
+    /// my-mail ends while Send still waits for a file: the message is put in the outbox as one that was not
+    /// sent, where the user finds it at the next start, with the file to attach again.
+    async fn hold_unfinished(&mut self) {
+        for compose in self.window_ids() {
+            if let Some((id, missing)) = self.hold_send(compose).await
+                && !missing.is_empty()
+            {
+                self.cut_off(id, missing).await;
+            }
+        }
+    }
+
+    /// Puts a mail for which Send still waits in the outbox and closes its window, for my-mail ends. Says which
+    /// files are not whole. `None` when there is none, or it could not be sent as it is.
+    async fn hold_send(&mut self, compose: ComposeId) -> Option<(DraftId, Vec<i64>)> {
+        let window = self.windows.get(&compose)?;
+        let After::Send { anyway } = window.after? else {
+            return None;
+        };
+        if window.dirty {
+            // The interface gives its texts before it ends. An older one is not sent in its place.
+            tracing::error!("a mail is a draft again: its last words never came");
+            return None;
+        }
+        let missing = window.loose.iter().filter_map(|loose| loose.row).collect();
+        if self.blocker(compose).is_some()
+            || (!anyway && self.question(compose).is_some())
+            || self.keep(compose).await.is_err()
+        {
+            return None;
+        }
+        let id = self.queue(compose).await.ok()?;
+        self.close_window(compose, Closed::Sending(id));
+        Some((id, missing))
+    }
+
+    /// Keeps everything and lets what can go out go out, for a moment. The interface gave its texts before.
     async fn stop(&mut self) {
         if self.stop_at.is_some() {
             return;
@@ -544,6 +660,28 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
+    /// What of `account` would be lost with it. The mails are only written down by this task, so none is
+    /// missed or counted twice meanwhile.
+    async fn not_on_server(&self, account: AccountId) -> Result<NotOnServer, StoreError> {
+        let mut there = self.store.not_on_server(account).await?;
+        // What is open goes to another account when this one leaves ([`Self::account_left`]).
+        let moves = self.accounts.iter().any(|own| own.id != account);
+        for window in self.windows.values() {
+            if window.draft.from.account != account {
+                continue;
+            }
+            match window.id {
+                Some(id) if moves => there.drafts.retain(|draft| *draft != id),
+                Some(id) if window.has_more_than_store() && !there.drafts.contains(&id) => {
+                    there.drafts.push(id);
+                }
+                None if !moves && window.has_more_than_store() => there.changes += 1,
+                _ => {}
+            }
+        }
+        Ok(there)
+    }
+
     /// The account was removed; "Undo" may bring it back.
     async fn account_left(&mut self, account: AccountId) {
         self.halt_account(account);
@@ -556,12 +694,15 @@ impl<M: Mailbox> Hub<M> {
                 continue;
             }
             if let Some(other) = self.accounts.first().map(|own| own.id) {
+                // Send was pressed for the account that is gone: the user sees the other one first.
+                if let Some(window) = self.windows.get_mut(&compose)
+                    && matches!(window.after, Some(After::Send { .. }))
+                {
+                    window.after = None;
+                }
                 self.set_account(compose, other).await;
-            } else if let Err(problem) = self.keep(compose).await {
-                // Its text is nowhere else.
-                self.emit(WritingEvent::CannotKeep { compose, problem });
             } else {
-                self.close_window(compose, Closed::NoAccount);
+                self.wants(compose, After::NoAccount);
             }
         }
     }
@@ -574,6 +715,7 @@ impl<M: Mailbox> Hub<M> {
             WritingCommand::Edited { compose } => {
                 if let Some(window) = self.windows.get_mut(&compose) {
                     window.dirty = true;
+                    window.went_on = true;
                     self.save_soon(compose);
                 }
             }
@@ -632,7 +774,9 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             WritingCommand::ReplyToSenderOnly { compose } => self.reply_to_sender_only(compose),
-            WritingCommand::Send { compose, anyway } => self.send(compose, anyway).await,
+            WritingCommand::Send { compose, anyway } => {
+                self.wants(compose, After::Send { anyway });
+            }
             WritingCommand::Save { compose } => {
                 if let Err(problem) = self.keep(compose).await {
                     tracing::debug!(reason = ?problem.reason, "a mail could not be saved");
@@ -643,11 +787,11 @@ impl<M: Mailbox> Hub<M> {
                     parcel.go_on();
                 }
             }
-            WritingCommand::Discard { compose } => self.discard(compose).await,
+            WritingCommand::Discard { compose } => self.discard(compose),
             WritingCommand::UndoDiscard { draft, compose } => {
                 self.undo_discard(draft, compose).await;
             }
-            WritingCommand::Close { compose, lose } => self.close(compose, lose).await,
+            WritingCommand::Close { compose, lose } => self.close(compose, lose),
             WritingCommand::Suggest {
                 compose,
                 field,
@@ -679,7 +823,7 @@ impl<M: Mailbox> Hub<M> {
             } => self.picture_as_file(compose, &content_id).await,
             WritingCommand::RemoveFile { compose, file } => self.remove_file(compose, file).await,
             WritingCommand::TryFileAgain { compose, file } => {
-                self.try_file_again(compose, file).await
+                self.try_file_again(compose, file).await;
             }
             command => self.outbox_command(command).await,
         }
@@ -793,14 +937,7 @@ impl<M: Mailbox> Hub<M> {
             start,
             Start::Message(_) | Start::Draft(_) | Start::OtherVersion(_)
         );
-        if is_draft
-            && let Some((open, _)) = self
-                .coming
-                .iter()
-                .find(|(_, coming)| coming.what.as_ref() == Some(&start))
-        {
-            let open = *open;
-            self.emit(WritingEvent::Raise { compose, open });
+        if is_draft && self.raise_coming(compose, &start, None) {
             return;
         }
         match start {
@@ -896,7 +1033,12 @@ impl<M: Mailbox> Hub<M> {
                 Box::new(opening.map(|opening| Some(Found::Ready(Box::new(opening))))),
             )
         });
-        self.coming.insert(compose, Coming { what: None, work });
+        let coming = Coming {
+            what: None,
+            there: None,
+            work,
+        };
+        self.coming.insert(compose, coming);
     }
 
     async fn open_message(&mut self, compose: ComposeId, message: MessageId) {
@@ -935,8 +1077,14 @@ impl<M: Mailbox> Hub<M> {
             Ok(here) => here,
             Err(error) => return self.not_opened(compose, Problem::from_store(&error)),
         };
+        // One draft has several ways to it: from the list, as another version, from this computer.
+        let there = (account, server_id.clone());
+        if self.raise_coming(compose, &what, Some(&there)) {
+            return;
+        }
         if let Some(draft) = here {
-            if self.raise(compose, draft) {
+            if self.raise(compose, draft) || self.raise_coming(compose, &Start::Draft(draft), None)
+            {
                 return;
             }
             if self
@@ -962,8 +1110,30 @@ impl<M: Mailbox> Hub<M> {
             let opening = open::message(store, client, server_id, here, from, known).await;
             Report::Opened(compose, Box::new(opening))
         });
-        let what = Some(what);
-        self.coming.insert(compose, Coming { what, work });
+        let coming = Coming {
+            what: Some(what),
+            there: Some(there),
+            work,
+        };
+        self.coming.insert(compose, coming);
+    }
+
+    /// Shows the window that is being opened for the same: asked for as `what`, or the server's draft `there`.
+    fn raise_coming(
+        &self,
+        compose: ComposeId,
+        what: &Start,
+        there: Option<&(AccountId, ServerId)>,
+    ) -> bool {
+        let same = self.coming.iter().find(|(_, coming)| {
+            coming.what.as_ref() == Some(what)
+                || there.is_some_and(|there| coming.there.as_ref() == Some(there))
+        });
+        if let Some((open, _)) = same {
+            let open = *open;
+            self.emit(WritingEvent::Raise { compose, open });
+        }
+        same.is_some()
     }
 
     /// Shows the window that has `draft` already.
@@ -993,6 +1163,14 @@ impl<M: Mailbox> Hub<M> {
         {
             return self.not_opened(compose, Problem::not_found());
         }
+        let there = self.parcels.get(&draft).and_then(|parcel| {
+            let copy = parcel.row.server.as_ref()?;
+            Some((parcel.row.account, copy.id.clone()))
+        });
+        let what = Start::Draft(draft);
+        if self.raise_coming(compose, &what, there.as_ref()) {
+            return;
+        }
         let senders: Vec<Sender> = self.accounts.iter().map(|own| own.sender.clone()).collect();
         let (store, known) = (self.store.clone(), self.shelf.known());
         let work = self.tasks.spawn(async move {
@@ -1002,8 +1180,12 @@ impl<M: Mailbox> Hub<M> {
                 opening.map(|opening| opening.map(|opening| Found::Ready(Box::new(opening))));
             Report::Opened(compose, Box::new(opening))
         });
-        let what = Some(Start::Draft(draft));
-        self.coming.insert(compose, Coming { what, work });
+        let coming = Coming {
+            what: Some(what),
+            there,
+            work,
+        };
+        self.coming.insert(compose, coming);
     }
 
     /// What was to be opened was found.
@@ -1025,12 +1207,7 @@ impl<M: Mailbox> Hub<M> {
                 Ok(None) => return self.not_opened(compose, Problem::not_found()),
                 Err(error) => return self.not_opened(compose, Problem::from_store(&error)),
             };
-            // Files come and go without a new revision, which stands for the text.
-            let files = |row: &DraftRow| -> Vec<(i64, bool)> {
-                let files = row.files.iter();
-                files.map(|file| (file.id, file.dropped)).collect()
-            };
-            if now.revision != row.revision || files(&now) != files(row) {
+            if !is_as_read(row, &now) {
                 return self.open_here(compose, row.id).await;
             }
             // What the server has of it may have changed all the same.
@@ -1071,14 +1248,7 @@ impl<M: Mailbox> Hub<M> {
         if self.raise(compose, old.id) {
             return None;
         }
-        let same = Start::Draft(old.id);
-        if let Some((open, _)) = self
-            .coming
-            .iter()
-            .find(|(_, coming)| coming.what.as_ref() == Some(&same))
-        {
-            let open = *open;
-            self.emit(WritingEvent::Raise { compose, open });
+        if self.raise_coming(compose, &Start::Draft(old.id), None) {
             return None;
         }
         // One that is opened as a copy leaves the old one where it is.
@@ -1123,7 +1293,13 @@ impl<M: Mailbox> Hub<M> {
         {
             return;
         }
-        let is_long = draft.written.html().len() > MAX_EDITOR_BYTES;
+        if self.own(draft.from.account).is_none() {
+            // It was removed while the mail was looked for. What is stored stays, should it come back.
+            return self.not_opened(compose, Problem::no_account());
+        }
+        let is_long = row
+            .as_ref()
+            .is_some_and(|row| Fields::read(&row.fields).is_too_long);
         let mut window = Window {
             created: draft.clone(),
             draft,
@@ -1142,9 +1318,14 @@ impl<M: Mailbox> Hub<M> {
             kept_at: row.as_ref().map(|row| row.changed_at),
             fault: None,
             length: if is_long { Length::Kept } else { Length::Usual },
+            is_long,
             loose: Vec::new(),
             after: None,
+            is_checked: false,
+            text_by: None,
             leaving: false,
+            went_on: false,
+            past: None,
             widths: HashMap::new(),
             mention: None,
             told: None,
@@ -1218,6 +1399,7 @@ impl<M: Mailbox> Hub<M> {
         if let Some(window) = self.windows.get_mut(&compose) {
             window.touched = true;
             window.unsaved = true;
+            window.went_on = true;
         }
         self.save_soon(compose);
         self.mention(compose);
@@ -1242,6 +1424,12 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         for compose in self.window_ids() {
+            let Some(window) = self.windows.get_mut(&compose) else {
+                continue;
+            };
+            if window.text_by.take_if(|by| *by <= now).is_some() && window.dirty {
+                self.never_came(compose).await;
+            }
             let Some(window) = self.windows.get_mut(&compose) else {
                 continue;
             };
@@ -1282,9 +1470,10 @@ impl<M: Mailbox> Hub<M> {
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
+        window.text_by = None;
         match read {
             Some(Ok(read)) => {
-                window.length = Length::Usual;
+                window.takes_text(false);
                 self.take_texts(compose, read);
             }
             Some(Err(texts)) => {
@@ -1312,12 +1501,14 @@ impl<M: Mailbox> Hub<M> {
             return false;
         };
         if let Some(Ok(read)) = read {
-            window.length = Length::Kept;
+            window.takes_text(true);
             self.take_texts(compose, read);
             return true;
         }
         let is_known = window.length == Length::NotKept && self.stop_at.is_none();
         window.length = Length::NotKept;
+        // It was given, and giving it again changes nothing.
+        window.dirty = false;
         if !is_known {
             tracing::error!("a text is too long to be kept");
             let problem = stopped_problem();
@@ -1377,6 +1568,7 @@ impl<M: Mailbox> Hub<M> {
         if changed {
             window.touched = true;
             window.unsaved = true;
+            window.went_on = true;
         }
     }
 
@@ -1417,6 +1609,8 @@ impl<M: Mailbox> Hub<M> {
                         self.take_on(left).await;
                     }
                 }
+                // Its account was removed for good, and what was stored of it with that.
+                Err(StoreError::NotFound { .. }) if self.is_draft_gone(compose, id).await => {}
                 Err(error) => {
                     // It stays with its account, which the interface hears.
                     tracing::error!(%error, "a draft could not go to another account");
@@ -1440,13 +1634,59 @@ impl<M: Mailbox> Hub<M> {
         let before = window.draft.signature.clone();
         window.draft.set_from(from, signature);
         let changed = window.draft.signature != before;
-        if window.id.is_some() {
+        if window.id.is_some() || window.touched {
             window.unsaved = true;
         }
         if changed {
             self.signature_changed(compose);
         }
         let _ = self.keep(compose).await;
+    }
+
+    /// Whether the stored draft is gone; the window has all of it then ([`Self::orphaned`]).
+    async fn is_draft_gone(&mut self, compose: ComposeId, draft: DraftId) -> bool {
+        self.reload(draft).await;
+        self.windows
+            .get(&compose)
+            .is_some_and(|window| window.id.is_none())
+    }
+
+    /// The stored draft `id` is gone while its mail is open: its account was removed for good. The text is in the
+    /// window, and the copies of its files are on the disk until the next start: they are written down
+    /// anew with it.
+    pub(super) fn orphaned(&mut self, row: &DraftRow) {
+        let window = self
+            .windows
+            .values_mut()
+            .find(|window| window.id == Some(row.id));
+        let Some(window) = window else {
+            return;
+        };
+        tracing::info!("an open mail is written down anew: its draft is gone");
+        window.id = None;
+        (window.unsaved, window.touched, window.made_here) = (true, true, true);
+        for loose in &mut window.loose {
+            loose.row = None;
+        }
+        let mut attachments = std::mem::take(&mut window.draft.attachments);
+        for attachment in attachments.iter_mut().filter(|file| file.id.0 > 0) {
+            let id = window.next_id();
+            let known = row.files.iter().find(|file| file.id == attachment.id.0);
+            attachment.id.0 = id;
+            window.fresh.push(Fresh {
+                id,
+                name: attachment.name.clone(),
+                media_type: known
+                    .map(|file| file.media_type.clone())
+                    .unwrap_or_default(),
+                size: attachment.size,
+                content_id: attachment.content_id.clone(),
+                origin: known.and_then(|file| file.origin.clone()),
+                bytes: None,
+                stored: known.and_then(|file| file.stored.clone()),
+            });
+        }
+        window.draft.attachments = attachments;
     }
 
     fn set_signature(&mut self, compose: ComposeId, signature: Option<SignatureId>) {
@@ -1522,6 +1762,7 @@ impl<M: Mailbox> Hub<M> {
         };
         window.touched = true;
         window.unsaved = true;
+        window.went_on = true;
         let row = self.hold_place(compose, name.clone()).await;
         if row.is_none() && matches!(from, PictureFrom::Bytes(_)) {
             return self.emit(WritingEvent::PictureRefused { compose });
@@ -1621,23 +1862,6 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         self.mention(compose);
-        self.go_on_after(compose).await;
-    }
-
-    /// Does what waited for the files, once none is being copied any more.
-    async fn go_on_after(&mut self, compose: ComposeId) {
-        let after = self.windows.get_mut(&compose).and_then(|window| {
-            if window.is_copying() {
-                None
-            } else {
-                window.after.take()
-            }
-        });
-        match after {
-            Some(After::Send { anyway }) => self.send(compose, anyway).await,
-            Some(After::Close) => self.close(compose, false).await,
-            None => {}
-        }
     }
 
     fn fail_loose(&mut self, compose: ComposeId, id: i64) {
@@ -1797,8 +2021,7 @@ impl<M: Mailbox> Hub<M> {
             let loose = window.loose.remove(place);
             loose.go_on.store(false, Ordering::Relaxed);
             self.give_up_place(compose, loose.row).await;
-            self.mention(compose);
-            return self.go_on_after(compose).await;
+            return self.mention(compose);
         }
         if file < 0 {
             window.fresh.retain(|fresh| fresh.id != file);
@@ -1859,13 +2082,14 @@ impl<M: Mailbox> Hub<M> {
             return Ok(());
         };
         if !window.unsaved {
+            self.drop_past(compose);
             return Ok(());
         }
         let draft = window.draft.clone();
         let body = blocking(move || draft.body().html)
             .await
             .ok_or_else(stopped_problem)?;
-        let Some(window) = self.windows.get_mut(&compose) else {
+        let Some(window) = self.windows.get(&compose) else {
             return Ok(());
         };
         let fields = window.fields().write();
@@ -1881,10 +2105,14 @@ impl<M: Mailbox> Hub<M> {
                 .await
                 .map_err(failed)?;
             if written.is_none() {
-                // Its account was removed for good; the text is only here.
+                // Its account was removed for good.
+                self.reload(known).await;
                 id = None;
             }
         }
+        let Some(window) = self.windows.get_mut(&compose) else {
+            return Ok(());
+        };
         let id = if let Some(id) = id {
             id
         } else {
@@ -1924,11 +2152,31 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         window.unsaved = false;
+        self.drop_past(compose);
         self.take_on(id).await;
         if let Some(parcel) = self.parcels.get_mut(&id) {
             parcel.changed();
         }
         Ok(())
+    }
+
+    /// The mail is written down here after all: a copy that was made past the store would be a second draft.
+    fn drop_past(&mut self, compose: ComposeId) {
+        let Some(window) = self
+            .windows
+            .get_mut(&compose)
+            .filter(|one| one.id.is_some())
+        else {
+            return;
+        };
+        let account = window.draft.from.account;
+        if let Some((copy, changed_at)) = window.past.take()
+            && let Some(Ok(client)) = self.client(account)
+        {
+            self.tasks.spawn(async move {
+                Report::PastDropped(account, throw_away(&client, &copy, changed_at).await)
+            });
+        }
     }
 
     /// Saves a mail the store does not take with Microsoft, for its window to close.
@@ -1937,8 +2185,15 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         let account = window.draft.from.account;
-        // Its files are not saved this way, so it would not be whole.
-        let is_whole = window.draft.attachments.is_empty() && window.loose.is_empty();
+        // Its files are not saved this way, a recipient that is no address yet cannot be, and a text that is
+        // too long would be cut: it would not be whole.
+        let is_whole = window.draft.attachments.is_empty()
+            && window.loose.is_empty()
+            && window.length == Length::Usual
+            && !check(&window.draft, &self.words)
+                .blockers
+                .iter()
+                .any(|blocker| matches!(blocker, Blocker::InvalidRecipient { .. }));
         let client = match self.client(account) {
             Some(Ok(client)) if is_whole && !self.is_offline() => client,
             _ => {
@@ -1950,65 +2205,227 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         window.leaving = true;
+        window.went_on = false;
+        let before = window.past.as_ref().map(|(copy, _)| copy.clone());
         let (fields, draft) = (window.fields(), window.draft.clone());
         self.tasks.spawn(async move {
             let result = match blocking(move || fields.for_graph(&draft.body().html)).await {
-                Some(draft) => save_past_store(&client, &draft).await,
+                Some(draft) => save_past_store(&client, before.as_ref(), &draft).await,
                 None => Err(GraphError::InvalidInput("the text cannot be written")),
             };
-            Report::PastStore(compose, problem, result)
+            Report::PastStore(compose, problem, Box::new(result))
         });
+    }
+
+    /// The mail is saved past the store, or nowhere.
+    fn past_ended(
+        &mut self,
+        compose: ComposeId,
+        problem: Problem,
+        result: Result<SavedDraft, GraphError>,
+    ) {
+        let Some(window) = self.windows.get_mut(&compose) else {
+            return;
+        };
+        window.leaving = false;
+        let account = window.draft.from.account;
+        if result.is_ok() {
+            self.wrote(account, SAVED);
+        }
+        let Some(window) = self.windows.get_mut(&compose) else {
+            return;
+        };
+        match result {
+            Ok(saved) => {
+                window.past = Some((saved.message.id, saved.message.modified_at));
+                if window.went_on || !window.unsaved {
+                    // What was written meanwhile is not in it, or the store took it after all.
+                    return self.wants(compose, After::Close);
+                }
+                let how = Closed::Kept {
+                    draft: None,
+                    online: true,
+                };
+                self.close_window(compose, how);
+            }
+            Err(error) => {
+                tracing::error!(%error, "a mail could be kept nowhere");
+                self.emit(WritingEvent::CannotKeep { compose, problem });
+            }
+        }
     }
 
     // ----- Sending and closing -----
 
-    async fn send(&mut self, compose: ComposeId, anyway: bool) {
+    /// Notes what the user wants done with the window. [`Self::go_on`] does it.
+    fn wants(&mut self, compose: ComposeId, after: After) {
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
         if window.leaving {
             return;
         }
-        if window.is_copying() {
-            window.after = Some(After::Send { anyway });
+        // Closing a mail that is to be sent does not take the sending back: it closes when it is sent.
+        if after == After::Close && window.after.is_some() {
             return;
         }
-        if let Some(blocker) = self.blocker(compose) {
-            self.emit(WritingEvent::Blocked { compose, blocker });
+        window.after = Some(after);
+        window.is_checked = false;
+    }
+
+    /// The draft was sent from another device, which the user did not know when Send was pressed: the window
+    /// stays, and they press it again. When my-mail is ending there is no window to stay, and the outbox says it at
+    /// the next start.
+    pub(super) async fn send_no_more(&mut self, draft: DraftId) {
+        let waiting = self.windows.iter().find(|(_, window)| {
+            window.id == Some(draft) && matches!(window.after, Some(After::Send { .. }))
+        });
+        let Some(compose) = waiting.map(|(compose, _)| *compose) else {
+            return;
+        };
+        if self.stop_at.is_some() && self.hold_send(compose).await.is_some() {
+            self.failed(draft, my_mail_compose::FailureReason::SentElsewhere)
+                .await;
+        } else if let Some(window) = self.windows.get_mut(&compose) {
+            window.after = None;
+        }
+    }
+
+    /// A window that can go on with what it waits for.
+    fn next_ready(&self) -> Option<ComposeId> {
+        self.windows
+            .iter()
+            .find(|(_, window)| window.is_ready())
+            .map(|(compose, _)| *compose)
+    }
+
+    /// Makes one step of what the window waits for. The hub hears what came meanwhile before the next.
+    async fn go_on(&mut self, compose: ComposeId) {
+        let patience = self.config.text_patience;
+        let Some(window) = self.windows.get_mut(&compose) else {
+            return;
+        };
+        let Some(after) = window.after else {
+            return;
+        };
+        if window.dirty {
+            window.text_by = Some(Instant::now() + patience);
+            return self.emit(WritingEvent::ContentWanted { compose });
+        }
+        window.text_by = None;
+        if let After::Send { anyway } = after {
+            return self.send_on(compose, anyway).await;
+        }
+        let is_unsaved = window.unsaved && window.length != Length::NotKept;
+        if is_unsaved && window.has_more_than_store() && self.keep(compose).await.is_ok() {
+            // That took its time: whatever was typed meanwhile is heard before the window goes.
             return;
         }
         let Some(window) = self.windows.get_mut(&compose) else {
             return;
         };
-        if !anyway {
-            let warnings = check(&window.draft, &self.words).warnings;
-            let subject = warnings.contains(&Warning::NoSubject);
-            let files = warnings
-                .iter()
-                .any(|warning| matches!(warning, Warning::NoAttachment(_)));
-            let question = match (files, subject) {
-                (true, true) => Some(Question::Both),
-                (true, false) => Some(Question::Files),
-                (false, true) => Some(Question::Subject),
-                (false, false) => None,
-            };
-            if let Some(question) = question {
-                self.emit(WritingEvent::Asked { compose, question });
-                return;
+        window.after = None;
+        match after {
+            After::Send { .. } => {}
+            After::Close => self.close_now(compose).await,
+            After::Discard => self.discard_now(compose).await,
+            After::NoAccount => {
+                let account = window.draft.from.account;
+                if self.own(account).is_some() {
+                    return;
+                }
+                match self.keep(compose).await {
+                    Ok(()) => self.close_window(compose, Closed::NoAccount),
+                    // Its text is nowhere else.
+                    Err(problem) => self.emit(WritingEvent::CannotKeep { compose, problem }),
+                }
             }
         }
-        // Whatever was written before: the server's copy is looked at once more, and has what is here.
-        window.unsaved = true;
-        let queued = match self.keep(compose).await {
-            Ok(()) => self.queue(compose).await,
-            Err(problem) => Err(problem),
+    }
+
+    /// The newest text was asked for and the interface does not give it. The window stays with it, unless it is
+    /// to be thrown away.
+    async fn never_came(&mut self, compose: ComposeId) {
+        let Some(window) = self.windows.get_mut(&compose) else {
+            return;
         };
-        match queued {
-            Ok(id) => self.close_window(compose, Closed::Sending(id)),
-            Err(problem) => self.emit(WritingEvent::Blocked {
+        tracing::error!("the text of a mail was asked for and never came");
+        let problem = stopped_problem();
+        match window.after.take() {
+            None => {}
+            Some(After::Discard) => self.discard_now(compose).await,
+            Some(After::Send { .. }) => self.emit(WritingEvent::Blocked {
                 compose,
                 blocker: SendBlocker::NotKept(problem),
             }),
+            Some(After::Close | After::NoAccount) => {
+                self.emit(WritingEvent::CannotKeep { compose, problem });
+            }
+        }
+    }
+
+    /// One step of sending: what can be refused or asked is so at once, then the files are waited for, then it
+    /// is written down, and when nothing came in between it goes to the outbox.
+    async fn send_on(&mut self, compose: ComposeId, anyway: bool) {
+        let refused = if let Some(blocker) = self.blocker(compose) {
+            Some(WritingEvent::Blocked { compose, blocker })
+        } else {
+            self.question(compose)
+                .filter(|_| !anyway)
+                .map(|question| WritingEvent::Asked { compose, question })
+        };
+        let Some(window) = self.windows.get_mut(&compose) else {
+            return;
+        };
+        if let Some(refused) = refused {
+            window.after = None;
+            return self.emit(refused);
+        }
+        if !window.is_checked {
+            window.is_checked = true;
+            // Whatever was written before: the server's copy is looked at once more, and has what is here.
+            window.unsaved = true;
+        }
+        if window.is_copying() {
+            return;
+        }
+        let queued = if window.unsaved {
+            match self.keep(compose).await {
+                Ok(()) => return,
+                Err(problem) => Err(problem),
+            }
+        } else {
+            self.queue(compose).await
+        };
+        match queued {
+            Ok(id) => self.close_window(compose, Closed::Sending(id)),
+            Err(problem) => {
+                if let Some(window) = self.windows.get_mut(&compose) {
+                    window.after = None;
+                }
+                self.emit(WritingEvent::Blocked {
+                    compose,
+                    blocker: SendBlocker::NotKept(problem),
+                });
+            }
+        }
+    }
+
+    /// What is asked before it is sent.
+    fn question(&self, compose: ComposeId) -> Option<Question> {
+        let window = self.windows.get(&compose)?;
+        let warnings = check(&window.draft, &self.words).warnings;
+        let subject = warnings.contains(&Warning::NoSubject);
+        // One that is still being copied is a file, too.
+        let files = window.loose.is_empty()
+            && warnings
+                .iter()
+                .any(|warning| matches!(warning, Warning::NoAttachment(_)));
+        match (files, subject) {
+            (true, true) => Some(Question::Both),
+            (true, false) => Some(Question::Files),
+            (false, true) => Some(Question::Subject),
+            (false, false) => None,
         }
     }
 
@@ -2031,15 +2448,14 @@ impl<M: Mailbox> Hub<M> {
             });
         }
         // A file that is not in the mail is never left out without a word.
-        let faults = window
-            .id
-            .and_then(|id| self.parcels.get(&id))
-            .map(|parcel| &parcel.faults);
-        let failed = window.loose.first().map(|loose| loose.id).or_else(|| {
+        let parcel = window.id.and_then(|id| self.parcels.get(&id));
+        let failed = window.loose.iter().find(|loose| loose.end.is_some());
+        let failed = failed.map(|loose| loose.id).or_else(|| {
             let files = window.draft.attachments.iter().map(|file| file.id.0);
-            files
-                .into_iter()
-                .find(|file| faults.is_some_and(|faults| faults.contains_key(file)))
+            files.into_iter().find(|file| {
+                let progress = parcel.map(|parcel| parcel.progress(*file));
+                matches!(progress, Some(FileProgress::Failed(_)))
+            })
         });
         failed.map(|file| SendBlocker::File { file })
     }
@@ -2095,28 +2511,24 @@ impl<M: Mailbox> Hub<M> {
         self.emit(WritingEvent::Closed { compose, how });
     }
 
-    async fn close(&mut self, compose: ComposeId, lose: bool) {
+    fn close(&mut self, compose: ComposeId, lose: bool) {
         if let Some(coming) = self.coming.remove(&compose) {
             coming.work.abort();
             self.emit(WritingEvent::Closed {
                 compose,
                 how: Closed::Nothing,
             });
-            return;
+        } else if lose && self.windows.contains_key(&compose) {
+            self.close_window(compose, Closed::Lost);
+        } else {
+            self.wants(compose, After::Close);
         }
-        let Some(window) = self.windows.get_mut(&compose) else {
+    }
+
+    async fn close_now(&mut self, compose: ComposeId) {
+        let Some(window) = self.windows.get(&compose) else {
             return;
         };
-        if lose {
-            return self.close_window(compose, Closed::Lost);
-        }
-        if window.leaving {
-            return;
-        }
-        if window.is_copying() {
-            window.after = Some(After::Close);
-            return;
-        }
         if window.length == Length::NotKept {
             let problem = stopped_problem();
             self.emit(WritingEvent::CannotKeep { compose, problem });
@@ -2148,10 +2560,14 @@ impl<M: Mailbox> Hub<M> {
         self.close_window(compose, Closed::Kept { draft, online });
     }
 
-    async fn discard(&mut self, compose: ComposeId) {
+    fn discard(&mut self, compose: ComposeId) {
         if self.coming.contains_key(&compose) {
-            return self.close(compose, false).await;
+            return self.close(compose, false);
         }
+        self.wants(compose, After::Discard);
+    }
+
+    async fn discard_now(&mut self, compose: ComposeId) {
         let Some(window) = self.windows.get(&compose) else {
             return;
         };
@@ -2222,7 +2638,9 @@ impl<M: Mailbox> Hub<M> {
 
     async fn report(&mut self, task: Id, report: Report) {
         match report {
-            Report::OtherDropped(draft, result) => self.other_dropped(draft, result),
+            Report::OtherDropped(draft, other, result) => {
+                self.other_dropped(draft, other, result);
+            }
             Report::Opened(compose, opening) => {
                 if self.coming.remove(&compose).is_none() {
                     return;
@@ -2255,22 +2673,14 @@ impl<M: Mailbox> Hub<M> {
             }
             Report::Copied(compose, id, taken) => self.copied(compose, id, taken).await,
             Report::PastStore(compose, problem, result) => {
-                let Some(window) = self.windows.get_mut(&compose) else {
-                    return;
-                };
-                window.leaving = false;
-                match result {
-                    Ok(()) => {
-                        let how = Closed::Kept {
-                            draft: None,
-                            online: true,
-                        };
-                        self.close_window(compose, how);
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "a mail could be kept nowhere");
-                        self.emit(WritingEvent::CannotKeep { compose, problem });
-                    }
+                self.past_ended(compose, problem, *result);
+            }
+            Report::PastDropped(account, result) => {
+                if result.is_ok() {
+                    self.wrote(account, DISCARDED);
+                }
+                if !matches!(result, Ok(Thrown::Done)) {
+                    tracing::info!(?result, "a second copy of a draft is still in Drafts");
                 }
             }
             Report::SignaturePicture(signature, picture) => {
@@ -2294,6 +2704,20 @@ impl<M: Mailbox> Hub<M> {
     }
 
     // ----- Telling -----
+
+    /// What the user threw away left the mail lists, or is back in them.
+    pub(super) fn lists_changed(&self, touched: Touched) {
+        if !touched.is_empty() {
+            // It ends only with the core.
+            let _ = self.mail.send(mail::Input::Touched(touched));
+        }
+    }
+
+    /// The server has something new in these folders of the account: the mail lists show it at once.
+    pub(super) fn wrote(&self, account: AccountId, roles: &'static [FolderRole]) {
+        // It ends only with the core.
+        let _ = self.mail.send(mail::Input::Wrote { account, roles });
+    }
 
     /// Tells the interface what is different from what it heard last.
     fn tell(&mut self, now: Instant) {
@@ -2368,6 +2792,8 @@ impl<M: Mailbox> Hub<M> {
                 )
             })
             .count();
+        let copying = window.loose.iter().filter(|loose| loose.end.is_none());
+        let copying = copying.map(|loose| loose.name.clone()).collect();
         let kind = kind_of(draft);
         DraftState {
             compose,
@@ -2385,6 +2811,7 @@ impl<M: Mailbox> Hub<M> {
             },
             has_quote: draft.quote.is_some(),
             files,
+            copying,
             save: self.save_state(window, parcel, uploading),
             audience: large_audience(draft).filter(|_| kind == DraftKind::ReplyAll),
         }
@@ -2422,7 +2849,8 @@ impl<M: Mailbox> Hub<M> {
     fn next_wake(&self, now: Instant) -> Option<Instant> {
         self.windows
             .values()
-            .filter_map(|window| window.save_at)
+            .flat_map(|window| [window.save_at, window.text_by])
+            .flatten()
             .chain(self.parcels.values().filter_map(|parcel| parcel.wake(now)))
             .chain(self.read_again_at)
             .chain(self.stop_at)
@@ -2517,4 +2945,14 @@ fn copy_in(
             .unwrap_or_default(),
         picture,
     })
+}
+
+/// Whether a draft that was read as `read` still has that text and those files: they come and go without a new
+/// revision, which stands for the text.
+pub(super) fn is_as_read(read: &DraftRow, now: &DraftRow) -> bool {
+    let files = |row: &DraftRow| -> Vec<(i64, bool)> {
+        let files = row.files.iter();
+        files.map(|file| (file.id, file.dropped)).collect()
+    };
+    now.revision == read.revision && files(now) == files(read)
 }

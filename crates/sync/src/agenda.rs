@@ -184,6 +184,10 @@ struct Check {
     /// Not before this, after a failure.
     retry: Option<Now>,
     problem: Option<(ProblemKind, String)>,
+    /// When to look because of what was written there, the first one first.
+    looks: Vec<Instant>,
+    /// When it was last looked at because of that.
+    looked: Option<Instant>,
     /// How often a round was started over since the last whole one, because the server asked for it
     /// or because the round did not end. Good pages do not count against it.
     restarts: u32,
@@ -193,7 +197,14 @@ impl Check {
     /// When it is due; `None` is at once.
     fn due(&self, every: Duration) -> Option<Instant> {
         let regular = match self.done {
-            Some(done) if !self.asap => Some(done + every),
+            Some(done) if !self.asap => {
+                let regular = done + every;
+                Some(
+                    self.looks
+                        .first()
+                        .map_or(regular, |look| regular.min(*look)),
+                )
+            }
             _ => None,
         };
         regular.max(self.retry.map(|retry| retry.at))
@@ -201,6 +212,30 @@ impl Check {
 
     fn is_due(&self, every: Duration, now: Instant) -> bool {
         self.due(every).is_none_or(|due| due <= now)
+    }
+
+    /// Something was written there. It is looked at now and twice later, counted from the last write; many
+    /// writes make one look in `writes_every`.
+    fn written(&mut self, config: &SyncConfig, now: Instant) {
+        let rested = self.looked.map(|at| at + config.writes_every);
+        let first = rested.map_or(now, |rested| rested.max(now));
+        self.looks = vec![first];
+        self.looks.extend(
+            config
+                .after_write
+                .map(|wait| now + wait)
+                .iter()
+                .filter(|at| **at > first),
+        );
+    }
+
+    /// It is being looked at. What is written from now on needs another look.
+    fn looking(&mut self, now: Instant) {
+        let before = self.looks.len();
+        self.looks.retain(|at| *at > now);
+        if self.looks.len() < before {
+            self.looked = Some(now);
+        }
     }
 
     fn succeeded(&mut self) {
@@ -264,6 +299,16 @@ struct Changes {
     meanwhile: bool,
 }
 
+/// The job being done.
+#[derive(Debug)]
+struct Running {
+    job: Job,
+    started: Instant,
+    /// The network went away meanwhile, and is not known to be back: how the job goes says nothing
+    /// about the connection there is now.
+    overtaken: bool,
+}
+
 /// See the module's documentation.
 #[derive(Debug)]
 pub(crate) struct Agenda {
@@ -285,7 +330,7 @@ pub(crate) struct Agenda {
     pause: Option<Now>,
     /// Since when the server has been slow.
     slow_since: Option<Instant>,
-    running: Option<(Job, Instant)>,
+    running: Option<Running>,
     /// The first look since the start, since the network or the account came back, or since the
     /// user asked for one: what happened meanwhile is not known, so "up to date" is not said
     /// before it is over.
@@ -381,11 +426,9 @@ impl Agenda {
         let fresh_for = self.config.fresh_for;
         for index in 0..self.items.len() {
             let item = &mut self.items[index];
+            let is_fresh = |done| done + fresh_for > now.at;
             if is_open(scope, item)
-                && item
-                    .check
-                    .done
-                    .is_none_or(|done| done + fresh_for <= now.at)
+                && (!item.check.looks.is_empty() || !item.check.done.is_some_and(is_fresh))
             {
                 item.check.asap = true;
             }
@@ -412,6 +455,16 @@ impl Agenda {
         }
     }
 
+    /// Something was written to the folders with these roles, past this engine: a draft was saved, a
+    /// message sent. A wait after a failure still holds.
+    pub(crate) fn wrote(&mut self, roles: &[FolderRole], now: Now) {
+        for item in &mut self.items {
+            if roles.contains(&item.role) {
+                item.check.written(&self.config, now.at);
+            }
+        }
+    }
+
     /// The user changed something. What failed before is not waited for, as far as it is only the
     /// changes' own wait.
     pub(crate) fn changed(&mut self) {
@@ -432,6 +485,14 @@ impl Agenda {
             return;
         }
         self.network = network;
+        if let Some(running) = &mut self.running {
+            match network {
+                Connectivity::Offline => running.overtaken = true,
+                Connectivity::Online => running.overtaken = false,
+                // It may have been gone, and nobody says that it is back.
+                Connectivity::Unknown => {}
+            }
+        }
         if self.is_signed_out() {
             return;
         }
@@ -464,6 +525,8 @@ impl Agenda {
             Connectivity::Unknown => {
                 if offline && let Some(hold) = &mut self.hold {
                     hold.until = Some(now);
+                    // Only trying tells now.
+                    self.folders.asap = true;
                 }
             }
         }
@@ -523,7 +586,7 @@ impl Agenda {
             .enumerate()
             .filter(|(_, item)| item.check.is_due(self.every(item), now))
             .map(|(position, item)| {
-                let rank = self.rank(item);
+                let rank = self.rank(item, now);
                 ((rank, !is_open(self.opened, item), position), item)
             })
             .min_by_key(|(key, _)| *key);
@@ -561,8 +624,10 @@ impl Agenda {
             .or(self.changes.at)
     }
 
-    fn rank(&self, item: &Item) -> Rank {
-        let open = is_open(self.opened, item);
+    fn rank(&self, item: &Item, now: Instant) -> Rank {
+        // The user expects to find there what they just wrote.
+        let written = item.check.looks.first().is_some_and(|at| *at <= now);
+        let open = written || is_open(self.opened, item);
         let inbox = item.role == FolderRole::Inbox;
         match (item.stored.whole, open, inbox) {
             (true, true, _) | (true, _, true) => Rank::Watched,
@@ -621,12 +686,19 @@ impl Agenda {
         if job == Job::Changes {
             self.changes.meanwhile = false;
         }
-        self.running = Some((job, now.at));
+        if let Some(check) = self.check(&job) {
+            check.looking(now.at);
+        }
+        self.running = Some(Running {
+            job,
+            started: now.at,
+            overtaken: false,
+        });
     }
 
     /// The running job was given up without an answer: it stays due.
     pub(crate) fn abandoned(&mut self) {
-        if let Some((job, _)) = self.running.take()
+        if let Some(Running { job, .. }) = self.running.take()
             && let Some(check) = self.check(&job)
         {
             check.asap = true;
@@ -649,7 +721,12 @@ impl Agenda {
 
     /// How the running job went.
     pub(crate) fn finished(&mut self, job: &Job, outcome: Outcome, now: Now) {
-        let started = self.running.take().map_or(now.at, |(_, started)| started);
+        let running = self.running.take();
+        let started = running.as_ref().map_or(now.at, |running| running.started);
+        let still_offline = running
+            .filter(|running| running.overtaken)
+            .and_then(|_| self.hold.clone())
+            .filter(|hold| hold.why == Why::Offline);
         if !matches!(outcome, Outcome::Failed(_)) {
             // The server answered: nothing holds the account any more.
             self.hold = None;
@@ -684,6 +761,10 @@ impl Agenda {
             Outcome::Restarted => self.restarted(job, now),
             Outcome::Page { added, more } => self.page(job, added, more, now),
             Outcome::Failed(fault) => self.failed(job, fault, started, now),
+        }
+        // A refused sign-in and what waits for the user are true with and without a connection.
+        if still_offline.is_some() && !self.is_signed_out() && !self.waits_for_the_user() {
+            self.hold = still_offline;
         }
         // A folder that cannot be read does not keep the rest from being "loaded".
         let loaded = |item: &Item| item.stored.whole || item.check.problem.is_some();
@@ -839,7 +920,7 @@ impl Agenda {
 
     fn slow_from(&self) -> Option<Instant> {
         self.slow_since
-            .or(self.running.as_ref().map(|(_, started)| *started))
+            .or(self.running.as_ref().map(|running| running.started))
             .map(|since| since + self.config.slow_after)
     }
 

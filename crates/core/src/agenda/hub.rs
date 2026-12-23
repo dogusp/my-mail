@@ -98,6 +98,9 @@ impl Drop for Asking {
 /// A reading of the calendar.
 struct Reading {
     number: u64,
+    /// The network went away after it was asked, and is not known to be back: how it goes says nothing
+    /// about the connection there is now.
+    overtaken: bool,
     _asking: Asking,
 }
 
@@ -306,9 +309,17 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     }
 
     fn network_changed(&mut self) {
-        let offline = *self.network.borrow_and_update() == Connectivity::Offline;
+        let network = *self.network.borrow_and_update();
+        let offline = network == Connectivity::Offline;
         let steady = self.clock.now().steady;
         for calendar in self.calendars.values_mut() {
+            if let Some(reading) = &mut calendar.reading {
+                match network {
+                    Connectivity::Offline => reading.overtaken = true,
+                    Connectivity::Online => reading.overtaken = false,
+                    Connectivity::Unknown => {}
+                }
+            }
             if offline {
                 if matches!(calendar.trouble, None | Some(Trouble::NoAnswer)) {
                     calendar.trouble = Some(Trouble::Offline);
@@ -394,6 +405,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             });
             calendar.reading = Some(Reading {
                 number,
+                overtaken: false,
                 _asking: Asking(work),
             });
         }
@@ -415,7 +427,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                     // Of an account that left, or was signed in again since.
                     return;
                 };
-                calendar.reading = None;
+                let overtaken = calendar.reading.take().is_some_and(|it| it.overtaken);
                 match result {
                     Ok(items) => {
                         let kept = KeptAgenda {
@@ -440,6 +452,15 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                             note(self.store.forget_agenda(account).await);
                         }
                     }
+                }
+                if overtaken
+                    && let Some(calendar) = self.calendars.get_mut(&account)
+                    && matches!(calendar.trouble, None | Some(Trouble::NoAnswer))
+                {
+                    // Still offline, and asked again as soon as that may have changed.
+                    calendar.trouble = Some(Trouble::Offline);
+                    calendar.failures = 0;
+                    calendar.due = now.steady;
                 }
                 self.arrange();
             }

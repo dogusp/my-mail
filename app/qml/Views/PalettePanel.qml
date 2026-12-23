@@ -18,7 +18,7 @@ PickerPopup {
     required property var commands
 
     function show() {
-        if (visible) {
+        if (engaged) {
             close()
             return
         }
@@ -57,7 +57,7 @@ PickerPopup {
             required property string keys
 
             sequences: [keys]
-            enabled: panel.visible && commandId === "command-palette"
+            enabled: panel.engaged && commandId === "command-palette"
             onActivated: panel.close()
         }
     }
@@ -144,6 +144,10 @@ PickerPopup {
                     color: Theme.muted
                     elide: Text.ElideRight
                     Accessible.ignored: true
+                }
+
+                FieldMenu {
+                    target: field
                 }
 
                 Keys.onPressed: (event) => {

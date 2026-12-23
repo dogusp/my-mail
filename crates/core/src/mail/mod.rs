@@ -17,7 +17,8 @@ mod hub;
 mod view;
 
 use my_mail_graph::{AccessTokens, GraphConfig};
-use my_mail_store::Store;
+use my_mail_model::{AccountId, FolderRole};
+use my_mail_store::{Store, Touched};
 use my_mail_sync::{Connectivity, SyncConfig};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -99,6 +100,13 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
 pub(crate) enum Input {
     /// A command from the interface.
     Command(MailCommand),
+    /// The writing hub saved, sent or deleted something in the folders with these roles.
+    Wrote {
+        account: AccountId,
+        roles: &'static [FolderRole],
+    },
+    /// The writing hub hid or brought back messages here.
+    Touched(Touched),
     /// Stop the engines, then answer. The store may be closed after that.
     Shutdown(oneshot::Sender<()>),
 }
@@ -183,6 +191,7 @@ pub(crate) fn answer_without_mail(command: &MailCommand, events: &EventSink) {
         | MailCommand::CloseList { .. }
         | MailCommand::SetCollapsed { .. }
         | MailCommand::SetFavourite { .. }
+        | MailCommand::SwapFavourites { .. }
         | MailCommand::SetFocused { .. }
         | MailCommand::Refresh => {}
     }

@@ -152,4 +152,50 @@ TestCase {
         const centre = image.pixel(150, 100)
         verify(Qt.colorEqual(centre, Theme[data.fill]), centre + " is the surface")
     }
+
+    // --- On and off, as a screen reader hears it ------------------------------------------------
+
+    function test_what_is_on_is_heard_data() {
+        return [
+            { tag: "switch", type: "Switch", state: "on", on: true, off: false },
+            { tag: "check box", type: "CheckBox", state: "value", on: CheckMark.On, off: CheckMark.Off },
+            { tag: "segment", type: "SegmentButton", state: "current", on: true, off: false },
+            { tag: "format", type: "FormatButton", state: "on", on: true, off: false },
+            { tag: "filter", type: "FilterChip", state: "active", on: true, off: false },
+            { tag: "menu item", type: "MenuItem", state: "marked", on: true, off: false, more: "; markable: true" }
+        ]
+    }
+
+    // Only the owner's state is heard: from the start, after a press nobody answered, and when Qt's
+    // button wrote its own.
+    function test_what_is_on_is_heard(data) {
+        const button = createTemporaryQmlObject("import MyMail; " + data.type + " { text: \"One\"" + (data.more ?? "")
+                                                + "; " + data.state + ": " + data.on + " }", testCase)
+        verify(button.Accessible.checkable)
+        verify(button.Accessible.checked, "on from the start")
+        mouseClick(button)
+        verify(button.Accessible.checked, "a refused click")
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        verify(button.Accessible.checked, "a refused Space")
+        button[data.state] = data.off
+        verify(!button.Accessible.checked)
+        button.checked = true
+        verify(!button.Accessible.checked, "Qt's own state is not heard")
+        button[data.state] = data.on
+        verify(button.Accessible.checked)
+        button.checked = false
+        verify(button.Accessible.checked)
+        button.checkable = true
+        button.checkable = false
+        verify(button.Accessible.checkable && button.Accessible.checked)
+    }
+
+    function test_what_only_acts_is_not_heard_as_off() {
+        for (const what of ["FormatButton { switches: false;", "MenuItem { markable: true; chooses: false;",
+                            "MenuItem {", "FilterChip { opens: true;"]) {
+            const button = createTemporaryQmlObject("import MyMail; " + what + " text: \"One\" }", testCase)
+            verify(!button.Accessible.checkable, what)
+        }
+    }
 }

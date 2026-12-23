@@ -1020,7 +1020,7 @@ mod tests {
             "it is opened again"
         );
         assert_eq!(pane.view.apply(&Event::Accounts(Vec::new())), []);
-        assert!(pane.view.rows().is_empty());
+        assert_eq!(pane.view.rows(), [] as [Row; 0]);
     }
 
     #[test]
@@ -1036,7 +1036,7 @@ mod tests {
         // Mail of several accounts, and then of one: the list that has all of it stays.
         let all = Effect::Open(ListScope::AllInboxes);
         assert_eq!(pane.view.show_inbox(None), [all.clone(), Effect::Reveal]);
-        assert_eq!(pane.view.show_inbox(None), [all.clone()]);
+        assert_eq!(pane.view.show_inbox(None), std::slice::from_ref(&all));
         assert_eq!(pane.view.show_inbox(Some(work)), [all]);
         // Another folder of the same account does not show it.
         pane.view.open_row(Key::Folder(folder_id(7)));

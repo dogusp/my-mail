@@ -13,7 +13,14 @@ FocusScope {
 
     implicitHeight: Theme.controlSm + Theme.space10
 
+    // At large text in a narrow list not everything fits: how many there are comes first, and the
+    // box in front takes all of them too.
+    readonly property bool roomForAll: all.width + Theme.space10 + count.implicitWidth + selectAll.implicitWidth
+                                       + clear.width <= line.width - all.x
+
     Item {
+        id: line
+
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.leftMargin: Theme.space18
@@ -37,6 +44,8 @@ FocusScope {
         }
 
         Label {
+            id: count
+
             objectName: "selectionCount"
             anchors.left: all.right
             anchors.leftMargin: Theme.space10
@@ -54,7 +63,7 @@ FocusScope {
             objectName: "selectionAll"
             anchors.right: clear.left
             anchors.verticalCenter: parent.verticalCenter
-            visible: bar.actions.selectAllText.length > 0
+            visible: bar.actions.selectAllText.length > 0 && bar.roomForAll
             small: true
             text: bar.actions.selectAllText
             shortcut: "Ctrl+A"

@@ -112,6 +112,11 @@ pub enum ActionCommand {
         /// Moved into it in the same step.
         then_move: Option<Selection>,
     },
+    /// Mark everything in every folder of an account as read.
+    MarkAccountRead {
+        /// The account.
+        account: AccountId,
+    },
     /// Rename a folder. Answered with [`ActionEvent::FolderAnswer`].
     RenameFolder {
         /// As in [`ActionCommand::CreateFolder`].

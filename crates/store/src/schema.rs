@@ -602,10 +602,16 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE outbox ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0
         CHECK (unanswered IN (0, 1));
     UPDATE outbox SET unanswered = 1 WHERE state LIKE 'sending%' OR state LIKE 'unknown%';",
+    // 14 (M4): the Flagged favourite is in the order of what is due, and what has no day comes last
+    // (`list.rs`, which writes the same expression).
+    "DROP INDEX messages_flagged;
+    CREATE INDEX messages_flagged ON messages (coalesce(flag_due, 9223372036854775807),
+        received_at DESC, id DESC, folder_id, is_read, has_attachments, classification)
+        WHERE flag = 1;",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -958,7 +964,7 @@ mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    const ROWS: [&str; 13] = [
+    const ROWS: [&str; 14] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1017,7 +1023,8 @@ mod tests {
             "INSERT INTO drafts (id, account_id, server_key, fields, body, revision, changed_at) \
                 SELECT 4, id, 'k', '{}', '', 1, 1 FROM accounts;
              INSERT INTO draft_files (draft_id, name, media_type, size) VALUES (4, 'a', '', 1);
-             INSERT INTO outbox VALUES (4, 'queued', 0, 0, 0, 1);
+             INSERT INTO outbox (draft_id, state, attempts, counted, uploads, queued_at) \
+               VALUES (4, 'queued', 0, 0, 0, 1);
              INSERT INTO signatures VALUES (1, 'Work', '', 0);
              INSERT INTO signature_choices SELECT id, 1, NULL FROM accounts;",
             "INSERT INTO search_documents VALUES (24, 9, 3, 0);
@@ -1032,6 +1039,8 @@ mod tests {
              UPDATE folders SET made_here = 1;",
             "UPDATE drafts SET written = zeroblob(32);
              UPDATE outbox SET unanswered = 1;",
+            // Another order of an index: nothing new is kept.
+            "",
     ];
 
     /// Nobody noted where the user had seen what waits to be deleted for good: it is called off.

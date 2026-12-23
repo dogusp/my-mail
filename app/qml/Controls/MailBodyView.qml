@@ -19,10 +19,32 @@ FocusScope {
     // What it stands on; `paper` has its own.
     property color ground: Theme.window
     property real maximumHeight: Math.max(minimumRoom, Window.height)
+    // The search whose words are marked, `Search` or null: `marksOf` says where they are, and has another
+    // answer when `marking` changes.
+    property var search: null
 
     // "empty", "loading", "shown" or "failed".
     readonly property string bodyState: mail.state
     readonly property bool shown: mail.state === "shown"
+
+    // Pictures are left out because other messages of the conversation have the room for them.
+    readonly property bool starved: mail.starved
+    // The keyboard is in it or some of it is selected: it is not to be taken away.
+    readonly property bool inUse: activeFocus || selected
+    property bool selected: false
+    // How far the page is scrolled in here. Set before it is shown, it begins there.
+    property point place: Qt.point(0, 0)
+
+    // Loads a `starved` page again, for the room there is now.
+    function feed() {
+        mail.feed()
+    }
+
+    // The page is over, before this view is destroyed: its room is free at once.
+    function close() {
+        loading.stop()
+        mail.show("", background, background, background, false)
+    }
 
     signal linkActivated(string url)
     // The link under the pointer; empty when there is none any more.
@@ -109,9 +131,51 @@ FocusScope {
     // Everything the page depends on: any change of it loads it again, once.
     readonly property var inputs: [page, paper, background, Theme.textSoft, Theme.link, Theme.dark]
 
+    // Another page begins at its top.
+    onPageChanged: if (shown) place = Qt.point(0, 0)
     onInputsChanged: loading.restart()
     Component.onCompleted: load()
     Component.onDestruction: if (pointedUrl.length > 0) linkPointed("")
+
+    // --- The words that were searched for ------------------------------------------------------------
+    //
+    // The page's text is read, the search says where its words are in it, as in a plain message, and
+    // they are marked there. A page has no marks to begin with, and without a search nothing is done.
+
+    readonly property int marking: search ? search.marking : -1
+    readonly property bool searching: search ? search.active : false
+    readonly property color band: paper ? Theme.paperSelection : Theme.selection
+    property bool marked: false
+    // What is asked of a page that is gone, or of a search that is over, is not answered any more.
+    property int markRound: 0
+
+    onMarkingChanged: mark()
+    onSearchingChanged: mark()
+    onBandChanged: mark()
+
+    function mark() {
+        const round = ++markRound
+        // The state itself: `shown` may not have followed it yet.
+        if (mail.state !== "shown" || !searching && !marked)
+            return
+        if (!searching) {
+            showMarks("")
+            return
+        }
+        engine.runBeside(mail.readTextScript(), (text) => {
+            if (round === view.markRound && mail.state === "shown" && view.searching
+                    && typeof text === "string")
+                view.showMarks(view.search.marksOf("body", text))
+        })
+    }
+
+    function showMarks(marks: string) {
+        if (marks.length === 0 && !marked)
+            return
+        marked = marks.length > 0
+        engine.runBeside(mail.showMarksScript(marks, band, paper ? Theme.paperText : Theme.textSoft),
+                         () => {})
+    }
 
     property string pointedUrl
 
@@ -160,6 +224,9 @@ FocusScope {
 
         onAddressChanged: {
             view.pageLoaded = false
+            view.selected = false
+            view.marked = false
+            ++view.markRound
             view.asking = 0
         }
         onStateChanged: {
@@ -167,7 +234,11 @@ FocusScope {
                 view.pointedUrl = ""
             if (state === "failed" || state === "empty")
                 view.held = false
+            if (state === "shown" && (view.place.x > 0 || view.place.y > 0))
+                mail.scroll(view.engine, view.place.x - view.engine.scrollPosition.x,
+                            view.place.y - view.engine.scrollPosition.y)
             view.start()
+            view.mark()
         }
     }
 
@@ -318,6 +389,8 @@ FocusScope {
         // Its title may be that of the page before.
         function onPageLoaded() {
             view.pageLoaded = true
+            // What came after the page was shown was not read then.
+            view.mark()
             nudging.restart()
             if (mail.state !== "loading" || view.sized && !view.measuring)
                 return
@@ -350,23 +423,25 @@ FocusScope {
             view.pageLooked(drawn)
         }
 
-        function onLinkClicked(url: string) {
-            const link = view.shown ? mail.link(url) : ""
-            if (link !== "")
-                view.linkActivated(link)
+        function onLinkClicked(link: url) {
+            const address = view.shown ? mail.link(link) : ""
+            if (address !== "")
+                view.linkActivated(address)
         }
 
-        function onLinkHoveredOver(url: string) {
-            view.pointedUrl = view.shown ? mail.link(url) : ""
+        function onLinkHoveredOver(link: url) {
+            view.pointedUrl = view.shown ? mail.link(link) : ""
         }
 
-        function onMenuRequested(position: point, url: string, selection: string) {
+        function onMenuRequested(position: point, link: url, selection: string) {
             if (view.shown)
-                view.contextMenuRequested(position, mail.link(url), selection)
+                view.contextMenuRequested(position, mail.link(link), selection)
         }
 
         function onScrollPositionChanged() {
             scrolling.restart()
+            if (view.shown)
+                view.place = Qt.point(view.engine.scrollPosition.x, view.engine.scrollPosition.y)
         }
 
         function onFindTextFinished(result: var) {
@@ -452,7 +527,18 @@ FocusScope {
     // The keyboard is in the message.
     property bool byKeyboard: false
 
-    onActiveFocusChanged: byKeyboard = activeFocus && !press.active
+    onActiveFocusChanged: {
+        byKeyboard = activeFocus && !press.active
+        // Something can only be selected with the focus here. Until the page has answered, it is.
+        if (activeFocus || !shown)
+            return
+        const page = mail.address
+        selected = true
+        engine.askSelected((some) => {
+            if (page === mail.address)
+                view.selected = some
+        })
+    }
 
     // Over the engine, which keeps to itself what it is given.
     Item {

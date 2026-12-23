@@ -103,9 +103,9 @@ pub use notify::{Activation, NotifyCommand, NotifyEvent};
 pub use reading::{
     ANSWER_DELAY, AllowedSender, AnswerProgress, AttachedFile, Attachments, Availability,
     BodyState, BusyTime, FileId, FileKind, FileProblem, FileState, Folded, HtmlBody, Invitation,
-    InvitationState, InvitationTime, MAX_AHEAD, MAX_LINKS, PaneId, Problem, ProblemReason, Quote,
-    ReadMessage, ReadingCommand, ReadingConfig, ReadingEvent, ReadingTarget, RemotePictures, Shown,
-    TextBody, TextLink,
+    InvitationState, InvitationTime, MAX_AHEAD, MAX_LINKS, MAX_SOURCE_BYTES, MessageSource, PaneId,
+    Problem, ProblemReason, Quote, ReadMessage, ReadingCommand, ReadingConfig, ReadingEvent,
+    ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
 };
 pub use replies::{
     LocalMinute, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm, RepliesMistake,
@@ -120,8 +120,8 @@ pub use search::{
 };
 pub use settings::{
     AccentPreference, AfterRemoving, Density, KeepOffline, MarkRead, MotionPreference,
-    NotificationContent, ParseThemePreferenceError, SettingChange, Settings, TEXT_SIZE_STEP,
-    TEXT_SIZES, ThemePreference, WindowSize, default_settings_directory,
+    NotificationContent, ParseThemePreferenceError, SettingChange, Settings, SpellingLanguages,
+    TEXT_SIZE_STEP, TEXT_SIZES, ThemePreference, WindowSize, default_settings_directory,
 };
 pub use status::{Phase, Status};
 pub use storage::{StorageCommand, StorageEvent};
@@ -145,7 +145,7 @@ pub use my_mail_search::{DateOrder, Field as SearchField, Snippet, Weekday};
 pub use my_mail_store::{
     CalendarAnswer, CalendarTime, ConversationRow, ConversationWindow, FavouriteCounts,
     HistoryStep, InvitationAnswer, ListRow, MAX_WINDOW, PaneRow, RowKey, StoreError, Window,
-    WindowStart,
+    WindowStart, default_data_directory,
 };
 pub use my_mail_store::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, SearchOrder,

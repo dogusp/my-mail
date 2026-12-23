@@ -92,7 +92,8 @@ fn test_import_tree() -> PathBuf {
 
 /// The core's objects besides `Session` that Main.qml takes as `MyMail` singletons; the tests
 /// register their stand-ins (`qml/tests/mock/singletons/`) under the same names.
-const STAND_IN_SINGLETONS: [&str; 34] = [
+const STAND_IN_SINGLETONS: [&str; 36] = [
+    "MessageSource",
     "Preferences",
     "PictureSenders",
     "About",
@@ -103,6 +104,7 @@ const STAND_IN_SINGLETONS: [&str; 34] = [
     "Compose",
     "Outbox",
     "Writing",
+    "Spelling",
     "Search",
     "SearchDates",
     "Actions",
@@ -424,8 +426,10 @@ fn qml_type(cpp: &str) -> &'static str {
         "double" | "real" => "real",
         "QStringList" | "list<string>" => "list<string>",
         "QList_i32" | "list<int>" => "list<int>",
+        "QList_f64" | "list<real>" => "list<real>",
         "QList_bool" | "list<bool>" => "list<bool>",
         "QColor" | "color" => "color",
+        "QUrl" | "url" => "url",
         "QQuickTextDocument" | "TextDocument" => "TextDocument",
         // JavaScript's ArrayBuffer; an array or an object; a model inside an object, and an item or a
         // profile handed on.
@@ -573,6 +577,7 @@ const READING_HELPERS: [&str; 10] = [
 /// types), signals and invokables (with their parameters' types): the views' tests run against
 /// what the application runs.
 #[test]
+#[allow(clippy::too_many_lines)] // Mostly the table of what the stand-ins add.
 fn the_stand_ins_match_the_real_objects() {
     let qmltypes = fs::read_to_string(exported_modules().join(QML_URI).join("plugin.qmltypes"))
         .expect("the built module has plugin.qmltypes");
@@ -595,6 +600,7 @@ fn the_stand_ins_match_the_real_objects() {
                 "held",
                 "address",
                 "emptyLine",
+                "changes",
                 "record",
             ],
             &[],
@@ -616,7 +622,22 @@ fn the_stand_ins_match_the_real_objects() {
         ),
         (
             "Accounts",
-            &["toasts", "calls", "removed", "record", "undoRemove", "fill"],
+            &[
+                "toasts",
+                "calls",
+                "removed",
+                "record",
+                "undoRemove",
+                "fill",
+                "lost",
+                "slow",
+                "removing",
+                "questioned",
+                "reply",
+                "vanish",
+                "rowOf",
+                "take",
+            ],
             &[Member {
                 kind: "Property",
                 name: "count".into(),
@@ -650,16 +671,22 @@ fn the_stand_ins_match_the_real_objects() {
             _ => format!("qml/tests/mock/{name}.qml"),
         }))
         .unwrap_or_else(|_| panic!("the stand-in {name} exists"));
+        // A view that reads the `count` of a stand-in must find it in the application too.
+        if COUNTED.contains(&name) && !real.iter().any(|member| member.name == "count") {
+            problems.push(format!("{name}: the real one has no `count`"));
+        }
         let mut stand_in = stand_in_members(&source, helpers);
         stand_in.extend(inherited.iter().cloned());
-        if name == "Suggestions" {
-            // A `ListModel` has it.
-            stand_in.insert(Member {
-                kind: "Method",
-                name: "clear".into(),
-                type_name: String::new(),
+        if source.lines().any(|line| line == "ListModel {") {
+            // It has these itself; a real object that lacks them says nothing about the stand-in.
+            let own = [("Method", "clear", ""), ("Property", "count", "int")];
+            let own = own.map(|(kind, name, type_name)| Member {
+                kind,
+                name: name.into(),
+                type_name: type_name.into(),
                 parameters: Vec::new(),
             });
+            stand_in.extend(own.into_iter().filter(|member| real.contains(member)));
         }
         let missing: Vec<_> = real.difference(&stand_in).collect();
         let extra: Vec<_> = stand_in.difference(&real).collect();
@@ -673,7 +700,8 @@ fn the_stand_ins_match_the_real_objects() {
 }
 
 /// The objects of §9.6, and what their stand-ins have for the tests.
-const ACTING: [(&str, &[&str]); 6] = [
+const ACTING: [(&str, &[&str]); 7] = [
+    ("MessageSource", &["calls"]),
     (
         "Actions",
         &[
@@ -918,12 +946,13 @@ fn the_reading_pane_s_contract_is_kept() {
         let from = source
             .find(part)
             .unwrap_or_else(|| panic!("{view} has {part}"));
-        // The first properties required after that, up to the first line that is something else.
+        // The first properties required after that, up to the first line that is neither one nor a comment.
         let mut taken: BTreeSet<String> = source[from..]
             .lines()
             .map(str::trim)
             .skip_while(|line| !line.starts_with("required property "))
-            .map_while(|line| line.strip_prefix("required property "))
+            .take_while(|line| line.starts_with("required property ") || line.starts_with("//"))
+            .filter_map(|line| line.strip_prefix("required property "))
             .filter_map(|rest| rest.split_whitespace().nth(1))
             .map(str::to_owned)
             .collect();
@@ -934,7 +963,7 @@ fn the_reading_pane_s_contract_is_kept() {
 
 /// Writing and sending, ARCHITECTURE §9.7: each object's stand-in, the test's own members in it, and
 /// the file and the part of it that takes its rows.
-const WRITING: [(&str, &[&str], &str, &str); 7] = [
+const WRITING: [(&str, &[&str], &str, &str); 8] = [
     (
         "Compose",
         &["calls", "empty"],
@@ -967,6 +996,14 @@ const WRITING: [(&str, &[&str], &str, &str); 7] = [
         "Item {",
     ),
     ("Writing", &["calls", "record"], "", ""),
+    (
+        "Spelling",
+        &[
+            "calls", "record", "bad", "meant", "own", "asked", "last", "find", "wordsOf", "ask",
+        ],
+        "",
+        "",
+    ),
 ];
 
 #[test]
@@ -1108,6 +1145,10 @@ const SETTINGS: [(&str, &[&str], &str, &str); 12] = [
     ),
 ];
 
+/// The models of a draft whose `count` the views read. Every `ListModel` has one, a real model only what
+/// it was given.
+const COUNTED: [&str; 2] = ["Recipients", "DraftFiles"];
+
 #[test]
 fn the_m7_contract_is_kept() {
     check_contract("9.13", &SETTINGS);
@@ -1137,6 +1178,9 @@ fn check_contract(number: &str, parts: &[(&str, &[&str], &str, &str)]) {
             // The stand-in is a ListModel, which has it already.
             stand_in.insert(("clear".to_owned(), 1));
         }
+        if COUNTED.contains(name) {
+            stand_in.insert(("count".to_owned(), 0));
+        }
         assert!(!members.is_empty(), "§{number} names no member of {name}");
         assert_eq!(
             written_members(&members),
@@ -1156,9 +1200,15 @@ fn check_contract(number: &str, parts: &[(&str, &[&str], &str, &str)]) {
             .lines()
             .map(str::trim)
             .skip_while(|line| !line.starts_with("required property "))
-            .take_while(|line| line.starts_with("required property ") || line.starts_with("//"))
-            .filter_map(|line| line.strip_prefix("required property "))
-            .filter_map(|rest| rest.split_whitespace().nth(1))
+            .take_while(|line| line.starts_with("required ") || line.starts_with("//"))
+            // `required name` is a property that the view's own type has.
+            .filter_map(|line| {
+                let rest = line.strip_prefix("required ")?;
+                match rest.strip_prefix("property ") {
+                    Some(new) => new.split_whitespace().nth(1),
+                    None => Some(rest),
+                }
+            })
             .map(str::to_owned)
             .collect();
         taken.remove("index");
@@ -1881,7 +1931,7 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
 /// How many values each §2 subsection's tables define. The parser fails on anything it does not
 /// understand; this catches a table it never reached. A table that grows changes its count here.
 const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
-    ("2.1", 56),
+    ("2.1", 58),
     ("2.4", 26),
     ("2.5", 17),
     ("2.6", 9),

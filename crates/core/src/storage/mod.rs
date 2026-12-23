@@ -48,6 +48,9 @@ pub enum StorageEvent {
         free: Option<u64>,
         /// The disk is nearly full.
         nearly_full: bool,
+        /// Space was freed within the time mail is kept for: what came before that is fetched
+        /// when it is opened, not ahead.
+        freed: bool,
     },
     /// "Free up space" is done.
     Freed {
@@ -154,6 +157,7 @@ pub(crate) fn answer_without_mail(command: StorageCommand, events: &EventSink) {
             accounts: Vec::new(),
             free: None,
             nearly_full: false,
+            freed: false,
         },
         StorageCommand::FreeUp => StorageEvent::Freed { bytes: 0 },
         StorageCommand::Close => return,

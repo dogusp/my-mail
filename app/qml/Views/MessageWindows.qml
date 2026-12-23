@@ -23,10 +23,10 @@ Instantiator {
     // The window in front, empty while that is another one.
     property string front
 
-    // my-mail quits: the core gets the answers as they are now.
-    function settleReplies() {
-        for (let at = 0; at < count; ++at)
-            (objectAt(at) as MessageWindow)?.settleReply()
+    // my-mail quits, which it does only when no window is left.
+    function closeForQuit() {
+        for (let at = count - 1; at >= 0; --at)
+            (objectAt(at) as MessageWindow)?.closeForQuit()
     }
 
     model: messageWindows

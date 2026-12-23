@@ -636,6 +636,9 @@ pub struct DraftState {
     pub has_quote: bool,
     /// Its files, without the pictures of the text.
     pub files: Vec<FileRow>,
+    /// The names of those that are still being copied here. [`WritingCommand::Send`] and
+    /// [`WritingCommand::Close`] wait for them, and the mail can be written on meanwhile.
+    pub copying: Vec<SafeFileName>,
     /// Where it is saved.
     pub save: SaveState,
     /// An answer to everybody that goes to so many people that it is said: how many.
@@ -1005,6 +1008,16 @@ pub enum Notice {
         /// When it was changed there.
         changed_at: Option<Timestamp>,
     },
+    /// A draft that was thrown away here had been changed on another device meanwhile. That version was not
+    /// deleted: it is in Drafts.
+    OtherKept {
+        /// The draft that is gone.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+        /// When it was changed there.
+        changed_at: Option<Timestamp>,
+    },
     /// The other version could not be deleted; both are still there.
     OtherNotDeleted {
         /// The draft.
@@ -1027,6 +1040,7 @@ impl fmt::Debug for Notice {
             Self::DeletedElsewhere { draft, .. } => write!(f, "DeletedElsewhere({draft})"),
             Self::TooLate { draft } => write!(f, "TooLate({draft})"),
             Self::ChangedElsewhere { draft, .. } => write!(f, "ChangedElsewhere({draft})"),
+            Self::OtherKept { draft, .. } => write!(f, "OtherKept({draft})"),
             Self::OtherNotDeleted { draft, .. } => write!(f, "OtherNotDeleted({draft})"),
         }
     }

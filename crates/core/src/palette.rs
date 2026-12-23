@@ -113,19 +113,20 @@ impl Places {
 
     /// The folders of the picker: of `account` (`None`: of all), without `without`. With nothing
     /// typed, the ones last moved to come first and then the tree; otherwise the matches, the
-    /// best first.
+    /// best first. `to_open`: also the Snoozed folders, which can be looked at and nothing else.
     #[must_use]
     pub fn pick(
         &self,
         account: Option<AccountId>,
         without: Option<FolderId>,
+        to_open: bool,
         query: &str,
         limit: usize,
     ) -> Vec<FolderHit> {
         let offered = |folder: &&FolderPlace| {
             account.is_none_or(|account| folder.account == account)
                 && Some(folder.id) != without
-                && !folder.snoozed
+                && (to_open || !folder.snoozed)
         };
         let query = Query::new(query);
         if query.is_empty() {
@@ -293,6 +294,8 @@ pub struct Palette {
     places: Places,
     recents: Recents,
     offered: Vec<CommandId>,
+    /// It is open in the window of a single message.
+    in_message_window: bool,
 }
 
 impl Palette {
@@ -309,7 +312,19 @@ impl Palette {
             places,
             recents,
             offered,
+            in_message_window: false,
         }
+    }
+
+    /// The same in the window of a single message: what is done with that message and where it can
+    /// be moved, not the places and settings of the main window.
+    #[must_use]
+    pub fn in_message_window(mut self) -> Self {
+        self.offered.retain(|id| commands::in_message_window(*id));
+        // The folder open in the main window.
+        self.situation.folder = None;
+        self.in_message_window = true;
+        self
     }
 
     /// What the chip before the field says: how many messages are selected, when several are.
@@ -473,6 +488,12 @@ impl Palette {
                 kind: 0,
             })
             .collect();
+        if self.in_message_window {
+            for folder in &self.places.folders {
+                self.folder(folder, &mut all);
+            }
+            return all;
+        }
         all.extend(self.places.settings.iter().map(|setting| Candidate {
             target: Target::Setting(setting.id.clone()),
             name: setting.name.clone(),
@@ -527,7 +548,7 @@ impl Palette {
             });
         }
         let open = now.folder.as_ref().is_some_and(|open| open.id == folder.id);
-        if !open {
+        if !open && !self.in_message_window {
             all.push(Candidate {
                 target: Target::GoToFolder(folder.id),
                 name: format!("Go to {}", folder.name),
@@ -963,6 +984,32 @@ mod tests {
     }
 
     #[test]
+    fn in_a_message_window_only_what_is_done_with_the_message() {
+        let window = palette(1).in_message_window();
+        let mut found = 0;
+        for text in ["", "a", "e", "o", "go", "set", "work"] {
+            for hit in window.search(text, usize::MAX) {
+                found += 1;
+                match hit.target {
+                    Target::Command(id) => assert!(commands::in_message_window(id), "{id:?}"),
+                    Target::MoveToFolder(_) => {}
+                    other => panic!("{other:?} is the main window's"),
+                }
+            }
+        }
+        assert!(found > 0);
+        assert_eq!(
+            window.search("", 9)[0].heading.as_deref(),
+            Some("For this message")
+        );
+        assert_eq!(window.search("xyz", 9), [], "nor is mail searched from it");
+        // Its message is gone: the folder open in the main window is not what it is about.
+        assert!(palette(0).in_message_window().search("", 9).iter().all(
+            |hit| matches!(hit.target, Target::Command(id) if commands::in_message_window(id))
+        ));
+    }
+
+    #[test]
     fn without_a_match_the_mail_can_be_searched() {
         let hits = palette(0).search(" xyz ", 9);
         assert_eq!(names(&hits), ["Search mail for “xyz”"]);
@@ -982,7 +1029,7 @@ mod tests {
     #[test]
     fn the_folder_picker_lists_and_finds() {
         let places = places();
-        let list = places.pick(Some(account(1)), Some(id(1)), "", 50);
+        let list = places.pick(Some(account(1)), Some(id(1)), false, "", 50);
         let shown: Vec<_> = list
             .iter()
             .map(|hit| (hit.name.as_str(), hit.depth, hit.recent))
@@ -999,14 +1046,16 @@ mod tests {
                 ("Q4 reports", 1, false),
             ]
         );
-        let found = places.pick(None, None, "rep", 50);
+        let found = places.pick(None, None, false, "rep", 50);
         assert_eq!(found.len(), 1);
         assert_eq!(
             (ends(&found[0].marks), found[0].inside.as_str()),
             (vec![(3, 6)], "Projects")
         );
-        assert_eq!(places.pick(None, None, "trash", 50).len(), 2);
-        assert_eq!(places.pick(Some(account(2)), None, "rep", 50), []);
+        assert_eq!(places.pick(None, None, false, "trash", 50).len(), 2);
+        assert_eq!(places.pick(None, None, false, "snoozed", 50), []);
+        assert_eq!(places.pick(None, None, true, "snoozed", 50).len(), 1);
+        assert_eq!(places.pick(Some(account(2)), None, false, "rep", 50), []);
         assert!(places.folder(id(3)).unwrap().in_trash);
     }
 

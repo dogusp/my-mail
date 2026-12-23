@@ -238,7 +238,7 @@ fn hidden_text_of_the_original_does_not_appear() {
 
 #[test]
 fn pictures_inside_the_html_of_an_original_become_parts() {
-    let data = "data:image/png;base64,iVBORw0KGgo=";
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAAC";
     let html = format!(
         "<table background='{data}'><tr><td style='background:url({data})'><img src='{data}'></table>"
     );

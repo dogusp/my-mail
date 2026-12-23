@@ -24,10 +24,10 @@ use my_mail_core::writing::{
 };
 use my_mail_core::{
     AccountId, AppEvent, Chosen, Command, Event, FileChoice, MailLink, MessageId, ParentWindow,
-    Problem, ProblemReason, ReadingTarget, Recipient, Subject, Timestamp,
+    Problem, ProblemReason, ReadingTarget, Recipient, SafeFileName, Subject, Timestamp,
 };
 
-use super::draft_notes_view::Notes;
+use super::draft_notes_view::{Changed, Notes};
 use super::mail_data::{MailData, provider};
 use super::paste;
 use super::reading_text::{clean, reason};
@@ -155,6 +155,7 @@ struct OwnPicture {
     bytes: Arc<[u8]>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // each is asked on its own
 struct Mail {
     id: ComposeId,
     /// Its number once something of it is kept.
@@ -166,6 +167,12 @@ struct Mail {
     used: bool,
     /// The texts changed since the core got them, or it asked for them.
     owed: bool,
+    /// Send, Close or Discard was asked for, and the core has not answered.
+    going: Option<Going>,
+    /// The fields with somebody half typed.
+    half: [bool; 3],
+    /// The files that are being copied.
+    copying: Vec<SafeFileName>,
     subject: Echo<String>,
     /// The subject as it is typed: the core keeps it without what no subject has.
     typed_subject: String,
@@ -194,6 +201,14 @@ struct Mail {
     suggestions: Vec<Suggestion>,
 }
 
+/// What was asked for that ends the writing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Going {
+    Sent,
+    Closed,
+    Discarded,
+}
+
 fn at(field: Field) -> usize {
     match field {
         Field::To => 0,
@@ -217,6 +232,9 @@ impl Mail {
             ],
             used: false,
             owed: false,
+            going: None,
+            half: [false; 3],
+            copying: state.copying.clone(),
             subject: Echo::new(state.subject.clone()),
             typed_subject: state.subject.clone(),
             lists: lists.map(|list| Echo::new(list.clone())),
@@ -268,8 +286,23 @@ impl Mail {
         self.signature = state.signature;
         self.has_quote = state.has_quote;
         self.files.clone_from(&state.files);
+        self.copying.clone_from(&state.copying);
         self.save = state.save.clone();
+        if matches!(self.save, SaveState::Error(_) | SaveState::TooLong) {
+            // It is not over in a moment, and the core hears what is typed meanwhile.
+            self.going = None;
+        }
         self.audience = state.audience;
+    }
+
+    /// The next text is the last one: the mail goes in a moment, and what was typed from here on would be
+    /// lost.
+    fn is_held(&self) -> bool {
+        match self.going {
+            None => false,
+            Some(Going::Discarded) => true,
+            Some(Going::Sent | Going::Closed) => self.copying.is_empty(),
+        }
     }
 
     /// What stopped the sending may be put right now.
@@ -296,6 +329,7 @@ pub(crate) enum Signal {
 
 /// A toast about writing.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the properties of the toast
 pub(crate) struct Told {
     pub(crate) text: String,
     /// What screen readers hear in its place.
@@ -352,6 +386,7 @@ pub(crate) enum Later {
 
 /// The properties of `Draft`.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // one flag per property
 pub(crate) struct Face {
     pub(crate) kind: &'static str,
     pub(crate) subject: String,
@@ -366,6 +401,8 @@ pub(crate) struct Face {
     pub(crate) has_quote: bool,
     pub(crate) quote_shown: bool,
     pub(crate) quote_intro: String,
+    /// The mail goes in a moment: its fields take nothing more.
+    pub(crate) held: bool,
     pub(crate) save_state: &'static str,
     pub(crate) save_text: String,
     pub(crate) save_short: String,
@@ -964,13 +1001,18 @@ impl Desk {
                     ));
                 }
             }
-            WritingEvent::Blocked { compose, blocker } => self.blocked(*compose, blocker),
+            WritingEvent::Blocked { compose, blocker } => {
+                self.stays(*compose);
+                self.blocked(*compose, blocker);
+            }
             WritingEvent::Asked { compose, question } => {
+                self.stays(*compose);
                 if let Some(mail) = self.mail_mut(*compose) {
                     mail.question = Some(*question);
                 }
             }
             WritingEvent::CannotKeep { compose, problem } => {
+                self.stays(*compose);
                 let hidden_or_inline = self
                     .mail(*compose)
                     .is_some_and(|mail| mail.place != Place::Window);
@@ -1100,7 +1142,8 @@ impl Desk {
                 .find(|mail| mail.draft == Some(*draft))
                 .map(|mail| mail.id)
         {
-            self.notes.entry(id).or_default().other = Some(*changed_at);
+            self.stays(id);
+            self.notes.entry(id).or_default().other = Some(Changed(*changed_at));
             return;
         }
         let account = match notice {
@@ -1166,7 +1209,7 @@ impl Desk {
                     ..told
                 }
             }
-            Notice::ChangedElsewhere { .. } => Told {
+            Notice::ChangedElsewhere { .. } | Notice::OtherKept { .. } => Told {
                 kind: "info",
                 ..told
             },
@@ -1248,6 +1291,7 @@ impl Desk {
             quote: mail.texts[2].edited.then_some(quote),
         };
         self.send(what);
+        self.ask_again(id);
     }
 
     pub(crate) fn set_subject(&mut self, id: ComposeId, text: String) {
@@ -1312,11 +1356,29 @@ impl Desk {
     /// What was typed: its whole entries are taken, the rest is given back.
     pub(crate) fn typed(&mut self, id: ComposeId, field: Field, text: &str) -> String {
         let (ended, rest) = split_recipients(text);
-        if ended.is_empty() {
-            return text.to_owned();
+        let rest = if ended.is_empty() {
+            text.to_owned()
+        } else {
+            self.add(id, field, &ended);
+            rest
+        };
+        if let Some(mail) = self.mail_mut(id) {
+            mail.half[at(field)] = !rest.trim().is_empty();
         }
-        self.add(id, field, &ended);
+        self.ask_again(id);
         rest
+    }
+
+    /// Somebody half typed while the mail waits to go: the core only knows whole entries, so it is told that
+    /// there is more, and asks before the mail goes.
+    fn ask_again(&mut self, id: ComposeId) {
+        if let Some(mail) = self.mail_mut(id)
+            && mail.going.is_some()
+            && mail.half.contains(&true)
+        {
+            mail.owed = true;
+            self.send(WritingCommand::Edited { compose: id });
+        }
     }
 
     pub(crate) fn add(&mut self, id: ComposeId, field: Field, text: &str) {
@@ -1324,6 +1386,7 @@ impl Desk {
             return;
         }
         self.change(id, |mail| {
+            mail.half[at(field)] = false;
             // The core does the same with the same text.
             let mut list = mail.lists[at(field)].shown.clone();
             list.add_text(text);
@@ -1486,9 +1549,26 @@ impl Desk {
     }
 
     /// Sends the mail; `anyway` without asking about a file or a subject again.
+    fn goes(&mut self, id: ComposeId, how: Going) {
+        if let Some(mail) = self.mail_mut(id) {
+            // Closing does not take the sending back: it closes when it is sent.
+            if !(mail.going == Some(Going::Sent) && how == Going::Closed) {
+                mail.going = Some(how);
+            }
+        }
+    }
+
+    /// The mail stays open after all.
+    fn stays(&mut self, id: ComposeId) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.going = None;
+        }
+    }
+
     pub(crate) fn send_mail(&mut self, id: ComposeId, anyway: bool) {
         self.clear(id);
         if self.mail(id).is_some() {
+            self.goes(id, Going::Sent);
             self.send(WritingCommand::Send {
                 compose: id,
                 anyway,
@@ -1505,6 +1585,7 @@ impl Desk {
     pub(crate) fn discard(&mut self, id: ComposeId) {
         self.clear(id);
         if self.mail(id).is_some() {
+            self.goes(id, Going::Discarded);
             self.send(WritingCommand::Discard { compose: id });
         }
     }
@@ -1512,6 +1593,7 @@ impl Desk {
     pub(crate) fn close(&mut self, id: ComposeId, lose: bool) {
         self.clear(id);
         if self.mail(id).is_some() {
+            self.goes(id, Going::Closed);
             self.send(WritingCommand::Close { compose: id, lose });
         }
     }
@@ -1597,8 +1679,12 @@ impl Desk {
                 provider(account.kind)
             )
         };
-        let saved: Saved = words::saved(&mail.save, calendar);
+        let saved: Saved = match mail.going {
+            Some(going) if !mail.is_held() => words::waits(&mail.copying, going == Going::Sent),
+            _ => words::saved(&mail.save, calendar),
+        };
         let mut face = Face {
+            held: mail.is_held(),
             save_state: saved.state,
             save_text: saved.text,
             save_short: saved.short,

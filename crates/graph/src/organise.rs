@@ -175,7 +175,7 @@ impl<T: AccessTokens> GraphClient<T> {
         folder: &FolderId,
         name: &str,
     ) -> Result<FolderRecord, GraphError> {
-        let call = Call::patch(self.me(["mailFolders", folder.as_str()]))
+        let call = Call::patch(self.me(["mailFolders", folder.as_str()]), Repeat::Harmless)
             .json(&json!({ "displayName": folder_name(name)? }));
         self.folder_answer(&call).await
     }
@@ -297,8 +297,11 @@ impl<T: AccessTokens> GraphClient<T> {
         id: &CategoryId,
         color: CategoryColor,
     ) -> Result<Category, GraphError> {
-        let call = Call::patch(self.me(["outlook", "masterCategories", id.as_str()]))
-            .json(&json!({ "color": color.graph_name() }));
+        let call = Call::patch(
+            self.me(["outlook", "masterCategories", id.as_str()]),
+            Repeat::Harmless,
+        )
+        .json(&json!({ "color": color.graph_name() }));
         self.category_answer(&call).await
     }
 

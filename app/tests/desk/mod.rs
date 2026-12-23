@@ -35,6 +35,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -59,6 +60,8 @@ use zbus::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Variant};
 
 #[path = "../../../crates/sync/tests/common/fake.rs"]
 pub(crate) mod fake;
+pub(crate) mod pointer;
+mod wayland;
 
 pub(crate) const BINARY: &str = env!("CARGO_BIN_EXE_my-mail");
 /// Generous: a cold start of a debug build on a busy CI machine.
@@ -255,12 +258,13 @@ impl FakeOpenUri {
     #[zbus(name = "OpenFile")]
     fn open_file(
         &self,
-        _parent_window: String,
+        parent_window: String,
         fd: OwnedFd,
         options: HashMap<String, OwnedVariant>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> OwnedObjectPath {
+        assert_window(&parent_window);
         let mut bytes = Vec::new();
         File::from(std::os::fd::OwnedFd::from(fd))
             .read_to_end(&mut bytes)
@@ -268,6 +272,12 @@ impl FakeOpenUri {
         self.files.lock().unwrap().push(bytes);
         respond(&options, &header, connection, 0, HashMap::new())
     }
+}
+
+/// What a portal takes for the window that asks: none, or one of X11 or Wayland.
+fn assert_window(handle: &str) {
+    let known = handle.is_empty() || handle.starts_with("x11:") || handle.starts_with("wayland:");
+    assert!(known, "no window of a portal: {handle:?}");
 }
 
 /// Answers a portal request, with `response` and `results`; its path.
@@ -331,24 +341,28 @@ impl FakeChooser {
 impl FakeChooser {
     fn save_file(
         &self,
-        _parent_window: String,
-        _title: String,
+        parent_window: String,
+        title: String,
         options: HashMap<String, OwnedVariant>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> OwnedObjectPath {
+        assert_window(&parent_window);
+        assert_ne!(title, "");
         assert!(options.contains_key("current_name"));
         self.choose(&options, &header, connection)
     }
 
     fn open_file(
         &self,
-        _parent_window: String,
-        _title: String,
+        parent_window: String,
+        title: String,
         options: HashMap<String, OwnedVariant>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> OwnedObjectPath {
+        assert_window(&parent_window);
+        assert_ne!(title, "");
         // A folder to save in, or files to attach.
         assert!(options.contains_key("directory") || options.contains_key("multiple"));
         self.choose(&options, &header, connection)
@@ -462,12 +476,21 @@ pub(crate) async fn platform(
 /// The X server a test types on.
 pub(crate) struct Display {
     server: Child,
+    /// The X server's, or that of the compositor's socket.
     name: String,
+    is_wayland: bool,
 }
+
+/// The compositor's socket in the desk's runtime folder.
+const WAYLAND_SOCKET: &str = "my-mail-accounts-test";
 
 impl Display {
     /// `Xvfb`, else `KWin`'s virtual output with `Xwayland`; `None` when neither runs here.
+    /// With `MY_MAIL_DESK=wayland` there is no X server: the app is a client of `KWin` itself.
     pub(crate) fn start(folder: &Path, bus: &str) -> Option<Self> {
+        if std::env::var_os("MY_MAIL_DESK").is_some_and(|desk| desk == "wayland") {
+            return Some(Self::wayland(folder, bus));
+        }
         Self::xvfb().or_else(|| Self::kwin(folder, bus))
     }
 
@@ -502,6 +525,7 @@ impl Display {
         Some(Self {
             server,
             name: format!(":{number}"),
+            is_wayland: false,
         })
     }
 
@@ -517,23 +541,9 @@ impl Display {
         )
         .unwrap();
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let server = guarded("kwin_wayland")
-            .args(["--virtual", "--no-lockscreen"])
-            .args(["--width", "1280", "--height", "800"])
-            .args(["--socket", "my-mail-accounts-test"])
+        let server = Self::compositor(folder, bus)
             .arg("--exit-with-session")
             .arg(format!("{} {}", session.display(), said.display()))
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .env("XDG_RUNTIME_DIR", folder.join("run"))
-            .env("HOME", folder.join("home"))
-            .env("XDG_CONFIG_HOME", folder.join("config"))
-            .env("XDG_DATA_HOME", folder.join("data"))
-            .env("XDG_CACHE_HOME", folder.join("cache"))
-            .env("XDG_STATE_HOME", folder.join("state"))
-            .env("DBUS_SESSION_BUS_ADDRESS", bus)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .spawn()
             .ok()?;
         let mut server = server;
@@ -552,7 +562,60 @@ impl Display {
         Some(Self {
             server,
             name: format!(":{number}"),
+            is_wayland: false,
         })
+    }
+}
+
+impl Display {
+    /// `KWin` with a virtual output, on the desk's bus and in its folders.
+    fn compositor(folder: &Path, bus: &str) -> Command {
+        let mut compositor = guarded("kwin_wayland");
+        compositor
+            .args(["--virtual", "--no-lockscreen"])
+            .args(["--width", "1280", "--height", "800"])
+            .args(["--socket", WAYLAND_SOCKET])
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_RUNTIME_DIR", folder.join("run"))
+            .env("HOME", folder.join("home"))
+            .env("XDG_CONFIG_HOME", folder.join("config"))
+            .env("XDG_DATA_HOME", folder.join("data"))
+            .env("XDG_CACHE_HOME", folder.join("cache"))
+            .env("XDG_STATE_HOME", folder.join("state"))
+            .env("DBUS_SESSION_BUS_ADDRESS", bus)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        compositor
+    }
+
+    /// `KWin` alone, which takes the test's keys ([`wayland::Keyboard`]).
+    fn wayland(folder: &Path, bus: &str) -> Self {
+        // The computer's own layout may put the letters elsewhere.
+        std::fs::write(
+            folder.join("config").join("kxkbrc"),
+            "[Layout]\nLayoutList=us\nUse=true\n",
+        )
+        .unwrap();
+        let mut server = Self::compositor(folder, bus)
+            .env("XKB_DEFAULT_LAYOUT", "us")
+            .env("KWIN_WAYLAND_NO_PERMISSION_CHECKS", "1")
+            .spawn()
+            .unwrap();
+        let socket = folder.join("run").join(WAYLAND_SOCKET);
+        let deadline = Instant::now() + PATIENCE;
+        while !socket.exists() {
+            assert!(
+                matches!(server.try_wait(), Ok(None)) && Instant::now() < deadline,
+                "KWin did not start"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self {
+            server,
+            name: WAYLAND_SOCKET.to_owned(),
+            is_wayland: true,
+        }
     }
 }
 
@@ -585,7 +648,35 @@ pub(crate) struct Desk {
     pub(crate) person: Arc<AtomicUsize>,
     pub(crate) portal: zbus::Connection,
     pub(crate) display: Option<Display>,
+    /// The server for remote pictures ([`my_mail::TEST_PICTURES_VAR`]); without one none can be had.
+    pub(crate) pictures: Option<String>,
+    /// The app reports its controls on the desk's bus ([`pointer::Eyes`]).
+    pub(crate) is_read_aloud: bool,
     _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+/// The desk's own bus, and its address.
+fn start_bus(folder: &Path) -> (Child, String) {
+    let config = folder.join("bus.conf");
+    std::fs::write(
+        &config,
+        BUS_CONFIG.replace("DIR", &folder.join("bus").display().to_string()),
+    )
+    .unwrap();
+    let mut bus = guarded("dbus-daemon")
+        .arg(format!("--config-file={}", config.display()))
+        .args(["--nofork", "--nopidfile", "--print-address=1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("dbus-daemon runs (package dbus-daemon)");
+    let mut line = String::new();
+    BufReader::new(bus.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let address = line.trim().to_owned();
+    assert!(address.starts_with("unix:"), "the bus printed {address:?}");
+    (bus, address)
 }
 
 impl Desk {
@@ -600,25 +691,7 @@ impl Desk {
         }
         std::fs::set_permissions(folder.join("run"), std::fs::Permissions::from_mode(0o700))
             .unwrap();
-        let config = folder.join("bus.conf");
-        std::fs::write(
-            &config,
-            BUS_CONFIG.replace("DIR", &folder.join("bus").display().to_string()),
-        )
-        .unwrap();
-        let mut bus = guarded("dbus-daemon")
-            .arg(format!("--config-file={}", config.display()))
-            .args(["--nofork", "--nopidfile", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("dbus-daemon runs (package dbus-daemon)");
-        let mut line = String::new();
-        BufReader::new(bus.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address = line.trim().to_owned();
-        assert!(address.starts_with("unix:"), "the bus printed {address:?}");
+        let (mut bus, address) = start_bus(&folder);
         let Some(display) = Display::start(&folder, &address) else {
             stop(&mut bus);
             let _ = std::fs::remove_dir_all(&folder);
@@ -695,6 +768,8 @@ impl Desk {
             person,
             portal,
             display: Some(display),
+            pictures: None,
+            is_read_aloud: false,
             _turn: turn,
         };
         desk.start_keyring();
@@ -752,6 +827,37 @@ impl Desk {
                 .await
                 .unwrap()
         })
+    }
+
+    /// Keeps the app from writing to its database until what this gives is dropped, as a full disk does: it
+    /// holds the lock of whoever writes (byte 120 of the file `-shm`, "WAL-mode File Format" of `SQLite`).
+    #[allow(unsafe_code)]
+    pub(crate) fn lock_the_store(&self) -> File {
+        let mut folders = vec![self.folder.join("data"), self.folder.join("state")];
+        let mut found = None;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.to_string_lossy().ends_with("-shm") {
+                    found = Some(path);
+                }
+            }
+        }
+        let path = found.expect("the database is open");
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        let lock = libc::flock {
+            l_type: i16::try_from(libc::F_WRLCK).unwrap(),
+            l_whence: i16::try_from(libc::SEEK_SET).unwrap(),
+            l_start: 120,
+            l_len: 1,
+            l_pid: 0,
+        };
+        // SAFETY: the file is open and the lock outlives the call.
+        let taken = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLKW, &raw const lock) };
+        assert_eq!(taken, 0, "{}", std::io::Error::last_os_error());
+        file
     }
 
     /// The refresh token the keyring holds for `person`, if any.
@@ -851,7 +957,17 @@ impl Desk {
 
     /// Waits until `check` holds.
     pub(crate) fn wait_until(&self, what: &str, check: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + PATIENCE;
+        self.wait_up_to(PATIENCE, what, check);
+    }
+
+    /// The same for what takes its time.
+    pub(crate) fn wait_up_to(
+        &self,
+        patience: Duration,
+        what: &str,
+        mut check: impl FnMut(&Self) -> bool,
+    ) {
+        let deadline = Instant::now() + patience;
         while !check(self) {
             assert!(Instant::now() < deadline, "waited in vain: {what}");
             std::thread::sleep(Duration::from_millis(50));
@@ -908,11 +1024,30 @@ impl Desk {
             .env("XDG_STATE_HOME", self.folder.join("state"))
             .env("XDG_RUNTIME_DIR", self.folder.join("run"))
             .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
-            .env("DISPLAY", &display.name)
-            .env("QT_QPA_PLATFORM", "xcb")
             .env("QT_FORCE_STDERR_LOGGING", "1")
             .env("MY_MAIL_DEBUG", "1")
             .env(my_mail::TEST_PLATFORM_VAR, self.graph.server().uri());
+        if display.is_wayland {
+            command
+                .env("WAYLAND_DISPLAY", &display.name)
+                .env("QT_QPA_PLATFORM", "wayland");
+        } else {
+            command
+                .env("DISPLAY", &display.name)
+                .env("QT_QPA_PLATFORM", "xcb");
+        }
+        if let Some(server) = &self.pictures {
+            command.env(my_mail::TEST_PICTURES_VAR, server);
+        }
+        if self.is_read_aloud {
+            command
+                .env("AT_SPI_BUS_ADDRESS", &self.address)
+                .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1");
+        }
+        // For whoever watches a run: `MY_MAIL_THEME=dark cargo test …`.
+        if let Some(theme) = std::env::var_os("MY_MAIL_THEME") {
+            command.env("MY_MAIL_THEME", theme);
+        }
         command.stdout(Stdio::null());
         command
     }
@@ -941,7 +1076,19 @@ impl Desk {
             expected_warnings: Vec::new(),
         };
         app.expect("window created");
-        app.keys = Some(Keys::connect(&app.display, app.child.id()));
+        app.keys = Some(if self.display.as_ref().unwrap().is_wayland {
+            let socket = self.folder.join("run").join(&app.display);
+            let keyboard = wayland::Keyboard::connect(&socket);
+            // The compositor gives the window the keyboard in its own time.
+            self.wait_until("the window has the keyboard", |desk| {
+                let log = std::fs::read_to_string(desk.folder.join("app.log")).unwrap_or_default();
+                let now = log.rsplit("window created").next();
+                now.is_some_and(|now| now.contains("main window active active=true"))
+            });
+            Keys::Wayland(keyboard.into())
+        } else {
+            Keys::X11(Box::new(XKeys::connect(&app.display, app.child.id())))
+        });
         app
     }
 }
@@ -961,8 +1108,63 @@ impl Drop for Desk {
     }
 }
 
-/// The keyboard: XTEST on the app's window.
-pub(crate) struct Keys {
+/// The keyboard.
+pub(crate) enum Keys {
+    X11(Box<XKeys>),
+    /// `KWin` gives the keyboard to the window that opened last, and back when it closes.
+    Wayland(std::cell::RefCell<wayland::Keyboard>),
+}
+
+impl Keys {
+    /// Types in the app's window that opened after those typed in so far.
+    pub(crate) fn go_to_new_window(&mut self) {
+        match self {
+            Self::X11(keys) => keys.go_to_new_window(),
+            Self::Wayland(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+
+    /// Types in the window before it again: that one was closed, or, on X11, stays behind.
+    pub(crate) fn go_back(&mut self) {
+        match self {
+            Self::X11(keys) => keys.go_back(),
+            Self::Wayland(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+
+    /// Types in another window that is open, by its place among them: this one takes that place.
+    pub(crate) fn switch_to(&mut self, place: usize) {
+        let Self::X11(keys) = self else {
+            panic!("this test needs X11");
+        };
+        std::mem::swap(&mut keys.window, &mut keys.before[place]);
+        keys.activate();
+    }
+
+    /// Asks the window to close, as its frame or the desktop does.
+    pub(crate) fn close_window(&self) {
+        self.x11().close_window();
+    }
+
+    /// What only an X server lets a test do.
+    pub(crate) fn x11(&self) -> &XKeys {
+        match self {
+            Self::X11(keys) => keys,
+            Self::Wayland(_) => panic!("this test needs X11"),
+        }
+    }
+
+    /// Presses `keys` together (modifiers first) and releases them in reverse.
+    pub(crate) fn chord(&self, keys: &[u32]) {
+        match self {
+            Self::X11(own) => own.chord(keys),
+            Self::Wayland(keyboard) => keyboard.borrow_mut().chord(keys),
+        }
+    }
+}
+
+/// XTEST on the app's window.
+pub(crate) struct XKeys {
     connection: RustConnection,
     window: xproto::Window,
     /// The app's other windows, those typed in last at the end.
@@ -993,7 +1195,7 @@ pub(crate) mod keysym {
     pub(crate) const Z: u32 = 0x007a;
 }
 
-impl Keys {
+impl XKeys {
     /// Connects to `display` (both servers here accept their own user without a cookie).
     pub(crate) fn connect(display: &str, pid: u32) -> Self {
         let (connection, screen) = RustConnection::connect(Some(display)).unwrap();
@@ -1041,6 +1243,31 @@ impl Keys {
             .set_input_focus(xproto::InputFocus::PARENT, self.window, x11rb::CURRENT_TIME)
             .unwrap();
         self.connection.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    /// Moves the pointer to this place of the screen and presses its first button `times` times.
+    pub(crate) fn click(&self, (x, y): (i32, i32), times: u32) {
+        let place = |place: i32| i16::try_from(place).unwrap();
+        let send = |kind, button| {
+            self.connection
+                .xtest_fake_input(
+                    kind,
+                    button,
+                    x11rb::CURRENT_TIME,
+                    self.app.0,
+                    place(x),
+                    place(y),
+                    0,
+                )
+                .unwrap();
+        };
+        send(xproto::MOTION_NOTIFY_EVENT, 0);
+        for _ in 0..times {
+            send(xproto::BUTTON_PRESS_EVENT, 1);
+            send(xproto::BUTTON_RELEASE_EVENT, 1);
+        }
+        self.connection.get_input_focus().unwrap().reply().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
     }
 
     /// Asks the window to close, as its frame or the desktop does.
@@ -1190,6 +1417,26 @@ impl App {
 
     pub(crate) fn expect(&mut self, needle: &str) -> String {
         self.expect_all(&[needle])
+    }
+
+    /// Waits until the last line with `about` also has `state`: for what is so already, or comes to be,
+    /// when another wait may have passed the line that said it.
+    pub(crate) fn expect_state(&mut self, about: &str, state: &str) {
+        let is = |lines: &[String]| {
+            let last = lines.iter().rfind(|line| line.contains(about));
+            last.is_some_and(|line| line.contains(state))
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !is(&self.seen) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
+                    "{about:?} never came to be {state:?}; the app's log:\n{}",
+                    self.seen.join("\n")
+                ),
+            }
+        }
     }
 
     /// Waits until each of `needles` was logged, in any order, after the lines already matched:

@@ -11,6 +11,7 @@ use super::writing_desk::{Offered, Told};
 
 /// The `Toasts` properties.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // The QML properties.
 pub(crate) struct ToastView {
     pub(crate) message: String,
     pub(crate) action_text: String,

@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::query::{Filter, Query, Term, Text};
-use crate::tokens::each_token;
+use crate::tokens::{each_token, each_token_within};
 
 /// Words in a row to look for.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -59,7 +59,7 @@ impl Needle {
 
     /// Whether it is somewhere in `text`.
     pub(crate) fn is_in(&self, text: &str) -> bool {
-        let tokens = tokens_of(text);
+        let tokens = tokens_of(text, usize::MAX);
         (0..tokens.len()).any(|at| self.matches(&tokens, at))
     }
 
@@ -74,9 +74,9 @@ impl Needle {
     }
 }
 
-fn tokens_of(text: &str) -> Vec<(String, Range<usize>)> {
+fn tokens_of(text: &str, work: usize) -> Vec<(String, Range<usize>)> {
     let mut tokens = Vec::new();
-    each_token(text, |token| {
+    each_token_within(text, work, |token| {
         tokens.push((token.folded.to_owned(), token.range()));
     });
     tokens
@@ -168,6 +168,13 @@ impl Highlighter {
     /// overlap are one.
     #[must_use]
     pub fn matches(&self, field: Field, text: &str) -> Vec<Range<usize>> {
+        self.matches_within(field, text, usize::MAX)
+    }
+
+    /// [`matches`](Self::matches) in the beginning of `text`, as far as `work` steps go: one for an ASCII
+    /// character, three or more for others. For a thread that must not wait on what somebody sent.
+    #[must_use]
+    pub fn matches_within(&self, field: Field, text: &str, work: usize) -> Vec<Range<usize>> {
         let needles: Vec<&Needle> = self
             .fields
             .iter()
@@ -178,7 +185,7 @@ impl Highlighter {
         if needles.is_empty() {
             return Vec::new();
         }
-        let tokens = tokens_of(text);
+        let tokens = tokens_of(text, work);
         let mut found: Vec<Range<usize>> = Vec::new();
         for at in 0..tokens.len() {
             let longest = needles
@@ -322,6 +329,22 @@ mod tests {
             out.insert(found.start, '[');
         }
         out
+    }
+
+    #[test]
+    fn a_text_is_read_as_far_as_the_work_goes() {
+        let found = |text: &str, work| {
+            highlighter("budget")
+                .matches_within(Field::Body, text, work)
+                .len()
+        };
+        assert_eq!(found("budget x budget", 15), 2);
+        assert_eq!(found("budget x budget", 9), 1);
+        assert_eq!(found("budget x budget", 0), 0);
+        // One such character is some twenty steps.
+        assert_eq!(found("\u{fdfa}\u{fdfa} budget", 60), 1);
+        assert_eq!(found("\u{fdfa}\u{fdfa} budget", 30), 0);
+        assert_eq!(found("\u{e4}\u{e4} budget", 30), 1);
     }
 
     #[test]

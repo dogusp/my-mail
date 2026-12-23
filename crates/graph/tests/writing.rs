@@ -21,7 +21,7 @@ use serde_json::{Value, json as value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Notify;
 use url::Url;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const DRAFT: &str = "/v1.0/me/messages/AAkALgAAFAKE-draft=";
@@ -221,14 +221,6 @@ async fn answers_and_forwards_come_with_the_quoted_original() {
 #[tokio::test]
 async fn a_draft_is_updated_and_thrown_away() {
     let server = MockServer::start().await;
-    // A change is repeated: it sets the same again.
-    Mock::given(method("PATCH"))
-        .and(path(DRAFT))
-        .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(1)
-        .expect(1)
-        .mount(&server)
-        .await;
     Mock::given(method("PATCH"))
         .and(path(DRAFT))
         .respond_with(ResponseTemplate::new(204))
@@ -245,9 +237,9 @@ async fn a_draft_is_updated_and_thrown_away() {
     graph.update_draft(&draft_id(), &written()).await.unwrap();
     graph.discard_draft(&draft_id()).await.unwrap();
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(body(&requests[1])["body"]["contentType"], "html");
+    assert_eq!(body(&requests[0])["body"]["contentType"], "html");
     assert_eq!(
-        body(&requests[2]),
+        body(&requests[1]),
         value!({"destinationId": "deleteditems"})
     );
 }
@@ -314,6 +306,22 @@ async fn a_send_or_move_that_was_turned_away_is_not_repeated() {
             // The next one has another token.
             assert_eq!(tokens.rejected().len(), usize::from(answer == 401));
         }
+    }
+}
+
+/// During the wait another device may have written on it: whoever repeats it compares it first.
+#[tokio::test]
+async fn writing_a_draft_is_not_repeated() {
+    for answer in [429, 509, 401, 408, 500, 502, 503, 504] {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path(DRAFT))
+            .respond_with(ResponseTemplate::new(answer).insert_header("Retry-After", "0"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let written = client(&server).update_draft(&draft_id(), &written()).await;
+        assert!(written.is_err(), "{answer}");
     }
 }
 
@@ -437,6 +445,29 @@ async fn a_send_in_doubt_is_settled_by_looking() {
 
 // Attachments.
 
+/// The message is a draft whenever that is asked.
+async fn is_a_draft(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(DRAFT))
+        .and(query_param("$select", "isDraft"))
+        .respond_with(json(200, r#"{"isDraft":true}"#.into()))
+        .mount(server)
+        .await;
+}
+
+async fn drafts() -> MockServer {
+    let server = MockServer::start().await;
+    is_a_draft(&server).await;
+    server
+}
+
+/// The requests that do something.
+async fn done(server: &MockServer) -> Vec<Request> {
+    let mut requests = server.received_requests().await.unwrap();
+    requests.retain(|request| request.method.as_str() != "GET");
+    requests
+}
+
 fn upload(size: usize) -> (AttachmentUpload, Cursor<Vec<u8>>) {
     let content: Vec<u8> = (0..size)
         .map(|index| u8::try_from(index % 251).unwrap())
@@ -455,7 +486,7 @@ fn upload(size: usize) -> (AttachmentUpload, Cursor<Vec<u8>>) {
 
 #[tokio::test]
 async fn a_small_file_goes_in_one_request() {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     Mock::given(method("POST"))
         .and(path(format!("{DRAFT}/attachments")))
         .respond_with(json(201, r#"{"id":"AAkAFAKE-attachment="}"#.into()))
@@ -482,7 +513,7 @@ async fn a_small_file_goes_in_one_request() {
     assert_eq!(id.unwrap().as_str(), "AAkAFAKE-attachment=");
     assert_eq!(told, [3]);
     assert_eq!(
-        body(&server.received_requests().await.unwrap()[0]),
+        body(&done(&server).await[0]),
         value!({
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": "logo.png",
@@ -496,7 +527,7 @@ async fn a_small_file_goes_in_one_request() {
 
 #[tokio::test]
 async fn a_small_file_whose_answer_is_lost_is_not_attached_twice() {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(502))
         .expect(1)
@@ -521,7 +552,7 @@ struct Uploads {
 
 impl Uploads {
     async fn start(sessions: u64) -> Self {
-        let server = MockServer::start().await;
+        let server = drafts().await;
         let session = fixture("upload-session.json", &server).replace(
             "{{upload}}",
             &format!("{}{SESSION}?authtoken=SECRET", server.uri()),
@@ -618,7 +649,7 @@ async fn a_large_file_goes_up_in_ranges_without_the_token() {
     );
     assert_eq!(told, [2_097_152, 4_194_304, 5_242_880]);
     assert_eq!(*uploads.kept.lock().unwrap(), *source.get_ref());
-    let requests = uploads.server.received_requests().await.unwrap();
+    let requests = done(&uploads.server).await;
     assert_eq!(
         body(&requests[0]),
         value!({"AttachmentItem": {
@@ -756,7 +787,7 @@ async fn an_upload_that_does_not_get_on_ends() {
 
 #[tokio::test]
 async fn a_file_over_the_mailboxs_limit_is_said() {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     Mock::given(method("POST"))
         .respond_with(json(
             400,
@@ -775,7 +806,7 @@ async fn a_file_over_the_mailboxs_limit_is_said() {
 
 #[tokio::test]
 async fn a_file_between_the_two_megabytes_goes_the_way_graph_takes_it() {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     Mock::given(method("POST"))
         .and(path(format!("{DRAFT}/attachments/createUploadSession")))
         .respond_with(json(
@@ -805,7 +836,7 @@ async fn an_upload_address_that_is_not_safe_is_not_used() {
         "https://user:pw@outlook.example/x",
         "not an address",
     ] {
-        let server = MockServer::start().await;
+        let server = drafts().await;
         Mock::given(method("POST"))
             .respond_with(json(
                 201,
@@ -855,7 +886,7 @@ async fn a_cancelled_upload_deletes_its_session() {
 
 #[tokio::test]
 async fn cancelling_at_the_last_moment_removes_the_attachment() {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     let arrived = Arc::new(Notify::new());
     let seen = Arc::clone(&arrived);
     Mock::given(method("POST"))
@@ -882,7 +913,7 @@ async fn cancelling_at_the_last_moment_removes_the_attachment() {
 
 #[tokio::test]
 async fn a_file_that_shrank_is_not_attached() {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     let (mut upload, _) = upload(100);
     let error = client(&server)
         .attach(
@@ -900,7 +931,7 @@ async fn a_file_that_shrank_is_not_attached() {
 /// A small file whose `POST` is answered late, so that `cancel` ends while it is on its way, and a
 /// clean-up that is answered with `clean_up`.
 async fn cancelled_too_late(clean_up: u16) -> (MockServer, Arc<Notify>) {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     let arrived = Arc::new(Notify::new());
     let seen = Arc::clone(&arrived);
     Mock::given(method("POST"))
@@ -945,6 +976,7 @@ async fn a_failed_clean_up_never_attaches_a_second_copy() {
     assert_eq!(upload.leftover().unwrap().as_str(), "a-1");
     // Then it does, and the file is sent once more.
     server.reset().await;
+    is_a_draft(&server).await;
     Mock::given(method("DELETE"))
         .and(path(format!("{DRAFT}/attachments/a-1")))
         .respond_with(ResponseTemplate::new(204))
@@ -1011,7 +1043,7 @@ async fn a_large_file_with_a_failed_clean_up_opens_no_second_session() {
 
 #[tokio::test]
 async fn an_attachment_in_doubt_is_not_sent_again_unchecked() {
-    let server = MockServer::start().await;
+    let server = drafts().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(502))
         .mount(&server)
@@ -1036,6 +1068,7 @@ async fn an_attachment_in_doubt_is_not_sent_again_unchecked() {
     // Looked: it is not there.
     upload.is_not_attached();
     server.reset().await;
+    is_a_draft(&server).await;
     Mock::given(method("POST"))
         .respond_with(json(201, r#"{"id":"a-1"}"#.into()))
         .expect(1)
@@ -1067,7 +1100,7 @@ async fn an_attach_that_was_dropped_is_in_doubt() {
 #[tokio::test]
 async fn cancelled_before_the_start_sends_nothing() {
     for size in [100, FIVE_MB] {
-        let server = MockServer::start().await;
+        let server = drafts().await;
         let (mut upload, mut source) = upload(size);
         let error = client(&server)
             .attach(&mut upload, &mut source, |_| {}, async {})
@@ -1076,4 +1109,86 @@ async fn cancelled_before_the_start_sends_nothing() {
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
     }
+}
+
+/// The answers to "is it still a draft?", one after the other; the last one again and again.
+async fn becomes(server: &MockServer, answers: &'static [bool]) {
+    let asked = Mutex::new(0);
+    Mock::given(method("GET"))
+        .and(path(DRAFT))
+        .respond_with(move |_: &Request| {
+            let mut asked = asked.lock().unwrap();
+            let is_draft = answers[(*asked).min(answers.len() - 1)];
+            *asked += 1;
+            json(200, value!({ "isDraft": is_draft }).to_string())
+        })
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// The message was sent from another device: Sent Items goes on saying what was sent.
+#[tokio::test]
+async fn no_file_is_added_to_or_taken_from_a_message_that_was_sent() {
+    let server = MockServer::start().await;
+    becomes(&server, &[false]).await;
+    let graph = client(&server);
+    for size in [10, FIVE_MB] {
+        let (mut file, mut source) = upload(size);
+        let error = graph
+            .attach(&mut file, &mut source, |_| {}, pending())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, GraphError::NotADraft), "{error:?}");
+    }
+    let error = graph
+        .remove_attachment(&draft_id(), &AttachmentId::from_stored("a-1").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GraphError::NotADraft), "{error:?}");
+    assert!(done(&server).await.is_empty());
+}
+
+/// A large file takes minutes, and its last range makes the attachment.
+#[tokio::test]
+async fn a_message_sent_during_an_upload_does_not_get_the_file() {
+    // Turned away once, the last range is looked at again, too.
+    for turned_away in [false, true] {
+        let uploads = Uploads::start(1).await;
+        let next = |at: &str| {
+            let next = value!({ "nextExpectedRanges": [at] });
+            (json(200, next.to_string()), true)
+        };
+        if turned_away {
+            becomes(&uploads.server, &[true, true, false]).await;
+            let busy = ResponseTemplate::new(429).insert_header("Retry-After", "0");
+            uploads.answer_first([next("2097152"), next("4194304"), (busy, false)]);
+        } else {
+            becomes(&uploads.server, &[true, false]).await;
+        }
+        let (mut large, mut source) = upload(FIVE_MB);
+        let error = client(&uploads.server)
+            .attach(&mut large, &mut source, |_| {}, pending())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, GraphError::NotADraft), "{error:?}");
+        assert!(uploads.kept.lock().unwrap().len() < FIVE_MB);
+    }
+}
+
+/// Turned away, a file is not sent again by itself: the message may be out by then.
+#[tokio::test]
+async fn a_small_file_that_was_turned_away_is_looked_at_again_first() {
+    let server = drafts().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (mut upload, mut source) = upload(10);
+    let error = client(&server)
+        .attach(&mut upload, &mut source, |_| {}, pending())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GraphError::Throttled { .. }), "{error:?}");
 }

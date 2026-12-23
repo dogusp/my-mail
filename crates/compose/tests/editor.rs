@@ -9,13 +9,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use my_mail_compose::{
-    Body, Fragment, MAX_EDITOR_BYTES, MAX_KEPT_BYTES, PictureSource, Quote, SavedBody, TextTooLong,
+    Body, Fragment, MAX_EDITOR_BYTES, MAX_EDITOR_TAGS, MAX_KEPT_BYTES, PictureSource, Quote,
+    SavedBody, TextTooLong,
 };
 use my_mail_sanitize::{Policy, sanitize};
 use proptest::prelude::*;
 
 /// The signature of a PNG file as a picture inside the HTML.
-const DATA: &str = "data:image/png;base64,iVBORw0KGgo=";
+const DATA: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAAC";
 
 fn corpus(kind: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -133,19 +134,32 @@ fn a_text_that_is_too_long_is_refused_whole() {
     assert_eq!(Fragment::from_editor(&html, picture), Err(TextTooLong));
 }
 
+/// Each element costs far more memory than its bytes.
+#[test]
+fn a_text_of_too_many_tags_is_refused_whole() {
+    let most = "<br />".repeat(MAX_EDITOR_TAGS);
+    assert!(Fragment::from_editor(&most, picture).is_ok());
+    let more = format!("{most}<br />");
+    assert_eq!(Fragment::from_editor(&more, picture), Err(TextTooLong));
+    let kept = Fragment::from_editor_to_keep(&more, picture);
+    assert_eq!(kept, Err(TextTooLong));
+}
+
 /// Whatever fills it: the limits for what comes from outside are not for what was written here.
 #[test]
 fn what_is_kept_comes_back_whole_however_many_lines_it_has() {
     let texts = [
-        "<p>a</p>".repeat(1_100_000),
-        format!("<p>{}end</p>", "a<br />".repeat(1_100_000)),
-        "<pre>a</pre>".repeat(210_000),
+        format!("<p>{}end</p>", "a<br />".repeat(600_000)),
+        "<pre>a</pre>".repeat(200_100),
     ];
+    let quoted = format!("<p>{}the quote</p>", "q<br />".repeat(420_000));
+    let quoted = Fragment::from_editor(&quoted, picture).unwrap().fragment;
     for html in texts {
         let kept = Fragment::from_editor_to_keep(&html, picture)
             .unwrap()
             .fragment;
-        let quote = Quote::edited(&Fragment::from_text("the quote"));
+        // With the quote it has more elements than are read of a message from outside.
+        let quote = Quote::edited(&quoted);
         let body = Body::new(&kept, None, Some(&quote));
         let read = SavedBody::read_own(&body.html);
         assert!(!read.written.is_cut);
@@ -153,7 +167,7 @@ fn what_is_kept_comes_back_whole_however_many_lines_it_has() {
         assert_eq!(read.quote.as_ref(), Some(&quote));
         // Neither does showing it in the editor, or giving its pictures a width, lose a line.
         let again = kept.with_picture_widths(|_| None);
-        assert!(again == kept);
+        assert!(again == kept, "with widths");
     }
 }
 

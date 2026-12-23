@@ -4,21 +4,26 @@ A native mail client **for Linux**, written in **Rust** with a **Qt Quick** inte
 same way on every distribution and every desktop, and it is free and open source for good. For
 people who want their Microsoft 365 mail without Outlook.
 
-> **Status: early development, not released.** my-mail opens and signs in to Microsoft 365 and
-> Outlook.com accounts; it cannot read mail yet. The plan is in
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: in development, not released.** Nearly everything planned for the first version is built. It is
+> tested against stand-ins for Microsoft's servers, and has not run against real Microsoft accounts yet. Do not use
+> it for your daily mail. What is left is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-## What it will be
+## What it does
 
-- **Microsoft 365 and Outlook.com first**, through Microsoft Graph: folders, a fast message list,
-  a reading pane, writing in rich text, attachments, search, flags, categories, offline mail.
-- **Then every other account:** Gmail and Google Workspace, Yahoo, iCloud, Fastmail and any IMAP/SMTP
-  or JMAP server; calendar and contacts after mail.
-- **Linux only, done properly.** No Windows or macOS version, ever: every hour goes into Linux.
-  It draws its own interface, so GNOME, KDE Plasma, Xfce or a bare Wayland compositor show the
-  same window; Wayland first, X11 too.
+- **Microsoft 365 and Outlook.com**, through Microsoft Graph: folders, conversations, Focused and Other,
+  reading, writing with formatting and attachments, search, flags, categories, snooze, automatic replies,
+  several accounts, and mail that stays readable offline.
+- **A day at a glance:** today's agenda and the next 7 days (read only), the next meeting, notifications.
+- **Undo** for what you do to your mail, sending included; only permanent deletion cannot be taken back. A
+  command palette has every command.
+- **Linux only, done properly.** No Windows or macOS version, ever: every hour goes into Linux. It draws
+  its own interface, so GNOME, KDE Plasma, Xfce or a bare Wayland compositor show the same window;
+  Wayland first, X11 too.
 - **Safe with what strangers send.** Mail content is untrusted: HTML is sanitised, scripts never run,
   remote pictures load only when you ask.
+
+The [user guide](docs/GUIDE.md) explains all of it. **Later:** the full calendar and contacts, then Gmail, IMAP
+and JMAP accounts.
 
 ## Principles
 
@@ -32,7 +37,25 @@ people who want their Microsoft 365 mail without Outlook.
 
 Rust (core: accounts, sync, storage, search) · Qt 6 Qt Quick (interface, drawn by our own controls) ·
 `cxx-qt` (the bridge) · SQLite (local cache and FTS5 full-text search) · Qt WebEngine (showing
-HTML mail, sandboxed). Package: a Flatpak, on Flathub.
+HTML mail, sandboxed). The package will be a Flatpak on Flathub.
+
+How it is made is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), how it looks and behaves in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Building it
+
+You need Rust (from [rustup](https://rustup.rs)), Qt 6.12 or newer with Qt WebEngine, and a C++ compiler. On
+Fedora:
+
+```bash
+sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++
+git clone https://github.com/dogusp/my-mail.git
+cd my-mail
+cargo run --release -p my-mail
+```
+
+Signing in needs a running keyring (GNOME Keyring, KWallet, or KeePassXC with Secret Service on).
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) has the rest: the tests, the Flatpak, and what they need.
 
 ## Licence
 

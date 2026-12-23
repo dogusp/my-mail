@@ -2,13 +2,19 @@
 
 use std::ops::Range;
 
-use my_mail_search::{DateOrder, Field, Highlighter, Query, Term};
+use my_mail_search::{DateOrder, Field, Highlighter, Query};
+
+/// How much of a text is searched for marks, in the steps of [`Highlighter::matches_within`]: a million
+/// ASCII characters, or half a million Cyrillic ones. It is done on the interface's thread.
+const MAX_WORK: usize = 2_000_000;
+
+/// The most places that are marked: nobody looks at more, and the page draws each of them.
+const MAX_MARKS: usize = 10_000;
 
 /// The words of a search, to be marked in an open message.
 #[derive(Clone)]
 pub struct SearchMarks {
     marks: Highlighter,
-    in_page: String,
 }
 
 impl std::fmt::Debug for SearchMarks {
@@ -23,31 +29,18 @@ impl SearchMarks {
     #[must_use]
     pub fn new(text: &str, date_order: DateOrder) -> Self {
         let query = Query::parse_with(text, date_order);
-        let words = query.items().iter().filter_map(|item| match item.term() {
-            Term::Word(text) | Term::Phrase(text) if !item.is_excluded() => {
-                Some(text.as_str().trim())
-            }
-            _ => None,
-        });
-        let in_page = words.max_by_key(|word| word.chars().count());
         Self {
-            in_page: in_page.unwrap_or_default().to_owned(),
             marks: Highlighter::new(&query),
         }
-    }
-
-    /// What to look for in a page, whose own search takes one text (`docs/ARCHITECTURE.md` §9.10): the
-    /// longest word or phrase, which says most. Empty when no words are searched for.
-    #[must_use]
-    pub fn in_page(&self) -> &str {
-        &self.in_page
     }
 
     /// The marks of a part of a message, as the interface takes them ([`utf16_marks`]); empty when
     /// nothing in it matches.
     #[must_use]
     pub fn of(&self, field: Field, text: &str) -> String {
-        utf16_marks(text, &self.marks.matches(field, text))
+        let mut places = self.marks.matches_within(field, text, MAX_WORK);
+        places.truncate(MAX_MARKS);
+        utf16_marks(text, &places)
     }
 }
 
@@ -94,18 +87,21 @@ mod tests {
         );
     }
 
+    /// A message can be a million characters that are eighteen each, or as many words that match.
     #[test]
-    fn a_page_is_searched_for_the_longest_words() {
-        for (text, expected) in [
-            ("budget for 2027", "budget"),
-            ("a \"plan b\" -forecasts", "plan b"),
-            ("from:nadia is:unread", ""),
-            ("", ""),
-        ] {
-            let marks = SearchMarks::new(text, DateOrder::DayFirst);
-            assert_eq!(marks.in_page(), expected, "{text}");
-            assert_eq!(format!("{marks:?}"), "SearchMarks");
-        }
+    fn a_long_text_is_marked_as_far_as_its_beginning() {
+        let marks = SearchMarks::new("budget a", DateOrder::DayFirst);
+        let of = |text: String| marks.of(Field::Body, &text);
+        assert_eq!(of("\u{fdfa}".repeat(1_000_000) + " budget"), "");
+        assert_eq!(of("x".repeat(999_000) + " budget"), "999001+6");
+        assert_eq!(of("\u{434}".repeat(500_000) + " budget"), "500001+6");
+        assert_eq!(of("a ".repeat(500_000)).split(' ').count(), MAX_MARKS);
+    }
+
+    #[test]
+    fn the_words_are_not_logged() {
+        let marks = SearchMarks::new("budget", DateOrder::DayFirst);
+        assert_eq!(format!("{marks:?}"), "SearchMarks");
     }
 
     #[test]

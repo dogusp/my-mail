@@ -126,6 +126,20 @@ impl Body {
         again
     }
 
+    /// Whether it is shown without some of its pictures, which other messages have the room of.
+    pub(crate) fn is_starved(&self) -> bool {
+        self.load.as_ref().is_some_and(Load::is_starved)
+    }
+
+    /// Loads the page again for the pictures there may be room for now. False when it lacks none.
+    pub(crate) fn feed(&mut self, deliver: Deliver) -> bool {
+        let again = self.is_starved();
+        if again {
+            self.start(deliver);
+        }
+        again
+    }
+
     fn start(&mut self, deliver: Deliver) {
         // The load before is over first: nothing answers its page any more.
         self.load = None;
@@ -206,7 +220,7 @@ mod tests {
     use my_mail_sanitize::{Colour, Policy, RemoteContent, sanitize};
 
     use super::*;
-    use crate::bridge::mail_page::{Page, PublishedPage, answer, publish};
+    use crate::bridge::mail_page::{Page, PublishedPage, SharedRoom, answer, publish};
 
     const BLACK: Colour = Colour {
         red: 0,
@@ -226,11 +240,49 @@ mod tests {
 
     fn page() -> PublishedPage {
         let message = sanitize("<p>x", &Policy::default());
-        publish(Page::new(message, RemoteContent::Block, HashMap::new()))
+        let room = SharedRoom::default();
+        publish(Page::new(
+            message,
+            RemoteContent::Block,
+            HashMap::new(),
+            &room,
+        ))
     }
 
     fn nobody() -> Deliver {
         Arc::new(|_, _| {})
+    }
+
+    #[test]
+    fn a_page_without_its_pictures_is_loaded_again_when_there_is_room() {
+        let room = SharedRoom::default();
+        let picture = |side: u32| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            bytes.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+            my_mail_pictures::Picture::read(bytes).unwrap()
+        };
+        let pages: Vec<_> = (0..3)
+            .map(|_| {
+                let parts: HashMap<_, _> =
+                    ["a", "b"].map(|id| (id.to_owned(), picture(8000))).into();
+                let message = sanitize("x", &Policy::default());
+                publish(Page::new(message, RemoteContent::Block, parts, &room))
+            })
+            .collect();
+        let mut bodies = [Body::default(), Body::default(), Body::default()];
+        for (body, page) in bodies.iter_mut().zip(&pages) {
+            assert!(!body.is_starved() && !body.feed(nobody()));
+            body.show(page.name(), DARK, nobody());
+        }
+        let [first, second, third] = &mut bodies;
+        assert!(!first.is_starved() && !second.is_starved() && third.is_starved());
+        assert!(third.feed(nobody()) && third.is_starved(), "still no room");
+        let before = third.address();
+        first.show("", DARK, nobody());
+        assert!(third.feed(nobody()) && !third.is_starved());
+        assert_ne!(third.address(), before);
+        assert_eq!(third.stage(), Stage::Loading);
+        assert!(!third.feed(nobody()), "it has them all");
     }
 
     /// The engine asks for the page.

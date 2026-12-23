@@ -18,10 +18,10 @@ use super::Input;
 use crate::accounts::Bus;
 
 /// The name on the bus, which is the application's id.
-const NAME: &str = "io.github.dogusp.MyMail";
+const NAME: &str = "io.github.dogusp.my-mail";
 
 /// Its path, which the specification makes from the id.
-const PATH: &str = "/io/github/dogusp/MyMail";
+const PATH: &str = "/io/github/dogusp/my_mail";
 
 /// How long the bus, and a running my-mail, have to answer.
 const PATIENCE: Duration = Duration::from_secs(5);

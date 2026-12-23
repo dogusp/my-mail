@@ -13,6 +13,7 @@ use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
 use crate::names::is_reserved;
+use crate::picture::{Format, Measure, measure};
 use crate::policy::{Policy, RemoteContent};
 use crate::text::clean_attribute;
 
@@ -124,8 +125,17 @@ pub(crate) enum ImageSource {
         /// Its Content-ID.
         content_id: String,
     },
-    /// A picture inside the HTML: a checked `data:` URL.
-    Data(String),
+    /// A picture inside the HTML.
+    Data {
+        /// Its checked `data:` URL.
+        url: String,
+        /// What it counts for among the message's pictures.
+        pixels: u64,
+        /// In pixels.
+        width: u32,
+        /// In pixels.
+        height: u32,
+    },
     /// A remote picture the policy allows.
     Remote(String),
     /// A remote picture that would show if the policy allowed it.
@@ -147,8 +157,15 @@ impl ImageSource {
 pub(crate) fn image_source(raw: &str, policy: &Policy) -> ImageSource {
     let value = trim(raw);
     if let Some(data) = strip_scheme(value, "data") {
-        return data_image(data, policy.limits.max_data_image_bytes)
-            .map_or(ImageSource::Refused, ImageSource::Data);
+        return data_image(data, policy.limits.max_data_image_bytes).map_or(
+            ImageSource::Refused,
+            |(url, measure)| ImageSource::Data {
+                url,
+                pixels: measure.pixels,
+                width: measure.width,
+                height: measure.height,
+            },
+        );
     }
     let Some(url) = parse(value) else {
         return ImageSource::Refused;
@@ -280,17 +297,13 @@ fn content_id_url(id: &str) -> String {
 }
 
 /// Checks the part of a `data:` URL behind the scheme and returns the whole URL, written anew.
-/// Only raster pictures are accepted, in base64, and the bytes must start as that format does: an
-/// SVG picture is a document, and a wrong type could be read as something else.
-fn data_image(data: &str, max_bytes: usize) -> Option<String> {
+/// Only raster pictures are accepted, in base64, and the bytes must be of that format: an SVG picture
+/// is a document, and a wrong type could be read as something else. They are held to the size every
+/// picture has ([`measure`]), and what was read of them is returned too.
+fn data_image(data: &str, max_bytes: usize) -> Option<(String, Measure)> {
     let (head, body) = data.split_once(',')?;
     let mut parameters = head.split(';').map(str::trim);
-    let format = FORMATS.iter().find(|format| {
-        parameters
-            .clone()
-            .next()
-            .is_some_and(|t| format.is_named(t))
-    })?;
+    let format = named_format(parameters.clone().next()?)?;
     if !parameters.next_back()?.eq_ignore_ascii_case("base64") {
         return None;
     }
@@ -311,55 +324,24 @@ fn data_image(data: &str, max_bytes: usize) -> Option<String> {
         .decode(&encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(&encoded))
         .ok()?;
-    if bytes.len() > max_bytes || !(format.matches)(&bytes) {
+    if bytes.len() > max_bytes {
         return None;
     }
-    let mut url = format!("data:{};base64,", format.media_type);
+    let measure = measure(&bytes).ok().filter(|m| m.format == format)?;
+    let mut url = format!("data:{};base64,", format.media_type());
     STANDARD.encode_string(&bytes, &mut url);
-    Some(url)
+    Some((url, measure))
 }
 
-/// A raster format a message may carry inside its HTML.
-struct Format {
-    media_type: &'static str,
-    alias: Option<&'static str>,
-    /// Whether bytes start with the format's signature.
-    matches: fn(&[u8]) -> bool,
-}
-
-impl Format {
-    fn is_named(&self, media_type: &str) -> bool {
-        media_type.eq_ignore_ascii_case(self.media_type)
-            || self
-                .alias
-                .is_some_and(|alias| media_type.eq_ignore_ascii_case(alias))
+/// The raster format a message may carry inside its HTML by this name.
+fn named_format(media_type: &str) -> Option<Format> {
+    if media_type.eq_ignore_ascii_case("image/jpg") {
+        return Some(Format::Jpeg);
     }
+    [Format::Png, Format::Jpeg, Format::Gif, Format::Webp]
+        .into_iter()
+        .find(|format| media_type.eq_ignore_ascii_case(format.media_type()))
 }
-
-const FORMATS: &[Format] = &[
-    Format {
-        media_type: "image/png",
-        alias: None,
-        matches: |bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-    },
-    Format {
-        media_type: "image/jpeg",
-        alias: Some("image/jpg"),
-        matches: |bytes| bytes.starts_with(b"\xff\xd8\xff"),
-    },
-    Format {
-        media_type: "image/gif",
-        alias: None,
-        matches: |bytes| bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-    },
-    Format {
-        media_type: "image/webp",
-        alias: None,
-        matches: |bytes| {
-            bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|name| name == b"WEBP")
-        },
-    },
-];
 
 /// Whether an address in something that is removed would have been fetched from the network, for
 /// counting it.
@@ -639,22 +621,32 @@ mod tests {
         assert_eq!(content_id_of("nothing"), None);
     }
 
+    /// The beginning of a PNG of 3 by 2 pixels.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x03\0\0\0\x02";
+
     fn data(media_type: &str, bytes: &[u8]) -> String {
         format!("data:{media_type};base64,{}", STANDARD.encode(bytes))
     }
 
     #[test]
     fn data_urls_hold_raster_pictures_only() {
-        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0";
+        const JPEG: &[u8] = b"\xff\xd8\xff\xc0\0\x11\x08\0\x02\0\x03";
+        const GIF: &[u8] = b"GIF89a\x03\0\x02\0\0\0\0\x2c\0\0\0\0\x03\0\x02\0\0";
+        const WEBP: &[u8] = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x03\0\x02\0";
+        let kept = |url: &str| ImageSource::Data {
+            url: url.to_owned(),
+            pixels: 6,
+            width: 3,
+            height: 2,
+        };
         for (media_type, bytes) in [
             ("image/png", PNG),
-            ("image/jpeg", b"\xff\xd8\xff\xe0"),
-            ("image/gif", b"GIF87a.."),
-            ("image/gif", b"GIF89a.."),
-            ("image/webp", b"RIFF\0\0\0\0WEBPVP8 "),
+            ("image/jpeg", JPEG),
+            ("image/gif", GIF),
+            ("image/webp", WEBP),
         ] {
             let url = data(media_type, bytes);
-            assert_eq!(blocked(&url), ImageSource::Data(url.clone()));
+            assert_eq!(blocked(&url), kept(&url));
         }
         let png = data("image/png", PNG);
         let encoded = STANDARD.encode(PNG);
@@ -667,16 +659,19 @@ mod tests {
                 encoded.replace('=', "%3D").replace('/', "%2F")
             ),
         ] {
-            assert_eq!(blocked(&raw), ImageSource::Data(png.clone()), "{raw}");
+            assert_eq!(blocked(&raw), kept(&png), "{raw}");
         }
         assert_eq!(
-            blocked(&data("image/jpg", b"\xff\xd8\xff")),
-            ImageSource::Data(data("image/jpeg", b"\xff\xd8\xff"))
+            blocked(&data("image/jpg", JPEG)),
+            kept(&data("image/jpeg", JPEG))
         );
         for refused in [
             data("image/svg+xml", b"<svg onload=alert(1)>"),
             data("image/png", b"<svg onload=alert(1)>"),
             data("image/webp", b"RIFF\0\0"),
+            data("image/png", b"\x89PNG\r\n\x1a\n\0"),
+            data("image/png", GIF),
+            data("image/bmp", PNG),
             data("text/html", PNG),
             data("", PNG),
             "data:image/png,abc".to_owned(),
@@ -692,11 +687,11 @@ mod tests {
     #[test]
     fn a_large_data_url_is_refused() {
         let mut policy = Policy::default();
-        policy.limits.max_data_image_bytes = 10;
-        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0".to_vec();
+        policy.limits.max_data_image_bytes = PNG.len();
+        let mut bytes = PNG.to_vec();
         assert!(matches!(
             image_source(&data("image/png", &bytes), &policy),
-            ImageSource::Data(_)
+            ImageSource::Data { .. }
         ));
         bytes.push(0);
         assert_eq!(

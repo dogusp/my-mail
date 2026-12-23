@@ -2,9 +2,11 @@
 //! that get no answer, those that are turned away, and somebody else's changes right between them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use my_mail_store::{BodyKind, KeptBody};
 
+use super::super::hub::is_as_read;
 use super::super::*;
 use super::elsewhere::{
     change, is_changed_elsewhere, late, names, ours_went_and_theirs_stays, server_has_it,
@@ -104,13 +106,15 @@ async fn a_change_after_a_write_without_an_answer_is_still_theirs() {
 #[tokio::test]
 async fn a_write_that_arrives_late_is_not_somebody_elses() {
     let mut bench = Bench::new().await;
+    bench.stop().await;
+    // Long enough for the second words to be there before the first are tried again.
+    bench.config.pauses = [Duration::from_millis(1500); 4];
+    bench.start();
     let compose = saved(&mut bench, "zero").await;
-    // The client asks a second time by itself.
-    bench.graph.fail("PATCH", Fault::NotDone);
     bench.graph.fail("PATCH", Fault::NotDone);
     bench.write(compose, "the first words");
     bench
-        .until("it was tried", async || bench.graph.count("PATCH") >= 2)
+        .until("it was tried", async || bench.graph.count("PATCH") == 1)
         .await;
     bench.write(compose, "the second words");
     let has = |text: &'static str| {
@@ -160,6 +164,21 @@ async fn a_look_that_failed_does_not_make_the_next_change_ours() {
     let texts = texts(&bench);
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert!(texts.iter().any(|text| text.contains("theirs")));
+}
+
+/// Turned away or failed, the text is not written again before the draft was compared once more.
+#[tokio::test]
+async fn a_change_while_the_text_waits_to_be_written_is_not_written_over() {
+    for fault in [BUSY, Fault::NotDone] {
+        let mut bench = Bench::new().await;
+        let compose = saved(&mut bench, "first").await;
+        bench.graph.fail("PATCH", fault);
+        bench.graph.after("PATCH", change);
+        bench.write(compose, "mine");
+        let draft = bench.sends(compose).await;
+        bench.notice(|told| *told == Notice::Sent { draft }).await;
+        ours_went_and_theirs_stays(&bench);
+    }
 }
 
 // ----- POST -----
@@ -340,6 +359,13 @@ async fn an_opening_shows_what_was_done_since_it_began() {
         let state = bench.saved(compose).await;
         let draft = state.draft.unwrap();
         server_has_it(&bench, draft).await;
+        // Nothing else is asked for when the opening is held.
+        bench
+            .until("the file is there", async || {
+                let row = bench.store.draft(draft).await.unwrap().unwrap();
+                row.files.iter().any(|file| file.server_id.is_some())
+            })
+            .await;
         close(&mut bench, compose).await;
         let id = bench.graph.mails()[0].id.clone();
         let message = bench.known(&id, true, |known| known.draft = true).await;
@@ -404,6 +430,37 @@ async fn an_opening_shows_what_was_done_since_it_began() {
         assert_eq!(shown.len(), expected, "{what:?}");
         assert!(bench.graph.sent().is_empty(), "{what:?}");
     }
+}
+
+/// The moment between the reading and its arrival cannot be held from outside, so what decides then is asked
+/// itself.
+#[tokio::test]
+async fn an_opening_is_read_again_when_the_text_or_a_file_changed() {
+    let mut bench = Bench::new().await;
+    let compose = bench.written("first words").await;
+    bench.attach(compose, "a.txt", b"notes");
+    let state = bench.saved(compose).await;
+    let draft = state.draft.unwrap();
+    let read = bench.store.draft(draft).await.unwrap().unwrap();
+    assert_eq!(read.files.len(), 1);
+    assert!(is_as_read(&read, &read.clone()));
+
+    let mut written = read.clone();
+    written.revision += 1;
+    let mut taken_out = read.clone();
+    taken_out.files[0].dropped = true;
+    let mut gone = read.clone();
+    gone.files.clear();
+    let mut added = read.clone();
+    added.files.extend(read.files.clone());
+    added.files[1].id += 1;
+    for now in [written, taken_out, gone, added] {
+        assert!(!is_as_read(&read, &now), "{now:?}");
+    }
+    // That it reached the server changes nothing of what is shown.
+    let mut uploaded = read.clone();
+    uploaded.files[0].server_id = Some("elsewhere".parse().unwrap());
+    assert!(is_as_read(&read, &uploaded));
 }
 
 async fn close(bench: &mut Bench, compose: ComposeId) {

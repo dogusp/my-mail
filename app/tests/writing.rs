@@ -4,7 +4,23 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[path = "writing/aloud.rs"]
+mod aloud;
 mod desk;
+#[path = "writing/elsewhere.rs"]
+mod elsewhere;
+#[path = "writing/files.rs"]
+mod files;
+#[path = "writing/outbox.rs"]
+mod outbox;
+#[path = "writing/pointer.rs"]
+mod pointer;
+#[path = "writing/signatures.rs"]
+mod signatures;
+#[path = "writing/waiting.rs"]
+mod waiting;
+#[path = "writing/windows.rs"]
+mod windows;
 
 use std::time::Duration;
 
@@ -20,6 +36,27 @@ const fn key(letter: u8) -> u32 {
 
 fn start() -> Option<(Desk, App)> {
     let desk = Desk::new()?;
+    let app = begin(&desk);
+    Some((desk, app))
+}
+
+/// The same with somebody who listens to what a screen reader gets; none where AT-SPI is not installed.
+fn start_aloud() -> Option<(Desk, desk::pointer::Eyes, App)> {
+    let mut desk = Desk::new()?;
+    let Some(eyes) = desk::pointer::Eyes::open(&mut desk) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must have at-spi2-core for this test"
+        );
+        eprintln!("skipped: at-spi2-core is not installed");
+        return None;
+    };
+    let app = begin(&desk);
+    Some((desk, eyes, app))
+}
+
+/// my-mail with an account and three messages, the newest of them read.
+fn begin(desk: &Desk) -> App {
     {
         let mut mailbox = desk.graph.mailbox();
         mailbox.fill("f-inbox", 3);
@@ -28,11 +65,11 @@ fn start() -> Option<(Desk, App)> {
         }
     }
     let mut app = desk.app();
-    first_sign_in(&desk, &mut app);
+    first_sign_in(desk, &mut app);
     app.expect("list shown state=\"rows\" rows=3 ");
     app.press(&[keysym::HOME]);
     app.expect("message selected row=0");
-    Some((desk, app))
+    app
 }
 
 fn go_to_new_window(app: &mut App) {
@@ -54,17 +91,69 @@ fn write(app: &mut App, subject: &str, text: &str) {
     app.type_text("example.com");
     app.press(&[keysym::RETURN]);
     // To the subject the way the eye goes: past Cc and Bcc.
-    while !tab(app).contains("item=subjectInput ") {}
+    tab_to(app, "subjectInput");
     app.type_text(subject);
     app.press(&[keysym::TAB]);
     app.focus("bodyArea");
     app.type_text(text);
 }
 
+/// Tab until the keyboard is on `item`.
+fn tab_to(app: &mut App, item: &str) {
+    let mut places = Vec::new();
+    for _ in 0..40 {
+        let place = tab(app);
+        if place.contains(&format!("item={item} ")) {
+            return;
+        }
+        places.push(place);
+    }
+    panic!("Tab never comes to {item}, only to {places:#?}");
+}
+
+/// Lets what was just done move the focus, so that the next line about it is about the next key.
+fn settle(app: &mut App) {
+    std::thread::sleep(Duration::from_millis(200));
+    app.drain();
+}
+
 /// Where Tab goes.
 fn tab(app: &mut App) -> String {
+    settle(app);
     app.press(&[keysym::TAB]);
     app.expect("focus moved item=")
+}
+
+/// Where Shift+Tab goes.
+fn back_tab(app: &mut App) -> String {
+    settle(app);
+    app.press(&[keysym::SHIFT, keysym::TAB]);
+    app.expect("focus moved item=")
+}
+
+/// Where F6 goes.
+fn next_pane(app: &mut App) -> String {
+    settle(app);
+    app.press(&[F6]);
+    app.expect("focus moved item=")
+}
+
+/// Opens the only draft from the Drafts folder, with Enter; the keyboard is in its window.
+fn open_draft(app: &mut App) {
+    app.press(&[keysym::CONTROL, key(b'y')]);
+    app.focus("folderField");
+    app.type_text("drafts");
+    app.press(&[keysym::RETURN]);
+    // What was just written is there at once.
+    app.expect_each(&[
+        "list shown state=\"rows\" rows=1 ",
+        "focus moved item=messageList ",
+    ]);
+    app.press(&[keysym::HOME]);
+    app.expect("message selected row=0");
+    app.press(&[keysym::RETURN]);
+    app.expect("writing windows shown windows=1");
+    go_to_new_window(app);
 }
 
 /// The subjects and texts of a folder on the server.
@@ -106,18 +195,7 @@ fn a_mail_is_written_saved_closed_opened_again_and_sent_once() {
     holds(&desk, "f-drafts", "plan", "helloagain");
     go_back(&mut app);
 
-    // From Drafts, with Enter.
-    app.press(&[keysym::CONTROL, key(b'y')]);
-    app.focus("folderField");
-    app.type_text("drafts");
-    app.press(&[keysym::RETURN]);
-    app.expect("list shown state=\"rows\" rows=1 ");
-    app.focus("messageList");
-    app.press(&[keysym::HOME]);
-    app.expect("message selected row=0");
-    app.press(&[keysym::RETURN]);
-    app.expect("writing windows shown windows=1");
-    go_to_new_window(&mut app);
+    open_draft(&mut app);
     app.focus("bodyArea");
     app.type_text("third");
     app.press(&[keysym::CONTROL, keysym::RETURN]);
@@ -129,7 +207,15 @@ fn a_mail_is_written_saved_closed_opened_again_and_sent_once() {
     let sent = server(&desk, "f-sent");
     assert_eq!(sent.len(), 1);
     assert!(sent[0].1.contains("helloagain") && sent[0].1.contains("third"));
-    assert!(server(&desk, "f-drafts").is_empty());
+    assert_eq!(server(&desk, "f-drafts"), []);
+    // Sent Items has it without waiting for the next round.
+    app.press(&[keysym::CONTROL, key(b'y')]);
+    app.focus("folderField");
+    app.type_text("sent");
+    app.press(&[keysym::RETURN]);
+    let asked = std::time::Instant::now();
+    app.expect("list shown state=\"rows\" rows=1 ");
+    assert!(asked.elapsed() < Duration::from_secs(5));
     assert_eq!(sends(&desk), 1);
     end(app);
 }
@@ -158,7 +244,7 @@ fn a_send_is_undone_and_nothing_goes_out() {
         drafts.len() == 1 && drafts[0].1.contains("hello") && drafts[0].1.contains("more")
     });
     assert_eq!(sends(&desk), 0);
-    assert!(server(&desk, "f-sent").is_empty());
+    assert_eq!(server(&desk, "f-sent"), []);
     end(app);
 }
 
@@ -179,7 +265,7 @@ fn quitting_in_the_undo_time_sends_the_mail_once() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(sends(&desk), 1);
     assert_eq!(server(&desk, "f-sent").len(), 1);
-    assert!(server(&desk, "f-drafts").is_empty());
+    assert_eq!(server(&desk, "f-drafts"), []);
     end(app);
 }
 

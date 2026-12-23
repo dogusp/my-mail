@@ -16,7 +16,7 @@ T.TextField {
 
     // While it is being typed the words are the user's; only then does another value wait.
     onValueChanged: if (!activeFocus) text = value
-    onActiveFocusChanged: if (!activeFocus && !invalid) text = value
+    onActiveFocusChanged: if (!activeFocus && !invalid && !fieldMenu.taken) text = value
     onInvalidChanged: if (!invalid && !activeFocus) text = value
     Component.onCompleted: text = value
     onTextEdited: typed(text)
@@ -42,6 +42,12 @@ T.TextField {
 
         font: field.font
         text: field.value
+    }
+
+    FieldMenu {
+        id: fieldMenu
+
+        target: field
     }
 
     background: Rectangle {

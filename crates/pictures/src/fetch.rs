@@ -12,7 +12,7 @@ use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, LOCATION};
 use tokio::sync::Semaphore;
 use url::Url;
 
-use crate::image::{Picture, PictureProblem};
+use my_mail_sanitize::{Picture, PictureProblem};
 
 /// The largest file that is read: a photograph from a phone, and far beyond any newsletter.
 pub const MAX_PICTURE_BYTES: usize = 20 * 1024 * 1024;
@@ -272,15 +272,15 @@ impl Asked {
     }
 
     async fn look_up(&self, name: &str) -> io::Result<Vec<SocketAddr>> {
-        #[cfg(feature = "test-endpoints")]
-        if let Names::Fixed { names, .. } = &self.names {
-            return names
+        match &self.names {
+            #[cfg(feature = "test-endpoints")]
+            Names::Fixed { names, .. } => names
                 .get(name)
                 .cloned()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)),
+            // Port 0: the client puts the address's own in its place.
+            Names::System => Ok(tokio::net::lookup_host((name, 0)).await?.collect()),
         }
-        // Port 0: the client puts the address's own in its place.
-        Ok(tokio::net::lookup_host((name, 0)).await?.collect())
     }
 }
 

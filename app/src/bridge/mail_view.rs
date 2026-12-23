@@ -6,11 +6,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use cxx_qt::{CxxQtType as _, Threading as _};
-use cxx_qt_lib::{QColor, QString};
+use cxx_qt_lib::{QColor, QString, QUrl};
 use my_mail_sanitize::{Colour, PageColours};
 
 use super::mail_body::{Body, Failure, Loaded, Stage};
 use super::mail_engine;
+use super::mail_marks;
 use super::mail_page::Deliver;
 
 #[cxx_qt::bridge]
@@ -24,6 +25,10 @@ pub mod qobject {
         /// Qt's colour type.
         type QColor = cxx_qt_lib::QColor;
 
+        include!("cxx-qt-lib/qurl.h");
+        /// Qt's address type.
+        type QUrl = cxx_qt_lib::QUrl;
+
         include!(<QtCore/QObject>);
         /// Qt's base object. `cxx-qt` has a `QObject` of its own in the bridge.
         #[cxx_name = "QObject"]
@@ -34,12 +39,14 @@ pub mod qobject {
     extern "RustQt" {
         /// `state` is "empty", "loading", "shown" or "failed"; `address` is what the engine is to
         /// load; `reason` says why there is nothing, and `can_retry` whether trying again can help.
+        /// `starved`: pictures are left out because other messages of the conversation have the room.
         #[qobject]
         #[qml_element]
         #[qproperty(QString, state, READ, NOTIFY)]
         #[qproperty(QString, address, READ, NOTIFY)]
         #[qproperty(QString, reason, READ, NOTIFY)]
         #[qproperty(bool, can_retry, READ, NOTIFY)]
+        #[qproperty(bool, starved, READ, NOTIFY)]
         type MailBody = super::MailBodyRust;
 
         /// Shows the page the core calls `page`, in these colours; nothing when it is empty.
@@ -56,6 +63,10 @@ pub mod qobject {
         /// Loads the page again after a failure.
         #[qinvokable]
         fn retry(self: Pin<&mut MailBody>);
+
+        /// Loads a `starved` page again, for the room there is now.
+        #[qinvokable]
+        fn feed(self: Pin<&mut MailBody>);
 
         /// The profile the view must have, with the engine started; null, and `state` "failed",
         /// when there is no safe one.
@@ -91,9 +102,25 @@ pub mod qobject {
         #[qinvokable]
         fn crashed(self: Pin<&mut MailBody>);
 
-        /// The address to report for a link at `url`; empty for none.
+        /// The address to report for a link at `url`; empty for none. It is encoded, in ASCII: Qt's
+        /// text for an address has look-alike letters where the message has `xn--`.
         #[qinvokable]
-        fn link(self: &MailBody, url: &QString) -> QString;
+        fn link(self: &MailBody, url: &QUrl) -> QString;
+
+        /// The script that answers with the text of the page, for `Search.marksOf`. This and
+        /// [`show_marks_script`](Self::show_marks_script) are for the isolated world only.
+        #[qinvokable]
+        fn read_text_script(self: &MailBody) -> QString;
+
+        /// The script that marks `marks` in the text read last: bands in `band` behind the words, which
+        /// are written in `text`. Empty ones take the marks away.
+        #[qinvokable]
+        fn show_marks_script(
+            self: &MailBody,
+            marks: &QString,
+            band: &QColor,
+            text: &QColor,
+        ) -> QString;
 
         /// Looks whether the engine has drawn the page at the size it has; its view answers with
         /// `looked`.
@@ -122,6 +149,7 @@ pub struct MailBodyRust {
     address: QString,
     reason: QString,
     can_retry: bool,
+    starved: bool,
     body: Body,
 }
 
@@ -133,6 +161,7 @@ impl Default for MailBodyRust {
             address: QString::from(&body.address()),
             reason: QString::default(),
             can_retry: false,
+            starved: false,
             body,
         }
     }
@@ -171,12 +200,23 @@ impl qobject::MailBody {
         }
     }
 
+    fn feed(mut self: Pin<&mut Self>) {
+        let deliver = self.deliver();
+        if self.as_mut().rust_mut().body.feed(deliver) {
+            self.publish();
+        }
+    }
+
     /// Takes a remote picture to Qt's thread and to the engine. A view that is gone has no page that
     /// waits for one, so a picture that finds none is dropped.
     fn deliver(&self) -> Deliver {
         let thread = self.qt_thread();
         Arc::new(move |request, result| {
-            let queued = thread.queue(move |_| mail_engine::deliver(request, &result));
+            let queued = thread.queue(move |body| {
+                mail_engine::deliver(request, &result);
+                // It may have found no room.
+                body.publish();
+            });
             if queued.is_err() {
                 tracing::debug!("a picture came for a view that is gone");
             }
@@ -232,8 +272,21 @@ impl qobject::MailBody {
         self.change(|body| body.fail(Failure::Crashed));
     }
 
-    fn link(&self, url: &QString) -> QString {
-        Body::link(&url.to_string()).map_or_else(QString::default, QString::from)
+    fn link(&self, url: &QUrl) -> QString {
+        let encoded = url.to_encoded();
+        std::str::from_utf8(encoded.as_slice())
+            .ok()
+            .and_then(Body::link)
+            .map_or_else(QString::default, QString::from)
+    }
+
+    fn read_text_script(&self) -> QString {
+        QString::from(&mail_marks::read_script())
+    }
+
+    fn show_marks_script(&self, marks: &QString, band: &QColor, text: &QColor) -> QString {
+        let script = mail_marks::show_script(&marks.to_string(), colour(band), colour(text));
+        QString::from(&script)
     }
 
     unsafe fn look(&self, view: *mut qobject::EngineObject) {
@@ -273,6 +326,11 @@ impl qobject::MailBody {
         if self.can_retry != can_retry {
             self.as_mut().rust_mut().can_retry = can_retry;
             self.as_mut().can_retry_changed();
+        }
+        let starved = self.rust().body.is_starved();
+        if self.starved != starved {
+            self.as_mut().rust_mut().starved = starved;
+            self.as_mut().starved_changed();
         }
         let state_changed = self.state != state;
         self.as_mut().rust_mut().state = state;

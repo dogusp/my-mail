@@ -89,10 +89,10 @@ impl OutboxView {
                 self.data.apply(event);
             }
             Event::Writing(WritingEvent::Outbox(messages)) => self.show(messages),
-            Event::Writing(WritingEvent::OutboxText { draft, text }) => {
-                if self.message(*draft).is_some() {
-                    self.texts.insert(*draft, text.clone());
-                }
+            Event::Writing(WritingEvent::OutboxText { draft, text })
+                if self.message(*draft).is_some() =>
+            {
+                self.texts.insert(*draft, text.clone());
             }
             _ => {}
         }

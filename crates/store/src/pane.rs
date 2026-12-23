@@ -1,5 +1,5 @@
 //! What the user made of the folder pane: the folders among the favourites, in the order they
-//! were added, and which accounts and folders are collapsed; on the store's thread.
+//! were added or moved to, and which accounts and folders are collapsed; on the store's thread.
 //!
 //! Both are kept here and not in the settings file because they are about rows of this database:
 //! they go with the folder or the account they name (`ON DELETE CASCADE`), and stay while an
@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use my_mail_model::{AccountId, FolderId};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 
 use crate::{StoreError, folders};
 
@@ -69,6 +69,44 @@ pub(crate) fn set_favourite(
         "DELETE FROM favourite_folders WHERE folder_id = ?1"
     };
     transaction.execute(sql, [folder.raw()]).map_err(sqlite)?;
+    transaction.commit().map_err(sqlite)
+}
+
+/// Two favourites change places. Nothing happens when one is not among them (any more).
+pub(crate) fn swap_favourites(
+    connection: &mut Connection,
+    path: &Path,
+    one: FolderId,
+    other: FolderId,
+) -> Result<(), StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite)?;
+    let place = |folder: FolderId| {
+        transaction
+            .query_row(
+                "SELECT position FROM favourite_folders WHERE folder_id = ?1",
+                [folder.raw()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(sqlite)
+    };
+    if let (Some(first), Some(second)) = (place(one)?, place(other)?) {
+        let put = |folder: FolderId, position: i64| {
+            transaction
+                .execute(
+                    "UPDATE favourite_folders SET position = ?2 WHERE folder_id = ?1",
+                    [folder.raw(), position],
+                )
+                .map_err(sqlite)
+        };
+        // No two have the same place, not even for a moment; places start at 1.
+        put(one, 0)?;
+        put(other, first)?;
+        put(one, second)?;
+    }
     transaction.commit().map_err(sqlite)
 }
 
@@ -190,6 +228,26 @@ mod tests {
             favourites(&connection, path()).unwrap(),
             [ids[0], ids[1], ids[2]]
         );
+    }
+
+    #[test]
+    fn two_favourites_change_places() {
+        let mut connection = database();
+        let account = add_account(&mut connection, 1).id;
+        let ids = folders_of(&mut connection, account);
+        for id in &ids {
+            set(&mut connection, *id, true);
+        }
+        let mut swap = |one, other| {
+            swap_favourites(&mut connection, path(), one, other).unwrap();
+            favourites(&connection, path()).unwrap()
+        };
+        assert_eq!(swap(ids[2], ids[0]), [ids[2], ids[1], ids[0]]);
+        assert_eq!(swap(ids[2], ids[1]), [ids[1], ids[2], ids[0]]);
+        assert_eq!(swap(ids[1], ids[1]), [ids[1], ids[2], ids[0]]);
+        set(&mut connection, ids[2], false);
+        swap_favourites(&mut connection, path(), ids[2], ids[0]).unwrap();
+        assert_eq!(favourites(&connection, path()).unwrap(), [ids[1], ids[0]]);
     }
 
     #[test]

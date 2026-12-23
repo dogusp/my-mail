@@ -16,6 +16,10 @@ PickerPopup {
     required property var picker
 
     signal manageRequested()
+    // What a screen reader is told beside what the list says of its marked row.
+    signal announced(string text)
+
+    onAnnounced: (text) => contentItem.Accessible.announce(text)
 
     readonly property bool creating: picker.page === "create"
     // Space belongs to the mark until something is typed, and again after an arrow.
@@ -61,6 +65,12 @@ PickerPopup {
 
         function onFinished() {
             popup.close()
+        }
+
+        // The list says what is marked; hidden, it cannot: nothing was found.
+        function onMarkedTextChanged() {
+            if (popup.opened && !popup.creating && !categories.visible && popup.picker.markedText.length > 0)
+                popup.announced(popup.picker.markedText)
         }
 
         function onPageChanged() {

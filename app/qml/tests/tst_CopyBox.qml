@@ -98,7 +98,10 @@ TestCase {
         verify(Qt.colorEqual(field.input.background.border.color, Theme.border))
         compare(field.input.background.radius, Theme.radiusControl)
         compare(field.input.placeholderText, "xxxxxxxx-xxxx-…")
+        verify(Qt.colorEqual(field.input.placeholderTextColor, Theme.muted), "readable: 4.5:1")
+        field.enabled = false
         verify(Qt.colorEqual(field.input.placeholderTextColor, Theme.faint))
+        field.enabled = true
         compare(field.input.Accessible.role, Accessible.EditableText)
         compare(field.input.Accessible.name, "Application (client) ID")
         verify(Qt.colorEqual(findChild(field, "fieldLabel").color, Theme.muted))

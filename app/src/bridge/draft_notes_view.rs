@@ -11,14 +11,19 @@ use super::when::Calendar;
 pub(crate) struct Notes {
     /// It was open when my-mail stopped, then.
     pub(crate) recovered: Option<Timestamp>,
-    /// Another device changed it too: when, if that is known.
-    pub(crate) other: Option<Option<Timestamp>>,
+    /// Another device changed it too.
+    pub(crate) other: Option<Changed>,
     /// The link it was opened with wanted to attach a file.
     pub(crate) link: bool,
 }
 
+/// When another device changed a draft; none when that is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Changed(pub(crate) Option<Timestamp>);
+
 /// What the object shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_field_names)] // the names of the properties
 pub(crate) struct Face {
     pub(crate) recovered_text: String,
     pub(crate) other_version_text: String,
@@ -39,7 +44,7 @@ impl Notes {
             let when = when(calendar, at);
             format!("my-mail stopped unexpectedly. This is your text as of {when}.")
         };
-        let other = |at: Option<Timestamp>| {
+        let other = |Changed(at)| {
             let changed = "This draft was also changed on another device";
             match at.map(|at| calendar.behind(at)) {
                 None => format!("{changed}."),
@@ -93,7 +98,7 @@ mod tests {
             (Some(at(-25)), ", yesterday at 09:00."),
         ] {
             let text = face(Notes {
-                other: Some(when),
+                other: Some(Changed(when)),
                 ..Notes::default()
             })
             .other_version_text;

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use my_mail_graph::{AccessTokens, ErrorKind, GraphClient, GraphError, TokenProblem};
 use my_mail_model::{
-    AccountId, EmailAddress, FailureReason, FolderId, ListScope, ServerId, Timestamp,
+    AccountId, EmailAddress, FailureReason, FolderId, FolderRole, ListScope, ServerId, Timestamp,
 };
 use my_mail_store::{
     Answer, FolderResult, FolderWork, MessagesApplied, Store, StoreError, Touched, Work,
@@ -75,6 +75,7 @@ enum Input {
     Open(Option<ListScope>),
     Refresh,
     Changes,
+    Wrote(&'static [FolderRole]),
 }
 
 impl Engine {
@@ -115,6 +116,13 @@ impl Engine {
     /// The user changed something: it is in the store's queue, and to be sent.
     pub fn changed(&self) {
         self.tell(Input::Changes);
+    }
+
+    /// Something was written to the folders with these roles, and not by this engine: a draft was
+    /// saved, a message sent. They are looked at now, and again a little later, because the server's
+    /// list of changes can lag behind. Many writes in a row do not make as many requests.
+    pub fn wrote(&self, roles: &'static [FolderRole]) {
+        self.tell(Input::Wrote(roles));
     }
 
     fn tell(&self, input: Input) {
@@ -296,6 +304,7 @@ impl Desk {
             Heard::Input(Input::Open(scope)) => self.agenda.open(*scope, Now::read()),
             Heard::Input(Input::Refresh) => self.agenda.refresh(),
             Heard::Input(Input::Changes) => self.agenda.changed(),
+            Heard::Input(Input::Wrote(roles)) => self.agenda.wrote(roles, Now::read()),
             Heard::Network(network) => self.agenda.network(*network, Now::read()),
             Heard::Time | Heard::Nobody => {}
         }

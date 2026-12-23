@@ -25,6 +25,7 @@ mod links;
 mod names;
 mod page;
 mod parse;
+mod picture;
 mod policy;
 mod report;
 mod second;
@@ -34,9 +35,12 @@ mod write;
 
 use std::fmt;
 
-pub use links::Link;
-pub use names::BODY_ELEMENT;
+pub use links::{ChosenLink, Link};
+pub use names::{BODY_ELEMENT, LINE_ELEMENTS};
 pub use page::{Colour, PageColours};
+pub use picture::{
+    Format, MAX_MESSAGE_PIXELS, MAX_PIXELS, MAX_SIDE, Picture, PictureProblem, PictureRoom,
+};
 pub use policy::{Limits, Policy, RemoteContent};
 pub use report::{LimitsReached, RemoteFound, Report};
 pub use urls::{CID_SCHEME, content_id_of, is_public_address, remote_picture_url};
@@ -123,7 +127,7 @@ pub fn sanitize(html: &str, policy: &Policy) -> Sanitized {
         input: end < html.len(),
         ..LimitsReached::default()
     };
-    let (written, remote, sets_colours) =
+    let (written, remote, ground) =
         markup(&html[..end], policy, &mut limits).unwrap_or_else(|| {
             // What the attempt ran into is not true of the text.
             limits = LimitsReached {
@@ -133,7 +137,7 @@ pub fn sanitize(html: &str, policy: &Policy) -> Sanitized {
             };
             let nodes = flat::text_only(&html[..end], &policy.limits, &mut limits);
             let text = write::write(&nodes, end, policy, false, &mut limits);
-            (text, RemoteFound::default(), false)
+            (text, RemoteFound::default(), Ground::default())
         });
     let sanitized = Sanitized {
         body: written.body,
@@ -142,8 +146,10 @@ pub fn sanitize(html: &str, policy: &Policy) -> Sanitized {
         report: Report {
             remote,
             inline_parts: written.found.inline_parts,
+            data_pixels: written.found.data_pixels,
             links: written.links.into_iter().map(Link::from).collect(),
-            sets_colours,
+            sets_colours: ground.sets_colours,
+            draws_boxes: ground.draws_boxes,
             limits,
         },
     };
@@ -164,20 +170,30 @@ pub fn plain_text(html: &str, limits: &Limits) -> String {
     flat::plain(html, limits)
 }
 
-/// The message with its markup, the remote content it wanted and whether it sets colours; `None`
+/// What decides whether a message stands on the theme's ground or on paper.
+#[derive(Default)]
+struct Ground {
+    sets_colours: bool,
+    draws_boxes: bool,
+}
+
+/// The message with its markup, the remote content it wanted and what decides its ground; `None`
 /// when that takes too much work or does not settle.
 fn markup(
     html: &str,
     policy: &Policy,
     limits: &mut LimitsReached,
-) -> Option<(Written, RemoteFound, bool)> {
+) -> Option<(Written, RemoteFound, Ground)> {
     let mut work = policy.limits.max_work;
     let first = round(html, policy, false, limits, &mut work)?;
     // What the message wanted is only visible now; in later rounds it is gone.
     let remote = first.found.remote;
-    let sets_colours = first.found.sets_colours;
+    let ground = Ground {
+        sets_colours: first.found.sets_colours,
+        draws_boxes: first.found.draws_boxes(),
+    };
     let last = settle(first, policy, limits, &mut work)?;
-    Some((last, remote, sets_colours))
+    Some((last, remote, ground))
 }
 
 /// Repeats the rounds until our own writer and ammonia both leave the result as it is.
@@ -369,5 +385,38 @@ mod tests {
             message.html(),
             "<style>.secret{color:red}</style><my-mail-body><p>secret</p></my-mail-body>"
         );
+    }
+
+    #[test]
+    fn pictures_in_the_html_share_the_messages_room() {
+        use base64::Engine as _;
+        let picture = |side: u32| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            bytes.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+            let bytes = base64::engine::general_purpose::STANDARD.encode(bytes);
+            format!("data:image/png;base64,{bytes}")
+        };
+        let shown = |html: &str| {
+            let safe = sanitize(html, &Policy::default());
+            let all = safe.html();
+            (all.matches("data:image").count(), safe.report().data_pixels)
+        };
+        let bomb = picture(22_000);
+        assert_eq!(shown(&format!("<img src='{bomb}'>")), (0, 0));
+        assert_eq!(
+            shown(&format!("<p style='background:url({bomb})'>x")),
+            (0, 0)
+        );
+        // Eight of 64 million pixels, in every place a picture can have, and then a small one.
+        let (large, small) = (picture(8000), picture(10));
+        let html = format!(
+            "<style>p{{background:url({large})}}</style><p style='background-image:url({large})'>x</p>\
+             <table background='{large}'><tr><td>y</table>{}<img src='{small}'>",
+            format!("<img src='{large}'>").repeat(5)
+        );
+        let (count, pixels) = shown(&html);
+        assert_eq!((count, pixels), (2, 2 * 64_000_000), "the room is full");
+        let html = format!("<img src='{large}'><img src='{large}'>").replacen(&large, &small, 1);
+        assert_eq!(shown(&html), (2, 64_000_100));
     }
 }

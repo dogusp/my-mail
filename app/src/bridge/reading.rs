@@ -67,6 +67,7 @@ pub mod qobject {
         #[qproperty(QString, state, READ, NOTIFY)]
         #[qproperty(QString, folder_text, READ, NOTIFY)]
         #[qproperty(QString, count_text, READ, NOTIFY)]
+        #[qproperty(QString, order_text, READ, NOTIFY)]
         #[qproperty(QString, missing_text, READ, NOTIFY)]
         #[qproperty(QString, subject, READ, NOTIFY)]
         #[qproperty(bool, unread, READ, NOTIFY)]
@@ -82,6 +83,10 @@ pub mod qobject {
         /// Unfolds messages in place of the line that stands for them.
         #[qinvokable]
         fn show_more(self: Pin<&mut Reading>, row: i32);
+
+        /// Turns a long conversation round: the oldest at the top, or the newest again.
+        #[qinvokable]
+        fn turn_round(self: Pin<&mut Reading>);
 
         /// Asks for the body again.
         #[qinvokable]
@@ -217,8 +222,9 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 24] = [
+const ROLES: [&str; 25] = [
     "moreText",
+    "heading",
     "open",
     "unread",
     "sender",
@@ -330,6 +336,7 @@ pub struct ReadingRust {
     state: QString,
     folder_text: QString,
     count_text: QString,
+    order_text: QString,
     missing_text: QString,
     subject: QString,
     unread: bool,
@@ -356,6 +363,7 @@ impl Default for ReadingRust {
             state: QString::from(face.state),
             folder_text: QString::default(),
             count_text: QString::default(),
+            order_text: QString::default(),
             missing_text: QString::default(),
             subject: QString::default(),
             unread: false,
@@ -549,6 +557,7 @@ impl qobject::Reading {
         }
         text!(folder_text, folder_text_changed);
         text!(count_text, count_text_changed);
+        text!(order_text, order_text_changed);
         text!(missing_text, missing_text_changed);
         text!(subject, subject_changed);
         if before.unread != next.unread {
@@ -610,6 +619,10 @@ impl qobject::Reading {
 
     fn show_more(self: Pin<&mut Self>, row: i32) {
         self.with_row(row, ReadingView::show_more);
+    }
+
+    fn turn_round(self: Pin<&mut Self>) {
+        self.with(ReadingView::turn_round);
     }
 
     fn try_again(self: Pin<&mut Self>, row: i32) {
@@ -736,26 +749,27 @@ impl qobject::Reading {
         let text = |text: &str| QVariant::from(&QString::from(text));
         match role - FIRST_ROLE {
             0 => text(&row.more),
-            1 => QVariant::from(&row.open),
-            2 => QVariant::from(&row.unread),
-            3 => text(&row.sender),
-            4 => text(&row.address),
-            5 => text(&row.initials),
-            6 => text(&row.summary),
-            7 => text(&row.time),
-            8 => text(&row.preview),
-            9 => text(&row.spoken_name),
-            10 => QVariant::from(&row.name_mismatch),
-            11 => QVariant::from(&row.pictures_blocked),
-            12 => text(&row.pictures_from),
-            13 => text(row.body_state),
-            14 => text(&row.body_text),
-            15 => text(&row.page),
-            16 => QVariant::from(&row.paper),
-            17 => text(&row.error_reason),
-            18 => text(&row.error_details),
+            1 => text(&row.heading),
+            2 => QVariant::from(&row.open),
+            3 => QVariant::from(&row.unread),
+            4 => text(&row.sender),
+            5 => text(&row.address),
+            6 => text(&row.initials),
+            7 => text(&row.summary),
+            8 => text(&row.time),
+            9 => text(&row.preview),
+            10 => text(&row.spoken_name),
+            11 => QVariant::from(&row.name_mismatch),
+            12 => QVariant::from(&row.pictures_blocked),
+            13 => text(&row.pictures_from),
+            14 => text(row.body_state),
+            15 => text(&row.body_text),
+            16 => text(&row.page),
+            17 => QVariant::from(&row.paper),
+            18 => text(&row.error_reason),
+            19 => text(&row.error_details),
             part => {
-                usize::try_from(part - 19).map_or_else(|_| QVariant::default(), |at| held.part(at))
+                usize::try_from(part - 20).map_or_else(|_| QVariant::default(), |at| held.part(at))
             }
         }
     }

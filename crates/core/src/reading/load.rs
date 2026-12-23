@@ -13,7 +13,7 @@ use my_mail_graph::{
     AttachmentId, BodyContent, GraphClient, GraphError, MessageId as GraphMessageId,
 };
 use my_mail_model::{MessageId, ServerId};
-use my_mail_pictures::{MAX_PICTURE_BYTES, Picture};
+use my_mail_pictures::{MAX_PICTURE_BYTES, Picture, PictureRoom};
 use my_mail_sanitize::{Limits, Policy, RemoteContent, Sanitized, sanitize};
 use my_mail_store::{
     AttachmentKind, AttachmentRecord, BodyKind, Keeping, KeptBody, MessageToRead, Store, StoreError,
@@ -387,11 +387,12 @@ impl<M: Mailbox> Reader<M> {
         let mut parts = HashMap::new();
         let mut missing = Vec::new();
         let mut room = MAX_PARTS_BYTES;
+        let mut space = PictureRoom::beside(message.report().data_pixels);
         for (content_id, record) in wanted {
             match self.store.part(id, record.server_id.clone()).await {
                 Ok(Some(bytes)) => {
                     room = room.saturating_sub(bytes.len());
-                    if let Some(picture) = picture(bytes).await {
+                    if let Some(picture) = picture(bytes, &mut space).await {
                         parts.insert(content_id, picture);
                     }
                 }
@@ -404,7 +405,8 @@ impl<M: Mailbox> Reader<M> {
         }
         if !missing.is_empty() {
             let kept = parts.clone();
-            let mut fetching = std::pin::pin!(self.fetch_parts(job, missing, room, &mut parts));
+            let mut fetching =
+                std::pin::pin!(self.fetch_parts(job, missing, (room, space), &mut parts));
             if tokio::time::timeout(self.pictures_patience, &mut fetching)
                 .await
                 .is_err()
@@ -436,7 +438,7 @@ impl<M: Mailbox> Reader<M> {
         &self,
         job: &Job,
         missing: Vec<(String, AttachmentRecord)>,
-        mut room: usize,
+        (mut room, mut space): (usize, PictureRoom),
         parts: &mut HashMap<String, Picture>,
     ) {
         let id = job.message.message.id;
@@ -450,7 +452,7 @@ impl<M: Mailbox> Reader<M> {
                 async move {
                     let bytes = self.fetch_part(message, &record).await?;
                     let kept = Arc::new(bytes.clone());
-                    Some((content_id, record, kept, picture(bytes).await?))
+                    Some((content_id, record, kept, read(bytes).await?))
                 }
             })
             .buffer_unordered(PICTURES_AT_A_TIME);
@@ -458,7 +460,7 @@ impl<M: Mailbox> Reader<M> {
             let Some((content_id, record, bytes, picture)) = got else {
                 continue;
             };
-            if bytes.len() > room {
+            if bytes.len() > room || !fits(&picture, &mut space) {
                 continue;
             }
             room -= bytes.len();
@@ -575,9 +577,10 @@ pub(super) async fn inside(store: &Store, id: MessageId, body: Arc<KeptBody>) ->
     let Ok(message) = prepare(Arc::clone(&body), RemoteContent::Block).await else {
         return inside;
     };
+    let mut space = PictureRoom::beside(message.report().data_pixels);
     for (_, record) in parts_of(&message, &body.attachments) {
         if let Ok(Some(bytes)) = store.part(id, record.server_id.clone()).await
-            && picture(bytes).await.is_some()
+            && picture(bytes, &mut space).await.is_some()
         {
             inside.insert(record.server_id);
         }
@@ -610,8 +613,21 @@ pub(super) fn files_of(
         .collect()
 }
 
+/// Reads a picture for which the message's others leave room.
+async fn picture(bytes: Vec<u8>, space: &mut PictureRoom) -> Option<Picture> {
+    read(bytes).await.filter(|picture| fits(picture, space))
+}
+
+/// Takes the room of a picture. One that has none stays a file of the message.
+fn fits(picture: &Picture, space: &mut PictureRoom) -> bool {
+    space
+        .take(picture)
+        .inspect_err(|error| tracing::debug!(%error, "a part of a message is not shown"))
+        .is_ok()
+}
+
 /// Reads a picture away from the runtime's threads.
-async fn picture(bytes: Vec<u8>) -> Option<Picture> {
+async fn read(bytes: Vec<u8>) -> Option<Picture> {
     let read = tokio::task::spawn_blocking(move || Picture::read(bytes)).await;
     match read.ok()? {
         Ok(picture) => Some(picture),

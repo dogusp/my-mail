@@ -39,7 +39,7 @@ pub enum ListFilter {
 /// list around.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SortBy {
-    /// Newest first.
+    /// Newest first; the Flagged favourite: what is due first, and what has no day last.
     #[default]
     Date,
     /// By the sender's name (the first To recipient's in Sent Items and Drafts, where the row

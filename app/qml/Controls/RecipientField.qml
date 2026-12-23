@@ -20,6 +20,8 @@ FocusScope {
     required property string fieldName
     required property var recipients
     required property var suggestions
+    // Nothing more is taken.
+    property bool readOnly: false
     property int labelWidth: Theme.composeLabelWidth
     // What sits at the row's far edge (the Cc and Bcc buttons).
     property alias trailing: trailingRow.data
@@ -182,7 +184,8 @@ FocusScope {
                 objectName: field.fieldName + "Chip" + index
                 maximumWidth: list.width
                 width: implicitWidth
-                onImplicitWidthChanged: Qt.callLater(field.arrange)
+                // A chip that came a moment before its window closes is measured when the field has gone.
+                onImplicitWidthChanged: if (field) Qt.callLater(field.arrange)
                 onEditRequested: field.edit(index)
                 onRemoveRequested: field.removeChip(index, activeFocus)
                 onActiveFocusChanged: field.chipFocused = activeFocus
@@ -249,6 +252,7 @@ FocusScope {
             padding: 0
             verticalAlignment: TextInput.AlignVCenter
             selectByMouse: true
+            readOnly: field.readOnly
             inputMethodHints: Qt.ImhEmailCharactersOnly | Qt.ImhNoAutoUppercase
             opacity: field.hiddenCount > 0 ? 0 : 1
             font.family: Theme.fontFamily
@@ -267,7 +271,7 @@ FocusScope {
             }
             onActiveFocusChanged: {
                 // What was typed is somebody to write to, also when the user goes on elsewhere.
-                if (!activeFocus)
+                if (!activeFocus && !inputMenu.taken)
                     field.commit()
             }
 
@@ -290,6 +294,12 @@ FocusScope {
                     field.focusChip(chips.count - 1)
                 else
                     event.accepted = false
+            }
+
+            FieldMenu {
+                id: inputMenu
+
+                target: inputField
             }
 
             Accessible.role: Accessible.EditableText
@@ -321,6 +331,12 @@ FocusScope {
         }
 
         objectName: "completion"
+
+        readonly property PopupName spokenName: PopupName {
+            popup: completion
+            name: "Suggestions"
+        }
+
         parent: inputField
         y: inputField.height + Theme.space6
         margins: Theme.space6

@@ -106,6 +106,7 @@ FocusScope {
         property string filter
 
         objectName: "filterMenu"
+        name: (parent as FilterChip)?.text ?? ""
         y: parent ? parent.height + Theme.space4 : 0
         width: Math.min(implicitWidth, Theme.searchWidth)
         margins: Theme.space6

@@ -212,6 +212,7 @@ async fn a_nearly_full_disk_is_said_and_nothing_is_fetched() {
         accounts: vec![(bench.account, 0)],
         free: Some(NEARLY_FULL - 1),
         nearly_full: true,
+        freed: false,
     };
     assert_eq!(bench.event().await, expected);
     a_while().await;
@@ -230,7 +231,7 @@ async fn space_is_told_while_the_page_is_open_and_freed() {
             StorageEvent::Space { accounts, .. } if accounts[0].1 > "plan".len() as u64 => {
                 break accounts[0].1;
             }
-            StorageEvent::Space { .. } => {}
+            StorageEvent::Space { freed, .. } => assert!(!freed),
             other => panic!("{other:?}"),
         }
     };
@@ -242,18 +243,33 @@ async fn space_is_told_while_the_page_is_open_and_freed() {
         other => panic!("{other:?}"),
     }
     match bench.event().await {
-        StorageEvent::Space { accounts, .. } => assert_eq!(accounts, [(bench.account, 0)]),
+        StorageEvent::Space {
+            accounts, freed, ..
+        } => {
+            assert_eq!(accounts, [(bench.account, 0)]);
+            assert!(freed, "what was there is fetched when it is opened");
+        }
         other => panic!("{other:?}"),
     }
     // It stays free: what is there is not fetched again.
     a_while().await;
     assert_eq!(bench.fake.asked("GET /messages/m"), 1);
-    // Choosing a time fetches it again, and a closed page hears nothing.
-    bench.send(StorageCommand::Close);
+    // Choosing a time fetches it again.
     bench
         .settings
         .send_modify(|settings| settings.keep_offline = KeepOffline::OneYear);
+    match bench.event().await {
+        StorageEvent::Space { freed, .. } => assert!(!freed),
+        other => panic!("{other:?}"),
+    }
     bench.asks("GET /messages/m", 2).await;
+    // A closed page hears nothing.
+    bench.send(StorageCommand::Close);
+    a_while().await;
+    while bench.events.try_recv().is_some() {}
+    bench.message("n", 0).await;
+    bench.inputs.send(Input::Changed).unwrap();
+    bench.asks("GET /messages/n", 1).await;
     a_while().await;
     assert_eq!(bench.events.try_recv(), None);
 }

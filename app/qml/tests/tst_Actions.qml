@@ -38,6 +38,7 @@ TestCase {
             Core.TimeChoices { id: times }
             Core.CommandPalette { id: palette }
             Core.Shortcuts { id: shortcuts }
+            Core.MessageSource { id: messageSource }
 
             Button { id: before; x: 20; y: 20; text: "Before" }
             Button { id: anchor; x: 480; y: 20; text: "Anchor" }
@@ -53,6 +54,7 @@ TestCase {
                 timeChoices: times
                 commandPalette: palette
                 shortcuts: shortcuts
+                messageSource: messageSource
                 anchorFor: (command) => anchor
                 folderAt: (point) => parent.rowUnder
             }
@@ -186,6 +188,61 @@ TestCase {
         tryCompare(w.host, "capturing", false)
     }
 
+    // --- The source of a message --------------------------------------------------------------------
+
+    function openSource(w: var): var {
+        const dialog = findChild(w.host, "messageSource")
+        messageSourceOf(w).state = "loading"
+        w.commands.requested("view-source")
+        tryCompare(dialog, "opened", true)
+        return dialog
+    }
+
+    function messageSourceOf(w: var): var {
+        return w.host.messageSource
+    }
+
+    function test_source_is_plain_text_that_the_keys_scroll() {
+        const w = open()
+        const source = messageSourceOf(w)
+        const dialog = openSource(w)
+        const text = findChild(dialog.contentItem, "sourceText")
+        verify(findChild(dialog.contentItem, "sourceLoading").visible)
+        verify(dialog.closeButton.activeFocus)
+        verify(w.host.capturing)
+        source.text = "Subject: <b>Plans</b>\n" + "https://example.com\n".repeat(200)
+        source.note = "This is the beginning of a long message."
+        source.state = "shown"
+        verify(text.activeFocus && text.readOnly)
+        compare(text.textFormat, Text.PlainText)
+        compare(text.text, source.text)
+        compare(findChild(dialog.contentItem, "sourceNote").text, source.note)
+        const flick = text.parent.parent
+        keyClick(Qt.Key_End)
+        compare(flick.contentY, flick.contentHeight - flick.height)
+        keyClick(Qt.Key_Home)
+        compare(flick.contentY, 0)
+        keyClick(Qt.Key_Escape)
+        tryCompare(dialog, "visible", false)
+        compare(source.calls, ["close"])
+        compare(text.text, "")
+        verify(w.before.activeFocus)
+    }
+
+    function test_source_that_could_not_be_loaded_is_tried_again() {
+        const w = open()
+        const source = messageSourceOf(w)
+        const dialog = openSource(w)
+        source.problem = "You're offline. Try again when you're back online."
+        source.state = "failed"
+        const failed = findChild(dialog.contentItem, "sourceFailed")
+        verify(failed.visible && failed.button.activeFocus)
+        compare(failed.note, source.problem)
+        keyClick(Qt.Key_Space)
+        compare(source.calls, ["tryAgain"])
+        verify(!failed.visible && dialog.closeButton.activeFocus)
+    }
+
     // --- Quick actions ------------------------------------------------------------------------------
 
     Component {
@@ -247,15 +304,23 @@ TestCase {
         compare(w.actions.calls.length, 3)
     }
 
-    function test_selection_bar_in_a_narrow_list() {
-        Session.textScale = 1.5
+    function test_selection_bar_in_a_narrow_list_data() {
+        return [{ tag: "at the usual size", scale: 1, all: true }, { tag: "at the largest", scale: 1.5, all: false }]
+    }
+
+    function test_selection_bar_in_a_narrow_list(data) {
+        Session.textScale = data.scale
         const w = open()
         w.actions.select(12)
         const bar = createTemporaryObject(selectionBar, w, { width: Theme.listPaneMin, actions: w.actions })
         const count = findChild(bar, "selectionCount")
         const all = findChild(bar, "selectionAll")
-        verify(all.mapToItem(bar, 0, 0).x >= count.mapToItem(bar, 0, 0).x, "the buttons stay right of the count")
-        verify(findChild(bar, "selectionClear").mapToItem(bar, 0, 0).x + findChild(bar, "selectionClear").width <= bar.width)
+        const clear = findChild(bar, "selectionClear")
+        verify(!count.truncated, "how many there are is said whole")
+        compare(all.visible, data.all, "the box takes all of them too")
+        const from = item => item.mapToItem(bar, 0, 0).x
+        verify(from(all.visible ? all : clear) >= from(count) + count.implicitWidth)
+        verify(from(clear) + clear.width <= bar.width - Theme.space10)
     }
 
     function test_several_pane() {
@@ -319,6 +384,24 @@ TestCase {
         keyClick(Qt.Key_Escape)
         w.before.forceActiveFocus()
         compare(field.said, ["cancelled"])
+    }
+
+    function test_the_menu_of_the_name_is_part_of_renaming() {
+        const w = open()
+        const field = createTemporaryObject(renaming, w, { y: 100 })
+        field.start()
+        keyClick(Qt.Key_X)
+        keyClick(Qt.Key_Menu)
+        const menu = findChild(field.input, "fieldPointer").parent.menu
+        tryCompare(menu, "opened", true)
+        wait(100)
+        compare(field.said, [])
+        keyClick(Qt.Key_Escape)
+        tryCompare(field.input, "activeFocus", true)
+        compare(field.said, [])
+        keyClick(Qt.Key_Y)
+        keyClick(Qt.Key_Return)
+        compare(field.said, ["accepted xy"])
     }
 
     function test_rename_elsewhere_keeps_it() {

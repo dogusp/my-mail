@@ -84,7 +84,8 @@ pub fn question_words(question: &Question) -> [String; 3] {
         QuestionKind::Folder { folder } => [
             format!("Delete the folder {} permanently?", folder.as_str()),
             match question.messages {
-                0 => FINAL.to_owned(),
+                // Nothing in it was asked about, and nothing keeps mail out until it is gone.
+                0 => format!("Mail that arrives in it at the last moment is deleted too. {FINAL}"),
                 _ => format!("{are} {FINAL}"),
             },
             "Delete the folder".to_owned(),
@@ -108,7 +109,8 @@ pub fn drag_text(selected: &SelectionFacts) -> String {
 pub fn drop_text(folder: &str) -> (String, String) {
     const MOVE: &str = "Move to ";
     let text = format!("{MOVE}{folder}");
-    let marks = utf16_marks(&text, &[MOVE.len()..text.len()]);
+    let name = MOVE.len()..text.len();
+    let marks = utf16_marks(&text, std::slice::from_ref(&name));
     (text, marks)
 }
 
@@ -169,7 +171,10 @@ mod tests {
             let folder = folder.clone();
             ask(QuestionKind::Folder { folder }, messages)
         };
-        assert_eq!(gone(0)[1], "This can't be undone.");
+        assert_eq!(
+            gone(0)[1],
+            "Mail that arrives in it at the last moment is deleted too. This can't be undone."
+        );
         assert!(gone(4)[1].starts_with("4 messages will be deleted permanently."));
         assert_eq!(gone(4)[2], "Delete the folder");
     }

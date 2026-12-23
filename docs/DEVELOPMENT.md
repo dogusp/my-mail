@@ -22,7 +22,7 @@ with its bundled `rust-lld` (below).
 Fedora packages:
 
 ```bash
-sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ dbus-daemon gnome-keyring
+sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ dbus-daemon gnome-keyring at-spi2-core
 ```
 
 `qt6-qtdeclarative-devel` also gives `qmltestrunner` and `qmllint`, which the tests run;
@@ -137,10 +137,13 @@ push. `cargo test --workspace` runs everything, headless (no display is needed):
 | `crates/pictures` unit tests, `tests/fetch.rs` | the pictures of a message that its reader allowed: the formats and their sizes read from the bytes, everything else refused; the fetcher against a fake web server with TLS: what it says about the reader, redirects checked each time, private addresses, sizes, time-outs, and a fetch given up |
 | `app` unit tests in `src/bridge/mail_page.rs`, `mail_body.rs` | the message view's rules without an engine: one address for each load, answered once; parts and pictures only for the page that may have them; when a page counts as shown, crashes, trying again, which links are reported |
 | `app/tests/mail_view.rs` | the message view in the real Qt WebEngine, in its sandbox, without a display: the hostile messages of `crates/sanitize` and `mail_view_hostile.txt`, sanitised and as they are, against a server that must see no connection and a file nobody may open; allowed pictures; links, keys, the wheel, find, copy, PDF; the page's process killed. Needs unprivileged user namespaces: in a container, one whose seccomp and AppArmor rules allow them |
+| `app/tests/many_views.rs` | twelve message views that end and begin while others are drawn, on KWin's virtual display with the computer's graphics card: the interface must not freeze (ARCHITECTURE §7.2). `MY_MAIL_MANY_VIEWS_GPU=1` shows the freeze with NVIDIA's driver. Skipped without `kwin_wayland` |
+| `app/tests/read_aloud.rs` | what a screen reader gets of HTML messages (AT-SPI): their words in order, every view of a conversation, the links by name with the keyboard, nothing that was taken out. `MY_MAIL_DESK=wayland` for Wayland. Skipped without `at-spi2-core` or a display |
 | `crates/search` | the search box's language (any text reads, and reads the same when written again), dates, folding of letters in many scripts, highlighting; `tests/searching.rs`: the index on a real SQLite with the store's safety settings, every filter, and that what is found is what is marked; `tests/kql.rs`: the server's query, and that nothing typed becomes syntax |
 | `app` unit tests | the command line, the event dispatcher, the bridge's view of the core's status |
 | `app/tests/qml.rs` | `qmltestrunner` on `app/qml/tests/` with `QT_QPA_PLATFORM=offscreen`, and `qmllint` on the module. **Any QML warning fails it.** The main window's views run against stand-ins of objects the bridge does not have yet; `the_main_window_s_contract_is_kept` keeps those the same as ARCHITECTURE §9.3. `tst_MessageList` scrolls and jumps in 100 000 rows, with a bound on the time and on the rows alive |
 | `app/tests/accounts.rs`, `app/tests/mail.rs` | the built binary (with the `test-endpoints` feature) end to end, typed on with the keyboard only (XTEST) on an X server of its own (`Xvfb`, or a rootful `Xwayland` inside `kwin_wayland --virtual`): `gnome-keyring-daemon` and fake `OpenURI` (it plays the browser) and `NetworkMonitor` portals on a private `dbus-daemon`, a fake identity platform and Microsoft Graph with a mailbox, `XDG_DATA_HOME` and `HOME` in the test's folder. **Accounts:** a full sign-in from first start (the portal gets `x11:<window>`), adding the same account again, Cancel (the loopback listener closes), a locked keyring then Continue, Delete then Undo, Delete then the toast's time running out (the row and the keyring item are deleted), and a restart keeping the list and its order. **Mail:** the first load, a conversation opened and closed, the end of the list, a change on the server, the filter, Focused and Other, another folder; offline and back, a refused sign-in signed in again from the list, removal and Undo, a restart without a network that shows the stored mail at once; an account added from the folder pane. Both follow the app's debug log (`sign-in shown`, `accounts shown`, `list shown`, `focus moved`, …) and read the keyring and the database directly |
+| `app/tests/writing.rs` | writing and sending on the same desk, with files on the fake Graph (single requests, upload sessions) and the fake `FileChooser`. **A mail:** saved, closed, opened again from Drafts, sent once, undone, my-mail quitting meanwhile. **Files:** the question about a file that is spoken of, a large upload, changed and deleted on the disk after they were chosen, taken out, refused, too large, a picture in the text, a forward with its files. **The Outbox:** offline and back, refused and tried again, a lost answer, deleted and brought back. **Windows:** two at once, a reply moved to its own, half-typed recipients. **Waiting:** Send, Close, quitting and a crash while a file is being copied (a file lease holds it up). **Another device** changes the draft. **Signatures** by account and kind. **The pointer:** controls are found by their accessible names (AT-SPI, `at-spi2-core`). `MY_MAIL_DESK=wayland` runs the keyboard tests on native Wayland (`KWin` takes the keys through its fake input; what switches windows or clicks needs X11), `MY_MAIL_THEME=dark` in dark. One test takes minutes and is `#[ignore]`d: `-- --ignored nobody_knows` |
 | `app/tests/daily.rs` | the same way, with a calendar on the fake Graph and a fake `org.freedesktop.Notifications` on the private bus: the next-meeting card, the agenda with the keyboard, "Join" through the portal and when it fails, a notification clicked (the window is raised, the message opened), its "Archive" and "Mark as read", none for a list that is looked at, and both switches of Settings → Notifications |
 | `app/tests/app.rs` | the built binary, offscreen: it opens without a single Qt or QML warning, shows the core's status, and exits 0 on `SIGTERM` and `SIGINT` (also during start-up and twice); `--help`, `--version`, bad `--theme`, Qt's own options, output to a full device, a core that cannot start |
 
@@ -225,7 +228,7 @@ It opens Microsoft's sign-in page through the OpenURI portal (or prints the addr
 yourself), waits until the browser comes back (Ctrl+C stops it), refuses a personal account for
 `work` and a work account for `personal`, and stores the token as "my-mail live test: work" (or
 `personal`). A slot holds one credential: signing it in again replaces what it held. Those items carry their own attributes (`xdg:schema` =
-`io.github.dogusp.MyMail.LiveTestCredential`, `purpose` = `live-test`, `slot` = `work` or
+`io.github.dogusp.my-mail.LiveTestCredential`, `purpose` = `live-test`, `slot` = `work` or
 `personal`), which never match a real account's, so the app never picks up a test account and the
 tests never pick up a real one. The credentials stay valid as long as the tests run now and then:
 each run saves the refresh token Microsoft rotates. After about 90 days unused, or when Microsoft
@@ -281,6 +284,12 @@ test (compositing detection) needs an X server, and with `CI` set (GitHub sets i
 than skips without one; everything else draws offscreen. The container's locale is set to
 `C.UTF-8`, since Qt warns about a non-UTF-8 locale and the tests fail on any Qt warning.
 
+The test container is `--privileged`, for one reason: the message view starts only with Chromium's
+sandbox, which needs unprivileged user namespaces. Docker's default seccomp profile refuses them
+(measured: `unshare: Operation not permitted`), and Ubuntu 24.04's AppArmor setting takes the rights in
+them away, so the first step turns that setting off on GitHub's throwaway machine. The tests
+still run as the user `ci` without any capability. The sandbox itself is never turned off.
+
 Every action is pinned to a full commit SHA and every container image to a digest, with the release
 named in a comment. Update them by hand: look up the new release, read its notes, replace SHA and
 comment together. The workflow token can only read the repository.
@@ -299,9 +308,9 @@ To run what the Clippy and tests job runs, in the same image and as a user other
 copy of the working tree (from the repository root):
 
 ```bash
-podman run --rm -v "$PWD":/src:ro,z registry.fedoraproject.org/fedora:45 bash -euc '
+podman run --rm --privileged --shm-size=1g -v "$PWD":/src:ro,z registry.fedoraproject.org/fedora:45 bash -euc '
   dnf -y -q --setopt=install_weak_deps=False install qt6-qtbase-devel qt6-qtdeclarative-devel \
-    qt6-qtsvg gcc-c++ dbus-daemon gnome-keyring xorg-x11-server-Xvfb xorg-x11-xauth tar util-linux \
+    qt6-qtsvg qt6-qtwebengine-devel gcc-c++ dbus-daemon gnome-keyring at-spi2-core xorg-x11-server-Xvfb xorg-x11-xauth tar util-linux \
     shadow-utils rustup
   useradd --create-home --uid 1001 ci
   mkdir /home/ci/src
@@ -318,7 +327,7 @@ podman run --rm -v "$PWD":/src:ro,z registry.fedoraproject.org/fedora:45 bash -e
 
 ## Flatpak
 
-The package is `packaging/flatpak/io.github.dogusp.MyMail.yml` (ARCHITECTURE §10), with the
+The package is `packaging/flatpak/io.github.dogusp.my-mail.yml` (ARCHITECTURE §10), with the
 desktop file, the AppStream metadata and the icon next to it. Install the tools once:
 
 ```bash
@@ -329,19 +338,31 @@ flatpak install --user flathub-beta org.kde.Sdk//6.12-beta org.kde.Platform//6.1
 flatpak install --user flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
 ```
 
-**The runtime.** my-mail needs Qt 6.12. On 2026-12-15 Flathub's stable remote has KDE runtime 6.11
-(Qt 6.11.3) at most; the 6.12 runtime is on `flathub-beta`, under the branch `6.12-beta`, built on
-freedesktop 26.08 (hence `rust-stable//26.08`). When Flathub publishes `org.kde.Platform//6.12`,
-`runtime-version` becomes `'6.12'` and the beta remote is no longer needed, here and in CI. That has
-to happen before the Flathub submission: Flathub accepts only stable runtimes.
+**The runtime** (decided 2026-12-23): `org.kde.Platform` 6.12, used only as the carrier of Qt.
+
+- *Qt 6.12 is the LTS series* and what the app is developed and tested with. The 6.11 series got its last
+  release (6.11.3) in October 2026 and its open-source support ended on 2026-09-30, so its WebEngine, which
+  shows untrusted mail, would live on fixes picked by hand.
+- *WebEngine is in the 6.12 runtime itself* (since 2026-11-04, with the patches that make Chromium's
+  sandbox through Flatpak), so the manifest has no `base`. There is no 6.12 branch of
+  `io.qt.qtwebengine.BaseApp` and its maintainers plan none.
+- *Not stable yet:* on 2026-12-23 it is on `flathub-beta` only, as `6.12-beta`, built on 2026-11-15 with Qt
+  6.12.0. That Qt has a fault that 6.12.1 (and 6.11.3) has not: a list that comes from a signal's `var`
+  argument is empty in a function that takes `list<string>`, so such a list is made anew before it is
+  handed on (`ComposeView.qml`, dropped files). The stable runtime is to have 6.12.1. KDE renamed the branch to `6.12` for Flathub on 2026-12-20; the first try to publish it, on
+  2026-12-22, failed because its builds were not finished, and they have succeeded since.
+
+When `flatpak remote-info flathub org.kde.Platform//6.12` answers, `runtime-version` becomes `'6.12'` and the
+beta remote goes, here and in CI. That has to happen before the Flathub submission: Flathub
+accepts only stable runtimes.
 
 Build, install and run it:
 
 ```bash
 flatpak-builder --user --install --install-deps-from=flathub --force-clean \
   --state-dir ~/.cache/my-mail-flatpak/state ~/.cache/my-mail-flatpak/build \
-  packaging/flatpak/io.github.dogusp.MyMail.yml
-flatpak run io.github.dogusp.MyMail
+  packaging/flatpak/io.github.dogusp.my-mail.yml
+flatpak run io.github.dogusp.my-mail
 ```
 
 `flatpak run` does not pass signals on to the sandbox: `timeout 10 flatpak run …` ends the
@@ -371,7 +392,7 @@ and connection): `Cargo.lock` already has every crate's checksum. To update thos
 `test-endpoints` feature, which the app's own dev-dependencies turn on, so every `cargo test` and
 `cargo build --all-targets` binary has it. Such a binary reads test-only settings from the
 environment (`MY_MAIL_TEST_IDENTITY_PLATFORM`, a fake identity platform, sign-in address and
-Microsoft Graph), and a
+Microsoft Graph; `MY_MAIL_TEST_PICTURE_SERVER`, a server for remote pictures), and a
 release must never ship one. `cargo build --release -p my-mail`, which the manifest runs, does not
 enable the feature, and `packaging/check-release-binary.sh` proves it on the binary itself: it exits
 0 when the binary is clean, 1 when it contains a test hook, and 2 when the path is missing, empty,
@@ -398,8 +419,8 @@ packaging/check-release-binary.sh target/debug/my-mail     # "contains the test 
 Validate the metadata after editing it:
 
 ```bash
-desktop-file-validate packaging/flatpak/io.github.dogusp.MyMail.desktop
-appstreamcli validate --explain packaging/flatpak/io.github.dogusp.MyMail.metainfo.xml
+desktop-file-validate packaging/flatpak/io.github.dogusp.my-mail.desktop
+appstreamcli validate --explain packaging/flatpak/io.github.dogusp.my-mail.metainfo.xml
 ```
 
 **Permissions** (`finish-args`), the narrowest that work, each with its reason in the manifest:
@@ -407,12 +428,29 @@ appstreamcli validate --explain packaging/flatpak/io.github.dogusp.MyMail.metain
 (X11 shared memory), `--device=dri` (the GPU, for Qt Quick) and `--share=network` (Microsoft Graph
 and the sign-in's loopback redirect). Nothing else: the light/dark and accessibility settings,
 notifications, the file chooser, opening links and the keyring all go through portals, which need no
-permission. The KDE runtime hands every app KDE's settings file (`kdeglobals`) and three KDE
-session-bus names; my-mail uses none of them, and the manifest takes them away again. A new
-permission needs a reason in the manifest and in the commit message.
+permission. The message view's sandbox needs none either: WebEngine asks Flatpak's own portal for it. The
+KDE runtime hands every app KDE's settings file (`kdeglobals`), which the manifest takes away
+again, and a few KDE session-bus names, which stay: my-mail uses none of them, but Flathub refuses every
+manifest with `--no-talk-name` and grants no exception. A new permission needs a reason in the
+manifest and in the commit message.
+
+**Flathub's own check** is `flatpak-builder-lint`; run it before the submission, on the manifest and on the
+repository that `flatpak-builder --repo=…` wrote:
+
+```bash
+flatpak install --user flathub org.flatpak.Builder
+flatpak run --command=flatpak-builder-lint --filesystem="$PWD" org.flatpak.Builder \
+  manifest packaging/flatpak/io.github.dogusp.my-mail.yml
+```
+
+On 2026-12-23 it refuses one thing that is still to do: the metadata has no screenshots. The app id
+names the repository, as Flathub asks of an id under `io.github.`: `io.github.dogusp.my-mail` stands for
+`github.com/dogusp/my-mail` (with four parts, the linter's `get_proj_url` takes the last one as it is, so
+`my_mail` would not be found). An id cannot be changed after the submission. A D-Bus object path cannot
+hold a `-`: ours is `/io/github/dogusp/my_mail`, as the Desktop Entry specification writes it.
 
 The metadata's licence is `GPL-3.0-or-later AND Ubuntu-font-1.0`: the binary contains the Ubuntu
-Sans fonts. Both licence texts are installed under `/app/share/licenses/io.github.dogusp.MyMail/`:
+Sans fonts. Both licence texts are installed under `/app/share/licenses/io.github.dogusp.my-mail/`:
 `UBUNTU-FONT-LICENCE.txt`, and `my-mail/LICENSE`, which flatpak-builder installs by itself.
 
 ## Releases

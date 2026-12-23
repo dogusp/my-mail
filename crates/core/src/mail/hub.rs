@@ -196,6 +196,16 @@ impl<M: Mailbox> Hub<M> {
                 biased;
                 input = inputs.recv() => match input {
                     Some(Input::Command(command)) => self.command(command).await,
+                    Some(Input::Wrote { account, roles }) => {
+                        let running = self.running.get(&account);
+                        if let Some(engine) = running.and_then(|one| one.engine.as_ref()) {
+                            engine.wrote(roles);
+                        }
+                    }
+                    Some(Input::Touched(touched)) => {
+                        self.touched(&touched);
+                        self.tell_at = Some(Instant::now());
+                    }
                     Some(Input::Shutdown(reply)) => {
                         self.stop().await;
                         let _ = reply.send(());
@@ -414,6 +424,11 @@ impl<M: Mailbox> Hub<M> {
             }
             MailCommand::SetFavourite { folder, favourite } => {
                 let kept = self.store.set_favourite(folder, favourite).await;
+                self.changed_pane(kept);
+                self.tell().await;
+            }
+            MailCommand::SwapFavourites { one, other } => {
+                let kept = self.store.swap_favourites(one, other).await;
                 self.changed_pane(kept);
                 self.tell().await;
             }

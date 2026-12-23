@@ -78,6 +78,24 @@ TestCase {
         Core.Notifications {}
     }
 
+    Component {
+        id: writingObject
+
+        Core.Writing {}
+    }
+
+    function test_the_writing_page_has_the_whole_height() {
+        const root = make()
+        root.dialog.writing = createTemporaryObject(writingObject, testCase)
+        root.settings.sections = ["Accounts", "Writing"]
+        root.settings.section = 1
+        root.dialog.openFromPointer()
+        tryCompare(root.dialog, "opened", true)
+        const page = findChild(root.dialog.contentItem, "writingPage")
+        const around = findChild(root.dialog.contentItem, "settingsPage")
+        tryVerify(() => page.mapToItem(around, 0, page.height).y >= around.height - Theme.settingsContentPaddingBottom - 1)
+    }
+
     // The page has the dialog's whole height: nothing is cut off while there is room under it.
     function test_the_notifications_page_has_the_whole_height() {
         const root = make()
@@ -388,7 +406,7 @@ TestCase {
         compare(page.list.count, 3, "Shift+Delete is not this key")
         keyClick(Qt.Key_Delete)
         compare(names(h), ["Alex Morgan", "Jordan Ellis"])
-        compare(h.accounts.calls, ["removeAccount 1"])
+        compare(h.accounts.calls, ["askRemoval 1"])
         compare(page.list.currentIndex, 1, "the next account takes its place")
         verify(page.listControl.activeFocus)
         verify(page.listControl.visualFocus, "the keyboard's focus shows")
@@ -561,7 +579,7 @@ TestCase {
         tryVerify(() => page.menu.opened)
         mouseClick(findChild(page.menu.contentItem, "menuRemove"))
         compare(names(h), ["Alex Morgan", "Jordan Ellis"])
-        compare(h.accounts.calls, ["removeAccount 1"])
+        compare(h.accounts.calls, ["askRemoval 1"])
         tryVerify(() => h.host.toast.opened)
         compare(h.host.toast.message, "Removed sam.lee@example.org from my-mail. Its mail stays on the server.")
         compare(h.host.toast.actionText, "Undo")
@@ -573,6 +591,177 @@ TestCase {
         compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"], "back where it was")
         compare(h.toasts.calls, ["act"])
         tryVerify(() => !h.host.toast.visible)
+    }
+
+    // --- Asking before a removal that would lose something (§3.10) --------------------------
+
+    readonly property string lost: "2 unsent messages and 1 change that hasn't reached the server would be lost. Everything else stays on the server."
+
+    // Delete on the second account opens the question, with Cancel focused.
+    function ask(h) {
+        const page = openFromKeyboard(h)
+        h.accounts.lost = lost
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Delete)
+        tryVerify(() => page.removalQuestion.opened)
+        return page
+    }
+
+    function test_a_removal_that_loses_something_asks_first() {
+        const h = make()
+        const page = ask(h)
+        const question = page.removalQuestion
+        compare(question.title, "Remove sam.lee@example.org?")
+        compare(findChild(question.contentItem, "confirmMessage").text, lost)
+        const cancel = findChild(question.contentItem, "confirmCancel")
+        const act = findChild(question.contentItem, "confirmAct")
+        compare(act.text, "Remove anyway")
+        verify(act.destructive)
+        tryVerify(() => cancel.visualFocus, 1000, "Cancel has the focus, and shows it")
+        compare(h.accounts.count, 3)
+        verify(!h.host.toast.visible)
+        keyClick(Qt.Key_Tab)
+        verify(act.activeFocus)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => h.accounts.count === 2)
+        compare(names(h), ["Alex Morgan", "Jordan Ellis"])
+        compare(h.accounts.calls, ["askRemoval 1", "answerRemoval true"])
+        tryVerify(() => !question.visible)
+        tryVerify(() => page.listControl.visualFocus)
+        compare(page.list.currentIndex, 1)
+        tryVerify(() => h.host.toast.opened)
+        keySequence("Ctrl+Z")
+        compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"])
+    }
+
+    function test_the_account_stays_data() {
+        return [
+            { tag: "Esc", how: "esc" },
+            { tag: "Enter on Cancel", how: "enter" },
+            { tag: "a click on Cancel", how: "click" }
+        ]
+    }
+
+    function test_the_account_stays(data) {
+        const h = make()
+        const page = ask(h)
+        const cancel = findChild(page.removalQuestion.contentItem, "confirmCancel")
+        tryVerify(() => cancel.activeFocus)
+        if (data.how === "esc")
+            keyClick(Qt.Key_Escape)
+        else if (data.how === "enter")
+            keyClick(Qt.Key_Return)
+        else
+            mouseClick(cancel)
+        tryVerify(() => !page.removalQuestion.visible)
+        compare(h.accounts.count, 3)
+        compare(h.accounts.calls, ["askRemoval 1", "answerRemoval false"])
+        verify(h.dialog.visible, "Settings stays open")
+        tryVerify(() => page.listControl.activeFocus)
+        compare(page.list.currentIndex, 1)
+        // It can be asked again.
+        keyClick(Qt.Key_Delete)
+        tryVerify(() => page.removalQuestion.opened)
+    }
+
+    function test_the_question_from_the_menu_with_the_pointer() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        h.accounts.lost = lost
+        page.list.currentIndex = 1
+        waitForRendering(rowAt(page, 1))
+        mouseClick(rowAt(page, 1), 60, 20, Qt.RightButton)
+        tryVerify(() => page.menu.opened)
+        mouseClick(findChild(page.menu.contentItem, "menuRemove"))
+        const question = page.removalQuestion
+        tryVerify(() => question.opened && !page.menu.visible)
+        const cancel = findChild(question.contentItem, "confirmCancel")
+        verify(cancel.activeFocus, "the closing menu does not take the focus")
+        verify(!cancel.visualFocus)
+        mouseClick(findChild(question.contentItem, "confirmAct"))
+        compare(names(h), ["Alex Morgan", "Jordan Ellis"])
+        tryVerify(() => page.listControl.activeFocus)
+        verify(!page.listControl.visualFocus)
+    }
+
+    function test_the_last_account_after_the_question_data() {
+        return [
+            { tag: "removed", undo: false },
+            { tag: "undone at once", undo: true }
+        ]
+    }
+
+    function test_the_last_account_after_the_question(data) {
+        const h = make()
+        h.accounts.remove(1, 2)
+        const page = openFromKeyboard(h)
+        h.accounts.lost = lost
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Delete)
+        tryVerify(() => page.removalQuestion.opened)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Space)
+        compare(h.accounts.count, 0)
+        if (data.undo) {
+            verify(page.removalQuestion.visible, "still going")
+            h.accounts.undoRemove()
+        }
+        tryVerify(() => !page.removalQuestion.visible)
+        const next = data.undo ? page.listControl : page.addButton
+        tryVerify(() => next.visualFocus)
+    }
+
+    function test_a_slow_answer() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        h.accounts.slow = true
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Delete)
+        keyClick(Qt.Key_Delete)
+        compare(h.accounts.count, 3, "nothing goes before the answer")
+        h.accounts.reply()
+        compare(names(h), ["Sam Lee", "Jordan Ellis"], "one account, however often Delete was pressed")
+        h.accounts.reply()
+        compare(h.accounts.count, 2)
+    }
+
+    function test_leaving_withdraws_the_removal_data() {
+        return [
+            { tag: "another section", how: "section" },
+            { tag: "Settings closed", how: "close" },
+            { tag: "a sign-in", how: "add" }
+        ]
+    }
+
+    function test_leaving_withdraws_the_removal(data) {
+        const h = make()
+        const page = openFromKeyboard(h)
+        h.accounts.slow = true
+        h.accounts.lost = lost
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Delete)
+        if (data.how === "section")
+            h.settings.showSection(1)
+        else if (data.how === "close")
+            h.dialog.close()
+        else
+            page.addAccount()
+        tryCompare(h.accounts, "calls", ["askRemoval 0", "answerRemoval false"])
+        h.accounts.reply()
+        compare(h.accounts.count, 3)
+        const question = findChild(h.dialog, "removalQuestion")
+        verify(!question || !question.visible)
+    }
+
+    function test_the_account_goes_while_it_is_asked_about() {
+        const h = make()
+        const page = ask(h)
+        h.accounts.vanish()
+        tryVerify(() => !page.removalQuestion.visible)
+        compare(names(h), ["Alex Morgan", "Jordan Ellis"], "and no other goes with it")
+        compare(h.accounts.calls, ["askRemoval 1"])
+        tryVerify(() => page.listControl.activeFocus)
     }
 
     function test_ctrl_z_undoes_a_removal_inside_settings() {
@@ -758,5 +947,113 @@ TestCase {
         mouseRelease(second, 300, 20)
         compare(h.accounts.calls, [])
         compare(names(h), ["Alex Morgan", "Sam Lee", "Jordan Ellis"])
+    }
+
+    Component {
+        id: preferencesObject
+
+        Core.Preferences {}
+    }
+
+    function insideOf(item, dialog) {
+        for (let at = item; at; at = at.parent) {
+            if (at === dialog.contentItem.parent)
+                return true
+        }
+        return false
+    }
+
+    // The first drop-down of a page.
+    function dropDownIn(item) {
+        for (const child of item.children) {
+            if (child.visible && child.choices !== undefined && child.enabled)
+                return child
+            const found = dropDownIn(child)
+            if (found)
+                return found
+        }
+        return null
+    }
+
+    // The keyboard stays in Settings when something opened from it closes, also after the fade.
+    function test_the_keyboard_stays_in_settings_data() {
+        const rows = []
+        for (const from of ["keyboard", "pointer"]) {
+            for (const what of ["drop-down", "sign-in"]) {
+                for (const end of what === "drop-down" ? ["escape", "choice", "outside", "again"]
+                                                       : ["escape", "close", "finished"])
+                    for (const reduced of from === "keyboard" ? [false, true] : [false])
+                        rows.push({ tag: what + ", " + from + ", " + end + (reduced ? ", reduced motion" : ""),
+                                    from: from, what: what, end: end, reduced: reduced })
+            }
+        }
+        return rows
+    }
+
+    function test_the_keyboard_stays_in_settings(data) {
+        Session.reduceMotion = data.reduced
+        const h = make()
+        const dialog = h.dialog
+        dialog.preferences = createTemporaryObject(preferencesObject, testCase)
+        h.settings.sections = ["Accounts", "Mail"]
+        h.settings.section = data.what === "sign-in" ? 0 : 1
+        if (data.from === "keyboard")
+            dialog.openFromKeyboard()
+        else
+            dialog.openFromPointer()
+        tryCompare(dialog, "opened", true)
+        wait(0)
+        const button = data.what === "sign-in" ? dialog.accountsPage.addButton
+                                               : dropDownIn(dialog.contentItem)
+        verify(button)
+        const rounds = data.end === "again" ? 3 : 1
+        for (let round = 0; round < rounds; ++round) {
+            if (data.from === "keyboard") {
+                button.forceActiveFocus(Qt.TabFocusReason)
+                keyClick(Qt.Key_Space)
+            } else {
+                mouseClick(button)
+            }
+            const popup = data.what === "sign-in" ? dialog.signInDialog : menuOf(button)
+            tryCompare(popup, "opened", true)
+            const window = testCase.Window.window
+            const outside = []
+            const record = () => {
+                const item = window.activeFocusItem
+                if (!insideOf(item, dialog) && !insideOf(item, popup))
+                    outside.push(String(item))
+            }
+            window.activeFocusItemChanged.connect(record)
+            if (data.end === "choice") {
+                keyClick(Qt.Key_Down)
+                keyClick(Qt.Key_Return)
+            } else if (data.end === "outside") {
+                mouseClick(dialog.contentItem, dialog.contentItem.width - 4, dialog.contentItem.height - 4)
+            } else if (data.end === "close") {
+                popup.close()
+            } else if (data.end === "finished") {
+                h.signIn.finished("a3")
+                dialog.signInDialog.close()
+            } else {
+                keyClick(Qt.Key_Escape)
+            }
+            tryCompare(popup, "visible", false)
+            wait(50)
+            window.activeFocusItemChanged.disconnect(record)
+            compare(outside, [], "the keyboard was outside for a moment")
+            verify(insideOf(testCase.Window.window.activeFocusItem, dialog),
+                   "the keyboard is on " + testCase.Window.window.activeFocusItem)
+        }
+        verify(dialog.opened)
+        keyClick(Qt.Key_Escape)
+        tryCompare(dialog, "visible", false)
+    }
+
+    function menuOf(button) {
+        for (const one of button.data) {
+            if (one.objectName === "dropDownMenu")
+                return one
+        }
+        return null
     }
 }

@@ -27,6 +27,7 @@ QtObject {
     property color accentOn: dark ? "#0d0f12" : "#ffffff"
     property color accentHover: dark ? "#89bef3" : "#004990"
     property color selection: dark ? "#203f5f" : "#bfd2e6"
+    property color paperSelection: "#bfd2e6"
 
     signal quitRequested()
 
@@ -57,5 +58,6 @@ QtObject {
         accentOn = Qt.binding(() => dark ? "#0d0f12" : "#ffffff")
         accentHover = Qt.binding(() => dark ? "#89bef3" : "#004990")
         selection = Qt.binding(() => dark ? "#203f5f" : "#bfd2e6")
+        paperSelection = "#bfd2e6"
     }
 }

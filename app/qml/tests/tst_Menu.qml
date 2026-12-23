@@ -20,6 +20,7 @@ TestCase {
 
             property alias menu: menu
             property int ran: 0
+            property int pressed: 0
             property string last
 
             function run(text: string) {
@@ -37,10 +38,13 @@ TestCase {
                 x: 10
                 y: 10
                 text: "Open"
+                onClicked: root.pressed++
             }
 
             Menu {
                 id: menu
+
+                name: "Account"
 
                 x: 20
                 y: 60
@@ -192,6 +196,49 @@ TestCase {
         tryVerify(() => findChild(h, "opener").activeFocus, 1000, "the focus goes back")
     }
 
+    function test_the_ends_and_tab_data() {
+        return [{ tag: "keyboard", keyboard: true }, { tag: "pointer", keyboard: false }]
+    }
+
+    // Home and End, and Tab goes the way Down does: a disabled item and a line are passed.
+    function test_the_ends_and_tab(data) {
+        const h = make()
+        const begin = () => {
+            if (data.keyboard)
+                h.menu.openFromKeyboard()
+            else
+                h.menu.open()
+            tryVerify(() => h.menu.opened)
+        }
+        begin()
+        keyClick(Qt.Key_End)
+        verify(item(h, "remove").visualFocus)
+        compare(h.menu.currentIndex, 4)
+        keyClick(Qt.Key_Tab)
+        verify(item(h, "first").visualFocus, "round the end")
+        keyClick(Qt.Key_Tab)
+        verify(item(h, "keys").visualFocus)
+        keyClick(Qt.Key_Backtab)
+        verify(item(h, "first").visualFocus)
+        keyClick(Qt.Key_Backtab)
+        verify(item(h, "remove").visualFocus)
+        keyClick(Qt.Key_Home)
+        verify(item(h, "first").visualFocus)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.menu.visible)
+        begin()
+        if (!data.keyboard)
+            keyClick(Qt.Key_Tab)
+        verify(item(h, "first").visualFocus)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.menu.visible)
+        begin()
+        keyClick(Qt.Key_Backtab)
+        verify(item(h, "remove").visualFocus)
+        keyClick(Qt.Key_Down)
+        verify(item(h, "remove").visualFocus, "Down stays at the end")
+    }
+
     function test_escape_closes() {
         const h = make()
         h.menu.openFromKeyboard()
@@ -199,6 +246,22 @@ TestCase {
         keyClick(Qt.Key_Escape)
         tryVerify(() => !h.menu.visible)
         compare(h.ran, 0)
+    }
+
+    function test_keys_right_after_escape_are_not_the_menu_s() {
+        const h = make()
+        const opener = findChild(h, "opener")
+        opener.forceActiveFocus(Qt.TabFocusReason)
+        h.menu.openFromKeyboard()
+        tryVerify(() => item(h, "first").activeFocus)
+        keyClick(Qt.Key_Escape)
+        verify(h.menu.visible, "it still fades")
+        verify(opener.activeFocus && opener.visualFocus)
+        keyClick(Qt.Key_Space)
+        compare(h.pressed, 1, "the button hears it")
+        compare(h.ran, 0)
+        tryVerify(() => !h.menu.visible)
+        verify(opener.activeFocus)
     }
 
     function test_first_letters_jump() {
@@ -233,5 +296,14 @@ TestCase {
         h.menu.open()
         tryVerify(() => h.menu.opened)
         verify(h.menu.width > Theme.menuWidth)
+    }
+
+    // A popup is no item: its own item says its name, also a later one.
+    function test_it_says_its_name() {
+        const h = make()
+        const item = h.menu.contentItem.parent
+        compare(item.Accessible.name, "Account")
+        h.menu.name = "Folder"
+        compare(item.Accessible.name, "Folder")
     }
 }

@@ -249,6 +249,9 @@ Dialog {
                     }
 
                     Loader {
+                        id: writingLoader
+
+                        objectName: "writingPage"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: active
@@ -258,7 +261,9 @@ Dialog {
                         }
                     }
 
+                    // Keeps the title at the top while no page takes the height.
                     Item {
+                        visible: !accountsLoader.active && !writingLoader.active
                         Layout.fillHeight: true
                     }
                 }

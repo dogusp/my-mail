@@ -29,6 +29,13 @@ impl ToFetch {
     }
 }
 
+/// From when mail is kept for `months` (`None`: from ever), in Unix milliseconds.
+fn since(now: i64, months: Option<u32>) -> i64 {
+    months.map_or(i64::MIN, |months| {
+        now.saturating_sub(i64::from(months).saturating_mul(MONTH))
+    })
+}
+
 impl Store {
     /// How many bytes of texts and files are kept for each account, in the accounts' order. What two
     /// accounts share counts for both.
@@ -120,6 +127,23 @@ impl Store {
         .await
     }
 
+    /// Whether "Free up space" still leaves mail of the last `months` (`None`: any mail) to be fetched
+    /// only when it is opened ([`Store::free_up`]).
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn freed_within(&self, months: Option<u32>) -> Result<bool, StoreError> {
+        let since = since(Timestamp::now().unix_millis(), months);
+        self.call(move |connection, path| {
+            let db = Db::new(connection, path);
+            let freed: Option<i64> =
+                db.first("SELECT freed_at FROM space_freed", [], |row| row.get(0))?;
+            Ok(freed.is_some_and(|freed| freed > since))
+        })
+        .await
+    }
+
     /// What is not here yet of the mail of `account` from the last `months` (`None`: all of it), at
     /// most `limit` messages, the newest first and only older ones than `before`, the place of the
     /// last one looked at. Junk and what was deleted are left out: few open them, and junk is not
@@ -138,9 +162,7 @@ impl Store {
         let now = Timestamp::now().unix_millis();
         self.call(move |connection, path| {
             let db = Db::new(connection, path);
-            let since = months.map_or(i64::MIN, |months| {
-                now.saturating_sub(i64::from(months).saturating_mul(MONTH))
-            });
+            let since = since(now, months);
             let freed: Option<i64> =
                 db.first("SELECT freed_at FROM space_freed", [], |row| row.get(0))?;
             let (at, id) = before.map_or((i64::MAX, i64::MAX), |(at, id)| {

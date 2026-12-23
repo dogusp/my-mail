@@ -39,6 +39,7 @@ FocusScope {
     required property var timeChoices
     required property var commandPalette
     required property var shortcuts
+    required property var messageSource
     // What is written and what waits to go out, and what makes the ComposeParts of a draft (§9.7).
     required property var compose
     required property var outbox
@@ -615,6 +616,7 @@ FocusScope {
             height: parent.height
             visible: screen.outboxShown
             outbox: screen.outbox
+            onLeaveRequested: screen.focusList(Qt.TabFocusReason)
         }
 
         AgendaMeeting {
@@ -668,6 +670,7 @@ FocusScope {
         timeChoices: screen.timeChoices
         commandPalette: screen.commandPalette
         shortcuts: screen.shortcuts
+        messageSource: screen.messageSource
         anchorFor: (command) => {
             // The dates belong to the flag's button, and to Snooze's.
             const owner = { "flag-date": "toggle-flag", "snooze-date": "snooze" }[command] ?? command

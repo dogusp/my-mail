@@ -143,82 +143,16 @@ SettingsPage {
             Accessible.name: "Licences"
         }
 
-        Rectangle {
+        PlainTextBox {
             id: textBox
 
+            textName: "licenceText"
             x: page.narrow ? 0 : names.width + Theme.space18
             y: page.narrow ? names.height + Theme.space12 : 0
             width: parent.width - x
             height: page.boxHeight
-            radius: Theme.radiusCard
-            color: Theme.window
-            border.width: Theme.borderWidth
-            border.color: Theme.border
-
-            Flickable {
-                id: textFlick
-
-                anchors.fill: parent
-                anchors.margins: Theme.borderWidth
-                contentWidth: width
-                contentHeight: licenceText.implicitHeight
-                boundsBehavior: Flickable.StopAtBounds
-                acceptedButtons: Qt.NoButton
-                clip: true
-
-                T.ScrollBar.vertical: ScrollBar {}
-
-                T.TextArea {
-                    id: licenceText
-
-                    objectName: "licenceText"
-                    width: textFlick.width
-                    height: Math.max(textFlick.height, implicitHeight)
-                    implicitHeight: contentHeight + topPadding + bottomPadding
-                    topPadding: Theme.space14
-                    bottomPadding: Theme.space14
-                    leftPadding: Theme.space16
-                    rightPadding: Theme.space16
-                    readOnly: true
-                    selectByMouse: true
-                    textFormat: Text.PlainText
-                    wrapMode: TextEdit.Wrap
-                    font.family: Theme.monoFontFamily
-                    font.pixelSize: Theme.note
-                    color: Theme.textSoft
-                    selectionColor: Theme.selection
-                    selectedTextColor: Theme.text
-                    text: page.licences.text
-                    onTextChanged: textFlick.contentY = 0
-
-                    // Read only: the keys scroll, and Tab goes on.
-                    Keys.onPressed: (event) => {
-                        const line = Theme.shortcutRowHeight
-                        const step = event.key === Qt.Key_Down ? line : event.key === Qt.Key_Up ? -line
-                                   : event.key === Qt.Key_PageDown || event.key === Qt.Key_Space ? textFlick.height - line
-                                   : event.key === Qt.Key_PageUp ? line - textFlick.height
-                                   : event.key === Qt.Key_Home ? -textFlick.contentHeight
-                                   : event.key === Qt.Key_End ? textFlick.contentHeight : 0
-                        if (step === 0 || event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier))
-                            return
-                        textFlick.contentY = Math.max(0, Math.min(textFlick.contentHeight - textFlick.height,
-                                                                  textFlick.contentY + step))
-                        event.accepted = true
-                    }
-
-                    background: Item {
-                        FocusRing {
-                            shown: licenceText.activeFocus
-                            inside: true
-                            targetRadius: Theme.radiusCard
-                        }
-                    }
-
-                    Accessible.role: Accessible.EditableText
-                    Accessible.readOnly: true
-                    Accessible.name: "Text of the licence"
-                }
-            }
+            name: "Text of the licence"
+            text: page.licences.text
         }
     }
 }

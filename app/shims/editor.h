@@ -29,6 +29,10 @@ void loadText(QQuickTextDocument* document, const QString& html, double lineHeig
 // The text as HTML, for Rust to read: quotes have the margins `<blockquote>` has.
 QString textHtml(QQuickTextDocument* document, int start, int end);
 
+// A number that is another one after each edit, undo and redo included, and stays while the text is only
+// laid out or highlighted again. Qt's `textChanged` comes for those too.
+int textRevision(QQuickTextDocument* document);
+
 // What the characters from `start` to `end` all are, or, when these are the same, what typing there
 // gives: `bold`, `italic`, `underline`, `bulleted`, `numbered`, `quote`.
 QStringList textStates(QQuickTextDocument* document, int start, int end);

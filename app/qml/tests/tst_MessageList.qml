@@ -51,7 +51,12 @@ TestCase {
 
     function make(properties) {
         const host = createTemporaryObject(hostComponent, testCase, properties ?? {})
+        // The pointer stays where the test before left it, and a row under it hides its marks for
+        // the quick actions: it goes beside the list, and the frame after knows.
+        mouseMove(testCase, testCase.width - 1, testCase.height - 1)
         waitForRendering(host)
+        const view = list(host).contentItem
+        tryVerify(() => !view.contentItem.children.some(row => row.pointed === true), 5000, "no row is under the pointer")
         return host
     }
 
@@ -307,6 +312,26 @@ TestCase {
         mouseClick(badge, badge.width + 2, -2)
         compare(host.messages.calls[1], "setExpanded 0 false", "24 px around it count too")
         compare(host.messages.count, 7)
+    }
+
+    function test_a_row_says_its_place_and_whether_it_is_open() {
+        const host = make()
+        const total = host.messages.count
+        compare(row(host, 0).Accessible.description, "1 of " + total + ". " + host.messages.get(0).preview)
+        compare(row(host, 1).place, "2 of " + total)
+        verify(row(host, 0).Accessible.expandable && !row(host, 0).Accessible.expanded)
+        verify(!row(host, 2).Accessible.expandable)
+        focusList(host)
+        host.messages.selectRow(1)
+        host.messages.setExpanded(0, true)
+        waitForRendering(host)
+        verify(row(host, 0).Accessible.expanded)
+        const here = host.messages.currentRow
+        verify(here > 1, "it moved down")
+        compare(row(host, here).place, "2 of " + total, "nothing is read out again under the keys")
+        keyClick(Qt.Key_Down)
+        compare(row(host, here).place, (here + 1) + " of " + host.messages.count)
+        compare(row(host, here + 1).place, (here + 2) + " of " + host.messages.count)
     }
 
     function test_conversation_with_the_keys() {
@@ -691,6 +716,9 @@ TestCase {
         verify(item("showPreviews").marked && item("densityComfortable").marked)
         verify(!item("sortFrom").marked && !item("orderReversed").marked && !item("densityCompact").marked)
         compare([item("orderNatural").text, item("orderReversed").text], ["Newest first", "Oldest first"])
+        compare(item("sortFrom").text, "From")
+        host.messages.peopleText = "To"
+        compare(item("sortFrom").text, "To", "in Sent Items and Drafts")
         verify(!item("sortSize"), "not by size: the owner decided")
         host.messages.sortBy("from")
         verify(!item("showConversations").enabled, "only a list by date has conversations")
@@ -834,7 +862,7 @@ TestCase {
         const maya = row(host, 0)
         compare(maya.Accessible.role, Accessible.ListItem)
         compare(maya.Accessible.name, "Unread. Maya Lindqvist. Draft of the talk. 09:12.")
-        compare(maya.Accessible.description, "Attached is the reworked opening. The second half")
+        compare(maya.Accessible.description, "1 of 7. Attached is the reworked opening. The second half")
         verify(!maya.Accessible.selected)
         maya.Accessible.pressAction()
         verify(maya.Accessible.selected)

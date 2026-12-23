@@ -834,6 +834,21 @@ TestCase {
         second.destroy()
     }
 
+    // The keys belong to the window again as soon as Settings begins to close.
+    function test_keys_right_after_settings() {
+        Session.screen = "accounts"
+        const list = find("messageList")
+        list.forceActiveFocus(Qt.TabFocusReason)
+        keySequence("Ctrl+,")
+        tryVerify(() => window.settingsDialog.opened)
+        keyClick(Qt.Key_Escape)
+        verify(window.settingsDialog.visible, "it still fades")
+        verify(list.activeFocus, "the focus is back at once")
+        verify(findChild(window, "commandShortcuts").listening)
+        keySequence("Ctrl+,")
+        tryVerify(() => window.settingsDialog.opened, 1000, "and it opens again")
+    }
+
     // --- What M7 brought --------------------------------------------------------------------------
 
     // Every section has its objects (DESIGN §3.9).
@@ -886,9 +901,6 @@ TestCase {
 
     // A link that waits for an account, under the sign-in card.
     function test_a_link_waits_on_the_first_start() {
-        // The window's smallest size grows with the line, and goes back.
-        ignoreWarning("This plugin does not support propagateSizeHints()")
-        ignoreWarning("This plugin does not support propagateSizeHints()")
         Session.screen = "first-start"
         const line = find("mailLinkWaiting")
         verify(!line.visible)
@@ -896,9 +908,42 @@ TestCase {
         verify(line.visible)
         const card = window.signInCard
         verify(line.mapToItem(null, 0, 0).y >= card.mapToItem(null, 0, card.height).y)
-        window.height = window.minimumHeight
-        tryVerify(() => line.mapToItem(null, 0, line.height).y <= window.height, 1000,
-                  "in the smallest window too: " + line.mapToItem(null, 0, line.height).y + ", " + card.height)
+    }
+
+    // The smallest window stays the one DESIGN promises (800 × 560); what does not fit scrolls.
+    function test_the_first_start_in_the_smallest_window() {
+        Session.screen = "first-start"
+        Notices.waitingText = "Your message to mara.lindqvist@example.com opens when an account is added."
+        const page = find("firstStartPage")
+        const line = find("mailLinkWaiting")
+        const card = window.signInCard
+        compare(window.minimumHeight, Theme.windowMinHeight)
+        window.width = Theme.windowMinWidth
+        window.height = Theme.windowMinHeight
+        tryVerify(() => page.contentHeight > page.height, 1000, page.contentHeight + " in " + page.height)
+        compare(card.mapToItem(page.contentItem, 0, 0).y, Theme.space16, "nothing is above the page's start")
+        tryCompare(findChild(page, "scrollHandle"), "opacity", 1, 1000, "it says that there is more")
+        // The keyboard brings each button on screen, and the wheel the line.
+        const first = window.activeFocusItem
+        verify(first)
+        let steps = 0
+        do {
+            keyClick(Qt.Key_Tab)
+            const item = window.activeFocusItem
+            let owner = item
+            while (owner && owner !== card)
+                owner = owner.parent
+            // The header's own buttons are always there.
+            if (!owner)
+                continue
+            const top = item.mapToItem(page, 0, 0).y
+            verify(top >= 0 && top + item.height <= page.height, item + " at " + top)
+        } while (window.activeFocusItem !== first && ++steps < 20)
+        mouseWheel(page, page.width / 2, page.height / 2, 0, -2400)
+        tryVerify(() => line.mapToItem(page, 0, line.height).y <= page.height)
+        window.height = Theme.windowHeight
+        tryCompare(page, "contentY", 0)
+        compare(page.contentHeight, page.height)
     }
 
     // A mail link started my-mail: only its writing window shows, until the main one is wanted.

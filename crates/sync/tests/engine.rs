@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::Bench;
-use my_mail_model::{ListFilter, ListScope, ListView};
+use my_mail_model::{FolderRole, ListFilter, ListScope, ListView};
 use my_mail_store::WindowStart;
 use my_mail_sync::{Activity, FirstLoad, Notice};
 use serde_json::json;
@@ -615,4 +615,27 @@ async fn the_to_me_filter_knows_the_accounts_other_addresses() {
         .collect();
     assert_eq!(ids, ["mine"]);
     assert_eq!(bench.fake.mailbox().asked("proxyAddresses"), 1);
+}
+
+/// A draft was saved past the engine. The server's list of changes has it only later.
+#[tokio::test]
+async fn what_was_saved_elsewhere_shows_even_when_the_changes_lag() {
+    let mut bench = Bench::new().await;
+    bench.config.after_write = [Duration::from_secs(1), Duration::from_secs(2)];
+    bench.start();
+    bench.up_to_date().await;
+    let asked = bench.fake.mailbox().requests.len();
+    bench.engine().wrote(&[FolderRole::Drafts]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while bench.fake.mailbox().requests.len() == asked {
+        assert!(std::time::Instant::now() < deadline, "it looks at once");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(bench.ids("f-drafts").await, [] as [String; 0]);
+    bench.fake.mailbox().add_message("late", "f-drafts", 7);
+    bench
+        .until(|notice| matches!(notice, Notice::Messages(changes) if changes.added.len() == 1))
+        .await;
+    assert_eq!(bench.ids("f-drafts").await, ["late"]);
 }

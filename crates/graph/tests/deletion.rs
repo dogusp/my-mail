@@ -133,11 +133,7 @@ async fn the_way_is_walked_down_before_anything_is_deleted() {
                     "GET",
                     "/me/mailFolders/bin/childFolders/inner?$select=id"
                 ),
-                part(
-                    "1",
-                    "POST",
-                    "/me/mailFolders/bin/childFolders/inner/permanentDelete"
-                ),
+                part("1", "DELETE", "/me/mailFolders/bin/childFolders/inner"),
             ],
         ]
     );

@@ -70,6 +70,9 @@ SettingsPage {
         acceptedButtons: Qt.NoButton
         interactive: contentHeight > height
         keyNavigationEnabled: false
+        // No rows made ahead: a search that leaves fewer rows than the one being made next has Qt look for
+        // a row that is gone ("DelegateModel::cancel: index out range"). These rows are light.
+        cacheBuffer: 0
         T.ScrollBar.vertical: ScrollBar {}
         Accessible.role: Accessible.List
         Accessible.name: "Allowed senders"

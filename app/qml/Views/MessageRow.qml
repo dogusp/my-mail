@@ -77,6 +77,22 @@ Item {
 
     readonly property bool conversation: conversationCount > 1
 
+    // How many rows the list has.
+    property int rowCount: 0
+    // "3 of 159". Qt has no way to tell a screen reader the place in a list of which only the rows
+    // on screen exist: it would count those. It stays as it is while the keys are here, because a
+    // description that changes under them is read out again, with every message that comes.
+    property string place
+    readonly property bool here: focusShown || (listFocused && selected)
+
+    Binding {
+        target: row
+        property: "place"
+        value: (row.index + 1) + " of " + row.rowCount
+        when: !row.here && row.rowCount > 0
+        restoreMode: Binding.RestoreNone
+    }
+
     // The keys have come to the line under the row.
     function announceMore() {
         row.Accessible.announce(moreText)
@@ -537,13 +553,15 @@ Item {
 
     Accessible.role: Accessible.ListItem
     Accessible.name: loaded ? spokenName : "Getting this message…"
-    Accessible.description: loaded ? preview : ""
+    Accessible.description: !loaded ? place : preview.length > 0 ? place + ". " + preview : place
+    Accessible.expandable: conversation
+    Accessible.expanded: conversation && expanded
     Accessible.selectable: true
     Accessible.selected: filled
     Accessible.checkable: selecting
     Accessible.checked: selecting && checked
     Accessible.focusable: true
-    Accessible.focused: focusShown || (listFocused && selected)
+    Accessible.focused: here
     Accessible.onPressAction: pressed()
     Accessible.onToggleAction: {
         if (selecting)

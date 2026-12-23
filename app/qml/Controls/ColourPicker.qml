@@ -18,9 +18,19 @@ T.Popup {
     readonly property int columns: 5
     // The colour the keys are on; `colours.length` is Automatic.
     property int index: 0
-    property Item returnFocusTo: null
+    property alias returnFocusTo: focusKeeper.returnFocusTo
 
     signal chosen(color colour)
+
+    readonly property PopupName spokenName: PopupName {
+        popup: picker
+        name: "Text colour"
+    }
+
+    // Gives the focus back first (PopupFocus.leave()).
+    function close() {
+        keeper.close()
+    }
 
     function chosenIndex(): int {
         for (let at = 0; at < colours.length; ++at) {
@@ -56,7 +66,7 @@ T.Popup {
     margins: Theme.space6
     modal: false
     focus: true
-    closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutsideParent
+    closePolicy: keeper.leaving ? T.Popup.NoAutoClose : T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutsideParent
     implicitWidth: implicitContentWidth + leftPadding + rightPadding
     implicitHeight: implicitContentHeight + topPadding + bottomPadding
 
@@ -67,11 +77,13 @@ T.Popup {
         index = at >= 0 ? at : colours.length
     }
     onOpened: focusChoice()
-    onClosed: {
-        const target = returnFocusTo
-        returnFocusTo = null
-        if (target)
-            target.forceActiveFocus(Qt.PopupFocusReason)
+    // Whether it has the keys of the window; not while it fades away.
+    readonly property bool engaged: keeper.engaged
+    readonly property PopupFocus keeper: PopupFocus {
+        id: focusKeeper
+
+        popup: picker
+        reason: Qt.PopupFocusReason
     }
 
     background: FloatingSurface {}
@@ -90,9 +102,6 @@ T.Popup {
                 return
             event.accepted = true
         }
-
-        Accessible.role: Accessible.PopupMenu
-        Accessible.name: "Text colour"
 
         MenuLabel {
             text: "Text colour"
@@ -170,7 +179,10 @@ T.Popup {
 
             Accessible.role: Accessible.RadioButton
             Accessible.name: text
-            Accessible.checked: picker.current.length === 0
+            readonly property SpokenCheck spokenCheck: SpokenCheck {
+                button: automatic
+                on: picker.current.length === 0
+            }
         }
     }
 

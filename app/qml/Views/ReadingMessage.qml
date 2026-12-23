@@ -12,6 +12,8 @@ Item {
     required property int index
     // This is no message but the line in place of folded ones.
     required property string moreText
+    // The date heading above it; empty for none.
+    required property string heading
     required property bool open
     required property bool unread
     required property string sender
@@ -37,6 +39,9 @@ Item {
     required property string errorDetails
 
     readonly property bool isMore: moreText.length > 0
+    // Between the heading and the message, as between two messages.
+    property real gap: Theme.space14
+    readonly property real cardTop: headingText.visible ? headingText.height + gap : 0
     property bool detailsShown: false
 
     // On screen or about to be (the pane says so): only then a folded message is more than its
@@ -44,6 +49,13 @@ Item {
     property bool near: false
     readonly property real foldedHeight: Math.max(Theme.avatarCard, Theme.textBaseLine)
                                          + 2 * Theme.space10 + 2 * Theme.borderWidth
+
+    // Near enough for the view of an HTML message, which the pane decides.
+    property bool live: false
+    // Its page is not drawn (yet), so how high it is may be a guess.
+    readonly property bool waiting: hasPage && ((whole.item as Whole)?.waiting ?? true)
+    readonly property bool starved: pageView?.starved ?? false
+    readonly property bool hasPage: open && !isMore && bodyState === "html"
 
     // The core's object, whose rows these are.
     property var reading
@@ -71,7 +83,7 @@ Item {
     // The keyboard goes on here.
     function takeFocus() {
         near = true
-        const stop = open ? (whole.item as Whole)?.senderItem : folded.item as Item
+        const stop = isMore ? more.item as Item : open ? (whole.item as Whole)?.senderItem : folded.item as Item
         stop?.forceActiveFocus(Qt.TabFocusReason)
     }
 
@@ -83,12 +95,30 @@ Item {
     }
 
     objectName: "readingMessage"
-    implicitHeight: isMore ? more.height : open ? whole.y + whole.height + (card ? Theme.space14 : 0) : foldedHeight
+    implicitHeight: isMore ? more.height
+                  : open ? whole.y + whole.height + (card ? Theme.space14 : 0) : cardTop + foldedHeight
+
+    Label {
+        id: headingText
+
+        objectName: "messageHeading"
+        visible: message.heading.length > 0
+        width: parent.width
+        topPadding: Theme.space2
+        bottomPadding: Theme.space2
+        textStyle: Label.Sm
+        weight: Theme.weightMedium
+        tone: Label.Muted
+        text: message.heading
+        elide: Text.ElideRight
+        Accessible.role: Accessible.Heading
+    }
 
     Rectangle {
         objectName: "messageCard"
         visible: message.card && !message.isMore
         anchors.fill: parent
+        anchors.topMargin: message.cardTop
         radius: Theme.radiusCard
         color: Theme.none
         border.width: Theme.borderWidth
@@ -98,6 +128,7 @@ Item {
     Loader {
         id: folded
 
+        y: message.cardTop
         width: parent.width
         height: message.foldedHeight
         active: !message.open && message.near && !message.isMore
@@ -130,7 +161,7 @@ Item {
         id: whole
 
         x: message.card ? Theme.space16 : 0
-        y: message.card ? Theme.space14 : 0
+        y: message.cardTop + (message.card ? Theme.space14 : 0)
         width: parent.width - 2 * x
         active: message.open
         sourceComponent: Whole {}
@@ -139,6 +170,7 @@ Item {
     component Whole: Column {
         readonly property alias senderItem: senderRow
         readonly property var pageView: messageBody.pageView
+        readonly property bool waiting: messageBody.wantsPlaceholder
 
         spacing: message.card ? Theme.space10 : Theme.space14
 
@@ -285,6 +317,7 @@ Item {
             search: message.search
             reading: message.reading
             htmlView: message.htmlView
+            live: message.live
         }
     }
 }

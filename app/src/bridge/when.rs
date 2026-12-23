@@ -410,9 +410,10 @@ impl Calendar {
                 } else {
                     format!("{} {}", then.date, then.month_name())
                 };
-                match then.year == self.now.year {
-                    true => day,
-                    false => format!("{day} {}", then.year),
+                if then.year == self.now.year {
+                    day
+                } else {
+                    format!("{day} {}", then.year)
                 }
             }
         };
@@ -453,18 +454,20 @@ impl Calendar {
     pub(crate) fn whole(&self, day: Day) -> String {
         let day = Local::on(day);
         let (weekday, month) = (short(day.weekday()), day.month_name());
-        match self.style.month_first {
-            false => format!("{weekday} {} {month} {}", day.date, day.year),
-            true => format!("{weekday}, {month} {}, {}", day.date, day.year),
+        if self.style.month_first {
+            format!("{weekday}, {month} {}, {}", day.date, day.year)
+        } else {
+            format!("{weekday} {} {month} {}", day.date, day.year)
         }
     }
 
     /// The same as short as the lines of a menu say it: "13:00" today, else "Wed 08:00".
     pub(crate) fn ahead_short(&self, time: Timestamp) -> String {
         let then = Local::at(time, &self.zone);
-        match then.day == self.now.day {
-            true => self.clock(then),
-            false => format!("{} {}", short(then.weekday()), self.clock(then)),
+        if then.day == self.now.day {
+            self.clock(then)
+        } else {
+            format!("{} {}", short(then.weekday()), self.clock(then))
         }
     }
 
@@ -472,9 +475,10 @@ impl Calendar {
     pub(crate) fn short_date(&self, day: Day) -> String {
         let day = Local::on(day);
         let (weekday, month) = (short(day.weekday()), short(day.month_name()));
-        match self.style.month_first {
-            false => format!("{weekday} {} {month}", day.date),
-            true => format!("{weekday}, {month} {}", day.date),
+        if self.style.month_first {
+            format!("{weekday}, {month} {}", day.date)
+        } else {
+            format!("{weekday} {} {month}", day.date)
         }
     }
 
@@ -494,9 +498,10 @@ impl Calendar {
             2..=6 => format!("Due {}", short(then.weekday())),
             _ => {
                 let month = short(then.month_name());
-                match self.style.month_first {
-                    false => format!("Due {} {month}", then.date),
-                    true => format!("Due {month} {}", then.date),
+                if self.style.month_first {
+                    format!("Due {month} {}", then.date)
+                } else {
+                    format!("Due {} {month}", then.date)
                 }
             }
         }
@@ -537,6 +542,40 @@ impl Calendar {
             "Earlier this month".to_owned()
         } else {
             then.month_name().to_owned()
+        }
+    }
+
+    /// The [`section`](Self::section) of a day before this week, which a row's own time tells least
+    /// about: "Mon" names its day, "13 Dec" does not say how long ago that is. `None` for the days of
+    /// this week and yesterday.
+    pub(crate) fn older_section(&self, time: Timestamp) -> Option<String> {
+        let day = Local::at(time, &self.zone).day;
+        (day < self.week().min(self.now.day - 1)).then(|| self.section(time))
+    }
+
+    /// The section of a flagged message in Flagged, by the day it is due.
+    pub(crate) fn due_section(&self, due: Option<Day>) -> &'static str {
+        let Some(due) = due else {
+            return "No date";
+        };
+        let day = Local::on(due).day;
+        match day - self.now.day {
+            ..0 => "Overdue",
+            0 => "Today",
+            1 => "Tomorrow",
+            _ if day < self.week() + 7 => "This week",
+            _ => "Later",
+        }
+    }
+
+    /// The section of a snoozed message in Snoozed, by the time it comes back.
+    pub(crate) fn back_section(&self, until: Timestamp) -> &'static str {
+        let day = Local::at(until, &self.zone).day;
+        match day - self.now.day {
+            ..=0 => "Back today",
+            1 => "Back tomorrow",
+            _ if day < self.week() + 7 => "Back this week",
+            _ => "Back later",
         }
     }
 }
@@ -793,7 +832,34 @@ pub(crate) mod tests {
             (351 * DAY, "December 2025"),
         ] {
             assert_eq!(calendar.section(at(NOW - back)), section, "{back}");
+            let older = (back >= 4 * DAY).then(|| section.to_owned());
+            assert_eq!(calendar.older_section(at(NOW - back)), older, "{back}");
         }
+    }
+
+    #[test]
+    fn what_is_due_and_what_comes_back_have_their_sections() {
+        // A Thursday; the week ends on Sunday.
+        let thursday = calendar(NOW);
+        let today = thursday.today().expect("a day");
+        for (ahead, due, back) in [
+            (-1, "Overdue", "Back today"),
+            (0, "Today", "Back today"),
+            (1, "Tomorrow", "Back tomorrow"),
+            (2, "This week", "Back this week"),
+            (3, "This week", "Back this week"),
+            (4, "Later", "Back later"),
+            (40, "Later", "Back later"),
+        ] {
+            assert_eq!(thursday.due_section(Some(today.plus(ahead))), due);
+            let until = at(NOW + i64::from(ahead) * DAY);
+            assert_eq!(thursday.back_section(until), back, "{ahead}");
+        }
+        assert_eq!(thursday.due_section(None), "No date");
+        // On a Sunday tomorrow is next week, and says so before anything else.
+        let sunday = calendar(NOW + 3 * DAY);
+        assert_eq!(sunday.due_section(Some(today.plus(4))), "Tomorrow");
+        assert_eq!(sunday.due_section(Some(today.plus(5))), "Later");
     }
 
     #[test]

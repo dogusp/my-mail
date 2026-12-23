@@ -9,7 +9,12 @@ T.Control {
     id: stepper
 
     required property string name
-    required property string value
+    // The value as it is drawn, and as the number a screen reader asks for by these names.
+    required property string text
+    required property real value
+    required property real minimumValue
+    required property real maximumValue
+    required property real stepSize
     required property string lessText
     required property string moreText
     property bool canLess: true
@@ -22,8 +27,8 @@ T.Control {
             stepped(by)
     }
 
-    // Said when the keys or a press changed it.
-    onValueChanged: if (activeFocus || less.hovered || more.hovered) Accessible.announce(value)
+    // Said when a press changed it; with the focus here the screen reader reads the new number itself.
+    onTextChanged: if (!activeFocus && (less.hovered || more.hovered)) Accessible.announce(text)
 
     implicitWidth: implicitContentWidth
     implicitHeight: implicitContentHeight
@@ -64,7 +69,7 @@ T.Control {
             horizontalAlignment: Text.AlignHCenter
             textStyle: Label.Base
             font.features: { "tnum": 1 }
-            text: stepper.value
+            text: stepper.text
             enabled: stepper.enabled
             Accessible.ignored: true
         }
@@ -100,7 +105,7 @@ T.Control {
     }
 
     Accessible.role: Accessible.SpinBox
-    Accessible.name: name + ", " + value
+    Accessible.name: name
     Accessible.focusable: true
     Accessible.onIncreaseAction: stepper.step(1)
     Accessible.onDecreaseAction: stepper.step(-1)

@@ -13,10 +13,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use my_mail_pictures::{FetchError, Pending, Picture, PictureLoader};
-use my_mail_sanitize::{PageColours, RemoteContent, Sanitized, content_id_of, remote_picture_url};
+use my_mail_pictures::{FetchError, Pending, Picture, PictureLoader, PictureProblem, PictureRoom};
+use my_mail_sanitize::{
+    MAX_MESSAGE_PIXELS, PageColours, RemoteContent, Sanitized, content_id_of, remote_picture_url,
+};
 
 /// The scheme of a page's address.
 const MESSAGE_SCHEME: &str = "my-mail-message";
@@ -28,11 +31,123 @@ const PICTURE_ADDRESS: &str = "my-mail-cid:?picture=";
 /// How many requests for remote pictures one load may make. A large newsletter has a hundred.
 const MAX_REMOTE_PICTURES: usize = 1000;
 
+/// The most pixels the pictures of one conversation may have in the views there are at one time: those
+/// of two messages that are as full as one may be. The views far from the screen are gone, but messages
+/// of a line each stand on it by the dozen.
+const MAX_LIVE_PIXELS: u64 = 2 * MAX_MESSAGE_PIXELS;
+
+/// The most bytes of fetched pictures that are kept for one conversation, for the views that come back.
+const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the pictures of all messages shown together share.
+#[derive(Clone, Default)]
+pub(crate) struct SharedRoom(Arc<Mutex<Used>>);
+
+#[derive(Default)]
+struct Used {
+    pixels: u64,
+    bytes: usize,
+}
+
+impl SharedRoom {
+    fn used<T>(&self, change: impl FnOnce(&mut Used) -> T) -> T {
+        change(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// What one load has of the [`SharedRoom`]. It goes back with the load, and with the last fetch that
+/// was on its way for it.
+struct Share {
+    room: SharedRoom,
+    taken: Mutex<u64>,
+    /// A picture was left out for want of room here: another time it may have some.
+    starved: AtomicBool,
+}
+
+impl Share {
+    fn of(room: &SharedRoom) -> Self {
+        Self {
+            room: room.clone(),
+            taken: Mutex::default(),
+            starved: AtomicBool::default(),
+        }
+    }
+
+    fn take(&self, pixels: u64) -> bool {
+        let fits = self.room.used(|used| {
+            let with = used.pixels.saturating_add(pixels);
+            let fits = with <= MAX_LIVE_PIXELS;
+            if fits {
+                used.pixels = with;
+            }
+            fits
+        });
+        if fits {
+            *self.taken.lock().unwrap_or_else(PoisonError::into_inner) += pixels;
+        } else {
+            self.starved.store(true, Ordering::Relaxed);
+        }
+        fits
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let taken = *self.taken.get_mut().unwrap_or_else(PoisonError::into_inner);
+        self.room.used(|used| used.pixels -= taken);
+    }
+}
+
+/// The remote pictures a page has had, by their addresses: a view that comes back shows them again
+/// without asking for them, so its sender learns nothing from the scrolling and they stay without a
+/// connection.
+struct Kept {
+    room: SharedRoom,
+    pictures: Mutex<HashMap<String, Picture>>,
+}
+
+impl Kept {
+    fn get(&self, url: &str) -> Option<Picture> {
+        let pictures = self.pictures.lock().unwrap_or_else(PoisonError::into_inner);
+        pictures.get(url).cloned()
+    }
+
+    fn keep(&self, url: String, picture: &Picture) {
+        let mut pictures = self.pictures.lock().unwrap_or_else(PoisonError::into_inner);
+        if pictures.contains_key(&url) {
+            return;
+        }
+        let size = picture.bytes().len();
+        let fits = self.room.used(|used| {
+            let fits = used.bytes + size <= MAX_KEPT_BYTES;
+            if fits {
+                used.bytes += size;
+            }
+            fits
+        });
+        if fits {
+            pictures.insert(url, picture.clone());
+        }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let pictures = self
+            .pictures
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let size: usize = pictures.values().map(|kept| kept.bytes().len()).sum();
+        self.room.used(|used| used.bytes -= size);
+    }
+}
+
 /// A message as it is shown.
 pub(crate) struct Page {
     html: Html,
     remote: RemoteContent,
     parts: Arc<HashMap<String, Picture>>,
+    kept: Arc<Kept>,
 }
 
 enum Html {
@@ -44,16 +159,19 @@ enum Html {
 
 impl Page {
     /// The page of `message`, sanitised with `remote` as its policy. `parts` are its inline pictures by
-    /// Content-ID (without angle brackets); what is no picture has no place in it.
+    /// Content-ID (without angle brackets); what is no picture has no place in it. `room` is shared with
+    /// the messages that are shown together with it.
     pub(crate) fn new(
         message: impl Into<Arc<Sanitized>>,
         remote: RemoteContent,
         parts: impl Into<Arc<HashMap<String, Picture>>>,
+        room: &SharedRoom,
     ) -> Self {
         Self {
             html: Html::Message(message.into()),
             remote,
             parts: parts.into(),
+            kept: Self::kept(room),
         }
     }
 
@@ -67,7 +185,41 @@ impl Page {
             html: Html::Raw(html),
             remote,
             parts: parts.into(),
+            kept: Self::kept(&SharedRoom::default()),
         }
+    }
+
+    fn kept(room: &SharedRoom) -> Arc<Kept> {
+        Arc::new(Kept {
+            room: room.clone(),
+            pictures: Mutex::default(),
+        })
+    }
+
+    /// The pixels of the message's own pictures: those in its HTML and its parts.
+    fn own_pixels(&self) -> u64 {
+        let inside = match &self.html {
+            Html::Message(message) => message.report().data_pixels,
+            #[cfg(feature = "test-endpoints")]
+            Html::Raw(_) => 0,
+        };
+        self.parts
+            .values()
+            .fold(inside, |sum, part| sum.saturating_add(part.pixels()))
+    }
+
+    /// What the message's own pictures leave for remote ones.
+    fn room(&self) -> PictureRoom {
+        let mut room = match &self.html {
+            Html::Message(message) => PictureRoom::beside(message.report().data_pixels),
+            #[cfg(feature = "test-endpoints")]
+            Html::Raw(_) => PictureRoom::default(),
+        };
+        for part in self.parts.values() {
+            // The core lets none in that has no room.
+            let _ = room.take(part);
+        }
+        room
     }
 
     fn html(&self, colours: &PageColours) -> String {
@@ -80,14 +232,16 @@ impl Page {
 
     /// The policy that goes with the page. The page brings one of its own; this one also holds for
     /// markup before it is read and for what a page cannot forbid itself: `sandbox` takes scripts,
-    /// forms, frames' tricks and `<meta http-equiv="refresh">` away.
-    fn policy(&self) -> String {
+    /// forms, frames' tricks and `<meta http-equiv="refresh">` away. Without `own` pictures the engine
+    /// does not even read those inside the HTML.
+    fn policy(&self, own: bool) -> String {
+        let data = if own { " data:" } else { "" };
         let https = match self.remote {
             RemoteContent::Block => "",
             RemoteContent::Allow => " https:",
         };
         format!(
-            "default-src 'none'; img-src my-mail-cid: data:{https}; style-src 'unsafe-inline'; \
+            "default-src 'none'; img-src my-mail-cid:{data}{https}; style-src 'unsafe-inline'; \
              base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
              sandbox allow-same-origin allow-popups"
         )
@@ -209,6 +363,11 @@ struct LoadState {
     /// The remote pictures asked for, by the number in their address.
     remote: RefCell<HashMap<u64, String>>,
     asked: Cell<usize>,
+    /// What is left for them. The loader's thread takes from it.
+    room: Arc<Mutex<PictureRoom>>,
+    share: Arc<Share>,
+    /// There was room for the message's own pictures.
+    own: bool,
     /// Pictures on their way, by the engine's request.
     pending: RefCell<HashMap<u64, Pending>>,
 }
@@ -219,7 +378,11 @@ impl Load {
         REGISTRY.with(|registry| {
             let page = registry.pages.borrow().get(name).map(Arc::clone)?;
             let host = format!("l{}", registry.number());
+            let share = Share::of(&page.kept.room);
             let state = LoadState {
+                own: share.take(page.own_pixels()),
+                share: Arc::new(share),
+                room: Arc::new(Mutex::new(page.room())),
                 page,
                 colours,
                 deliver,
@@ -251,6 +414,11 @@ impl Load {
     /// time.
     pub(crate) fn may_open(&self, url: &str) -> bool {
         url == self.address() && !self.was_served()
+    }
+
+    /// Whether it had to do without a picture because other messages have the room now.
+    pub(crate) fn is_starved(&self) -> bool {
+        find(&self.host).is_some_and(|load| load.share.starved.load(Ordering::Relaxed))
     }
 
     /// Whether the engine has been given the page.
@@ -323,9 +491,38 @@ impl LoadState {
         Verdict::Redirect(format!("{PICTURE_ADDRESS}{number}"))
     }
 
+    /// Gets the remote picture at `url`: the one there was before, or a new one.
+    fn remote_picture<'loader>(
+        &self,
+        url: String,
+        request: u64,
+        loader: impl FnOnce() -> Option<&'loader PictureLoader>,
+    ) -> Answer {
+        if let Some(picture) = self.page.kept.get(&url) {
+            let fits = fitting(&self.room, &self.share, &picture).is_ok();
+            return if fits {
+                Answer::Part(picture)
+            } else {
+                Answer::Refuse
+            };
+        }
+        loader()
+            .and_then(|loader| self.fetch(url, request, loader))
+            .map_or(Answer::Refuse, |()| Answer::Later)
+    }
+
     fn fetch(&self, url: String, request: u64, loader: &PictureLoader) -> Option<()> {
-        let deliver = Arc::clone(&self.deliver);
-        match loader.load(url, move |result| deliver(request, result)) {
+        let (deliver, room) = (Arc::clone(&self.deliver), Arc::clone(&self.room));
+        let (share, kept) = (Arc::clone(&self.share), Arc::clone(&self.page.kept));
+        let address = url.clone();
+        let fitting = move |picture: Picture| {
+            kept.keep(address, &picture);
+            fitting(&room, &share, &picture)?;
+            Ok(picture)
+        };
+        match loader.load(url, move |result| {
+            deliver(request, result.and_then(fitting));
+        }) {
             Ok(pending) => {
                 self.pending.borrow_mut().insert(request, pending);
                 Some(())
@@ -336,6 +533,22 @@ impl LoadState {
             }
         }
     }
+}
+
+/// Takes the room for a remote `picture`: what its own message leaves, and what the others do.
+fn fitting(
+    room: &Mutex<PictureRoom>,
+    share: &Share,
+    picture: &Picture,
+) -> Result<(), PictureProblem> {
+    let mut room = room.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut left = *room;
+    left.take(picture)?;
+    if !share.take(picture.pixels()) {
+        return Err(PictureProblem::NoRoom);
+    }
+    *room = left;
+    Ok(())
 }
 
 /// Takes a remote picture, or why there is none, for one of the engine's requests. It is called on
@@ -357,7 +570,7 @@ pub(crate) fn answer<'loader>(
         };
         return Answer::Page {
             html: load.page.html(&load.colours),
-            policy: load.page.policy(),
+            policy: load.page.policy(load.own),
         };
     }
     let Some(load) = load_of(initiator) else {
@@ -368,11 +581,12 @@ pub(crate) fn answer<'loader>(
             .parse()
             .ok()
             .and_then(|number: u64| load.remote.borrow_mut().remove(&number));
-        return url
-            .and_then(|url| load.fetch(url, request, loader()?))
-            .map_or(Answer::Refuse, |()| Answer::Later);
+        return url.map_or(Answer::Refuse, |url| {
+            load.remote_picture(url, request, loader)
+        });
     }
     content_id_of(url)
+        .filter(|_| load.own)
         .and_then(|id| load.page.parts.get(&id).cloned())
         .map_or(Answer::Refuse, Answer::Part)
 }
@@ -429,7 +643,12 @@ mod tests {
             .iter()
             .map(|id| ((*id).to_owned(), picture.clone()))
             .collect();
-        Page::new(sanitize(html, &policy), remote, parts)
+        Page::new(
+            sanitize(html, &policy),
+            remote,
+            parts,
+            &SharedRoom::default(),
+        )
     }
 
     fn start(name: &str) -> Option<Load> {
@@ -545,6 +764,168 @@ mod tests {
         assert!(matches!(answer(&address, &yes.address()), Answer::Later));
         assert!(is_refused(&address, &yes.address()));
         assert!(is_refused("my-mail-cid:?picture=x", &yes.address()));
+    }
+
+    #[test]
+    fn remote_pictures_get_the_room_the_messages_own_leave() {
+        let picture = |side: u32| {
+            let mut bytes = PNG[..16].to_vec();
+            bytes.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+            Picture::read(bytes).unwrap()
+        };
+        let policy = Policy::allowing_remote_pictures();
+        let parts = |count: usize| -> HashMap<_, _> {
+            (0..count).map(|n| (n.to_string(), picture(8000))).collect()
+        };
+        // Two of them fill it.
+        for own in 0..=2 {
+            let page = Page::new(
+                sanitize("x", &policy),
+                RemoteContent::Allow,
+                parts(own),
+                &SharedRoom::default(),
+            );
+            let published = publish(page);
+            let load = start(published.name()).unwrap();
+            let state = find(&load.host).unwrap();
+            let mut room = state.room.lock().unwrap();
+            for _ in own..2 {
+                assert!(room.take(&picture(8000)).is_ok(), "{own}");
+            }
+            assert!(room.take(&picture(1)).is_err(), "{own}");
+        }
+    }
+
+    /// A picture of `side` × `side` pixels.
+    fn square(side: u32) -> Picture {
+        let mut bytes = PNG[..16].to_vec();
+        bytes.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+        Picture::read(bytes).unwrap()
+    }
+
+    /// A message with two parts that fill it, beside the others in `room`.
+    fn full(room: &SharedRoom) -> PublishedPage {
+        let parts: HashMap<_, _> = ["a", "b"].map(|id| (id.to_owned(), square(8000))).into();
+        let message = sanitize("x", &Policy::allowing_remote_pictures());
+        publish(Page::new(message, RemoteContent::Allow, parts, room))
+    }
+
+    fn policy_of(load: &Load) -> String {
+        let Answer::Page { policy, .. } = answer(&load.address(), "") else {
+            panic!("the page is served");
+        };
+        policy
+    }
+
+    #[test]
+    fn the_messages_shown_together_share_the_room_for_pictures() {
+        let room = SharedRoom::default();
+        let pages = [full(&room), full(&room), full(&room)];
+        let part = |load: &Load| answer("my-mail-cid:a", &load.address());
+        let first = start(pages[0].name()).unwrap();
+        let second = start(pages[1].name()).unwrap();
+        let third = start(pages[2].name()).unwrap();
+        for load in [&first, &second] {
+            assert!(!load.is_starved());
+            assert!(policy_of(load).contains(" data:"));
+            assert!(matches!(part(load), Answer::Part(_)));
+        }
+        // It is shown without: neither its parts nor what is inside its HTML.
+        assert!(third.is_starved());
+        assert!(!policy_of(&third).contains("data:"));
+        assert!(matches!(part(&third), Answer::Refuse));
+        let state = find(&third.host).unwrap();
+        assert_eq!(
+            fitting(&Mutex::default(), &state.share, &square(1)),
+            Err(PictureProblem::NoRoom)
+        );
+        // Another conversation has its own.
+        assert!(
+            !start(full(&SharedRoom::default()).name())
+                .unwrap()
+                .is_starved()
+        );
+
+        // What one gives back is there for the next.
+        drop(first);
+        let again = start(pages[2].name()).unwrap();
+        assert!(!again.is_starved());
+        drop((state, second, third, again));
+        assert_eq!(room.used(|used| used.pixels), 0);
+    }
+
+    #[test]
+    fn a_remote_picture_takes_from_both_rooms_or_from_none() {
+        let shared = SharedRoom::default();
+        let share = Share::of(&shared);
+        let message = Mutex::new(PictureRoom::beside(MAX_MESSAGE_PIXELS - 1));
+        assert!(fitting(&message, &share, &square(2)).is_err());
+        assert!(
+            !share.starved.load(Ordering::Relaxed),
+            "it is its message's limit"
+        );
+        assert_eq!(shared.used(|used| used.pixels), 0);
+        assert!(share.take(MAX_LIVE_PIXELS));
+        assert!(fitting(&message, &share, &square(1)).is_err());
+        assert!(share.starved.load(Ordering::Relaxed));
+        assert_eq!(
+            *message.lock().unwrap(),
+            PictureRoom::beside(MAX_MESSAGE_PIXELS - 1)
+        );
+        assert!(!share.take(u64::MAX));
+        drop(share);
+        assert_eq!(shared.used(|used| used.pixels), 0);
+    }
+
+    #[test]
+    fn a_view_that_comes_back_does_not_ask_for_its_pictures_again() {
+        let room = SharedRoom::default();
+        let page = |room| {
+            let message = sanitize("x", &Policy::allowing_remote_pictures());
+            publish(Page::new(
+                message,
+                RemoteContent::Allow,
+                HashMap::new(),
+                room,
+            ))
+        };
+        let published = page(&room);
+        let url = "https://example.com/a.png";
+        let ask = |load: &Load| {
+            let Verdict::Redirect(address) = judge(url, Purpose::Picture, &load.address()) else {
+                panic!("the picture is asked for");
+            };
+            answer(&address, &load.address())
+        };
+        let load = start(published.name()).unwrap();
+        assert!(matches!(ask(&load), Answer::Later));
+        let kept = Arc::clone(&find(&load.host).unwrap().page.kept);
+        kept.keep(url.to_owned(), &square(3));
+        kept.keep(url.to_owned(), &square(3));
+        assert_eq!(
+            room.used(|used| used.bytes),
+            square(3).bytes().len(),
+            "once"
+        );
+        drop(load);
+        let load = start(published.name()).unwrap();
+        let Answer::Part(picture) = ask(&load) else {
+            panic!("it is there already");
+        };
+        assert_eq!(picture, square(3));
+        // It counts like any other, and is not shown without room.
+        assert_eq!(room.used(|used| used.pixels), 9);
+        let rest = Share::of(&room);
+        assert!(rest.take(MAX_LIVE_PIXELS - 9));
+        assert!(matches!(ask(&load), Answer::Refuse));
+
+        // There is an end to what is kept, and it goes with the page.
+        room.used(|used| used.bytes += MAX_KEPT_BYTES);
+        kept.keep("https://example.com/b.png".to_owned(), &square(3));
+        assert!(kept.get("https://example.com/b.png").is_none());
+        room.used(|used| used.bytes -= MAX_KEPT_BYTES);
+        drop((published, load, kept));
+        assert_eq!(room.used(|used| used.bytes), 0);
     }
 
     #[test]

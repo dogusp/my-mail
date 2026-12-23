@@ -10,8 +10,8 @@ import MyMail
 // clipboard reaches it through Rust alone (keys, middle click). `app/tests/qml.rs` keeps it so.
 //
 // Keys (DESIGN §4.2): Ctrl+B, I, U, Ctrl+Shift+8 or L (bulleted), 7 (numbered), 9 (quote), Ctrl+\
-// (clear), Ctrl+K (link), Ctrl+Shift+V (paste as plain text), Menu (the picture's menu). Tab leaves:
-// nobody gets caught in it. Up in the first line and Down in the last one leave too.
+// (clear), Ctrl+K (link), Ctrl+Shift+V (paste as plain text), Menu or Shift+F10 (the menu: a picture's,
+// or EditMenu). Tab leaves: nobody gets caught in it. Up in the first line and Down in the last one leave too.
 T.TextArea {
     id: area
 
@@ -28,6 +28,9 @@ T.TextArea {
     property int picture: -1
     property rect pictureRect
     property list<int> bars: []
+    // Whether its words are checked (SpellingText).
+    property bool spelling: false
+    readonly property alias editMenu: choices
 
     readonly property bool bold: formats.includes("bold")
     readonly property bool italic: formats.includes("italic")
@@ -49,13 +52,16 @@ T.TextArea {
     signal leftUp()
     signal leftDown()
 
-    // Whether `load` is putting text in, which is no edit.
-    property bool loading: false
+    // Whether `load` is putting text in, which is no edit; nor is what Qt does before there is any.
+    property bool loading: true
+    // The edit that was told last. Qt says `textChanged` also when the text is only laid out again.
+    property int known: 0
 
     function load(html: string) {
         loading = true
         Editor.load(textDocument, html, minimumLineHeight, Theme.composeQuoteIndent)
         loading = false
+        known = Editor.revision(textDocument)
         refresh()
     }
 
@@ -89,6 +95,34 @@ T.TextArea {
         refresh()
     }
 
+    function copySelection() {
+        if (selectionEnd > selectionStart)
+            Editor.copy(textDocument, selectionStart, selectionEnd)
+    }
+
+    function cutSelection() {
+        if (readOnly || selectionEnd <= selectionStart)
+            return
+        copySelection()
+        remove(selectionStart, selectionEnd)
+    }
+
+    // The menu of what is at `at`, which opens at `place`.
+    function openMenu(at: int, place: point, keyboard: bool) {
+        const paragraph = spelling ? Spelling.paragraph(textDocument, at) : ""
+        const misspelt = spelling ? Spelling.wrongAt(textDocument, at) : []
+        const start = spelling ? Spelling.paragraphStart(textDocument, at) : 0
+        choices.start = misspelt.length > 0 ? misspelt[0] : 0
+        choices.end = misspelt.length > 0 ? misspelt[1] : 0
+        choices.selected = selectionEnd > selectionStart
+        choices.editable = !readOnly
+        choices.pasteable = Editor.canPaste(false)
+        choices.pasteableWords = Editor.canPaste(true)
+        choices.everything = selectionEnd - selectionStart === length
+        choices.openAt(place, keyboard, Spelling.wordAt(paragraph, (misspelt.length > 0 ? misspelt[0] : at) - start),
+                       misspelt.length > 0, paragraph)
+    }
+
     function insertPicture(pictureName: string) {
         Editor.insertPicture(textDocument, cursorPosition, pictureName, pictureRoom)
         refresh()
@@ -113,7 +147,7 @@ T.TextArea {
         const end = selectionEnd
         formats = Editor.states(textDocument, start, end)
         colour = Editor.colour(textDocument, start, end)
-        linkRange = Editor.linkRange(textDocument, cursorPosition)
+        linkRange = Array.from(Editor.linkRange(textDocument, cursorPosition))
         link = linkRange.length > 0 ? Editor.linkAt(textDocument, cursorPosition) : ""
         const chosen = end - start === 1 && Editor.pictureAt(textDocument, start) === start
         picture = chosen ? start : -1
@@ -129,19 +163,15 @@ T.TextArea {
     // for them (Ctrl+B hides the folders); what each does.
     function keyAction(event: var): var {
         // Text that can only be read: selecting, copying and going on are all there is.
-        if (readOnly && !event.matches(StandardKey.Copy) && event.key !== Qt.Key_Tab && event.key !== Qt.Key_Backtab)
+        if (readOnly && !event.matches(StandardKey.Copy)
+                && ![Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Menu, Qt.Key_F10].includes(event.key))
             return null
         if (event.matches(StandardKey.Paste))
             return () => pasteFrom(false, false)
         if (event.matches(StandardKey.Copy))
-            return () => { if (selectionEnd > selectionStart) Editor.copy(textDocument, selectionStart, selectionEnd) }
+            return () => copySelection()
         if (event.matches(StandardKey.Cut))
-            return () => {
-                if (selectionEnd > selectionStart) {
-                    Editor.copy(textDocument, selectionStart, selectionEnd)
-                    remove(selectionStart, selectionEnd)
-                }
-            }
+            return () => cutSelection()
         if (event.matches(StandardKey.Redo))
             return () => redo()
         const ctrl = event.modifiers === Qt.ControlModifier
@@ -171,7 +201,10 @@ T.TextArea {
                 if (at >= 0) {
                     choosePicture(at)
                     pictureMenuRequested()
+                    return
                 }
+                const cursor = cursorRectangle
+                openMenu(cursorPosition, Qt.point(cursor.x, cursor.y + cursor.height + Theme.space4), true)
             }
         }
         return null
@@ -198,8 +231,14 @@ T.TextArea {
     onContentHeightChanged: Qt.callLater(refresh)
     onWidthChanged: Qt.callLater(refresh)
     onTextChanged: {
-        if (!loading)
+        const revision = Editor.revision(textDocument)
+        if (!loading && revision !== known) {
+            known = revision
             edited()
+            checkedWords.edited()
+        } else {
+            checkedWords.check()
+        }
         Qt.callLater(refresh)
     }
 
@@ -307,9 +346,58 @@ T.TextArea {
                 area.forceActiveFocus(Qt.MouseFocusReason)
                 area.cursorPosition = area.positionAt(mouse.x, mouse.y)
                 area.pasteFrom(true, false)
+            } else if (mouse.button === Qt.RightButton) {
+                const place = area.positionAt(mouse.x, mouse.y)
+                area.forceActiveFocus(Qt.MouseFocusReason)
+                // What is selected stays so when the click is in it.
+                if (area.selectionStart === area.selectionEnd || place < area.selectionStart || place > area.selectionEnd)
+                    area.cursorPosition = place
+                area.openMenu(place, Qt.point(mouse.x, mouse.y), false)
             } else {
                 mouse.accepted = false
             }
+        }
+    }
+
+    // The lines under misspelt words.
+    Loader {
+        id: checkedWords
+
+        function edited() {
+            const checked = item as SpellingText
+            if (checked)
+                checked.edited()
+        }
+
+        function check() {
+            const checked = item as SpellingText
+            if (checked)
+                checked.check()
+        }
+
+        anchors.fill: parent
+        active: area.spelling
+        sourceComponent: SpellingText {
+            target: area
+        }
+    }
+
+    EditMenu {
+        id: choices
+
+        // Where the misspelt word is.
+        property int start: 0
+        property int end: 0
+
+        objectName: "editMenu"
+        formatted: true
+        onCutRequested: area.cutSelection()
+        onCopyRequested: area.copySelection()
+        onPasteRequested: (plain) => area.pasteFrom(false, plain)
+        onSelectAllRequested: area.selectAll()
+        onReplaceRequested: (by) => {
+            Spelling.replace(area.textDocument, start, end, by)
+            area.cursorPosition = start + by.length
         }
     }
 

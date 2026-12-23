@@ -59,6 +59,7 @@ pub mod qobject {
         #[qproperty(QColor, accent_on, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, accent_hover, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, selection, READ, NOTIFY = accent_changed)]
+        #[qproperty(QColor, paper_selection, READ, NOTIFY = accent_changed)]
         type Session = super::SessionRust;
 
         /// The accent's colours are others.
@@ -105,6 +106,7 @@ pub struct SessionRust {
     accent_on: QColor,
     accent_hover: QColor,
     selection: QColor,
+    paper_selection: QColor,
     view: SessionView,
     /// Follows X11 compositing while the window lives; dropping it stops its thread.
     x11: Option<compositing::CompositingWatch>,
@@ -133,6 +135,7 @@ impl Default for SessionRust {
             accent_on: colour(accent.accent_on),
             accent_hover: colour(accent.accent_hover),
             selection: colour(accent.selection),
+            paper_selection: colour(accent.paper_selection),
             view,
             x11: None,
         }
@@ -267,6 +270,7 @@ impl qobject::Session {
             accent.accent_on,
             accent.accent_hover,
             accent.selection,
+            accent.paper_selection,
         ]
         .map(colour);
         let shown = &*self;
@@ -275,6 +279,7 @@ impl qobject::Session {
             &shown.accent_on,
             &shown.accent_hover,
             &shown.selection,
+            &shown.paper_selection,
         ] != colours.each_ref()
         {
             let mut rust = self.as_mut().rust_mut();
@@ -283,6 +288,7 @@ impl qobject::Session {
                 rust.accent_on,
                 rust.accent_hover,
                 rust.selection,
+                rust.paper_selection,
             ] = colours;
             self.accent_changed();
         }

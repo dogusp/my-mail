@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // A menu of the core's commands (DESIGN §3.12): the message menu, a folder's menu, More. The core
@@ -39,19 +38,6 @@ Menu {
             open()
     }
 
-    // The focus goes back now rather than when the menu has faded.
-    function giveBackFocus() {
-        const target = returnFocusTo
-        if (!target)
-            return
-        returnFocusTo = null
-        const reason = openedFromKeyboard ? Qt.TabFocusReason : Qt.PopupFocusReason
-        target.forceActiveFocus(reason)
-        const focused = target as T.Control
-        if (focused)
-            focused.focusReason = reason
-    }
-
     // As drawn: a menu of one kind is as wide as the board has it, whatever its longest line.
     property int leastWidth: Theme.menuWidth
 
@@ -72,7 +58,7 @@ Menu {
             enabled: entry.available ?? true
             onTriggered: {
                 const command = entry.command
-                actionsMenu.giveBackFocus()
+                actionsMenu.keeper.giveBack()
                 actionsMenu.chosen(command)
             }
         }

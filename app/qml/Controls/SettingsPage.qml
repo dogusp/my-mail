@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // A page of Settings that has the dialog's whole right side (DESIGN §3.9): padding 22 28, its title in
@@ -8,7 +7,7 @@ import MyMail
 // `titleSide` stands beside the title (a search field).
 //
 // What the keyboard goes to is always brought on screen.
-Flickable {
+ScrollPage {
     id: page
 
     property string title
@@ -57,14 +56,6 @@ Flickable {
         return null
     }
 
-    function bringIntoSight(item: Item) {
-        const top = item.mapToItem(contentItem, 0, 0).y
-        if (item.height > height || top - Theme.space12 < contentY)
-            contentY = Math.max(0, Math.min(contentHeight - height, top - Theme.space12))
-        else if (top + item.height + Theme.space12 > contentY + height)
-            contentY = Math.min(Math.max(0, contentHeight - height), top + item.height + Theme.space12 - height)
-    }
-
     Timer {
         id: unmark
 
@@ -76,29 +67,8 @@ Flickable {
         }
     }
 
-    readonly property Item focused: Window.activeFocusItem
-    onFocusedChanged: {
-        for (let owner = focused; owner; owner = owner.parent) {
-            if (owner === rows) {
-                bringIntoSight(focused)
-                return
-            }
-        }
-    }
-
-    contentWidth: width
+    followed: rows
     contentHeight: Math.max(height, rows.height + topPadding + bottomPadding)
-    boundsBehavior: Flickable.StopAtBounds
-    // The mouse selects and presses, the wheel and the scroll bar scroll; touch still flicks.
-    acceptedButtons: Qt.NoButton
-    interactive: contentHeight > height
-    clip: true
-    // Shorter now: never past its end.
-    onContentHeightChanged: if (contentY > contentHeight - height && !moving) contentY = Math.max(0, contentHeight - height)
-
-    T.ScrollBar.vertical: ScrollBar {
-        objectName: "settingsScrollBar"
-    }
 
     Column {
         id: rows

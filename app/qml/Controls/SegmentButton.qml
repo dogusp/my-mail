@@ -71,11 +71,14 @@ T.Button {
     Keys.onReturnPressed: (event) => { control.animateClick(); event.accepted = true }
     Keys.onEnterPressed: (event) => { control.animateClick(); event.accepted = true }
 
+    readonly property SpokenCheck spokenCheck: SpokenCheck {
+        button: control
+        on: control.current
+    }
+
     Accessible.role: Accessible.Button
     Accessible.name: text
     Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
     Accessible.focusable: true
-    Accessible.checkable: true
-    Accessible.checked: current
     Accessible.onPressAction: control.click()
 }

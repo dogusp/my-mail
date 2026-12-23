@@ -307,7 +307,13 @@ impl Acting {
         }
         let place = self.facts.folder;
         now.selection.clone_from(&self.facts);
-        now.selected_in = place.and_then(|id| Some(self.data.folder(id)?.1.role));
+        let folder = place.and_then(|id| self.data.folder(id));
+        now.selected_in = folder.map(|(_, folder)| folder.role);
+        if self.in_window {
+            // No list: whether its message is where there are Focused and Other counts.
+            now.tabs =
+                folder.is_some_and(|(_, folder)| folder.role == FolderRole::Inbox && folder.loaded);
+        }
         now.selected_in_trash = place.is_some_and(|id| self.in_trash(id));
         now.invitation = self.invitation;
         now.one_to_answer = self.to_answer().is_some();
@@ -336,13 +342,12 @@ impl Acting {
         }
     }
 
-    /// Whether the interface has this command now. What is not built yet, or has nowhere to go, is
-    /// not listed.
+    /// Whether the interface has this command now. What has nowhere to go is not listed.
     pub(crate) fn offered(&self, id: CommandId) -> bool {
         match id {
             // Messages of several accounts have no one Inbox to go to.
             CommandId::MoveToInbox => self.facts.account.is_some(),
-            id => built(id),
+            _ => true,
         }
     }
 
@@ -377,6 +382,22 @@ impl Acting {
         }
     }
 
+    /// The user's favourites, in the order the pane shows them.
+    pub(crate) fn shown_favourites(&self) -> Vec<FolderId> {
+        let favourite = |row: &PaneRow| match row.key {
+            Key::Favourite(folder) => Some(folder),
+            _ => None,
+        };
+        self.pane.iter().filter_map(favourite).collect()
+    }
+
+    /// The favourite `step` places from this one.
+    pub(crate) fn favourite_beside(&self, folder: FolderId, step: isize) -> Option<FolderId> {
+        let shown = self.shown_favourites();
+        let at = shown.iter().position(|one| *one == folder)?;
+        shown.get(at.checked_add_signed(step)?).copied()
+    }
+
     pub(crate) fn pane_row(&self, row: i32) -> Option<&PaneRow> {
         self.pane.get(usize::try_from(row).ok()?)
     }
@@ -399,15 +420,6 @@ impl Acting {
             .and_then(|row| row.checked_sub(self.rows.0));
         at.and_then(|at| self.rows.1.get(at)).copied() == Some(true)
     }
-}
-
-/// Whether the interface can do this at all.
-fn built(id: CommandId) -> bool {
-    !matches!(
-        id,
-        // The core cannot give a message's source yet.
-        CommandId::SaveAs | CommandId::ViewSource
-    )
 }
 
 #[cfg(test)]
@@ -595,6 +607,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn in_its_own_window_a_message_goes_to_other_when_it_is_in_an_inbox() {
+        let (mut acting, work, _) = acting();
+        choose(&mut acting, work.id, 1, 1);
+        // Whatever the main window shows.
+        acting.agenda = true;
+        acting.in_window = true;
+        assert!(acting.situation().tabs);
+        choose(&mut acting, work.id, 7, 2);
+        assert!(!acting.situation().tabs);
+    }
+
+    #[test]
     fn a_folder_in_deleted_items_is_in_the_trash() {
         let (mut acting, work, _) = acting();
         let trash = |id| {
@@ -658,7 +682,7 @@ pub(crate) mod tests {
             add: Vec::new(),
             remove: vec![travel],
         });
-        assert!(acting.facts().categories.is_empty());
+        assert_eq!(acting.facts().categories, [] as [(CategoryName, u32); 0]);
         acting.did(&MailAction::Archive);
         assert_eq!(acting.facts().messages, 3);
     }
@@ -666,7 +690,7 @@ pub(crate) mod tests {
     #[test]
     fn categories_and_the_history_are_kept_as_told() {
         let (mut acting, work, home) = acting();
-        assert!(acting.categories(work.id).is_empty());
+        assert_eq!(acting.categories(work.id), [] as [Category; 0]);
         let list = AccountCategories {
             account: work.id,
             categories: vec![Category {
@@ -684,7 +708,7 @@ pub(crate) mod tests {
         assert!(acting.apply(&Event::Mail(MailEvent::Did(nothing))));
         // An account that left takes its categories along.
         acting.apply(&Event::Accounts(vec![home]));
-        assert!(acting.categories(work.id).is_empty());
+        assert_eq!(acting.categories(work.id), [] as [Category; 0]);
     }
 
     #[test]
@@ -702,7 +726,7 @@ pub(crate) mod tests {
     #[test]
     fn what_cannot_be_done_is_not_offered() {
         let (mut acting, work, _) = acting();
-        assert!(!acting.offered(CommandId::ViewSource));
+        assert!(acting.offered(CommandId::ViewSource));
         assert!(acting.offered(CommandId::Reply));
         assert!(!acting.offered(CommandId::MoveToInbox));
         choose(&mut acting, work.id, 2, 1);

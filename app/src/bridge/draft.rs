@@ -52,6 +52,7 @@ pub mod qobject {
         #[qproperty(QString, body_html, READ = body_html, NOTIFY)]
         #[qproperty(QString, signature_html, READ = signature_html, NOTIFY)]
         #[qproperty(QString, quote_html, READ = quote_html, NOTIFY)]
+        #[qproperty(bool, held, READ, NOTIFY)]
         #[qproperty(QString, save_state, READ, NOTIFY)]
         #[qproperty(QString, save_text, READ, NOTIFY)]
         #[qproperty(QString, save_short, READ, NOTIFY)]
@@ -199,6 +200,7 @@ pub struct DraftRust {
     has_quote: bool,
     quote_shown: bool,
     quote_intro: QString,
+    held: bool,
     save_state: QString,
     save_text: QString,
     save_short: QString,
@@ -285,6 +287,7 @@ impl qobject::Draft {
             has_quote => has_quote_changed,
             quote_shown => quote_shown_changed,
             quote_intro => quote_intro_changed,
+            held => held_changed,
             save_state => save_state_changed,
             save_text => save_text_changed,
             save_short => save_short_changed,
@@ -303,6 +306,13 @@ impl qobject::Draft {
                 ask = next.ask_kind,
                 field = next.problem_field,
                 "draft question shown"
+            );
+        }
+        if (before.account, before.signature) != (next.account, next.signature) {
+            tracing::debug!(
+                account = next.account,
+                signature = next.signature,
+                "draft sender shown"
             );
         }
         if before.close_question.is_empty() && !next.close_question.is_empty() {

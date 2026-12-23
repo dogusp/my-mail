@@ -69,6 +69,19 @@ pub(crate) fn saved(save: &SaveState, calendar: &Calendar) -> Saved {
     }
 }
 
+/// What is said in the place of the save state while the mail waits for files that are being copied, to be
+/// sent or closed.
+pub(crate) fn waits(copying: &[SafeFileName], sends: bool) -> Saved {
+    let are = if copying.len() == 1 { "is" } else { "are" };
+    let (does, short) = if sends {
+        ("Will send", "Waiting to send")
+    } else {
+        ("Will close", "Waiting to close")
+    };
+    let text = format!("{does} when {} {are} attached", files(copying));
+    Saved::new("waiting", &text, short)
+}
+
 /// The name a field goes by in QML.
 pub(crate) fn field_name(field: Field) -> &'static str {
     match field {
@@ -271,6 +284,38 @@ pub(crate) fn card(file: &FileRow) -> Card {
     }
 }
 
+/// What screen readers hear when the files of a mail change from `before` to `now`, empty for nothing: the
+/// files that came, and what is wrong with one. How far an upload is they find at its card.
+pub(crate) fn spoken_files(before: &[(i64, Card)], now: &[(i64, Card)]) -> String {
+    let is_wrong = |card: &Card| matches!(card.status, "failed" | "refused");
+    // A file gets another number when its copy is made: then it is the one of that name that has gone.
+    let mut gone: Vec<&(i64, Card)> = before
+        .iter()
+        .filter(|(id, _)| !now.iter().any(|(other, _)| other == id))
+        .collect();
+    let mut came = Vec::new();
+    let mut said = Vec::new();
+    for (id, card) in now {
+        let same = before.iter().find(|(other, _)| other == id).or_else(|| {
+            let place = gone.iter().position(|(_, old)| old.name == card.name)?;
+            Some(gone.remove(place))
+        });
+        if is_wrong(card) {
+            if same.is_none_or(|(_, old)| old.note != card.note) {
+                said.push(format!("{}: {}", card.name, card.note));
+            }
+        } else if same.is_none() {
+            came.push(&card.name);
+        }
+    }
+    match &came[..] {
+        [] => {}
+        [one] => said.insert(0, format!("{one} attached")),
+        several => said.insert(0, format!("{} files attached", several.len())),
+    }
+    said.join(". ")
+}
+
 /// "photos.zip", or "3 files".
 fn files(names: &[SafeFileName]) -> String {
     match names {
@@ -458,6 +503,10 @@ pub(crate) fn notice(notice: &Notice, account: &str) -> String {
             "{} was sent or changed on another device. What is written here is a draft of its own now.",
             upper(&named(subject))
         ),
+        Notice::OtherKept { subject, .. } => format!(
+            "{} was changed on another device too. That version is still in Drafts.",
+            upper(&named(subject))
+        ),
         Notice::ChangedElsewhere { subject, .. } => format!(
             "{} was changed on another device too. Both versions are in Drafts.",
             upper(&named(subject))
@@ -632,7 +681,7 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
 fn failed(reason: FailureReason, names: &[SafeFileName], account: &str) -> String {
     match (reason, names) {
         (FailureReason::AttachmentFailed, [_, ..]) => {
-            format!("{} couldn't be uploaded.", upper(&files(names)))
+            format!("{} couldn't be uploaded.", files(names))
         }
         _ => format!("{}.", upper(&why(reason, account))),
     }

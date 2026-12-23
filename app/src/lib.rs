@@ -9,6 +9,7 @@ mod bridge;
 mod cli;
 mod compositing;
 mod context;
+mod core_dumps;
 mod decorations;
 mod dispatch;
 mod raise;
@@ -31,13 +32,13 @@ use crate::bridge::mail_engine::ffi as mail_engine;
 use crate::cli::{Invocation, Options};
 use crate::context::AppContext;
 use crate::dispatch::Dispatcher;
-pub use crate::web_engine::WEB_ENGINE_ENVIRONMENT;
+pub use crate::web_engine::{WEB_ENGINE_VARIABLES, web_engine_environment};
 
 /// The window the application opens.
 const MAIN_QML: &str = "qrc:/qt/qml/MyMail/qml/Main.qml";
 
 /// The application id: the desktop file's name and the Wayland `app_id`.
-const APP_ID: &str = "io.github.dogusp.MyMail";
+const APP_ID: &str = "io.github.dogusp.my-mail";
 
 /// Exit code for a command line that could not be understood (as `sysexits.h`' `EX_USAGE`).
 const EXIT_USAGE: u8 = 64;
@@ -58,8 +59,8 @@ pub const PLATFORM_THEME_VAR: &str = "QT_QPA_PLATFORMTHEME";
 pub struct LaunchEnvironment {
     /// The user's `QT_QPA_PLATFORMTHEME`, or `None` when it was not set.
     pub platform_theme: Option<OsString>,
-    /// The user's values of [`WEB_ENGINE_ENVIRONMENT`], in its order.
-    pub web_engine: [Option<OsString>; WEB_ENGINE_ENVIRONMENT.len()],
+    /// The user's values of [`WEB_ENGINE_VARIABLES`], in its order.
+    pub web_engine: [Option<OsString>; WEB_ENGINE_VARIABLES.len()],
 }
 
 impl LaunchEnvironment {
@@ -68,14 +69,14 @@ impl LaunchEnvironment {
     pub fn capture() -> Self {
         Self {
             platform_theme: std::env::var_os(PLATFORM_THEME_VAR),
-            web_engine: WEB_ENGINE_ENVIRONMENT.map(|(name, _)| std::env::var_os(name)),
+            web_engine: WEB_ENGINE_VARIABLES.map(std::env::var_os),
         }
     }
 
     /// Gives `command` the user's values back in place of the application's own.
     pub fn restore_for(&self, command: &mut Command) {
-        let web_engine = WEB_ENGINE_ENVIRONMENT.iter().map(|(name, _)| *name);
-        let theirs = web_engine
+        let theirs = WEB_ENGINE_VARIABLES
+            .into_iter()
             .zip(&self.web_engine)
             .chain([(PLATFORM_THEME_VAR, &self.platform_theme)]);
         for (name, value) in theirs {
@@ -111,6 +112,10 @@ enum RunError {
     #[cfg(feature = "test-endpoints")]
     #[error("{TEST_PLATFORM_VAR} is not a usable address")]
     TestPlatform,
+    /// The same for the tests' server for remote pictures.
+    #[cfg(feature = "test-endpoints")]
+    #[error("{TEST_PICTURES_VAR} names no usable server")]
+    TestPictures,
 }
 
 /// Runs the application with the process's arguments and environment, and returns its exit code.
@@ -124,6 +129,9 @@ pub fn run(launch: &LaunchEnvironment) -> ExitCode {
         used = PLATFORM_THEME,
         "platform theme"
     );
+    if let Err(error) = core_dumps::turn_off() {
+        tracing::warn!(%error, "a crash could leave a core dump");
+    }
     let invocation = cli::parse(
         std::env::args_os().skip(1),
         std::env::var_os(cli::THEME_ENV),
@@ -233,6 +241,8 @@ fn run_app(options: &Options) -> Result<(), RunError> {
         settings: my_mail_core::default_settings_directory(),
         ..CoreConfig::default()
     };
+    #[cfg(feature = "test-endpoints")]
+    test_pictures(std::env::var_os(TEST_PICTURES_VAR))?;
     let (core, events) = Core::start(config).map_err(RunError::CoreStart)?;
     // Only now: another my-mail that runs already has its own file.
     if let Some(file) = crash_file
@@ -288,6 +298,33 @@ fn accounts_config() -> Result<AccountsConfig, RunError> {
 /// The environment variable the tests name their fake identity platform in.
 #[cfg(feature = "test-endpoints")]
 pub const TEST_PLATFORM_VAR: &str = "MY_MAIL_TEST_IDENTITY_PLATFORM";
+
+/// The environment variable the tests name their server for remote pictures in: the name it answers
+/// to, its address on this computer and the file with its certificate (DER), as
+/// `pictures.example.com@127.0.0.1:4433@/tmp/pictures.der`.
+#[cfg(feature = "test-endpoints")]
+pub const TEST_PICTURES_VAR: &str = "MY_MAIL_TEST_PICTURE_SERVER";
+
+/// Gets every remote picture from that server and from nowhere else, by the rules for all of them:
+/// they are only relaxed for its address. Without `server` nothing changes: a test build refuses to
+/// ask any other computer.
+#[cfg(feature = "test-endpoints")]
+fn test_pictures(server: Option<OsString>) -> Result<(), RunError> {
+    let Some(server) = server else {
+        return Ok(());
+    };
+    let fetcher = server.to_str().and_then(|server| {
+        let mut parts = server.splitn(3, '@');
+        let (name, address, file) = (parts.next()?, parts.next()?, parts.next()?);
+        let address: std::net::SocketAddr = address.parse().ok()?;
+        let certificate = std::fs::read(file).ok()?;
+        let names = [(name.to_owned(), vec![address])].into();
+        (!name.is_empty() && address.ip().is_loopback())
+            .then(|| my_mail_pictures::Fetcher::for_tests(names, address, &certificate).ok())?
+    });
+    let taken = fetcher.is_some_and(bridge::mail_engine::fetch_with);
+    taken.then_some(()).ok_or(RunError::TestPictures)
+}
 
 /// `config` with the fake platform at `base`, which is Microsoft Graph too (under `/v1.0`);
 /// unchanged without `base`. An address that is set but unusable is an error: a test never falls
@@ -404,6 +441,13 @@ pub mod test_support {
         pub parts: Vec<(String, Vec<u8>)>,
     }
 
+    /// Lets the engine draw with the graphics card whatever its driver is, to see what that does. Call it
+    /// first thing.
+    #[cfg(feature = "test-endpoints")]
+    pub fn use_any_graphics_card() {
+        crate::web_engine::use_any_card();
+    }
+
     /// [`run_secured_qml`] with messages for its `MailBodyView`s. In `qml`, `@PAGES@` becomes the
     /// list of their names; remote pictures are fetched with `fetcher`, and `dark` is the theme.
     #[cfg(feature = "test-endpoints")]
@@ -419,9 +463,10 @@ pub mod test_support {
         use my_mail_pictures::Picture;
         use my_mail_sanitize::{Policy, RemoteContent, sanitize};
 
-        use crate::bridge::mail_page::{Page, PublishedPage, publish};
+        use crate::bridge::mail_page::{Page, PublishedPage, SharedRoom, publish};
         use crate::context::{self, AppContext};
 
+        crate::core_dumps::turn_off().ok()?;
         let theme = if dark {
             ThemePreference::Dark
         } else {
@@ -462,7 +507,12 @@ pub mod test_support {
                         remote_content: remote,
                         ..Policy::default()
                     };
-                    Page::new(sanitize(&message.html, &policy), remote, parts)
+                    Page::new(
+                        sanitize(&message.html, &policy),
+                        remote,
+                        parts,
+                        &SharedRoom::default(),
+                    )
                 })
             })
             .collect();
@@ -567,8 +617,8 @@ mod tests {
         launch.web_engine[0] = Some(OsString::from("--theirs"));
         let mut command = Command::new("true");
         launch.restore_for(&mut command);
-        for (index, (name, _)) in super::WEB_ENGINE_ENVIRONMENT.iter().enumerate() {
-            let value = command.get_envs().find(|(set, _)| set == name);
+        for (index, name) in super::WEB_ENGINE_VARIABLES.into_iter().enumerate() {
+            let value = command.get_envs().find(|(set, _)| *set == name);
             let theirs = (index == 0).then(|| OsStr::new("--theirs"));
             assert_eq!(value, Some((OsStr::new(name), theirs)));
         }

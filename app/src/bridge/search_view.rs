@@ -182,7 +182,7 @@ pub(crate) struct SearchView {
     date_order: DateOrder,
     /// What is typed now.
     text: String,
-    best: bool,
+    order: SearchOrder,
     /// The number of the last search.
     last: u64,
     /// The last search runs: its text is not empty, and it was not closed.
@@ -200,9 +200,9 @@ pub(crate) struct SearchView {
     chosen: Option<ResultKey>,
     /// It is not known yet what the chosen row holds.
     choosing: bool,
-    /// A row was chosen among the results of the search before, while these were on their way: the first of
-    /// these is meant.
-    early: bool,
+    /// The search that was on its way when a row was chosen among the results before it: its first result
+    /// is meant.
+    first_of: Option<SearchId>,
     /// The message that is read.
     reading: Option<MessageId>,
     choices: Vec<Choice>,
@@ -226,11 +226,11 @@ impl SearchView {
             data: MailData::default(),
             date_order: calendar.date_order(),
             text: String::new(),
-            best: false,
+            order: SearchOrder::Newest,
             last,
             running: false,
             open: None,
-            early: false,
+            first_of: None,
             coming: None,
             rows: Planned::default(),
             asked: (0, 0),
@@ -290,8 +290,13 @@ impl SearchView {
     }
 
     pub(crate) fn set_best_first(&mut self, best: bool, calendar: &Calendar) {
-        if best != self.best {
-            self.best = best;
+        let order = if best {
+            SearchOrder::Best
+        } else {
+            SearchOrder::Newest
+        };
+        if order != self.order {
+            self.order = order;
             if self.running {
                 self.search(calendar);
             }
@@ -303,7 +308,7 @@ impl SearchView {
         self.date_order = calendar.date_order();
         // The choices stay until others are asked for: their menu is still closing, and the keyboard goes back
         // from it to the filter.
-        self.early = false;
+        self.first_of = None;
         if !searches_for_anything(&self.text, self.date_order) {
             self.leave();
             return;
@@ -314,11 +319,7 @@ impl SearchView {
         let request = SearchRequest {
             id: self.id(),
             text: self.text.clone(),
-            order: if self.best {
-                SearchOrder::Best
-            } else {
-                SearchOrder::Newest
-            },
+            order: self.order,
             date_order: self.date_order,
             week_start: calendar.week_start(),
         };
@@ -442,7 +443,7 @@ impl SearchView {
                 self.announce();
             }
         } else if messages(results) == 0 {
-            self.put(results.clone(), 0, &[], calendar);
+            self.put(results, 0, &[], calendar);
         } else {
             // They are shown with their rows, which the core reads now.
             self.coming = Some(results.clone());
@@ -458,7 +459,7 @@ impl SearchView {
                 self.ask(start, FIRST);
                 return;
             }
-            self.put(coming, first, rows, calendar);
+            self.put(&coming, first, rows, calendar);
             return;
         }
         let Some(results) = self.shown().filter(|shown| shown.revision == revision) else {
@@ -469,7 +470,13 @@ impl SearchView {
     }
 
     /// Shows results, with their messages from `first` on.
-    fn put(&mut self, results: SearchResults, first: u32, rows: &[ResultRow], calendar: &Calendar) {
+    fn put(
+        &mut self,
+        results: &SearchResults,
+        first: u32,
+        rows: &[ResultRow],
+        calendar: &Calendar,
+    ) {
         self.coming = None;
         let another = self.shown().is_none();
         let answered = self
@@ -486,11 +493,11 @@ impl SearchView {
                 marks: SearchMarks::new(&self.text, self.date_order),
                 results: Some(results.clone()),
             });
-            let items = self.items(&results, first, rows, calendar);
-            self.rows.replace(items, total(&results));
+            let items = self.items(results, first, rows, calendar);
+            self.rows.replace(items, total(results));
             self.rows.take_signals();
             // The message that is read stays until another is chosen.
-            self.choosing = std::mem::take(&mut self.early) && total(&results) > 0;
+            self.choosing = self.first_of.take().is_some() && total(results) > 0;
             self.current = self.choosing.then_some(0);
             self.chosen = None;
             self.effects.push(Effect::Reveal(None));
@@ -498,9 +505,9 @@ impl SearchView {
             if let Some(open) = &mut self.open {
                 open.results = Some(results.clone());
             }
-            let items = self.items(&results, first, rows, calendar);
+            let items = self.items(results, first, rows, calendar);
             self.rows
-                .refresh(start(&results, first), items, total(&results));
+                .refresh(start(results, first), items, total(results));
             self.follow();
         }
         self.held = (first, count(rows));
@@ -609,12 +616,11 @@ impl SearchView {
         let signals = self.rows.take_signals();
         let Some(mut at) = self.current else { return };
         for signal in signals {
-            match signal.follow(at) {
-                Ok(next) => at = next,
-                Err(_) => {
-                    self.current = None;
-                    break;
-                }
+            if let Ok(next) = signal.follow(at) {
+                at = next;
+            } else {
+                self.current = None;
+                break;
             }
         }
         if self.current.is_some() {
@@ -818,7 +824,7 @@ impl SearchView {
         if row >= self.rows.rows().len() {
             return;
         }
-        self.early = self.running && self.shown().is_none();
+        self.first_of = (self.running && self.shown().is_none()).then(|| self.id());
         let same = self.current == Some(row);
         self.current = Some(row);
         if same && self.chosen.is_some() {
@@ -1204,7 +1210,7 @@ impl SearchView {
             text: self.text.clone(),
             active: self.active(),
             state: "empty",
-            best_first: self.best,
+            best_first: self.order == SearchOrder::Best,
             marking: self.marking,
             filter_texts: SearchFilter::ALL
                 .iter()
@@ -1228,23 +1234,26 @@ impl SearchView {
         };
         let Some(open) = &self.open else { return face };
         let words = self.words(&open.text);
-        let about = |what: &str| match words.is_empty() {
-            true => what.to_owned(),
-            false => format!("{what} for “{words}”"),
+        let about = |what: &str| {
+            if words.is_empty() {
+                what.to_owned()
+            } else {
+                format!("{what} for “{words}”")
+            }
         };
         face.title = about("Results");
         face.status = Some((self.count_sentence(open), self.way_back()));
         let Some(results) = &open.results else {
-            face.empty_title = "Couldn't search the mail on this computer".to_owned();
-            face.empty_note = "Try again in a moment.".to_owned();
+            "Couldn't search the mail on this computer".clone_into(&mut face.empty_title);
+            "Try again in a moment.".clone_into(&mut face.empty_note);
             return face;
         };
-        face.server_text = match &results.server {
+        match &results.server {
             ServerSearch::Ready => "Search on the server",
             ServerSearch::Done { failed, .. } if !failed.is_empty() => "Try again",
             _ => "",
         }
-        .to_owned();
+        .clone_into(&mut face.server_text);
         face.foot_text = self.searched(results, calendar);
         if self.rows.rows().len() > 0 {
             face.state = "rows";
@@ -1297,10 +1306,9 @@ impl SearchView {
                 None => "Searched the mail on this computer.".to_owned(),
             };
             if results.waiting > 0 {
-                text.push_str(&format!(
-                    " {} messages are still being made ready for searching.",
-                    thousands(results.waiting)
-                ));
+                text.push(' ');
+                text.push_str(&thousands(results.waiting));
+                text.push_str(" messages are still being made ready for searching.");
             }
             text
         };

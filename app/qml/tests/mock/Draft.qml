@@ -23,6 +23,7 @@ QtObject {
     property string bodyHtml
     property string signatureHtml: "Mara Lindqvist<br>Platform · Example Works"
     property string quoteHtml
+    property bool held: false
     property string saveState
     property string saveText
     property string saveShort

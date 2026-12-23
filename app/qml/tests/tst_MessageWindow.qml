@@ -54,6 +54,7 @@ TestCase {
             Core.TimeChoices { id: timeChoices }
             Core.CommandPalette { id: commandPalette }
             Core.Shortcuts { id: shortcuts }
+            Core.MessageSource { id: messageSource }
             Component { id: page; Item {} }
 
             Core.OpenMessages { id: rows }
@@ -64,7 +65,8 @@ TestCase {
                 commands: commands
                 compose: compose
                 tools: ({ actions: actions, folderPicker: folderPicker, categoryPicker: categoryPicker,
-                          timeChoices: timeChoices, commandPalette: commandPalette, shortcuts: shortcuts })
+                          timeChoices: timeChoices, commandPalette: commandPalette, shortcuts: shortcuts,
+                          messageSource: messageSource })
                 partsOf: (draftId, owner) => {
                     // Not a binding's: the card asks for its parts in one.
                     root.made.push(draftId)
@@ -186,6 +188,32 @@ TestCase {
         verify(!overlay(first).capturing)
     }
 
+    // The palette and the list of keys open in it too, in the smallest window as well (DESIGN §3.26).
+    function test_the_palette_and_the_keys_open_in_it_data() {
+        return [{ tag: "palette", command: "command-palette" }, { tag: "keys", command: "shortcuts" }]
+    }
+
+    function test_the_palette_and_the_keys_open_in_it(data) {
+        const h = make()
+        const window = shown(h.open("a", "text"))
+        window.width = window.minimumWidth
+        window.height = window.minimumHeight
+        h.commands.requested(data.command)
+        const overlay = findChild(window.contentItem, "windowActions").item
+        tryVerify(() => overlay.capturing)
+        const field = window.activeFocusItem
+        verify(field)
+        const left = () => field.mapToItem(null, 0, 0).x
+        tryVerify(() => left() >= 0 && left() + field.width <= window.width, 1000,
+                  "the field is inside: " + left() + " + " + field.width + " in " + window.width)
+        keyClick(Qt.Key_Escape)
+        verify(!overlay.capturing && window.pane.activeFocus, "at once, not after the fade")
+        verify(window.visible, "Esc closed the panel, not the window")
+        h.commands.calls = []
+        keySequence("Ctrl++")
+        compare(h.commands.calls, ["zoom-in"], "the next key is heard")
+    }
+
     // What was done with its message stays over it when another window is in front.
     function test_what_was_done_stays_with_its_message() {
         const h = make()
@@ -211,10 +239,22 @@ TestCase {
         verify(first.reply.activeFocus)
         compare(h.made, ["7"])
         compare(second.reply, null)
-        h.windows.settleReplies()
         h.rows.setProperty(0, "replyDraft", "")
         tryVerify(() => !first.reply)
         tryVerify(() => first.pane.activeFocus, 1000, "the keyboard is on the message again")
+    }
+
+    // my-mail ends with its last window, so none stays, and what is written is handed over first.
+    function test_quitting_closes_every_window() {
+        ignoreWarning("This plugin does not support raise()")
+        const h = make()
+        const first = shown(h.open("a", "text"))
+        const second = shown(h.open("b", "text"))
+        h.rows.setProperty(0, "replyDraft", "7")
+        h.compose.raiseRequested("7")
+        tryVerify(() => first.reply)
+        h.windows.closeForQuit()
+        tryVerify(() => !first.visible && !second.visible)
     }
 
     // The desktop draws the title bar: no second one, and no frame (DESIGN §3.1).

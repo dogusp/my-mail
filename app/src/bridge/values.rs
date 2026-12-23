@@ -111,6 +111,11 @@ impl ToQt for Indexes {
     }
 }
 
+/// Whether a property is to be told of again: exactly, for fractions too, since the least step counts.
+pub(crate) fn is_another<T: PartialEq>(shown: &T, next: &T) -> bool {
+    shown != next
+}
+
 /// Takes `next` as the object's `face`: every property that differs gets its value, and only then are
 /// those told of, so nobody sees half of a change.
 macro_rules! show_face {
@@ -118,7 +123,7 @@ macro_rules! show_face {
         let next = $next;
         let mut told = Vec::<fn(core::pin::Pin<&mut Self>)>::new();
         $(
-            if $object.face.$field != next.$field {
+            if $crate::bridge::values::is_another(&$object.face.$field, &next.$field) {
                 let value = $crate::bridge::values::ToQt::to_qt(&next.$field);
                 $object.as_mut().rust_mut().$field = value;
                 told.push(|object| object.$changed());

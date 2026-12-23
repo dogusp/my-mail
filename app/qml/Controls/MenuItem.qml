@@ -18,6 +18,8 @@ T.MenuItem {
     // The owner of the state sets `marked`; triggering the item only reports it.
     property bool markable: false
     property bool marked: false
+    // It can be marked: one that only does something keeps the column so its words line up.
+    property bool chooses: markable
 
     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
                             implicitContentWidth + leftPadding + rightPadding)
@@ -107,6 +109,9 @@ T.MenuItem {
         }
     }
 
+    // The keyboard is back where it was before the line does what it says.
+    onTriggered: (menu as Menu)?.keeper.leave()
+
     // A letter jumps to the next item starting with it (Menu.jumpTo).
     Keys.onPressed: (event) => {
         const menu = control.menu as Menu
@@ -115,9 +120,13 @@ T.MenuItem {
             event.accepted = menu.jumpTo(event.text)
     }
 
+    readonly property SpokenCheck spokenCheck: SpokenCheck {
+        button: control
+        checkable: control.chooses
+        on: control.marked
+    }
+
     Accessible.role: Accessible.MenuItem
     Accessible.name: note.length > 0 ? text + ", " + note : text
-    Accessible.checkable: markable
-    Accessible.checked: marked
     Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
 }

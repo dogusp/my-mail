@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Templates as T
 import QtTest
 import MyMail
 
@@ -16,11 +17,14 @@ TestCase {
         id: dialogComponent
 
         Item {
+            id: harness
+
             property alias dialog: dialog
             property alias opener: opener
             property alias first: first
             property alias second: second
             property alias behind: behind
+            property int heard: 0
 
             width: testCase.width
             height: testCase.height
@@ -28,6 +32,11 @@ TestCase {
             Rectangle {
                 anchors.fill: parent
                 color: "#ffffff"
+            }
+
+            Shortcut {
+                sequence: "Ctrl+J"
+                onActivated: harness.heard++
             }
 
             Button {
@@ -81,6 +90,8 @@ TestCase {
     }
 
     function cleanup() {
+        testCase.Window.window.requestActivate()
+        tryVerify(() => testCase.Window.window.active)
         Session.reset()
     }
 
@@ -182,6 +193,34 @@ TestCase {
         compare(h.opener.visualFocus, data.shown)
     }
 
+    // The fade is only to be looked at: keys and shortcuts reach the window right after Esc.
+    function test_keys_right_after_esc() {
+        const h = make()
+        h.opener.forceActiveFocus(Qt.TabFocusReason)
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        keyClick(Qt.Key_Escape)
+        verify(h.dialog.visible, "it still fades")
+        verify(h.opener.activeFocus, "the focus is back at once")
+        verify(!h.dialog.engaged)
+        keySequence("Ctrl+J")
+        compare(h.heard, 1, "a shortcut of the window")
+        keyClick(Qt.Key_Tab)
+        verify(h.behind.activeFocus)
+        tryVerify(() => !h.dialog.visible)
+        verify(h.behind.activeFocus, "the end of the fade moves nothing")
+        // Opened again while it fades, it is whole.
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        keyClick(Qt.Key_Escape)
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened && h.dialog.modal && h.dialog.engaged)
+        keySequence("Ctrl+J")
+        compare(h.heard, 1, "the window waits again")
+        keyClick(Qt.Key_Escape)
+        verify(h.behind.activeFocus)
+    }
+
     // What had the focus was hidden while the dialog was open: the window's content gets it,
     // not an item nobody sees.
     function test_focus_is_not_given_back_to_a_hidden_item() {
@@ -203,6 +242,83 @@ TestCase {
         tryVerify(() => h.dialog.opened)
         verify(h.second.activeFocus)
         verify(!h.second.visualFocus)
+    }
+
+    // As the app has it: a window whose keyboard is in a scope of its own.
+    Component {
+        id: windowComponent
+
+        T.ApplicationWindow {
+            property alias behind: behind
+            property alias dialog: dialog
+            property alias choice: choice
+            property alias other: other
+
+            width: testCase.width
+            height: testCase.height
+            visible: true
+
+            FocusScope {
+                anchors.fill: parent
+                focus: true
+
+                Button {
+                    id: behind
+
+                    text: "Behind"
+                    focus: true
+                }
+            }
+
+            Dialog {
+                id: dialog
+
+                preferredWidth: 440
+                preferredHeight: 300
+                initialFocusItem: other
+
+                contentItem: Column {
+                    Button {
+                        id: other
+
+                        text: "Other"
+                    }
+
+                    DropDown {
+                        id: choice
+
+                        name: "Choice"
+                        choices: ["One", "Two"]
+                        currentIndex: 0
+                    }
+                }
+            }
+        }
+    }
+
+    // At the end of a menu's fade Qt would give the keyboard to the window behind the dialog, from the second
+    // time on that the dialog is open.
+    function test_a_menu_in_the_dialog_gives_the_keyboard_back_to_it() {
+        const h = createTemporaryObject(windowComponent, testCase)
+        h.requestActivate()
+        tryVerify(() => h.active)
+        const menu = findChild(h.choice, "dropDownMenu")
+        for (const goesOn of [false, false, true]) {
+            h.behind.forceActiveFocus(Qt.TabFocusReason)
+            h.dialog.openFromKeyboard()
+            tryVerify(() => h.dialog.opened)
+            h.choice.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Space)
+            tryVerify(() => menu.opened)
+            keyClick(Qt.Key_Escape)
+            verify(h.choice.activeFocus)
+            if (goesOn)
+                h.other.forceActiveFocus(Qt.TabFocusReason)
+            tryCompare(menu, "visible", false)
+            verify((goesOn ? h.other : h.choice).visualFocus)
+            h.dialog.close()
+            tryCompare(h.dialog, "visible", false)
+        }
     }
 
     function test_tab_is_trapped() {

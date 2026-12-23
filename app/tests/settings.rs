@@ -244,5 +244,11 @@ fn a_message_opens_in_its_own_window_and_is_answered_there() {
     app.press(&[keysym::CONTROL, key(b'w')]);
     app.expect("message windows windows=0");
     app.keys.as_mut().unwrap().go_back();
+    // my-mail quits while one is open with an answer in it.
+    app.press(&[keysym::CONTROL, key(b'o')]);
+    app.expect("message windows windows=1");
+    app.keys.as_mut().unwrap().go_to_new_window();
+    app.press(&[keysym::CONTROL, key(b'r')]);
+    app.focus("bodyArea");
     end(app);
 }

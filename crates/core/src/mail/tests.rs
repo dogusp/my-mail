@@ -1095,6 +1095,12 @@ async fn favourite_folders_are_told_in_their_order_with_their_counts() {
             (a, account, "Folder f-a", FolderRole::Regular, 3, 3),
         ]
     );
+    bench.send(MailCommand::SwapFavourites { one: a, other: b });
+    let told = bench.favourites().await;
+    let order: Vec<_> = told.folders.iter().map(|one| one.id).collect();
+    assert_eq!(order, [a, b]);
+    bench.send(MailCommand::SwapFavourites { one: b, other: a });
+    assert_eq!(bench.favourites().await.folders[0].id, b);
     // Its counts are the tree's.
     bench
         .refresh_after(|mailbox| mailbox.read("f-a-0000", true))
@@ -1371,4 +1377,66 @@ async fn new_mail_is_passed_on_and_a_first_load_is_not() {
     opened.inputs.send(Input::Shutdown(reply)).unwrap();
     done.await.unwrap();
     hub.await.unwrap();
+}
+
+/// The regular looks are an hour apart here: only being told brings it.
+#[tokio::test]
+async fn what_the_user_just_wrote_shows_in_its_folder() {
+    let mut bench = Bench::new(2, |_| {}).await;
+    let account = bench.account(0);
+    bench.synced(account).await;
+    bench.synced(bench.account(1)).await;
+    let drafts = bench.folder(account, "f-drafts").await;
+    let list = bench.open_list(folder_view(drafts));
+    assert_eq!(bench.ids(list).await, [] as [String; 0]);
+    // Opening it looks too: that is over first.
+    let mut asked = 0;
+    while asked != bench.fake.mailbox().requests.len() {
+        asked = bench.fake.mailbox().requests.len();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    bench.fake.mailbox().add_message("draft", "f-drafts", 7);
+    let roles = &[FolderRole::Drafts];
+    bench.inputs.send(Input::Wrote { account, roles }).unwrap();
+    assert_eq!(update_of(&bench.named().await.change), (1, 0, 0));
+    assert_eq!(bench.ids(list).await, ["draft"]);
+    // One that left meanwhile has no engine.
+    let account = bench.account(1);
+    bench.mailboxes.send_modify(|boxes| boxes.truncate(1));
+    bench.inputs.send(Input::Wrote { account, roles }).unwrap();
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn what_the_writing_hub_hides_leaves_the_open_list_at_once() {
+    let mut bench = Bench::new(1, |mailbox| mailbox.fill("f-drafts", 2)).await;
+    let account = bench.account(0);
+    bench.synced(account).await;
+    let drafts = bench.folder(account, "f-drafts").await;
+    let list = bench.open_list(folder_view(drafts));
+    let ids = bench.ids(list).await;
+    assert_eq!(ids.len(), 2);
+    let draft = my_mail_store::NewDraft {
+        account,
+        key: "k".to_owned(),
+        fields: "{}".to_owned(),
+        body: String::new(),
+        server: Some(my_mail_store::ServerCopy {
+            id: ids[0].parse().unwrap(),
+            seen_at: None,
+            seen: None,
+        }),
+    };
+    let draft = bench.store.add_draft(draft).await.unwrap();
+    for (dropped, left) in [(true, 1), (false, 2)] {
+        let touched = bench.store.drop_draft(draft, dropped).await.unwrap();
+        bench.inputs.send(Input::Touched(touched)).unwrap();
+        let (added, changed, removed) = update_of(&bench.named().await.change);
+        assert_eq!(
+            (added + changed, removed),
+            if dropped { (0, 1) } else { (1, 0) }
+        );
+        assert_eq!(bench.ids(list).await.len(), left);
+    }
+    bench.stop().await;
 }

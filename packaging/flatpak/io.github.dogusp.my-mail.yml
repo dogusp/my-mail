@@ -1,18 +1,20 @@
 # The Flatpak of my-mail (ARCHITECTURE §10). Build and run it locally:
 #
 #   flatpak-builder --user --install --install-deps-from=flathub --force-clean \
-#     build-dir packaging/flatpak/io.github.dogusp.MyMail.yml
-#   flatpak run io.github.dogusp.MyMail
+#     build-dir packaging/flatpak/io.github.dogusp.my-mail.yml
+#   flatpak run io.github.dogusp.my-mail
 #
 # The details (the beta runtime, regenerating cargo-sources.json) are in docs/DEVELOPMENT.md,
 # "Flatpak".
-app-id: io.github.dogusp.MyMail
+app-id: io.github.dogusp.my-mail
 
 # The KDE runtime is used only for Qt: nothing of KDE's look is loaded (ARCHITECTURE §9).
-# my-mail needs Qt 6.12 (docs/DEVELOPMENT.md, "Tools"). Flathub's stable remote has Qt 6.11 at most
-# (KDE runtime 6.11) on 2026-12-15, so this builds against the 6.12 runtime from flathub-beta,
-# whose branch is called `6.12-beta`. When Flathub publishes the stable 6.12 runtime, this becomes
-# `'6.12'`; the Flathub submission (R1) must use a stable runtime.
+# my-mail is built and tested with Qt 6.12, the LTS series. From 6.12 on the runtime brings Qt
+# WebEngine itself, with Chromium's sandbox made through Flatpak; there is no 6.12 branch of
+# io.qt.qtwebengine.BaseApp and none is coming, so there is no `base` here.
+# On 2026-12-23 the runtime is on flathub-beta only, as `6.12-beta`. KDE is moving it to Flathub:
+# when `org.kde.Platform//6.12` is there this becomes `'6.12'`, and the Flathub submission (R1)
+# needs that (docs/DEVELOPMENT.md, "Flatpak").
 runtime: org.kde.Platform
 runtime-version: '6.12-beta'
 sdk: org.kde.Sdk
@@ -36,15 +38,18 @@ finish-args:
   # Nothing else. Everything else goes through portals, which need no permission:
   # light/dark, accent, contrast and reduced motion (Settings portal), notifications,
   # the file chooser for attachments, opening links in the browser, and the refresh token in the
-  # keyring (Secret portal, ARCHITECTURE §5). No file system access, no session-bus names.
+  # keyring (Secret portal, ARCHITECTURE §5). No file system access, and no
+  # session-bus names of our own asking.
   #
-  # The KDE runtime grants every app KDE's settings file and three KDE session-bus names. my-mail
-  # takes nothing from KDE (no KDE platform theme, no global menu: it draws its own window), so
-  # they are taken away again.
+  # The message view's sandbox needs no permission either: Qt WebEngine asks Flatpak's own portal
+  # (org.freedesktop.portal.Flatpak) for a stricter sandbox for the process that reads a message.
+  #
+  # The KDE runtime grants every app KDE's settings file, read-only. my-mail takes nothing from KDE
+  # (no KDE platform theme), so it is taken away again. The runtime also lets every app talk to a few
+  # KDE names on the session bus (progress windows, global menu, settings changes). my-mail never
+  # does, but they cannot be taken away: Flathub refuses every manifest with `--no-talk-name`
+  # (linter: finish-args-uses-no-talk-name, "never granted").
   - --nofilesystem=xdg-config/kdeglobals
-  - --no-talk-name=org.kde.kconfig.notify
-  - --no-talk-name=org.kde.KGlobalSettings
-  - --no-talk-name=com.canonical.AppMenu.Registrar
 
 modules:
   - name: my-mail
@@ -70,6 +75,9 @@ modules:
       - install -Dm644 packaging/flatpak/${FLATPAK_ID}.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
       - install -Dm644 packaging/flatpak/${FLATPAK_ID}.metainfo.xml ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.metainfo.xml
       - install -Dm644 packaging/flatpak/${FLATPAK_ID}.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+      # The fonts are compiled into the binary for the interface. The engine's page process, which
+      # shows a message, finds fonts through fontconfig only, so they are installed as well.
+      - install -Dm644 -t ${FLATPAK_DEST}/share/fonts/ubuntu-sans app/resources/fonts/*.ttf
       # The licence of the fonts compiled into the binary. (flatpak-builder installs my-mail's own
       # LICENSE by itself, to share/licenses/${FLATPAK_ID}/my-mail/.)
       - install -Dm644 app/resources/fonts/LICENCE.txt ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/UBUNTU-FONT-LICENCE.txt

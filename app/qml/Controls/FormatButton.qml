@@ -7,6 +7,8 @@ IconButton {
     id: control
 
     property bool on: false
+    // It can be on: one that only does something says nothing of the kind.
+    property bool switches: true
     // Its panel is open: it looks pressed.
     property bool open: false
 
@@ -28,6 +30,9 @@ IconButton {
         }
     }
 
-    Accessible.checkable: true
-    Accessible.checked: on
+    readonly property SpokenCheck spokenCheck: SpokenCheck {
+        button: control
+        checkable: control.switches
+        on: control.on
+    }
 }

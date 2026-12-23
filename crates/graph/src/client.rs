@@ -223,7 +223,7 @@ pub(crate) enum Repeat {
     /// caller finds out before it asks again.
     Never,
     /// Doing it twice is doing it once, but it is right only because of what was found out just
-    /// before (deleting for good what is still in Deleted Items). Sent at most once and only soon
+    /// before (deleting for good what is still in Deleted Items, writing over a draft nobody changed). Sent at most once and only soon
     /// after that ([`CHECK_HOLDS`], or the moment its caller names: [`Call::not_after`]), whatever the
     /// answer: turned away or late, it is not done, and the caller finds out again before it asks again.
     Checked,
@@ -277,14 +277,20 @@ impl Call {
         Self::new(Method::POST, url, repeat)
     }
 
-    /// `PATCH url`: it sets values, so doing it twice changes nothing.
-    pub(crate) fn patch(url: Url) -> Self {
-        Self::new(Method::PATCH, url, Repeat::Harmless)
+    /// `PATCH url`: it sets values, so doing it twice changes nothing ([`Repeat::Harmless`]), unless
+    /// somebody else may have set them in between and must not be written over ([`Repeat::Checked`]).
+    pub(crate) fn patch(url: Url, repeat: Repeat) -> Self {
+        Self::new(Method::PATCH, url, repeat)
     }
 
     /// `DELETE url`: what is gone stays gone.
     pub(crate) fn delete(url: Url) -> Self {
         Self::new(Method::DELETE, url, Repeat::Harmless)
+    }
+
+    /// The same where it may only go because of what was found out just before ([`Repeat::Checked`]).
+    pub(crate) fn delete_checked(url: Url) -> Self {
+        Self::new(Method::DELETE, url, Repeat::Checked)
     }
 
     /// With a JSON body.

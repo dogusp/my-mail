@@ -4,7 +4,9 @@
 //! Each is a task that **works from what is stored** and writes down what came of it before it ends; the
 //! hub starts it again when it was stopped anywhere. So every step is one of these:
 //!
-//! - harmless when it is done twice (writing the text over itself, removing a file);
+//! - harmless when it is done twice **to a draft** (writing the text over itself, removing a file). A message
+//!   that was sent meanwhile is no draft: a file added to it or taken out would change what Sent Items
+//!   says was sent, so that it still is one is asked right before (`my-mail-graph` does that for files);
 //! - looked up before it is done again, because the store says it was begun (`asked`): creating the
 //!   draft, by its key, and attaching a file, by the draft's list;
 //! - **sending, which is never done again** by itself. The hub writes the attempt down before
@@ -38,7 +40,7 @@ use my_mail_graph::{
     NewAttachment, SavedDraft, SendState, WellKnownFolder,
 };
 use my_mail_model::{AccountId, DraftId, FolderRole, ServerId, Timestamp};
-use my_mail_store::{DraftFile, DraftRow, ServerCopy, Store, StoreError};
+use my_mail_store::{DraftFile, DraftRow, ServerCopy, Store, StoreError, Touched};
 
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWrite;
@@ -117,7 +119,11 @@ impl Trouble {
 fn remedy(error: &GraphError) -> Remedy {
     match error.underlying().kind() {
         // Not done, and nothing to wait for: only the look before it was too long ago.
-        _ if matches!(error.underlying(), GraphError::CheckAgain) => {
+        _ if matches!(
+            error.underlying(),
+            GraphError::CheckAgain | GraphError::NotADraft
+        ) =>
+        {
             Remedy::Later(Some(Duration::ZERO))
         }
         ErrorKind::Offline => Remedy::Connection,
@@ -176,7 +182,9 @@ impl Leave {
 pub(super) enum TextEnd {
     /// The server has the revision that was the newest when it began.
     Saved,
-    /// The same, as a draft of its own: the old one was changed or sent on another device.
+    /// The server's copy was changed or sent on another device, so this has to become a draft of its own.
+    /// Nothing is done about it yet: the hub first writes down what follows from it, or a request that fails,
+    /// or my-mail's end, would make it forgotten.
     Parted(Other),
     /// The message was sent already.
     WasSent { is_ours: bool },
@@ -184,6 +192,9 @@ pub(super) enum TextEnd {
     WasDeleted,
     /// The draft is gone from the store.
     Gone,
+    /// The text is longer than a mail can be. The server is not given it: it would refuse it, or give it back
+    /// cut (`SavedBody::read`).
+    TooLong,
 }
 
 /// What came of looking at the server's copy before it is sent.
@@ -193,7 +204,7 @@ pub(super) enum CheckEnd {
     Same,
     /// What is here changed meanwhile.
     Stale,
-    /// Another device changed it. This is a draft of its own now, which the server does not have yet.
+    /// Another device changed it: as [`TextEnd::Parted`].
     Parted(Other),
     /// It was sent already.
     WasSent { is_ours: bool },
@@ -231,7 +242,17 @@ pub(super) enum End {
         found: Option<Found>,
     },
     Looked(Result<Found, Trouble>),
-    Discarded(Result<(), Trouble>),
+    /// With what another device made of it, when that was left there, and what of the mail lists changed.
+    Discarded(Result<(Option<Other>, Touched), Trouble>),
+}
+
+/// What came of throwing a draft of the server's away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Thrown {
+    /// It is in Deleted Items, or was no draft any more.
+    Done,
+    /// Somebody changed it since, at this time: it stays where it is.
+    Changed(Option<Timestamp>),
 }
 
 /// What an attempt that ended with `result` says of the message. Only an answer that says so counts as
@@ -315,12 +336,14 @@ impl<M: Mailbox> Courier<M> {
     /// was sent or deleted elsewhere is left alone and this becomes a new draft if `leave` allows that;
     /// otherwise that is what is reported.
     pub(super) async fn save(&self, leave: Leave) -> Result<TextEnd, Trouble> {
-        let mut parted = None;
         for _ in 0..ROUNDS {
             let Some((row, body)) = self.store.whole_draft(self.draft).await? else {
                 return Ok(TextEnd::Gone);
             };
             let fields = Fields::read(&row.fields);
+            if fields.is_too_long {
+                return Ok(TextEnd::TooLong);
+            }
             let draft = fields.for_graph(&body);
             let (draft, words) = blocking(move || {
                 let words = words_sent(&draft);
@@ -358,8 +381,10 @@ impl<M: Mailbox> Courier<M> {
                         });
                     }
                     (now, _) => {
+                        if let Some(other) = now.other(&row) {
+                            return Ok(TextEnd::Parted(other));
+                        }
                         self.part(&row).await?;
-                        parted = now.other(&row).or(parted);
                         continue;
                     }
                 };
@@ -396,7 +421,7 @@ impl<M: Mailbox> Courier<M> {
                 }
             };
             self.settle(&id, told, words, row.revision).await?;
-            return Ok(parted.map_or(TextEnd::Saved, TextEnd::Parted));
+            return Ok(TextEnd::Saved);
         }
         Err(Trouble::Restless)
     }
@@ -457,89 +482,105 @@ impl<M: Mailbox> Courier<M> {
     }
 
     /// Compares the server's copy with what is here, right before it is sent. `seen` is what the hub goes
-    /// by.
+    /// by. The last thing it does is to compare: whatever takes its time in between (downloading a file that
+    /// looks like one of ours, taking one out) is followed by another look.
     pub(super) async fn check(&self, seen: &DraftRow) -> Result<CheckEnd, Trouble> {
-        let Some(row) = self.store.draft(self.draft).await? else {
-            return Ok(CheckEnd::Stale);
-        };
-        let Some(copy) = &row.server else {
-            return Ok(CheckEnd::Stale);
-        };
-        let is_whole = row
-            .files
-            .iter()
-            .all(|file| !file.dropped && file.server_id.is_some());
-        if row.dropped
-            || row.revision != seen.revision
-            || row.saved_revision != row.revision
-            || !is_whole
-        {
-            return Ok(CheckEnd::Stale);
-        }
-        let Some(id) = graph_id(&copy.id) else {
-            self.store.renew_draft(self.draft).await?;
-            return Ok(CheckEnd::Stale);
-        };
-        let (is_same, by_words, changed_at, twins) =
-            match compare(&self.store, &self.client, &row, true).await? {
-                Now::Sent => {
-                    return Ok(CheckEnd::WasSent {
-                        is_ours: self.is_our_attempt(&row, &id).await?,
-                    });
-                }
-                Now::Gone => {
-                    return Ok(match self.find_out(&id).await? {
-                        SendState::Sent => CheckEnd::WasSent {
-                            is_ours: self.is_our_attempt(&row, &id).await?,
-                        },
-                        _ => CheckEnd::WasDeleted,
-                    });
-                }
-                Now::Draft {
-                    is_deleted: true, ..
-                } => return Ok(CheckEnd::WasDeleted),
-                Now::Draft {
-                    is_same,
-                    by_words,
-                    changed_at,
-                    twins,
-                    ..
-                } => (is_same, by_words, changed_at, twins),
+        // The files that are one of ours a second time, by their content.
+        let mut doubled: HashSet<AttachmentId> = HashSet::new();
+        for _ in 0..ROUNDS {
+            let Some(row) = self.store.draft(self.draft).await? else {
+                return Ok(CheckEnd::Stale);
             };
-        let mut is_same = is_same;
-        // An upload without an answer may have arrived after all. Only its content says that it did.
-        for (twin, file) in &twins {
-            let ours = row.files.iter().find(|one| one.id == *file);
-            is_same = is_same
-                && match ours {
-                    Some(file) => self.holds(&id, twin, file).await?,
-                    None => false,
-                };
-        }
-        if !is_same {
-            self.part(&row).await?;
-            return Ok(CheckEnd::Parted(Other {
-                account: row.account,
-                id: Some(copy.id.clone()),
-                changed_at,
-            }));
-        }
-        if let Some((form, words)) = by_words {
-            // Ours, but of the last revision?
-            if self.words_here().await? != Some(words) {
-                self.store.renew_draft(self.draft).await?;
+            let Some(copy) = &row.server else {
+                return Ok(CheckEnd::Stale);
+            };
+            let is_whole = row
+                .files
+                .iter()
+                .all(|file| !file.dropped && file.server_id.is_some());
+            if row.dropped
+                || row.revision != seen.revision
+                || row.saved_revision != row.revision
+                || !is_whole
+            {
                 return Ok(CheckEnd::Stale);
             }
-            self.note(&id, Some(form), Some(row.revision)).await?;
-            self.store.draft_confirmed(self.draft, vec![words]).await?;
-        }
-        for (twin, _) in twins {
-            match self.client.remove_attachment(&id, &twin.id).await {
-                Ok(()) | Err(GraphError::NotFound(_)) => {}
-                Err(error) => return Err(error.into()),
+            let Some(id) = graph_id(&copy.id) else {
+                self.store.renew_draft(self.draft).await?;
+                return Ok(CheckEnd::Stale);
+            };
+            let (mut is_same, by_words, changed_at, twins) =
+                match compare(&self.store, &self.client, &row, true).await? {
+                    Now::Sent => {
+                        return Ok(CheckEnd::WasSent {
+                            is_ours: self.is_our_attempt(&row, &id).await?,
+                        });
+                    }
+                    Now::Gone => {
+                        return Ok(match self.find_out(&id).await? {
+                            SendState::Sent => CheckEnd::WasSent {
+                                is_ours: self.is_our_attempt(&row, &id).await?,
+                            },
+                            _ => CheckEnd::WasDeleted,
+                        });
+                    }
+                    Now::Draft {
+                        is_deleted: true, ..
+                    } => return Ok(CheckEnd::WasDeleted),
+                    Now::Draft {
+                        is_same,
+                        by_words,
+                        changed_at,
+                        twins,
+                        ..
+                    } => (is_same, by_words, changed_at, twins),
+                };
+            // An upload without an answer may have arrived after all. Only its content says that it did.
+            let unknown: Vec<_> = twins
+                .iter()
+                .filter(|(twin, _)| !doubled.contains(&twin.id))
+                .collect();
+            let has_unknown = !unknown.is_empty();
+            for (twin, file) in unknown {
+                let ours = row.files.iter().find(|one| one.id == *file);
+                is_same = is_same
+                    && match ours {
+                        Some(file) => self.holds(&id, twin, file).await?,
+                        None => false,
+                    };
+                doubled.insert(twin.id.clone());
+            }
+            if !is_same {
+                return Ok(CheckEnd::Parted(Other {
+                    account: row.account,
+                    id: Some(copy.id.clone()),
+                    changed_at,
+                }));
+            }
+            if has_unknown {
+                continue;
+            }
+            if let Some((form, words)) = by_words {
+                // Ours, but of the last revision?
+                if self.words_here().await? != Some(words) {
+                    self.store.renew_draft(self.draft).await?;
+                    return Ok(CheckEnd::Stale);
+                }
+                self.note(&id, Some(form), Some(row.revision)).await?;
+                self.store.draft_confirmed(self.draft, vec![words]).await?;
+            }
+            if twins.is_empty() {
+                return Ok(CheckEnd::Same);
+            }
+            for (twin, _) in twins {
+                match self.client.remove_attachment(&id, &twin.id).await {
+                    // The next look says what became of it.
+                    Ok(()) | Err(GraphError::NotFound(_) | GraphError::NotADraft) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
-        Ok(CheckEnd::Same)
+        Err(Trouble::Restless)
     }
 
     /// The words of what is here.
@@ -848,8 +889,8 @@ impl<M: Mailbox> Courier<M> {
             }
         };
         let result = match result {
-            // Without its draft it has nowhere to go; saving the text finds that out.
-            Err(Trouble::Graph(GraphError::NotFound(_))) => self
+            // Without its draft it has nowhere to go; saving the text finds out what became of that.
+            Err(Trouble::Graph(GraphError::NotFound(_) | GraphError::NotADraft)) => self
                 .store
                 .renew_draft(self.draft)
                 .await
@@ -1066,50 +1107,111 @@ impl<M: Mailbox> Courier<M> {
         End::Looked(found.await)
     }
 
-    /// Throws the server's copy away, if it is still a draft, and then ours.
-    pub(super) async fn discard(&self, row: &DraftRow) -> Result<(), Trouble> {
-        let message = match &row.server {
-            Some(copy) => graph_id(&copy.id),
-            None if row.asked => match DraftKey::from_stored(&row.key) {
-                Some(key) => self
-                    .client
-                    .find_draft(&key)
-                    .await?
-                    .map(|found| found.message.id),
-                None => None,
-            },
-            None => None,
-        };
-        if let Some(message) = message {
-            throw_away(&self.client, &message).await?;
+    /// Throws the server's copy away, if it is still a draft and as it was after our last write, and then ours.
+    /// What another device made of it meanwhile was never seen here: that stays, and is said.
+    pub(super) async fn discard(
+        &self,
+        row: &DraftRow,
+    ) -> Result<(Option<Other>, Touched), Trouble> {
+        let mut row = row.clone();
+        if row.server.is_none()
+            && row.asked
+            && let Some(key) = DraftKey::from_stored(&row.key)
+            && let Some(found) = self.client.find_draft(&key).await?
+        {
+            row.server = found.message.id.as_str().parse().ok().map(|id| ServerCopy {
+                id,
+                seen_at: None,
+                seen: None,
+            });
         }
-        Ok(self.store.delete_draft(self.draft).await?)
+        let mut attempt = 0;
+        let mut stays = false;
+        let left = loop {
+            let Some(id) = row.server.as_ref().and_then(|copy| graph_id(&copy.id)) else {
+                break None;
+            };
+            let files = async {
+                match self.client.attachments(&id).await {
+                    Err(GraphError::NotFound(_)) => Ok(Vec::new()),
+                    files => Ok(files?),
+                }
+            };
+            let now = compare(&self.store, &self.client, &row, false);
+            let (now, files) = tokio::try_join!(now, files)?;
+            let Now::Draft {
+                is_deleted: false,
+                is_same,
+                ..
+            } = now
+            else {
+                break None;
+            };
+            if !is_same || files.iter().any(|file| is_theirs(file, &row.files)) {
+                stays = true;
+                break now.other(&row);
+            }
+            let Err(error) = self.client.discard_draft(&id).await else {
+                break None;
+            };
+            wait_to_discard(error, &mut attempt).await?;
+        };
+        let gone = row.server.filter(|_| !stays).map(|copy| copy.id);
+        let touched = self.store.finish_discard(self.draft, gone).await?;
+        Ok((left, touched))
     }
 }
 
-/// Throws a draft of the server's away. One that was sent stays in Sent Items, so it is looked at before each
-/// attempt.
+/// Whether an attachment of a draft that is thrown away is none of `ours`, not even one that was taken out or
+/// is there without an answer.
+fn is_theirs(attachment: &Attachment, ours: &[DraftFile]) -> bool {
+    let is_ours = ours.iter().any(|file| match &file.server_id {
+        Some(id) => id.as_str() == attachment.id.as_str(),
+        None => {
+            file.asked
+                && matching(std::slice::from_ref(attachment), file, &HashSet::new()).is_some()
+        }
+    });
+    !is_ours
+}
+
+/// Waits after a draft could not be thrown away; an error when that is not tried again.
+async fn wait_to_discard(error: GraphError, attempt: &mut u32) -> Result<(), GraphError> {
+    *attempt += 1;
+    let wait = match remedy(&error) {
+        Remedy::Later(after) => after.unwrap_or(Duration::from_secs(1 << *attempt)),
+        _ => return Err(error),
+    };
+    if *attempt >= DISCARDS || wait > LONGEST_DISCARD_WAIT {
+        return Err(error);
+    }
+    tokio::time::sleep(wait).await;
+    Ok(())
+}
+
+/// Throws a draft of the server's away that is not one of ours any more and was last changed at `known`. One
+/// that was sent stays in Sent Items and one that was changed again stays in Drafts, so it is looked at
+/// before each attempt.
 pub(super) async fn throw_away<M: Mailbox>(
     client: &GraphClient<M>,
     message: &MessageId,
-) -> Result<(), GraphError> {
+    known: Option<Timestamp>,
+) -> Result<Thrown, GraphError> {
     let mut attempt = 0;
     loop {
-        if client.send_state(message).await? != SendState::StillDraft {
-            return Ok(());
+        match client.fetch_message(message).await {
+            Ok(Some(now)) if now.is_draft => {
+                if now.modified_at != known {
+                    return Ok(Thrown::Changed(now.modified_at));
+                }
+            }
+            Ok(_) | Err(GraphError::NotFound(_)) => return Ok(Thrown::Done),
+            Err(error) => return Err(error),
         }
         let Err(error) = client.discard_draft(message).await else {
-            return Ok(());
+            return Ok(Thrown::Done);
         };
-        attempt += 1;
-        let wait = match remedy(&error) {
-            Remedy::Later(after) => after.unwrap_or(Duration::from_secs(1 << attempt)),
-            _ => return Err(error),
-        };
-        if attempt >= DISCARDS || wait > LONGEST_DISCARD_WAIT {
-            return Err(error);
-        }
-        tokio::time::sleep(wait).await;
+        wait_to_discard(error, &mut attempt).await?;
     }
 }
 
@@ -1361,11 +1463,19 @@ fn matching<'a>(
     .min_by_key(|attachment| attachment.size.abs_diff(file.size))
 }
 
-/// Saves a mail with Microsoft that this computer has no room for.
+/// Saves a mail with Microsoft that this computer has no room for, over the copy `before` that was made of it
+/// a moment ago.
 pub(super) async fn save_past_store<M: Mailbox>(
     client: &GraphClient<M>,
+    before: Option<&MessageId>,
     draft: &my_mail_graph::Draft,
-) -> Result<(), GraphError> {
+) -> Result<SavedDraft, GraphError> {
+    if let Some(before) = before
+        && client.send_state(before).await? == SendState::StillDraft
+        && let Some(saved) = client.update_draft(before, draft).await?
+    {
+        return Ok(saved);
+    }
     let key = DraftKey::new(uuid::Uuid::new_v4().into_bytes());
-    client.create_draft(&key, draft).await.map(|_| ())
+    client.create_draft(&key, draft).await
 }

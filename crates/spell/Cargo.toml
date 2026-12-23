@@ -1,0 +1,28 @@
+[package]
+name = "my-mail-spell"
+description = "my-mail's spell checking: the dictionaries on this computer, what is a word, and suggestions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Dictionaries that are not in UTF-8 (German's and others' are in Latin-1). Mozilla's decoder.
+encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"] }
+# Letters that come as two characters (pasted text) are looked up as one. Already in the tree
+# through `url`.
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# Reads and applies Hunspell dictionaries, without C++: affixes, compounds and suggestions. By the
+# Helix editor's developers, MPL-2.0. Why this one: docs/ARCHITECTURE.md §9.7.
+spellbook = "0.4.2"
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

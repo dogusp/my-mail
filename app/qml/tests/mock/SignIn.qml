@@ -17,7 +17,7 @@ QtObject {
     property string accountInitials: "AM"
     property string accountKind: "Work"
     // The message for the IT team, its words as the real object has them (one place: Rust).
-    readonly property string consentLead: "Hello, I would like to use my-mail, a free and open-source mail client, with my work account. It needs administrator consent in Microsoft Entra ID to read and write my mail, send mail as me and change my mailbox settings."
+    readonly property string consentLead: "Hello, I would like to use my-mail, a free and open-source mail client, with my work account. It needs administrator consent in Microsoft Entra ID to sign me in and keep me signed in, read my profile, read and write my mail and my calendar, send mail as me and change my mailbox settings."
     readonly property string consentIdLabel: "Application (client) ID: "
     readonly property string consentClose: "Thank you."
     property string consentMessage: consentLead + "\n" + consentIdLabel + clientId + "\n" + consentClose

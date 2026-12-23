@@ -348,6 +348,19 @@ async fn a_draft_that_moves_leaves_its_old_copy_to_be_thrown_away() {
         None
     );
     store.draft_saved(id, server("old"), Some(1)).await.unwrap();
+    store.draft_writing(id, vec![[9; 32]]).await.unwrap();
+    let there = store.add_draft_file(id, file("a")).await.unwrap().unwrap();
+    store.add_draft_file(id, file("b")).await.unwrap().unwrap();
+    let attachment = "x".parse::<ServerId>().unwrap();
+    store
+        .draft_file_saved(
+            there,
+            Some(attachment.clone()),
+            Some("old".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    let before = store.draft(id).await.unwrap().unwrap();
     let left = store
         .move_draft(id, first, "k3".into())
         .await
@@ -363,7 +376,15 @@ async fn a_draft_that_moves_leaves_its_old_copy_to_be_thrown_away() {
         (left.account, left.key.as_str(), left.dropped),
         (second, "k2", true)
     );
-    assert_eq!(left.server.unwrap().id.as_str(), "old");
+    // How the server's copy was last seen stays with it, so that a change made there since is noticed.
+    assert_eq!(left.server, before.server);
+    assert_eq!(
+        (&left.written, &left.fields),
+        (&before.written, &before.fields)
+    );
+    assert_eq!(left.files.len(), 1, "the server never had the other one");
+    assert_eq!(left.files[0].server_id, Some(attachment));
+    assert_eq!(moved.files.len(), 2);
     // A creation without an answer is looked for by its key.
     store.draft_asked(id).await.unwrap();
     let left = store
@@ -543,6 +564,9 @@ async fn a_draft_gives_way_only_when_nothing_happened_to_it() {
     copy.copy = Some(copied(&store, "data"));
     store.add_draft_file(same.id, copy).await.unwrap();
     assert_eq!(copies_on_disk(&store), 1);
+    let earlier = store.give_way(&same).await.unwrap();
+    assert!(!earlier, "a file came since it was read");
+    let same = store.draft(same.id).await.unwrap().unwrap();
     assert!(store.give_way(&same).await.unwrap());
     assert_eq!(store.draft(same.id).await.unwrap(), None);
     assert_eq!(copies_on_disk(&store), 0);
@@ -715,8 +739,13 @@ fn debug_says_nothing_of_what_was_written() {
 async fn what_the_server_lacks_is_counted_for_each_account() {
     let (_root, store) = store().await;
     let (one, two) = (account(&store, 1).await, account(&store, 2).await);
-    let facts = |changes, unsent| NotOnServer { changes, unsent };
-    assert_eq!(store.not_on_server(one).await.unwrap(), facts(0, 0));
+    let facts = |changes, drafts: &[DraftId], unsent| NotOnServer {
+        changes,
+        drafts: drafts.to_vec(),
+        unsent,
+        snoozed: 0,
+    };
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(0, &[], 0));
     for (account, key) in [(one, "a"), (one, "b"), (two, "c")] {
         let id = store.add_draft(new(account, key)).await.unwrap();
         store
@@ -725,24 +754,162 @@ async fn what_the_server_lacks_is_counted_for_each_account() {
             .unwrap();
     }
     // A draft that is not to be sent is no unsent mail.
-    store.add_draft(new(one, "d")).await.unwrap();
+    let d = store.add_draft(new(one, "d")).await.unwrap();
     for name in ["Red", "Blue"] {
         let colour = my_mail_model::CategoryColour::NONE;
         let made = store.create_category(one, name.to_owned(), colour, None);
         made.await.unwrap().unwrap();
     }
-    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, 2));
-    assert_eq!(store.not_on_server(two).await.unwrap(), facts(0, 1));
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, &[d], 2));
+    assert_eq!(store.not_on_server(two).await.unwrap(), facts(0, &[], 1));
     assert_eq!(store.waiting_steps().await.unwrap(), 2);
 
     store.set_removal_pending(one, true).await.unwrap();
-    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, 2));
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, &[d], 2));
     assert_eq!(store.waiting_steps().await.unwrap(), 0, "nobody sends them");
     store.set_removal_pending(one, false).await.unwrap();
-    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, 2));
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(2, &[d], 2));
     assert_eq!(store.waiting_steps().await.unwrap(), 2);
 
     store.remove_account(one).await.unwrap();
-    assert_eq!(store.not_on_server(one).await.unwrap(), facts(0, 0));
-    assert_eq!(store.not_on_server(two).await.unwrap(), facts(0, 1));
+    assert_eq!(store.not_on_server(one).await.unwrap(), facts(0, &[], 0));
+    assert_eq!(store.not_on_server(two).await.unwrap(), facts(0, &[], 1));
+}
+
+#[tokio::test]
+async fn a_draft_is_on_the_server_when_all_of_it_is() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let lacks = async || store.not_on_server(account).await.unwrap().drafts == [id];
+    assert!(lacks().await, "never saved");
+    // Being saved: its copy is known, but not yet that this text is in it.
+    store.draft_saved(id, server("s"), None).await.unwrap();
+    assert!(lacks().await, "not confirmed");
+    store.draft_saved(id, server("s"), Some(1)).await.unwrap();
+    assert!(!lacks().await, "saved");
+
+    let written = store.write_draft(id, "{}".to_owned(), None).await.unwrap();
+    assert_eq!(written, Some(2));
+    // The answer to the text before arrives late.
+    store.draft_saved(id, server("s"), Some(1)).await.unwrap();
+    assert!(lacks().await, "newer words");
+    store.draft_saved(id, server("s"), Some(2)).await.unwrap();
+    assert!(!lacks().await, "saved again");
+
+    let waiting = file("a.txt");
+    store.add_draft_file(id, waiting).await.unwrap();
+    assert!(lacks().await, "a file on its way");
+    let other = store.add_draft(new(account, "l")).await.unwrap();
+    store
+        .draft_saved(other, server("t"), Some(1))
+        .await
+        .unwrap();
+    let mut there = file("b.txt");
+    there.server_id = Some("b".parse().unwrap());
+    let there = store.add_draft_file(other, there).await.unwrap().unwrap();
+    assert!(lacks().await, "the other has all of it");
+    store.drop_draft_file(there).await.unwrap();
+    let both = store.not_on_server(account).await.unwrap().drafts;
+    assert_eq!(both, [id, other], "a file still to be taken out there");
+
+    // In the outbox it is unsent mail, and nothing else.
+    store.write_outbox(other, queued("queued")).await.unwrap();
+    let facts = store.not_on_server(account).await.unwrap();
+    assert_eq!((facts.drafts, facts.unsent), (vec![id], 1));
+
+    // Thrown away: the server is still to be told, unless it never heard of it.
+    store.drop_draft(id, true).await.unwrap();
+    assert!(lacks().await, "still there");
+    store.delete_draft(id).await.unwrap();
+    let never = store.add_draft(new(account, "m")).await.unwrap();
+    store.drop_draft(never, true).await.unwrap();
+    assert_eq!(store.not_on_server(account).await.unwrap().drafts, []);
+}
+
+/// The messages Drafts shows, the count beside it and the one of the favourite.
+async fn in_the_drafts_list(store: &Store, account: AccountId) -> (Vec<String>, u32, u32) {
+    let folders = store.folders(account).await.unwrap();
+    let drafts = folders.iter().find(|one| one.role == FolderRole::Drafts);
+    let view = my_mail_model::ListView::new(my_mail_model::ListScope::Folder(drafts.unwrap().id));
+    let window = store.list_window(view, crate::WindowStart::Offset(0), 10);
+    let window = window.await.unwrap();
+    let ids = window.rows.iter();
+    let ids: Vec<_> = ids.map(|row| row.message.server_id.to_string()).collect();
+    let counts = store.account_counts(account).await.unwrap().folders;
+    let count = counts.iter().find(|one| one.folder == drafts.unwrap().id);
+    let favourites = store.favourite_counts().await.unwrap();
+    assert_eq!(store.list_count(view).await.unwrap() as usize, ids.len());
+    (ids, count.unwrap().total, favourites.drafts)
+}
+
+#[tokio::test]
+async fn a_draft_that_was_thrown_away_is_out_of_the_list_until_that_is_undone() {
+    let (root, store) = store().await;
+    let account = account(&store, 1).await;
+    // One conversation: the older one stands for it when the newer one is hidden.
+    let mail = ["older", "mine"].into_iter().zip(1..);
+    let mail = mail.map(|(id, at)| crate::testing::in_conversation(remote_message(id, at), "talk"));
+    folder(&store, account, FolderRole::Drafts, mail.collect()).await;
+    let id = store
+        .add_draft(NewDraft {
+            server: Some(server("mine")),
+            ..new(account, "k")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        in_the_drafts_list(&store, account).await,
+        (vec!["mine".to_owned()], 2, 2)
+    );
+
+    let hidden = store.drop_draft(id, true).await.unwrap();
+    assert_eq!((hidden.removed.len(), hidden.messages.len()), (1, 0));
+    assert!(hidden.accounts.contains(&account));
+    let without = (vec!["older".to_owned()], 1, 1);
+    assert_eq!(in_the_drafts_list(&store, account).await, without);
+    // my-mail ends before it is done: it is still to be done, and still hidden.
+    store.close().await.unwrap();
+    let store = Store::open(root.path().join("data")).await.unwrap();
+    assert_eq!(in_the_drafts_list(&store, account).await, without);
+
+    let back = store.drop_draft(id, false).await.unwrap();
+    assert_eq!((back.removed.len(), back.messages.len()), (0, 1));
+    assert_eq!(in_the_drafts_list(&store, account).await.1, 2);
+
+    // Done: it does not come back while the server's list still has it.
+    store.drop_draft(id, true).await.unwrap();
+    let gone = store.finish_discard(id, Some("mine".parse().unwrap()));
+    assert_eq!(gone.await.unwrap().removed, hidden.removed);
+    assert_eq!(store.draft(id).await.unwrap(), None);
+    assert_eq!(in_the_drafts_list(&store, account).await, without);
+}
+
+#[tokio::test]
+async fn a_draft_that_stays_after_all_is_listed_again() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    folder(
+        &store,
+        account,
+        FolderRole::Drafts,
+        vec![remote_message("mine", 1)],
+    )
+    .await;
+    let on_server = NewDraft {
+        server: Some(server("mine")),
+        ..new(account, "k")
+    };
+    let id = store.add_draft(on_server).await.unwrap();
+    store.drop_draft(id, true).await.unwrap();
+    assert_eq!(in_the_drafts_list(&store, account).await.1, 0);
+    // Another device wrote on: it was not deleted there.
+    let back = store.finish_discard(id, None).await.unwrap();
+    assert_eq!(back.messages.len(), 1);
+    assert_eq!(in_the_drafts_list(&store, account).await.1, 1);
+    // One that was never on the server touches nothing.
+    let never = store.add_draft(new(account, "never")).await.unwrap();
+    assert!(store.drop_draft(never, true).await.unwrap().is_empty());
+    assert!(store.finish_discard(never, None).await.unwrap().is_empty());
+    assert_eq!(store.draft(never).await.unwrap(), None);
 }

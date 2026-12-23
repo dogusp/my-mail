@@ -1,0 +1,18 @@
+LANG tr_TR
+SET UTF-8
+TRY İiIıŞşÇçĞğÜüÖö-qwertyuopasdfghjklzxcvbnmQWERTYUOPASDFGHJKLZXCVBNM'
+FLAG num
+
+SFX 0 N 2
+SFX 0 0 da .
+SFX 0 0 lar/2 .
+
+SFX 1 N 2
+SFX 1 0 de .
+SFX 1 0 ler .
+
+SFX 2 N 1
+SFX 2 0 da .
+
+SFX 3 N 1
+SFX 3 0 lar .

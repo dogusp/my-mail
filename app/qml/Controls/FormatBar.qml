@@ -108,7 +108,7 @@ Toolbar {
         shortcut: "Ctrl+K"
         iconName: "link"
         onClicked: bar.linkRequested()
-        Accessible.checkable: false
+        switches: false
     }
     FormatButton {
         objectName: "formatPicture"
@@ -116,7 +116,7 @@ Toolbar {
         text: "Picture"
         iconName: "picture"
         onClicked: bar.pictureRequested()
-        Accessible.checkable: false
+        switches: false
     }
     FormatButton {
         id: colourButton
@@ -126,7 +126,7 @@ Toolbar {
         text: "Text colour"
         open: colours.visible
         onClicked: colours.visible ? colours.close() : colours.open()
-        Accessible.checkable: false
+        switches: false
 
         // An “A” over the colour of the text.
         Column {
@@ -166,7 +166,7 @@ Toolbar {
         shortcut: "Ctrl+\\"
         iconName: "clear-format"
         onClicked: bar.area.clearFormat()
-        Accessible.checkable: false
+        switches: false
     }
 
     FormatButton {
@@ -178,13 +178,14 @@ Toolbar {
         iconName: "more"
         open: more.visible
         onClicked: visualFocus ? more.openFromKeyboard() : more.open()
-        Accessible.checkable: false
+        switches: false
     }
 
     Menu {
         id: more
 
         objectName: "formatMoreMenu"
+        name: moreButton.text
         parent: moreButton
         y: moreButton.height
 
@@ -205,17 +206,20 @@ Toolbar {
         MenuItem {
             text: "Picture…"
             markable: true
+            chooses: false
             onTriggered: bar.pictureRequested()
         }
         MenuItem {
             text: "Text colour…"
             markable: true
+            chooses: false
             onTriggered: Qt.callLater(colours.open)
         }
         MenuItem {
             text: "Clear formatting"
             shortcut: "Ctrl+\\"
             markable: true
+            chooses: false
             onTriggered: bar.area.clearFormat()
         }
     }

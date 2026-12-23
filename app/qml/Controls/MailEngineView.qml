@@ -15,9 +15,10 @@ WebEngineView {
     signal pageLoaded()
     // The answer to `body.look`.
     signal looked(bool drawn)
-    signal linkClicked(string url)
-    signal linkHoveredOver(string url)
-    signal menuRequested(point position, string url, string selection)
+    // Their text (`toString`) has look-alike letters for `xn--`: only `body.link` reads these.
+    signal linkClicked(url link)
+    signal linkHoveredOver(url link)
+    signal menuRequested(point position, url link, string selection)
 
     // Set by Rust once every setting is; nothing is loaded before.
     property bool locked: false
@@ -25,6 +26,17 @@ WebEngineView {
     // The process that shows the page forgets it when it ends.
     function restoreZoom() {
         zoomFactor = Qt.binding(() => engine.wantedZoom)
+    }
+
+    // Runs a script of ours beside the page, which has none and cannot see it: in the isolated world,
+    // where the page's own policy (JavaScript off) does not reach.
+    function runBeside(script: string, done: var) {
+        runJavaScript(script, WebEngineScript.ApplicationWorld, done)
+    }
+
+    // Whether some of the page is selected, which the view itself does not say.
+    function askSelected(done: var) {
+        runBeside("!document.getSelection().isCollapsed", (selected) => done(selected === true))
     }
 
     activeFocusOnTab: true
@@ -44,14 +56,14 @@ WebEngineView {
         }
         request.reject()
         if (request.isMainFrame && request.navigationType === WebEngineNavigationRequest.LinkClickedNavigation)
-            engine.linkClicked(url)
+            engine.linkClicked(request.url)
     }
     // target="_blank", and a click with the middle button or with Ctrl.
     onNewWindowRequested: (request) => {
         if (request.userInitiated)
-            engine.linkClicked(request.requestedUrl.toString())
+            engine.linkClicked(request.requestedUrl)
     }
-    onLinkHovered: (url) => engine.linkHoveredOver(url.toString())
+    onLinkHovered: (url) => engine.linkHoveredOver(url)
 
     onLoadingChanged: (info) => {
         if (info.status === WebEngineView.LoadSucceededStatus) {
@@ -74,7 +86,7 @@ WebEngineView {
     // they offer (save, view source, choose a file) is none of a message's business.
     onContextMenuRequested: (request) => {
         request.accepted = true
-        engine.menuRequested(request.position, request.linkUrl.toString(), request.selectedText)
+        engine.menuRequested(request.position, request.linkUrl, request.selectedText)
     }
     onTooltipRequested: (request) => request.accepted = true
     onTouchSelectionMenuRequested: (request) => request.accepted = true

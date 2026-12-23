@@ -29,6 +29,7 @@ SelectButton {
         id: menu
 
         objectName: "dropDownMenu"
+        name: control.name
         y: control.height + Theme.space4
         // Right edges aligned when it is the wider one: the button is at the page's edge.
         x: control.menuLeft ? 0 : Math.min(0, control.width - width)

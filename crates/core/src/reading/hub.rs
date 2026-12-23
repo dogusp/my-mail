@@ -17,7 +17,7 @@ use std::time::Duration;
 use my_mail_compose::MailLink;
 use my_mail_graph::{EventId, GraphClient, TimeSpan};
 use my_mail_model::{AccountId, ClaimedAddress, MessageId, ServerId, Timestamp};
-use my_mail_sanitize::{Link, RemoteContent};
+use my_mail_sanitize::{ChosenLink, Link, RemoteContent};
 use my_mail_store::{
     AttachmentKind, BlockedSender, ConversationPart, InvitationAnswer, KeptBody, MessageToRead,
     PendingAnswer, Store,
@@ -31,10 +31,12 @@ use super::answers::{self, Outcome};
 use super::files::{self, Copies, Place, Wanted, is_program};
 use super::load::{self, End, Job, Known, Locks, Reader, Told, files_of};
 use super::meeting::{self, Meeting};
+use super::source;
 use super::thread;
 use super::view::{
-    AnswerProgress, Availability, BodyState, FileId, FileKind, FileProblem, FileState, PaneId,
-    Problem, ProblemReason, ReadMessage, ReadingCommand, ReadingEvent, ReadingTarget, Shown,
+    AnswerProgress, Availability, BodyState, FileId, FileKind, FileProblem, FileState,
+    MessageSource, PaneId, Problem, ProblemReason, ReadMessage, ReadingCommand, ReadingEvent,
+    ReadingTarget, Shown,
 };
 use super::{Desktop, Input, MAX_AHEAD, Parts, ReadingConfig, log, save_all_failed, sender};
 use crate::accounts::ParentWindow;
@@ -202,6 +204,8 @@ enum Report {
     Removed(MessageId, Result<(), Problem>),
     LinkFailed(PaneId, MessageId, String),
     Ahead(MessageId, End),
+    MessageSaved(MessageId, Result<PathBuf, FileProblem>),
+    Source(u64, Result<MessageSource, Problem>),
 }
 
 pub(super) struct Hub<M, D> {
@@ -232,6 +236,8 @@ pub(super) struct Hub<M, D> {
     copies: Copies,
     opened: HashMap<FileId, (AccountId, PathBuf)>,
     downloads: HashMap<FileId, Download>,
+    /// The source that is waited for.
+    source: Option<(u64, AbortHandle)>,
     cards: HashMap<MessageId, Card>,
     /// The interface wants to know whose pictures always load.
     tells_senders: bool,
@@ -273,6 +279,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             fetching_ahead: None,
             opened: HashMap::new(),
             downloads: HashMap::new(),
+            source: None,
             cards: HashMap::new(),
             tells_senders: false,
             blocked: HashMap::new(),
@@ -541,7 +548,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 url,
                 confirmed,
                 window,
-            } => self.open_link(pane, message, url, confirmed, window),
+            } => self.open_link(pane, message, &url, confirmed, window),
             ReadingCommand::OpenAttachment { file, window } => {
                 self.start_file(file, Purpose::Open(window)).await;
             }
@@ -551,13 +558,12 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             ReadingCommand::SaveAllAttachments { message, folder } => {
                 self.save_all(message, folder).await;
             }
-            ReadingCommand::CancelAttachment { file } => {
-                if let Some(download) = self.downloads.remove(&file) {
-                    download.work.abort();
-                    let state = FileState::Cancelled;
-                    self.emit(ReadingEvent::File { file, state });
-                }
+            ReadingCommand::SaveMessage { message, to } => self.save_message(message, to).await,
+            ReadingCommand::QuerySource { request, message } => {
+                self.query_source(request, message).await;
             }
+            ReadingCommand::CloseSource => self.close_source(),
+            ReadingCommand::CancelAttachment { file } => self.cancel_file(file),
             ReadingCommand::AnswerInvitation {
                 message,
                 answer,
@@ -1129,7 +1135,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         &mut self,
         pane: PaneId,
         message: MessageId,
-        url: String,
+        url: &str,
         confirmed: bool,
         window: ParentWindow,
     ) {
@@ -1144,19 +1150,19 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             tracing::warn!("a link that is neither to the web nor to an address was refused");
             return;
         }
-        // Two links can have one address: it is enough that one of them misleads.
-        let mut links = entry.links.iter().filter(|link| link.target == url);
-        let found = links.next();
-        let claims = found
-            .into_iter()
-            .chain(links)
-            .find_map(|link| link.claims.clone());
-        if !confirmed && (found.is_none() || claims.is_some()) {
+        let Some(chosen) = ChosenLink::find(&entry.links, url) else {
+            tracing::warn!("a link with an unreadable address was refused");
+            return;
+        };
+        // What opens and what the question shows is the address the sanitiser checked, and never
+        // another spelling of it.
+        let url = chosen.target;
+        if !confirmed && (!chosen.is_known || chosen.claims.is_some()) {
             self.emit(ReadingEvent::LinkQuestion {
                 pane,
                 message,
                 url,
-                claims,
+                claims: chosen.claims,
             });
             return;
         }
@@ -1294,7 +1300,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let mut wanted = Wanted {
             kept: None,
             message,
-            attachment: record.server_id,
+            attachment: Some(record.server_id.clone()),
             size: record.size,
         };
         let (report, copies) = (self.report.clone(), self.copies.clone());
@@ -1309,7 +1315,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             };
             let mut copy = None;
             // Kept ahead, it opens without a connection.
-            match store.part(file_id.message, wanted.attachment.clone()).await {
+            match store.part(file_id.message, record.server_id).await {
                 Ok(kept) => wanted.kept = kept,
                 Err(error) => log(&error, "a kept attachment could not be read"),
             }
@@ -1357,6 +1363,70 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             },
         );
         Ok(())
+    }
+
+    fn cancel_file(&mut self, file: FileId) {
+        if let Some(download) = self.downloads.remove(&file) {
+            download.work.abort();
+            let state = FileState::Cancelled;
+            self.emit(ReadingEvent::File { file, state });
+        }
+    }
+
+    // ----- Whole messages -----
+
+    /// Where a message is and what asks for it.
+    async fn whole(&self, message: MessageId) -> Result<(GraphClient<M>, ServerId), Problem> {
+        let found = self.place_of(message).await;
+        let (account, id) = found.ok_or_else(Problem::not_found)?;
+        Ok((self.client(account)?, id))
+    }
+
+    async fn save_message(&mut self, message: MessageId, to: PathBuf) {
+        let (client, id) = match self.whole(message).await {
+            Ok(found) => found,
+            Err(problem) => {
+                let result = Err(FileProblem::Fetch(problem));
+                self.emit(ReadingEvent::MessageSaved { message, result });
+                return;
+            }
+        };
+        let report = self.report.clone();
+        self.tasks.spawn(async move {
+            let wanted = Wanted {
+                message: id,
+                attachment: None,
+                size: 0,
+                kept: None,
+            };
+            let saved = files::save(&client, &wanted, Place::At(to), |_, _| {}).await;
+            let _ = report.send(Report::MessageSaved(message, saved));
+        });
+    }
+
+    async fn query_source(&mut self, request: u64, message: MessageId) {
+        // Only the last one asked for is waited for.
+        self.close_source();
+        let (client, id) = match self.whole(message).await {
+            Ok(found) => found,
+            Err(problem) => {
+                let result = Err(problem);
+                self.emit(ReadingEvent::Source { request, result });
+                return;
+            }
+        };
+        let report = self.report.clone();
+        let work = self.tasks.spawn(async move {
+            let read = source::read(&client, &id).await;
+            let _ = report.send(Report::Source(request, read));
+        });
+        self.source = Some((request, work));
+    }
+
+    fn close_source(&mut self) {
+        if let Some((_, work)) = self.source.take() {
+            work.abort();
+        }
     }
 
     // ----- Reports -----
@@ -1410,6 +1480,18 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             Report::LinkFailed(pane, message, url) => {
                 if self.is_open(pane) {
                     self.emit(ReadingEvent::LinkFailed { pane, message, url });
+                }
+            }
+            Report::MessageSaved(message, result) => {
+                self.emit(ReadingEvent::MessageSaved { message, result });
+            }
+            Report::Source(request, result) => {
+                if self
+                    .source
+                    .take_if(|(asked, _)| *asked == request)
+                    .is_some()
+                {
+                    self.emit(ReadingEvent::Source { request, result });
                 }
             }
             Report::Ahead(id, end) => {

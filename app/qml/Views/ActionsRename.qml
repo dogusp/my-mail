@@ -98,8 +98,14 @@ FocusScope {
         // A click elsewhere keeps what was typed, as in file managers; a name that was refused is
         // given up. Another window coming to the front changes nothing.
         onActiveFocusChanged: {
-            if (!activeFocus && focusReason !== Qt.ActiveWindowFocusReason && Window.active)
+            if (!activeFocus && !nameMenu.taken && focusReason !== Qt.ActiveWindowFocusReason && Window.active)
                 away.start()
+        }
+
+        FieldMenu {
+            id: nameMenu
+
+            target: nameInput
         }
 
         Accessible.role: Accessible.EditableText

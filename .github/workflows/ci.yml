@@ -79,6 +79,12 @@ jobs:
     # Qt is older.
     container:
       image: registry.fedoraproject.org/fedora:45@sha256:dc4565da9a995282fb0de7fbb78f1d7b6d1c7c50289019a3e4a1a7dc6c8145a0 # 2026-12-15
+      # The message view shows HTML only inside Chromium's sandbox, which needs unprivileged user
+      # namespaces. Docker's seccomp profile forbids them, and so does Ubuntu's AppArmor setting,
+      # which a container may change only when it is privileged ("Allow user namespaces" below).
+      # The machine is GitHub's and is thrown away after the job; the steps still run as `ci`,
+      # without any privilege. Chromium keeps its pictures in /dev/shm, which is 64 MB by default.
+      options: --privileged --shm-size=1g
     # Steps run as the unprivileged user `ci`, with its own home: some tests limit the number of
     # processes with `prlimit --nproc`, which the kernel does not enforce for root. Steps that need
     # root say `shell: bash`. `ci` has uid 1001, the runner's own user, so it can write the files
@@ -93,17 +99,28 @@ jobs:
       # any Qt warning.
       LANG: C.UTF-8
     steps:
-      # docs/DEVELOPMENT.md, "Tools": Qt 6.12 (Quick, Controls, Quick Test, SVG, Network), a C++
-      # compiler, dbus-daemon (the portal tests start a private session bus) and gnome-keyring (the
-      # keyring tests start gnome-keyring-daemon on that private bus). The rest is for CI: Xvfb and
+      # Ubuntu 24.04 lets a program without an AppArmor profile make a user namespace, but takes
+      # away every right in it. The setting is the machine's, so it holds for this container too.
+      # Without it the engine has no sandbox and the message view's test fails; the sandbox is
+      # never turned off instead.
+      - name: Allow user namespaces
+        shell: bash
+        run: |
+          setting=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -e "$setting" ]]; then echo 0 > "$setting"; fi
+
+      # docs/DEVELOPMENT.md, "Tools": Qt 6.12 (Quick, Controls, Quick Test, SVG, Network,
+      # WebEngine), a C++ compiler, dbus-daemon (the portal tests start a private session bus) and
+      # gnome-keyring (the keyring tests start gnome-keyring-daemon on that private bus), at-spi2-core (the
+      # pointer test finds controls by their accessible names). The rest is for CI: Xvfb and
       # xauth for the live X11 test, git for the checkout, tar and zstd for the cache, util-linux
       # for `kill`, `prlimit` (the tests) and `setpriv`, shadow-utils for `useradd`, rustup.
       - name: Install build dependencies
         shell: bash
         run: |
           dnf -y --setopt=install_weak_deps=False install \
-            qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg gcc-c++ \
-            dbus-daemon gnome-keyring xorg-x11-server-Xvfb xorg-x11-xauth \
+            qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ \
+            dbus-daemon gnome-keyring at-spi2-core xorg-x11-server-Xvfb xorg-x11-xauth \
             git tar zstd util-linux shadow-utils rustup
           useradd --create-home --uid 1001 ci
 
@@ -169,11 +186,12 @@ jobs:
 
       - name: Validate the desktop file and the AppStream metadata
         run: |
-          desktop-file-validate packaging/flatpak/io.github.dogusp.MyMail.desktop
-          appstreamcli validate --no-net --explain packaging/flatpak/io.github.dogusp.MyMail.metainfo.xml
+          desktop-file-validate packaging/flatpak/io.github.dogusp.my-mail.desktop
+          appstreamcli validate --no-net --explain packaging/flatpak/io.github.dogusp.my-mail.metainfo.xml
 
-      # The manifest builds against the KDE 6.12 runtime, which Flathub has only on its beta
-      # remote so far (see the manifest). Installed here; the Rust extension comes from Flathub.
+      # The manifest builds against the KDE 6.12 runtime (Qt WebEngine is in it), which Flathub has
+      # only on its beta remote so far (see the manifest). Installed here; the Rust extension comes
+      # from Flathub.
       - name: Install the runtime
         run: |
           flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -183,7 +201,7 @@ jobs:
 
       - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
         with:
-          manifest-path: packaging/flatpak/io.github.dogusp.MyMail.yml
+          manifest-path: packaging/flatpak/io.github.dogusp.my-mail.yml
           bundle: my-mail.flatpak
           # The bundle fetches its runtime from here when it is installed.
           repository-name: flathub-beta
@@ -209,5 +227,5 @@ jobs:
           # because only the app's files are read; the runtime is not needed for that.
           export FLATPAK_USER_DIR="$RUNNER_TEMP/bundle-check"
           flatpak --user install -y --noninteractive --no-deps --bundle my-mail.flatpak
-          location="$(flatpak --user info --show-location io.github.dogusp.MyMail)"
+          location="$(flatpak --user info --show-location io.github.dogusp.my-mail)"
           packaging/check-release-binary.sh "$location/files/bin/my-mail"

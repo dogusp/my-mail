@@ -41,9 +41,11 @@ fn list(rows: usize) -> String {
     format!("rows={rows} filter=\"all\" focus=\"focused\"")
 }
 
-/// Waits for the whole Inbox: its Focused tab, up to date.
+/// Waits for the whole Inbox: its Focused tab, up to date. Signing in may have passed the lines that
+/// say so: the list takes the keyboard before or after them.
 fn whole_inbox(app: &mut App) {
-    app.expect_each(&[&list(FOCUSED), "sync state shown state=\"synced\""]);
+    app.expect_state("list shown ", &list(FOCUSED));
+    app.expect_state("sync state shown ", "state=\"synced\"");
 }
 
 #[test]
@@ -201,7 +203,7 @@ fn offline_a_refused_sign_in_a_removal_and_a_restart_lose_nothing() {
 }
 
 #[test]
-fn an_account_added_from_the_folder_pane_opens_its_inbox() {
+fn an_account_added_from_the_palette_opens_its_inbox() {
     let Some(desk) = Desk::new() else {
         return;
     };
@@ -209,7 +211,7 @@ fn an_account_added_from_the_folder_pane_opens_its_inbox() {
     let mut app = desk.app();
     first_sign_in(&desk, &mut app);
     whole_inbox(&mut app);
-    // Another folder is open when the second account is added from the pane's menu.
+    // Another folder is open when the second account is added from the palette.
     app.press(&[keysym::SHIFT, keysym::F6]);
     app.focus("folderTree");
     app.press(&[keysym::DOWN]);
@@ -220,13 +222,11 @@ fn an_account_added_from_the_folder_pane_opens_its_inbox() {
     app.focus("folderTree");
     desk.person.store(1, std::sync::atomic::Ordering::SeqCst);
     desk.visits.lock().unwrap().push(Visit::Follow);
-    // The account's row is the one above its folders.
-    app.press(&[keysym::LEFT]);
-    app.press(&[keysym::MENU]);
-    app.focus("folderMenu-collapse");
-    app.press(&[keysym::DOWN]);
-    app.press(&[keysym::DOWN]);
-    app.focus("folderMenu-add-account");
+    app.press(&[keysym::CONTROL, u32::from(b'k')]);
+    app.focus("paletteField");
+    app.type_text("add");
+    app.press(&[keysym::SPACE]);
+    app.type_text("an");
     app.press(&[keysym::RETURN]);
     app.expect_each(&[
         "sign-in finished with_account=true",

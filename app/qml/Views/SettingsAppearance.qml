@@ -97,7 +97,11 @@ SettingsPage {
             Stepper {
                 objectName: "textSize"
                 name: "Text size"
-                value: page.preferences.textSizeText
+                text: page.preferences.textSizeText
+                value: page.preferences.textSize
+                minimumValue: page.preferences.textSmallest
+                maximumValue: page.preferences.textLargest
+                stepSize: page.preferences.textStep
                 lessText: "Smaller text"
                 moreText: "Larger text"
                 canLess: page.preferences.canTextShrink

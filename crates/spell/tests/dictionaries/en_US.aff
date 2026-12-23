@@ -1,0 +1,18 @@
+SET UTF-8
+TRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'
+WORDCHARS 0123456789
+
+REP 3
+REP ie ei
+REP ei ie
+REP alot a_lot
+
+SFX S Y 1
+SFX S 0 s [^sxzhy]
+
+SFX D Y 2
+SFX D 0 d e
+SFX D 0 ed [^ey]
+
+SFX M Y 1
+SFX M 0 's .

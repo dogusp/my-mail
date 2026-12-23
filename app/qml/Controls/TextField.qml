@@ -60,7 +60,7 @@ FocusScope {
             selectionColor: Theme.selection
             selectedTextColor: Theme.text
             placeholderText: field.placeholder
-            placeholderTextColor: Theme.faint
+            placeholderTextColor: enabled ? Theme.muted : Theme.faint
             onAccepted: field.accepted()
 
             background: Rectangle {
@@ -75,6 +75,12 @@ FocusScope {
                     shown: input.activeFocus
                     targetRadius: Theme.radiusControl
                 }
+            }
+
+            FieldMenu {
+                id: fieldMenu
+
+                target: input
             }
 
             Accessible.role: Accessible.EditableText

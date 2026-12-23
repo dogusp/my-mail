@@ -23,7 +23,8 @@ use my_mail_core::{
     AccountId, AfterRemoving, Classification, ConversationAnswer, ConversationKey, ConversationRow,
     Event, FolderId, FolderRole, Grouping, ListChange, ListClosed, ListFilter, ListId, ListRow,
     ListScope, ListState, ListUpdate, ListView, MAX_AHEAD, MAX_WINDOW, MailCommand, MailEvent,
-    MessageId, ReadingTarget, RowKey, Selection, SelectionFacts, SortBy, WindowAnswer, WindowStart,
+    MessageId, MessageSummary, ReadingTarget, RowKey, Selection, SelectionFacts, SortBy,
+    WindowAnswer, WindowStart,
 };
 
 use super::acting::{Choice, OpenList};
@@ -139,7 +140,12 @@ pub(crate) struct Face {
     pub(crate) other_label: String,
     pub(crate) filter: &'static str,
     pub(crate) sort: &'static str,
+    /// Who the sort by people goes by: "From", or "To" where the rows show whom mail is to.
+    pub(crate) people_text: &'static str,
     pub(crate) reversed: bool,
+    /// The two directions of the sort, in words.
+    pub(crate) order_text: &'static str,
+    pub(crate) reversed_text: &'static str,
     pub(crate) conversations: bool,
     pub(crate) can_group: bool,
     pub(crate) sign_in_text: String,
@@ -183,6 +189,60 @@ struct Open {
     announce: bool,
     /// It could not be read.
     failed: bool,
+    order: Order,
+}
+
+/// What the rows of a list are in the order of, and so what its sections say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// When they came.
+    Received,
+    /// When they are due: the Flagged favourite.
+    Due,
+    /// When they come back: a Snoozed folder.
+    Back,
+    /// Not by date.
+    Words,
+}
+
+impl Open {
+    /// The list as the core is asked for it. For it a snoozed message is as old as the time it comes
+    /// back at, so the ones that are back first are the oldest; and each comes back by itself.
+    fn asked(&self) -> ListView {
+        match self.order {
+            Order::Back => ListView {
+                reversed: !self.view.reversed,
+                grouping: Grouping::Messages,
+                ..self.view
+            },
+            _ => self.view,
+        }
+    }
+}
+
+impl Order {
+    /// The section of a row, empty when the list has none.
+    fn section(self, message: &MessageSummary, calendar: &Calendar) -> String {
+        match self {
+            Self::Received => calendar.section(message.received_at),
+            Self::Due => calendar
+                .due_section(message.flag_dates.map(|dates| dates.due))
+                .to_owned(),
+            Self::Back => calendar
+                .back_section(message.snoozed_until.unwrap_or(message.received_at))
+                .to_owned(),
+            Self::Words => String::new(),
+        }
+    }
+
+    /// The two directions of the list, in the words of the menu.
+    const fn words(self) -> [&'static str; 2] {
+        match self {
+            Self::Received => ["Newest first", "Oldest first"],
+            Self::Due | Self::Back => ["Soonest first", "Latest first"],
+            Self::Words => ["A to Z", "Z to A"],
+        }
+    }
 }
 
 /// The window that is asked for.
@@ -369,8 +429,11 @@ impl MessagesView {
             title: "Inbox".to_owned(),
             filter: "all",
             sort: "date",
+            people_text: "From",
             conversations: self.grouping == Grouping::Conversations,
             can_group: true,
+            order_text: Order::Received.words()[0],
+            reversed_text: Order::Received.words()[1],
             other_label: "Other".to_owned(),
             ..Face::default()
         };
@@ -394,12 +457,19 @@ impl MessagesView {
         };
         face.filter = filter_name(view.filter);
         face.sort = sort_name(view.sort);
+        face.people_text = if self.shows_recipients(view.scope) {
+            "To"
+        } else {
+            "From"
+        };
         face.reversed = view.reversed;
+        [face.order_text, face.reversed_text] = open.order.words();
         face.can_group = ListView {
             grouping: Grouping::Conversations,
             ..view
         }
-        .groups_conversations();
+        .groups_conversations()
+            && open.order != Order::Back;
         if let Some(account) = of.filter(|account| self.data.needs_sign_in(*account)) {
             face.sign_in_text = format!(
                 "Sign in again to keep {} up to date.",
@@ -569,19 +639,48 @@ impl MessagesView {
     fn start_with(&mut self, view: ListView, announce: bool, fresh: bool) {
         self.lists += 1;
         let list = ListId(self.lists);
-        self.open = Some(Open {
+        let open = Open {
             list,
             view,
             state: None,
             fresh,
             announce,
             failed: false,
-        });
+            order: self.order_of(view),
+        };
+        let asked = open.asked();
+        self.open = Some(open);
         self.asked = None;
         self.stalled = false;
         self.conversations.clear();
         self.behind = Behind::default();
-        self.send(MailCommand::OpenList { list, view });
+        self.send(MailCommand::OpenList { list, view: asked });
+    }
+
+    /// Whether the rows of a list show whom the mail is to: in Sent Items and Drafts. The store sorts
+    /// by the same person.
+    fn shows_recipients(&self, scope: ListScope) -> bool {
+        let ListScope::Folder(folder) = scope else {
+            return false;
+        };
+        let role = self.data.folder(folder).map(|(_, folder)| folder.role);
+        matches!(role, Some(FolderRole::SentItems | FolderRole::Drafts))
+    }
+
+    /// What a list like this is in the order of.
+    fn order_of(&self, view: ListView) -> Order {
+        let snoozed = |folder| {
+            let account = self.data.folder(folder).map(|(account, _)| account);
+            account
+                .and_then(|account| self.data.tree(account)?.snoozed)
+                .is_some_and(|snoozed| snoozed == folder)
+        };
+        match (view.sort, view.scope) {
+            (SortBy::Date, ListScope::Flagged) => Order::Due,
+            (SortBy::Date, ListScope::Folder(folder)) if snoozed(folder) => Order::Back,
+            (SortBy::Date, _) => Order::Received,
+            _ => Order::Words,
+        }
     }
 
     pub(crate) fn set_filter(&mut self, name: &str) {
@@ -827,7 +926,7 @@ impl MessagesView {
         let open = self.open.as_ref()?;
         let state = open.state?;
         let whole = open.view.filter == ListFilter::All && open.view.focus.is_none();
-        match (whole, open.view.groups_conversations()) {
+        match (whole, open.asked().groups_conversations()) {
             (true, _) => Some(state.messages),
             (false, false) => Some(state.rows),
             (false, true) => None,
@@ -1303,7 +1402,7 @@ impl MessagesView {
         let grouped = self
             .open
             .as_ref()
-            .is_some_and(|open| open.view.groups_conversations());
+            .is_some_and(|open| open.asked().groups_conversations());
         match (rows, grouped) {
             (1, true) => "1 conversation".to_owned(),
             (rows, true) => format!("{rows} conversations"),
@@ -1708,10 +1807,10 @@ impl MessagesView {
 
     /// Writes the sections, and on another day the times, of the held rows.
     fn write(&mut self, calendar: &Calendar) {
-        let sorted_by_date = self
+        let order = self
             .open
             .as_ref()
-            .is_none_or(|open| open.view.sort == SortBy::Date);
+            .map_or(Order::Received, |open| open.order);
         let day = calendar.day();
         let new_day = self
             .written
@@ -1723,11 +1822,7 @@ impl MessagesView {
             let mut new = item.clone();
             if new_day {
                 new = again(data, item, calendar);
-                new.section = if sorted_by_date {
-                    calendar.section(item.message().received_at)
-                } else {
-                    String::new()
-                };
+                new.section = order.section(item.message(), calendar);
             }
             if item.child() {
                 new.section = above.map_or_else(String::new, |top| top.section.clone());
@@ -1740,10 +1835,7 @@ impl MessagesView {
     }
 
     fn items(&self, rows: &[ListRow], calendar: &Calendar) -> Vec<Rc<Item>> {
-        let sorted_by_date = self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.view.sort == SortBy::Date);
+        let order = self.open.as_ref().map_or(Order::Words, |open| open.order);
         rows.iter()
             .map(|row| {
                 let id = match (&row.conversation, &row.message.conversation) {
@@ -1756,11 +1848,7 @@ impl MessagesView {
                 Rc::new(Item {
                     id,
                     shown: top_text(&self.data, row, calendar),
-                    section: if sorted_by_date {
-                        calendar.section(row.message.received_at)
-                    } else {
-                        String::new()
-                    },
+                    section: order.section(&row.message, calendar),
                     section_start: false,
                     more: 0,
                     source: Source::Top(Box::new(row.clone())),

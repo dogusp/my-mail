@@ -103,6 +103,37 @@ impl Raw {
         path: &str,
         body: Option<Value>,
     ) -> Value {
+        let (status, bytes) = self.answer(&method, path, body).await;
+        assert!(
+            status.is_success(),
+            "{method} {}: HTTP {status}",
+            path.split('?')
+                .next()
+                .unwrap_or_default()
+                .split('/')
+                .map(|part| if part.len() > 32 { "{id}" } else { part })
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        }
+    }
+
+    /// What Graph says to a `GET`, a refusal too.
+    pub(crate) async fn status(&self, path: &str) -> u16 {
+        let (status, _) = self.answer(&reqwest::Method::GET, path, None).await;
+        status.as_u16()
+    }
+
+    async fn answer(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (reqwest::StatusCode, Vec<u8>) {
         let url = Url::parse(&format!("{GRAPH}{path}")).unwrap();
         my_mail_auth::guard::local_only(&url);
         let token = AccessTokens::access_token(&*self.tokens).await.unwrap();
@@ -128,22 +159,7 @@ impl Raw {
             .await
             .map_err(reqwest::Error::without_url)
             .unwrap();
-        assert!(
-            status.is_success(),
-            "{method} {}: HTTP {status}",
-            path.split('?')
-                .next()
-                .unwrap_or_default()
-                .split('/')
-                .map(|part| if part.len() > 32 { "{id}" } else { part })
-                .collect::<Vec<_>>()
-                .join("/")
-        );
-        if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap()
-        }
+        (status, bytes.to_vec())
     }
 
     pub(crate) async fn post(&self, path: &str, body: Value) -> Value {

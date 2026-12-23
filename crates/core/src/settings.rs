@@ -2,6 +2,7 @@
 //! between runs ([`values`]) in a file of the user's ([`file`]).
 
 mod file;
+mod spelling;
 mod values;
 
 use std::fmt;
@@ -11,6 +12,7 @@ use std::str::FromStr;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use file::default_settings_directory;
+pub use spelling::SpellingLanguages;
 pub use values::{
     AccentPreference, AfterRemoving, Density, KeepOffline, MarkRead, MotionPreference,
     NotificationContent, SettingChange, Settings, TEXT_SIZE_STEP, TEXT_SIZES, WindowSize,

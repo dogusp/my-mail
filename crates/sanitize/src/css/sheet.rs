@@ -11,6 +11,7 @@ use cssparser::{
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
 };
 
+use super::frame::Drawn;
 use super::selector::{Selector, selectors};
 use super::tables::{MEDIA_FEATURES, MEDIA_WORDS, has};
 use super::value::{Display, Size, declarations};
@@ -18,7 +19,7 @@ use super::write::{write_ident, write_number};
 use super::{Context, count_remote, nested, refused};
 use crate::dom::attribute;
 use crate::found::Found;
-use crate::names::BODY_ELEMENT;
+use crate::names::{BODY_ELEMENT, grows};
 use crate::policy::Policy;
 use crate::urls::is_remote;
 use html5ever::Attribute;
@@ -48,6 +49,8 @@ pub(crate) struct Known {
     /// Whether a rule shows something (`display` other than `none`), so what is hidden may be a
     /// part of the message for another width.
     reveals: bool,
+    /// Whether rules that are not among `sizes` give widths.
+    pub(crate) widths_elsewhere: bool,
 }
 
 impl StyleSheets {
@@ -356,6 +359,18 @@ impl<'i> QualifiedRuleParser<'i> for Sheet<'_, '_> {
         let style = declarations(input, self.context.found, interactive);
         let size = style.size;
         self.known.reveals |= size.display.is_some_and(|display| display != Display::Gone);
+        self.known.widths_elsewhere |= (size.width.is_some() || size.maybe_wider)
+            && (self.nesting > 0 || selectors.iter().any(|selector| !selector.simple));
+        // Nobody works out here how many elements the rule is for, or where they stand.
+        self.context.found.boxes |= style.frame().drawn() != Drawn::Nothing;
+        self.context.found.side_by_side |= style.puts_side_by_side();
+        let flow = style.flow();
+        self.context.found.dense |= flow.dense;
+        self.context.found.boxes |= flow.overlays
+            || (flow.fixed_height
+                && !selectors
+                    .iter()
+                    .all(|one| is_for_a_growing_element(&one.css)));
         if self.nesting == 0 {
             for selector in selectors.iter().filter(|selector| selector.simple) {
                 let known = self.known.sizes.entry(selector.css.clone()).or_default();
@@ -376,6 +391,15 @@ impl<'i> QualifiedRuleParser<'i> for Sheet<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Whether a selector is only for elements whose content does not leave them whatever their height
+/// ([`grows`]).
+fn is_for_a_growing_element(selector: &str) -> bool {
+    let last = selector.rsplit([' ', '>', '+', '~']).next().unwrap_or("");
+    let name = last.split(['.', '#', ':']).next().unwrap_or("");
+    // What is in brackets could look like the end of a selector.
+    !selector.contains(['(', '[']) && grows(name)
 }
 
 impl DeclarationParser<'_> for Sheet<'_, '_> {

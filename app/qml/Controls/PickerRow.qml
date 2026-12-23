@@ -30,6 +30,7 @@ Item {
     readonly property color inkColor: available ? Theme.text : Theme.faint
     readonly property color softColor: marked ? Theme.textSoft : Theme.muted
 
+    enabled: available
     implicitHeight: rowHeight
     implicitWidth: Theme.pickerWidth - 2 * Theme.menuPadding
 

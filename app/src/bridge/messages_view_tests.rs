@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use my_mail_core::{
     AccountKind, AccountSummary, Activity, ConversationId, ConversationSummary, ConversationWindow,
-    MessageSummary, Window, WindowProblem,
+    Window, WindowProblem,
 };
 use proptest::prelude::*;
 
@@ -815,6 +815,105 @@ fn filters_and_sorts_say_what_came_of_them() {
 }
 
 #[test]
+fn people_are_whom_the_rows_show() {
+    let mut run = Run::open(many(2));
+    assert_eq!(run.view.face().people_text, "From");
+    for (role, text) in [
+        (FolderRole::SentItems, "To"),
+        (FolderRole::Drafts, "To"),
+        (FolderRole::Archive, "From"),
+    ] {
+        let folders = vec![
+            folder(INBOX, "Inbox", FolderRole::Inbox, 0),
+            folder(ARCHIVE, "Other", role, 0),
+        ];
+        let event = tree(&run.world.account, folders);
+        run.event(&event);
+        run.with(|view, _| view.open(ListScope::Folder(folder_id(ARCHIVE))));
+        assert_eq!(run.view.face().people_text, text, "{role:?}");
+        run.with(|view, _| view.open(ListScope::AllInboxes));
+        assert_eq!(run.view.face().people_text, "From");
+    }
+}
+
+#[test]
+fn what_is_snoozed_comes_back_soonest_first() {
+    let snoozed = |id, back: i64, talk| Mail {
+        folder: ARCHIVE,
+        talk,
+        ..mail(id, back)
+    };
+    let mut run = Run::new(
+        vec![
+            snoozed(1, -9 * DAY, 1),
+            snoozed(2, -DAY, 2),
+            snoozed(3, -60 * MINUTE, 1),
+            snoozed(4, -2 * DAY, 4),
+        ],
+        true,
+    );
+    let account = run.world.account.clone();
+    let folders = vec![
+        folder(INBOX, "Inbox", FolderRole::Inbox, 0),
+        folder(ARCHIVE, "Snoozed", FolderRole::Regular, 0),
+    ];
+    let Event::Mail(MailEvent::Folders(mut folders)) = tree(&account, folders) else {
+        panic!("not a tree");
+    };
+    folders.snoozed = Some(folder_id(ARCHIVE));
+    run.event(&Event::Mail(MailEvent::Folders(folders)));
+    run.with(|view, _| view.open(ListScope::Folder(folder_id(ARCHIVE))));
+    run.answer_all();
+    let sections = |run: &Run| -> Vec<(Option<i64>, String)> {
+        (0..run.rows.len())
+            .map(|at| (run.id(at), run.rows.get(at).unwrap().section.clone()))
+            .collect()
+    };
+    let soonest = [
+        (Some(3), "Back today".to_owned()),
+        (Some(2), "Back tomorrow".to_owned()),
+        (Some(4), "Back this week".to_owned()),
+        (Some(1), "Back later".to_owned()),
+    ];
+    assert_eq!(sections(&run), soonest);
+    let face = run.view.face();
+    assert_eq!(
+        (face.order_text, face.reversed_text),
+        ("Soonest first", "Latest first")
+    );
+    assert!(
+        !face.reversed && !face.can_group,
+        "each comes back by itself"
+    );
+    assert_eq!(face.counts, "4 messages");
+    run.with(|view, _| view.set_reversed(true));
+    run.answer_all();
+    let mut latest = soonest;
+    latest.reverse();
+    assert_eq!(sections(&run), latest);
+    // By subject it is a list like any other.
+    run.with(|view, _| view.sort_by("subject"));
+    run.answer_all();
+    assert!(sections(&run).iter().all(|(_, section)| section.is_empty()));
+    assert_eq!(run.view.face().order_text, "A to Z");
+}
+
+#[test]
+fn flagged_mail_is_in_the_sections_of_its_days() {
+    let calendar = calendar(NOW);
+    let mut flagged = message(1, my_mail_core::AccountId::random(), 0);
+    assert_eq!(Order::Due.section(&flagged, &calendar), "No date");
+    let yesterday = calendar.today().unwrap().plus(-1);
+    flagged.flag_dates = Some(my_mail_core::FlagDates::until(yesterday, yesterday));
+    assert_eq!(Order::Due.section(&flagged, &calendar), "Overdue");
+    let mut run = Run::open(vec![mail(1, 0)]);
+    run.with(|view, _| view.open(ListScope::Flagged));
+    run.answer_all();
+    assert_eq!(run.view.face().order_text, "Soonest first");
+    assert_eq!(run.rows.get(0).unwrap().section, "No date");
+}
+
+#[test]
 fn every_empty_list_has_its_own_words() {
     let mut run = Run::open(Vec::new());
     let words = |run: &Run| {
@@ -1151,7 +1250,7 @@ fn a_range_holds_the_rows_that_were_never_read() {
     assert_eq!(chosen.last(), MessageId::from_raw(1_999).as_ref());
     assert_eq!(
         run.view.reading().target,
-        reads(1_999),
+        Some(reads(1_999)),
         "still what was read"
     );
     // Back up past the first: the other side of it, and nothing of the old one.
@@ -1209,9 +1308,8 @@ fn a_list_that_is_gone_holds_nothing_that_was_selected() {
     assert!(!run.view.choice().selecting);
 }
 
-fn reads(id: i64) -> Option<ReadingTarget> {
-    let id = MessageId::from_raw(id).expect("an id");
-    Some(ReadingTarget::Message(id))
+fn reads(id: i64) -> ReadingTarget {
+    ReadingTarget::Message(MessageId::from_raw(id).expect("an id"))
 }
 
 #[test]
@@ -1226,20 +1324,20 @@ fn what_is_read_is_what_the_user_selected() {
     run.answer_all();
     run.with(|view, _| view.select(2));
     let reading = run.view.reading();
-    assert_eq!(reading.target, reads(8));
+    assert_eq!(reading.target, Some(reads(8)));
     assert_eq!(reading.ahead, ids(&[7, 6, 5, 4, 3]));
     // It is moved or deleted elsewhere: the next row is selected, and not opened by itself.
     run.world.mail.retain(|mail| mail.id != 8);
     run.tell(removed(&[8]));
     assert_eq!(run.current(), Some(7));
-    assert_eq!(run.view.reading().target, reads(8));
+    assert_eq!(run.view.reading().target, Some(reads(8)));
     run.with(|view, _| view.step(1));
-    assert_eq!(run.view.reading().target, reads(6));
+    assert_eq!(run.view.reading().target, Some(reads(6)));
     // The end of the list has little after it.
     run.with(|view, _| view.select(7));
     assert_eq!(run.view.reading().ahead, ids(&[1]));
     run.with(|view, _| view.select(8));
-    assert!(run.view.reading().ahead.is_empty());
+    assert_eq!(run.view.reading().ahead, ids(&[]));
     // Another folder has nothing selected.
     run.with(|view, _| view.open(ListScope::Folder(folder_id(ARCHIVE))));
     assert_eq!(run.view.reading(), reading_view::Selection::default());
@@ -1256,11 +1354,11 @@ fn a_conversation_is_read_whole_and_a_message_in_it_alone() {
     // Its own messages come with it: ahead are the rows after it, without those it already has.
     assert_eq!(reading.ahead, ids(&[18, 17, 16, 14, 13]));
     run.with(|view, _| view.select(3));
-    assert_eq!(run.view.reading().target, reads(15));
+    assert_eq!(run.view.reading().target, Some(reads(15)));
     // Folded, its row is selected, but nobody chose to read it.
     run.expand(1, false);
     assert_eq!(run.view.current(), Some(1));
-    assert_eq!(run.view.reading().target, reads(15));
+    assert_eq!(run.view.reading().target, Some(reads(15)));
     // A single message is a conversation of one: an answer to it does not make it something else.
     run.with(|view, _| view.select(0));
     assert_eq!(
@@ -1394,7 +1492,7 @@ fn an_account_that_needs_sign_in_is_named_over_its_rows() {
     assert_eq!(face.sign_in_account, account.id.to_string());
     assert_eq!(face.state, "rows");
     run.event(&sync(&account, activity(Activity::UpToDate)));
-    assert!(run.view.face().sign_in_text.is_empty());
+    assert_eq!(run.view.face().sign_in_text, "");
     run.event(&favourites(Vec::new()));
 }
 

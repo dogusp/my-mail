@@ -403,7 +403,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         };
         let now = Timestamp::now();
         own.unread = None;
-        own.current = true;
+        // An answer from before the network went away: they are read again when it is back.
+        own.current = *self.network.borrow() != Connectivity::Offline;
         let same = own
             .known
             .as_ref()

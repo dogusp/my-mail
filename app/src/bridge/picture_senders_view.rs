@@ -42,7 +42,7 @@ impl SendersView {
     }
 
     pub(crate) fn search(&mut self, text: &str) {
-        self.query = text.trim().to_owned();
+        text.trim().clone_into(&mut self.query);
     }
 
     fn can_search(&self) -> bool {
@@ -137,7 +137,7 @@ mod tests {
         let view = SendersView::default();
         assert_eq!(view.face().state, "none");
         assert_eq!(view.face().empty_text, "");
-        assert!(view.rows(&calendar(NOW)).is_empty());
+        assert_eq!(view.rows(&calendar(NOW)), [] as [Row; 0]);
     }
 
     #[test]

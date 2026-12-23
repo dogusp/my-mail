@@ -30,7 +30,8 @@ mod view;
 use std::time::Duration;
 
 use my_mail_compose::PictureSource;
-use my_mail_store::Store;
+use my_mail_model::AccountId;
+use my_mail_store::{NotOnServer, Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -49,8 +50,8 @@ use crate::Settings;
 use crate::accounts::tokens::Mailboxes;
 use crate::driver::Work;
 use crate::event::EventSink;
-use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
+use crate::mail::{self, Mailbox};
 use crate::notify;
 use crate::reading::Problem;
 
@@ -62,6 +63,8 @@ pub struct WritingConfig {
     pub save_after: Duration,
     /// How long a mail that changes all the time stays unsaved at most.
     pub save_at_least: Duration,
+    /// How long Send, Close and Discard wait for the interface to give the newest text.
+    pub text_patience: Duration,
     /// How long after a failure for want of a connection it is tried again, when the system does not say
     /// that the connection is back.
     pub retry_after: Duration,
@@ -81,6 +84,7 @@ impl Default for WritingConfig {
         Self {
             save_after: Duration::from_secs(2),
             save_at_least: Duration::from_secs(10),
+            text_patience: Duration::from_secs(5),
             retry_after: Duration::from_secs(15),
             pauses: [
                 Duration::from_secs(5),
@@ -101,6 +105,11 @@ impl Default for WritingConfig {
 pub(crate) enum Input {
     /// A command from the interface.
     Command(WritingCommand),
+    /// Find out what of an account is on this computer only, the mails that are open included.
+    NotOnServer {
+        account: AccountId,
+        reply: oneshot::Sender<Result<NotOnServer, StoreError>>,
+    },
     /// Keep everything, send what can be sent at once, stop, then answer. The store may be closed after
     /// that.
     Shutdown(oneshot::Sender<()>),
@@ -124,6 +133,8 @@ pub(crate) struct Parts<M> {
     pub(crate) settings: watch::Receiver<Settings>,
     /// The notifications, which hear how many messages need the user.
     pub(crate) notify: Option<mpsc::UnboundedSender<notify::Input>>,
+    /// The mail hub, which looks for what was written.
+    pub(crate) mail: mpsc::UnboundedSender<mail::Input>,
     pub(crate) events: EventSink,
 }
 

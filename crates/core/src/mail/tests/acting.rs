@@ -244,6 +244,22 @@ async fn reading_and_flagging_one_message_needs_no_toast() {
 }
 
 #[tokio::test]
+async fn all_of_an_account_is_read_in_one_step() {
+    let (mut bench, account) = Bench::ready().await;
+    bench.act(ActionCommand::MarkAccountRead { account });
+    let done = bench.done().await;
+    assert_eq!((done.kind, done.toast), (ActionKind::MarkAllRead, true));
+    assert!(done.undo);
+    bench.sent().await;
+    let unread = |bench: &Bench| {
+        let mailbox = bench.fake.mailbox();
+        mailbox.messages.values().filter(|one| !one.read).count()
+    };
+    assert_eq!(unread(&bench), 0);
+    bench.stop().await;
+}
+
+#[tokio::test]
 async fn what_the_server_refuses_comes_back_and_can_be_tried_again() {
     let (mut bench, account) = Bench::ready().await;
     let inbox = bench.folder(account, "f-inbox").await;
@@ -555,6 +571,31 @@ async fn a_snoozed_message_comes_back_by_itself() {
 }
 
 /// The hub was busy when the time came, and plans its next look only afterwards.
+#[tokio::test]
+async fn a_folder_made_for_snoozing_counts_what_its_list_shows() {
+    let (mut bench, account) = Bench::ready().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let ids = bench.in_folder(inbox).await;
+    let until = Timestamp::from_unix_millis(Timestamp::now().unix_millis() + 86_400_000);
+    bench.act_on(vec![ids[1], ids[2]], MailAction::Snooze(until));
+    let snoozed = loop {
+        if let Some(folder) = bench.tree().await.snoozed {
+            break folder;
+        }
+    };
+    // Whether the server has heard of the folder by now or not.
+    let list = bench.open_list(folder_view(snoozed));
+    let opened = bench
+        .until(|event| matches!(event, MailEvent::ListChanged(update) if update.list == list))
+        .await;
+    let MailEvent::ListChanged(update) = opened else {
+        unreachable!("only this was waited for");
+    };
+    assert_eq!((update.state.rows, update.state.messages), (2, 2));
+    bench.sent().await;
+    bench.stop().await;
+}
+
 #[tokio::test]
 async fn a_snooze_time_that_passes_unnoticed_is_not_missed() {
     let (mut bench, account) = Bench::ready().await;

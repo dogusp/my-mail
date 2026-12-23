@@ -64,6 +64,12 @@ T.TextField {
         }
     }
 
+    FieldMenu {
+        id: fieldMenu
+
+        target: field
+    }
+
     background: Rectangle {
         radius: Theme.radiusControl
         color: field.enabled ? Theme.window : Theme.none

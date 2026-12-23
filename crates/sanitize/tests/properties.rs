@@ -117,7 +117,7 @@ fn attribute() -> impl Strategy<Value = String> {
             "http://example.com/a.png",
             "cid:a@b",
             "my-mail-cid:x",
-            "data:image/png;base64,iVBORw0KGgo=",
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAAC",
             "data:text/html,x",
             "javascript:alert(1)",
             "mailto:a@example.com?subject=x&attach=y",

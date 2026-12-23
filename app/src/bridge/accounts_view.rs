@@ -2,7 +2,7 @@
 //! one list becomes the next through row moves, inserts and removals. Plain Rust, so it is
 //! tested without Qt; the `QObject` only replays the plan on the model (ARCHITECTURE §9.2).
 
-use my_mail_core::{AccountId, AccountKind, AccountSummary};
+use my_mail_core::{AccountId, AccountKind, AccountSummary, RemovalFacts};
 
 /// One row of Settings → Accounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +219,115 @@ impl Moves {
     }
 }
 
+/// The question before an account is removed with something only this computer has (DESIGN §3.10): its
+/// title and what would be lost. Snoozed mail is on the server, but only my-mail knows when it comes back.
+pub(crate) fn removal_question(facts: &RemovalFacts) -> [String; 2] {
+    let mut lost = Vec::new();
+    match facts.unsent {
+        0 => {}
+        1 => lost.push("1 unsent message".to_owned()),
+        unsent => lost.push(format!("{unsent} unsent messages")),
+    }
+    match facts.changes {
+        0 => {}
+        1 => lost.push("1 change that hasn't reached the server".to_owned()),
+        changes => lost.push(format!("{changes} changes that haven't reached the server")),
+    }
+    let mut text = if lost.is_empty() {
+        "Your mail stays on the server".to_owned()
+    } else {
+        let lost = lost.join(" and ");
+        format!("{lost} would be lost. Everything else stays on the server")
+    };
+    match facts.snoozed {
+        0 => {}
+        1 => text.push_str(", but 1 snoozed message won't come back by itself"),
+        snoozed => {
+            text.push_str(", but ");
+            text.push_str(&snoozed.to_string());
+            text.push_str(" snoozed messages won't come back by themselves");
+        }
+    }
+    text.push('.');
+    [format!("Remove {}?", facts.account.address), text]
+}
+
+/// Where the removal the user asked for is: one at a time, and always about an account, never a row,
+/// which may be another one by the time of the answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// None is asked for.
+    #[default]
+    None,
+    /// The core was asked what would be lost.
+    Asked(AccountId),
+    /// The question is on screen.
+    Open(AccountId),
+}
+
+/// What the core's answer leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// Nobody waits for it any more.
+    Nothing,
+    /// Nothing would be lost: the account goes without a question.
+    Remove(AccountId),
+    /// The question to show: its title and its text.
+    Ask([String; 2]),
+}
+
+impl Removal {
+    /// The user wants `account` removed. Whether to ask the core about it: not while another removal
+    /// waits for its answer.
+    pub(crate) fn ask(&mut self, account: AccountId) -> bool {
+        let free = *self == Self::None;
+        if free {
+            *self = Self::Asked(account);
+        }
+        free
+    }
+
+    /// The core said what would be lost.
+    pub(crate) fn told(&mut self, facts: &RemovalFacts) -> Answered {
+        let account = facts.account.id;
+        if *self != Self::Asked(account) {
+            return Answered::Nothing;
+        }
+        if facts.loses_nothing() {
+            *self = Self::None;
+            return Answered::Remove(account);
+        }
+        *self = Self::Open(account);
+        Answered::Ask(removal_question(facts))
+    }
+
+    /// The core could not say what would be lost; the account stays.
+    pub(crate) fn failed(&mut self, account: AccountId) {
+        if *self == Self::Asked(account) {
+            *self = Self::None;
+        }
+    }
+
+    /// The user answered the question, or went away from it: the account to remove, if any.
+    pub(crate) fn answer(&mut self, remove: bool) -> Option<AccountId> {
+        match std::mem::take(self) {
+            Self::Open(account) if remove => Some(account),
+            _ => None,
+        }
+    }
+
+    /// These accounts are shown now. Whether the question on screen is about one that is not among them.
+    pub(crate) fn shown(&mut self, rows: &[Row]) -> bool {
+        let (Self::Asked(account) | Self::Open(account)) = *self else {
+            return false;
+        };
+        if rows.iter().any(|row| row.id == account) {
+            return false;
+        }
+        matches!(std::mem::take(self), Self::Open(_))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -283,6 +392,143 @@ mod tests {
         );
         let named = account("Sam Lee", "sam.lee@example.org", AccountKind::Personal);
         assert_eq!(moved(&named, 2, 3), "Moved Sam Lee to position 3 of 3");
+    }
+
+    fn facts(account: &AccountSummary, changes: u32, unsent: u32) -> RemovalFacts {
+        RemovalFacts {
+            account: account.clone(),
+            changes,
+            unsent,
+            snoozed: 0,
+        }
+    }
+
+    #[test]
+    fn the_question_counts_what_would_be_lost() {
+        const REST: &str = "would be lost. Everything else stays on the server";
+        const ONE: &str = "1 change that hasn't reached the server";
+        const THREE: &str = "3 changes that haven't reached the server";
+        const BACK: &str = "but 1 snoozed message won't come back by itself.";
+        const ALL_BACK: &str = "but 4 snoozed messages won't come back by themselves.";
+        let sam = account("Sam Lee", "sam.lee@example.org", AccountKind::Personal);
+        for (unsent, changes, snoozed, text) in [
+            (0, 1, 0, format!("{ONE} {REST}.")),
+            (0, 3, 0, format!("{THREE} {REST}.")),
+            (1, 0, 0, format!("1 unsent message {REST}.")),
+            (2, 0, 0, format!("2 unsent messages {REST}.")),
+            (1, 1, 0, format!("1 unsent message and {ONE} {REST}.")),
+            (2, 3, 0, format!("2 unsent messages and {THREE} {REST}.")),
+            (0, 0, 1, format!("Your mail stays on the server, {BACK}")),
+            (
+                0,
+                0,
+                4,
+                format!("Your mail stays on the server, {ALL_BACK}"),
+            ),
+            (0, 3, 1, format!("{THREE} {REST}, {BACK}")),
+            (1, 0, 4, format!("1 unsent message {REST}, {ALL_BACK}")),
+            (
+                2,
+                1,
+                4,
+                format!("2 unsent messages and {ONE} {REST}, {ALL_BACK}"),
+            ),
+        ] {
+            let facts = RemovalFacts {
+                snoozed,
+                ..facts(&sam, changes, unsent)
+            };
+            assert_eq!(
+                removal_question(&facts),
+                ["Remove sam.lee@example.org?".to_owned(), text]
+            );
+        }
+    }
+
+    #[test]
+    fn snoozed_mail_alone_is_asked_about() {
+        let (sam, ..) = three();
+        let mut removal = Removal::default();
+        assert!(removal.ask(sam.id));
+        let facts = RemovalFacts {
+            snoozed: 1,
+            ..facts(&sam, 0, 0)
+        };
+        assert!(matches!(removal.told(&facts), Answered::Ask(_)));
+    }
+
+    #[test]
+    fn with_nothing_to_lose_nothing_is_asked() {
+        let (sam, alex, _) = three();
+        let mut removal = Removal::default();
+        assert!(removal.ask(sam.id));
+        assert!(!removal.ask(sam.id), "a second Delete asks nothing more");
+        assert!(!removal.ask(alex.id), "one at a time");
+        assert_eq!(removal.told(&facts(&alex, 0, 0)), Answered::Nothing);
+        assert_eq!(removal.told(&facts(&sam, 0, 0)), Answered::Remove(sam.id));
+        assert_eq!(
+            removal.told(&facts(&sam, 0, 0)),
+            Answered::Nothing,
+            "never removed twice"
+        );
+        assert!(removal.ask(alex.id));
+    }
+
+    #[test]
+    fn a_question_is_answered_once() {
+        let (sam, alex, _) = three();
+        let mut removal = Removal::default();
+        for remove in [true, false] {
+            assert!(removal.ask(sam.id));
+            assert_eq!(
+                removal.told(&facts(&sam, 1, 0)),
+                Answered::Ask(removal_question(&facts(&sam, 1, 0)))
+            );
+            assert!(!removal.ask(alex.id), "the question is open");
+            assert_eq!(removal.answer(remove), remove.then_some(sam.id));
+            assert_eq!(removal.answer(true), None);
+        }
+    }
+
+    #[test]
+    fn who_goes_away_is_not_asked_later() {
+        let (sam, ..) = three();
+        let mut removal = Removal::default();
+        assert!(removal.ask(sam.id));
+        assert_eq!(removal.answer(true), None, "nothing was asked yet");
+        assert_eq!(removal.told(&facts(&sam, 1, 0)), Answered::Nothing);
+        assert_eq!(removal.told(&facts(&sam, 0, 0)), Answered::Nothing);
+    }
+
+    #[test]
+    fn a_failure_and_an_account_that_is_gone_end_it() {
+        let (sam, alex, _) = three();
+        let (both, only_alex) = (
+            [Row::of(&sam), Row::of(&alex)],
+            std::slice::from_ref(&alex).iter().map(Row::of),
+        );
+        let only_alex: Vec<Row> = only_alex.collect();
+        let mut removal = Removal::default();
+        assert!(!removal.shown(&only_alex));
+        assert!(removal.ask(sam.id));
+        removal.failed(alex.id);
+        assert_eq!(removal, Removal::Asked(sam.id), "about another one");
+        removal.failed(sam.id);
+        assert_eq!(removal, Removal::None);
+
+        // Gone before the answer: nothing is on screen to take away.
+        assert!(removal.ask(sam.id));
+        assert!(!removal.shown(&both));
+        assert!(!removal.shown(&only_alex));
+        assert_eq!(removal, Removal::None);
+
+        // Gone while the question is open.
+        assert!(removal.ask(sam.id));
+        assert!(matches!(removal.told(&facts(&sam, 0, 1)), Answered::Ask(_)));
+        removal.failed(sam.id);
+        assert!(!removal.shown(&both), "the question stays");
+        assert!(removal.shown(&only_alex));
+        assert_eq!(removal.answer(true), None);
     }
 
     #[test]

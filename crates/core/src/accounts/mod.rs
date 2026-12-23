@@ -272,31 +272,33 @@ impl Around {
             pace: notify::Pace::default(),
             events: self.events.clone(),
         });
-        let writing = writing::open(writing::Parts {
-            config: mail.writing.clone(),
-            store: self.store.clone(),
-            clients: self.clients.clone(),
-            mailboxes: self.shared.mailboxes(),
-            network: self.network.clone(),
-            settings: self.settings.clone(),
-            notify: Some(notify.inputs.clone()),
-            events: self.events.clone(),
-        });
         let news = mail::News {
             reading: Some(reading.inputs.clone()),
             notify: Some(notify.inputs.clone()),
             storage: Some(storage.inputs.clone()),
         };
         let mailboxes = self.shared.mailboxes();
+        let config = mail.writing.clone();
         let mail = mail::open(
             mail,
-            self.clients,
+            self.clients.clone(),
             news,
-            self.store,
+            self.store.clone(),
             mailboxes,
-            self.network,
-            self.events,
+            self.network.clone(),
+            self.events.clone(),
         );
+        let writing = writing::open(writing::Parts {
+            config,
+            store: self.store,
+            clients: self.clients,
+            mailboxes: self.shared.mailboxes(),
+            network: self.network,
+            settings: self.settings,
+            notify: Some(notify.inputs.clone()),
+            mail: mail.inputs.clone(),
+            events: self.events,
+        });
         opened.mail = Some(mail.inputs);
         opened.reading = Some(reading.inputs);
         opened.writing = Some(writing.inputs);

@@ -89,7 +89,16 @@ impl qobject::DraftNotes {
     pub(crate) fn refresh(mut self: Pin<&mut Self>) {
         let notes = self.of.map(|id| desk::with(|desk| desk.notes(id)));
         let calendar = Calendar::system(Timestamp::now());
-        let next = notes.unwrap_or_default().face(&calendar);
+        let notes = notes.unwrap_or_default();
+        let next = notes.face(&calendar);
+        if self.face != next {
+            tracing::debug!(
+                recovered = notes.recovered.is_some(),
+                other = notes.other.is_some(),
+                link = notes.link,
+                "draft notes shown"
+            );
+        }
         show_face!(self, next, {
             recovered_text => recovered_text_changed,
             other_version_text => other_version_text_changed,

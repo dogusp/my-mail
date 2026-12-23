@@ -154,6 +154,49 @@ fn cards_say_how_a_file_does() {
 }
 
 #[test]
+fn files_that_come_and_fail_are_spoken() {
+    let row = |id, name: &str, progress| {
+        let name = SafeFileName::new(name);
+        let size = 4 << 20;
+        let file = FileRow {
+            id,
+            name,
+            size,
+            progress,
+        };
+        (id, card(&file))
+    };
+    let plan = |id, progress| row(id, "plan.pdf", progress);
+    let failed = || FileProgress::Failed(FileFault::Refused);
+    let waits = [plan(1, FileProgress::Waiting)];
+    assert_eq!(spoken_files(&[], &waits), "plan.pdf attached");
+    // Its copy has another number; that it goes up is no news, nor that it is up.
+    let up = [plan(7, FileProgress::Uploading { sent: 1 })];
+    assert_eq!(spoken_files(&waits, &up), "");
+    assert_eq!(spoken_files(&up, &[plan(7, FileProgress::Ready)]), "");
+    assert_eq!(spoken_files(&up, &[]), "");
+    let broken = [plan(7, failed())];
+    let words = "plan.pdf: Couldn't upload.";
+    assert_eq!(spoken_files(&up, &broken), words);
+    assert_eq!(spoken_files(&broken, &broken), "");
+    // The same file once more is another one.
+    let twice = [plan(7, FileProgress::Ready), plan(8, FileProgress::Waiting)];
+    assert_eq!(
+        spoken_files(&[plan(7, FileProgress::Ready)], &twice),
+        "plan.pdf attached"
+    );
+    let several = [
+        plan(1, FileProgress::Waiting),
+        row(2, "notes.txt", FileProgress::Waiting),
+        row(3, "film.mov", FileProgress::Refused { limit: 3 << 20 }),
+    ];
+    assert_eq!(
+        spoken_files(&[], &several),
+        "2 files attached. film.mov: 4 MB · the limit is 3 MB"
+    );
+}
+
+#[test]
 fn people_are_counted_and_spoken() {
     let mut list = RecipientList::new();
     assert_eq!(people(list.entries()).0, "(No recipients)");
@@ -188,7 +231,7 @@ fn long_subjects_are_cut_at_a_word() {
 #[test]
 fn marks_are_in_order_and_apart() {
     assert_eq!(in_order(&[(6, 2), (0, 3), (2, 2), (8, 1)]), [0..4, 6..9]);
-    assert!(in_order(&[]).is_empty());
+    assert_eq!(in_order(&[]), []);
 }
 
 #[test]
@@ -293,7 +336,7 @@ fn nothing_that_waits_by_itself_offers_to_send_again() {
         let card = explained(&state, "Work", &calendar(NOW));
         assert!(!card.title.is_empty() && !card.text.is_empty());
         assert!(card.actions.iter().all(|(action, _)| *action != "again"));
-        assert!(!outbox_state(&state, "Work", &calendar(NOW)).1.is_empty());
+        assert_ne!(outbox_state(&state, "Work", &calendar(NOW)).1, "");
     }
 }
 

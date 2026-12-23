@@ -68,6 +68,7 @@ TestCase {
         id: menuComponent
 
         Menu {
+            name: "Sort and view"
             property int runs: 0
 
             MenuLabel { text: "Sort by" }

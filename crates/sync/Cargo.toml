@@ -28,6 +28,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The fake Graph takes files as Graph does.
+base64.workspace = true
 # The fake token source hands out auth's access tokens; the live tests sign in with it.
 my-mail-auth.workspace = true
 # The tests' Microsoft Graph is a fake one on this computer.

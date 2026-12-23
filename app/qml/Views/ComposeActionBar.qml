@@ -14,7 +14,8 @@ Item {
     signal sendRequested()
     signal popOutRequested()
 
-    implicitHeight: Theme.actionBarHeight
+    // The same room around the buttons when the text is larger.
+    implicitHeight: Math.max(Theme.actionBarHeight, leading.implicitHeight + 2 * Theme.space8)
 
     Row {
         id: leading
@@ -76,7 +77,7 @@ Item {
         anchors.right: saveState.left
         anchors.rightMargin: Theme.space6
         anchors.verticalCenter: parent.verticalCenter
-        glyph: ({ "local": "offline", "warning": "warning", "error": "error" })[bar.draft.saveState] ?? ""
+        glyph: ({ "local": "offline", "warning": "warning", "error": "error", "waiting": "clock" })[bar.draft.saveState] ?? ""
         size: Theme.iconSm
         color: bar.draft.saveState === "error" ? Theme.negative
              : bar.draft.saveState === "warning" ? Theme.warning : Theme.muted
@@ -93,13 +94,23 @@ Item {
         anchors.right: trailing.left
         anchors.rightMargin: Theme.space8
         anchors.verticalCenter: parent.verticalCenter
-        width: Math.min(implicitWidth, room)
+        width: Math.max(0, Math.min(implicitWidth, room))
         textStyle: Label.Sm
         tone: Label.Muted
         text: long.advanceWidth <= room ? bar.draft.saveText : bar.draft.saveShort
         elide: Text.ElideRight
         Accessible.role: Accessible.StatusBar
         Accessible.name: bar.draft.saveText
+
+        // The window stays after Send or Close: why is said to those who do not see it.
+        Connections {
+            target: bar.draft
+
+            function onSaveTextChanged() {
+                if (bar.draft.saveState === "waiting")
+                    saveState.Accessible.announce(bar.draft.saveText)
+            }
+        }
 
         TextMetrics {
             id: long

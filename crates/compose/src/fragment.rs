@@ -20,6 +20,14 @@ pub const MAX_EDITOR_BYTES: usize = 8 * 1024 * 1024;
 /// The longest HTML that is still kept when it is too long to be sent.
 pub const MAX_KEPT_BYTES: usize = 24 * 1024 * 1024;
 
+/// The most tags of a text, start and end tags together, whether it is to be sent or only kept.
+///
+/// What a text costs is counted in elements more than in bytes: reading one back takes about a kilobyte of
+/// memory for each, so 24 MiB of nothing but `<br />` would take gigabytes. This many take a few
+/// hundred megabytes, and the editor writes so much around each paragraph that its text is longer than
+/// [`MAX_KEPT_BYTES`] before it has as many.
+pub const MAX_EDITOR_TAGS: usize = 650_000;
+
 /// How wide a picture is at most when nobody chose its size, in pixels: a line of mail in a reading
 /// pane of the usual width.
 pub const MAX_PICTURE_WIDTH: u32 = 640;
@@ -73,7 +81,7 @@ impl Fragment {
     /// The work follows the length: for more than a few lines, call it on a blocking thread.
     ///
     /// # Errors
-    /// When the text is longer than [`MAX_EDITOR_BYTES`].
+    /// When the text is longer than [`MAX_EDITOR_BYTES`] or has more than [`MAX_EDITOR_TAGS`].
     pub fn from_editor(
         html: &str,
         pictures: impl Fn(&str) -> Option<PictureSource>,
@@ -86,7 +94,7 @@ impl Fragment {
     /// gives it back whole.
     ///
     /// # Errors
-    /// When it is longer than that.
+    /// When it is longer than that or has more than [`MAX_EDITOR_TAGS`].
     pub fn from_editor_to_keep(
         html: &str,
         pictures: impl Fn(&str) -> Option<PictureSource>,
@@ -99,7 +107,8 @@ impl Fragment {
         html: &str,
         pictures: impl Fn(&str) -> Option<PictureSource>,
     ) -> Result<Converted, TextTooLong> {
-        if html.len() > limit {
+        // The editor writes a `<` of the text as `&lt;`.
+        if html.len() > limit || html.matches('<').count() > MAX_EDITOR_TAGS {
             return Err(TextTooLong);
         }
         let read = document::read_editor(html, &pictures);

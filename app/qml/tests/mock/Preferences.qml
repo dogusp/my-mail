@@ -13,6 +13,10 @@ QtObject {
     property int accent: 2
     readonly property string accentNote: accent === 0 ? "From your desktop" : accentNames[accent]
     property int density: 0
+    property int textSize: 100
+    readonly property int textSmallest: 90
+    readonly property int textLargest: 150
+    readonly property int textStep: 10
     property string textSizeText: "100%"
     property bool canTextShrink: true
     property bool canTextGrow: true
@@ -29,6 +33,7 @@ QtObject {
     property list<bool> focusedOn: [true, false]
     property string sendersText: "3 people or addresses"
     property int keepFor: 1
+    property string keepText: "Newer mail opens without a connection."
     property string spaceText: "Work 1.2 GB · Personal 320 MB · 48 GB free on this disk"
     property string spaceWarning
     property bool canFreeSpace: true
@@ -62,7 +67,8 @@ QtObject {
     }
     function stepTextSize(step: int) {
         record("stepTextSize " + step)
-        textSizeText = (parseInt(textSizeText) + 10 * step) + "%"
+        textSize += textStep * step
+        textSizeText = textSize + "%"
     }
     function setMotion(index: int) {
         record("setMotion " + index)

@@ -279,19 +279,18 @@ fn a_folder_is_made_named_and_deleted() {
     app.focus("renameInput");
     app.type_text("alpha");
     app.press(&[keysym::RETURN]);
-    app.expect("folder being named row=-1");
+    // Enter ends the name and opens nothing: the keyboard stays in the folder pane.
+    app.expect_each(&["folder being named row=-1", "focus moved item=folderTree "]);
     desk.wait_until("it is there", |desk| named(desk, "alpha").is_some());
 
-    // In the folder pane: `End` is on the last folder, "Folder clients"; one up is "alpha".
-    app.press(&[keysym::SHIFT, keysym::F6]);
-    app.focus("folderTree");
+    // `End` is on the last folder, "Folder clients"; one up is "alpha".
     app.press(&[keysym::END]);
     app.press(&[keysym::UP]);
     app.press(&[F2]);
     app.focus("renameInput");
     app.type_text("beta");
     app.press(&[keysym::RETURN]);
-    app.expect("folder being named row=-1");
+    app.expect_each(&["folder being named row=-1", "focus moved item=folderTree "]);
     desk.wait_until("it has its new name", |desk| {
         named(desk, "beta").is_some() && named(desk, "alpha").is_none()
     });
@@ -305,5 +304,129 @@ fn a_folder_is_made_named_and_deleted() {
     desk.wait_until("it is back", |desk| {
         named(desk, "beta").is_some_and(|(_, parent)| parent == fake::ROOT)
     });
+    end(app);
+}
+
+#[test]
+fn a_message_is_saved_as_a_file_and_its_source_is_read() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    let mail = b"Subject: Subject f-inbox-0005\r\n\r\nBody of f-inbox-0005\r\n";
+    let answer = wiremock::ResponseTemplate::new(200).set_body_raw(mail.to_vec(), "text/plain");
+    let value = format!("GET /messages/{NEWEST}/$value");
+    // First the server does not have it for us.
+    let refused = fake::error(503, "ServiceUnavailable");
+    desk.graph.mailbox().serve(&value, refused);
+    palette(&mut app, "raw");
+    app.expect("message source state=\"failed\"");
+    desk.graph.mailbox().serve(&value, answer);
+    app.focus("emptyPictureAction");
+    app.press(&[keysym::SPACE]);
+    app.expect("message source state=\"shown\"");
+    app.focus("sourceText");
+    app.press(&[keysym::ESCAPE]);
+    app.expect("message source state=\"\"");
+
+    let saved = desk.folder.join("home/Plans.eml");
+    desk.choices.lock().unwrap().push(saved.clone());
+    palette(&mut app, "eml");
+    app.expect_each(&["command command=\"save-as\"", "toast shown"]);
+    assert_eq!(std::fs::read(&saved).unwrap(), mail);
+
+    // The same in the message's own window, and an action that closes it.
+    app.press(&[keysym::CONTROL, key(b'o')]);
+    app.expect("message windows windows=1");
+    app.keys.as_mut().unwrap().go_to_new_window();
+    // More, at the end of its toolbar.
+    app.focus("readingScroller");
+    app.press(&[keysym::SHIFT, keysym::TAB]);
+    app.expect("focus moved item=reply");
+    app.press(&[keysym::END]);
+    app.focus("moreActions");
+    app.press(&[keysym::SPACE]);
+    app.focus("menu-categories");
+    for below in [
+        "flag-date",
+        "move-to-other",
+        "junk",
+        "save-as",
+        "view-source",
+    ] {
+        app.press(&[keysym::DOWN]);
+        app.focus(&format!("menu-{below}"));
+    }
+    app.press(&[keysym::RETURN]);
+    app.expect("message source state=\"shown\"");
+    app.focus("sourceText");
+    app.press(&[keysym::ESCAPE]);
+    app.expect("message source state=\"\"");
+    app.press(&[BACKSPACE]);
+    app.expect_each(&["message windows windows=0", &rows(ALL - 1)]);
+    server_folder(&desk, "f-archive");
+    end(app);
+}
+
+#[test]
+fn an_account_is_read_and_favourites_and_flags_have_their_order() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    // Two favourites: "clients", which has a message, and Archive, which is empty.
+    for (word, shown) in [
+        ("clients", rows(1)),
+        ("archive", "state=\"empty\"".to_owned()),
+    ] {
+        app.press(&[keysym::CONTROL, key(b'y')]);
+        app.focus("folderField");
+        app.type_text(word);
+        app.press(&[keysym::RETURN]);
+        app.expect(&shown);
+        palette(&mut app, "favourite");
+        app.expect("command command=\"add-favourite\"");
+    }
+    app.press(&[keysym::CONTROL, keysym::SHIFT, key(b'i')]);
+    app.expect(&rows(ALL));
+    app.press(&[keysym::SHIFT, keysym::F6]);
+    app.focus("folderTree");
+    // Under All inboxes, Flagged and Drafts: the first moves down, and the other is there.
+    let third = |app: &App| {
+        app.press(&[keysym::HOME]);
+        for _ in 0..3 {
+            app.press(&[keysym::DOWN]);
+        }
+    };
+    third(&app);
+    app.press(&[keysym::ALT, keysym::DOWN]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    third(&app);
+    app.press(&[keysym::RETURN]);
+    app.expect("state=\"empty\"");
+
+    // The account's row is under the favourites; its menu reads all of it.
+    app.press(&[keysym::SHIFT, keysym::F6]);
+    app.focus("folderTree");
+    third(&app);
+    app.press(&[keysym::DOWN]);
+    app.press(&[keysym::DOWN]);
+    app.press(&[keysym::MENU]);
+    app.focus("menu-collapse");
+    // Some were opened meanwhile, and so read.
+    let before = {
+        let mailbox = desk.graph.mailbox();
+        mailbox.messages.values().filter(|one| !one.read).count()
+    };
+    assert!(before > 1);
+    app.press(&[keysym::DOWN]);
+    app.focus("menu-mark-all-read");
+    app.press(&[keysym::RETURN]);
+    app.expect("toast shown");
+    let unread = |desk: &Desk| {
+        let mailbox = desk.graph.mailbox();
+        mailbox.messages.values().filter(|one| !one.read).count()
+    };
+    desk.wait_until("all of it is read", |desk| unread(desk) == 0);
+    undo(&app);
+    desk.wait_until("what was unread is again", |desk| unread(desk) == before);
     end(app);
 }

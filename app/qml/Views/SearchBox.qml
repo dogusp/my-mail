@@ -172,6 +172,12 @@ FocusScope {
         id: recents
 
         objectName: "recentSearches"
+
+        readonly property PopupName spokenName: PopupName {
+            popup: recents
+            name: "Recent searches"
+        }
+
         y: box.height + Theme.space4
         width: Math.max(box.width, Theme.menuWidth)
         margins: Theme.space6

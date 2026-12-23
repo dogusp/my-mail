@@ -114,11 +114,12 @@ async fn a_file_copied_while_quitting_is_kept() {
 /// More lines of preformatted text than are read of a message from outside.
 const LINES: usize = 210_000;
 
-/// A text that is longer than what is sent.
-fn long_text() -> String {
-    let lines = "line\n".repeat(LINES);
+/// A text that is longer than what is sent, with this many lines.
+fn long_text(lines: usize) -> String {
+    // Each a block of its own: the lines of one block come back as line breaks, which are not counted.
+    let lines = "<pre>line</pre>".repeat(lines);
     let rest = "x".repeat(MAX_EDITOR_BYTES);
-    format!("later words</p><pre>{lines}</pre><p>{rest} the end")
+    format!("later words</p>{lines}<p>{rest} the end")
 }
 
 fn is_cannot_keep(event: &WritingEvent) -> bool {
@@ -133,7 +134,9 @@ async fn a_text_too_long_to_send_is_kept_whole() {
         let mut bench = Bench::new().await;
         let compose = bench.written("mine").await;
         let draft = bench.saved(compose).await.draft.unwrap();
-        bench.write(compose, &long_text());
+        // Reading so many lines takes its time, and once is enough.
+        let lines = if how == "quit" { LINES } else { 10 };
+        bench.write(compose, &long_text(lines));
         match how {
             "quit" => bench.stop().await,
             "close" => {
@@ -162,7 +165,7 @@ async fn a_text_too_long_to_send_is_kept_whole() {
 
         bench.start();
         let (compose, content) = bench.open(Start::Draft(draft)).await;
-        assert_eq!(content.body.matches("line").count(), LINES, "{how}");
+        assert_eq!(content.body.matches("line").count(), lines, "{how}");
         assert!(content.body.contains("later words") && content.body.contains("the end"));
         // It is still said to be too long, and it is not sent.
         bench
@@ -186,8 +189,19 @@ async fn a_text_too_long_to_send_is_kept_whole() {
         assert!(after == stored, "{how}");
         assert!(
             !bench.graph.drafts()[0].html.contains("later words"),
-            "Microsoft is not given a part of it"
+            "it stays here until it is shorter"
         );
+        // Shortened, it goes to Microsoft again.
+        bench.start();
+        let (compose, _) = bench.open(Start::Draft(draft)).await;
+        bench.write(compose, "short again");
+        bench.saved(compose).await;
+        assert!(
+            texts_of(&bench)
+                .iter()
+                .any(|text| text.contains("short again"))
+        );
+        bench.stop().await;
     }
 }
 
@@ -232,24 +246,34 @@ fn texts_of(bench: &Bench) -> Vec<String> {
 /// The place of a file is written down before it is copied: a crash does not lose it unseen either.
 #[tokio::test]
 async fn a_file_that_is_being_copied_is_missed_after_a_crash() {
-    let mut bench = Bench::new().await;
-    let compose = bench.written("mine").await;
-    let draft = bench.saved(compose).await.draft.unwrap();
-    bench.attach(compose, "a.bin", &vec![1_u8; 100 * 1024 * 1024]);
-    bench
-        .until("its place is there", async || {
-            bench.store.draft(draft).await.unwrap().unwrap().files.len() == 1
-        })
-        .await;
-    bench.kill().await;
-    // The copy is in a thread of its own and may have come to its end; the draft does not have it.
-    bench.start();
-    let (compose, _) = bench.open(Start::Draft(draft)).await;
-    let state = bench.state(compose, |_| true).await;
-    assert_eq!(
-        state.files[0].progress,
-        FileProgress::Failed(FileFault::CutOff)
-    );
+    for _ in 0..20 {
+        let mut bench = Bench::new().await;
+        let compose = bench.written("mine").await;
+        let draft = bench.saved(compose).await.draft.unwrap();
+        bench.attach(compose, "a.bin", &vec![1_u8; 100 * 1024 * 1024]);
+        let file = async |bench: &Bench| {
+            let row = bench.store.draft(draft).await.unwrap().unwrap();
+            row.files.into_iter().next()
+        };
+        bench
+            .until("its place is there", async || file(&bench).await.is_some())
+            .await;
+        bench.kill().await;
+        // The copy is in a thread of its own and may have come to its end; the draft does not have it.
+        if file(&bench).await.unwrap().stored.is_some() {
+            // On a busy machine it was whole, and written down as such, before the end came.
+            continue;
+        }
+        bench.start();
+        let (compose, _) = bench.open(Start::Draft(draft)).await;
+        let state = bench.state(compose, |_| true).await;
+        assert_eq!(
+            state.files[0].progress,
+            FileProgress::Failed(FileFault::CutOff)
+        );
+        return;
+    }
+    panic!("the copy was always faster");
 }
 
 /// A disk that refuses the file says so while the user can choose another way, not when my-mail is closed.

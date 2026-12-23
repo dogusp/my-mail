@@ -28,8 +28,8 @@ pub(crate) struct AppContext {
 static CONTEXT: OnceLock<AppContext> = OnceLock::new();
 
 /// Installs the context. Only the first call takes effect; a second one returns its context.
-pub(crate) fn install(context: AppContext) -> Result<(), AppContext> {
-    CONTEXT.set(context)
+pub(crate) fn install(context: AppContext) -> Result<(), Box<AppContext>> {
+    CONTEXT.set(context).map_err(Box::new)
 }
 
 /// The installed context, if `main` installed one.

@@ -26,7 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use my_mail::test_support::{TestMessage, run_mail_views};
+use my_mail_core::{DateOrder, SearchField, SearchMarks};
 use my_mail_pictures::Fetcher;
+use my_mail_sanitize::{ChosenLink, Policy, sanitize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -116,6 +118,89 @@ fn message(html: &str) -> TestMessage {
     }
 }
 
+/// Links with addresses an engine spells in its own way, each 20 pixels high.
+fn spelled() -> String {
+    let links = [
+        (
+            "https://xn--80ak6aa92e.com/login",
+            "https://apple.com/login",
+        ),
+        ("https://example.com/a b/caf\u{e9}", "a space and a letter"),
+        (
+            "https://xn--ls8h.example/",
+            "a host Qt does not write in letters",
+        ),
+        (
+            "https://ex_ample.example/%7euser/%41",
+            "encoded for nothing",
+        ),
+        (
+            "https://example.com/it's|[x]^?q='|[x]&r=a%2Fb%26",
+            "what programs do not agree about",
+        ),
+        ("mailto:a@example.com?subject=a%20b%26c", "write"),
+    ]
+    .map(|(href, text)| format!("<div style='height:20px'><a href=\"{href}\">{text}</a></div>"))
+    .concat();
+    format!("<body style='margin:0'>{links}<p style='height:300px'>")
+}
+
+/// Words in all the ways a search finds them: in several elements, with other letters, in cells and
+/// lines of their own, and in a colour that would not read on the band.
+const MARKED: &str = "<style>p:first-child b:only-child{font-style:italic}</style>\
+     <p>The bud<b>get</b>s of \u{130}STANBUL and \u{131}stanbul</p>\
+     <div style='background:#000'><span style='color:#fff'>Caf\u{e9}</span>s</div>\
+     <table><tr><td>cafe<td>budget</table>one<br>two\u{1f389} budget";
+
+/// The same for a page whose elements take the names of what a script would call.
+const CLOBBERED: &str = "<body><img name=querySelector><img name=createTreeWalker>\
+     <img name=adoptedStyleSheets><form><input name=firstChild><input name=nextSibling>\
+     <input name=parentNode><input name=localName>a budget</form>";
+
+/// What the view reads of both, and where the search finds its words in that.
+fn searched() -> String {
+    let marks = SearchMarks::new("istanbul cafe budget", DateOrder::DayFirst);
+    let texts = [
+        "The budgets of \u{130}STANBUL and \u{131}stanbul\nCaf\u{e9}s\ncafe budget\none\ntwo\u{1f389} budget",
+        "a budget",
+    ];
+    let answers: Vec<_> = texts
+        .iter()
+        .map(|text| serde_json::json!([text, marks.of(SearchField::Body, text)]))
+        .collect();
+    serde_json::Value::from(answers).to_string()
+}
+
+/// The beginning of a PNG of 64 million pixels.
+fn large() -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend([8000_u32.to_be_bytes(), 8000_u32.to_be_bytes()].concat());
+    bytes
+}
+
+/// What the view told of the links in [`spelled`] is found in the message, warnings included.
+fn assert_links_are_known(log: &str) {
+    let message = sanitize(&spelled(), &Policy::default());
+    let links = &message.report().links;
+    let told: Vec<(usize, &str)> = log
+        .lines()
+        .filter_map(|line| line.split_once("LINK ")?.1.split_once(' '))
+        .map(|(line, address)| (line.parse().unwrap(), address))
+        .collect();
+    assert_eq!(
+        told.len(),
+        4 * links.len(),
+        "each pointed at, chosen twice, and in the menu"
+    );
+    for (line, address) in told {
+        assert!(address.is_ascii(), "{address}");
+        let found = ChosenLink::find(links, address).unwrap();
+        assert!(found.is_known, "{address} is not {}", links[line].target);
+        assert_eq!(found.target, links[line].target);
+        assert_eq!(found.claims.as_deref(), (line == 0).then_some("apple.com"));
+    }
+}
+
 /// The messages `mail_view.qml` names, in the order of its `pages`.
 fn harmless(trap: &str) -> Vec<TestMessage> {
     let part = "<body style='margin:0'><img src='cid:logo@example.com'>";
@@ -197,6 +282,23 @@ fn harmless(trap: &str) -> Vec<TestMessage> {
                  <img src='cid:logo@example.com' alt=Logo><hr><p>Jordan</p>",
             )
         },
+        // spelled
+        message(&spelled()),
+        // crowded: two parts that take all the room, and a remote picture
+        TestMessage {
+            remote_pictures: true,
+            parts: ["a", "b"].map(|id| (id.to_owned(), large())).into(),
+            ..message(
+                "<body style='margin:0'><img src='https://pictures.example.com/allowed.bmp'>\
+                 <p><img src='cid:a'><img src='cid:b'>",
+            )
+        },
+        // marked, clobbered
+        message(MARKED),
+        TestMessage {
+            raw: true,
+            ..message(CLOBBERED)
+        },
     ]
 }
 
@@ -239,7 +341,8 @@ fn child(directory: &Path) {
     );
     let qml = std::fs::read_to_string(qml)
         .unwrap()
-        .replace("@HARMLESS@", &harmless.to_string());
+        .replace("@HARMLESS@", &harmless.to_string())
+        .replace("@SEARCHED@", &searched());
     let run = run_mail_views(
         &qml,
         "qrc:/my-mail-tests/mail_view.qml",
@@ -358,12 +461,23 @@ fn kill_renderer(pid: &str) {
     );
     assert!(status.contains("Seccomp:\t2"), "no system call filter");
     assert!(status.contains("NoNewPrivs:\t1"), "can gain rights");
-    let own = std::fs::read_link("/proc/self/ns/user").unwrap();
-    let theirs = std::fs::read_link(format!("/proc/{pid}/ns/user"));
+    // In a Flatpak the page's process is in a sandbox that Flatpak made: the user namespace can be the
+    // same there, the files it sees are not.
+    let is_apart = |kind: &str| {
+        let own = std::fs::read_link(format!("/proc/self/ns/{kind}")).unwrap();
+        let theirs = std::fs::read_link(format!("/proc/{pid}/ns/{kind}"));
+        theirs.expect("the process's namespaces can be read") != own
+    };
+    let in_flatpak = Path::new("/.flatpak-info").exists();
     assert!(
-        theirs.is_err() || theirs.unwrap() != own,
+        is_apart("user") || (in_flatpak && is_apart("mnt")),
         "no namespace of its own"
     );
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let core = limits.lines().find(|line| line.starts_with("Max core"));
+    let soft = core.and_then(|line| line.split_whitespace().nth(4));
+    // Not 0: a program that dumps are piped to would still get this one.
+    assert_eq!(soft, Some("1"), "a crash dumps the message");
     // SAFETY: a plain system call; the process is the engine's own, as just checked.
     #[allow(unsafe_code)]
     let killed = unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
@@ -393,7 +507,7 @@ fn parent(theme: &str) {
         .env_remove("WAYLAND_DISPLAY")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (name, value) in my_mail::WEB_ENGINE_ENVIRONMENT {
+    for (name, value) in my_mail::web_engine_environment() {
         match value {
             Some(value) => command.env(name, value),
             None => command.env_remove(name),
@@ -447,7 +561,12 @@ fn parent(theme: &str) {
     }
 
     // Nothing a message says is in the log, whoever writes it.
-    let own = |line: &str| line.contains("FAILED") || line.contains("KILL");
+    assert_links_are_known(&log);
+    let own = |line: &str| {
+        ["FAILED", "KILL", "LINK"]
+            .iter()
+            .any(|word| line.contains(word))
+    };
     for line in log.lines().filter(|line| !own(line)) {
         for told in ["http://", "https://", "mailto:", "Paragraph", "script ran"] {
             assert!(!line.contains(told), "in the log: {line}");

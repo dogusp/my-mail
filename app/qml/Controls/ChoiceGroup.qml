@@ -32,7 +32,16 @@ T.Control {
         group.choose(index)
     }
 
-    implicitWidth: implicitContentWidth + leftPadding + rightPadding
+    // All on one line. A Flow asks only for the width of the lines it has: once wrapped, by text that grew,
+    // it would never ask for the room again.
+    readonly property real lineWidth: {
+        let sum = 0
+        for (let index = 0; index < choices.count; ++index)
+            sum += (choices.itemAt(index)?.implicitWidth ?? 0) + (index > 0 ? spacing : 0)
+        return Math.ceil(sum)
+    }
+
+    implicitWidth: lineWidth + leftPadding + rightPadding
     implicitHeight: implicitContentHeight + topPadding + bottomPadding
     padding: 0
     focusPolicy: Qt.StrongFocus
@@ -41,6 +50,8 @@ T.Control {
         spacing: group.spacing
 
         Repeater {
+            id: choices
+
             objectName: "choices"
             model: group.labels
             delegate: group.choice

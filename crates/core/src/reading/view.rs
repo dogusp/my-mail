@@ -155,6 +155,25 @@ pub enum ReadingCommand {
         /// The folder.
         folder: PathBuf,
     },
+    /// Save a message as `to` (".eml"), which the user chose in the portal's file chooser; what is
+    /// there is replaced once the whole message has arrived. Answered with
+    /// [`ReadingEvent::MessageSaved`].
+    SaveMessage {
+        /// The message.
+        message: MessageId,
+        /// The file to write.
+        to: PathBuf,
+    },
+    /// Read a message as it is on the wire. Answered with [`ReadingEvent::Source`], unless another
+    /// one is asked for before, or [`CloseSource`](Self::CloseSource) comes.
+    QuerySource {
+        /// Comes back with the answer.
+        request: u64,
+        /// The message.
+        message: MessageId,
+    },
+    /// Nobody waits for a source any more.
+    CloseSource,
     /// Stop a download.
     CancelAttachment {
         /// The attachment.
@@ -227,6 +246,9 @@ impl ReadingCommand {
             Self::OpenAttachment { .. } => "OpenAttachment",
             Self::SaveAttachment { .. } => "SaveAttachment",
             Self::SaveAllAttachments { .. } => "SaveAllAttachments",
+            Self::SaveMessage { .. } => "SaveMessage",
+            Self::QuerySource { .. } => "QuerySource",
+            Self::CloseSource => "CloseSource",
             Self::CancelAttachment { .. } => "CancelAttachment",
             Self::AnswerInvitation { .. } => "AnswerInvitation",
             Self::UndoAnswer { .. } => "UndoAnswer",
@@ -243,6 +265,25 @@ impl fmt::Debug for ReadingCommand {
     /// The command's name alone: links, paths and comments are the user's.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.kind())
+    }
+}
+
+/// A message as it is on the wire.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MessageSource {
+    /// Its first [`MAX_SOURCE_BYTES`](super::MAX_SOURCE_BYTES), as plain text: whatever could not be
+    /// seen in it is U+FFFD.
+    pub text: String,
+    /// Whether that is all of it.
+    pub whole: bool,
+}
+
+impl fmt::Debug for MessageSource {
+    /// Without the text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageSource")
+            .field("whole", &self.whole)
+            .finish_non_exhaustive()
     }
 }
 
@@ -298,6 +339,20 @@ pub enum ReadingEvent {
         /// Why.
         problem: FileProblem,
     },
+    /// A message was saved, or why not.
+    MessageSaved {
+        /// The message.
+        message: MessageId,
+        /// Where it is.
+        result: Result<PathBuf, FileProblem>,
+    },
+    /// A message as it is on the wire.
+    Source {
+        /// The request's number.
+        request: u64,
+        /// Its source.
+        result: Result<MessageSource, Problem>,
+    },
     /// The invitation in a message, first as it was kept and then as the calendar has it.
     Invitation {
         /// The message.
@@ -332,9 +387,10 @@ pub enum ReadingEvent {
         pane: PaneId,
         /// The message.
         message: MessageId,
-        /// Where it goes.
+        /// Where it goes, in ASCII: a host with other letters is in its `xn--` form.
         url: String,
-        /// The place its words name.
+        /// The place its words name, or those of another link to the same host when this one is none
+        /// of the message's.
         claims: Option<String>,
     },
     /// The browser could not be opened.
@@ -369,6 +425,8 @@ impl ReadingEvent {
             Self::Attachments { .. } => "Reading.Attachments",
             Self::File { .. } => "Reading.File",
             Self::SaveAllFailed { .. } => "Reading.SaveAllFailed",
+            Self::MessageSaved { .. } => "Reading.MessageSaved",
+            Self::Source { .. } => "Reading.Source",
             Self::Invitation { .. } => "Reading.Invitation",
             Self::AnswerSent { .. } => "Reading.AnswerSent",
             Self::RemoveFromCalendarFailed { .. } => "Reading.RemoveFromCalendarFailed",

@@ -111,8 +111,8 @@ T.Button {
     Accessible.role: Accessible.Button
     Accessible.name: [senderName, address, summary].filter(part => part.length > 0).join(", ")
     Accessible.description: detailsOpen ? "Hide details" : "Show details"
-    Accessible.checkable: true
-    Accessible.checked: detailsOpen
+    Accessible.expandable: true
+    Accessible.expanded: detailsOpen
     Accessible.focusable: true
     Accessible.onPressAction: sender.click()
 }

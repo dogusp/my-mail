@@ -126,6 +126,13 @@ FocusScope {
     implicitWidth: Theme.signInCardWidth
     implicitHeight: frame.implicitHeight
 
+    signal announced(string text)
+
+    function say(words: string) {
+        Accessible.announce(words)
+        announced(words)
+    }
+
     // Details is closed again whenever the state changes, and the problems of the fields shown
     // only after "Sign in with these".
     onSignInStateChanged: {
@@ -145,8 +152,10 @@ FocusScope {
             return
         }
         Qt.callLater(focusFirstAction)
-        if (title.length > 0)
-            Accessible.announce(title)
+        // By its name too: `title` may still be the state before.
+        const words = titles[signInState] ?? ""
+        if (words.length > 0)
+            say(words)
     }
 
     property bool detailsOpen: false
@@ -692,8 +701,8 @@ FocusScope {
                     iconSize: Theme.iconSm
                     text: "Details"
                     Accessible.role: Accessible.ButtonDropDown
-                    Accessible.checkable: true
-                    Accessible.checked: card.detailsOpen
+                    Accessible.expandable: true
+                    Accessible.expanded: card.detailsOpen
                     onClicked: card.detailsOpen = !card.detailsOpen
                 }
 

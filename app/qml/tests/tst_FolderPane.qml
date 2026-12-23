@@ -160,10 +160,26 @@ TestCase {
         verify(!host.folders.hasFavourites)
     }
 
+    // A screen reader puts a tree's row together from everything in it, seen or not.
+    function test_a_row_lends_no_hidden_words() {
+        const host = make()
+        const view = tree(host).contentItem
+        verify(view.count > 5)
+        for (let at = 0; at < view.count; ++at) {
+            const item = view.itemAtIndex(at)
+            compare(item.Accessible.name, host.folders.get(at).spokenName)
+            compare(part(item, "folderSignIn").Accessible.ignored, true)
+            compare(part(item, "folderName").Accessible.ignored, true)
+            compare(item.Accessible.expandable, item.expandable)
+            compare(item.Accessible.expanded, item.expandable && item.expanded)
+        }
+    }
+
     function test_an_account_that_needs_sign_in() {
         const host = make("needs-sign-in")
         const work = row(host, "Work")
         const link = part(work, "folderSignIn")
+        verify(!link.Accessible.ignored)
         verify(part(work, "folderWarning").visible)
         verify(!part(work, "folderProvider").visible)
         const asked = spy(host.pane, "signInRequested")

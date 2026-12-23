@@ -49,6 +49,7 @@ Item {
             id: accounts
 
             objectName: "accountMenu"
+            name: "From"
             y: account.height + Theme.space4
             width: Theme.accountMenuWidth
 
@@ -145,6 +146,7 @@ Item {
             id: signatures
 
             objectName: "signatureMenu"
+            name: "Signature"
             x: signature.width - width
             y: signature.height + Theme.space4
 
@@ -171,6 +173,7 @@ Item {
             MenuItem {
                 text: "Edit signatures…"
                 markable: true
+                chooses: false
                 onTriggered: row.signaturesRequested()
             }
         }

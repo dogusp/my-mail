@@ -11,7 +11,10 @@ Window {
     readonly property var pages: @PAGES@
     readonly property int harmless: @HARMLESS@
     readonly property var names: ["plain", "tall", "long", "red", "green", "foreign", "blocked", "allowed",
-                                  "links", "busy", "wide", "mixed", "empty", "letter"]
+                                  "links", "busy", "wide", "mixed", "empty", "letter",
+                                  "spelled", "crowded", "marked", "clobbered"]
+    // What is read of the last two, each with where the search finds its words.
+    readonly property var searched: @SEARCHED@
     property int failed: 0
     property var activated: []
     property var pointed: []
@@ -94,6 +97,22 @@ Window {
             onLinkPointed: (url) => root.pointed.push(url)
             onContextMenuRequested: (position, url, selection) => root.menus.push([position, url, selection])
             onFound: (matches, current) => root.finds.push([matches, current])
+        }
+    }
+
+    QtObject {
+        id: search
+
+        property bool active: false
+        property int marking: 0
+        property var asked: []
+
+        function marksOf(field: string, text: string): string {
+            asked.push(field + ":" + text)
+            for (const [known, marks] of root.searched)
+                if (known === text)
+                    return marks
+            return ""
         }
     }
 
@@ -221,6 +240,9 @@ Window {
         untilPixel("an allowed picture", 20, 20, "#0000c8")
         const before = view.contentHeight
         until("a picture that comes later makes it higher", () => view.contentHeight > before + 10)
+        show("crowded")
+        test.wait(600)
+        check("no room beside its own large pictures", pixel(20, 20) !== "#0000c8", pixel(20, 20))
         show("mixed")
         test.wait(300)
     }
@@ -271,6 +293,111 @@ Window {
         until("Tab leaves", () => !view.activeFocus)
     }
 
+    // The test's parent looks each of them up in the message, as the core does.
+    function showSpelling() {
+        show("spelled")
+        for (let line = 0; line < 6; ++line) {
+            pointed = []
+            activated = []
+            test.mouseMove(view, 300, 250)
+            test.mouseMove(view, 10, 10 + 20 * line)
+            until("pointed at link " + line, () => pointed.length > 0 && pointed[pointed.length - 1] !== "")
+            test.mouseClick(view, 10, 10 + 20 * line)
+            until("chose link " + line, () => activated.length === 1)
+            test.mouseClick(view, 10, 10 + 20 * line, Qt.MiddleButton)
+            until("chose link " + line + " again", () => activated.length === 2)
+            menus = []
+            test.mouseClick(view, 10, 10 + 20 * line, Qt.RightButton)
+            until("the menu of link " + line, () => menus.length === 1)
+            for (const address of [pointed[pointed.length - 1], ...activated, menus[0][1]])
+                console.info("LINK " + line + " " + address)
+        }
+        menus = []
+    }
+
+    // The answer of the isolated world, where the marks are.
+    function beside(script: string): var {
+        let answer
+        view.engine.runBeside(script, (value) => answer = value ?? null)
+        until("an answer", () => answer !== undefined)
+        return answer
+    }
+
+    function markedWords(): string {
+        return beside("[...CSS.highlights.get('my-mail-search') ?? []].map((one) => { const range = new Range();"
+                      + "range.setStart(one.startContainer, one.startOffset);"
+                      + "range.setEnd(one.endContainer, one.endOffset); return range.toString() }).join('|')")
+    }
+
+    function pixelsOf(colour: color): int {
+        const image = test.grabImage(root.contentItem)
+        let found = 0
+        for (let y = 0; y < 220; ++y)
+            for (let x = 0; x < 400; ++x)
+                if (image.pixel(x, y).toString() === colour.toString())
+                    ++found
+        return found
+    }
+
+    function showMarks() {
+        const words = "budgets|İSTANBUL|ıstanbul|Cafés|cafe|budget|budget"
+        view.search = search
+        show("marked")
+        test.wait(300)
+        check("nothing is read without a search", search.asked.length === 0)
+        check("nor kept", beside("typeof myMailPieces") === "undefined")
+        const markup = beside("document.documentElement.outerHTML")
+
+        search.active = true
+        search.marking += 1
+        until("the words", () => markedWords() === words)
+        check("what was read", search.asked.every((text) => text === "body:" + searched[0][0]), JSON.stringify(search.asked))
+        until("their bands", () => pixelsOf(Theme.selection) > 2000)
+        check("the page is as it was", beside("document.documentElement.outerHTML") === markup)
+
+        view.paper = true
+        until("marked on paper too", () => view.shown && markedWords() === words)
+        until("in the light theme's colour", () => pixelsOf(Theme.paperSelection) > 2000)
+        // White on the band, the word would not read.
+        const white = pixelsOf("#ffffff")
+        search.active = false
+        until("the bands go", () => pixelsOf(Theme.paperSelection) === 0)
+        // The black box holds the white word again, and the paper has the ground of the bands.
+        check("the word's own colour is not used", pixelsOf("#ffffff") > white)
+        search.active = true
+        view.paper = false
+
+        show("clobbered")
+        until("the next message", () => markedWords() === "budget")
+        check("as it reads", search.asked[search.asked.length - 1] === "body:" + searched[1][0],
+              JSON.stringify(search.asked))
+        search.asked = []
+        show("plain")
+        until("one without the words", () => search.asked.includes("body:Hello"))
+        check("has none", markedWords() === "")
+
+        show("marked")
+        until("back again", () => markedWords() === words)
+        search.active = false
+        until("the search is over", () => markedWords() === "")
+        until("and the bands go", () => pixelsOf(Theme.selection) === 0)
+        view.search = null
+    }
+
+    // The scroll bar is over the message: from it the pointer comes without having moved in there.
+    function showEntering() {
+        view.maximumHeight = 300
+        show("links")
+        for (let time = 0; time < 3; ++time) {
+            test.mouseMove(view, 395, 100 + time)
+            test.wait(200)
+            pointed = []
+            test.mouseMove(view, 10 + time, 27)
+            until("the link the pointer comes to", () => pointed.includes("https://example.com/one?a=b#c"))
+        }
+        view.maximumHeight = 400
+    }
+
     function showScrolling() {
         show("long")
         scroller.contentY = 0
@@ -292,6 +419,20 @@ Window {
         test.mouseWheel(view, 200, 200, 0, 120)
         until("and back in the message", () => !view.scrolls || view.engine.scrollPosition.y < view.contentHeight - 410)
         check("which has it alone", scroller.contentY === 0)
+        // A view that takes the place of one that went goes on where that was.
+        view.scrollPage(-1e6)
+        until("at the top again", () => view.engine.scrollPosition.y === 0)
+        view.scrollPage(300)
+        until("some way down", () => Math.abs(view.place.y - 300) < 2)
+        show("plain")
+        check("another page is at its top", view.place.y === 0)
+        view.place = Qt.point(0, 200)
+        view.page = ""
+        until("no page", () => view.bodyState === "empty")
+        view.place = Qt.point(0, 200)
+        show("long")
+        until("on where it was", () => Math.abs(view.engine.scrollPosition.y - 200) < 2)
+        check("nothing is missing", !view.starved)
         show("plain")
         test.mouseWheel(view, 20, 20, 0, -240)
         until("a message that fits scrolls what is around it", () => scroller.contentY > 0)
@@ -311,6 +452,15 @@ Window {
         clipboard.text = ""
         clipboard.paste()
         check("copied", clipboard.text.trim() === "Hello", clipboard.text.length)
+        clipboard.forceActiveFocus(Qt.TabFocusReason)
+        test.wait(300)
+        check("what is selected keeps the view", view.inUse)
+        show("letter")
+        check("until the page goes", !view.inUse)
+        view.forceActiveFocus(Qt.TabFocusReason)
+        check("so does the keyboard", view.inUse)
+        clipboard.forceActiveFocus(Qt.TabFocusReason)
+        until("and with neither it can go", () => !view.inUse)
         show("long")
         finds = []
         view.find("needle", false)
@@ -362,7 +512,8 @@ Window {
         onTriggered: {
             test.waitForRendering(root.contentItem)
             for (const part of [root.showColours, root.showSettings, root.showHeights, root.showParts,
-                                root.showLinks, root.showScrolling, root.showText, root.showBusy, root.showCrash,
+                                root.showLinks, root.showSpelling, root.showEntering, root.showMarks, root.showScrolling,
+                                root.showText, root.showBusy, root.showCrash,
                                 root.showHostile]) {
                 const start = Date.now()
                 try {

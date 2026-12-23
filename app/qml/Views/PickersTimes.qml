@@ -13,7 +13,7 @@ Item {
 
     required property var picker
 
-    readonly property bool opened: menu.visible || panel.visible
+    readonly property bool engaged: menu.engaged || panel.engaged
     readonly property bool snoozing: picker.kind === "snooze"
     property Item anchorItem: null
 
@@ -77,6 +77,7 @@ Item {
         id: menu
 
         objectName: "timesMenu"
+        name: times.snoozing ? "Snooze" : "Flag"
         width: Math.max(times.snoozing ? Theme.snoozeMenuWidth : Theme.flagMenuWidth, implicitWidth)
         margins: Theme.space6
 

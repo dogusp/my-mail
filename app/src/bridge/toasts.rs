@@ -69,6 +69,7 @@ pub mod qobject {
 
 /// The Rust side of `Toasts`.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // The QML properties.
 pub struct ToastsRust {
     message: QString,
     action_text: QString,

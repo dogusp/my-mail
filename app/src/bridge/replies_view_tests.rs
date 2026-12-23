@@ -116,7 +116,7 @@ fn the_page_is_read_when_it_is_seen() {
     let told = view.apply(&Event::Accounts(vec![work]), &calendar(NOW));
     assert_eq!(told, Some(Vec::new()), "nobody looks at it");
     let open = send(RepliesCommand::Open { account: id });
-    assert_eq!(view.open(), [open.clone()]);
+    assert_eq!(view.open(), std::slice::from_ref(&open));
     let face = view.face(&calendar(NOW));
     assert_eq!(face.state, "loading");
     assert_eq!(face.page_title, "Getting the automatic replies of Work");
@@ -136,10 +136,10 @@ fn an_account_is_chosen_by_its_place() {
     bench.event(&Event::Replies(RepliesEvent::On(vec![on])));
     assert_eq!(bench.face().accounts_on, Switches(vec![false, true]));
     assert!(bench.view.select_account(0).is_empty(), "it is that one");
-    assert!(bench.view.select_account(2).is_empty());
-    assert!(bench.view.select_account(-1).is_empty());
+    assert_eq!(bench.view.select_account(2), [] as [Effect; 0]);
+    assert_eq!(bench.view.select_account(-1), [] as [Effect; 0]);
     let open = send(RepliesCommand::Open { account: own });
-    assert_eq!(bench.view.select_account(1), [open.clone()]);
+    assert_eq!(bench.view.select_account(1), std::slice::from_ref(&open));
     assert_eq!(bench.face().account, 1);
     assert_eq!(bench.face().state, "loading");
     // The other account's page comes late.
@@ -167,10 +167,10 @@ fn an_account_removed_while_its_page_is_open_makes_room_for_the_next() {
     );
     assert_eq!(bench.face().state, "loading");
     assert_eq!(bench.view.html(), "");
-    assert!(bench.event(&Event::Accounts(Vec::new())).is_empty());
-    assert!(bench.view.save().is_empty());
-    assert!(bench.view.act(ParentWindow::none()).is_empty());
-    assert!(bench.view.set_mode(1).is_empty());
+    assert_eq!(bench.event(&Event::Accounts(Vec::new())), [] as [Effect; 0]);
+    assert_eq!(bench.view.save(), [] as [Effect; 0]);
+    assert_eq!(bench.view.act(ParentWindow::none()), [] as [Effect; 0]);
+    assert_eq!(bench.view.set_mode(1), [] as [Effect; 0]);
 }
 
 #[test]
@@ -185,12 +185,12 @@ fn what_is_off_is_turned_on() {
     assert_eq!((face.save_text, face.can_save), ("", false));
     assert_eq!(face.foot_text, "Changes here are the same in Outlook.");
     assert_eq!(face.text_names, ["Your organisation", "Everyone else"]);
-    assert!(bench.view.save().is_empty());
+    assert_eq!(bench.view.save(), [] as [Effect; 0]);
 
     let edit = bench.edit(|form| form.mode = RepliesMode::On);
     assert_eq!(bench.view.set_mode(1), [edit]);
     assert!(bench.view.set_mode(1).is_empty(), "it is so");
-    assert!(bench.view.set_mode(3).is_empty());
+    assert_eq!(bench.view.set_mode(3), [] as [Effect; 0]);
     let face = bench.face();
     assert_eq!((face.save_text, face.can_save), ("Turn on", true));
     assert_eq!(
@@ -206,10 +206,10 @@ fn what_is_off_is_turned_on() {
     saving.on = RepliesOn::Off;
     saving.changed = true;
     saving.saving = true;
-    assert!(bench.told(saving).is_empty());
+    assert_eq!(bench.told(saving), [] as [Effect; 0]);
     let face = bench.face();
     assert!(face.saving && !face.can_save && !face.can_discard);
-    assert!(bench.view.set_html("late".to_owned()).is_empty());
+    assert_eq!(bench.view.set_html("late".to_owned()), [] as [Effect; 0]);
     let mut on = page(work, RepliesMode::On);
     on.on = RepliesOn::On {
         since: Some(Timestamp::from_unix_millis(NOW)),
@@ -231,12 +231,12 @@ fn a_change_of_what_is_on_waits_for_save() {
     let mut bench = Bench::with(RepliesMode::On);
     let edit = bench.edit(|form| form.organisation = "new".to_owned());
     assert_eq!(bench.view.set_html("new".to_owned()), [edit]);
-    assert!(bench.view.set_html("new".to_owned()).is_empty());
+    assert_eq!(bench.view.set_html("new".to_owned()), [] as [Effect; 0]);
     assert_eq!(bench.view.html(), "new");
     let mut changed = bench.page();
     changed.changed = true;
     // The form in the answer may be older than what is typed since; the editor keeps its text.
-    assert!(bench.told(changed).is_empty());
+    assert_eq!(bench.told(changed), [] as [Effect; 0]);
     assert_eq!(bench.view.html(), "new");
     let face = bench.face();
     assert!(face.can_save && face.can_discard);
@@ -288,8 +288,8 @@ fn the_two_texts_are_edited_one_after_the_other() {
     let mut bench = Bench::with(RepliesMode::On);
     assert!(!bench.face().can_copy_other);
     assert!(bench.view.copy_other().is_empty(), "it is the other");
-    assert!(bench.view.select_text(0).is_empty());
-    assert!(bench.view.select_text(2).is_empty());
+    assert_eq!(bench.view.select_text(0), [] as [Effect; 0]);
+    assert_eq!(bench.view.select_text(2), [] as [Effect; 0]);
     assert_eq!(bench.view.select_text(1), [Effect::ContentReplaced]);
     assert_eq!(bench.view.html(), "for the rest");
     assert!(bench.face().can_copy_other);
@@ -298,7 +298,7 @@ fn the_two_texts_are_edited_one_after_the_other() {
     assert!(bench.view.copy_other().is_empty(), "it is the same");
     let edit = bench.edit(|form| form.outside = Outside::Nobody);
     assert_eq!(bench.view.set_audience(2), [edit]);
-    assert!(bench.view.set_audience(3).is_empty());
+    assert_eq!(bench.view.set_audience(3), [] as [Effect; 0]);
     let face = bench.face();
     assert_eq!((face.audience, face.text), (2, 1));
     assert_eq!(
@@ -317,8 +317,8 @@ fn a_personal_account_has_one_text() {
     let mut own = page(bench.own, RepliesMode::On);
     own.one_text = true;
     bench.told(own);
-    assert!(bench.face().text_names.is_empty());
-    assert!(bench.view.select_text(1).is_empty());
+    assert_eq!(bench.face().text_names, [] as [&str; 0]);
+    assert_eq!(bench.view.select_text(1), [] as [Effect; 0]);
     assert_eq!(bench.view.html(), "for colleagues");
 }
 
@@ -360,7 +360,7 @@ fn wrong_dates_get_the_focus_once() {
     wrong.mistake = Some(RepliesMistake::EndBeforeStart);
     assert_eq!(bench.told(wrong.clone()), [Effect::DatesRefused]);
     assert_eq!(bench.face().date_problem, "The end is before the start.");
-    assert!(bench.told(wrong.clone()).is_empty());
+    assert_eq!(bench.told(wrong.clone()), [] as [Effect; 0]);
     wrong.mistake = Some(RepliesMistake::Over);
     bench.told(wrong);
     assert_eq!(bench.face().date_problem, "The end is already over.");
@@ -403,7 +403,7 @@ fn an_organisation_can_keep_them_inside() {
     assert_eq!(face.notice_kind, "warning");
     assert!(face.notice.starts_with("Your organisation doesn't allow"));
     assert_eq!(face.notice_action, "");
-    assert!(bench.view.act(ParentWindow::none()).is_empty());
+    assert_eq!(bench.view.act(ParentWindow::none()), [] as [Effect; 0]);
 }
 
 #[test]
@@ -425,10 +425,10 @@ fn offline_the_form_rests() {
         (face.save_text, &*face.foot_text, face.mode_note),
         ("", "", "")
     );
-    assert!(bench.view.set_mode(0).is_empty());
-    assert!(bench.view.set_html("new".to_owned()).is_empty());
-    assert!(bench.view.save().is_empty());
-    assert!(bench.view.discard().is_empty());
+    assert_eq!(bench.view.set_mode(0), [] as [Effect; 0]);
+    assert_eq!(bench.view.set_html("new".to_owned()), [] as [Effect; 0]);
+    assert_eq!(bench.view.save(), [] as [Effect; 0]);
+    assert_eq!(bench.view.discard(), [] as [Effect; 0]);
 }
 
 #[test]

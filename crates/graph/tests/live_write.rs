@@ -94,6 +94,7 @@ async fn erase_folder(graph: &GraphClient<Live>, id: &FolderId) -> bool {
 /// Deletes `copy`, a message in `folder`, for good, after it was looked for in the wrong places.
 async fn forever(
     slot: LiveTestSlot,
+    raw: &Raw,
     graph: &GraphClient<Live>,
     copy: &MessageId,
     folder: &FolderId,
@@ -101,21 +102,48 @@ async fn forever(
 ) {
     let there = std::slice::from_ref(folder);
     // What deleting for good assumes and Microsoft does not say (`deletion.rs`): an address through a
-    // folder does not find what is in another one.
+    // folder does not find what is in another one. Asked for as it is, and then by what rests on it.
     does(graph, copy, MessageAction::Move(inbox.clone().into())).await;
+    let [old, new] = [folder, inbox].map(|folder| {
+        let (folder, message) = (folder.as_str(), copy.as_str());
+        format!("/me/mailFolders/{folder}/messages/{message}?$select=id")
+    });
+    assert_eq!(
+        raw.status(&old).await,
+        404,
+        "{slot}: through the old folder"
+    );
+    assert_eq!(raw.status(&new).await, 200, "{slot}: through its folder");
     let elsewhere = graph.delete_message_forever(copy, there, soon()).await;
     assert_eq!(elsewhere.unwrap(), Erased::NotThere, "{slot}");
     assert_eq!(fetch(graph, copy).await.folder_id.as_ref(), Some(inbox));
-    // Nor when it is the folder that has gone from the one it was in.
+
+    // Nor when it is the folder above that has gone from the one it was in, with the message in it.
     does(graph, copy, MessageAction::Move(folder.clone().into())).await;
-    let way = [
-        folder.clone(),
-        graph.create_folder(None, &unique()).await.unwrap().id,
-    ];
+    let place = graph.create_folder(None, &unique()).await.unwrap().id;
+    graph
+        .move_folder(folder, &place.clone().into())
+        .await
+        .unwrap();
+    let [old, new] = [inbox, &place].map(|parent| {
+        let (parent, folder) = (parent.as_str(), folder.as_str());
+        format!("/me/mailFolders/{parent}/childFolders/{folder}?$select=id")
+    });
+    assert_eq!(
+        raw.status(&old).await,
+        404,
+        "{slot}: through the old parent"
+    );
+    assert_eq!(raw.status(&new).await, 200, "{slot}: through its parent");
+    let way = [folder.clone(), inbox.clone()];
     let elsewhere = graph.delete_message_forever(copy, &way, soon()).await;
     assert_eq!(elsewhere.unwrap(), Erased::NotThere, "{slot}");
-    assert!(erase_folder(graph, &way[1]).await, "{slot}");
     fetch(graph, copy).await;
+    graph
+        .move_folder(folder, &inbox.clone().into())
+        .await
+        .unwrap();
+    assert!(erase_folder(graph, &place).await, "{slot}");
 
     erase(graph, copy).await;
     assert!(graph.fetch_message(copy).await.unwrap().is_none(), "{slot}");
@@ -216,9 +244,10 @@ async fn actions(slot: LiveTestSlot) {
         panic!("{slot}: the copy has no id")
     };
     assert_ne!(copy, first, "{slot}");
-    forever(slot, &graph, &copy, &folder.id, &inbox).await;
+    forever(slot, &raw, &graph, &copy, &folder.id, &inbox).await;
 
     folders(slot, &graph, &folder.id, &name).await;
+    late_mail(slot, &raw, &graph).await;
 }
 
 /// Renames, deletes and deletes for good, with a name that is taken in Deleted Items.
@@ -244,6 +273,50 @@ async fn folders(slot: LiveTestSlot, graph: &GraphClient<Live>, folder: &FolderI
         assert!(erase_folder(graph, id).await, "{slot}");
         assert!(!erase_folder(graph, id).await, "{slot}: it is gone");
     }
+}
+
+/// Mail that comes into an empty folder in Deleted Items at the last moment. What is assumed (`deletion.rs`):
+/// a plain `DELETE` takes the folder away for good, and what is in it to where Outlook recovers it from.
+async fn late_mail(slot: LiveTestSlot, raw: &Raw, graph: &GraphClient<Live>) {
+    let name = unique();
+    let made = graph.create_folder(None, &name).await.unwrap();
+    let folder = graph.delete_folder(&made.id).await.unwrap();
+    let late = graph
+        .create_draft(&key(), &draft(&name, vec![]))
+        .await
+        .unwrap()
+        .message
+        .id;
+    let into = MessageAction::Move(folder.id.clone().into());
+    does(graph, &late, into).await;
+    assert!(erase_folder(graph, &folder.id).await, "{slot}");
+    let bin = graph
+        .well_known_folder(WellKnownFolder::DeletedItems)
+        .await
+        .unwrap()
+        .unwrap();
+    for place in [bin.as_str(), "msgfolderroot"] {
+        let children = raw
+            .get(&format!(
+                "/me/mailFolders/{place}/childFolders?includeHiddenFolders=true&$select=displayName&$top=250"
+            ))
+            .await;
+        let mut children = children["value"].as_array().unwrap().iter();
+        assert!(
+            !children.any(|folder| folder["displayName"] == name.as_str()),
+            "{slot}: the folder is still in {place}"
+        );
+    }
+    let recoverable = raw
+        .get(&format!(
+            "/me/mailFolders/recoverableitemsdeletions/messages?$select=id,subject&$filter=subject eq '{name}'"
+        ))
+        .await;
+    let found = recoverable["value"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{slot}: the late message can be recovered");
+    let id = found[0]["id"].as_str().unwrap();
+    raw.post(&format!("/me/messages/{id}/permanentDelete"), json!({}))
+        .await;
 }
 
 /// A draft with a small, an inline and a large attachment, sent to the account itself.

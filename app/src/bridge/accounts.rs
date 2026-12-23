@@ -5,16 +5,17 @@
 //! moves, inserts, removals and changes ([`plan`]), never as a reset, so the list keeps its
 //! current row and focus. Moving and removing change the rows at once and then tell the core;
 //! the core's next list agrees (or, when the action failed, puts the rows back). Lists that
-//! come while moves wait for their answers are held ([`Moves`]). Signing in (Add an account, a
+//! come while moves wait for their answers are held ([`Moves`]). A removal first asks the core what
+//! would be lost, and the user when that is something ([`Removal`]). Signing in (Add an account, a
 //! row's Sign in again) is `SignIn`'s.
 
 use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
-use my_mail_core::{AccountAction, AccountSummary, Command, Event};
+use my_mail_core::{AccountAction, AccountId, AccountSummary, Command, Event};
 
-use super::accounts_view::{Moves, Row, Step, apply, move_row, moved, plan};
+use super::accounts_view::{Answered, Moves, Removal, Row, Step, apply, move_row, moved, plan};
 use super::hub;
 use super::sign_in::send;
 use crate::context;
@@ -61,9 +62,28 @@ pub mod qobject {
         #[qinvokable]
         fn move_account(self: Pin<&mut Accounts>, from: i32, to: i32);
 
-        /// Removes the account at `row` (Undo on the toast brings it back).
+        /// Something would be lost with the account: its question, for the confirmation dialog.
+        /// `answerRemoval` is the answer.
+        #[qsignal]
+        fn removal_asked(self: Pin<&mut Accounts>, title: QString, text: QString);
+
+        /// The account the open question is about is gone: there is nothing to answer.
+        #[qsignal]
+        fn removal_withdrawn(self: Pin<&mut Accounts>);
+
+        /// The account at `row` was removed as the user asked, and its row is gone.
+        #[qsignal]
+        fn account_removed(self: Pin<&mut Accounts>, row: i32);
+
+        /// Removes the account at `row` (Undo on the toast brings it back), after `removalAsked` when
+        /// something would be lost with it.
         #[qinvokable]
-        fn remove_account(self: Pin<&mut Accounts>, row: i32);
+        fn ask_removal(self: Pin<&mut Accounts>, row: i32);
+
+        /// The answer to `removalAsked`: whether to remove the account. `false` also when the user went
+        /// away before there was a question; then none comes.
+        #[qinvokable]
+        fn answer_removal(self: Pin<&mut Accounts>, remove: bool);
     }
 
     unsafe extern "RustQt" {
@@ -153,6 +173,7 @@ pub struct AccountsRust {
     count: i32,
     rows: Vec<Row>,
     moves: Moves,
+    removal: Removal,
 }
 
 impl cxx_qt::Initialize for qobject::Accounts {
@@ -165,7 +186,10 @@ impl cxx_qt::Initialize for qobject::Accounts {
         context.dispatcher.attach(Box::new(move |event: &Event| {
             if !matches!(
                 event,
-                Event::Accounts(_) | Event::AccountMoved { .. } | Event::AccountsProblem(_)
+                Event::Accounts(_)
+                    | Event::AccountMoved { .. }
+                    | Event::Removal(_)
+                    | Event::AccountsProblem(_)
             ) {
                 return Delivery::Delivered;
             }
@@ -209,6 +233,23 @@ impl qobject::Accounts {
                 }
                 self.announcement(QString::from(&moved(account, *position, *count)));
             }
+            Event::Removal(facts) => {
+                let answered = self.as_mut().rust_mut().removal.told(facts);
+                match answered {
+                    Answered::Nothing => {}
+                    Answered::Remove(account) => self.remove_account(account),
+                    Answered::Ask([title, text]) => {
+                        let (changes, unsent) = (facts.changes, facts.unsent);
+                        let snoozed = facts.snoozed;
+                        tracing::debug!(changes, unsent, snoozed, "removal asked");
+                        self.removal_asked(QString::from(&title), QString::from(&text));
+                    }
+                }
+            }
+            // Its toast is `Toasts`'.
+            Event::AccountsProblem(problem) if problem.action == AccountAction::Remove => {
+                self.rust_mut().removal.failed(problem.account.id);
+            }
             Event::AccountsProblem(problem) if problem.action == AccountAction::Move => {
                 if let Some(list) = self.as_mut().rust_mut().moves.answered() {
                     self.show(&list);
@@ -227,7 +268,10 @@ impl qobject::Accounts {
         }
         debug_assert_eq!(self.rows, new);
         tracing::debug!(count = new.len(), "accounts shown");
-        self.update_count();
+        self.as_mut().update_count();
+        if self.as_mut().rust_mut().removal.shown(&new) {
+            self.removal_withdrawn();
+        }
     }
 
     /// Plays one step on the model, with Qt's notifications around it.
@@ -312,24 +356,39 @@ impl qobject::Accounts {
         });
     }
 
-    fn remove_account(mut self: Pin<&mut Self>, row: i32) {
+    fn ask_removal(self: Pin<&mut Self>, row: i32) {
         let Some(account) = self.row(row).map(|row| row.id) else {
             return;
         };
-        let at = row;
+        if self.rust_mut().removal.ask(account) {
+            send(Command::DescribeRemoval { account });
+        }
+    }
+
+    fn answer_removal(mut self: Pin<&mut Self>, remove: bool) {
+        let account = self.as_mut().rust_mut().removal.answer(remove);
+        if let Some(account) = account {
+            self.remove_account(account);
+        }
+    }
+
+    fn remove_account(mut self: Pin<&mut Self>, account: AccountId) {
+        let Some(index) = self.rows.iter().position(|row| row.id == account) else {
+            return;
+        };
+        let at = qt_index(index);
         // The window keeps the accounts on screen until the toast has gone.
         hub::change(|shared| shared.set_removal_pending(true));
-        // SAFETY: paired with `end_remove_rows`; `row` is a row.
+        // SAFETY: paired with `end_remove_rows`; `at` is a row.
         unsafe {
             self.as_mut()
                 .begin_remove_rows(&QModelIndex::default(), at, at);
-            if let Ok(index) = usize::try_from(at) {
-                self.as_mut().rust_mut().rows.remove(index);
-            }
+            self.as_mut().rust_mut().rows.remove(index);
             self.as_mut().end_remove_rows();
         }
-        self.update_count();
+        self.as_mut().update_count();
         send(Command::RemoveAccount { account });
+        self.account_removed(at);
     }
 
     fn data(&self, index: &QModelIndex, role: i32) -> QVariant {

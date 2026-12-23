@@ -30,7 +30,7 @@ fn fill(desk: &Desk) {
         if number == 0 {
             message.read = false;
         }
-        if number % 4 == 0 {
+        if number.is_multiple_of(4) {
             message.properties.insert(
                 "from".to_owned(),
                 json!({"emailAddress": {"name": "Mara Lindqvist", "address": "mara@example.com"}}),
@@ -65,15 +65,15 @@ fn ctrl_e(app: &mut App) {
 }
 
 /// Ctrl+E and the words. The index follows the sync, so the number can come in steps; and what the
-/// beginning of the words finds may be shown before.
-fn search(app: &mut App, words: &str, messages: usize) {
+/// beginning of the words finds may be shown before. Returns the line that says it is all there.
+fn search(app: &mut App, words: &str, messages: usize) -> String {
     ctrl_e(app);
     app.type_text(words);
     let title = format!(
         "title_letters={}",
         format!("Results for “{words}”").chars().count()
     );
-    app.expect_all(&[&found(messages), &title]);
+    app.expect_all(&[&found(messages), &title])
 }
 
 /// From the results to this filter's chip, and Space on it.
@@ -141,7 +141,7 @@ fn mail_is_found_filtered_and_left_again() {
     app.press(&[keysym::RETURN]);
     app.expect("search filters shown set=[\"from\"]");
     app.expect(&found(2));
-    app.focus("filter-from");
+    app.expect_state("focus moved", "item=filter-from ");
     app.press(&[keysym::SPACE]);
     app.expect(&found(5));
 
@@ -167,7 +167,7 @@ fn dates_the_order_and_people() {
     app.press(&[keysym::RETURN]);
     app.expect("search filters shown set=[\"date\"]");
     app.expect(NOTHING_FOUND);
-    app.focus("filter-date");
+    app.expect_state("focus moved", "item=filter-date ");
     app.press(&[keysym::SPACE]);
     app.expect(&found(5));
     // Between two dates, both of them the day the month opens with.
@@ -183,7 +183,7 @@ fn dates_the_order_and_people() {
     app.press(&[keysym::RETURN]);
     app.expect("search filters shown set=[\"date\"]");
     app.expect(NOTHING_FOUND);
-    app.focus("filter-date");
+    app.expect_state("focus moved", "item=filter-date ");
     app.press(&[keysym::SPACE]);
     app.expect(&found(5));
 
@@ -196,7 +196,7 @@ fn dates_the_order_and_people() {
     app.focus("sortBest");
     app.press(&[keysym::RETURN]);
     app.expect("search order chosen best=true");
-    app.focus("resultsSort");
+    app.expect_state("focus moved", "item=resultsSort ");
 
     // Somebody: the person is above the mail, and Enter there searches for all of theirs.
     app.press(&[keysym::CONTROL, u32::from(b'e')]);
@@ -300,8 +300,8 @@ fn a_search_without_a_network_a_failing_server_and_an_account_that_leaves() {
     let mut app = start(&desk);
     desk.network(false);
     app.expect("sync state shown state=\"offline\"");
-    search(&mut app, "budget", 5);
-    app.expect("server=\"offline\"");
+    let shown = search(&mut app, "budget", 5);
+    assert!(shown.contains("server=\"offline\""), "{shown}");
     desk.network(true);
     app.expect("server=\"ready\"");
 

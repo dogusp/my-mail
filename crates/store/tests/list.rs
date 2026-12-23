@@ -106,6 +106,23 @@ async fn folders_count_from_the_server_until_their_messages_are_synced() {
     )
     .await;
     assert!(store.account_counts(account).await.unwrap().folders[0].from_server);
+    // But no count is less than what the list has: the server said none of Deleted Items.
+    put(
+        &store,
+        deleted,
+        vec![unread("x", 1), remote_message("y", 2)],
+        DeltaCursor::Next(link("n")),
+    )
+    .await;
+    assert_eq!(
+        store.account_counts(account).await.unwrap().folders[2],
+        FolderCounts {
+            folder: deleted,
+            unread: 1,
+            total: 2,
+            from_server: true
+        }
+    );
     put(
         &store,
         inbox,

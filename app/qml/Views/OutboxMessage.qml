@@ -12,8 +12,17 @@ Item {
 
     required property var outbox
 
+    signal leaveRequested()
+
     function focusPane(reason: int) {
         edit.forceActiveFocus(reason)
+    }
+
+    // Back to the list, as in the reading pane.
+    Keys.onEscapePressed: (event) => {
+        event.accepted = event.modifiers === Qt.NoModifier
+        if (event.accepted)
+            root.leaveRequested()
     }
 
     Toolbar {
@@ -55,6 +64,7 @@ Item {
                 id: more
 
                 objectName: "outboxMoreMenu"
+                name: moreButton.text
                 x: moreButton.width - width
                 y: moreButton.height + Theme.space4
 

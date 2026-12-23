@@ -36,9 +36,7 @@ T.ApplicationWindow {
     width: Theme.windowWidth
     height: Theme.windowHeight
     minimumWidth: Theme.windowMinWidth
-    // A link that waits stands under the card of the first start; both have to be in the window.
-    minimumHeight: Math.max(Theme.windowMinHeight, firstStartPage.visible && waitingLine.visible
-        ? firstStartPage.y + frameWidth + firstStartCard.height + waitingLine.height + 3 * Theme.space16 : 0)
+    minimumHeight: Theme.windowMinHeight
     // Not when a link to an address started my-mail: only the writing window is wanted then.
     visible: window.notices.mainWindow
     title: Session.appName
@@ -74,6 +72,7 @@ T.ApplicationWindow {
     property var timeChoices: TimeChoices
     property var commandPalette: CommandPalette
     property var shortcuts: Shortcuts
+    property var messageSource: MessageSource
     // Also what a click on a notification is told to, so it is there from the start.
     property var notifications: Notifications
     property var compose: Compose
@@ -98,8 +97,8 @@ T.ApplicationWindow {
     readonly property alias writingWindows: writingWindows
     // The main screen's keys, F6 round the toast included, are off under a dialog.
     readonly property bool mainScreenListens: window.shownScreen === "accounts"
-                                              && !settingsPopup.visible && !signInPopup.visible
-                                              && !mailLinkDialog.visible
+                                              && !settingsPopup.engaged && !signInPopup.engaged
+                                              && !mailLinkDialog.engaged
 
     function openSettings() {
         if (window.mainScreenListens)
@@ -147,7 +146,7 @@ T.ApplicationWindow {
         // Everything that is written is kept as it is now, and nothing is asked.
         function onQuitRequested() {
             writingWindows.closeForQuit()
-            messageWindows.settleReplies()
+            messageWindows.closeForQuit()
             if (window.mainScreen)
                 window.mainScreen.settleReply()
             window.released = true
@@ -197,7 +196,7 @@ T.ApplicationWindow {
         commands: window.commands
         tools: ({ actions: window.actions, folderPicker: window.folderPicker, categoryPicker: window.categoryPicker,
                   timeChoices: window.timeChoices, commandPalette: window.commandPalette,
-                  shortcuts: window.shortcuts })
+                  shortcuts: window.shortcuts, messageSource: window.messageSource })
         compose: window.compose
         partsOf: window.partsOf
         htmlView: Component { MailBodyView {} }
@@ -328,6 +327,7 @@ T.ApplicationWindow {
             categoryPicker: window.categoryPicker
             timeChoices: window.timeChoices
             commandPalette: window.commandPalette
+            messageSource: window.messageSource
             shortcuts: window.shortcuts
             compose: window.compose
             outbox: window.outbox
@@ -351,9 +351,13 @@ T.ApplicationWindow {
         }
     }
 
-    // --- First start (DESIGN §3.3): the card, centred under the header ------------------------
-    Item {
+    // --- First start (DESIGN §3.3): the card, centred under the header. In a window too low
+    // for it (large text, a long explanation, a link that waits under it) it scrolls. -----------
+    ScrollPage {
         id: firstStartPage
+
+        readonly property real needed: firstStartCard.height
+            + (waitingLine.visible ? waitingLine.height + Theme.space16 : 0)
 
         objectName: "firstStartPage"
         x: window.frameWidth
@@ -361,13 +365,16 @@ T.ApplicationWindow {
         width: window.width - 2 * window.frameWidth
         height: window.height - y - window.frameWidth
         visible: window.shownScreen === "first-start"
+        followed: firstStartCard
+        barLasts: true
+        contentHeight: Math.max(height, needed + 2 * Theme.space16)
 
         SignInCard {
             id: firstStartCard
 
             anchors.horizontalCenter: parent.horizontalCenter
             // With the line under it, the two are centred together.
-            y: Math.round((parent.height - height - (waitingLine.visible ? waitingLine.height + Theme.space16 : 0)) / 2)
+            y: Math.round((firstStartPage.contentHeight - firstStartPage.needed) / 2)
             width: Theme.signInCardWidth
             signIn: window.signIn
             framed: true

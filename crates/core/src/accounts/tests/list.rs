@@ -506,6 +506,7 @@ async fn what_a_removal_would_lose_is_told_before_it() {
         account: accounts[account].clone(),
         changes,
         unsent,
+        snoozed: 0,
     };
     let ask = |account: usize| Command::DescribeRemoval {
         account: accounts[account].id,
@@ -513,6 +514,11 @@ async fn what_a_removal_would_lose_is_told_before_it() {
     bench.send(ask(0));
     let nothing = facts(0, 0, 0);
     assert!(nothing.loses_nothing());
+    let snoozed = RemovalFacts {
+        snoozed: 1,
+        ..nothing.clone()
+    };
+    assert!(!snoozed.loses_nothing(), "nobody would bring it back");
     assert_eq!(bench.next().await, Event::Removal(nothing));
 
     let colour = my_mail_model::CategoryColour::NONE;
@@ -540,6 +546,19 @@ async fn what_a_removal_would_lose_is_told_before_it() {
     assert_eq!(bench.next().await, Event::Removal(both.clone()));
     bench.send(ask(1));
     assert_eq!(bench.next().await, Event::Removal(none));
+
+    // A draft that is not saved there is a change of its own.
+    let draft = store.add_draft(NewDraft {
+        account: accounts[0].id,
+        key: "l".to_owned(),
+        fields: "{}".to_owned(),
+        body: String::new(),
+        server: None,
+    });
+    draft.await.unwrap();
+    let both = facts(0, 2, 1);
+    bench.send(ask(0));
+    assert_eq!(bench.next().await, Event::Removal(both.clone()));
 
     // Asking changed nothing. Removed, it is answered with the list; and back, nothing was lost.
     assert!(!bench.rows().await[0].removal_pending);

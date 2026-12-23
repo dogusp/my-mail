@@ -7,7 +7,7 @@ QtObject {
     property string repliesAction: "Turn off"
     property bool askMailLinks: false
     property string waitingText
-    property string linkCommand: "xdg-settings set default-url-scheme-handler mailto io.github.dogusp.MyMail.desktop"
+    property string linkCommand: "xdg-settings set default-url-scheme-handler mailto io.github.dogusp.my-mail.desktop"
     property bool teachKeys: false
     property var taughtKeys: [{ name: "Next and previous message", keys: ["Up", "Down"] },
                               { name: "Archive", keys: ["Backspace"] }, { name: "Reply", keys: ["Ctrl+R"] },

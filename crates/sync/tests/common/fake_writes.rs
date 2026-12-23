@@ -14,6 +14,8 @@ pub(crate) enum Trouble {
     Refused(u16, &'static str),
     /// It is done, and answered as if it had failed.
     DoneButFailed,
+    /// The same with a mail that is sent, which cannot be found anywhere afterwards.
+    DoneAndNowhere,
 }
 
 /// The next `times` writes whose method and path contain `part` go wrong.
@@ -26,7 +28,7 @@ pub(crate) struct WriteFault {
 
 type Answer = (u16, Value);
 
-fn refused(status: u16, code: &str) -> Answer {
+pub(super) fn refused(status: u16, code: &str) -> Answer {
     (
         status,
         json!({"error": {"code": code, "message": "A made-up message."}}),
@@ -174,6 +176,11 @@ impl State {
                 self.do_write(method, path, body);
                 refused(500, "ErrorInternalServerError")
             }
+            Some(Trouble::DoneAndNowhere) => {
+                self.do_write(method, path, body);
+                self.destroy(&segments(path)[1]);
+                refused(500, "ErrorInternalServerError")
+            }
             None => self.do_write(method, path, body),
         };
         self.forget_look(path);
@@ -222,7 +229,7 @@ impl State {
                 [
                     "mailFolders",
                     folder,
-                    kind @ ("messages" | "childFolders"),
+                    kind @ "messages",
                     id,
                     "permanentDelete",
                 ],
@@ -230,11 +237,14 @@ impl State {
                 if !self.is_at(folder, kind, id) {
                     return gone();
                 }
-                if *kind == "messages" {
-                    self.destroy(id);
-                } else {
-                    self.destroy_folder(id);
+                self.destroy(id);
+                (204, Value::Null)
+            }
+            ("DELETE", ["mailFolders", folder, kind @ "childFolders", id]) => {
+                if !self.is_at(folder, kind, id) {
+                    return gone();
                 }
+                self.destroy_folder(id);
                 (204, Value::Null)
             }
             ("POST", ["mailFolders"]) => self.create(super::ROOT, body),
@@ -260,6 +270,9 @@ impl State {
                 let name = folder.name.clone();
                 self.place_folder(id, &to, &name)
             }
+            (_, ["messages", id, "attachments", rest @ ..]) => self
+                .write_file(method, id, rest, body)
+                .unwrap_or_else(|| refused(405, "ErrorInvalidRequest")),
             _ => self.write_setting(method, &parts, body),
         }
     }
@@ -374,6 +387,9 @@ impl State {
             let names: Vec<String> = serde_json::from_value(names.clone()).unwrap();
             self.change(id, "categories", |message| message.categories = names);
         }
+        if self.messages[id].folder == "f-drafts" {
+            return (200, self.message_json(id, None));
+        }
         (200, json!({"id": id}))
     }
 
@@ -443,7 +459,14 @@ impl State {
             "body": {"contentType": "html", "content": "<p>Exchange's own quote</p>"},
             "toRecipients": if forward { json!([]) } else { sender },
         });
+        let files = message.files.clone();
         let new = self.add_draft(&body);
+        for file in files {
+            // An answer keeps the pictures of the text only.
+            if forward || file.content_id.is_some() {
+                self.add_file(&new, file);
+            }
+        }
         (201, self.message_json(&new, None))
     }
 

@@ -5,6 +5,8 @@ use cssparser::{
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, Token,
 };
 
+use super::flow::Flow;
+use super::frame::Frame;
 use super::tables::{
     COLOUR_FUNCTIONS, COLOUR_PROPERTIES, GRADIENT_FUNCTIONS, IMAGE_PROPERTIES, MATH_FUNCTIONS,
     NAMED_COLOURS, PROPERTIES, UNITS, has,
@@ -54,6 +56,10 @@ pub(crate) struct Size {
     pub(crate) readable: Option<bool>,
     /// Whether a height is given that is lower than a line.
     pub(crate) low: bool,
+    /// Whether it may be wider than `width` says.
+    pub(crate) maybe_wider: bool,
+    /// Whether it may be higher than `height` says.
+    pub(crate) maybe_higher: bool,
 }
 
 impl Size {
@@ -66,6 +72,32 @@ impl Size {
             visible: stronger.visible.or(self.visible),
             readable: stronger.readable.or(self.readable),
             low: stronger.low || self.low,
+            maybe_wider: stronger.maybe_wider || self.maybe_wider,
+            maybe_higher: stronger.maybe_higher || self.maybe_higher,
+        }
+    }
+
+    /// Notes that a declaration (`value` as it is written) may make an element larger than `width` and
+    /// `height` say, which are the smallest that was given; `before` is without it.
+    fn note_stretching(&mut self, name: &str, value: &str, before: &Self) {
+        // A length in pixels that says the same as those before, and wins over none that follows.
+        let same = |known: Option<f64>| {
+            length(value)
+                .is_some_and(|length| known.is_none_or(|known| (known - length).abs() < 0.01))
+        };
+        match name {
+            "width" => self.maybe_wider |= !same(before.width),
+            "height" => self.maybe_higher |= !same(before.height),
+            "min-width" | "aspect-ratio" | "flex" | "flex-basis" | "flex-grow" => {
+                self.maybe_wider = true;
+                self.maybe_higher = true;
+            }
+            "min-height" | "padding" | "padding-top" | "padding-bottom" => {
+                self.maybe_higher |= !value
+                    .split(' ')
+                    .all(|part| part.starts_with('0') && !part.contains('.'));
+            }
+            _ => {}
         }
     }
 
@@ -96,6 +128,35 @@ impl Style {
     /// Reads a `style` attribute.
     pub(crate) fn of_attribute(css: &str, found: &mut Found) -> Self {
         declarations(&mut Parser::new(css), found, false)
+    }
+
+    /// The lines it draws around its element.
+    pub(crate) fn frame(&self) -> Frame {
+        Frame::of(
+            self.declarations
+                .iter()
+                .map(|one| (&*one.name, &*one.value)),
+        )
+    }
+
+    /// How it changes where text goes.
+    pub(crate) fn flow(&self) -> Flow {
+        Flow::of(
+            self.declarations
+                .iter()
+                .map(|one| (&*one.name, &*one.value)),
+        )
+    }
+
+    /// Whether it can put blocks beside each other.
+    pub(crate) fn puts_side_by_side(&self) -> bool {
+        self.declarations.iter().any(|one| match &*one.name {
+            "float" => !one.value.starts_with("none"),
+            "display" => ["flex", "grid", "table", "inline"]
+                .iter()
+                .any(|kind| one.value.contains(kind)),
+            _ => false,
+        })
     }
 
     /// Writes the declarations. Pictures behind an element that shows nothing only report that the
@@ -196,9 +257,10 @@ impl<'i> DeclarationParser<'i> for Declarations<'_> {
                     out,
                     urls,
                     sets_colour,
-                    size,
+                    mut size,
                     ..
                 } = value;
+                size.note_stretching(&name, &out, &self.style.size);
                 self.style.size = size;
                 self.clipped |= matches!(&*name, "overflow" | "overflow-y");
                 self.keep(&name, out, urls, sets_colour);
@@ -539,6 +601,12 @@ fn function_alpha(inside: &str) -> Option<f64> {
     }
 }
 
+/// A value that is a single length of a fixed size, in pixels.
+fn length(value: &str) -> Option<f64> {
+    let unit = value.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    pixels(value[..value.len() - unit.len()].parse().ok()?, unit)
+}
+
 /// The smaller of what was known and what is new.
 fn smaller(known: Option<f64>, new: Option<f64>) -> Option<f64> {
     match (known, new) {
@@ -548,7 +616,7 @@ fn smaller(known: Option<f64>, new: Option<f64>) -> Option<f64> {
 }
 
 /// A length in pixels; those relative to a font are taken at 16 pixels. `None` for other units.
-fn pixels(value: f64, unit: &str) -> Option<f64> {
+pub(super) fn pixels(value: f64, unit: &str) -> Option<f64> {
     let factor = match unit {
         "px" => 1.0,
         "" if value == 0.0 => 1.0,
@@ -816,7 +884,13 @@ mod tests {
         assert!(!size("width:1px").is_pixel() && !size("width:1px;height:2px").is_pixel());
         assert_eq!(size("width:100px;max-width:1px").width, Some(1.0));
         assert_eq!(size("width:1in").width, Some(96.0));
-        assert_eq!(size("width:100%;height:auto"), Size::default());
+        // No size at all, which is said: it could be any.
+        let unknown = Size {
+            maybe_wider: true,
+            maybe_higher: true,
+            ..Size::default()
+        };
+        assert_eq!(size("width:100%;height:auto"), unknown);
         let hidden = |css| {
             let size = size(css);
             size.display == Some(Display::Gone) || size.visible == Some(false)
@@ -842,6 +916,41 @@ mod tests {
         assert_eq!(both.width, Some(9.0));
         assert_eq!(both.display, Some(Display::Gone));
         assert_eq!(both.visible, Some(true));
+    }
+
+    #[test]
+    fn a_size_that_may_be_larger_is_told() {
+        let larger = |css| {
+            let size = read(css, &Policy::default()).1;
+            (size.maybe_wider, size.maybe_higher)
+        };
+        for css in [
+            "width:9px;height:1in",
+            "max-width:100%;max-height:1px",
+            "padding:0 0",
+        ] {
+            assert_eq!(larger(css), (false, false), "{css}");
+        }
+        for css in [
+            "width:50%",
+            "width:auto",
+            "width:calc(1px * 9)",
+            "width:1px;width:9px",
+            "width:9px !important",
+        ] {
+            assert_eq!(larger(css), (true, false), "{css}");
+        }
+        for css in [
+            "height:1px;height:9px",
+            "min-height:9px",
+            "padding:9px 0",
+            "padding-top:.5em",
+        ] {
+            assert_eq!(larger(css), (false, true), "{css}");
+        }
+        for css in ["min-width:9px", "flex:1", "aspect-ratio:9"] {
+            assert_eq!(larger(css), (true, true), "{css}");
+        }
     }
 
     #[test]

@@ -79,7 +79,10 @@ async fn crash_child() {
         .await
         .unwrap();
     store.add_pending_account(new_account(3)).await.unwrap();
-    std::process::abort();
+    // Killed, as by the system: nothing is cleaned up, and no core dump is left behind.
+    let own = rustix::process::getpid();
+    rustix::process::kill_process(own, rustix::process::Signal::KILL).unwrap();
+    unreachable!("the process was killed")
 }
 
 #[tokio::test]

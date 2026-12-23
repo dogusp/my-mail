@@ -160,9 +160,11 @@ SettingsPage {
             width: parent.width
             settingId: "keep"
             name: "Keep text and files for"
-            note: "Newer mail opens without a connection."
+            note: page.preferences.keepText
 
             DropDown {
+                id: keepFor
+
                 objectName: "keepFor"
                 small: true
                 menuWidth: width
@@ -183,11 +185,19 @@ SettingsPage {
             last: true
 
             Button {
+                property bool byKeyboard: false
+
                 objectName: "freeSpace"
                 size: Button.Small
                 text: "Free up space"
                 enabled: page.preferences.canFreeSpace
-                onClicked: page.preferences.freeSpace()
+                onClicked: {
+                    byKeyboard = visualFocus
+                    page.preferences.freeSpace()
+                }
+                // At rest it cannot keep the keyboard, which goes to what brings the mail back.
+                onEnabledChanged: if (!enabled && focus)
+                    keepFor.forceActiveFocus(byKeyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
             }
         }
     }

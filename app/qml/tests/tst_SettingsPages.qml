@@ -127,16 +127,36 @@ TestCase {
         compare(h.preferences.calls, ["setAccent 0", "setAccent 3"])
     }
 
+    // The choices stand beside each other again after the text grew with the page open.
+    function test_choices_stay_on_one_line_when_the_text_grows() {
+        const h = make("Appearance")
+        const motion = find(h, "motion")
+        compare(motion.height, Theme.control)
+        try {
+            for (const size of [1.1, 1.2, 1.3, 1.4, 1.5]) {
+                Session.textScale = size
+                waitForRendering(h, 100)
+            }
+            tryVerify(() => motion.width >= motion.implicitWidth)
+            tryVerify(() => motion.height < 2 * motion.contentItem.children[0].height,
+                      1000, "one line")
+        } finally {
+            Session.reset()
+        }
+    }
+
     function test_the_text_size() {
         const h = make("Appearance")
         const size = find(h, "textSize")
         tabTo(size)
-        compare(size.Accessible.name, "Text size, 100%")
+        compare(size.Accessible.name, "Text size")
+        compare([size.value, size.minimumValue, size.maximumValue, size.stepSize], [100, 90, 150, 10])
         keyClick(Qt.Key_Up)
         keyClick(Qt.Key_Left)
         mouseClick(find(h, "stepMore"))
         compare(h.preferences.calls, ["stepTextSize 1", "stepTextSize -1", "stepTextSize 1"])
         compare(find(h, "stepValue").text, "110%")
+        compare(size.value, 110)
         h.preferences.canTextGrow = false
         verify(!find(h, "stepMore").enabled)
         keyClick(Qt.Key_Right)
@@ -221,6 +241,10 @@ TestCase {
 
     function test_space_used() {
         const h = make("Mail")
+        const kept = h.dialog.page.rowOf(h.dialog.page.column, "keep")
+        compare(kept.note, "Newer mail opens without a connection.")
+        h.preferences.keepText = "Mail that came after you freed up space opens without a connection."
+        compare(kept.note, h.preferences.keepText)
         const row = h.dialog.page.rowOf(h.dialog.page.column, "space")
         verify(!findChild(row, "settingWarning").visible)
         h.preferences.spaceWarning = "Only 1.1 GB free on this disk"
@@ -232,6 +256,7 @@ TestCase {
         compare(h.preferences.calls, ["freeSpace"])
         h.preferences.canFreeSpace = false
         verify(!free.enabled)
+        verify(find(h, "keepFor").activeFocus, "the keyboard is not lost with the button")
     }
 
     function test_the_mail_page_asks_while_it_is_seen() {
@@ -326,6 +351,22 @@ TestCase {
         keyClick(Qt.Key_X)
         verify(find(h, "senderNotFound").visible)
         compare(find(h, "senderNotFound").text, "No sender matches “499x”.")
+    }
+
+    // Searched right after the page opened, before the rows further down were made: Qt warns when it was at
+    // one that is gone.
+    function test_a_quick_search_among_many_senders() {
+        failOnWarning(/DelegateModel/)
+        const h = make("Mail")
+        for (let round = 0; round < 10; ++round) {
+            h.senders.query = ""
+            h.senders.many(500)
+            h.dialog.subPage = "senders"
+            waitForRendering(h.dialog.page.list, 30)
+            h.senders.search("nobody")
+            compare(h.dialog.page.list.count, 0)
+            h.dialog.subPage = ""
+        }
     }
 
     function test_leaving_the_section_leaves_the_page_inside() {

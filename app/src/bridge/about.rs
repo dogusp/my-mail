@@ -53,6 +53,7 @@ pub mod qobject {
 }
 
 /// The Rust side of `About`.
+#[allow(clippy::struct_field_names)] // the names of the properties
 pub struct AboutRust {
     version_text: QString,
     source_text: QString,

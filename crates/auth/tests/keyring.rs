@@ -217,7 +217,7 @@ async fn a_refresh_token_is_saved_loaded_replaced_and_deleted() {
     let attributes = items[0].attributes().await.unwrap();
     assert_eq!(
         attributes["xdg:schema"],
-        "io.github.dogusp.MyMail.RefreshToken"
+        "io.github.dogusp.my-mail.RefreshToken"
     );
     assert_eq!(attributes["account"], person.id.keyring_key());
     assert_eq!(&*items[0].secret().await.unwrap(), b"FAKE-RT-2");
@@ -383,7 +383,7 @@ async fn an_unreadable_item_is_reported_not_used() {
     let attributes = HashMap::from([
         (
             "xdg:schema",
-            "io.github.dogusp.MyMail.RefreshToken".to_owned(),
+            "io.github.dogusp.my-mail.RefreshToken".to_owned(),
         ),
         ("application", APP_ID.to_owned()),
         ("account", person.id.keyring_key()),
@@ -412,7 +412,7 @@ async fn an_unreadable_item_is_reported_not_used() {
     let live = HashMap::from([
         (
             "xdg:schema",
-            "io.github.dogusp.MyMail.LiveTestCredential".to_owned(),
+            "io.github.dogusp.my-mail.LiveTestCredential".to_owned(),
         ),
         ("application", APP_ID.to_owned()),
         ("purpose", "live-test".to_owned()),

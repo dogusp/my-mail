@@ -120,7 +120,8 @@ pub(crate) fn kind_word(kind: AccountKind) -> &'static str {
 /// The message for the IT team (DESIGN §3.3), before the client id: its paragraph.
 pub(crate) const CONSENT_LEAD: &str = "Hello, I would like to use my-mail, a free and open-source \
      mail client, with my work account. It needs administrator consent in Microsoft Entra ID to \
-     read and write my mail, send mail as me and change my mailbox settings.";
+     sign me in and keep me signed in, read my profile, read and write my mail and my calendar, send \
+     mail as me and change my mailbox settings.";
 /// The words just before the client id.
 pub(crate) const CONSENT_ID_LABEL: &str = "Application (client) ID: ";
 /// The message's last line.
@@ -604,10 +605,35 @@ mod tests {
         assert_eq!(
             consent_message("X"),
             "Hello, I would like to use my-mail, a free and open-source mail client, with my work \
-             account. It needs administrator consent in Microsoft Entra ID to read and write my \
-             mail, send mail as me and change my mailbox settings.\nApplication (client) ID: X\n\
+             account. It needs administrator consent in Microsoft Entra ID to sign me in and keep \
+             me signed in, read my profile, read and write my mail and my calendar, send mail as me \
+             and change my mailbox settings.\nApplication (client) ID: X\n\
              Thank you."
         );
+    }
+
+    /// An administrator approves what is asked for, so the message has to name all of it.
+    #[test]
+    fn the_consent_message_names_every_scope() {
+        let asked = CONSENT_LEAD
+            .split_once("Microsoft Entra ID to ")
+            .expect("what is asked for")
+            .1;
+        for scope in my_mail_auth::SCOPES {
+            let words: &[&str] = match *scope {
+                "openid" => &["sign me in"],
+                "offline_access" => &["keep me signed in"],
+                "profile" | "User.Read" => &["read my profile"],
+                "Mail.ReadWrite" => &["read and write my mail"],
+                "Calendars.ReadWrite" => &["read and write", "and my calendar"],
+                "Mail.Send" => &["send mail as me"],
+                "MailboxSettings.ReadWrite" => &["change my mailbox settings"],
+                other => panic!("the message for the IT team has no words for {other}"),
+            };
+            for words in words {
+                assert!(asked.contains(words), "{scope}: {words}");
+            }
+        }
     }
 
     #[test]

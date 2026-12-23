@@ -43,6 +43,12 @@ T.TextField {
         Accessible.ignored: true
     }
 
+    FieldMenu {
+        id: fieldMenu
+
+        target: field
+    }
+
     background: Rectangle {
         radius: Theme.radiusControl
         color: field.enabled ? Theme.pane : Theme.none

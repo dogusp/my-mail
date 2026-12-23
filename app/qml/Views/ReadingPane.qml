@@ -29,8 +29,8 @@ FocusScope {
     property alias severalSlot: several.sourceComponent
     // A place for what a later milestone brings, empty until then: the reply written above the
     // message (M5), as high as it says it is.
-    property alias replySlot: replySlot.sourceComponent
-    readonly property alias reply: replySlot.item
+    property alias replySlot: replyPlace.sourceComponent
+    readonly property alias reply: replyPlace.item
     // How much of it can be seen at once.
     readonly property alias visibleHeight: scroller.height
     property alias menuSlot: bar.menuSlot
@@ -38,7 +38,7 @@ FocusScope {
 
     // Brings the reply on screen from its start.
     function showReply() {
-        scroller.contentY = Math.max(0, Math.min(scroller.end, content.y + replySlot.y - Theme.space16))
+        scroller.contentY = Math.max(0, Math.min(scroller.end, content.y + replyPlace.y - Theme.space16))
     }
 
     // Esc: the focus goes back to the list.
@@ -61,7 +61,7 @@ FocusScope {
         if (hasMessage)
             scroller.forceActiveFocus(reason)
         else if (hasSeveral)
-            several.item.nextItemInFocusChain(true).forceActiveFocus(reason)
+            (several.item as Item).nextItemInFocusChain(true).forceActiveFocus(reason)
         else if (bar.stop)
             bar.stop.forceActiveFocus(reason)
         else
@@ -129,6 +129,52 @@ FocusScope {
         onScreenfulChanged: build()
         onHeightChanged: build()
 
+        // The view of an HTML message is a process with everything it shows, so there are only those on
+        // screen and some of the nearest: `viewsAhead`, less than a screen away. They go when they are
+        // two screens away, or when nearer ones take their place; one with the keyboard or a selection
+        // stays. It is looked at with every quarter of a screen.
+        readonly property int viewsAhead: 4
+        readonly property int quarter: height > 0 ? Math.floor(4 * contentY / height) : 0
+        // A view that went has left room for the pictures of one that had to do without.
+        property bool roomLeft: false
+
+        onQuarterChanged: buildViews()
+
+        function buildViews() {
+            const pages = []
+            for (let at = 0; at < messages.count; ++at) {
+                const message = messages.itemAt(at) as ReadingMessage
+                if (!message?.hasPage)
+                    continue
+                const top = content.y + message.y
+                pages.push({ message: message,
+                             away: Math.max(0, top - contentY - height, contentY - top - message.height) })
+            }
+            pages.sort((one, other) => one.away - other.away)
+            const starved = pages.filter((page) => page.away === 0 && page.message.pageView?.starved)
+            let ahead = 0
+            const live = pages.filter((page) => {
+                if (page.away === 0 || page.message.pageView?.inUse)
+                    return true
+                // What is on screen gets the room first.
+                return starved.length === 0 && page.away < (page.message.live ? 2 : 1) * height
+                    && ++ahead <= viewsAhead
+            })
+            for (const page of pages) {
+                if (page.message.live && !live.includes(page)) {
+                    page.message.live = false
+                    roomLeft = true
+                }
+            }
+            if (roomLeft && starved.length > 0) {
+                roomLeft = false
+                for (const page of starved)
+                    page.message.pageView.feed()
+            }
+            for (const page of live)
+                page.message.live = true
+        }
+
         // Builds what is less than a screen away, so that Tab always finds the next message, and the
         // last one for Shift+Tab from behind the pane. What is built stays: the keyboard may be on it.
         function build() {
@@ -148,35 +194,64 @@ FocusScope {
         property Item held: null
         property real heldTop: 0
 
+        // While the messages are being placed it can move as well (it is rounded): what is held stays.
+        onContentYChanged: if (!held || content.y + held.y === heldTop) hold()
+
+        // The message at the top edge; while that is not drawn yet it grows upwards, and the one after it
+        // is held.
         function hold() {
-            held = null
-            for (let at = 0; at < messages.count; ++at) {
-                const message = messages.itemAt(at)
-                if (!message)
-                    continue
-                const top = content.y + message.y
-                if (top >= contentY)
-                    break
-                held = message
-                heldTop = top
+            let item = null
+            let next = null
+            for (let at = 0; at < messages.count && !next; ++at) {
+                const message = messages.itemAt(at) as ReadingMessage
+                if (message && content.y + message.y < contentY)
+                    item = message
+                else if (message)
+                    next = message
             }
+            // Drawn, but what is under it has not made way yet.
+            const growing = item && next
+                && (item.waiting || Math.abs(next.y - item.y - item.height - content.spacing) > 1)
+            if (growing && content.y + next.y < contentY + height)
+                item = next
+            heldTop = item ? content.y + item.y : 0
+            held = item
         }
 
         // The line in place of messages that was opened with the keyboard: it is on the first of them next.
         property int unfolded: -1
 
+        // Where the last message ended when it was gone to: while the pages there are drawn it stays at the
+        // end, until it is scrolled away.
+        property real atEnd: -1
+
         function placed() {
-            if (held) {
+            if (atEnd >= 0 && Math.abs(contentY - atEnd) <= 1) {
+                contentY = end
+                atEnd = end
+            } else if (held) {
                 const moved = content.y + held.y - heldTop
                 held = null
                 contentY = Math.max(0, Math.min(end, contentY + moved))
+                atEnd = -1
             }
             build()
+            buildViews()
+            hold()
             const first = unfolded >= 0 ? messages.itemAt(unfolded) as ReadingMessage : null
             if (first && !first.isMore) {
                 unfolded = -1
-                first.takeFocus()
+                // It went with the line, unless it was taken elsewhere meanwhile.
+                if (pane.activeFocus && !replyPlace.activeFocus)
+                    first.takeFocus()
             }
+        }
+
+        // The keyboard goes to another message: false when there is none.
+        function goTo(row: int): bool {
+            const next = messages.itemAt(row) as ReadingMessage
+            next?.takeFocus()
+            return next !== null
         }
 
         // The HTML pages higher than the window, which scroll in their own view as well.
@@ -216,6 +291,7 @@ FocusScope {
             for (const page of tallPages())
                 page.scrollPage(down ? page.contentHeight : -page.contentHeight)
             contentY = down ? end : 0
+            atEnd = down ? contentY : -1
         }
 
         // Something higher than the pane is being read already: it stays where it is.
@@ -329,11 +405,13 @@ FocusScope {
                 visible: pane.conversation
                 width: parent.width
                 text: pane.reading.countText
+                orderText: pane.reading.orderText
+                onOrderRequested: pane.reading.turnRound()
             }
 
             // It keeps its own keys and its own cursor in sight; the pane leaves both alone.
             Loader {
-                id: replySlot
+                id: replyPlace
 
                 objectName: "replySlot"
                 visible: item !== null
@@ -352,7 +430,18 @@ FocusScope {
                     card: pane.conversation
                     proposing: pane.commands.available.includes("propose-time")
                     htmlView: pane.htmlView
+                    gap: content.spacing
+                    onHasPageChanged: {
+                        if (!hasPage)
+                            scroller.roomLeft = true
+                        Qt.callLater(scroller.buildViews)
+                    }
+                    onStarvedChanged: Qt.callLater(scroller.buildViews)
                     onProposeRequested: pane.proposeRequested(index)
+                    // Up and Down go through the lines; in a message that is open they scroll.
+                    Keys.onPressed: (event) => event.accepted = !open && event.modifiers === Qt.NoModifier
+                        && (event.key === Qt.Key_Up && scroller.goTo(index - 1)
+                            || event.key === Qt.Key_Down && scroller.goTo(index + 1))
                     onUnfoldMoreRequested: (byKeyboard) => {
                         scroller.unfolded = byKeyboard ? index : -1
                         pane.reading.showMore(index)
@@ -389,7 +478,7 @@ FocusScope {
 
     onFocusItemChanged: {
         for (let at = focusItem; at; at = at.parent) {
-            if (at === replySlot)
+            if (at === replyPlace)
                 return
             if (at === content && focusItem.objectName !== "bodyText" && !scroller.reads(focusItem)) {
                 scroller.show(focusItem)
@@ -399,7 +488,7 @@ FocusScope {
     }
 
     Keys.onPressed: (event) => {
-        if (replySlot.activeFocus)
+        if (replyPlace.activeFocus)
             return
         if (event.key === Qt.Key_Escape && event.modifiers === Qt.NoModifier) {
             pane.leaveRequested()
@@ -445,6 +534,7 @@ FocusScope {
         function onRevealRequested(row: int) {
             if (row < 0) {
                 scroller.held = null
+                scroller.atEnd = -1
                 scroller.unfolded = -1
                 scroller.contentY = 0
                 return

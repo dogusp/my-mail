@@ -156,8 +156,8 @@ pub(crate) fn run<R>(call: impl FnOnce(&mut Desk) -> R) -> R {
             hub::drafts(move |draft| draft.settle(id));
         }
     }
-    hub::compose(|compose| compose.refresh());
-    hub::open_messages(|windows| windows.refresh());
+    hub::compose(qobject::Compose::refresh);
+    hub::open_messages(super::open_messages::qobject::OpenMessages::refresh);
     hub::writing_changed();
     hub::tell_windows();
     for effect in effects {
@@ -171,7 +171,7 @@ pub(crate) fn run<R>(call: impl FnOnce(&mut Desk) -> R) -> R {
             Effect::Raise(id) => hub::compose(move |compose| compose.raise_requested(name(id))),
             Effect::Tell(told) => hub::tell_writing(told),
             Effect::SendingOver(draft) => hub::sending_over(draft),
-            Effect::Left => hub::compose(|compose| compose.left()),
+            Effect::Left => hub::compose(qobject::Compose::left),
         }
     }
     result

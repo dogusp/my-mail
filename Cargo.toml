@@ -19,6 +19,7 @@ my-mail-model = { path = "crates/mail-model" }
 my-mail-pictures = { path = "crates/pictures" }
 my-mail-sanitize = { path = "crates/sanitize" }
 my-mail-search = { path = "crates/search" }
+my-mail-spell = { path = "crates/spell" }
 my-mail-store = { path = "crates/store" }
 my-mail-sync = { path = "crates/sync" }
 

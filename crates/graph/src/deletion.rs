@@ -1,8 +1,17 @@
 //! Deleting for good: one message, or one empty folder.
 //!
-//! `permanentDelete` (<https://learn.microsoft.com/graph/api/message-permanentdelete>,
-//! `mailfolder-permanentdelete`, read 2026-12-22) is the one request nothing brings anything back from, and
-//! Graph has no form of it that says "only if it is still there". So it never goes alone. It is the last
+//! A message goes with `permanentDelete` (<https://learn.microsoft.com/graph/api/message-permanentdelete>,
+//! read 2026-12-22): it ends in Purges, where no mail program finds it.
+//!
+//! A folder goes with a plain `DELETE` (<https://learn.microsoft.com/graph/api/mailfolder-delete>), although
+//! it has a `permanentDelete` too. Both take the folder away for good, but not what is in it. The folder was
+//! empty a moment ago; mail that came in since was never asked about. After `permanentDelete` it is gone
+//! ("remove its items from the user's mailbox"). When a folder in Deleted Items is deleted, says Exchange
+//! (<https://learn.microsoft.com/exchange/security-and-compliance/recoverable-items-folder/recoverable-items-folder>),
+//! "the folder will be hard deleted […] while its contents will move under Recoverable Items\Deletions where
+//! they can be recovered for up to 14 days by default" (Outlook: Recover items deleted from this folder).
+//!
+//! Graph has no form of either that says "only if it is still there". So neither goes alone. It is the last
 //! request of a batch whose requests run one after the other (`dependsOn`,
 //! <https://learn.microsoft.com/graph/json-batching>): first every step of the way the caller has just
 //! seen is walked down once more, from the Deleted Items at the top to the thing itself, each through the
@@ -10,7 +19,9 @@
 //! `/mailFolders/{folder}/messages/{id}`); when one of them fails, "any request that depends on that
 //! request fails with status code 424", so nothing is deleted.
 //!
-//! **An assumption, to be confirmed by the live run** (`tests/live_write.rs`): that such an address answers
+//! **Assumptions, to be confirmed by the live run** (`tests/live_write.rs`). One: a `DELETE` by Graph does with a
+//! folder in Deleted Items what Exchange says of a user's; if it only left it there, nothing would be lost
+//! and the folder would come back at the next look. The other: such an address answers
 //! `404` once the thing is in another folder. Microsoft documents the addresses and `dependsOn`, but not
 //! that. If it is wrong, and the address finds the thing by its id wherever it is, the batch protects
 //! nothing, and what is left is the look the caller made just before. That is why the caller has to look
@@ -61,9 +72,10 @@ impl<T: AccessTokens> GraphClient<T> {
         self.erase("messages", message.as_str(), way, latest).await
     }
 
-    /// Deletes a folder and everything in it for good, if it is still where it was just seen: `way` is the
-    /// folder it lies in, the one above that, and so on. That it is empty cannot be asked in the same
-    /// batch, so look at that last, right before.
+    /// Deletes an empty folder for good, if it is still where it was just seen: `way` is the folder it lies
+    /// in, the one above that, and so on. That it is empty cannot be asked in the same batch, so look at
+    /// that last, right before; mail that comes in even so goes with it, to where Outlook can recover it
+    /// for a while.
     ///
     /// # Errors
     ///
@@ -118,11 +130,11 @@ impl<T: AccessTokens> GraphClient<T> {
             .map(|step| look(&step[1], "childFolders", step[0].as_str()))
             .collect();
         parts.push(look(nearest, kind, id));
-        parts.push(part(
-            "POST",
-            &["mailFolders", nearest.as_str(), kind, id, "permanentDelete"],
-            "",
-        ));
+        let address = ["mailFolders", nearest.as_str(), kind, id, "permanentDelete"];
+        parts.push(match kind {
+            "messages" => part("POST", &address, ""),
+            _ => part("DELETE", &address[..4], ""),
+        });
         match self.in_turn(&parts, latest).await {
             Ok(()) => Ok(Erased::Done),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Erased::NotThere),

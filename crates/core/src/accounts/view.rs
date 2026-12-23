@@ -18,18 +18,23 @@ use my_mail_model::{Account, AccountId, AccountKind, AppRegistration, ClientId};
 pub struct RemovalFacts {
     /// The account.
     pub account: AccountSummary,
-    /// How many changes the server does not have yet, counted like
-    /// [`WaitingChanges`](crate::WaitingChanges).
+    /// How many changes the server does not have yet: those [`WaitingChanges`](crate::WaitingChanges)
+    /// counts, "Mark all as read" where mail is still to come in, answers to invitations on their way,
+    /// automatic replies that were not saved, and one for each mail being written that is not saved there as it is here. A mail in an
+    /// open window does not count when there is another account: it goes on in that one.
     pub changes: u32,
     /// How many mails are in the Outbox, those that need the user included.
     pub unsent: u32,
+    /// How many messages are snoozed. They are not lost, but nobody would bring them back: they would
+    /// stay in the Snoozed folder.
+    pub snoozed: u32,
 }
 
 impl RemovalFacts {
     /// Whether nothing would be lost: then the account is removed without a question.
     #[must_use]
     pub const fn loses_nothing(&self) -> bool {
-        self.changes == 0 && self.unsent == 0
+        self.changes == 0 && self.unsent == 0 && self.snoozed == 0
     }
 }
 

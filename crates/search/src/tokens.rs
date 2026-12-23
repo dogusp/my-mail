@@ -57,6 +57,12 @@ impl Token<'_> {
 
 /// Gives every token of `text` to `found`, in order.
 pub(crate) fn each_token(text: &str, found: impl FnMut(Token<'_>)) {
+    each_token_within(text, usize::MAX, found);
+}
+
+/// [`each_token`] of the beginning of `text` that takes about `work` steps to read: one for an ASCII
+/// character, more for one that Unicode takes apart (`U+FDFA` becomes 18).
+pub(crate) fn each_token_within(text: &str, mut work: usize, found: impl FnMut(Token<'_>)) {
     let mut current = Current {
         folded: String::new(),
         chars: 0,
@@ -66,7 +72,7 @@ pub(crate) fn each_token(text: &str, found: impl FnMut(Token<'_>)) {
     };
     let bytes = text.as_bytes();
     let mut at = 0;
-    while at < bytes.len() {
+    while at < bytes.len() && work > 0 {
         // Most characters of most mail: an ASCII letter without a mark after it.
         let next_is_ascii = bytes.get(at + 1).is_none_or(u8::is_ascii);
         if bytes[at].is_ascii() && next_is_ascii {
@@ -77,10 +83,11 @@ pub(crate) fn each_token(text: &str, found: impl FnMut(Token<'_>)) {
                 current.finish();
             }
             at += 1;
+            work -= 1;
             continue;
         }
         let end = cluster_end(text, at);
-        current.cluster(&text[at..end], at..end);
+        work = work.saturating_sub(current.cluster(&text[at..end], at..end));
         at = end;
     }
     current.finish();
@@ -155,22 +162,25 @@ impl<F: FnMut(Token<'_>)> Current<F> {
         }
     }
 
-    /// Reads a character with its marks.
-    fn cluster(&mut self, cluster: &str, range: Range<usize>) {
+    /// Reads a character with its marks; the answer is how much work that was.
+    fn cluster(&mut self, cluster: &str, range: Range<usize>) -> usize {
         // A place where a line may break, unlike the other invisible characters.
         if cluster.starts_with('\u{200B}') {
             self.finish();
-            return;
+            return 1;
         }
+        // What every one takes, whatever it is made of.
+        let mut work = 2;
         let mut letters = String::new();
         for c in NFKD.normalize(cluster).chars().flat_map(char::to_lowercase) {
+            work += 1;
             if !is_accent(c) && !is_default_ignorable(c) {
                 fold_letter(c, &mut letters);
             }
         }
         if letters.is_empty() {
             // Only accents and invisible characters: a soft hyphen does not end the word it is in.
-            return;
+            return work;
         }
         for c in NFC.normalize(&letters).chars() {
             if stands_alone(c) {
@@ -183,6 +193,7 @@ impl<F: FnMut(Token<'_>)> Current<F> {
                 self.finish();
             }
         }
+        work
     }
 }
 

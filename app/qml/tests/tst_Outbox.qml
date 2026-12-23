@@ -85,6 +85,24 @@ TestCase {
         compare(host.outbox.calls, ["selectRow 0", "selectRow 3", "selectRow 0", "act edit", "act delete"])
     }
 
+    function test_escape_leaves_for_the_list() {
+        const host = make()
+        host.outbox.selectRow(0)
+        const left = createTemporaryObject(spyComponent, testCase, { target: host.message })
+        for (const name of ["outboxEdit", "outboxMore", "outboxAction0"]) {
+            left.clear()
+            part(host.message, name).forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Escape)
+            compare(left.count, 1, name)
+        }
+    }
+
+    Component {
+        id: spyComponent
+
+        SignalSpy { signalName: "leaveRequested" }
+    }
+
     function test_the_pointer() {
         const host = make()
         const row = part(host.list, "outboxRow2")

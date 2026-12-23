@@ -52,6 +52,7 @@ pub(super) struct Mail {
     pub(super) html: String,
     pub(super) to: Vec<String>,
     pub(super) cc: Vec<String>,
+    pub(super) bcc: Vec<String>,
     pub(super) is_draft: bool,
     pub(super) is_deleted: bool,
     /// Another folder than Drafts or Deleted Items.
@@ -65,6 +66,32 @@ pub(super) struct Mail {
     key: Option<String>,
     modified: u64,
     pub(super) files: Vec<Attached>,
+    /// What another device did that no request has asked for since.
+    unseen: Unseen,
+}
+
+/// Graph has no "only if unchanged", so what another device does between my-mail's last look and the
+/// write right after it is not seen. This tells that gap from any other: a request that takes its time in
+/// between makes the change one that has to be seen.
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
+struct Unseen {
+    text: bool,
+    files: bool,
+    sending: bool,
+    /// Something else was asked for since.
+    is_late: bool,
+}
+
+/// What became of the messages, for a test that looks at all of it in the end.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Record {
+    /// The messages that were sent, by my-mail or not, as they were at that moment.
+    pub(super) went: Vec<(bool, Mail)>,
+    /// Texts and names of files that were changed in the gap that cannot be closed ([`Unseen`]).
+    pub(super) excused: Vec<String>,
+    /// The messages my-mail moved to Deleted Items.
+    pub(super) moved: Vec<String>,
 }
 
 /// What another device does to a message.
@@ -93,6 +120,7 @@ struct Served {
     last: u64,
     sessions: BTreeMap<String, (String, Value)>,
     asked: Vec<String>,
+    record: Record,
     /// The next request with this in it goes wrong this way.
     faults: Vec<(String, Fault)>,
     /// What happens elsewhere just before the next request with this in it is answered.
@@ -145,7 +173,7 @@ impl Mail {
             "parentFolderId": self.folder.unwrap_or(
                 if self.is_deleted { "deleted-items" } else { "drafts" }
             ),
-            "bccRecipients": [], "replyTo": [], "importance": "normal",
+            "bccRecipients": people(&self.bcc), "replyTo": [], "importance": "normal",
             "lastModifiedDateTime": format!("2026-01-01T00:{:02}:{:02}Z",
                 self.modified / 60, self.modified % 60),
             "body": {"contentType": "html", "content": self.html},
@@ -163,6 +191,7 @@ impl Mail {
         if !body["toRecipients"].is_null() {
             self.to = addresses(&body["toRecipients"]);
             self.cc = addresses(&body["ccRecipients"]);
+            self.bcc = addresses(&body["bccRecipients"]);
         }
     }
 }
@@ -294,9 +323,45 @@ impl Served {
                 if self.mails.get(&id).is_none_or(|mail| mail.is_gone) {
                     return error(404, "ErrorItemNotFound");
                 }
-                self.about(method, &id, rest, &body, address)
+                self.about(method, &id, rest, &body, (request, address))
             }
             _ => error(405, "Synthetic"),
+        }
+    }
+
+    /// Keeps [`Unseen`], and notes what this request does without anybody having seen it.
+    fn note_gap(&mut self, method: &str, id: &str, rest: &[&str], request: &Request) {
+        let mail = self.mails.get_mut(id).unwrap();
+        let unseen = mail.unseen;
+        match (method, rest) {
+            ("GET", []) => {
+                let asked: String = request.url.query_pairs().map(|(_, value)| value).collect();
+                let asks = |what| asked.split(',').any(|one| one == what);
+                mail.unseen.text &= !asks("body");
+                mail.unseen.sending &= !asks("isDraft");
+            }
+            ("GET", ["attachments"]) => mail.unseen.files = false,
+            ("GET" | "DELETE", _) => mail.unseen.is_late = true,
+            _ => {}
+        }
+        if !(mail.unseen.text || mail.unseen.files || mail.unseen.sending) {
+            mail.unseen.is_late = false;
+        }
+        // What is written, sent or thrown away now, or added to and taken from it.
+        let (text, files) = match (method, rest) {
+            ("PATCH", []) => (unseen.text, false),
+            ("POST", ["send" | "move"]) => (unseen.text, unseen.files),
+            ("POST" | "DELETE", ["attachments", ..]) => (false, unseen.sending),
+            _ => (false, false),
+        };
+        if !unseen.is_late {
+            let texts = text.then(|| mail.html.clone());
+            let names = mail.files.iter().filter(|_| files);
+            let names = names.map(|file| file.name.clone());
+            self.record.excused.extend(texts.into_iter().chain(names));
+            if unseen.sending {
+                self.record.excused.push(id.to_owned());
+            }
         }
     }
 
@@ -306,11 +371,12 @@ impl Served {
         id: &str,
         rest: &[&str],
         body: &Value,
-        address: &str,
+        (request, address): (&Request, &str),
     ) -> ResponseTemplate {
         let ok = |json: Value| ResponseTemplate::new(200).set_body_json(json);
         self.last += 1;
         let last = self.last;
+        self.note_gap(method, id, rest, request);
         let mail = self.mails.get_mut(id).unwrap();
         match (method, rest) {
             ("GET", []) => ok(mail.json()),
@@ -325,11 +391,13 @@ impl Served {
                 }
                 mail.is_draft = false;
                 let sent = mail.clone();
+                self.record.went.push((true, sent.clone()));
                 self.sent.push(sent);
                 ResponseTemplate::new(202)
             }
             ("POST", ["move"]) => {
                 mail.is_deleted = true;
+                self.record.moved.push(id.to_owned());
                 ok(mail.json())
             }
             ("POST", [verb @ ("createReply" | "createReplyAll" | "createForward")]) => {
@@ -568,20 +636,36 @@ impl Graph {
         let mut served = self.served.lock().unwrap();
         served.last += 1;
         let last = served.last;
-        let before: Vec<(String, String)> = served
-            .mails
-            .iter()
-            .map(|(id, mail)| (id.clone(), mail.html.clone()))
-            .collect();
+        let served = &mut *served;
+        let before: Vec<Mail> = served.mails.values().cloned().collect();
         change(&mut served.mails);
-        for (id, html) in before {
-            if let Some(mail) = served.mails.get_mut(&id)
-                && (mail.html != html || mail.touched)
-            {
+        for was in before {
+            let Some(mail) = served.mails.get_mut(&was.id) else {
+                continue;
+            };
+            if mail.html != was.html || mail.touched {
                 mail.touched = false;
                 mail.modified = last;
             }
+            let sending = was.is_draft && !mail.is_draft;
+            mail.unseen.text |= mail.html != was.html;
+            mail.unseen.files |= mail.files.len() != was.files.len();
+            mail.unseen.sending |= sending;
+            if sending {
+                served.record.went.push((false, mail.clone()));
+            }
         }
+    }
+
+    pub(super) fn record(&self) -> Record {
+        self.served.lock().unwrap().record.clone()
+    }
+
+    /// Nothing goes wrong or takes long any more.
+    pub(super) fn heal(&self) {
+        let mut served = self.served.lock().unwrap();
+        served.faults.clear();
+        served.slow = None;
     }
 
     pub(super) fn put(&self, id: &str, html: &str, is_draft: bool, files: &[(&str, &[u8])]) {
@@ -702,7 +786,14 @@ async fn add_folder(store: &Store, account: AccountId) -> FolderId {
         })],
         cursor: DeltaCursor::Next("folders".parse().unwrap()),
     };
-    store.apply_folder_page(account, page).await.unwrap().added[0]
+    let added = store.apply_folder_page(account, page).await.unwrap().added;
+    if let Some(id) = added.first() {
+        return *id;
+    }
+    // It was there already.
+    let folders = store.folders(account).await.unwrap();
+    let inbox = folders.iter().find(|one| one.role == FolderRole::Inbox);
+    inbox.unwrap().id
 }
 
 /// The folders of an account around Drafts and Deleted Items, as [`Graph`] has them.
@@ -745,8 +836,11 @@ pub(super) struct Bench {
     pub(super) mailboxes: watch::Sender<Mailboxes<Tokens>>,
     pub(super) network: watch::Sender<Connectivity>,
     pub(super) settings: watch::Sender<Settings>,
-    inputs: mpsc::UnboundedSender<Input>,
-    events: Events,
+    /// What the mail hub is told.
+    pub(super) mail: mpsc::UnboundedReceiver<crate::mail::Input>,
+    tell_mail: mpsc::UnboundedSender<crate::mail::Input>,
+    pub(super) inputs: mpsc::UnboundedSender<Input>,
+    pub(super) events: Events,
     hub: JoinHandle<()>,
     pub(super) config: WritingConfig,
     composes: u64,
@@ -759,11 +853,19 @@ fn quick() -> WritingConfig {
     WritingConfig {
         save_after: Duration::from_millis(20),
         save_at_least: Duration::from_millis(200),
+        text_patience: Duration::from_millis(500),
         retry_after: Duration::from_millis(100),
         pauses: [Duration::from_millis(50); 4],
         undo_discard: Duration::from_millis(300),
         send_patience: Duration::from_millis(100),
         quit_patience: Duration::from_secs(2),
+    }
+}
+
+/// The next bench of a test may get the same server: nothing of this one may go on asking it.
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.hub.abort();
     }
 }
 
@@ -788,7 +890,8 @@ impl Bench {
         });
         let config = quick();
         let follow = (&mailboxes, &network, &settings);
-        let (inputs, events, hub) = start(&config, &store, &server, follow);
+        let (tell_mail, mail) = mpsc::unbounded_channel();
+        let (inputs, events, hub) = start(&config, &store, &server, follow, tell_mail.clone());
         Self {
             graph,
             server,
@@ -796,6 +899,8 @@ impl Bench {
             mailboxes,
             network,
             settings,
+            mail,
+            tell_mail,
             inputs,
             events,
             hub,
@@ -809,7 +914,13 @@ impl Bench {
     /// Starts another hub over the same store.
     pub(super) fn start(&mut self) {
         let follow = (&self.mailboxes, &self.network, &self.settings);
-        let (inputs, events, hub) = start(&self.config, &self.store, &self.server, follow);
+        let (inputs, events, hub) = start(
+            &self.config,
+            &self.store,
+            &self.server,
+            follow,
+            self.tell_mail.clone(),
+        );
         (self.inputs, self.events, self.hub) = (inputs, events, hub);
     }
 
@@ -1079,7 +1190,30 @@ impl Bench {
         has_attachments: bool,
         change: impl FnOnce(&mut RemoteMessage),
     ) -> MessageId {
-        let inbox = add_folder(&self.store, self.account()).await;
+        self.known_of(self.account(), id, has_attachments, change)
+            .await
+    }
+
+    /// The same, of this account, which may have been removed.
+    pub(super) async fn known_of(
+        &self,
+        account: AccountId,
+        id: &str,
+        has_attachments: bool,
+        change: impl FnOnce(&mut RemoteMessage),
+    ) -> MessageId {
+        let inbox = add_folder(&self.store, account).await;
+        self.known_in(inbox, id, has_attachments, change).await
+    }
+
+    /// The same, in this folder.
+    pub(super) async fn known_in(
+        &self,
+        folder: FolderId,
+        id: &str,
+        has_attachments: bool,
+        change: impl FnOnce(&mut RemoteMessage),
+    ) -> MessageId {
         let mut message = RemoteMessage {
             server_id: id.parse().unwrap(),
             conversation: None,
@@ -1110,11 +1244,14 @@ impl Bench {
             changes: vec![MessageChange::Upsert(message)],
             cursor: DeltaCursor::Done("delta".parse().unwrap()),
         };
-        self.store
-            .apply_message_page(inbox, page)
-            .await
+        let applied = self.store.apply_message_page(folder, page).await.unwrap();
+        // One that was opened from the list before is there already.
+        applied
+            .added
+            .into_iter()
+            .chain(applied.changed)
+            .next()
             .unwrap()
-            .added[0]
     }
 }
 
@@ -1129,6 +1266,7 @@ fn start(
         &watch::Sender<Connectivity>,
         &watch::Sender<Settings>,
     ),
+    mail: mpsc::UnboundedSender<crate::mail::Input>,
 ) -> Running {
     let base = url::Url::parse(&format!("{}/v1.0", server.uri())).unwrap();
     let graph = GraphConfig::default()
@@ -1147,6 +1285,7 @@ fn start(
         network: network.subscribe(),
         settings: settings.subscribe(),
         notify: None,
+        mail,
         events: EventSink::new(tx),
     });
     (opened.inputs, Events::new(rx), tokio::spawn(opened.run))

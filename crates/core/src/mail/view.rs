@@ -86,6 +86,14 @@ pub enum MailCommand {
         /// In the favourites, or not.
         favourite: bool,
     },
+    /// Two favourites change places. Kept between runs. Answered with [`MailEvent::Favourites`];
+    /// ignored when one of them is none (any more).
+    SwapFavourites {
+        /// One folder.
+        one: FolderId,
+        /// The other.
+        other: FolderId,
+    },
     /// Which accounts sort their mail into Focused and Other. Answered with
     /// [`MailEvent::Focused`].
     QueryFocused,

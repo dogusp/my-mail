@@ -28,7 +28,7 @@ impl fmt::Display for Colour {
 }
 
 /// The colours a message is shown with where it sets none: the theme's, or those of white paper
-/// when [`Report::sets_colours`](crate::Report::sets_colours) (DESIGN §3.1).
+/// when [`Report::wants_paper`](crate::Report::wants_paper) (DESIGN §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageColours {
     /// The page.
@@ -56,7 +56,8 @@ impl Sanitized {
         )
     }
 
-    /// The complete HTML page for the viewer.
+    /// The complete HTML page for the viewer. It has a name for screen readers, but no title: the viewer
+    /// tells its loads apart by the address that stands in for one.
     ///
     /// The message's rules match its own element and what is in it only, so they cannot reach the
     /// page around it, and they weigh more than the page's: those say how a message looks that says
@@ -73,7 +74,7 @@ impl Sanitized {
         let policy = self.content_security_policy();
         let (css, body) = (scoped(self.css(), &self.policy), self.body());
         format!(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+            "<!DOCTYPE html><html aria-label=\"Message text\"><head><meta charset=\"utf-8\">\
              <meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">\
              <meta name=\"referrer\" content=\"no-referrer\">\
              <style>:root{{color-scheme:{scheme};background:{background};color:{text}}}\

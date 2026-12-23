@@ -75,6 +75,22 @@ TestCase {
         compare(host.writing.calls.filter(call => call.startsWith("setHtml")).length, 1)
     }
 
+    function test_the_menu_of_the_name_does_not_end_naming() {
+        const host = make()
+        const name = part(host.page, "signatureNameField")
+        name.forceActiveFocus()
+        name.selectAll()
+        keyClick(Qt.Key_D)
+        keyClick(Qt.Key_Menu)
+        const menu = part(name, "fieldPointer").parent.menu
+        tryCompare(menu, "opened", true)
+        compare(host.writing.signatureNames[0], "Work")
+        keyClick(Qt.Key_Escape)
+        tryCompare(name, "activeFocus", true)
+        keyClick(Qt.Key_Return)
+        compare(host.writing.signatureNames[0], "d")
+    }
+
     function test_a_signature_is_named_added_and_deleted() {
         const host = make()
         const name = part(host.page, "signatureNameField")
@@ -89,6 +105,7 @@ TestCase {
         compare(host.writing.current, 2)
         verify(name.activeFocus)
         compare(name.text, "New signature")
+        tryCompare(name, "selectedText", "New signature")
         for (let step = 0; step < 3; ++step)
             mouseClick(part(host.page, "deleteSignature"))
         compare(host.writing.signatureNames.length, 0)

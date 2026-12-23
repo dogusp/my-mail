@@ -191,7 +191,7 @@ impl qobject::Notices {
                 Effect::Tell(notice) => hub::tell(notice),
                 Effect::Raise(token) => raise_window(&token),
                 Effect::ShowReplies => {
-                    hub::replies(|replies| replies.show_on());
+                    hub::replies(super::replies::qobject::Replies::show_on);
                     self.as_mut().replies_page_requested();
                 }
                 Effect::Write(link, token) => {

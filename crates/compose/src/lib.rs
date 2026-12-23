@@ -46,7 +46,8 @@ pub use draft::{
     SavedState, Sender, SignatureId,
 };
 pub use fragment::{
-    Converted, Fragment, MAX_EDITOR_BYTES, MAX_KEPT_BYTES, MAX_PICTURE_WIDTH, TextTooLong,
+    Converted, Fragment, MAX_EDITOR_BYTES, MAX_EDITOR_TAGS, MAX_KEPT_BYTES, MAX_PICTURE_WIDTH,
+    TextTooLong,
 };
 pub use link::link_target;
 pub use mail_link::{MAX_MAIL_LINK_BYTES, MAX_MAIL_LINK_RECIPIENTS, MailLink, MailLinkError};

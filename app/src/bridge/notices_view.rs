@@ -16,7 +16,7 @@ use super::when::Calendar;
 
 /// Has the desktop open mail links in my-mail; for a terminal.
 pub(crate) const LINK_COMMAND: &str =
-    "xdg-settings set default-url-scheme-handler mailto io.github.dogusp.MyMail.desktop";
+    "xdg-settings set default-url-scheme-handler mailto io.github.dogusp.my-mail.desktop";
 
 /// What the object does after a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub(crate) struct Face {
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // each is asked on its own
 pub(crate) struct NoticesView {
     data: MailData,
     /// Whose automatic replies go out now.
@@ -437,7 +438,10 @@ mod tests {
             only_writing: true,
             ..Started::default()
         };
-        assert!(told(&mut view, AppEvent::Started(started)).is_empty());
+        assert_eq!(
+            told(&mut view, AppEvent::Started(started)),
+            [] as [Effect; 0]
+        );
         assert!(!view.face(&calendar(NOW)).main_window);
         let link = Box::new(MailLink::parse("mailto:sam@example.org").expect("a link"));
         let write = AppEvent::Write {
@@ -478,7 +482,10 @@ mod tests {
             ),
         ] {
             let to = link(text).to;
-            assert!(told(&mut view, AppEvent::LinkWaits { to }).is_empty());
+            assert_eq!(
+                told(&mut view, AppEvent::LinkWaits { to }),
+                [] as [Effect; 0]
+            );
             assert_eq!(view.face(&calendar(NOW)).waiting_text, words);
         }
         let write = AppEvent::Write {
@@ -496,12 +503,12 @@ mod tests {
     #[test]
     fn the_question_about_links_is_answered_once() {
         let (mut view, ..) = view();
-        assert!(view.answer_links().is_empty());
+        assert_eq!(view.answer_links(), [] as [Effect; 0]);
         told(&mut view, AppEvent::AskAboutMailLinks);
         assert!(view.face(&calendar(NOW)).ask_mail_links);
         assert_eq!(view.answer_links(), [app(AppCommand::MailLinksAnswered)]);
         assert!(!view.face(&calendar(NOW)).ask_mail_links);
-        assert!(view.answer_links().is_empty());
+        assert_eq!(view.answer_links(), [] as [Effect; 0]);
         let failed = told(&mut view, AppEvent::TryMailLinkFailed);
         assert_eq!(
             failed,
@@ -524,7 +531,7 @@ mod tests {
         );
         let (mut view, ..) = view();
         assert!(view.key_used(CommandId::Archive).is_none(), "not taught");
-        assert!(view.got_it().is_empty());
+        assert_eq!(view.got_it(), [] as [Effect; 0]);
         let teach = || {
             AppEvent::Started(Started {
                 teach_keys: true,

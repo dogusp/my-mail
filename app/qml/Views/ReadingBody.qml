@@ -22,6 +22,8 @@ Item {
     property var search: null
     // Draws an HTML message (ARCHITECTURE §9.5).
     required property Component htmlView
+    // An HTML message has its view (ReadingHtml).
+    property bool live: true
 
     readonly property bool wantsPlaceholder: bodyState === "loading"
         || bodyState === "html" && ((shown.item as ReadingHtml)?.waiting ?? true)
@@ -98,6 +100,8 @@ Item {
             paper: body.paper
             zoom: body.reading.zoom
             htmlView: body.htmlView
+            live: body.live
+            search: body.search
             onLinkActivated: (url) => body.reading.openLink(body.row, url)
             onLinkPointed: (url) => body.reading.pointAtLink(url)
         }
@@ -186,8 +190,8 @@ Item {
                 iconSize: Theme.iconSm
                 text: "Details"
                 onClicked: body.detailsOpen = !body.detailsOpen
-                Accessible.checkable: true
-                Accessible.checked: body.detailsOpen
+                Accessible.expandable: true
+                Accessible.expanded: body.detailsOpen
             }
 
             CopyBox {

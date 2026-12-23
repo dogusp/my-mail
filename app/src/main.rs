@@ -21,10 +21,10 @@ fn use_generic_platform_theme() {
 }
 
 /// Gives the engine that shows HTML messages the environment it is safe in, whatever the user's says
-/// ([`my_mail::WEB_ENGINE_ENVIRONMENT`]). It reads it when it starts.
+/// ([`my_mail::web_engine_environment`]). It reads it when it starts.
 #[allow(unsafe_code)]
 fn lock_web_engine_environment() {
-    for (name, value) in my_mail::WEB_ENGINE_ENVIRONMENT {
+    for (name, value) in my_mail::web_engine_environment() {
         // SAFETY: as above.
         unsafe {
             match value {

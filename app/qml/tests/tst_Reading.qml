@@ -17,9 +17,13 @@ TestCase {
 
     // What the web view's stand-in begins with.
     property string engineState: "shown"
+    // How high each page is, by its name, and those whose views were closed.
+    property var pageHeights: ({})
+    property var closed: []
 
     function init() {
         engineState = "shown"
+        pageHeights = {}
     }
 
     readonly property list<string> laterCommands: ["reply", "reply-all", "forward", "archive", "delete", "move",
@@ -32,8 +36,21 @@ TestCase {
         Item {
             property string page
             property bool paper
+            property var search
             property real zoom
-            property real pageHeight: 120
+            property real pageHeight: testCase.pageHeights[page] ?? 120
+            property bool starved: page.startsWith("starved")
+            property bool inUse: false
+            property point place: Qt.point(0, 0)
+            property int fed: 0
+
+            function feed() {
+                ++fed
+            }
+            function close() {
+                testCase.closed.push(page)
+            }
+
             property string bodyState: testCase.engineState
             // One higher than `most` scrolls in here.
             property real most: 1000
@@ -245,7 +262,7 @@ TestCase {
         mouseClick(row)
         verify(shown(host, "senderDetails"))
         waitForRendering(host)
-        verify(row.Accessible.checked)
+        verify(row.Accessible.expandable && row.Accessible.expanded)
         const people = all(find(host, "senderDetails"), "detailsWho").map(label => label.text)
         compare(people, ["Aiko Kimura <aiko.kimura@example.com>", "You <you@example.com>",
                          "Sam Lee <sam.lee@example.org>", "Tuesday 15 December 2026, 08:05"])
@@ -888,6 +905,233 @@ TestCase {
         host.reading.insert(1, host.reading.message({ open: false, sender: "Newer" }))
         const newer = () => all(host, "readingMessage").find((message) => message.sender === "Newer")
         tryVerify(() => findChild(newer(), "foldedMessage")?.activeFocus ?? false)
+    }
+
+    // All shown: the lines stand under the date headings, and the arrows go through them.
+    function test_a_long_conversation_that_is_all_shown() {
+        const host = make("none")
+        const line = (sender, heading) => ({ open: false, sender: sender, heading: heading })
+        host.reading.show("Re: Long", [{}, line("Mon", ""), line("Older", "Earlier this month"), line("Old", ""),
+                                       { sender: "Oldest", heading: "November" }])
+        waitForRendering(host)
+        const messages = all(host, "readingMessage")
+        const heading = (at) => find(messages[at], "messageHeading")
+        verify(!heading(1).visible)
+        verify(heading(2).visible)
+        compare(heading(2).text, "Earlier this month")
+        compare(heading(2).Accessible.role, Accessible.Heading)
+        compare(messages[2].height - messages[1].height, heading(2).height + messages[2].gap)
+        const folded = (at) => findChild(messages[at], "foldedMessage")
+        verify(heading(2).mapToItem(host, 0, heading(2).height).y < folded(2).mapToItem(host, 0, 0).y)
+        compare(find(messages[4], "messageCard").y, heading(4).height + messages[4].gap)
+
+        folded(1).forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        verify(folded(2).activeFocus)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        verify(find(messages[4], "senderRow").activeFocus)
+        // In an open message they scroll.
+        keyClick(Qt.Key_Up)
+        verify(find(messages[4], "senderRow").activeFocus)
+        folded(3).forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Up)
+        verify(folded(2).activeFocus)
+        keyClick(Qt.Key_Right)
+        compare(host.reading.calls, ["setOpen 2 true"])
+        verify(find(messages[2], "senderRow").activeFocus)
+        keyClick(Qt.Key_Left)
+        verify(folded(2).activeFocus)
+    }
+
+    function test_a_long_conversation_is_turned_round() {
+        const host = make("none")
+        host.reading.show("Re: Long", [{}, { open: false }])
+        const order = find(host, "conversationOrder")
+        verify(!order.visible)
+        host.reading.orderText = "Oldest first"
+        verify(order.visible)
+        compare(order.text, "Oldest first")
+        order.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(host.reading.calls, ["turnRound"])
+        host.reading.orderText = "Newest first"
+        compare(order.text, "Newest first")
+        verify(order.activeFocus)
+    }
+
+    // --- The views of HTML messages: only near the screen (ARCHITECTURE §9.5) ---
+
+    function pages(count, change) {
+        const host = make("none")
+        closed = []
+        const many = []
+        for (let at = 0; at < count; ++at)
+            many.push(Object.assign({ sender: "Sender " + at, bodyState: "html", bodyText: "", page: "page-" + at },
+                                    change?.(at)))
+        host.reading.show("Re: Many", many)
+        waitForRendering(host)
+        return host
+    }
+
+    function live(host) {
+        return all(host, "readingMessage").filter((message) => findChild(message, "htmlStandIn"))
+            .map((message) => message.index)
+    }
+
+    // Every message on screen has its view.
+    function verifySeen(host) {
+        const scroller = find(host, "readingScroller")
+        const views = live(host)
+        for (const message of all(host, "readingMessage")) {
+            const top = message.mapToItem(scroller, 0, 0).y
+            if (top + message.height > 0 && top < scroller.height)
+                verify(views.includes(message.index), "row " + message.index + " of " + views)
+        }
+    }
+
+    function test_only_the_pages_near_the_screen_have_a_view() {
+        const host = pages(100)
+        const scroller = find(host, "readingScroller")
+        tryVerify(() => live(host).length > 4)
+        for (const place of [0, 0.02, 0.05, 0.4, 0.41, 0.9, 1, 0.5, 0]) {
+            scroller.contentY = place * scroller.end
+            waitForRendering(host)
+            verifySeen(host)
+            verify(live(host).length <= 9, live(host).length + " views at " + place)
+        }
+        // With the wheel too, both ways.
+        for (const turn of [-120, 120]) {
+            for (let at = 0; at < 60; ++at) {
+                mouseWheel(scroller, 200, 200, 0, turn)
+                wait(1)
+                verifySeen(host)
+            }
+        }
+        // What is gone was closed first, so its room is free for the next.
+        verify(closed.includes("page-40"))
+    }
+
+    function test_a_page_without_its_view_keeps_its_place() {
+        pageHeights = { "page-0": 700, "page-1": 500, "page-2": 90 }
+        const host = pages(40)
+        const scroller = find(host, "readingScroller")
+        const messages = all(host, "readingMessage")
+        waitForRendering(host)
+        const before = messages.slice(0, 3).map((message) => message.height)
+        const first = find(messages[0], "htmlStandIn")
+        first.place = Qt.point(0, 33)
+        scroller.contentY = 4000
+        waitForRendering(host)
+        verify(!live(host).includes(0) && !live(host).includes(1))
+        compare(messages.slice(0, 3).map((message) => message.height), before)
+        scroller.contentY = 0
+        waitForRendering(host)
+        compare(messages.slice(0, 3).map((message) => message.height), before)
+        const again = find(messages[0], "htmlStandIn")
+        compare(again.place, Qt.point(0, 33))
+        compare(again.page, "page-0")
+        compare(again.zoom, host.reading.zoom)
+
+        // One that is not drawn yet is as high as it was, with bars where it will be.
+        scroller.contentY = 4000
+        waitForRendering(host)
+        engineState = "loading"
+        pageHeights = { "page-0": 0, "page-1": 0, "page-2": 0 }
+        scroller.contentY = 0
+        waitForRendering(host)
+        compare(messages.slice(0, 3).map((message) => message.height), before)
+        verify(find(messages[0], "bodyCover").visible)
+    }
+
+    // A page above what is read that turns out higher than its place moves nothing on screen.
+    function test_a_page_drawn_above_what_is_read_does_not_move_it() {
+        engineState = "loading"
+        const none = {}
+        for (let at = 0; at < 40; ++at)
+            none["page-" + at] = 0
+        pageHeights = none
+        const host = pages(40)
+        const scroller = find(host, "readingScroller")
+        const messages = all(host, "readingMessage")
+        scroller.contentY = messages[20].y + 60
+        waitForRendering(host)
+        // The one across the edge is not drawn: the next is what is held.
+        const at = messages[21].mapToItem(scroller, 0, 0).y
+        const higher = Object.assign({}, none)
+        for (const row of [17, 18, 19, 20])
+            higher["page-" + row] = 900
+        const end = scroller.end
+        // As the engine does it: how high it is comes first, then it is drawn.
+        pageHeights = higher
+        tryVerify(() => scroller.end > end + 3000)
+        engineState = "shown"
+        waitForRendering(host)
+        fuzzyCompare(messages[21].mapToItem(scroller, 0, 0).y, at, 1)
+    }
+
+    // End stays at the end while the pages there are drawn, and lets go when it is scrolled away.
+    function test_the_end_stays_the_end() {
+        const host = pages(40)
+        const scroller = find(host, "readingScroller")
+        host.pane.focusReading(Qt.TabFocusReason)
+        keyClick(Qt.Key_End)
+        waitForRendering(host)
+        const higher = {}
+        for (let at = 30; at < 40; ++at)
+            higher["page-" + at] = 600
+        const end = scroller.end
+        pageHeights = higher
+        tryVerify(() => scroller.end > end + 1500)
+        waitForRendering(host)
+        fuzzyCompare(scroller.contentY, scroller.end, 1)
+        keyClick(Qt.Key_PageUp)
+        const at = scroller.contentY
+        pageHeights = Object.assign({}, higher, { "page-39": 900 })
+        waitForRendering(host)
+        fuzzyCompare(scroller.contentY, at, 1)
+        verify(scroller.contentY < scroller.end - 100)
+    }
+
+    function test_a_page_in_use_keeps_its_view() {
+        const host = pages(60)
+        const scroller = find(host, "readingScroller")
+        const messages = all(host, "readingMessage")
+        const page = find(messages[1], "htmlStandIn")
+        page.inUse = true
+        scroller.contentY = scroller.end
+        waitForRendering(host)
+        verify(live(host).includes(1))
+        verify(!live(host).includes(0))
+        page.inUse = false
+        scroller.contentY = 0.9 * scroller.end
+        waitForRendering(host)
+        verify(!live(host).includes(1))
+    }
+
+    function test_what_is_on_screen_gets_the_room_for_pictures_first() {
+        const host = pages(40, (at) => at === 12 ? { page: "starved" } : {})
+        const scroller = find(host, "readingScroller")
+        const messages = all(host, "readingMessage")
+        scroller.contentY = messages[12].y
+        waitForRendering(host)
+        const view = find(messages[12], "htmlStandIn")
+        // Those that are not on screen make way, and it is asked for once.
+        tryCompare(view, "fed", 1)
+        verifySeen(host)
+        verify(live(host).length <= 5, live(host).length + " views")
+        view.starved = false
+        tryVerify(() => live(host).length > 5)
+        compare(view.fed, 1)
+    }
+
+    function test_a_folded_page_has_no_view() {
+        const host = pages(3)
+        tryVerify(() => live(host).length === 3)
+        host.reading.setProperty(1, "open", false)
+        tryVerify(() => live(host).join() === "0,2")
+        host.reading.setProperty(1, "open", true)
+        tryVerify(() => live(host).length === 3)
     }
 
     // A message that comes above what is being read does not move it.

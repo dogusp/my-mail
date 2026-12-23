@@ -148,3 +148,6 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Removing an account with changes that have not reached the server asks first** (approved by the owner
   without a drawing, 2026-12-22), in the approved confirmation dialog, as with unsent mail: it says how many
   changes would be lost, with "Remove anyway" and "Cancel". With nothing waiting it asks nothing, as before.
+- **A message that draws its own boxes is shown on the white paper too** (approved by the owner without a
+  drawing, 2026-12-23), as messages with their own colours are: drawn on our own ground, a message could
+  imitate one of our bars. Plain messages stay on the theme's ground.

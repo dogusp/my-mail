@@ -451,21 +451,28 @@ async fn send_again_counts_while_the_text_is_still_on_its_way() {
     let mut bench = Bench::new().await;
     let compose = bench.written("first").await;
     bench.saved(compose).await;
-    bench.graph.fail("PATCH", Fault::Silent);
+    bench.attach(compose, "a.txt", b"aaa");
+    bench
+        .state(compose, |state| {
+            matches!(state.save, SaveState::Saved { uploading: 0, .. }) && state.files.len() == 1
+        })
+        .await;
     bench
         .graph
-        .fail("/attachments", Fault::Refused(400, "ErrorInvalidRequest"));
-    // Both are stored before the connection is back, so that they go side by side.
+        .fail("PATCH", Fault::Refused(400, "ErrorInvalidRequest"));
+    // Stored before the connection is back, so that the text goes for the message in the outbox.
     bench.network.send_replace(Connectivity::Offline);
     bench.write(compose, "second");
-    bench.attach(compose, "a.txt", b"aaa");
     let draft = bench.sends(compose).await;
     bench.outbox(|state| *state == OutboxState::Offline).await;
     bench.network.send_replace(Connectivity::Online);
     bench
         .outbox(|state| matches!(state, OutboxState::Failed { .. }))
         .await;
+    bench.graph.fail("PATCH", Fault::Silent);
+    bench.send(WritingCommand::SendAgain { draft });
     bench.graph.struck("PATCH").await;
+    // Pressed once more, it changes nothing.
     bench.send(WritingCommand::SendAgain { draft });
     bench
         .outbox(|state| !matches!(state, OutboxState::Failed { .. }))

@@ -75,6 +75,8 @@ proptest.workspace = true
 rusqlite.workspace = true
 # The tests' browser: it follows Microsoft's redirect to the loopback listener.
 reqwest = { workspace = true, features = ["rustls"] }
+# The tests kill their own process.
+rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
 # The fake identity platform.

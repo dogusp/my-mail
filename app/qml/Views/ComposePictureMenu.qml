@@ -31,6 +31,7 @@ Item {
         id: choicesMenu
 
         objectName: "pictureMenuItems"
+        name: "Picture"
 
         MenuItem {
             text: "Fit to the text"
@@ -94,7 +95,7 @@ Item {
         width: Theme.linkPanelWidth
         padding: Theme.space14
         initialFocusItem: words.input
-        title: "Describe the picture"
+        name: "Describe the picture"
 
         contentItem: Column {
             spacing: Theme.space12

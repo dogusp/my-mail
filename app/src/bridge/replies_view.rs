@@ -495,10 +495,10 @@ impl RepliesView {
         face.until_day = day(form.until).unwrap_or_default();
         face.from_time = calendar.hour(form.from.hour, form.from.minute);
         face.until_time = calendar.hour(form.until.hour, form.until.minute);
-        face.zone_text = form
-            .clock()
-            .map(|(city, offset)| words::clock(&city, offset))
-            .unwrap_or_else(|| form.zone.clone());
+        face.zone_text = form.clock().map_or_else(
+            || form.zone.clone(),
+            |(city, offset)| words::clock(&city, offset),
+        );
         if !page.one_text {
             face.text_names = vec!["Your organisation", "Everyone else"];
         }

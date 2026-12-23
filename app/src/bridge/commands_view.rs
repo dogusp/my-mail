@@ -2,7 +2,9 @@
 //! names and their keys are the core's one list (`my_mail_core::commands`, DESIGN §4.1); this says
 //! where in the interface each does its work. Plain Rust, tested without Qt.
 
-use my_mail_core::commands::{COMMANDS, Command, CommandId, On, availability, command, flags};
+use my_mail_core::commands::{
+    COMMANDS, Command, CommandId, availability, flags, in_message_window,
+};
 use my_mail_core::writing::AnswerKind;
 use my_mail_core::{
     AccountId, ActionCommand, Classification, FlagChange, FolderId, InvitationAnswer, ListScope,
@@ -36,6 +38,10 @@ pub(crate) enum Does {
     Core(ActionCommand),
     /// Gives this message a window of its own.
     OpenWindow(MessageId),
+    /// Shows this message as it is on the wire.
+    ViewSource(MessageId),
+    /// Saves this message, whose subject is this, as a file.
+    SaveAs(MessageId, String),
     /// What the toast offers to take back.
     UndoToast,
     /// Adds a folder to the favourites, or takes it out.
@@ -112,17 +118,6 @@ pub(crate) fn ready(id: CommandId, acting: &Acting) -> bool {
     }
 }
 
-/// What the window of a single message has: what is done with a message, and how large it is drawn. The
-/// rest is about the main window.
-fn in_message_window(id: CommandId) -> bool {
-    use CommandId as C;
-    match id {
-        C::OpenWindow => false,
-        C::Undo | C::NewMail | C::ZoomIn | C::ZoomOut | C::ZoomReset => true,
-        id => command(id).on == On::Messages,
-    }
-}
-
 /// What `id` does now; `None` when it cannot. `folder` is the folder it is about, where that is not
 /// the open one.
 pub(crate) fn does(id: CommandId, folder: Option<FolderId>, acting: &Acting) -> Option<Does> {
@@ -152,6 +147,12 @@ pub(crate) fn does(id: CommandId, folder: Option<FolderId>, acting: &Acting) -> 
         C::Delete => Does::Act(MailAction::Delete),
         C::DeleteForever => Does::Act(MailAction::DeleteForever),
         C::OpenWindow => Does::OpenWindow(acting.to_answer()?),
+        C::ViewSource => Does::ViewSource(acting.to_answer()?),
+        C::SaveAs => {
+            let subject = &acting.facts().subject;
+            let subject = subject.as_ref().map_or("", |subject| subject.as_str());
+            Does::SaveAs(acting.to_answer()?, subject.to_owned())
+        }
         C::MoveToInbox => {
             let inbox = acting.data.inbox(acting.facts().account?)?;
             Does::Act(MailAction::MoveTo(inbox.id))
@@ -232,7 +233,7 @@ mod tests {
             assert!(ids.contains(&id), "{id}");
         }
         assert!(ids.contains(&"new-mail") && ids.contains(&"reply"));
-        assert!(offered().all(|command| command.id != CommandId::ViewSource));
+        assert!(offered().any(|command| command.id == CommandId::ViewSource));
         // A key belongs to one command.
         let mut keys: Vec<&str> = rows().map(|(_, keys)| keys).collect();
         let all = keys.len();
@@ -291,6 +292,33 @@ mod tests {
     }
 
     #[test]
+    fn what_is_read_is_saved_and_its_source_shown() {
+        let (mut acting, work, _) = acting();
+        assert_eq!(does(CommandId::ViewSource, None, &acting), None);
+        choose(&mut acting, work.id, 1, 1);
+        let read = MessageId::from_raw(7).unwrap();
+        acting.reading = Some(ReadingTarget::Message(read));
+        let mut choice = acting.choice().clone();
+        choice.selection = Some(my_mail_core::Selection::Messages(vec![read]));
+        choice.known.subject = Some(my_mail_core::Subject::new("Plans"));
+        acting.choose(choice);
+        for in_window in [false, true] {
+            acting.in_window = in_window;
+            assert_eq!(
+                does(CommandId::ViewSource, None, &acting),
+                Some(Does::ViewSource(read))
+            );
+            assert_eq!(
+                does(CommandId::SaveAs, None, &acting),
+                Some(Does::SaveAs(read, "Plans".to_owned()))
+            );
+        }
+        acting.in_window = false;
+        choose(&mut acting, work.id, 1, 2);
+        assert_eq!(does(CommandId::SaveAs, None, &acting), None, "one only");
+    }
+
+    #[test]
     fn what_is_read_is_answered_and_new_mail_is_from_the_account_looked_at() {
         let (mut acting, work, home) = acting();
         assert_eq!(
@@ -344,16 +372,19 @@ mod tests {
             CommandId::Delete,
             CommandId::NewMail,
             CommandId::ZoomIn,
+            CommandId::CommandPalette,
+            CommandId::Shortcuts,
         ] {
             assert!(ready(id, &acting), "{id:?}");
         }
         for id in [
             CommandId::OpenWindow,
-            CommandId::CommandPalette,
             CommandId::NextMessage,
             CommandId::NextTab,
             CommandId::Search,
             CommandId::NewFolder,
+            CommandId::GoToFolder,
+            CommandId::OpenSettings,
         ] {
             assert!(!ready(id, &acting), "{id:?} is the main window's");
         }

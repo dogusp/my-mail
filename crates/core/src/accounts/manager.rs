@@ -34,7 +34,7 @@ use my_mail_auth::{
     SignInStopper, SignedIn, Tenant,
 };
 use my_mail_model::{Account, AccountId, ClientId, DisplayName, NewAccount};
-use my_mail_store::StoreError;
+use my_mail_store::{NotOnServer, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -80,6 +80,11 @@ pub(crate) enum Input {
         generation: u64,
         claims: Claims,
         outcome: Outcome,
+    },
+    /// The answer to [`Command::DescribeRemoval`] was looked up, with the mails that are open.
+    NotOnServer {
+        account: AccountId,
+        result: Result<NotOnServer, StoreError>,
     },
     /// Finishing the removal of an account ended.
     Committed {
@@ -461,6 +466,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 claims,
                 outcome,
             } => self.saved(generation, claims, outcome).await,
+            Input::NotOnServer { account, result } => self.removal_facts(account, result).await,
             Input::Committed { account, result } => self.committed(account, result).await,
             Input::Shutdown(reply) => {
                 self.shutdown().await;
@@ -1005,17 +1011,26 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         }
     }
 
-    /// What would be lost with an account. Every question is answered, so the interface never waits.
+    /// What would be lost with an account, when nobody holds mails that are open.
     async fn describe_removal(&mut self, id: AccountId) {
+        let result = self.records.not_on_server(id).await;
+        self.removal_facts(id, result).await;
+    }
+
+    /// Every question is answered, so the interface never waits.
+    async fn removal_facts(&mut self, id: AccountId, result: Result<NotOnServer, StoreError>) {
         let Some(account) = self.visible(id).map(|account| self.summary(account)) else {
             self.events.emit(Event::Accounts(self.summaries()));
             return;
         };
-        match self.records.not_on_server(id).await {
+        match result {
             Ok(there) => self.events.emit(Event::Removal(RemovalFacts {
                 account,
-                changes: there.changes,
+                changes: there
+                    .changes
+                    .saturating_add(u32::try_from(there.drafts.len()).unwrap_or(u32::MAX)),
                 unsent: there.unsent,
+                snoozed: there.snoozed,
             })),
             Err(error) => self.problem(AccountAction::Remove, id, &error).await,
         }

@@ -7,9 +7,9 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use my_mail_model::{
-    AccountId, ClaimedAddress, Classification, ConversationSummary, DisplayName, EmailAddress,
-    FlagStatus, FolderId, FolderRole, Grouping, Importance, ListFilter, ListScope, ListView,
-    Mailbox, MessageId, RemoteMessage, SortBy, Subject,
+    AccountId, ClaimedAddress, Classification, ConversationSummary, Day, DisplayName, EmailAddress,
+    FlagDates, FlagStatus, FolderId, FolderRole, Grouping, Importance, ListFilter, ListScope,
+    ListView, Mailbox, MessageId, RemoteMessage, SortBy, Subject,
 };
 use proptest::prelude::*;
 use rusqlite::Connection;
@@ -56,6 +56,7 @@ struct Spec {
     subject: usize,
     read: bool,
     flag: u8,
+    due: Option<i32>,
     importance: u8,
     has_attachments: bool,
     other: bool,
@@ -79,11 +80,12 @@ fn spec() -> impl Strategy<Value = Spec> {
         any::<bool>(),
         any::<bool>(),
         proptest::option::weighted(0.8, 0_u64..4),
+        proptest::option::weighted(0.6, 0_i32..4),
     );
     (who, what).prop_map(
         |(
             (folder, received_at, conversation, from, to, cc),
-            (subject, read, flag, importance, has_attachments, other, size),
+            (subject, read, flag, importance, has_attachments, other, size, due),
         )| Spec {
             folder,
             received_at,
@@ -94,6 +96,7 @@ fn spec() -> impl Strategy<Value = Spec> {
             subject,
             read,
             flag,
+            due,
             importance,
             has_attachments,
             other,
@@ -124,6 +127,10 @@ fn remote(number: usize, spec: &Spec) -> RemoteMessage {
         FlagStatus::Flagged,
         FlagStatus::Complete,
     ][usize::from(spec.flag)];
+    message.flag_dates = spec.due.map(|days| {
+        let due = Day::EPOCH.plus(days);
+        FlagDates { start: due, due }
+    });
     message.importance =
         [Importance::Low, Importance::Normal, Importance::High][usize::from(spec.importance)];
     message.has_attachments = spec.has_attachments;
@@ -306,7 +313,19 @@ fn expected<'w>(world: &'w World, view: &ListView) -> Vec<&'w Held> {
     } else {
         chosen
     };
-    rows.sort_by(|left, right| natural(left, right, view.sort));
+    let due = |held: &Held| {
+        held.message
+            .flag_dates
+            .map_or(i32::MAX, |dates| dates.due.epoch_days())
+    };
+    rows.sort_by(|left, right| {
+        let first = if view.scope == ListScope::Flagged && view.sort == SortBy::Date {
+            due(left).cmp(&due(right))
+        } else {
+            Ordering::Equal
+        };
+        first.then(natural(left, right, view.sort))
+    });
     if view.reversed {
         rows.reverse();
     }

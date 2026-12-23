@@ -16,6 +16,7 @@
 #include <QtCore/QMultiMap>
 #include <QtCore/QPointer>
 #include <QtCore/QUrl>
+#include <QtGui/QAccessible>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QImage>
 #include <QtGui/QKeyEvent>
@@ -169,6 +170,10 @@ public:
         if (!item || climbing)
             return false;
         if (item->parentItem() == view) {
+            if (event->type() == QEvent::HoverEnter) {
+                enter(item, static_cast<const QHoverEvent*>(event));
+                return false;
+            }
             if (event->type() == QEvent::Wheel) {
                 if (takesWheel(static_cast<const QWheelEvent*>(event)))
                     return false;
@@ -227,6 +232,17 @@ private:
         default:
             return false;
         }
+    }
+
+    // The engine only listens to moves, and the first event of a pointer that comes is none: straight
+    // from the scroll bar onto a link, it would not see it until the next one.
+    void enter(QQuickItem* item, const QHoverEvent* entered)
+    {
+        QHoverEvent move(QEvent::HoverMove, entered->scenePosition(), entered->globalPosition(),
+                         entered->oldPosF(), entered->modifiers(), entered->pointingDevice());
+        climbing = true;
+        QCoreApplication::sendEvent(item, &move);
+        climbing = false;
     }
 
     // Whether the page scrolls with this event. A gesture on a touchpad stays with whom it moved
@@ -371,6 +387,10 @@ QObject* mailEngineProfile()
         delete made;
         return nullptr;
     }
+    // The engine began with the profile. A screen reader that runs already is news to it, but it only builds
+    // what one reads when it is told of a change (ARCHITECTURE §7.2): it is told now.
+    if (QAccessible::isActive())
+        QAccessible::setActive(true);
     made->setHttpCacheType(QQuickWebEngineProfile::NoCache);
     made->setPersistentCookiesPolicy(QQuickWebEngineProfile::NoPersistentCookies);
     made->setPersistentPermissionsPolicy(

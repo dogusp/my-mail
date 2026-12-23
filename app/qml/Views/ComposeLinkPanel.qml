@@ -2,7 +2,8 @@ import QtQuick
 import MyMail
 
 // A new link, or the one the cursor is in (DESIGN §3.2): its words and its address. The selected words
-// and a web address on the clipboard are filled in. Enter puts it in, Esc changes nothing.
+// and a web address on the clipboard are filled in. Enter puts it in, Esc changes nothing. A link that is
+// left without an address is none any more: that is how the keyboard removes one.
 PickerPopup {
     id: panel
 
@@ -11,6 +12,7 @@ PickerPopup {
     property int end: 0
     property bool changing: false
     property bool refused: false
+    readonly property bool removing: changing && address.text.trim().length === 0
 
     // Under `button` for a new link, at the text for one that is there.
     function openFor(target: RichTextArea, button: Item) {
@@ -38,9 +40,17 @@ PickerPopup {
     }
 
     function insert() {
+        if (removing) {
+            Editor.removeLink(area.textDocument, start)
+            area.refresh()
+            close()
+            return
+        }
         if (!Editor.setLink(area.textDocument, start, end, words.text, address.text)) {
             refused = true
             address.input.forceActiveFocus(Qt.TabFocusReason)
+            // The keyboard was there already, so nothing else says it.
+            address.input.Accessible.announce(address.problem, Accessible.Assertive)
             return
         }
         area.refresh()
@@ -50,7 +60,7 @@ PickerPopup {
     width: Theme.linkPanelWidth
     padding: Theme.space14
     initialFocusItem: words.text.length > 0 ? address.input : words.input
-    title: changing ? "Edit the link" : "Insert a link"
+    name: changing ? "Edit the link" : "Insert a link"
 
     contentItem: Column {
         spacing: Theme.space12
@@ -89,7 +99,7 @@ PickerPopup {
                 objectName: "linkInsert"
                 size: Button.Small
                 variant: Button.Primary
-                text: panel.changing ? "Change link" : "Insert link"
+                text: panel.removing ? "Remove link" : panel.changing ? "Change link" : "Insert link"
                 onClicked: panel.insert()
             }
         }

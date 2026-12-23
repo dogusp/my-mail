@@ -3,8 +3,8 @@
 //! tested without Qt.
 
 use my_mail_core::commands::{
-    AccountRow, CommandId, MenuLine, PaneLine, PaneRow, Situation, command, label, message_menu,
-    more_menu, pane_menu, several_actions,
+    AccountRow, CommandId, FavouriteRow, MenuLine, PaneLine, PaneRow, Situation, command, label,
+    message_menu, more_menu, pane_menu, several_actions,
 };
 use my_mail_core::{
     AccountId, ActionCommand, CategoryName, FolderId, FolderProblem, FolderRole, Question,
@@ -379,8 +379,12 @@ pub(crate) fn folder_entries(row: i32, acting: &Acting) -> Vec<Entry> {
         }
         Key::Flagged | Key::Drafts => menu(&PaneRow::Gathered),
         Key::Favourite(folder) => {
-            let unread = acting.folder_facts(folder);
-            menu(&PaneRow::Favourite(unread.map_or(0, |one| one.unread)))
+            let shown = acting.shown_favourites();
+            menu(&PaneRow::Favourite(FavouriteRow {
+                unread: acting.folder_facts(folder).map_or(0, |one| one.unread),
+                first: shown.first().is_none_or(|one| *one == folder),
+                last: shown.last().is_none_or(|one| *one == folder),
+            }))
         }
         Key::Folder(folder) => menu(&PaneRow::Folder(&acting.situation_of(folder))),
         Key::Account(account) => {
@@ -388,6 +392,7 @@ pub(crate) fn folder_entries(row: i32, acting: &Acting) -> Vec<Entry> {
             menu(&PaneRow::Account(AccountRow {
                 expanded: at.expanded,
                 has_folders: acting.data.tree(account).is_some(),
+                unread: acting.data.has_unread(account),
                 needs_sign_in: at.needs_sign_in,
                 first: accounts.first().is_none_or(|one| one.id == account),
                 last: accounts.last().is_none_or(|one| one.id == account),
@@ -443,6 +448,7 @@ pub(crate) fn drop_text(row: i32, acting: &Acting) -> (String, String) {
 mod tests {
     use my_mail_core::{Day, FlagDates, ListScope, QuestionId, Timestamp};
 
+    use super::super::acting::PaneRow as PaneRowOf;
     use super::super::acting::tests::{acting, choose};
     use super::super::mail_data::tests::folder_id;
     use super::super::when::tests::{NOW, calendar};
@@ -549,15 +555,19 @@ mod tests {
             [
                 "open",
                 "mark-all-read",
+                "move-up",
+                "move-down",
                 "show-in-account",
                 "remove-favourite"
             ]
         );
         assert!(!of(1)[1].available, "nothing is unread there");
+        assert!(!of(1)[2].available && !of(1)[3].available, "it is alone");
         assert_eq!(
             commands(&of(2)),
             [
                 "expand",
+                "mark-all-read",
                 "new-folder",
                 "automatic-replies",
                 "sign-in-again",
@@ -567,10 +577,38 @@ mod tests {
             ]
         );
         let rests: Vec<bool> = of(2).iter().map(|entry| entry.available).collect();
-        assert_eq!(rests, [true, true, true, false, false, true, true]);
+        assert_eq!(rests, [true, true, true, true, false, false, true, true]);
         assert_eq!(commands(&of(3))[0], "open");
         assert!(!commands(&of(3)).contains(&"rename-folder"), "the Inbox");
         assert!(commands(&of(6)).contains(&"rename-folder"));
+    }
+
+    #[test]
+    fn favourites_move_among_themselves() {
+        let (mut acting, work, _) = acting();
+        let row = |folder| PaneRowOf {
+            key: Key::Favourite(folder_id(folder)),
+            account: Some(work.id),
+            expanded: false,
+            needs_sign_in: false,
+        };
+        acting.pane = [8, 3, 6].map(row).to_vec();
+        let can = |at| {
+            let entries = folder_entries(at, &acting);
+            let of = |id| entries.iter().any(|one| one.command == id && one.available);
+            (of("move-up"), of("move-down"))
+        };
+        assert_eq!(
+            [can(0), can(1), can(2)],
+            [(false, true), (true, true), (true, false)]
+        );
+        let beside = |folder, step| acting.favourite_beside(folder_id(folder), step);
+        assert_eq!(beside(3, -1), Some(folder_id(8)));
+        assert_eq!(beside(3, 1), Some(folder_id(6)));
+        assert_eq!(
+            (beside(8, -1), beside(6, 1), beside(1, 1)),
+            (None, None, None)
+        );
     }
 
     #[test]

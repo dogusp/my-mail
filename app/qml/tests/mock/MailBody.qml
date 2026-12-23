@@ -8,10 +8,13 @@ QtObject {
     readonly property string address: ""
     readonly property string reason: ""
     readonly property bool canRetry: false
+    readonly property bool starved: false
 
     function show(page: string, background: color, text: color, link: color, dark: bool) {
     }
     function retry() {
+    }
+    function feed() {
     }
     function startEngine(): var {
         return null
@@ -32,7 +35,13 @@ QtObject {
     }
     function crashed() {
     }
-    function link(url: string): string {
+    function link(link: url): string {
+        return ""
+    }
+    function readTextScript(): string {
+        return ""
+    }
+    function showMarksScript(marks: string, band: color, text: color): string {
         return ""
     }
     function scroll(view: var, x: real, y: real) {

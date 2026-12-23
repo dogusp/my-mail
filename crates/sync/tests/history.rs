@@ -71,6 +71,10 @@ enum Event {
     Slow(bool),
     /// Another device leaves a folder in a folder in Deleted Items; both are empty.
     Nest,
+    /// Another device leaves two messages in Deleted Items.
+    Pair,
+    /// What is in Deleted Items there is here too, or a second has passed.
+    Arrived,
     /// The user deletes such an inner folder for good, or is asked about it.
     DeleteInner,
     /// The next answer about such an outer folder takes [`SLOW`].
@@ -78,6 +82,9 @@ enum Event {
     /// my-mail is killed, and started again.
     Restart,
 }
+
+/// What is in a request that deletes a message or a folder for good, and in no other.
+const FOREVER: [&str; 2] = ["permanentDelete", "DELETE /mailFolders"];
 
 /// How long a slow answer takes.
 const SLOW: Duration = Duration::from_secs(1);
@@ -169,7 +176,7 @@ fn scene() -> impl Strategy<Value = Vec<Event>> {
     );
     // Only a folder in a folder has a way up to be asked for between two looks at it.
     let nested = (n(), any::<[bool; 2]>()).prop_map(|(f, [slow, rescued])| {
-        let mut scene = vec![Event::Nest, Event::Refresh, Event::Settle];
+        let mut scene = vec![Event::Nest, Event::Refresh, Event::Arrived];
         scene.push(Event::DeleteInner);
         if slow {
             scene.push(Event::SlowOuter);
@@ -180,10 +187,23 @@ fn scene() -> impl Strategy<Value = Vec<Event>> {
         scene.extend([Event::Confirm, Event::Settle]);
         scene
     });
+    // Only with several messages at once can one wait for the look at another.
+    let pair = (n(), n(), any::<[bool; 2]>()).prop_map(|(m, to, [slow, rescued])| {
+        let mut scene = vec![Event::Pair, Event::Refresh, Event::Arrived, Event::Empty(0)];
+        if slow {
+            scene.push(Event::Slow(true));
+        }
+        if rescued {
+            scene.push(Event::Rescue(m, to));
+        }
+        scene.extend([Event::Confirm, Event::Settle]);
+        scene
+    });
     prop_oneof![
         25 => event().prop_map(|event| vec![event]),
         2 => deletion,
         1 => nested,
+        1 => pair,
     ]
 }
 
@@ -334,6 +354,23 @@ impl User {
         };
         if let Some(acted) = answer.map(Result::ok).transpose() {
             self.heard(bench, acted);
+        }
+    }
+
+    async fn arrived(&mut self, bench: &Bench) {
+        for _ in 0..100 {
+            let (messages, folders) = (self.look(bench).await, bench.folders().await);
+            let all = {
+                let mailbox = bench.fake.mailbox();
+                let mut there = mailbox.messages.iter();
+                let mut own = mailbox.folders.keys();
+                there.all(|(id, one)| one.folder != "f-deleted" || messages.contains_key(id))
+                    && own.all(|id| !id.starts_with("inner") || folders.contains_key(id))
+            };
+            if all {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -528,6 +565,7 @@ async fn happen_here(bench: &mut Bench, user: &mut User, event: &Event) -> bool 
         Event::ActOnFolder(what, f, to) => user.act_on_folder(bench, what, f, to).await,
         Event::Empty(n) => user.empty(bench, n).await,
         Event::DeleteInner => user.delete_inner(bench).await,
+        Event::Arrived => user.arrived(bench).await,
         Event::SlowOuter => bench.fake.mailbox().slow(Look::Folder, "outer", 1, SLOW),
         Event::Confirm => user.confirm(bench).await,
         Event::TryAgain => user.try_again(bench).await,
@@ -556,16 +594,20 @@ async fn happen_here(bench: &mut Bench, user: &mut User, event: &Event) -> bool 
                 .await;
             bench.changed();
         }
-        Event::Refuse(times) => bench.fake.mailbox().write_fails(
-            "permanentDelete",
-            times.into(),
-            Trouble::Refused(403, "ErrorAccessDenied"),
-        ),
-        Event::Throttle(times) => bench.fake.mailbox().write_fails(
-            "permanentDelete",
-            times.into(),
-            Trouble::Refused(503, "ErrorServerBusy"),
-        ),
+        Event::Refuse(times) => {
+            for deletion in FOREVER {
+                let trouble = Trouble::Refused(403, "ErrorAccessDenied");
+                let mut mailbox = bench.fake.mailbox();
+                mailbox.write_fails(deletion, times.into(), trouble);
+            }
+        }
+        Event::Throttle(times) => {
+            for deletion in FOREVER {
+                let trouble = Trouble::Refused(503, "ErrorServerBusy");
+                let mut mailbox = bench.fake.mailbox();
+                mailbox.write_fails(deletion, times.into(), trouble);
+            }
+        }
         Event::Slow(message) => {
             let look = if message { Look::Message } else { Look::Folder };
             bench.fake.mailbox().slow(look, "", 1, SLOW);
@@ -606,6 +648,20 @@ fn rescue(mailbox: &mut common::fake::State, m: u8, f: u8) {
     if let (Some(id), Some(folder)) = (pick(&there, m), pick(&others, f)) {
         mailbox.move_message(id, folder);
     }
+}
+
+/// Two messages in Deleted Items.
+fn pair(mailbox: &mut common::fake::State, serial: u32) {
+    for one in ["a", "b"] {
+        mailbox.add_message(&format!("pair{serial}{one}"), "f-deleted", serial);
+    }
+}
+
+/// An empty folder in an empty folder in Deleted Items.
+fn nest(mailbox: &mut common::fake::State, serial: u32) {
+    let outer = format!("outer{serial}");
+    mailbox.add_folder(&outer, "f-deleted");
+    mailbox.add_folder(&format!("inner{serial}"), &outer);
 }
 
 fn rescue_folder(mailbox: &mut common::fake::State, f: u8) {
@@ -666,11 +722,8 @@ async fn happen(bench: &mut Bench, user: &mut User, event: Event, serial: &mut u
                 mailbox.delete(id);
             }
         }
-        Event::Nest => {
-            let outer = format!("outer{serial}");
-            mailbox.add_folder(&outer, "f-deleted");
-            mailbox.add_folder(&format!("inner{serial}"), &outer);
-        }
+        Event::Nest => nest(&mut mailbox, *serial),
+        Event::Pair => pair(&mut mailbox, *serial),
         Event::AddFolder(f) => {
             let parent = pick(&folders, f).unwrap();
             mailbox.add_folder(&format!("own{serial}"), parent);
@@ -710,6 +763,7 @@ async fn happen(bench: &mut Bench, user: &mut User, event: Event, serial: &mut u
         | Event::Throttle(_)
         | Event::Slow(_)
         | Event::DeleteInner
+        | Event::Arrived
         | Event::SlowOuter
         | Event::Restart
         | Event::Act(..)

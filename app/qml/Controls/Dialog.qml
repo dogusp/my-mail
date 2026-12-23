@@ -21,7 +21,7 @@ T.Dialog {
     // What gets the focus when it opens.
     property Item initialFocusItem: null
     // What had the focus when it opened, and gets it back on close.
-    property Item returnFocusTo: null
+    property alias returnFocusTo: focusKeeper.returnFocusTo
     // Whether the keyboard opened it (the focus it moves is then shown).
     property bool keyboardFocus: false
     // How it was last closed: from the keyboard (`Esc`) or with the pointer (Close).
@@ -38,10 +38,15 @@ T.Dialog {
         open()
     }
 
+    // Gives the focus back first (PopupFocus.leave()).
+    function close() {
+        keeper.close()
+    }
+
     parent: T.Overlay.overlay
-    modal: true
+    modal: !keeper.leaving
     focus: true
-    closePolicy: T.Popup.CloseOnEscape
+    closePolicy: keeper.leaving ? T.Popup.NoAutoClose : T.Popup.CloseOnEscape
     padding: 0
     spacing: 0
 
@@ -71,24 +76,13 @@ T.Dialog {
         if (initialFocusItem)
             initialFocusItem.forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }
-    onClosed: {
-        const reason = closedFromKeyboard && keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason
-        // What had the focus may be gone meanwhile (a page the window no longer shows): the
-        // window's content takes it then, so Tab starts from the window again.
-        if (returnFocusTo && !returnFocusTo.visible) {
-            // The content is a focus scope and would hand the focus back to the hidden item.
-            returnFocusTo.focus = false
-            const window = parent ? parent.Window.window : null
-            returnFocusTo = window ? window.contentItem : null
-        }
-        if (returnFocusTo) {
-            returnFocusTo.forceActiveFocus(reason)
-            // Qt may have given the focus back already, with its own reason.
-            const control = returnFocusTo as T.Control
-            if (control)
-                control.focusReason = reason
-        }
-        returnFocusTo = null
+    // Whether it has the keys of the window; not while it fades away.
+    readonly property bool engaged: keeper.engaged
+    readonly property PopupFocus keeper: PopupFocus {
+        id: focusKeeper
+
+        popup: control
+        reason: control.closedFromKeyboard && control.keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason
     }
 
     header: Rectangle {

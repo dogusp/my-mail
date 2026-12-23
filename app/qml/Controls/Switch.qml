@@ -74,11 +74,14 @@ T.AbstractButton {
     Keys.onReturnPressed: (event) => { control.toggleRequested(!control.on); event.accepted = true }
     Keys.onEnterPressed: (event) => { control.toggleRequested(!control.on); event.accepted = true }
 
+    readonly property SpokenCheck spokenCheck: SpokenCheck {
+        button: control
+        on: control.on
+    }
+
     Accessible.role: Accessible.Switch
     Accessible.name: text
     Accessible.description: note
-    Accessible.checkable: true
-    Accessible.checked: on
     Accessible.focusable: true
     Accessible.onPressAction: control.click()
     Accessible.onToggleAction: control.click()

@@ -48,6 +48,7 @@ use crate::client::{
     Call, GraphClient, IMMUTABLE_IDS, MAX_ERROR_BODY_BYTES, Repeat, read_body, transport_error,
     unexpected,
 };
+use crate::drafts::{SendState, in_doubt};
 use crate::error::{ErrorKind, GraphError, ServiceError};
 use crate::messages::MessageId;
 use crate::retry;
@@ -252,9 +253,13 @@ impl<T: AccessTokens> GraphClient<T> {
     /// does the upload: the session is deleted, and an attachment that was made in that moment is
     /// removed again. One that ended before the start sends nothing.
     ///
+    /// A file goes only to a draft: that it still is one is asked right before each request that makes the
+    /// attachment, and before an upload session is opened.
+    ///
     /// # Errors
     ///
-    /// Any [`GraphError`]: [`GraphError::Cancelled`]; [`GraphError::TooLarge`] when the mailbox
+    /// Any [`GraphError`]: [`GraphError::Cancelled`]; [`GraphError::NotADraft`] when the message was sent
+    /// or deleted meanwhile and the file is not attached; [`GraphError::TooLarge`] when the mailbox
     /// takes less; [`GraphError::AttachmentRead`] when the file cannot be read or is not
     /// [`NewAttachment::size`] bytes long; [`GraphError::OutcomeUnknown`] when nobody knows
     /// whether it is attached: ask [`GraphClient::attachments`], and say so when it is not
@@ -297,10 +302,14 @@ impl<T: AccessTokens> GraphClient<T> {
             loop {
                 if upload.session.is_none() {
                     // A session opened and not used expires by itself.
+                    let opening = async {
+                        self.still_a_draft(&upload.draft).await?;
+                        self.open_session(&upload.draft, &upload.file).await
+                    };
                     let opened = tokio::select! {
                         biased;
                         () = &mut cancel => return Err(GraphError::Cancelled),
-                        opened = self.open_session(&upload.draft, &upload.file) => opened,
+                        opened = opening => opened,
                     };
                     match opened {
                         Ok(session) => {
@@ -329,21 +338,26 @@ impl<T: AccessTokens> GraphClient<T> {
             "contentBytes": BASE64.encode(&content),
         });
         describe(&upload.file, &mut body);
+        self.still_a_draft(&upload.draft).await?;
+        // Once, and right after that look. Turned away, it is looked at again before the next attempt.
         let call = Call::post(
             self.me(["messages", upload.draft.as_str(), "attachments"]),
-            Repeat::Never,
+            Repeat::Checked,
         )
         .prefer(IMMUTABLE_IDS)
         .json(&body)
         .upload();
-        let attached = self.answer(&call, |attachment| {
-            attachment
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(AttachmentId::from_stored)
-                .map(|id| RangeAnswer::Attached(Some(id)))
-                .ok_or("the attachment in the answer has no usable id")
-        });
+        let attached = async {
+            let answer = self.answer(&call, |attachment| {
+                attachment
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(AttachmentId::from_stored)
+                    .map(|id| RangeAnswer::Attached(Some(id)))
+                    .ok_or("the attachment in the answer has no usable id")
+            });
+            answer.await.map_err(in_doubt)
+        };
         match self.make(upload, attached, &mut cancel).await? {
             RangeAnswer::Attached(id) => {
                 progress(size);
@@ -353,18 +367,21 @@ impl<T: AccessTokens> GraphClient<T> {
         }
     }
 
-    /// Removes an attachment from a draft. One that is gone already is no error.
+    /// Removes an attachment from a draft. One that is gone already is no error. That the message still is
+    /// a draft is asked right before.
     ///
     /// # Errors
     ///
-    /// Any [`GraphError`] but "not found".
+    /// Any [`GraphError`] but "not found"; [`GraphError::NotADraft`] when the message was sent or deleted
+    /// meanwhile. It is asked for once; asking again looks again.
     pub async fn remove_attachment(
         &self,
         draft: &MessageId,
         attachment: &AttachmentId,
     ) -> Result<(), GraphError> {
+        self.still_a_draft(draft).await?;
         self.gone(
-            &Call::delete(self.me([
+            &Call::delete_checked(self.me([
                 "messages",
                 draft.as_str(),
                 "attachments",
@@ -373,6 +390,14 @@ impl<T: AccessTokens> GraphClient<T> {
             .prefer(IMMUTABLE_IDS),
         )
         .await
+    }
+
+    /// [`GraphError::NotADraft`] when `message` is none at this moment.
+    async fn still_a_draft(&self, message: &MessageId) -> Result<(), GraphError> {
+        match self.send_state(message).await? {
+            SendState::StillDraft => Ok(()),
+            SendState::Sent | SendState::Gone => Err(GraphError::NotADraft),
+        }
     }
 
     /// Runs the step that makes the attachment, to its end even when `cancel` ends meanwhile: cut
@@ -501,7 +526,9 @@ impl<T: AccessTokens> GraphClient<T> {
             let length = RANGE_BYTES.min(size - start);
             let last = start + length == size;
             let content = read_range(source, start, length, size).await?;
-            let range = self.put_range(&url, start, size, content, last, upload.doubt.is_some());
+            let draft = upload.draft.clone();
+            let makes = last.then_some(&draft);
+            let range = self.put_range(&url, start, size, content, makes, upload.doubt.is_some());
             let answer = if last {
                 self.make(upload, range, cancel).await
             } else {
@@ -562,13 +589,18 @@ impl<T: AccessTokens> GraphClient<T> {
         start: u64,
         size: u64,
         content: Bytes,
-        makes: bool,
+        makes: Option<&MessageId>,
         mut in_doubt: bool,
     ) -> Result<RangeAnswer, GraphError> {
         let policy = self.inner.config.retry;
         let end = start + u64::try_from(content.len()).unwrap_or(u64::MAX);
         let mut retry = 0;
         loop {
+            if let Some(draft) = makes {
+                // Minutes may have passed since the first range, or the last attempt.
+                let still = self.still_a_draft(draft).await;
+                still.map_err(|error| doubted(error, in_doubt))?;
+            }
             let slot = self
                 .inner
                 .limiter
@@ -601,7 +633,7 @@ impl<T: AccessTokens> GraphClient<T> {
                         }
                         // What it said is asked for again.
                         Err(error) => {
-                            in_doubt |= makes;
+                            in_doubt |= makes.is_some();
                             (error, None)
                         }
                     }
@@ -614,7 +646,7 @@ impl<T: AccessTokens> GraphClient<T> {
                         .unwrap_or_default();
                     let error =
                         GraphError::from_answer(ServiceError::parse(status, &body), false, asked);
-                    in_doubt |= makes && retry::leaves_open(status);
+                    in_doubt |= makes.is_some() && retry::leaves_open(status);
                     if !retry::is_retryable(status) {
                         return Err(doubted(error, in_doubt));
                     }
@@ -630,7 +662,7 @@ impl<T: AccessTokens> GraphClient<T> {
                     if matches!(error, GraphError::Tls(_)) {
                         return Err(doubted(error, in_doubt));
                     }
-                    in_doubt |= makes && !matches!(error, GraphError::Offline(_));
+                    in_doubt |= makes.is_some() && !matches!(error, GraphError::Offline(_));
                     (error, None)
                 }
             };

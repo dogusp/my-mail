@@ -41,6 +41,14 @@ QtObject {
         texts = texts.filter(entry => entry.document !== document).concat([{ document: document, html: html }])
     }
 
+    // Every change of the text counts as an edit here.
+    property int changes: 0
+
+    function revision(document: TextDocument): int {
+        changes += 1
+        return changes
+    }
+
     function html(document: TextDocument): string {
         return texts.find(entry => entry.document === document)?.html ?? ""
     }
@@ -82,6 +90,10 @@ QtObject {
     function paste(document: TextDocument, start: int, end: int, primary: bool, plain: bool): string {
         record("paste " + primary + " " + plain)
         return held
+    }
+
+    function canPaste(plain: bool): bool {
+        return plain ? held === "text" : held.length > 0
     }
 
     function copy(document: TextDocument, start: int, end: int) {

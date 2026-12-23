@@ -7,6 +7,7 @@
 //! - **what is kept ahead** ([`ahead`]), for `crate::storage`;
 //! - **plain text** ([`plain`]): quotes and links;
 //! - **attachments** ([`files`]): saved, or opened from a private copy;
+//! - **a message's source** ([`source`]), as it is on the wire;
 //! - **invitations** ([`meeting`], [`answers`]): the card, the calendar, and an answer's way;
 //! - **who a message is from** ([`sender`]), and whose pictures may always load;
 //! - **a long conversation** ([`thread`]): what of it is in view;
@@ -21,6 +22,7 @@ mod meeting;
 mod plain;
 mod problem;
 mod sender;
+mod source;
 mod thread;
 mod view;
 
@@ -38,11 +40,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// Somebody whose pictures always load.
 pub use my_mail_store::PictureSender as AllowedSender;
 pub use plain::MAX_LINKS;
+pub use source::MAX_SOURCE_BYTES;
 pub use view::{
     AnswerProgress, AttachedFile, Attachments, Availability, BodyState, BusyTime, FileId, FileKind,
-    FileProblem, FileState, Folded, HtmlBody, Invitation, InvitationState, InvitationTime, PaneId,
-    Problem, ProblemReason, Quote, ReadMessage, ReadingCommand, ReadingEvent, ReadingTarget,
-    RemotePictures, Shown, TextBody, TextLink,
+    FileProblem, FileState, Folded, HtmlBody, Invitation, InvitationState, InvitationTime,
+    MessageSource, PaneId, Problem, ProblemReason, Quote, ReadMessage, ReadingCommand,
+    ReadingEvent, ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
 };
 
 use crate::accounts::portal::{self, BrowserError};
@@ -183,6 +186,14 @@ pub(crate) fn answer_without_mail(command: &ReadingCommand, events: &EventSink) 
         ReadingCommand::OpenAttachment { file, .. }
         | ReadingCommand::SaveAttachment { file, .. } => failed(file),
         ReadingCommand::SaveAllAttachments { message, .. } => save_all_failed(*message),
+        ReadingCommand::SaveMessage { message, .. } => ReadingEvent::MessageSaved {
+            message: *message,
+            result: Err(FileProblem::Fetch(Problem::not_found())),
+        },
+        ReadingCommand::QuerySource { request, .. } => ReadingEvent::Source {
+            request: *request,
+            result: Err(Problem::not_found()),
+        },
         ReadingCommand::QueryCalendar { request, .. } => ReadingEvent::Calendar {
             request: *request,
             busy: Err(Problem::not_found()),

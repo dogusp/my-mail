@@ -870,9 +870,39 @@ pub(crate) fn mark_all_read(
             up_to: None,
         },
     )?;
+    mark_read(db, &unread, list::folders_of(db, scope)?, now)
+}
+
+/// The same for every folder of `account`.
+pub(crate) fn mark_account_read(
+    db: Db<'_>,
+    account: AccountId,
+    now: Timestamp,
+) -> Result<Acted, StoreError> {
+    let id = account.to_string();
+    let unread = db.all(
+        "SELECT m.id FROM folders AS f JOIN messages AS m ON m.folder_id = f.id \
+         WHERE f.account_id = ?1 AND m.is_read = 0",
+        [&id],
+        |row| row.get(0),
+    )?;
+    let folders = db.all(
+        "SELECT id FROM folders WHERE account_id = ?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    mark_read(db, &unread, folders, now)
+}
+
+fn mark_read(
+    db: Db<'_>,
+    unread: &[i64],
+    folders: Vec<i64>,
+    now: Timestamp,
+) -> Result<Acted, StoreError> {
     let mut doing = Doing::begin(db, ActionKind::MarkAllRead)?;
     let mut waiting = false;
-    for folder in list::folders_of(db, scope)? {
+    for folder in folders {
         let more = db.exists(
             "SELECT 1 FROM folders AS f LEFT JOIN message_sync AS s ON s.folder_id = f.id \
              WHERE f.id = ?1 AND f.unread_count > 0 AND f.server_id NOT LIKE 'my-mail:new:%' \
@@ -888,7 +918,7 @@ pub(crate) fn mark_all_read(
             waiting = true;
         }
     }
-    do_to(&mut doing, &unread, &MailAction::Read(true), now)?;
+    do_to(&mut doing, unread, &MailAction::Read(true), now)?;
     let step = doing.step;
     let mut acted = doing.finish(true)?;
     if waiting && acted.done.is_none() {

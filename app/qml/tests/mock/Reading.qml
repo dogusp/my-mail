@@ -11,6 +11,7 @@ ListModel {
     property string state: "none"
     property string folderText: "214 messages, 7 unread"
     property string countText
+    property string orderText
     property string missingText
     property string subject
     property bool unread: false
@@ -37,6 +38,10 @@ ListModel {
         record("showMore " + row)
         if (answersMore)
             setProperty(row, "moreText", "")
+    }
+
+    function turnRound() {
+        record("turnRound")
     }
 
     function tryAgain(row: int) {
@@ -113,7 +118,7 @@ ListModel {
     // One message; `changes` replaces roles.
     function message(changes: var): var {
         return Object.assign({
-            moreText: "", open: true, unread: false, sender: "Aiko Kimura", address: "aiko.kimura@example.com", initials: "AK",
+            moreText: "", heading: "", open: true, unread: false, sender: "Aiko Kimura", address: "aiko.kimura@example.com", initials: "AK",
             summary: "to you · Today 08:05", time: "08:05", preview: "Hi, attached are the notes from Tuesday",
             spokenName: "Aiko Kimura. Hi, attached are the notes from Tuesday. 08:05.", nameMismatch: false,
             people: [

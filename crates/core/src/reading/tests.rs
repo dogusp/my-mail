@@ -55,8 +55,16 @@ impl Respond for Fake {
         let mut served = self.0.lock().unwrap();
         let body = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
         served.asked.push((format!("{method} {path}"), body));
-        let answer = served.answers.get(&(method, path)).cloned();
-        answer.unwrap_or_else(|| error(404, "ErrorItemNotFound"))
+        // A message that is there has a list of attachments, an empty one when nothing else is said.
+        let of_message = path.strip_suffix("/attachments").map(str::to_owned);
+        let answer = served.answers.get(&(method.clone(), path)).cloned();
+        answer.unwrap_or_else(|| {
+            let message = of_message.map(|message| (method, message));
+            if message.is_some_and(|message| served.answers.contains_key(&message)) {
+                return ResponseTemplate::new(200).set_body_json(json!({ "value": [] }));
+            }
+            error(404, "ErrorItemNotFound")
+        })
     }
 }
 
@@ -366,13 +374,36 @@ impl Bench {
         }
     }
 
-    /// The first thing `wanted` finds in what is told from now on.
-    async fn find<T>(&mut self, wanted: impl Fn(ReadingEvent) -> Option<T>) -> T {
-        loop {
-            if let Some(found) = wanted(self.event().await) {
-                return found;
-            }
+    /// The first thing `wanted` finds in what is told from now on. It has a time limit of its own:
+    /// what is tried again and again is told each time, and [`event`](Self::event) never waits long.
+    #[track_caller]
+    fn find<T>(&mut self, wanted: impl Fn(ReadingEvent) -> Option<T>) -> impl Future<Output = T> {
+        let asked_at = std::panic::Location::caller();
+        async move {
+            let mut told = Vec::new();
+            let search = async {
+                loop {
+                    let event = self.event().await;
+                    told.push(event.kind());
+                    if let Some(found) = wanted(event) {
+                        break found;
+                    }
+                }
+            };
+            let found = tokio::time::timeout(PATIENCE, search).await;
+            found.unwrap_or_else(|_| panic!("not told, asked at {asked_at}; instead: {told:?}"))
         }
+    }
+
+    /// Waits until the server was asked for `wanted`.
+    async fn until_asked(&self, wanted: &str) {
+        let asked = async {
+            while self.fake.asked(wanted) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let asked = tokio::time::timeout(PATIENCE, asked).await;
+        asked.unwrap_or_else(|_| panic!("the server was never asked for {wanted}"));
     }
 
     /// The next body of `id` that is not just on its way.
@@ -417,6 +448,22 @@ impl Bench {
             ReadingEvent::File { state, .. } if !matches!(state, FileState::Downloading { .. }) => {
                 Some(state)
             }
+            _ => None,
+        })
+        .await
+    }
+
+    async fn saved(&mut self) -> Result<PathBuf, FileProblem> {
+        self.find(|event| match event {
+            ReadingEvent::MessageSaved { result, .. } => Some(result),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn source(&mut self) -> (u64, Result<MessageSource, Problem>) {
+        self.find(|event| match event {
+            ReadingEvent::Source { request, result } => Some((request, result)),
             _ => None,
         })
         .await
@@ -596,6 +643,30 @@ async fn plain_text_has_its_quotes_and_links() {
     };
     assert_eq!(text.text, "See www.example.com\nyes");
     assert_eq!((text.quotes.len(), text.links.len()), (1, 1));
+}
+
+/// Only a 404 says that the message went away between the two answers. After any other failure its
+/// text shows, with the reason why its files do not.
+#[tokio::test]
+async fn a_list_of_files_that_cannot_be_had_does_not_hide_the_text() {
+    let mut bench = Bench::new().await;
+    bench.fake.html("m", "hello");
+    let list = "/messages/m/attachments";
+    let denied = error(403, "ErrorAccessDenied");
+    bench.fake.serve("GET", list, denied);
+    let id = bench.message("m", |_| {}).await;
+    bench.open(id);
+    let files = bench.attachments().await;
+    assert_eq!(
+        files.problem.map(|problem| problem.reason),
+        Some(ProblemReason::NotAllowed)
+    );
+    bench.html(id).await;
+    let gone = error(404, "ErrorItemNotFound");
+    bench.fake.serve("GET", list, gone);
+    bench.open(id);
+    assert_eq!(bench.body(id).await, BodyState::Gone);
+    bench.quiet(|_| false).await;
 }
 
 #[tokio::test]
@@ -1141,6 +1212,34 @@ async fn pictures_inside_are_shown_and_what_is_none_is_a_file() {
 }
 
 #[tokio::test]
+async fn pictures_beyond_the_messages_room_stay_files() {
+    let picture = |side: u32| {
+        let mut bytes = PNG[..16].to_vec();
+        bytes.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+        bytes.extend(&PNG[24..]);
+        bytes
+    };
+    let mut bench = Bench::new().await;
+    let ids = ["a1", "a2", "a3", "a4"];
+    let html = ids.map(|id| format!("<img src='cid:{id}@x'>")).concat();
+    bench.fake.html("m", &html);
+    let files = ids.map(|id| inline(id, &format!("{id}@x")));
+    bench.fake.files("m", &json!(files));
+    for id in ids {
+        bench.fake.content("m", id, &picture(8000));
+    }
+    let id = bench.message("m", |_| {}).await;
+    bench.open(id);
+    assert_eq!(bench.attachments().await.files.len(), 0);
+    let shown = bench.html(id).await.parts.len();
+    assert_eq!((shown, bench.attachments().await.files.len()), (2, 2));
+    // The same when they are kept, and for whoever asks which files the message has.
+    bench.restart().await;
+    bench.open(id);
+    assert_eq!(bench.html(id).await.parts.len(), 2);
+}
+
+#[tokio::test]
 async fn a_slow_picture_does_not_hold_the_message() {
     let short = |config: &mut ReadingConfig| config.pictures_patience = Duration::from_millis(50);
     let mut bench = Bench::with(short).await;
@@ -1206,6 +1305,41 @@ async fn links_open_unless_they_mislead() {
 }
 
 #[tokio::test]
+async fn a_misleading_link_is_asked_about_however_the_view_spells_it() {
+    let mut bench = Bench::new().await;
+    let html = "<a href='https://xn--80ak6aa92e.com/login'>https://apple.com/login</a>\
+                <a href='https://example.com/a%20b/caf%C3%A9'>honest</a>";
+    bench.fake.html("m", html);
+    let id = bench.message("m", |_| {}).await;
+    let pane = bench.open(id);
+    bench.html(id).await;
+    let open = |url: &str| ReadingCommand::OpenLink {
+        pane,
+        message: id,
+        url: url.into(),
+        confirmed: false,
+        window: ParentWindow::none(),
+    };
+    let question = |event| match event {
+        ReadingEvent::LinkQuestion { url, claims, .. } => Some((url, claims)),
+        _ => None,
+    };
+    bench.send(open("https://example.com/a b/caf\u{e9}"));
+    for spelled in [
+        "https://\u{430}\u{440}\u{440}\u{4cf}\u{435}.com/login",
+        "https://xn--80ak6aa92e.com/login",
+        "https://\u{430}\u{440}\u{440}\u{4cf}\u{435}.com/elsewhere",
+    ] {
+        bench.send(open(spelled));
+        let (url, claims) = bench.find(question).await;
+        assert!(url.starts_with("https://xn--80ak6aa92e.com/"), "{url}");
+        assert_eq!(claims.as_deref(), Some("apple.com"), "{spelled}");
+    }
+    let opened = bench.desk.links.lock().unwrap().clone();
+    assert_eq!(opened, ["https://example.com/a%20b/caf%C3%A9"]);
+}
+
+#[tokio::test]
 async fn a_link_to_an_address_is_written_here() {
     let mut bench = Bench::new().await;
     let html = "<a href='mailto:team@example.com?subject=Hi&amp;attach=/etc/passwd'>write</a>";
@@ -1223,7 +1357,8 @@ async fn a_link_to_an_address_is_written_here() {
     };
     bench.send(open(&url));
     let link = loop {
-        match bench.events.recv().await.unwrap() {
+        let event = tokio::time::timeout(PATIENCE, bench.events.recv());
+        match event.await.expect("an event in time").unwrap() {
             Event::App(crate::AppEvent::Write { link, activation }) => {
                 assert_eq!(activation, None);
                 break link;
@@ -1377,6 +1512,94 @@ async fn a_file_is_saved_whole_or_not_at_all() {
     // A place no file can be made in; a full disk is checked with the errors (`files.rs`).
     bench.send(save(Path::new("/proc/plan.pdf")));
     assert!(matches!(bench.file().await, FileState::Failed(_)));
+}
+
+#[tokio::test]
+async fn a_message_is_saved_as_it_is_on_the_wire() {
+    let mut bench = Bench::new().await;
+    let id = bench.message("m", |_| {}).await;
+    let folder = bench.dir.path().join("saved");
+    std::fs::create_dir(&folder).unwrap();
+    let to = folder.join("Plans.eml");
+    std::fs::write(&to, "old").unwrap();
+    let save = |to: &Path| ReadingCommand::SaveMessage {
+        message: id,
+        to: to.to_path_buf(),
+    };
+    bench
+        .fake
+        .serve("GET", "/messages/m/$value", error(404, "ErrorItemNotFound"));
+    bench.send(save(&to));
+    match bench.saved().await {
+        Err(FileProblem::Fetch(problem)) => assert_eq!(problem.reason, ProblemReason::NotFound),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(&to).unwrap(), b"old");
+    let mail = b"Subject: Plans\r\n\r\nHello\r\n";
+    bench
+        .fake
+        .serve("GET", "/messages/m/$value", bytes_answer(mail));
+    bench.send(save(&to));
+    assert_eq!(bench.saved().await, Ok(to.clone()));
+    assert_eq!(std::fs::read(&to).unwrap(), mail);
+    assert_eq!(names_in(&folder), ["Plans.eml"]);
+    bench.send(save(&folder.join("none/Plans.eml")));
+    assert_eq!(bench.saved().await, Err(FileProblem::NoFolder));
+    let gone = MessageId::from_raw(9_999).unwrap();
+    bench.send(ReadingCommand::SaveMessage { message: gone, to });
+    assert!(matches!(bench.saved().await, Err(FileProblem::Fetch(_))));
+}
+
+#[tokio::test]
+async fn a_source_is_text_and_only_its_start() {
+    let mut bench = Bench::new().await;
+    let id = bench.message("m", |_| {}).await;
+    let ask = |request| ReadingCommand::QuerySource {
+        request,
+        message: id,
+    };
+    let serve = |bench: &Bench, answer| bench.fake.serve("GET", "/messages/m/$value", answer);
+    serve(&bench, bytes_answer(b"Subject: Plans\r\n\r\n<b>Hello</b>"));
+    bench.send(ask(1));
+    let (request, source) = bench.source().await;
+    let source = source.unwrap();
+    assert_eq!(request, 1);
+    assert_eq!(source.text, "Subject: Plans\n\n<b>Hello</b>");
+    assert!(source.whole);
+    assert!(!format!("{source:?}").contains("Hello"));
+    serve(&bench, bytes_answer(&vec![b'a'; 3 * MAX_SOURCE_BYTES]));
+    bench.send(ask(2));
+    let source = bench.source().await.1.unwrap();
+    assert_eq!((source.text.len(), source.whole), (MAX_SOURCE_BYTES, false));
+    serve(&bench, error(503, "ServiceUnavailable"));
+    bench.send(ask(3));
+    let problem = bench.source().await.1.unwrap_err();
+    assert_eq!(problem.reason, ProblemReason::NoAnswer);
+    let gone = MessageId::from_raw(9_999).unwrap();
+    bench.send(ReadingCommand::QuerySource {
+        request: 4,
+        message: gone,
+    });
+    let problem = bench.source().await.1.unwrap_err();
+    assert_eq!(problem.reason, ProblemReason::NotFound);
+}
+
+#[tokio::test]
+async fn a_source_nobody_waits_for_is_not_told() {
+    let mut bench = Bench::new().await;
+    let id = bench.message("m", |_| {}).await;
+    let slow = || bytes_answer(b"slow").set_delay(Duration::from_millis(200));
+    bench.fake.serve("GET", "/messages/m/$value", slow());
+    let ask = |request| ReadingCommand::QuerySource {
+        request,
+        message: id,
+    };
+    bench.send(ask(1));
+    bench.send(ask(2));
+    assert_eq!(bench.source().await.0, 2);
+    bench.send(ask(3));
+    bench.send(ReadingCommand::CloseSource);
+    bench.quiet(|_| false).await;
 }
 
 #[tokio::test]
@@ -1651,9 +1874,7 @@ async fn an_answer_that_may_have_arrived_is_asked_for_and_not_repeated() {
         .card(|card| card.progress == AnswerProgress::Sending)
         .await;
     bench.fake.json(EVENT, &event("notResponded"));
-    while bench.fake.asked(ACCEPT) == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    bench.until_asked(ACCEPT).await;
     bench.fake.json(EVENT, &event("accepted"));
     assert_eq!(bench.find(is_sent).await, InvitationAnswer::Accepted);
     assert_eq!(bench.fake.asked(ACCEPT), 1);

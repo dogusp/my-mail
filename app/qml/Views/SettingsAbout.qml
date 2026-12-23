@@ -123,10 +123,14 @@ SettingsPage {
             tone: Label.Soft
             wrapMode: Text.Wrap
             text: "my-mail has no server and sends no statistics or crash reports. It talks to Microsoft for your mail, and to a sender's server only for pictures you allow."
+            // How wide the strong words are: known after the first layout, and new with another text size.
+            readonly property real indent: strong.implicitWidth + Theme.space4
+
+            onIndentChanged: forceLayout()
             onLineLaidOut: (line) => {
                 if (line.number === 0) {
-                    line.x = strong.implicitWidth + Theme.space4
-                    line.width -= line.x
+                    line.x = indent
+                    line.width -= indent
                 }
             }
         }

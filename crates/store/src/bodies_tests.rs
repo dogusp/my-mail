@@ -460,7 +460,11 @@ async fn what_is_missing_is_fetched_ahead_the_newest_first() {
         expected[2..]
     );
     // Freed space is not filled again but with what comes later.
+    assert!(!store.freed_within(None).await.unwrap());
     store.free_up().await.unwrap();
+    assert!(store.freed_within(None).await.unwrap());
+    assert!(store.freed_within(Some(1)).await.unwrap());
+    assert!(!store.freed_within(Some(0)).await.unwrap(), "longer ago");
     assert_eq!(missing(bench.account, None, None, 9).await, []);
     let later = bench.message(remote_message("later", now + DAY)).await;
     assert_eq!(
@@ -468,6 +472,7 @@ async fn what_is_missing_is_fetched_ahead_the_newest_first() {
         [ToFetch::Body(later)]
     );
     store.fetch_ahead_again().await.unwrap();
+    assert!(!store.freed_within(None).await.unwrap());
     assert_eq!(missing(bench.account, None, None, 9).await.len(), 6);
 }
 

@@ -263,7 +263,7 @@ fn typing_asks_and_the_list_stays_until_the_rows_are_there() {
     );
     // The same text again, as with Enter, is no other search.
     run.type_text("budget");
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn an_older_search_says_nothing_any_more() {
     // What is on screen is the old search's: the core is not asked for rows of the new one by it.
     run.effects();
     run.with(|view, _| view.show_rows(1, 2));
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
     // Of the new one too, rows without results are dropped.
     run.rows(4, 0..1, u32::MAX);
     assert_eq!(run.texts().len(), 3);
@@ -328,7 +328,7 @@ fn nothing_searched_for_is_the_folder_again() {
     );
     // Closing what is closed does nothing.
     run.with(|view, _| view.close());
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
     // One whose results never came is closed too, and gives nothing back.
     run.type_text("offer");
     run.effects();
@@ -412,7 +412,7 @@ fn a_row_shows_what_was_found_in_it() {
     summary.subject = Subject::new("Re: \u{1F4B6} Budget");
     let snippet = Snippet {
         text: "within the budget we agreed".to_owned(),
-        matches: vec![11..17],
+        matches: std::iter::once(11..17).collect(),
         cut_start: true,
         cut_end: true,
     };
@@ -468,7 +468,7 @@ fn the_match_is_in_sight_in_one_line() {
         let start = text.find("budget").unwrap();
         part(&Snippet {
             text: text.to_owned(),
-            matches: vec![start..start + 6],
+            matches: std::iter::once(start..start + 6).collect(),
             cut_start: false,
             cut_end: false,
         })
@@ -768,7 +768,7 @@ fn a_chosen_message_is_read_and_a_person_is_not() {
     run.effects();
     run.with(|view, _| view.select(0));
     assert_eq!(run.view.current(), Some(0));
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
     run.with(|view, _| view.select(1));
     let result = run.found(0).key();
     let search = run.id();
@@ -798,7 +798,7 @@ fn a_chosen_message_is_read_and_a_person_is_not() {
         result: run.found(0).key(),
         message: ids[0],
     });
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
     run.with(|view, _| view.select(99));
     assert_eq!(run.view.current(), Some(3));
 }
@@ -836,7 +836,7 @@ fn a_row_that_is_not_there_yet_opens_when_it_is() {
     run.finds("budget", 500);
     run.with(|view, _| view.select(499));
     assert_eq!(run.view.current(), Some(499));
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
     run.rows(0, 420..500, u32::MAX);
     let search = run.id();
     let result = run.found(499).key();
@@ -1050,7 +1050,7 @@ fn people_and_folders_to_choose_from_come_from_the_results() {
     let search = run.id();
     let of = |of| Effect::Send(SearchCommand::RequestChoices { search, of });
     assert_eq!(run.effects(), [of(ChoicesOf::From)]);
-    assert!(run.face().choice_texts.is_empty());
+    assert_eq!(run.face().choice_texts, [] as [String; 0]);
     let from = Choices::From(vec![
         person("Nadia Torres", "nadia.torres@example.com"),
         person("", "news@example.org"),
@@ -1060,7 +1060,7 @@ fn people_and_folders_to_choose_from_come_from_the_results() {
     assert_eq!(run.effects(), [of(ChoicesOf::Folder)]);
     let choices = |choices| SearchEvent::Choices { search, choices };
     run.search(choices(from.clone()));
-    assert!(run.face().choice_texts.is_empty());
+    assert_eq!(run.face().choice_texts, [] as [String; 0]);
     let found = |id, account: &AccountSummary, name: &str| FolderOfResults {
         folder: Folder {
             id: folder_id(id),
@@ -1148,7 +1148,7 @@ fn the_best_match_first_is_another_search() {
     assert_eq!(request.order, SearchOrder::Newest);
     assert!(request.id > before);
     run.with(|view, calendar| view.set_best_first(false, calendar));
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
 }
 
 #[test]
@@ -1166,14 +1166,14 @@ fn recent_searches_are_used_and_forgotten() {
         ))]
     );
     run.with(|view, _| view.remove_recent(7));
-    assert!(run.effects().is_empty());
+    assert_eq!(run.effects(), [] as [Effect; 0]);
     run.with(|view, calendar| view.use_recent(1, calendar));
     assert_eq!(run.face().text, "offer");
     run.with(|view, calendar| view.use_recent(7, calendar));
     assert_eq!(run.face().text, "offer");
     run.effects();
     run.with(|view, _| view.clear_recents());
-    assert!(run.face().recents.is_empty());
+    assert_eq!(run.face().recents, [] as [String; 0]);
     assert_eq!(run.effects(), [Effect::Send(SearchCommand::ClearRecents)]);
 }
 

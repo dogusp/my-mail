@@ -64,7 +64,7 @@ ListModel {
 
     function mark(at: int) {
         markedRow = at
-        markedText = at >= 0 ? get(at).spokenName : createMarked ? createText : ""
+        markedText = at >= 0 ? get(at).spokenName : createMarked ? [emptyText, createText].join(" ").trim() : ""
     }
 
     function many(folders: int) {

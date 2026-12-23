@@ -3,6 +3,8 @@
 //! understood is never copied: a declaration, selector or rule with anything unknown in it is left
 //! out whole, as browsers do.
 
+mod flow;
+mod frame;
 mod selector;
 mod sheet;
 mod tables;
@@ -15,6 +17,7 @@ use crate::found::Found;
 use crate::policy::Policy;
 use crate::urls::is_remote;
 
+pub(crate) use frame::{Drawn, THICKEST_LINE};
 pub(crate) use sheet::{Known, StyleSheets, scoped};
 pub(crate) use value::{Display, Size, Style};
 pub(crate) use write::write_string;

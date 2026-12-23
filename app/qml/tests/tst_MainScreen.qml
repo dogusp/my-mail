@@ -70,6 +70,7 @@ TestCase {
             Core.TimeChoices { id: timeChoices }
             Core.CommandPalette { id: commandPalette }
             Core.Shortcuts { id: shortcuts }
+            Core.MessageSource { id: messageSource }
             Core.Compose { id: compose }
             Core.Outbox { id: outbox }
             Core.Notices { id: notices }
@@ -98,6 +99,7 @@ TestCase {
                 timeChoices: timeChoices
                 commandPalette: commandPalette
                 shortcuts: shortcuts
+                messageSource: messageSource
                 compose: compose
                 outbox: outbox
                 notices: notices
@@ -785,6 +787,40 @@ TestCase {
         tryVerify(() => find(host, "commandShortcuts").listening)
     }
 
+    // "Change" had the keys last in the reading area, and is gone when the answers are back.
+    function test_a_menu_of_the_list_gives_the_keys_back_to_the_list_data() {
+        return [{ tag: "answered", change: false, other: false }, { tag: "changing the answer", change: true, other: false },
+                { tag: "another message", change: false, other: true }]
+    }
+
+    function test_a_menu_of_the_list_gives_the_keys_back_to_the_list(data) {
+        const host = make()
+        host.reading.fill("invitation")
+        waitForRendering(host)
+        const list = find(host, "messageList")
+        host.messages.selectRow(1)
+        find(host, "acceptButton").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+        if (data.change) {
+            keyClick(Qt.Key_Return)
+            tryVerify(() => find(host, "acceptButton").activeFocus)
+            keyClick(Qt.Key_Tab)
+        }
+        list.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Menu)
+        const menu = find(host, "messageMenu")
+        tryVerify(() => menu.opened)
+        // The message is read again meanwhile, and the answer's button goes with it.
+        if (data.other)
+            host.reading.fill("plain")
+        keyClick(Qt.Key_Escape)
+        verify(list.activeFocus)
+        tryVerify(() => !menu.visible)
+        waitForRendering(host)
+        verify(list.activeFocus, "it is there still when the menu has faded")
+    }
+
     function test_several_messages_take_the_reading_area() {
         const host = make()
         host.actions.select(3)
@@ -914,8 +950,8 @@ TestCase {
         mouseClick(findChild(find(host, "junkBar"), "junkNot"))
         compare(host.commands.calls, ["unsnooze", "toggle-flag", "not-junk"])
         mouseClick(findChild(find(host, "flagNote"), "noteChange"))
-        tryVerify(() => find(host, "timePicker").opened)
+        tryVerify(() => find(host, "timePicker").engaged)
         keyClick(Qt.Key_Escape)
-        tryVerify(() => !find(host, "timePicker").opened)
+        tryVerify(() => !find(host, "timePicker").engaged)
     }
 }

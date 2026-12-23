@@ -30,6 +30,8 @@ FocusScope {
     property string menuAccountId
     property bool menuFromKeyboard: false
     readonly property int returnReason: menuFromKeyboard ? Qt.TabFocusReason : Qt.MouseFocusReason
+    property int removalReason: Qt.MouseFocusReason
+    readonly property alias removalQuestion: question
     // While a row is dragged: the row and where it would land (-1 when nothing is dragged).
     property int dragFrom: -1
     property int dropIndex: -1
@@ -47,16 +49,29 @@ FocusScope {
         rows.currentIndex = to
     }
 
-    // Removes the account in `row`; the focus goes to the row that takes its place, or to Add an
-    // account when none is left, shown when `reason` is the keyboard's.
+    // Asks for the account in `row` to be removed. The core removes it, or asks first when something
+    // would be lost with it. The focus this moves is shown when `reason` is the keyboard's.
     function removeAccount(row: int, reason: int) {
-        accountsPage.accounts.removeAccount(row)
-        rows.currentIndex = Math.min(row, rows.count - 1)
-        if (rows.count > 0)
-            accountListControl.forceActiveFocus(reason)
-        else
-            addAccountButton.forceActiveFocus(reason)
+        removalReason = reason
+        accountsPage.accounts.askRemoval(row)
     }
+
+    // The focus goes to the row that took the account's place, or to Add an account when none is left.
+    function focusAfterRemoval() {
+        const next = rows.count > 0 ? accountListControl : addAccountButton
+        next.forceActiveFocus(removalReason)
+    }
+
+    // The user goes elsewhere: no question comes, and one that is open is answered with Cancel.
+    function leaveRemoval() {
+        if (question.visible)
+            question.close()
+        else
+            accountsPage.accounts.answerRemoval(false)
+    }
+
+    onVisibleChanged: if (!visible) leaveRemoval()
+    Component.onDestruction: accounts.answerRemoval(false)
 
     // Shows the account with `accountId` (after it was added, or "Go to it"): it becomes the
     // current row and the list takes the focus, shown as from the keyboard when `reason` says so.
@@ -75,11 +90,13 @@ FocusScope {
 
     // Starts the sign-in first, so the dialog opens on state 1, never on first start's words.
     function signInAgain(accountId: string) {
+        leaveRemoval()
         accountsPage.signIn.signInAgain(accountId)
         accountsPage.signInRequested(false)
     }
 
     function addAccount() {
+        leaveRemoval()
         accountsPage.signIn.start()
         accountsPage.signInRequested(true)
     }
@@ -115,6 +132,28 @@ FocusScope {
 
         function onAnnouncement(text: string) {
             accountsPage.Accessible.announce(text)
+        }
+
+        function onRemovalAsked(title: string, text: string) {
+            accountMenu.close()
+            question.title = title
+            question.message = text
+            if (accountsPage.removalReason === Qt.TabFocusReason)
+                question.openFromKeyboard()
+            else
+                question.openFromPointer()
+            // Not a menu that is just closing.
+            question.returnFocusTo = accountListControl
+        }
+
+        function onRemovalWithdrawn() {
+            question.close()
+        }
+
+        function onAccountRemoved(row: int) {
+            rows.currentIndex = Math.min(row, rows.count - 1)
+            if (!question.visible)
+                accountsPage.focusAfterRemoval()
         }
     }
 
@@ -229,9 +268,11 @@ FocusScope {
                 else if (event.key === Qt.Key_End && rows.count > 0)
                     rows.currentIndex = rows.count - 1
                 else if (event.key === Qt.Key_Delete && event.modifiers === Qt.NoModifier
-                         && rows.count > 0)
-                    accountsPage.removeAccount(current, Qt.TabFocusReason)
-                else if (event.key === Qt.Key_Menu
+                         && rows.count > 0) {
+                    // A key held down removes one account, not one after the other.
+                    if (!event.isAutoRepeat)
+                        accountsPage.removeAccount(current, Qt.TabFocusReason)
+                } else if (event.key === Qt.Key_Menu
                          || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))
                          || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                     accountsPage.openMenu(current, null, true)
@@ -268,15 +309,39 @@ FocusScope {
         }
     }
 
+    // Something only this computer has would be lost with the account (DESIGN §3.10).
+    ConfirmDialog {
+        id: question
+
+        objectName: "removalQuestion"
+        property bool answered: false
+
+        actionText: "Remove anyway"
+        onAboutToShow: answered = false
+        onConfirmed: {
+            answered = true
+            accountsPage.accounts.answerRemoval(true)
+        }
+        // Without an answer (Cancel, Esc, or the page went away) the account stays. The focus is given
+        // only now: Undo may have brought the account back while this went.
+        onClosed: {
+            if (!answered)
+                accountsPage.accounts.answerRemoval(false)
+            else if (accountsPage.visible)
+                accountsPage.focusAfterRemoval()
+        }
+    }
+
     Menu {
         id: accountMenu
 
         objectName: "accountMenu"
+        name: "Account"
         readonly property bool first: accountsPage.menuRow === 0
         readonly property bool last: accountsPage.menuRow === rows.count - 1
 
         onClosed: {
-            if (rows.count > 0 && !accountsPage.activeFocus)
+            if (rows.count > 0 && !accountsPage.activeFocus && !question.visible)
                 accountListControl.forceActiveFocus(accountsPage.returnReason)
         }
 

@@ -1,4 +1,4 @@
-//! Attachments on their way to the user: saved where the user chose, or opened from a private copy.
+//! Attachments, and whole messages, on their way to the user: saved where the user chose, or opened from a private copy.
 //!
 //! - A file is written beside its place under a name of its own and moved there once it is whole, so
 //!   what is at the user's path is never half a file. What is left of one that failed or was stopped goes.
@@ -107,6 +107,10 @@ const PROGRAM_STARTS: &[&[u8]] = &[
 /// attached message is counted without its encoding.
 const MARGIN: u64 = 16 * 1024 * 1024;
 
+/// The largest message that is saved: Microsoft takes none of more than 150 MB, and writes it out a
+/// third larger.
+const MAX_MESSAGE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// How often the progress of a download is told.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
@@ -172,10 +176,11 @@ impl FileProblem {
     }
 }
 
-/// An attachment to fetch.
+/// An attachment to fetch, or a message.
 pub(super) struct Wanted {
     pub(super) message: ServerId,
-    pub(super) attachment: ServerId,
+    /// `None`: the message itself.
+    pub(super) attachment: Option<ServerId>,
     pub(super) size: u64,
     /// Its bytes, when they are on this computer already.
     pub(super) kept: Option<Vec<u8>>,
@@ -221,11 +226,11 @@ async fn fetch<M: Mailbox>(
     mode: u32,
     progress: &(impl Fn(u64, u64) + Sync),
 ) -> Result<Partial, FileProblem> {
-    let (Some(message), Some(attachment)) = (
-        MessageId::from_stored(wanted.message.as_str()),
-        AttachmentId::from_stored(wanted.attachment.as_str()),
-    ) else {
-        return Err(FileProblem::Fetch(Problem::not_found()));
+    let not_found = || FileProblem::Fetch(Problem::not_found());
+    let message = MessageId::from_stored(wanted.message.as_str()).ok_or_else(not_found)?;
+    let attachment = match &wanted.attachment {
+        Some(id) => Some(AttachmentId::from_stored(id.as_str()).ok_or_else(not_found)?),
+        None => None,
     };
     let (partial, file) = blocking(move || Partial::create(path, mode))
         .await
@@ -247,10 +252,19 @@ async fn fetch<M: Mailbox>(
             progress(now.received, total.max(now.received));
         }
     };
-    client
-        .download_attachment(&message, &attachment, &mut file, limit, tell)
-        .await
-        .map_err(|error| FileProblem::from_download(&error))?;
+    let done = match &attachment {
+        Some(attachment) => {
+            client
+                .download_attachment(&message, attachment, &mut file, limit, tell)
+                .await
+        }
+        None => {
+            client
+                .download_message(&message, &mut file, MAX_MESSAGE_BYTES, tell)
+                .await
+        }
+    };
+    done.map_err(|error| FileProblem::from_download(&error))?;
     file.sync_all()
         .await
         .map_err(|error| FileProblem::from_io(&error))?;

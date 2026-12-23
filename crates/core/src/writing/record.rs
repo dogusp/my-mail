@@ -36,6 +36,8 @@ pub(super) struct Fields {
     pub(super) quote_from: String,
     /// In Unix milliseconds.
     pub(super) quote_at: Option<i64>,
+    /// The text is longer than a mail can be: it stays on this computer until it is shorter.
+    pub(super) is_too_long: bool,
 }
 
 /// What the signature in the text is.
@@ -331,9 +333,9 @@ pub(super) fn picture_source(name: &str) -> Option<PictureSource> {
 /// pictures itself, which nothing we write does.
 ///
 /// Blocks: it sanitises.
-fn words<'a>(
+fn words(
     subject: &str,
-    people: [&mut dyn Iterator<Item = &'a str>; 3],
+    people: [&mut dyn Iterator<Item = &str>; 3],
     body: &BodyContent,
 ) -> Option<[u8; 32]> {
     let mut hash = Sha256::new();
@@ -369,8 +371,8 @@ fn words<'a>(
     add(&texts.into_iter().flatten().collect::<Vec<_>>().join(" "));
     let pictures = saved.written.fragment.pictures().iter();
     let pictures = pictures
-        .chain(signature.into_iter().flat_map(|one| one.pictures()))
-        .chain(quote.into_iter().flat_map(|one| one.pictures()));
+        .chain(signature.into_iter().flat_map(Fragment::pictures))
+        .chain(quote.into_iter().flat_map(my_mail_compose::Quote::pictures));
     for picture in pictures {
         add(&picture_name(picture));
     }

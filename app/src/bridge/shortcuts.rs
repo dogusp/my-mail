@@ -7,6 +7,7 @@ use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::commands::{CommandId, command};
 
+use super::acting;
 use super::shortcuts_view::{Line, Section, Sheet, sheet};
 use super::values::{list, object, text};
 
@@ -32,7 +33,8 @@ pub mod qobject {
         #[qproperty(QString, palette_keys, READ, CONSTANT)]
         type Shortcuts = super::ShortcutsRust;
 
-        /// Lists the shortcuts that fit what is typed; all for nothing.
+        /// Lists the shortcuts that fit what is typed; all for nothing. In the window of a message, those
+        /// that work there.
         #[qinvokable]
         fn search(self: Pin<&mut Shortcuts>, text: &QString);
     }
@@ -49,7 +51,7 @@ pub struct ShortcutsRust {
 
 impl Default for ShortcutsRust {
     fn default() -> Self {
-        let all = sheet("");
+        let all = sheet("", false);
         let keys = command(CommandId::CommandPalette).keys.first();
         Self {
             groups: groups(&all),
@@ -84,7 +86,8 @@ fn line(line: &Line) -> QVariant {
 
 impl qobject::Shortcuts {
     fn search(mut self: Pin<&mut Self>, text: &QString) {
-        let next = sheet(&text.to_string());
+        let in_window = acting::with(|acting| acting.in_window);
+        let next = sheet(&text.to_string(), in_window);
         let before = std::mem::replace(&mut self.as_mut().rust_mut().sheet, next.clone());
         if before.sections != next.sections {
             self.as_mut().rust_mut().groups = groups(&next);

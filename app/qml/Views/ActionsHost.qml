@@ -16,6 +16,7 @@ Item {
     required property var timeChoices
     required property var commandPalette
     required property var shortcuts
+    required property var messageSource
     // function(command): Item, the toolbar's button for a command, or null when it is not shown.
     required property var anchorFor
     // function(point in this item): int, the folder pane's row under it, -1 for none.
@@ -27,9 +28,9 @@ Item {
     // Several windows have one of these: the one in front answers the commands.
     property bool listening: true
     // One of the panels has the keys: the window's own shortcuts wait.
-    readonly property bool capturing: messageMenu.visible || folderMenu.visible || moreMenu.visible
-        || folders.visible || categories.visible || management.visible || times.opened || panel.visible
-        || sheet.visible || question.visible
+    readonly property bool capturing: messageMenu.engaged || folderMenu.engaged || moreMenu.engaged
+        || folders.engaged || categories.engaged || management.engaged || times.engaged || panel.engaged
+        || sheet.engaged || source.engaged || question.engaged
     // A command that came from the pointer moves the focus without showing it.
     property bool fromKeyboard: true
 
@@ -82,6 +83,7 @@ Item {
             case "snooze-date": times.showDate("snooze", anchor, byKeyboard); break
             case "command-palette": panel.show(); break
             case "shortcuts": sheet.show(byKeyboard); break
+            case "view-source": source.show(byKeyboard); break
             }
         }
     }
@@ -103,6 +105,7 @@ Item {
         id: messageMenu
 
         objectName: "messageMenu"
+        name: host.actions.count > 1 ? "Messages" : "Message"
         leastWidth: host.actions.count > 1 ? Theme.severalMenuWidth : Theme.messageMenuWidth
         onChosen: (command) => host.runFrom(command, openedFromKeyboard)
     }
@@ -111,6 +114,7 @@ Item {
         id: moreMenu
 
         objectName: "moreMenu"
+        name: "More actions"
         onChosen: (command) => host.runFrom(command, openedFromKeyboard)
     }
 
@@ -120,6 +124,7 @@ Item {
         property int row: -1
 
         objectName: "folderMenu"
+        name: "Folder"
         onChosen: (command) => host.actions.runOnFolder(command, row)
     }
 
@@ -165,6 +170,13 @@ Item {
 
         objectName: "shortcutSheet"
         shortcuts: host.shortcuts
+    }
+
+    ActionsSource {
+        id: source
+
+        objectName: "messageSource"
+        source: host.messageSource
     }
 
     ConfirmDialog {

@@ -78,6 +78,14 @@ pub mod qobject {
         /// # Safety
         ///
         /// `document` is null or a living document, on Qt's thread.
+        #[cxx_name = "textRevision"]
+        unsafe fn text_revision(document: *mut QQuickTextDocument) -> i32;
+
+        /// See `app/shims/editor.h`.
+        ///
+        /// # Safety
+        ///
+        /// `document` is null or a living document, on Qt's thread.
         #[cxx_name = "textHtml"]
         unsafe fn text_html(document: *mut QQuickTextDocument, start: i32, end: i32) -> QString;
 
@@ -345,6 +353,10 @@ pub mod qobject {
         #[qml_singleton]
         type Editor = super::EditorRust;
 
+        /// Whether the clipboard has anything a text takes, or with `plain` words.
+        #[qinvokable]
+        fn can_paste(self: &Editor, plain: bool) -> bool;
+
         /// How the text looks, which is no part of it: the colour of its links and of the line under marked words.
         ///
         /// # Safety
@@ -388,6 +400,14 @@ pub mod qobject {
         /// QML calls it, with the `textDocument` of a living `TextEdit` or nothing.
         #[qinvokable]
         unsafe fn html(self: &Editor, document: *mut QQuickTextDocument) -> QString;
+
+        /// Another number after each edit, undo and redo included; the same while the text is only laid out again.
+        ///
+        /// # Safety
+        ///
+        /// QML calls it, with the `textDocument` of a living `TextEdit` or nothing.
+        #[qinvokable]
+        unsafe fn revision(self: &Editor, document: *mut QQuickTextDocument) -> i32;
 
         /// What everything from `start` to `end` is, or what typing there gives: `bold`, `italic`, `underline`, `bulleted`, `numbered`, `quote`.
         ///
@@ -705,6 +725,15 @@ pub(crate) fn clipboard_picture(primary: bool) -> Option<Vec<u8>> {
 }
 
 impl qobject::Editor {
+    fn can_paste(&self, plain: bool) -> bool {
+        let words = !qobject::clipboard_text(false).is_empty();
+        words
+            || !plain
+                && (!qobject::clipboard_html(false).is_empty()
+                    || qobject::clipboard_has_picture(false)
+                    || !qobject::clipboard_files(false).is_empty())
+    }
+
     unsafe fn look(
         &self,
         document: *mut qobject::QQuickTextDocument,
@@ -734,6 +763,11 @@ impl qobject::Editor {
     unsafe fn html(&self, document: *mut qobject::QQuickTextDocument) -> QString {
         // SAFETY: as above.
         unsafe { qobject::text_html(document, 0, i32::MAX) }
+    }
+
+    unsafe fn revision(&self, document: *mut qobject::QQuickTextDocument) -> i32 {
+        // SAFETY: as above.
+        unsafe { qobject::text_revision(document) }
     }
 
     unsafe fn states(

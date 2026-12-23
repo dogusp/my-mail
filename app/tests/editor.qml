@@ -322,12 +322,20 @@ Window {
         }
     }
 
-    Fresh {
-        html: ""
-    }
+    // They take the keyboard, so they come last.
+    Loader {
+        id: fresh
 
-    Fresh {
-        html: "<p>-- <br><a href=\"https://example.com/\">Sam</a></p>"
+        active: false
+        sourceComponent: Item {
+            Fresh {
+                html: ""
+            }
+
+            Fresh {
+                html: "<p>-- <br><a href=\"https://example.com/\">Sam</a></p>"
+            }
+        }
     }
 
     // Keys arrive once the window is there and has the focus. What is put off to the next turn
@@ -351,6 +359,17 @@ Window {
         equal("what the core puts in is no edit", edits, before)
         type("x")
         check("typing is", edits > before)
+        const typed = edits
+        area.undo()
+        check("taking it back is one too", edits > typed)
+        const undone = edits
+        area.redo()
+        check("and putting it back", edits > undone)
+        const redone = edits
+        area.select(0, 2)
+        area.toggle("bold")
+        check("a format is", edits > redone)
+        fresh.active = true
         settled.start()
     }
     // What Qt puts off until the text is drawn has come by then.

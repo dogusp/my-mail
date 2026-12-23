@@ -9,7 +9,7 @@ use my_mail_core::{
 };
 
 use super::acting::Acting;
-use super::shortcuts_view::{found, marks};
+use super::shortcuts_view::{found, heard, marks};
 use super::time_choices_view::snooze_choices;
 use super::when::Calendar;
 
@@ -114,6 +114,11 @@ impl CommandPaletteView {
             acting.recents.clone(),
             offered,
         );
+        let palette = if acting.in_window {
+            palette.in_message_window()
+        } else {
+            palette
+        };
         self.chip = palette.chip();
         let hits = palette.search(&self.query, MOST);
         let theme = self.theme;
@@ -202,6 +207,12 @@ impl CommandPaletteView {
         let searches = marked.is_some_and(|line| line.target == Some(Target::SearchMail));
         let nothing = self.lines.is_empty() || searches;
         let query = self.query.trim();
+        let empty_text = if nothing && !query.is_empty() {
+            let what = if self.snoozing { "time" } else { "command" };
+            format!("No {what} matches “{query}”")
+        } else {
+            String::new()
+        };
         Face {
             placeholder: if self.snoozing {
                 "Until when?"
@@ -220,13 +231,11 @@ impl CommandPaletteView {
                 .marked
                 .and_then(|at| i32::try_from(at).ok())
                 .unwrap_or(-1),
-            marked_text: marked.map_or_else(String::new, |line| line.spoken_name.clone()),
-            empty_text: if nothing && !query.is_empty() {
-                let what = if self.snoozing { "time" } else { "command" };
-                format!("No {what} matches “{query}”")
-            } else {
-                String::new()
-            },
+            marked_text: heard(
+                &empty_text,
+                marked.map_or("", |line| line.spoken_name.as_str()),
+            ),
+            empty_text,
             enter_text: match (self.snoozing, searches) {
                 (true, _) => "snooze",
                 (false, true) => "search",
@@ -370,7 +379,7 @@ mod tests {
         // It can be searched for in the mail instead.
         assert_eq!(
             (face.marked_row, face.marked_text.as_str()),
-            (0, "Search mail for “xyz”")
+            (0, "No command matches “xyz”. Search mail for “xyz”")
         );
         view.move_mark(1);
         assert_eq!(view.face().marked_row, 0);
@@ -432,6 +441,7 @@ mod tests {
         assert_eq!(view.lines()[0].marks, "5+4");
         type_in(&mut view, "xyz", &acting);
         assert_eq!(view.face().empty_text, "No time matches “xyz”");
+        assert_eq!(view.face().marked_text, "No time matches “xyz”.");
         view.back(&acting);
         assert_eq!(view.face().step, "");
         assert!(view.lines().iter().any(|line| line.name == "Archive"));

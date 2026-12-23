@@ -99,6 +99,7 @@ FocusScope {
         required property string partName
 
         width: column.width - 2 * root.paddingHorizontal
+        readOnly: root.draft.held
         x: root.paddingHorizontal
 
         onEdited: root.draft.edited(partName)
@@ -152,6 +153,7 @@ FocusScope {
                 objectName: "bodyArea"
                 name: "Message"
                 partName: "body"
+                spelling: true
                 focus: true
                 onLeftDown: {
                     if (signaturePart.visible)

@@ -113,6 +113,9 @@ Item {
 
             objectName: "folderName"
             visible: !row.naming
+            // The row says it; a screen reader that reads what is in a row would say it twice, or
+            // the old name while a new one is typed.
+            Accessible.ignored: true
             anchors.left: parent.left
             anchors.leftMargin: row.indent
                                 + (chevron.visible ? chevron.width + Theme.space10 : 0)
@@ -171,6 +174,9 @@ Item {
                 // A Tab stop only while the keys are on its row, so the tree stays one stop.
                 focusPolicy: row.cursor ? Qt.TabFocus : Qt.NoFocus
                 onClicked: row.signInRequested()
+                // A hidden link still lends its words to the row: Orca puts a tree's row together
+                // from everything in it.
+                Accessible.ignored: !row.needsSignIn
             }
         }
 
@@ -258,6 +264,8 @@ Item {
     Accessible.name: spokenName
     Accessible.selectable: kind === "favourite" || kind === "folder"
     Accessible.selected: current
+    Accessible.expandable: expandable
+    Accessible.expanded: expandable && expanded
     Accessible.focusable: !loading
     Accessible.focused: cursor && focusShown
     Accessible.onPressAction: {

@@ -9,7 +9,7 @@ use my_mail_core::{
 use super::acting::Acting;
 use super::actions_text::category_problem;
 use super::folder_picker_view::Does;
-use super::shortcuts_view::{found, marks};
+use super::shortcuts_view::{found, heard, marks};
 
 /// A row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +230,11 @@ impl CategoryPickerView {
             .iter()
             .find(|(name, ..)| *name == self.new_colour)
             .map_or_else(String::new, |(_, name, _)| name.to_lowercase());
+        let empty_text = if self.lines.is_empty() && !query.is_empty() {
+            format!("No category matches “{query}”.")
+        } else {
+            String::new()
+        };
         Face {
             page: if self.creating {
                 "create"
@@ -243,14 +248,10 @@ impl CategoryPickerView {
             marked_row: i32::try_from(self.marked).unwrap_or(-1),
             marked_text: match self.lines.get(self.marked) {
                 Some(line) => line.spoken_name.clone(),
-                None if self.marked == self.lines.len() => create_text.clone(),
+                None if self.marked == self.lines.len() => heard(&empty_text, &create_text),
                 None => "Manage categories…".to_owned(),
             },
-            empty_text: if self.lines.is_empty() && !query.is_empty() {
-                format!("No category matches “{query}”.")
-            } else {
-                String::new()
-            },
+            empty_text,
             create_text,
             create_action_text: if self.managing {
                 "Create"
@@ -365,7 +366,7 @@ mod tests {
         view.search("xyz", &acting);
         let face = view.face(&acting);
         assert_eq!(face.empty_text, "No category matches “xyz”.");
-        assert_eq!(face.marked_text, "Create “xyz”…");
+        assert_eq!(face.marked_text, "No category matches “xyz”. Create “xyz”…");
     }
 
     #[test]

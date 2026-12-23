@@ -163,10 +163,15 @@ pub(crate) fn waiting(db: Db<'_>) -> Result<u32, StoreError> {
     )
 }
 
-/// The same of one account, whatever is about to become of it.
+/// The same of one account, whatever is about to become of it. "Mark all as read" is among them while mail
+/// it is about is still to come in: that wish is only here.
 pub(crate) fn waiting_of(db: Db<'_>, account: &str) -> Result<u32, StoreError> {
     db.count(
-        &format!("SELECT count(DISTINCT step_id) FROM {WAITING} WHERE account_id = ?1"),
+        &format!(
+            "SELECT count(DISTINCT step_id) FROM (SELECT step_id, account_id FROM {WAITING} \
+             UNION SELECT r.step_id, f.account_id FROM read_marks AS r \
+             JOIN folders AS f ON f.id = r.folder_id) WHERE account_id = ?1"
+        ),
         [account],
     )
 }

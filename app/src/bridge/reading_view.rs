@@ -22,7 +22,7 @@ use my_mail_core::{
 };
 
 use super::list_rows::common;
-use super::mail_page::{Page, PublishedPage, publish};
+use super::mail_page::{Page, PublishedPage, SharedRoom, publish};
 use super::message_text::first_name;
 use super::reading_text as words;
 use super::when::Calendar;
@@ -98,6 +98,8 @@ pub(crate) struct Row {
     id: (PaneId, RowId),
     /// The words of the line; empty for a message, and all else is empty for the line.
     pub(crate) more: String,
+    /// The date heading above it; empty for none.
+    pub(crate) heading: String,
     pub(crate) open: bool,
     pub(crate) unread: bool,
     pub(crate) sender: String,
@@ -214,6 +216,7 @@ pub(crate) struct Face {
     pub(crate) state: &'static str,
     pub(crate) folder_text: String,
     pub(crate) count_text: String,
+    pub(crate) order_text: &'static str,
     pub(crate) missing_text: String,
     pub(crate) subject: String,
     pub(crate) unread: bool,
@@ -297,8 +300,8 @@ impl Message {
         self.read.message.id
     }
 
-    /// Takes a body; an HTML one becomes a page for the view.
-    fn set_body(&mut self, body: BodyState) {
+    /// Takes a body; an HTML one becomes a page for the view, with its pictures in `room`.
+    fn set_body(&mut self, body: BodyState, room: &SharedRoom) {
         if body == self.body {
             return;
         }
@@ -307,6 +310,7 @@ impl Message {
                 html.message.clone(),
                 html.remote,
                 html.parts.clone(),
+                room,
             ))),
             _ => None,
         };
@@ -341,8 +345,13 @@ pub(crate) struct ReadingView {
     target: Option<ReadingTarget>,
     ahead: Vec<MessageId>,
     messages: Vec<Message>,
+    /// What the pictures of all of them share: each showing has its own, since the views of the one
+    /// before are not gone yet when it begins.
+    room: SharedRoom,
     /// The lines in place of messages, each before the message at its `position`, in order.
     lines: Vec<Folded>,
+    /// The oldest is at the top. Of this showing: each conversation begins with its newest.
+    reversed: bool,
     total: u32,
     unread: u32,
     people: (Vec<Mailbox>, u32),
@@ -401,6 +410,9 @@ impl ReadingView {
         } else {
             face.state = "conversation";
             face.count_text = words::conversation(self.total, self.unread, &self.people);
+            if self.long() {
+                face.order_text = words::order(self.reversed);
+            }
             let missing: u32 = self.lines.iter().map(|line| line.not_here).sum();
             if missing > 0 && self.offline.contains(&first.read.message.account) {
                 face.missing_text = words::missing(missing);
@@ -416,6 +428,11 @@ impl ReadingView {
     /// Whether what is shown is one message, not a conversation.
     fn single(&self) -> bool {
         self.messages.len() == 1 && self.total <= 1
+    }
+
+    /// Whether it is a conversation that folds (DESIGN §3.25).
+    fn long(&self) -> bool {
+        self.total >= words::LONG
     }
 
     /// The messages whose senders' pictures always load, one for each sender, with the names.
@@ -437,9 +454,28 @@ impl ReadingView {
         let Some(pane) = self.shown else {
             return Vec::new();
         };
+        // While messages are folded, their line says which days are left out.
+        let headed = self.long() && self.lines.is_empty();
+        let mut section = None;
         self.lines()
+            .into_iter()
             .map(|line| match line {
-                Line::Message(message) => self.row(pane, message, calendar),
+                Line::Message(message) => {
+                    let mut row = self.row(pane, message, calendar);
+                    if headed {
+                        let time = message.read.message.received_at;
+                        // The rows of this week say their day themselves, until a heading stands above them.
+                        let here = match &section {
+                            None => calendar.older_section(time),
+                            Some(_) => Some(calendar.section(time)),
+                        };
+                        if here != section {
+                            row.heading = here.clone().unwrap_or_default();
+                            section = here;
+                        }
+                    }
+                    row
+                }
                 Line::More(folded) => more(pane, &folded, calendar),
             })
             .map(Rc::new)
@@ -447,15 +483,20 @@ impl ReadingView {
     }
 
     /// The rows from top to bottom.
-    fn lines(&self) -> impl Iterator<Item = Line<'_>> {
+    fn lines(&self) -> Vec<Line<'_>> {
         let here = |at: usize| {
             let lines = self.lines.iter().filter(move |line| line.position == at);
             lines.map(|line| Line::More(*line))
         };
         let messages = self.messages.iter().enumerate();
-        messages
+        let mut lines: Vec<Line<'_>> = messages
             .flat_map(move |(at, message)| here(at).chain([Line::Message(message)]))
             .chain(here(self.messages.len()))
+            .collect();
+        if self.reversed {
+            lines.reverse();
+        }
+        lines
     }
 
     fn row(&self, pane: PaneId, message: &Message, calendar: &Calendar) -> Row {
@@ -466,6 +507,7 @@ impl ReadingView {
         let mut row = Row {
             id: (pane, RowId::Message(summary.id)),
             more: String::new(),
+            heading: String::new(),
             open: self.is_open(message),
             unread: !summary.read,
             sender: words::sender(from, own),
@@ -505,7 +547,7 @@ impl ReadingView {
         match body {
             BodyState::Html(html) => {
                 row.pictures_blocked = html.pictures == RemotePictures::Blocked;
-                row.paper = html.message.report().sets_colours;
+                row.paper = html.message.report().wants_paper();
             }
             BodyState::Text(text) => {
                 row.body_text = text.text.as_str().into();
@@ -547,19 +589,16 @@ impl ReadingView {
         let another = selection.target != self.target;
         if another {
             self.target.clone_from(&selection.target);
-            match selection.target {
-                Some(target) => {
-                    self.panes += 1;
-                    let pane = PaneId(self.panes);
-                    self.wanted = Some(pane);
-                    self.send(ReadingCommand::Open { pane, target });
+            if let Some(target) = selection.target {
+                self.panes += 1;
+                let pane = PaneId(self.panes);
+                self.wanted = Some(pane);
+                self.send(ReadingCommand::Open { pane, target });
+            } else {
+                if let Some(pane) = self.wanted.take() {
+                    self.send(ReadingCommand::Close { pane });
                 }
-                None => {
-                    if let Some(pane) = self.wanted.take() {
-                        self.send(ReadingCommand::Close { pane });
-                    }
-                    self.clear();
-                }
+                self.clear();
             }
         }
         if selection.ahead != self.ahead {
@@ -587,7 +626,9 @@ impl ReadingView {
     fn clear(&mut self) {
         self.shown = None;
         self.messages.clear();
+        self.room = SharedRoom::default();
         self.lines.clear();
+        self.reversed = false;
         self.total = 0;
         self.unread = 0;
         self.people = Default::default();
@@ -609,8 +650,9 @@ impl ReadingView {
                 message,
                 body,
             } => {
+                let room = self.room.clone();
                 if let Some(message) = self.message(pane, message) {
-                    message.set_body(body);
+                    message.set_body(body, &room);
                 }
             }
             ReadingEvent::Attachments {
@@ -811,15 +853,26 @@ impl ReadingView {
 
     /// The showing and the message of a row.
     fn at(&self, row: usize) -> Option<(PaneId, &Message)> {
-        match (self.shown?, self.lines().nth(row)?) {
+        match (self.shown?, self.lines().get(row).copied()?) {
             (pane, Line::Message(message)) => Some((pane, message)),
             (_, Line::More(_)) => None,
         }
     }
 
+    /// Turns a long conversation round, and starts at its top.
+    pub(crate) fn turn_round(&mut self) {
+        if self.shown.is_none() || !self.long() {
+            return;
+        }
+        self.reversed = !self.reversed;
+        self.effects.push(Effect::Reveal);
+        let text = words::turned(self.reversed).to_owned();
+        self.effects.push(Effect::Announce(text));
+    }
+
     /// Unfolds what a line stands for: the newest hundred of it.
     pub(crate) fn show_more(&mut self, row: usize) {
-        let position = match self.lines().nth(row) {
+        let position = match self.lines().get(row) {
             Some(Line::More(folded)) => folded.position,
             _ => return,
         };
@@ -891,19 +944,25 @@ impl ReadingView {
             return None;
         }
         let sent = |message: &&Message| message.read.folder_role != FolderRole::Drafts;
-        let newest = self.messages.iter().rev().find(sent)?;
+        let newest = self.messages.iter().find(sent)?;
         Some((self.target.clone()?, newest.id()))
     }
 
     /// The row of the invitation that can be answered, of the newest message that has one.
     pub(crate) fn invitation_row(&self) -> Option<usize> {
-        let mut rows = (0..self.lines().count()).rev();
-        rows.find(|row| {
-            self.at(*row).is_some_and(|(_, message)| {
-                let invitation = message.invitation.as_ref();
-                invitation.is_some_and(|invitation| invitation.can_answer)
-            })
-        })
+        let asks = |line: &Line<'_>| {
+            let Line::Message(message) = line else {
+                return false;
+            };
+            let invitation = message.invitation.as_ref();
+            invitation.is_some_and(|invitation| invitation.can_answer)
+        };
+        let lines = self.lines();
+        if self.reversed {
+            lines.iter().rposition(asks)
+        } else {
+            lines.iter().position(asks)
+        }
     }
 
     pub(crate) fn copy_address(&mut self, row: usize, person: usize) {
@@ -1055,6 +1114,7 @@ fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
     Row {
         id: (pane, RowId::More(folded.from)),
         more: words::more(folded, calendar),
+        heading: String::new(),
         open: false,
         unread: false,
         sender: String::new(),

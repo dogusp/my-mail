@@ -22,13 +22,13 @@ use crate::ids::{AccountIdentity, parse_identity_key};
 use crate::secret::RefreshToken;
 
 /// The application id, the same as the Flatpak's.
-pub const APP_ID: &str = "io.github.dogusp.MyMail";
+pub const APP_ID: &str = "io.github.dogusp.my-mail";
 /// The schema attribute every item carries (`xdg:schema`, as libsecret names it), so password
 /// managers can tell what the item is.
-const SCHEMA: &str = "io.github.dogusp.MyMail.RefreshToken";
+const SCHEMA: &str = "io.github.dogusp.my-mail.RefreshToken";
 /// The schema of live-test credentials: another schema and another attribute set than real
 /// accounts, so the app never finds a test account and the live tests never find a real one.
-const LIVE_TEST_SCHEMA: &str = "io.github.dogusp.MyMail.LiveTestCredential";
+const LIVE_TEST_SCHEMA: &str = "io.github.dogusp.my-mail.LiveTestCredential";
 
 /// The test account a live-test credential belongs to (the `testing` skill: a Microsoft 365 work
 /// mailbox and an Outlook.com personal one, both created for testing).

@@ -13,9 +13,9 @@
 //! Items"). Microsoft adds that this "might take time", so a message that is still a draft counts
 //! as unsent only when it stays one for a while ([`SEND_PATIENCE`]).
 //!
-//! **Only what was just looked at.** `send` sends whatever the server has at that moment, and moving a
-//! draft to Deleted Items would move a message that was sent meanwhile. So both rest on the
-//! caller's look, and the client never repeats them, not even after an answer that says "not
+//! **Only what was just looked at.** `send` sends whatever the server has at that moment, moving a draft to
+//! Deleted Items would move a message that was sent meanwhile, and writing a draft writes over what
+//! another device wrote meanwhile. So the three rest on the caller's look, and the client never repeats them, not even after an answer that says "not
 //! done": the caller looks again first.
 //!
 //! **Creating** a draft twice leaves an extra one in Drafts. So a new draft carries a key the app
@@ -292,7 +292,8 @@ impl<T: AccessTokens> GraphClient<T> {
     }
 
     /// Writes everything of a draft over what the server has. The last writer wins: Graph
-    /// documents no way to say "only if nobody changed it".
+    /// documents no way to say "only if nobody changed it". So the caller compares the draft right before,
+    /// and this sends the request once: turned away or in doubt, it is compared again before the next one.
     ///
     /// Returns the draft as this request left it, which a look afterwards does not tell: somebody may
     /// have changed it in between. `None` when it was written and the answer does not say how it
@@ -307,7 +308,7 @@ impl<T: AccessTokens> GraphClient<T> {
         id: &MessageId,
         draft: &Draft,
     ) -> Result<Option<SavedDraft>, GraphError> {
-        let call = Call::patch(self.me(["messages", id.as_str()]))
+        let call = Call::patch(self.me(["messages", id.as_str()]), Repeat::Checked)
             .prefer(IMMUTABLE_IDS)
             .prefer(HTML_BODY)
             .json(&draft.to_json()?);
@@ -357,13 +358,7 @@ impl<T: AccessTokens> GraphClient<T> {
     pub async fn send_draft(&self, id: &MessageId) -> Result<(), GraphError> {
         let call = Call::post(self.me(["messages", id.as_str(), "send"]), Repeat::Checked)
             .prefer(IMMUTABLE_IDS);
-        self.done(&call).await.map_err(|error| {
-            if may_be_done(&error) {
-                GraphError::unknown(error)
-            } else {
-                error
-            }
-        })
+        self.done(&call).await.map_err(in_doubt)
     }
 
     /// Where a message that was sent is at this moment.
@@ -412,6 +407,16 @@ impl<T: AccessTokens> GraphClient<T> {
             tokio::time::sleep(pause.min(left)).await;
             pause = (pause * 2).min(LONGEST_LOOK);
         }
+    }
+}
+
+/// What a request that must not be done twice and is asked for once ended with: an outcome nobody knows when
+/// it may have been done.
+pub(crate) fn in_doubt(error: GraphError) -> GraphError {
+    if may_be_done(&error) {
+        GraphError::unknown(error)
+    } else {
+        error
     }
 }
 

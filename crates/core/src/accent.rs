@@ -163,6 +163,8 @@ pub struct AccentTokens {
     pub accent_hover: Rgb,
     /// What is selected.
     pub selection: Rgb,
+    /// The light theme's `selection`, for what is marked on white paper in either theme.
+    pub paper_selection: Rgb,
 }
 
 impl Default for AccentTokens {
@@ -240,6 +242,7 @@ impl AccentTokens {
             // White on dark and black on light always read.
             .unwrap_or(away);
         let accent = accent_of(strong);
+        let selection = ground.pane.mix(strong, if dark { 0.30 } else { 0.18 });
         Self {
             accent,
             accent_on: ground.accent_on,
@@ -248,7 +251,12 @@ impl AccentTokens {
             } else {
                 accent.mix(Rgb::BLACK, 0.22)
             },
-            selection: ground.pane.mix(strong, if dark { 0.30 } else { 0.18 }),
+            selection,
+            paper_selection: if dark {
+                Self::of(base, false).selection
+            } else {
+                selection
+            },
         }
     }
 }
@@ -320,6 +328,7 @@ mod tests {
                 let tokens = AccentTokens::of(colour.base(), is_dark);
                 let seen = [tokens.accent, tokens.accent_hover, tokens.selection];
                 assert_eq!(seen.map(|one| one.to_string()), expected, "{colour:?}");
+                assert_eq!(tokens.paper_selection.to_string(), light[2], "{colour:?}");
             }
         }
     }

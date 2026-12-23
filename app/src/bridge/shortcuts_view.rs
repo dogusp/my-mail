@@ -1,7 +1,9 @@
 //! What the shortcut sheet lists (DESIGN §3.14): the keys of the core's commands that the interface
 //! has, and what a search finds among them. Plain Rust, tested without Qt.
 
-use my_mail_core::commands::{COMMANDS, find_shortcuts, shortcuts};
+use my_mail_core::commands::{
+    COMMANDS, Group, find_shortcuts, message_window_shortcuts, shortcuts,
+};
 use my_mail_core::utf16_marks;
 
 use super::acting::Acting;
@@ -35,6 +37,16 @@ pub(crate) struct Sheet {
     pub(crate) count_text: String,
 }
 
+/// What a screen reader is told of a search: that it found nothing, if so, and what is marked.
+pub(crate) fn heard(nothing: &str, marked: &str) -> String {
+    let stop = if nothing.is_empty() || nothing.ends_with('.') {
+        ""
+    } else {
+        "."
+    };
+    format!("{nothing}{stop} {marked}").trim().to_owned()
+}
+
 /// The bytes of `name` where it has `wanted`, whatever the case; `None` when it has not.
 pub(crate) fn found(name: &str, wanted: &str) -> Option<std::ops::Range<usize>> {
     let wanted: Vec<char> = wanted.trim().chars().flat_map(char::to_lowercase).collect();
@@ -63,14 +75,17 @@ pub(crate) fn marks(name: &str, wanted: &str) -> String {
     found(name, wanted).map_or_else(String::new, |range| utf16_marks(name, &[range]))
 }
 
-/// The sheet for what was typed.
-pub(crate) fn sheet(text: &str) -> Sheet {
+/// The sheet for what was typed, in the main window or in that of a single message.
+pub(crate) fn sheet(text: &str, in_window: bool) -> Sheet {
     let wanted = text.trim();
-    let groups = if wanted.is_empty() {
-        shortcuts()
+    let mut groups = if in_window {
+        message_window_shortcuts()
     } else {
-        find_shortcuts(wanted)
+        shortcuts()
     };
+    if !wanted.is_empty() {
+        groups = find_shortcuts(groups, wanted);
+    }
     let nothing = Acting::default();
     // Keys of what is not built yet would do nothing.
     let works = |keys: &str| {
@@ -103,7 +118,11 @@ pub(crate) fn sheet(text: &str) -> Sheet {
         if !lines.is_empty() {
             sections.push(Section {
                 title: group.title(),
-                column: i32::try_from(group.column()).unwrap_or(0),
+                column: match group {
+                    // The window's three groups have a column each.
+                    Group::Writing if in_window => 1,
+                    group => i32::try_from(group.column()).unwrap_or(0),
+                },
                 lines,
             });
         }
@@ -146,7 +165,7 @@ mod tests {
 
     #[test]
     fn everything_that_works_is_listed_in_groups() {
-        let all = sheet("");
+        let all = sheet("", false);
         assert_eq!(all.sections[0].title, "Messages");
         assert_eq!((all.empty_text.as_str(), all.count_text.as_str()), ("", ""));
         let names = names(&all);
@@ -157,20 +176,38 @@ mod tests {
 
     #[test]
     fn a_search_marks_what_it_found() {
-        let found = sheet("archi");
+        let found = sheet("archi", false);
         assert_eq!(names(&found), ["Archive"]);
         assert_eq!(found.sections[0].lines[0].marks, "0+5");
         assert_eq!(found.count_text, "1 shortcut");
-        let other = sheet("trash");
+        let other = sheet("trash", false);
         assert_eq!(names(&other)[0], "Delete");
         assert_eq!(other.sections[0].lines[0].note, "also: trash");
-        let keys = sheet("backspace");
+        let keys = sheet("backspace", false);
         assert_eq!(names(&keys), ["Archive"]);
         assert_eq!(keys.sections[0].lines[0].note, "");
-        let none = sheet("xyz");
-        assert!(none.sections.is_empty());
+        let none = sheet("xyz", false);
+        assert_eq!(none.sections, [] as [Section; 0]);
         assert_eq!(none.empty_text, "No shortcut matches “xyz”.");
         assert_eq!(none.count_text, "");
+    }
+
+    #[test]
+    fn the_window_of_a_message_lists_its_own_keys() {
+        let all = sheet("", true);
+        let columns: Vec<_> = all
+            .sections
+            .iter()
+            .map(|one| (one.title, one.column))
+            .collect();
+        assert_eq!(columns, [("Messages", 0), ("Writing", 1), ("Window", 2)]);
+        let names = names(&all);
+        assert!(names.contains(&"Archive") && names.contains(&"Close this window"));
+        assert!(!names.contains(&"Search") && !names.contains(&"Settings"));
+        assert_eq!(
+            sheet("inbox", true).empty_text,
+            "No shortcut matches “inbox”."
+        );
     }
 
     #[test]

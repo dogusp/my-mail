@@ -240,6 +240,34 @@ fn assert_closed_cleanly(status: ExitStatus, lines: &[String], expected_reason: 
     );
 }
 
+/// Whatever the user's limit is: a core dump would hold mail and tokens.
+#[test]
+fn a_crash_leaves_no_core_dump() {
+    let command = app();
+    let mut unlimited = Command::new("sh");
+    unlimited.args([
+        "-c",
+        "ulimit -S -c \"$(ulimit -H -c)\"; exec \"$0\"",
+        BINARY,
+    ]);
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => unlimited.env(name, value),
+            None => unlimited.env_remove(name),
+        };
+    }
+    let mut app = Running::spawn(unlimited, &[]);
+    app.wait_for("window created", START_TIMEOUT);
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", app.child.id()))
+        .expect("the application runs");
+    let core = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max core file size"))
+        .expect("the limit is listed");
+    let soft = core.split_whitespace().next();
+    assert!(matches!(soft, Some("0" | "1")), "{core}");
+}
+
 /// A crash ends the process with its own signal, and leaves what the next start needs to say so.
 #[test]
 fn a_crash_is_noted_and_the_next_start_reads_it() {
@@ -458,6 +486,35 @@ fn a_core_that_cannot_start_is_reported_and_the_exit_status_says_so() {
         !text.contains("window created"),
         "no window without a core: {text}"
     );
+}
+
+/// The same for the server the tests get remote pictures from: one that is set but not usable, or
+/// is not on this computer, stops the app before anything is fetched from anywhere.
+#[test]
+fn an_unusable_picture_server_stops_the_app() {
+    let here = env!("CARGO_MANIFEST_DIR").to_owned() + "/Cargo.toml";
+    for bad in [
+        String::new(),
+        "example.com".to_owned(),
+        "example.com@127.0.0.1:1".to_owned(),
+        "example.com@127.0.0.1:1@/nowhere.der".to_owned(),
+        format!("example.com@nowhere@{here}"),
+        format!("example.com@192.0.2.1:443@{here}"),
+        format!("@127.0.0.1:1@{here}"),
+        format!("example.com@127.0.0.1:1@{here}"),
+    ] {
+        let output = app()
+            .env(my_mail::TEST_PICTURES_VAR, &bad)
+            .output()
+            .expect("the application runs");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{bad:?}: {text}");
+        assert!(
+            text.contains("MY_MAIL_TEST_PICTURE_SERVER names no usable server"),
+            "{bad:?}: {text}"
+        );
+        assert!(!text.contains("core started"), "nothing starts: {text}");
+    }
 }
 
 /// The tests' builds read a fake identity platform from the environment; one that is set but not

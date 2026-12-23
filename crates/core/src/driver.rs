@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use my_mail_model::AccountId;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 
@@ -172,6 +173,29 @@ impl MailCore {
         self.accounts.as_ref()?.daily.as_ref()
     }
 
+    fn writing(&self) -> Option<&mpsc::UnboundedSender<writing::Input>> {
+        self.accounts.as_ref()?.writing.as_ref()
+    }
+
+    /// Asks the writing hub first, which knows the mails that are open, and gives the manager what it
+    /// says. The manager does not wait for it meanwhile, and asks the store itself if the hub is gone.
+    fn describe_removal(&self, account: AccountId) -> Option<Work> {
+        let accounts = self.accounts.as_ref()?.inputs.clone();
+        let (reply, answer) = oneshot::channel();
+        let _ = self
+            .writing()?
+            .send(writing::Input::NotOnServer { account, reply });
+        Some(Box::pin(async move {
+            let input = match answer.await {
+                Ok(result) => Input::NotOnServer { account, result },
+                Err(_) => Input::Command(Command::DescribeRemoval { account }),
+            };
+            if accounts.send(input).is_err() {
+                tracing::error!("the account manager has stopped; the question is dropped");
+            }
+        }))
+    }
+
     /// The same, with the application's hub.
     pub(crate) fn with_app(mut self, inputs: mpsc::UnboundedSender<app::Input>, hub: Work) -> Self {
         self.app = Some((inputs, Some(hub)));
@@ -308,6 +332,9 @@ impl Handler for MailCore {
                 if let Some(daily) = self.daily() {
                     daily.notify(command);
                 }
+            }
+            Command::DescribeRemoval { account } if self.writing().is_some() => {
+                return self.describe_removal(account);
             }
             command => match &self.accounts {
                 Some(accounts) => {
@@ -495,6 +522,8 @@ pub(crate) async fn run_started<H: Handler>(
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use my_mail_store::NotOnServer;
+
     use super::*;
     use crate::command::CommandSender;
     use crate::{
@@ -570,6 +599,58 @@ mod tests {
 
     fn query() -> Message {
         Message::Command(Command::QueryStatus)
+    }
+
+    /// The hub that knows what is open is asked first; one that is gone keeps nobody waiting.
+    #[test]
+    fn the_question_before_a_removal_goes_through_the_writing_hub() {
+        block_on(async {
+            let (events, _heard) = mpsc::unbounded_channel();
+            let events = EventSink::new(events);
+            let (inputs, mut manager) = mpsc::unbounded_channel();
+            let (writing, mut hub) = mpsc::unbounded_channel();
+            let mut core = MailCore {
+                accounts: Some(AccountsLink {
+                    inputs,
+                    initial: Vec::new(),
+                    run: None,
+                    mail: None,
+                    reading: None,
+                    writing: Some(writing),
+                    daily: None,
+                    search: None,
+                }),
+                ..MailCore::default()
+            };
+            let account = AccountId::random();
+            let question = || Command::DescribeRemoval { account };
+            let work = core.handle(question(), &events).expect("it waits");
+            let work = tokio::spawn(work);
+            let Some(writing::Input::NotOnServer { reply, .. }) = hub.recv().await else {
+                panic!("the hub was not asked");
+            };
+            assert!(manager.try_recv().is_err(), "nobody answers for it");
+            let lacks = NotOnServer {
+                changes: 3,
+                ..NotOnServer::default()
+            };
+            reply.send(Ok(lacks.clone())).unwrap();
+            work.await.unwrap();
+            assert!(matches!(
+                manager.recv().await,
+                Some(Input::NotOnServer { result: Ok(there), .. }) if there == lacks
+            ));
+
+            drop(hub);
+            core.handle(question(), &events).expect("it goes on").await;
+            assert!(matches!(
+                manager.recv().await,
+                Some(Input::Command(Command::DescribeRemoval { .. }))
+            ));
+            core.accounts.as_mut().unwrap().writing = None;
+            assert!(core.handle(question(), &events).is_none());
+            assert!(manager.recv().await.is_some(), "without mail, at once");
+        });
     }
 
     #[test]

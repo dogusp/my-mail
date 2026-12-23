@@ -2,6 +2,9 @@
 //! what the user sees, and what is left on the server.
 
 mod elsewhere;
+mod interleavings;
+mod leaving;
+mod meanwhile;
 mod proof;
 mod quitting;
 mod sending;

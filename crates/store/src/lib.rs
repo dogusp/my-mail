@@ -36,6 +36,7 @@ mod error;
 mod files;
 mod folders;
 mod list;
+mod losses;
 mod messages;
 mod missing;
 mod pane;
@@ -72,6 +73,7 @@ pub use list::{
     AccountCounts, ConversationRow, ConversationWindow, FavouriteCounts, FolderCounts, ListRow,
     MAX_WINDOW, RowKey, Window, WindowStart,
 };
+pub use losses::NotOnServer;
 pub use messages::{MessageChange, MessagePage, MessagesApplied};
 pub use missing::MissingMessage;
 pub use pane::{Collapsed, PaneRow};
@@ -85,7 +87,7 @@ pub use search::{
     SearchOrder,
 };
 pub use space::ToFetch;
-pub use store::{NotOnServer, PURGE_CHUNK, Store};
+pub use store::{PURGE_CHUNK, Store};
 pub use sync::SyncState;
 pub use writing::{
     DraftFile, DraftRow, KnownPerson, NewDraft, NewDraftFile, Origin, OutboxRow, ServerCopy,

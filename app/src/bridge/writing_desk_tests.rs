@@ -126,6 +126,7 @@ impl Bench {
             signature: ShownSignature::Kept(SignatureId(1)),
             has_quote: kind != DraftKind::New,
             files: Vec::new(),
+            copying: Vec::new(),
             save: SaveState::Nothing,
             audience: None,
         }
@@ -201,7 +202,7 @@ fn an_answer_is_written_above_what_is_read_and_a_forward_in_a_window() {
     let mut bench = Bench::new();
     let reply = bench.reply(7);
     assert_eq!(bench.desk.inline(), Some(reply));
-    assert!(bench.desk.windows().is_empty());
+    assert_eq!(bench.desk.windows(), [] as [ComposeId; 0]);
     assert_eq!(
         bench.face(reply).quote_intro,
         "On Tuesday 15 December 2026, 09:00, Tom Becker wrote:"
@@ -301,7 +302,7 @@ fn an_answer_that_comes_after_its_message_left_is_not_shown() {
     );
     bench.arrives(bench.state(id, DraftKind::Reply));
     assert_eq!(bench.desk.inline(), None);
-    assert!(bench.desk.windows().is_empty());
+    assert_eq!(bench.desk.windows(), [] as [ComposeId; 0]);
 }
 
 #[test]
@@ -776,7 +777,7 @@ fn an_account_removed_meanwhile_leaves_the_mail_open() {
     // And when none is left, it closes.
     bench.closed(id, Closed::NoAccount);
     assert_eq!(bench.desk.take_effects(), []);
-    assert!(bench.desk.windows().is_empty());
+    assert_eq!(bench.desk.windows(), [] as [ComposeId; 0]);
 }
 
 #[test]
@@ -874,7 +875,7 @@ fn closing_while_a_save_runs_waits_for_the_core() {
             online: false,
         },
     );
-    assert!(bench.desk.windows().is_empty());
+    assert_eq!(bench.desk.windows(), [] as [ComposeId; 0]);
 }
 
 #[test]
@@ -1090,7 +1091,7 @@ fn an_answer_in_a_messages_own_window_stays_there() {
     assert_eq!(bench.desk.over(message(7)), Some(id));
     assert_eq!(bench.desk.over(message(9)), None);
     assert_eq!(bench.desk.inline(), None);
-    assert!(bench.desk.windows().is_empty());
+    assert_eq!(bench.desk.windows(), [] as [ComposeId; 0]);
     // The reading pane has an answer of its own to the same message.
     let inline = bench.reply(7);
     assert_eq!(bench.desk.inline(), Some(inline));
@@ -1290,7 +1291,7 @@ fn a_draft_changed_elsewhere_can_be_looked_at_or_kept() {
 
     bench.hear(changed(true));
     assert_eq!(bench.desk.take_effects(), [], "said over its text");
-    assert_eq!(bench.desk.notes(id).other, Some(None));
+    assert_eq!(bench.desk.notes(id).other, Some(Changed(None)));
     bench.desk.show_other_version(id);
     let (_, start) = bench.opening();
     assert_eq!(start, Start::OtherVersion(draft(3)));
@@ -1301,6 +1302,11 @@ fn a_draft_changed_elsewhere_can_be_looked_at_or_kept() {
     let drop = WritingCommand::DropOtherVersion { draft: draft(3) };
     assert_eq!(bench.sent(), [drop]);
     assert_eq!(bench.desk.notes(id).other, None);
+    // It was changed there once more before it could be deleted.
+    bench.hear(changed(true));
+    assert_eq!(bench.desk.notes(id).other, Some(Changed(None)));
+    bench.desk.keep_this_version(id);
+    assert_eq!(bench.sent().len(), 1);
 
     // Sent or deleted there, or its window is closed: a toast says it.
     bench.hear(changed(false));
@@ -1315,4 +1321,109 @@ fn a_draft_changed_elsewhere_can_be_looked_at_or_kept() {
     bench.desk.take_effects();
     bench.hear(changed(true));
     bench.told();
+}
+
+#[test]
+fn a_mail_that_goes_takes_nothing_more_unless_it_waits() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let name = SafeFileName::new("photos.zip");
+    let state = |bench: &Bench, copying: bool, save| DraftState {
+        copying: copying.then(|| name.clone()).into_iter().collect(),
+        save,
+        ..bench.state(id, DraftKind::New)
+    };
+    let shows = |bench: &Bench| {
+        let face = bench.face(id);
+        (face.held, face.save_text)
+    };
+    let wait = "photos.zip is attached";
+    assert!(!bench.face(id).held);
+    bench.desk.send_mail(id, false);
+    assert!(bench.face(id).held);
+
+    // A file is still being copied: the mail can be written on, and it is said why it is still there.
+    let copying = state(&bench, true, SaveState::Saving);
+    bench.hear(WritingEvent::State(Box::new(copying.clone())));
+    assert_eq!(shows(&bench), (false, format!("Will send when {wait}")));
+    // Closing does not take the sending back.
+    bench.desk.close(id, false);
+    assert_eq!(shows(&bench), (false, format!("Will send when {wait}")));
+    let ready = state(&bench, false, SaveState::Saving);
+    bench.hear(WritingEvent::State(Box::new(ready.clone())));
+    assert_eq!(shows(&bench), (true, "Saving\u{2026}".to_owned()));
+
+    // Whatever says that it stays gives it back.
+    let stays = [
+        WritingEvent::Blocked {
+            compose: id,
+            blocker: SendBlocker::NoRecipient,
+        },
+        WritingEvent::Asked {
+            compose: id,
+            question: Question::Subject,
+        },
+        WritingEvent::CannotKeep {
+            compose: id,
+            problem: problem(ProblemReason::Storage),
+        },
+        WritingEvent::State(Box::new(state(
+            &bench,
+            false,
+            SaveState::Error(problem(ProblemReason::Storage)),
+        ))),
+    ];
+    for event in stays {
+        bench.desk.send_mail(id, false);
+        assert!(bench.face(id).held);
+        bench.hear(event);
+        assert!(!bench.face(id).held);
+    }
+
+    bench.hear(WritingEvent::State(Box::new(copying)));
+    bench.desk.close(id, false);
+    assert_eq!(shows(&bench), (false, format!("Will close when {wait}")));
+    // Throwing it away waits for nothing.
+    bench.desk.discard(id);
+    assert!(bench.face(id).held);
+}
+
+#[test]
+fn somebody_half_typed_is_asked_for_before_the_mail_goes() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    assert_eq!(bench.desk.typed(id, Field::To, "tom"), "tom");
+    assert_eq!(bench.sent(), [], "the core has whole entries only");
+    bench.desk.send_mail(id, false);
+    bench.sent();
+    bench.desk.typed(id, Field::To, "tom@");
+    let edited = [WritingCommand::Edited { compose: id }];
+    assert_eq!(bench.sent(), edited);
+    let texts = || ["<p>New</p>", "", ""].map(str::to_owned);
+    // It is asked for while it waits: there is still more to come.
+    bench.desk.content(id, texts());
+    let sent = bench.sent();
+    assert!(matches!(sent[0], WritingCommand::Content { .. }));
+    assert_eq!(sent[1..], edited);
+    bench.desk.add(id, Field::To, "tom@example.com");
+    bench.sent();
+    bench.desk.content(id, texts());
+    let sent = bench.sent();
+    assert!(matches!(sent[..], [WritingCommand::Content { .. }]));
+}
+
+#[test]
+fn a_version_of_another_device_that_was_kept_is_said() {
+    let mut bench = Bench::new();
+    bench.hear(WritingEvent::Notice(Notice::OtherKept {
+        draft: draft(3),
+        subject: "Site plan".to_owned(),
+        changed_at: None,
+    }));
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "\u{201c}Site plan\u{201d} was changed on another device too. That version is still in Drafts."
+    );
+    assert!(told.offer.is_none() && !told.error);
 }

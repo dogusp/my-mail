@@ -20,7 +20,10 @@ ListModel {
     property string otherLabel: "Other · 3"
     property string filter: "all"
     property string sort: "date"
+    property string peopleText: "From"
     property bool reversed: false
+    readonly property string orderText: sort === "date" ? "Newest first" : "A to Z"
+    readonly property string reversedText: sort === "date" ? "Oldest first" : "Z to A"
     property bool conversations: true
     property bool canGroup: true
     property string signInText

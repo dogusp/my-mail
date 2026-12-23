@@ -11,6 +11,8 @@ use url::Url;
 
 use desk::{Answer, App, Desk, PEOPLE, Visit, first_sign_in, follow, keysym, open_accounts, shown};
 
+const BACKSPACE: u32 = 0xff08;
+
 #[test]
 fn signing_in_from_first_start_and_adding_the_same_account_again() {
     let Some(desk) = Desk::new() else {
@@ -168,6 +170,91 @@ fn removing_an_account_undo_and_after_the_toast() {
     app.quit();
 }
 
+/// The keyboard goes from what closes to `item` with nothing between, and stays there when the fade is
+/// over: a key pressed meanwhile never reaches what is behind the dialog.
+fn goes_straight_to(app: &mut App, item: &str) {
+    let moved = app.expect("focus moved item=");
+    assert!(moved.contains(&format!("item={item} ")), "first: {moved}");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let later = app.drain();
+    let later: Vec<&String> = later
+        .iter()
+        .filter(|line| line.contains("focus moved"))
+        .collect();
+    assert!(later.is_empty(), "and then: {later:#?}");
+}
+
+#[test]
+fn removing_an_account_with_a_change_that_waits_asks_first() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    // The sign-in may have read past them.
+    for line in [
+        "state=\"rows\" rows=3 filter",
+        "sync state shown state=\"synced\"",
+    ] {
+        if !app.seen.iter().any(|seen| seen.contains(line)) {
+            app.expect(line);
+        }
+    }
+    let archived = |desk: &Desk| {
+        let mailbox = desk.graph.mailbox();
+        let mut messages = mailbox.messages.values();
+        messages.any(|message| message.folder == "f-archive")
+    };
+    // Before a message is opened: an answer on its way would say that the network is there.
+    desk.network(false);
+    app.expect("sync state shown state=\"offline\"");
+    app.press(&[keysym::HOME]);
+    app.expect("message selected row=0");
+    app.press(&[BACKSPACE]);
+    app.expect("state=\"rows\" rows=2 filter");
+    open_accounts(&mut app);
+
+    // Escape, then Enter on Cancel: the account stays.
+    for key in [keysym::ESCAPE, keysym::RETURN] {
+        app.press(&[keysym::DELETE]);
+        // The archived message, and perhaps one that was read by opening it.
+        app.expect("removal asked ");
+        app.focus("confirmCancel");
+        app.press(&[key]);
+        goes_straight_to(&mut app, "accountList");
+        assert_eq!(desk.rows(), [(PEOPLE[0].address.to_owned(), false)]);
+    }
+
+    // "Remove anyway", then Undo: it is back, and the change still goes to the server.
+    app.press(&[keysym::DELETE]);
+    app.focus("confirmCancel");
+    app.press(&[keysym::TAB]);
+    app.focus("confirmAct");
+    app.press(&[keysym::RETURN]);
+    app.expect_each(&["accounts shown count=0", "undoable=true"]);
+    assert_eq!(desk.rows(), [(PEOPLE[0].address.to_owned(), true)]);
+    app.press(&[keysym::CONTROL, keysym::Z]);
+    app.expect("accounts shown count=1");
+    assert!(!archived(&desk), "the server knows nothing of it");
+    desk.network(true);
+    desk.wait_until("the change reaches the server", archived);
+
+    // Nothing waits any more: no question.
+    app.expect("sync state shown state=\"synced\"");
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    open_accounts(&mut app);
+    let mark = app.seen.len();
+    app.press(&[keysym::DELETE]);
+    app.expect_each(&["accounts shown count=0", "undoable=true"]);
+    assert!(
+        !app.seen[mark..]
+            .iter()
+            .any(|line| line.contains("removal asked"))
+    );
+    app.quit();
+}
+
 #[test]
 fn the_list_and_its_order_survive_a_restart() {
     let Some(desk) = Desk::new() else {
@@ -230,7 +317,7 @@ fn signing_in_again_and_a_wrong_account_then_try_again() {
     desk.wait_until("the sign-in is renewed", |desk| {
         desk.token(0).as_deref() == Some("FAKE-REFRESH-TOKEN-2")
     });
-    app.focus("accountList");
+    app.expect_state("focus moved", "item=accountList ");
 
     // Again, but someone else signs in on Microsoft's page: state 11, nothing changes.
     desk.person.store(1, Ordering::SeqCst);

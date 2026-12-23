@@ -933,3 +933,44 @@ fn without_mail_it_says_that_there_is_nothing() {
         ["Agenda.Agenda", "Agenda.Card", "Agenda.DetailsGone"]
     );
 }
+
+/// What was asked before the network went away can still be answered. It is shown, and proves nothing about
+/// the connection.
+#[tokio::test]
+async fn an_answer_from_before_the_drop_does_not_end_offline() {
+    for status in [200, 500] {
+        let mut bench = Bench::new(1, morning()).await;
+        bench.current().await;
+        let slow = ResponseTemplate::new(status)
+            .set_body_json(morning().1)
+            .set_delay(Duration::from_millis(400));
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/calendarView"))
+            .respond_with(slow)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&bench.server)
+            .await;
+        bench.clock.pass(6 * MINUTE, true);
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while bench.requests().await < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bench.network.send_replace(Connectivity::Offline);
+        let offline = |known: &Known| matches!(known, Known::AsOf { offline: true, .. });
+        bench.agenda(|agenda| offline(&agenda.known)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        for event in bench.settle().await {
+            if let AgendaEvent::Agenda(agenda) = event {
+                assert!(offline(&agenda.known), "{status}: {:?}", agenda.known);
+            }
+        }
+        assert_eq!(bench.requests().await, 2);
+        // Nobody says any more whether there is a network: it is tried at once.
+        bench.network.send_replace(Connectivity::Unknown);
+        bench.current().await;
+        assert_eq!(bench.requests().await, 3);
+        bench.stop().await;
+    }
+}

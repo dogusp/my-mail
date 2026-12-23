@@ -111,6 +111,7 @@ FocusScope {
                 id: sortMenu
 
                 objectName: "resultsMenu"
+                name: sortButton.text
                 x: parent ? parent.width - width : 0
                 y: parent ? parent.height + Theme.space4 : 0
 

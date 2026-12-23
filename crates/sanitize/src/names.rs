@@ -267,45 +267,67 @@ pub(crate) fn is_void(element: &str) -> bool {
     matches!(element, "br" | "col" | "hr" | "img" | "wbr")
 }
 
-/// Elements that start on a line of their own, for the text of a message without its markup.
-pub(crate) fn is_block(element: &str) -> bool {
+/// Whether a height is no more than the least an element has: a table grows with what is in it, and a
+/// picture has nothing in it.
+pub(crate) fn grows(name: &str) -> bool {
     matches!(
-        element,
-        "address"
-            | "article"
-            | "aside"
-            | "blockquote"
-            | "caption"
-            | "center"
-            | "dd"
-            | "dir"
-            | "div"
-            | "dl"
-            | "dt"
-            | "figcaption"
-            | "figure"
-            | "footer"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "header"
-            | "hgroup"
-            | "hr"
-            | "li"
-            | "main"
-            | "menu"
-            | "nav"
-            | "ol"
-            | "p"
-            | "pre"
-            | "section"
+        name,
+        "img"
             | "table"
+            | "tbody"
+            | "thead"
+            | "tfoot"
             | "tr"
-            | "ul"
+            | "td"
+            | "th"
+            | "col"
+            | "colgroup"
+            | "hr"
     )
+}
+
+/// Elements that start on a line of their own in the text of a message ([`plain_text`]'s way of reading
+/// it).
+pub const LINE_ELEMENTS: [&str; 34] = [
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "caption",
+    "center",
+    "dd",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "figcaption",
+    "figure",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "tr",
+    "ul",
+];
+
+/// Whether an element starts on a line of its own.
+pub(crate) fn is_block(element: &str) -> bool {
+    LINE_ELEMENTS.contains(&element)
 }
 
 /// Whether an id, a class or an anchor name is one of ours.

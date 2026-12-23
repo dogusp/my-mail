@@ -98,7 +98,25 @@ pub(crate) fn folded(row: &Row) -> String {
 }
 
 /// From how many messages on a conversation says who is in it (DESIGN §3.25).
-const LONG: u32 = 10;
+pub(crate) const LONG: u32 = 10;
+
+/// The button that turns a long conversation round, named for what it brings.
+pub(crate) const fn order(reversed: bool) -> &'static str {
+    if reversed {
+        "Newest first"
+    } else {
+        "Oldest first"
+    }
+}
+
+/// For screen readers, when it was turned round.
+pub(crate) const fn turned(reversed: bool) -> &'static str {
+    if reversed {
+        "The oldest message is at the top."
+    } else {
+        "The newest message is at the top."
+    }
+}
 
 /// Under the subject: "3 messages", a long one "34 messages · 2 unread · Jonas, Mara, Priya and 5
 /// more".
@@ -108,10 +126,10 @@ pub(crate) fn conversation(total: u32, unread: u32, people: &(Vec<Mailbox>, u32)
         return text;
     }
     if unread > 0 {
-        text.push_str(&format!(" · {unread} unread"));
+        text = format!("{text} · {unread} unread");
     }
-    let (named, more) = people;
-    let names: Vec<&str> = named
+    let (known, more) = people;
+    let names: Vec<&str> = known
         .iter()
         .map(first_name)
         .filter(|name| !name.is_empty())
@@ -288,10 +306,12 @@ const GB: u64 = 1 << 30;
 
 fn unit(bytes: u64) -> (&'static str, u64) {
     // What would round to 1024 of a unit is one of the next.
-    match bytes {
-        ..1_048_064 => ("KB", KB),
-        ..1_073_689_396 => ("MB", MB),
-        _ => ("GB", GB),
+    if bytes < 1_048_064 {
+        ("KB", KB)
+    } else if bytes < 1_073_689_396 {
+        ("MB", MB)
+    } else {
+        ("GB", GB)
     }
 }
 
@@ -410,7 +430,7 @@ pub(crate) fn quoted(title: &str) -> String {
 
 /// The row of an invitation.
 pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Cell> {
-    let (mut when, tile) = match invitation.time {
+    let (mut when, date) = match invitation.time {
         Some(InvitationTime::Timed { start, end }) => calendar.meeting(start, end),
         Some(InvitationTime::AllDay { first, last }) => calendar.whole_days(first, last),
         None => (String::new(), Tile::default()),
@@ -459,9 +479,9 @@ pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Ce
             title.into()
         },
         when.into(),
-        tile.month.into(),
-        tile.day.into(),
-        tile.weekday.into(),
+        date.month.into(),
+        date.day.into(),
+        date.weekday.into(),
         availability.into(),
         availability_text.into(),
         Cell::Flag(invitation.can_answer),

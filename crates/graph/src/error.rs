@@ -313,6 +313,11 @@ pub enum GraphError {
     #[error("the request came too late after its check")]
     CheckAgain,
 
+    /// Not done: the message is no draft any more. It was sent or deleted since it was looked at, and a file
+    /// added or removed now would only change what Sent Items says was sent.
+    #[error("the message is not a draft any more")]
+    NotADraft,
+
     /// The service failed or was busy, and the retries ran out.
     #[error("Microsoft Graph is unavailable ({error})")]
     ServiceUnavailable {
@@ -437,9 +442,10 @@ impl GraphError {
             },
             Self::Unauthorized { .. } => ErrorKind::SignInAgain,
             Self::Offline(_) | Self::Network(_) => ErrorKind::Offline,
-            Self::Throttled { .. } | Self::MailboxPaused { .. } | Self::CheckAgain => {
-                ErrorKind::Throttled
-            }
+            Self::Throttled { .. }
+            | Self::MailboxPaused { .. }
+            | Self::CheckAgain
+            | Self::NotADraft => ErrorKind::Throttled,
             Self::ServiceUnavailable { .. } | Self::Timeout(_) | Self::Stalled => {
                 ErrorKind::ServiceUnavailable
             }

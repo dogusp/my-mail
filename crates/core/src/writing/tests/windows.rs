@@ -283,6 +283,10 @@ async fn a_change_on_another_device_is_kept_beside_ours() {
             ..
         }
     ));
+    // Ours is a draft of its own on this computer when it is told, and goes to the server after that.
+    let row = bench.store.drafts().await.unwrap().remove(0);
+    assert!(!row.dropped);
+    ours_is_there(&bench).await;
     let mut texts: Vec<_> = bench
         .graph
         .drafts()
@@ -318,6 +322,15 @@ async fn a_change_on_another_device_is_kept_beside_ours() {
     bench.stop().await;
 }
 
+/// Both versions are on the server.
+async fn ours_is_there(bench: &Bench) {
+    bench
+        .until("ours is there, too", async || {
+            bench.graph.drafts().len() == 2
+        })
+        .await;
+}
+
 /// A draft that another device changed too, as the notice says.
 async fn parted(bench: &mut Bench) -> (ComposeId, DraftId) {
     let compose = bench.written("mine").await;
@@ -332,6 +345,7 @@ async fn parted(bench: &mut Bench) -> (ComposeId, DraftId) {
     let Notice::ChangedElsewhere { draft, .. } = notice else {
         unreachable!()
     };
+    ours_is_there(bench).await;
     (compose, draft)
 }
 

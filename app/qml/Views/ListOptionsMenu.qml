@@ -6,12 +6,10 @@ import MyMail
 Menu {
     id: options
 
+    name: "Sort and view"
+
     required property var messages
     required property var mainView
-
-    // The two directions of a sort, in the words that fit what is sorted.
-    readonly property list<string> directions: messages.sort === "date" ? ["Newest first", "Oldest first"]
-                                             : ["A to Z", "Z to A"]
 
     MenuLabel { text: "Sort by" }
 
@@ -24,7 +22,8 @@ Menu {
     }
     MenuItem {
         objectName: "sortFrom"
-        text: "From"
+        // "To" in Sent Items and Drafts.
+        text: options.messages.peopleText
         markable: true
         marked: options.messages.sort === "from"
         onTriggered: options.messages.sortBy("from")
@@ -41,14 +40,14 @@ Menu {
 
     MenuItem {
         objectName: "orderNatural"
-        text: options.directions[0]
+        text: options.messages.orderText
         markable: true
         marked: !options.messages.reversed
         onTriggered: options.messages.setReversed(false)
     }
     MenuItem {
         objectName: "orderReversed"
-        text: options.directions[1]
+        text: options.messages.reversedText
         markable: true
         marked: options.messages.reversed
         onTriggered: options.messages.setReversed(true)

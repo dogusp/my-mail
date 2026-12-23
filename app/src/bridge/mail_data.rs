@@ -56,6 +56,12 @@ impl MailData {
         self.trees.get(&id)
     }
 
+    /// Whether anything in an account's folders is unread.
+    pub(crate) fn has_unread(&self, id: AccountId) -> bool {
+        self.tree(id)
+            .is_some_and(|tree| tree.rows.iter().any(|folder| folder.unread > 0))
+    }
+
     pub(crate) fn favourites(&self) -> Option<&Favourites> {
         self.favourites.as_ref()
     }

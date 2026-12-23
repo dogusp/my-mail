@@ -12,10 +12,11 @@ T.Dialog {
     id: control
 
     property Item initialFocusItem: null
-    property Item returnFocusTo: null
+    property alias returnFocusTo: focusKeeper.returnFocusTo
     // Whether the keyboard opened it.
     property bool openedFromKeyboard: false
-    property string name
+    // What it asks for, for screen readers.
+    required property string name
 
     // Opens it under `anchor`; `fromKeyboard` shows the focus it moves.
     function openUnder(anchor: Item, fromKeyboard: bool) {
@@ -64,11 +65,17 @@ T.Dialog {
         return false
     }
 
+    // Gives the focus back first (PopupFocus.leave()).
+    function close() {
+        keeper.close()
+    }
+
+    title: name
     padding: Theme.menuPadding
     margins: Theme.space6
     focus: true
     modal: false
-    closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
+    closePolicy: keeper.leaving ? T.Popup.NoAutoClose : T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
 
     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
                             implicitContentWidth + leftPadding + rightPadding)
@@ -89,16 +96,13 @@ T.Dialog {
         if (!focusIsInside())
             takeFocus()
     }
-    onClosed: {
-        const target = returnFocusTo
-        returnFocusTo = null
-        if (!target || !target.visible)
-            return
-        const reason = openedFromKeyboard ? Qt.TabFocusReason : Qt.PopupFocusReason
-        target.forceActiveFocus(reason)
-        const focused = target as T.Control
-        if (focused)
-            focused.focusReason = reason
+    // Whether it has the keys of the window; not while it fades away.
+    readonly property bool engaged: keeper.engaged
+    readonly property PopupFocus keeper: PopupFocus {
+        id: focusKeeper
+
+        popup: control
+        reason: control.openedFromKeyboard ? Qt.TabFocusReason : Qt.PopupFocusReason
     }
 
     enter: Transition {

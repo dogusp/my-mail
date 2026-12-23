@@ -5,18 +5,21 @@ use std::fmt::Write as _;
 
 use html5ever::Attribute;
 
-use crate::css::{Context, Display, Known, Size, Style, StyleSheets, is_colour, write_string};
+use crate::css::{
+    Context, Display, Drawn, Known, Size, Style, StyleSheets, THICKEST_LINE, is_colour,
+    write_string,
+};
 use crate::dom::{DOCUMENT, Node, NodeData, NodeId, attribute};
 use crate::found::Found;
 use crate::links::LinkText;
 use crate::names::{
-    BODY_ELEMENT, allowed_element, attribute_allowed, dropped_with_content, is_block, is_reserved,
-    is_void,
+    BODY_ELEMENT, allowed_element, attribute_allowed, dropped_with_content, grows, is_block,
+    is_reserved, is_void,
 };
 use crate::policy::Policy;
 use crate::report::LimitsReached;
 use crate::text::{clean_attribute, clean_chars};
-use crate::urls::{LinkTarget, first_candidate, image_source, is_remote, link_target};
+use crate::urls::{ImageSource, LinkTarget, first_candidate, image_source, is_remote, link_target};
 
 /// The result of a walk.
 pub(crate) struct Written {
@@ -88,17 +91,20 @@ enum Step {
     /// Look through nodes that are not written, and their next siblings. The flag says whether
     /// style sheets count there.
     Dropped(NodeId, bool),
+    /// A line under what was written.
+    Separator,
     /// Write an end tag.
     Close(&'static str),
     /// The innermost link ends.
     EndLink,
     /// What stood in an element is over: things are as visible as before it. The flag says whether
-    /// it was a block.
-    Leave(Seen, bool),
+    /// it was a block, and the name whether what follows stands beside it.
+    Leave(Seen, bool, &'static str),
 }
 
 /// What hides the place in the message that is being written, as far as styles tell.
 #[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts, not a state.
 struct Seen {
     /// `display: none`, here or around it.
     gone: bool,
@@ -106,6 +112,12 @@ struct Seen {
     invisible: bool,
     /// The text is too small to read.
     unreadable: bool,
+    /// The text takes less room than its length says.
+    dense: bool,
+    /// In a cell of a table.
+    in_cell: bool,
+    /// How wide the bars of the quotes around it are together, in pixels.
+    bars: f64,
 }
 
 impl Seen {
@@ -123,6 +135,7 @@ impl Seen {
                 ),
             invisible: size.visible.map_or(self.invisible, |visible| !visible),
             unreadable: size.readable.map_or(self.unreadable, |readable| !readable),
+            ..self
         }
     }
 }
@@ -241,13 +254,14 @@ impl<'a> Writer<'a> {
                     self.out.push_str(name);
                     self.out.push('>');
                 }
+                Step::Separator => self.found.separator(),
                 Step::EndLink => {
                     self.open_links.pop();
                 }
-                Step::Leave(seen, block) => {
+                Step::Leave(seen, block, name) => {
                     self.seen = seen;
                     if block {
-                        self.link_text("\n");
+                        self.block_edge(name);
                     }
                 }
             }
@@ -336,14 +350,18 @@ impl<'a> Writer<'a> {
             None => is_block(name) || matches!(name, "br" | "td" | "th"),
         };
         if block {
-            self.link_text("\n");
+            self.block_edge(name);
         }
+        let underlined = name != "img" && self.lines(name, attrs, &look);
         if is_void(name) {
             self.seen = outside;
             return;
         }
         self.depth += 1;
-        self.steps.push(Step::Leave(outside, block));
+        self.steps.push(Step::Leave(outside, block, name));
+        if underlined {
+            self.steps.push(Step::Separator);
+        }
         self.steps.push(Step::Close(name));
         if let Some(target) = target {
             self.open_links.push(self.links.len());
@@ -376,6 +394,102 @@ impl<'a> Writer<'a> {
             style,
             size,
         }
+    }
+
+    /// A block begins or ends.
+    fn block_edge(&mut self, name: &str) {
+        self.link_text("\n");
+        // The cells of a row stand beside each other.
+        if !matches!(name, "td" | "th") {
+            self.found.new_line();
+        }
+    }
+
+    /// Notes the lines an element draws; whether there is one under it, which is yet to come.
+    fn lines(&mut self, name: &str, attrs: &[Attribute], look: &Look) -> bool {
+        self.found.side_by_side |= look.style.puts_side_by_side();
+        let flow = look.style.flow();
+        self.found.boxes |= flow.overlays || (flow.fixed_height && !grows(name));
+        self.seen.dense |= flow.dense
+            || matches!(name, "pre" | "nobr" | "small" | "sub" | "sup" | "h5" | "h6")
+            || attribute(attrs, "nowrap").is_some();
+        self.seen.in_cell |= matches!(name, "td" | "th");
+        let number = |name| attribute(attrs, name).map(|value| dimension(value).unwrap_or(1.0));
+        let given = |name, nothing: &str| {
+            attribute(attrs, name).is_some_and(|value| !value.trim().eq_ignore_ascii_case(nothing))
+        };
+        self.found.boxes |= match name {
+            "table" => {
+                number("border").is_some_and(|border| border != 0.0)
+                    || given("frame", "void")
+                    || given("rules", "none")
+            }
+            // Black on yellow in every browser.
+            "mark" => true,
+            "hr" => {
+                look.size.maybe_higher
+                    || look
+                        .size
+                        .height
+                        .is_some_and(|height| height > THICKEST_LINE)
+                    || number("size").is_some_and(|size| size > THICKEST_LINE)
+            }
+            _ => false,
+        };
+        let drawn = look.style.frame().drawn();
+        if name == "hr" {
+            // Its own border is the line, on however many of its sides.
+            self.found.boxes |= drawn == Drawn::Box && look.style.frame().is_thick();
+            self.found.separator();
+            return false;
+        }
+        let quotes =
+            matches!(name, "blockquote" | "div") && look.size.display != Some(Display::Inline);
+        match drawn {
+            Drawn::Nothing => {}
+            // The lines of cells make a grid.
+            _ if matches!(name, "td" | "th" | "tr") => self.found.boxes = true,
+            Drawn::Top => self.found.separator(),
+            Drawn::Bottom => return true,
+            Drawn::Left | Drawn::Right if quotes => {
+                self.seen.bars += look.style.frame().width();
+                self.found.boxes |= self.seen.in_cell;
+                self.found.quote_bar(drawn == Drawn::Left, self.seen.bars);
+            }
+            Drawn::Left | Drawn::Right | Drawn::Box => self.found.boxes = true,
+        }
+        false
+    }
+
+    /// Notes a picture that can be a bar of ours as a whole.
+    fn picture_as_a_box(&mut self, attrs: &[Attribute], look: &Look, source: &ImageSource) {
+        if matches!(source, ImageSource::Refused | ImageSource::RefusedRemote) {
+            return;
+        }
+        self.found.boxes |= look.style.frame().drawn() != Drawn::Nothing
+            || attribute(attrs, "border")
+                .and_then(dimension)
+                .is_some_and(|border| border != 0.0);
+        let size = &look.size;
+        let unsure = size.maybe_wider || self.sheets.known.widths_elsewhere;
+        let own = match source {
+            ImageSource::Data { width, height, .. } => {
+                Some((f64::from(*width), f64::from(*height)))
+            }
+            _ => None,
+        };
+        let width = size.width.filter(|_| !unsure);
+        let height = size.height.filter(|_| !size.maybe_higher);
+        let (width, height) = match (width, height, own) {
+            // The other side follows the one that is given.
+            (Some(width), None, Some((w, h))) => (Some(width), Some(width * h / w.max(1.0))),
+            (None, Some(height), Some((w, h))) if !unsure => {
+                (Some(height * w / h.max(1.0)), Some(height))
+            }
+            (None, None, Some((w, h))) if !unsure => (Some(w), Some(h)),
+            given => (given.0, given.1),
+        };
+        self.found.picture_of_size(width, height);
     }
 
     /// Whether what is written now is hidden, and no rule could show it at another width.
@@ -467,6 +581,7 @@ impl<'a> Writer<'a> {
             self.found.remote.tracking_pixels += 1;
             return false;
         }
+        self.picture_as_a_box(attrs, look, &source);
         let mut url = self
             .found
             .picture(source)
@@ -530,6 +645,11 @@ impl<'a> Writer<'a> {
             size: Size::default(),
             shows_nothing: false,
         };
+        self.found.boxes |= look.style.frame().drawn() != Drawn::Nothing;
+        self.found.side_by_side |= look.style.puts_side_by_side();
+        let flow = look.style.flow();
+        self.found.boxes |= flow.overlays || flow.fixed_height;
+        self.seen.dense |= flow.dense;
         for attr in body.iter().filter(|attr| &*attr.name.local != "style") {
             self.attribute(BODY_ELEMENT, attr, &look, &mut tag);
         }
@@ -560,6 +680,9 @@ impl<'a> Writer<'a> {
         let max = self.policy.limits.max_output_bytes;
         let start = self.out.len();
         let mut link_text = (!self.open_links.is_empty()).then(String::new);
+        if !self.seen.text_is_hidden() && !self.seen.dense {
+            self.found.read(text);
+        }
         for c in clean_chars(text) {
             if std::mem::take(&mut self.at_start_of_pre) && c == '\n' {
                 self.at_start_of_pre = true;

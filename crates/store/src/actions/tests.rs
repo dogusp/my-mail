@@ -654,6 +654,36 @@ fn everything_is_read_even_what_is_still_coming_in() {
     assert!(!bench.message("older").read);
 }
 
+#[test]
+fn an_account_is_read_in_all_its_folders_and_no_other_is() {
+    let mut bench = Bench::new();
+    let unread = |id: &str| {
+        let mut message = remote_message(id, 50);
+        message.read = false;
+        message
+    };
+    let (work, junk) = (bench.work, bench.junk);
+    add_messages(&mut bench.connection, work, vec![unread("w")]);
+    add_messages(&mut bench.connection, junk, vec![unread("j")]);
+    let other = add_account(&mut bench.connection, 2).id;
+    let inbox = placed("other", FolderRole::Inbox, "top");
+    let inbox = add_folders(&mut bench.connection, other, vec![inbox])[0];
+    add_messages(&mut bench.connection, inbox, vec![unread("o")]);
+    let account = bench.account;
+    let done = bench.db(|db| mark_account_read(db, account, NOW));
+    let done = done.done.unwrap();
+    assert_eq!((done.kind, done.messages), (ActionKind::MarkAllRead, 4));
+    for id in ["a3", "b", "w", "j"] {
+        assert!(bench.message(id).read, "{id}");
+    }
+    assert!(!bench.message("o").read);
+    assert_eq!(bench.undo().unwrap().messages, 4);
+    assert!(!bench.message("w").read && !bench.message("j").read);
+    bench.db(|db| mark_account_read(db, account, NOW));
+    let again = bench.db(|db| mark_account_read(db, account, NOW));
+    assert_eq!(again.done, None, "nothing is left");
+}
+
 // ----- Deleting for good -----
 
 #[test]
@@ -1809,4 +1839,44 @@ fn waiting_steps_are_told_apart_by_account() {
     bench.create("Plans", None);
     bench.category("Red", 1).unwrap();
     assert_eq!(bench.waiting(other), (4, 1, 4));
+}
+
+/// A message counts as snoozed once the server has it in the Snoozed folder. Before, it is a change: when that
+/// is lost, the message is where it was.
+#[test]
+fn what_would_stay_snoozed_for_ever_is_counted() {
+    let mut bench = Bench::new();
+    let account = bench.account.to_string();
+    let lost = |bench: &mut Bench| {
+        let lost = bench.db(|db| crate::losses::of(db, &account));
+        (lost.changes, lost.snoozed)
+    };
+    assert_eq!(lost(&mut bench), (0, 0));
+    bench.act(&["a1"], &MailAction::Snooze(later(60_000)));
+    assert_eq!(lost(&mut bench), (1, 0), "on its way");
+    // The server has both now.
+    bench.db(|db| {
+        db.run("DELETE FROM folder_changes", [])?;
+        db.run("DELETE FROM message_shadows", [])
+    });
+    assert_eq!(lost(&mut bench), (0, 1));
+    // Moved out, it is not snoozed any more, and that is a change until the server knows.
+    bench.act(&["a1"], &MailAction::MoveTo(bench.work));
+    assert_eq!(lost(&mut bench), (1, 0));
+}
+
+/// "Mark all as read" while mail is still to come in: that wish is nowhere but here.
+#[test]
+fn a_mark_that_waits_for_mail_is_counted() {
+    let mut bench = Bench::new();
+    let account = bench.account.to_string();
+    let inbox = bench.inbox;
+    bench.db(|db| {
+        db.run(
+            "INSERT INTO read_marks (folder_id, until, step_id) VALUES (?1, 5, 9)",
+            [inbox.raw()],
+        )
+    });
+    assert_eq!(bench.db(|db| steps::waiting_of(db, &account)), 1);
+    assert_eq!(bench.db(steps::waiting), 0, "it is not on its way yet");
 }

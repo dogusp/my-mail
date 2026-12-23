@@ -17,14 +17,14 @@ use std::io::Read;
 use std::path::Path;
 
 use my_mail_model::{
-    AccountId, ClaimedAddress, DisplayName, DraftId, SafeFileName, ServerId, Timestamp,
+    AccountId, ClaimedAddress, DisplayName, DraftId, MessageId, SafeFileName, ServerId, Timestamp,
 };
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use crate::accounts::durably;
 use crate::db::Db;
 use crate::draft_files::{Copied, CopyError, DraftFiles};
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, Touched, messages};
 
 /// A draft to be kept.
 #[derive(Clone, PartialEq, Eq)]
@@ -263,6 +263,23 @@ const FILES: &str = "draft_files";
 /// The most unconfirmed writes that are remembered of a draft.
 const MAX_WRITTEN: usize = 8;
 
+/// The message of a draft that is listed in Drafts, with its account: the one with the id `known`, or else
+/// the one the draft was last saved as.
+fn in_drafts(
+    db: Db<'_>,
+    id: DraftId,
+    known: Option<&ServerId>,
+) -> Result<Option<(String, i64)>, StoreError> {
+    db.first(
+        "SELECT m.account_id, m.id FROM drafts AS d \
+         JOIN messages AS m ON m.account_id = d.account_id \
+           AND m.server_id = coalesce(?2, d.server_id) \
+         JOIN folders AS f ON f.id = m.folder_id AND f.role = 'drafts' WHERE d.id = ?1",
+        params![id.raw(), known.map(ServerId::as_str)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
 /// Runs `write` in a transaction that is on the disk when it returns.
 fn lasting<T>(
     connection: &mut Connection,
@@ -475,6 +492,25 @@ fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError
         params![id.raw(), key],
     )?;
     Ok(())
+}
+
+/// The drafts of `account` the server does not have as they are here. One that waits in the outbox is
+/// not among them, and one that was thrown away only while the server still has its copy.
+pub(crate) fn drafts_not_on_server(db: Db<'_>, account: &str) -> Result<Vec<DraftId>, StoreError> {
+    let ids: Vec<i64> = db.all(
+        "SELECT id FROM drafts AS d WHERE account_id = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.draft_id = d.id) \
+         AND CASE WHEN dropped = 1 THEN server_id IS NOT NULL \
+           ELSE server_id IS NULL OR saved_revision < revision \
+             OR EXISTS (SELECT 1 FROM draft_files AS f WHERE f.draft_id = d.id \
+               AND (f.dropped = 1 OR f.server_id IS NULL)) END \
+         ORDER BY id",
+        [account],
+        |row| row.get(0),
+    )?;
+    ids.into_iter()
+        .map(|id| DraftId::from_raw(id).ok_or_else(|| db.invalid(DRAFTS, "id")))
+        .collect()
 }
 
 /// The names of the copies of these files, which are to be removed once the rows are gone.
@@ -793,7 +829,8 @@ impl Store {
 
     /// Moves the draft to `account`, where it is saved as a new one under `key`. What the old account's
     /// server has of it stays behind as a draft of its own that was thrown away, for the server to
-    /// be told; its number, when there is anything.
+    /// be told; its number, when there is anything. How it was seen there and which files it had stay
+    /// with that, so that what another device made of it is not deleted.
     ///
     /// # Errors
     ///
@@ -821,39 +858,106 @@ impl Store {
                 if row.server.is_none() && !row.asked {
                     return Ok(None);
                 }
+                let copy = row.server.as_ref();
                 let left: Option<i64> = db.first(
                     "INSERT INTO drafts (account_id, server_key, fields, body, revision, \
-                     server_id, asked, changed_at, dropped) \
-                     VALUES (?1, ?2, '{}', '', 1, ?3, ?4, ?5, 1) RETURNING id",
+                     server_id, asked, changed_at, dropped, seen_at, seen, written) \
+                     VALUES (?1, ?2, ?3, '', 1, ?4, ?5, ?6, 1, ?7, ?8, ?9) RETURNING id",
                     params![
                         row.account.to_string(),
                         row.key,
-                        row.server.as_ref().map(|copy| copy.id.as_str()),
+                        row.fields,
+                        copy.map(|copy| copy.id.as_str()),
                         row.asked,
-                        Timestamp::now().unix_millis()
+                        Timestamp::now().unix_millis(),
+                        copy.and_then(|copy| copy.seen_at)
+                            .map(Timestamp::unix_millis),
+                        copy.and_then(|copy| copy.seen),
+                        row.written.concat()
                     ],
                     |row| row.get(0),
                 )?;
+                for file in &row.files {
+                    if file.server_id.is_some() || file.asked {
+                        db.run(
+                            "INSERT INTO draft_files (draft_id, name, media_type, size, \
+                             content_id, server_id, asked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                left,
+                                file.name.as_str(),
+                                file.media_type,
+                                i64::try_from(file.size).unwrap_or(i64::MAX),
+                                file.content_id,
+                                file.server_id.as_ref().map(ServerId::as_str),
+                                file.asked
+                            ],
+                        )?;
+                    }
+                }
                 Ok(left.and_then(DraftId::from_raw))
             })
         })
         .await
     }
 
-    /// Hides a draft the user threw away, or brings it back.
+    /// Hides a draft the user threw away, or brings it back: its message in Drafts leaves the lists and the
+    /// counts, or is there again. Answers what of the lists that touched.
     ///
     /// # Errors
     ///
     /// The write errors of [`Store::add_account`].
-    pub async fn drop_draft(&self, id: DraftId, dropped: bool) -> Result<(), StoreError> {
+    pub async fn drop_draft(&self, id: DraftId, dropped: bool) -> Result<Touched, StoreError> {
         self.call(move |connection, path| {
             lasting(connection, path, |db| {
                 db.run(
                     "UPDATE drafts SET dropped = ?2 WHERE id = ?1",
                     params![id.raw(), dropped],
                 )?;
-                Ok(())
+                let mut touched = Touched::default();
+                if let Some((account, message)) = in_drafts(db, id, None)? {
+                    touched.account(&account);
+                    if dropped {
+                        touched.removed.extend(MessageId::from_raw(message));
+                    } else {
+                        touched.messages.extend(MessageId::from_raw(message));
+                    }
+                }
+                Ok(touched)
             })
+        })
+        .await
+    }
+
+    /// Deletes a draft that was thrown away, with its files. `on_server` is its message there: it is in
+    /// Deleted Items now, so its row goes from Drafts without waiting for the server's list to say so;
+    /// `None` when it stays in Drafts after all, and is listed again. Answers what of the lists that touched.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn finish_discard(
+        &self,
+        id: DraftId,
+        on_server: Option<ServerId>,
+    ) -> Result<Touched, StoreError> {
+        let files = self.draft_files();
+        self.call(move |connection, path| {
+            let (gone, touched) = lasting(connection, path, |db| {
+                let mut touched = Touched::default();
+                if let Some((account, message)) = in_drafts(db, id, on_server.as_ref())? {
+                    if on_server.is_some() {
+                        touched.removed.extend(messages::delete(db, message)?);
+                    } else {
+                        touched.messages.extend(MessageId::from_raw(message));
+                    }
+                    touched.account(&account);
+                }
+                let gone = copies(db, "draft_id = ?1", id.raw())?;
+                db.run("DELETE FROM drafts WHERE id = ?1", [id.raw()])?;
+                Ok((gone, touched))
+            })?;
+            files.remove(&gone);
+            Ok(touched)
         })
         .await
     }
