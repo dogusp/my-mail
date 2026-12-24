@@ -20,6 +20,8 @@ Item {
     required property Component htmlView
     // The search whose words the view marks; null where there is none.
     property var search: null
+    // What the page stands on.
+    property color ground: Theme.pane
     property bool live: true
 
     signal linkActivated(string url)
@@ -89,6 +91,7 @@ Item {
 
     Binding { target: view.item; property: "page"; value: body.page; when: view.item }
     Binding { target: view.item; property: "paper"; value: body.paper; when: view.item }
+    Binding { target: view.item; property: "ground"; value: body.ground; when: view.item }
     Binding { target: view.item; property: "zoom"; value: body.zoom; when: view.item }
     // Once: from then on it is the view's own.
     Binding { target: view.item; property: "place"; value: body.keptPlace; when: view.item && body.waiting; restoreMode: Binding.RestoreNone }

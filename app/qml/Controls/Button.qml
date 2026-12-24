@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Templates as T
 import MyMail
 
-// A text button. `variant` is Button.Primary (accent fill: the one main action of a screen) or
+// A text button. `variant` is Button.Primary (`accentFill`: the one main action of a screen) or
 // Button.Secondary (a 1 px outline on whatever is behind it). `size` is Button.Regular (36, the
 // default), Button.Large (44, first start), Button.Small (32, an account row) or Button.Compact
 // (30, inside a copy box). `Space` and `Enter` press it from the keyboard.
@@ -33,14 +33,19 @@ T.Button {
     property string shortcut
 
     readonly property bool primary: variant === Button.Primary
-    // A primary button under the pointer changes its fill to `accentHover` (DESIGN §2.1).
+    // On a selected row, which is filled with `accentFill`, a primary button is the other way round.
+    property bool onSelection: false
+    // A primary button has fills of its own under the pointer and while pressed (DESIGN §2.1).
     readonly property color fill: !enabled ? (primary ? Theme.selectionInactive : Theme.none)
                                 : !primary ? Theme.none
-                                : hovered || down ? Theme.accentHover : Theme.accent
+                                : onSelection ? Theme.accentOn
+                                : down ? Theme.accentFillPress
+                                : hovered ? Theme.accentFillHover : Theme.accentFill
     // The overlay for the current state, drawn over the fill.
     readonly property color stateOverlay: !enabled ? Theme.none
-                                        : down ? (primary ? Theme.accentPressOverlay : Theme.press)
-                                        : hovered && !primary ? Theme.hover
+                                        : primary ? Theme.none
+                                        : down ? Theme.press
+                                        : hovered ? Theme.hover
                                         : Theme.none
 
     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
@@ -86,7 +91,7 @@ T.Button {
                : size === Button.Compact ? Theme.buttonCompactWeight
                : Theme.weightMedium
 
-    readonly property color inkColor: !enabled ? Theme.faint : primary ? Theme.accentOn
+    readonly property color inkColor: !enabled ? Theme.faint : primary ? (onSelection ? Theme.accentFill : Theme.accentOn)
                                     : destructive ? (hovered || down ? Theme.negativeHover : Theme.negative) : Theme.text
 
     contentItem: Text {

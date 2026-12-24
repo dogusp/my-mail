@@ -85,8 +85,7 @@ TestCase {
         compare(findChild(host, "statusSignIn").visible, data.state === "needs-sign-in")
         verify(host.bar.Accessible.name.startsWith(data.text))
         compare(host.bar.Accessible.role, Accessible.StatusBar)
-        compare(findChild(host, "statusHint").text, "Press ? for keyboard shortcuts")
-        verify(findChild(host, "statusHint").visible)
+        compare(findChild(host, "statusHint").text, "")
     }
 
     function test_sign_in() {
@@ -108,6 +107,9 @@ TestCase {
     function test_narrow() {
         const host = createTemporaryObject(hostComponent, testCase)
         host.status.show("offline")
+        host.status.hint = "Esc goes back to Inbox"
+        waitForRendering(host)
+        verify(findChild(host, "statusHint").visible)
         host.width = 520
         waitForRendering(host)
         verify(!findChild(host, "statusHint").visible)

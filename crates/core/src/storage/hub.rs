@@ -128,6 +128,7 @@ impl<M: Mailbox> Hub<M> {
                 network: self.parts.network.clone(),
                 metered: self.parts.metered.clone(),
                 waited_for: self.parts.waited_for.clone(),
+                locks: self.parts.locks.clone(),
                 directory: directory(&self.parts.store),
                 free_space: self.parts.free_space,
                 pace: self.parts.pace,

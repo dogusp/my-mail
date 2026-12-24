@@ -390,7 +390,6 @@ impl qobject::Agenda {
         self.with(|view, calendar| view.set_shown(shown, calendar));
         hub::agenda_details(move |details| details.set_seen(shown));
         hub::set_agenda_shown(shown);
-        hub::commands(move |commands| commands.set_agenda(shown));
     }
 
     fn try_again(self: Pin<&mut Self>) {

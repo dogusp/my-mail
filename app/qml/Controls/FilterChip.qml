@@ -3,7 +3,7 @@ import QtQuick.Templates as T
 import MyMail
 
 // A search filter (DESIGN §3.16): a 26 px pill, 12/500 `muted` in a 1 px `border`, with a chevron when
-// it opens choices. Set, it shows its value on `selection` with an `accent` outline and a ×: a click
+// it opens choices. Set, it shows its value on `selection` with an `accent` outline and a × in its circle: a click
 // anywhere on it, Enter, Space, Delete or Backspace clears it. It decides nothing: it reports `clicked`
 // or `cleared`, and whoever owns the state changes `text` and `active`.
 T.AbstractButton {
@@ -23,7 +23,7 @@ T.AbstractButton {
     implicitWidth: implicitContentWidth + leftPadding + rightPadding
     implicitHeight: Theme.controlSm
     leftPadding: Theme.space10 + Theme.borderWidth
-    rightPadding: Theme.space10 + Theme.borderWidth
+    rightPadding: active ? Math.round((height - Theme.controlXs) / 2) : Theme.space10 + Theme.borderWidth
     topPadding: 0
     bottomPadding: 0
     focusPolicy: Qt.TabFocus
@@ -49,15 +49,27 @@ T.AbstractButton {
             elide: Text.ElideRight
         }
 
-        Icon {
+        // The × in its circle, or the chevron. The whole chip is what is pressed.
+        Rectangle {
             id: glyph
 
-            objectName: "chipGlyph"
+            objectName: "chipMark"
+            visible: chip.active || chip.opens
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            glyph: chip.active ? "window-close" : chip.opens ? "chevron-down" : ""
-            size: chip.active ? Theme.iconRemove : Theme.iconChip
-            color: chip.inkColor
+            width: chip.active ? Theme.controlXs : Theme.iconChip
+            height: width
+            radius: height / 2
+            color: !chip.active || !chip.enabled ? Theme.none
+                 : chip.down ? Theme.titleButtonPress : chip.hovered ? Theme.titleButtonHover : Theme.titleButton
+
+            Icon {
+                objectName: "chipGlyph"
+                anchors.centerIn: parent
+                glyph: chip.active ? "window-close" : chip.opens ? "chevron-down" : ""
+                size: chip.active ? Theme.iconRemove : Theme.iconChip
+                color: chip.inkColor
+            }
         }
     }
 

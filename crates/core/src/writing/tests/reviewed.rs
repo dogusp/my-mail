@@ -8,7 +8,7 @@ use my_mail_sync::Connectivity;
 use super::super::*;
 use super::support::{Act, Attached, Bench, Fault};
 
-fn body(compose: ComposeId, text: &str) -> WritingCommand {
+pub(super) fn body(compose: ComposeId, text: &str) -> WritingCommand {
     WritingCommand::Content {
         compose,
         body: format!("<p>{text}</p>"),
@@ -321,7 +321,7 @@ async fn it_is_too_late_to_leave_the_files_out() {
 // ----- Kept past the store -----
 
 /// A mail that is saved with Microsoft alone, while the user goes on with it.
-async fn past_the_store() -> (Bench, ComposeId, String) {
+pub(super) async fn past_the_store() -> (Bench, ComposeId, String) {
     let mut bench = Bench::new().await;
     bench.stop().await;
     bench.config.text_patience = Duration::from_secs(15);

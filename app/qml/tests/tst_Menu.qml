@@ -113,7 +113,7 @@ TestCase {
         compare(surface.elevation, FloatingSurface.Popup)
         verify(Qt.colorEqual(surface.shape.color, Theme.raised))
         verify(Qt.colorEqual(surface.shape.border.color, Theme.borderStrong))
-        compare(surface.shape.radius, Theme.radiusCard)
+        compare(surface.shape.radius, Theme.radiusFloating)
         const shadow = findChild(surface, "shadow")
         verify(Qt.colorEqual(shadow.shadowColor, Theme.shadowPopupColor))
         compare(shadow.shadowVerticalOffset, Theme.shadowPopupOffsetY)

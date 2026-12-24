@@ -153,7 +153,7 @@ impl cxx_qt::Initialize for qobject::Writing {
                         WritingEvent::Signatures(_)
                             | WritingEvent::SignaturePicture { .. }
                             | WritingEvent::SignaturePictureRefused { .. }
-                            | WritingEvent::SignaturesFailed(_)
+                            | WritingEvent::SignaturesFailed { .. }
                     )
             ) {
                 return Delivery::Delivered;
@@ -201,6 +201,11 @@ impl qobject::Writing {
             reply_choices => reply_choices_changed,
             undo_time => undo_time_changed,
         });
+    }
+
+    /// Asks again for what could not be written down.
+    pub(crate) fn save_again(self: Pin<&mut Self>) {
+        self.with(WritingView::save_again);
     }
 
     fn html(&self) -> QString {

@@ -3,7 +3,7 @@ import QtTest
 import MyMail
 import "mock" as Core
 
-// The sign-in card (DESIGN §3.3): first start, every state and the consent card, driven
+// Microsoft's sign-in card (DESIGN §3.3): every state and the consent card, driven
 // through the stand-in `SignIn` object.
 TestCase {
     id: testCase
@@ -132,7 +132,6 @@ TestCase {
             h.signIn.state = data.state
             waitForRendering(h)
             verify(child(h, "signInState").visible)
-            verify(!child(h, "firstStart").visible)
             verify(!child(h, "consent").visible)
 
             const titleRow = child(h, "stateTitle")
@@ -230,9 +229,7 @@ TestCase {
             { tag: "consent Try again", state: "needs-consent", button: "consentTryAgain",
               call: "tryAgain" },
             { tag: "consent Copy message", state: "needs-consent", button: "copyMessage",
-              call: "copyConsentMessage" },
-            { tag: "first start Add", state: "first-start", button: "addMicrosoftAccount",
-              call: "start" }
+              call: "copyConsentMessage" }
         ]
     }
 
@@ -261,8 +258,7 @@ TestCase {
             { tag: "waiting", state: "waiting", focused: "secondaryAction" },
             { tag: "browser failed", state: "browser-failed", focused: "primaryAction" },
             { tag: "signed in", state: "signed-in", focused: "" },
-            { tag: "consent", state: "needs-consent", focused: "copyMessage" },
-            { tag: "first start", state: "first-start", focused: "addMicrosoftAccount" }
+            { tag: "consent", state: "needs-consent", focused: "copyMessage" }
         ]
     }
 
@@ -356,10 +352,10 @@ TestCase {
         const h = make("waiting")
         h.card.visible = false
         h.forceActiveFocus()
-        h.signIn.state = "first-start"
+        h.signIn.state = "failed"
         wait(50)
         verify(h.activeFocus, "the focus stayed outside the card")
-        verify(!child(h, "addMicrosoftAccount").activeFocus)
+        verify(!child(h, "primaryAction").activeFocus)
         h.card.visible = true
         h.signIn.state = "cancelled"
         tryVerify(() => child(h, "primaryAction").activeFocus, 1000, "a shown card does")
@@ -471,22 +467,6 @@ TestCase {
         h.signIn.state = "offline"
         h.signIn.state = "failed"
         verify(!box.visible, "a new state starts closed")
-    }
-
-    function test_first_start() {
-        const h = make()
-        verify(child(h, "firstStart").visible)
-        verify(!child(h, "signInState").visible)
-        const add = child(h, "addMicrosoftAccount")
-        compare(add.text, "Add a Microsoft account")
-        compare(add.size, Button.Large)
-        compare(add.variant, Button.Primary)
-        compare(add.height, Theme.controlXl)
-        compare(add.Accessible.description,
-                "Work, school or personal: Microsoft 365, Outlook.com, Hotmail, Live")
-        const note = child(h, "privacyNote")
-        verify(Qt.colorEqual(note.color, Theme.window))
-        compare(note.radius, Theme.radiusCard)
     }
 
     function test_consent_shows_our_client_id() {

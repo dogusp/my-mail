@@ -11,7 +11,10 @@ use std::sync::atomic::Ordering;
 
 use url::Url;
 
-use desk::{Answer, App, Desk, PEOPLE, Visit, first_sign_in, follow, keysym, open_accounts, shown};
+use desk::{
+    Answer, App, Desk, PEOPLE, Visit, choose_microsoft, first_sign_in, follow, keysym,
+    open_accounts, shown,
+};
 
 const BACKSPACE: u32 = 0xff08;
 
@@ -28,10 +31,15 @@ fn signing_in_from_first_start_and_adding_the_same_account_again() {
     let opened = desk.opened();
     assert_eq!(opened.len(), 1);
     let (window, page) = &opened[0];
-    let id = window
-        .strip_prefix("x11:")
-        .unwrap_or_else(|| panic!("the browser's parent is the app's X11 window, not {window:?}"));
-    assert_ne!(u32::from_str_radix(id, 16).unwrap(), 0);
+    if desk.is_wayland() {
+        // Qt gives no handle of a Wayland window: the browser comes without a parent.
+        assert_eq!(window, "");
+    } else {
+        let id = window.strip_prefix("x11:").unwrap_or_else(|| {
+            panic!("the browser's parent is the app's X11 window, not {window:?}")
+        });
+        assert_ne!(u32::from_str_radix(id, 16).unwrap(), 0);
+    }
     assert!(page.starts_with(&desk.graph.server().uri()), "{page}");
 
     // Settings → Accounts is open with the new account current: Tab passes its More button to
@@ -40,6 +48,7 @@ fn signing_in_from_first_start_and_adding_the_same_account_again() {
     app.press(&[keysym::TAB]);
     app.focus("addAccount");
     app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect_all(&[&shown("waiting"), "link_ready=false"]);
     app.expect(&shown("already-here"));
     app.focus("primaryAction");
@@ -63,8 +72,7 @@ fn cancelling_a_sign_in_closes_the_listener() {
     desk.visits.lock().unwrap().push(Visit::Stay);
     let mut app = desk.app();
     app.expect("screen shown screen=\"first-start\"");
-    app.focus("addMicrosoftAccount");
-    app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     // Cancel takes the focus while the page opens.
     app.expect_each(&[
         "sign-in shown state=\"waiting\" link_ready=true",
@@ -101,8 +109,7 @@ fn a_locked_keyring_waits_for_continue() {
     desk.lock_keyring();
     let mut app = desk.app();
     app.expect("screen shown screen=\"first-start\"");
-    app.focus("addMicrosoftAccount");
-    app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect(&shown("keyring-locked"));
     assert!(
         desk.rows().is_empty(),
@@ -271,6 +278,7 @@ fn the_list_and_its_order_survive_a_restart() {
     app.press(&[keysym::TAB]);
     app.focus("addAccount");
     app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect_each(&["accounts shown count=2"]);
     app.expect(&shown("signed-in"));
     app.expect("sign-in finished with_account=true");
@@ -357,8 +365,7 @@ fn an_organisation_that_needs_consent_signs_in_with_its_own_registration() {
     desk.answers.lock().unwrap().push(Answer::Consent);
     let mut app = desk.app();
     app.expect("screen shown screen=\"first-start\"");
-    app.focus("addMicrosoftAccount");
-    app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect(&shown("needs-consent"));
     app.focus("copyMessage");
     assert!(desk.rows().is_empty(), "nothing was added");
@@ -402,8 +409,7 @@ fn a_browser_that_cannot_open_offers_the_link_for_another_one() {
     desk.visits.lock().unwrap().push(Visit::Fail);
     let mut app = desk.app();
     app.expect("screen shown screen=\"first-start\"");
-    app.focus("addMicrosoftAccount");
-    app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     // State 2: the link is there to copy, "Try the browser again" has the focus.
     app.expect_all(&[&shown("browser-failed"), "link_ready=true"]);
     app.focus("primaryAction");
@@ -474,6 +480,7 @@ fn adding_while_the_last_removal_waits_keeps_the_accounts_until_the_sign_in_ends
     ]);
     let mark = app.seen.len();
     app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect_all(&[&shown("waiting"), "link_ready=true"]);
     // The removal's toast runs out while the sign-in waits for the browser.
     app.expect("toast gone");

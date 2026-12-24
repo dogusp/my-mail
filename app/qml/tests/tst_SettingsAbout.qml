@@ -129,7 +129,7 @@ TestCase {
         verify(none.visible)
         verify(!find(h, "keyNote").visible)
         compare(rows(h.dialog.page.column).length, 0)
-        wait(50) // the page is laid out before anybody can press
+        verify(waitForPolish(testCase.Window.window)) // the page is laid out before anybody can press
         mouseClick(none.button)
         compare(h.paletteSpy.count, 1)
         tryVerify(() => !h.dialog.visible)

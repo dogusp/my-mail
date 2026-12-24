@@ -451,6 +451,8 @@ jobs:
         timeout-minutes: 20
         env:
           MY_MAIL_THROWAWAY_MACHINE: "yes"
+          # As build.sh calls it: from its start on it is told to leave paths as they are.
+          MSYS2_ARG_CONV_EXCL: "*"
         run: |
           "$PYTHON" .github/ports/ports.py run installer -- "$(cygpath -m /usr/bin/bash.exe)" \
             packaging/windows/installer.sh try target/installer

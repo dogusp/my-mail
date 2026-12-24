@@ -47,6 +47,8 @@ pub use view::{
     ReadingCommand, ReadingEvent, ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
 };
 
+pub(crate) use load::Locks;
+
 use crate::accounts::portal::{self, BrowserError};
 use crate::accounts::tokens::Mailboxes;
 use crate::accounts::{Bus, ParentWindow};
@@ -165,6 +167,8 @@ pub(crate) struct Parts<M, D> {
     pub(crate) desktop: D,
     /// Told whether the user waits for a message.
     pub(crate) waited_for: watch::Sender<bool>,
+    /// Shared with what keeps mail on this computer.
+    pub(crate) locks: Locks,
     pub(crate) events: EventSink,
 }
 

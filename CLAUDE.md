@@ -259,3 +259,5 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   "Add people…" (from the approved category picker) and the contacts' sentences (§3.38), guests who may have got mail for later
   meetings (§3.29), a calendar the organisation forbids (§3.30), the rules' conditions that no board shows (§3.42), and a text too
   long to show in full (§6).
+- **More words for an import approved by the owner without a drawing** (2026-12-24), in `docs/DESIGN.md` §3.43: messages nobody could
+  look for, what is lost from events and contacts, and a server after which an import can't be taken out again by itself.

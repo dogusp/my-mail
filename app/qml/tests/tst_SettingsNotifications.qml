@@ -55,7 +55,7 @@ TestCase {
         compare(group.currentIndex, 2)
         const marks = findAll(group, "radioMark")
         compare(marks.length, 3)
-        verify(Qt.colorEqual(marks[2].color, Theme.accent))
+        verify(Qt.colorEqual(marks[2].color, Theme.controlOn))
         verify(Qt.colorEqual(marks[0].color, Theme.none))
     }
 

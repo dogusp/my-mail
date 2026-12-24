@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use my_mail_core::{
     AccountFolders, AccountId, AccountKind, AccountSummary, Activity, Event, Favourites, FolderId,
-    FolderRole, FolderRow, MailEvent, SyncStatus,
+    FolderRole, FolderRow, MailEvent, ProblemKind, Provider, SyncStatus,
 };
 
 use super::writing_text::AtServer;
@@ -141,7 +141,32 @@ impl MailData {
         Some(AtServer {
             place: place.to_owned(),
             needs: self.needs_words(id),
+            // Only Gmail promises it; every other server is asked no more than whether the mail is there.
+            keeps_copy: account.provider() == Some(Provider::Google),
         })
+    }
+
+    /// The bar for an account whose server leads into the network this computer is in (DESIGN §3.34), and whether its servers can be
+    /// changed: one that my-mail knows is on the internet, so there is nothing to allow.
+    pub(crate) fn server_in_network(&self, id: AccountId) -> Option<(String, bool)> {
+        let Activity::Problem {
+            kind: ProblemKind::PrivateServer,
+            ..
+        } = self.sync(id)?.activity
+        else {
+            return None;
+        };
+        let account = self.account(id)?;
+        let provider = account.provider();
+        let begin = match (provider, account.server.as_deref()) {
+            (Some(provider), _) => format!("{}'s server leads", provider.name()),
+            (None, Some(server)) => format!("{server} now leads"),
+            (None, None) => format!("The server of {} now leads", self.name(id)),
+        };
+        let words = format!(
+            "{begin} into the network you are in. my-mail tries again by itself. No password was sent."
+        );
+        Some((words, provider.is_none() && account.server.is_some()))
     }
 
     /// The button beside it.

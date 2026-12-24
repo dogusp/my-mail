@@ -63,6 +63,7 @@ pub mod qobject {
         #[qproperty(QString, problem_title, READ, NOTIFY)]
         #[qproperty(QString, problem_text, READ, NOTIFY)]
         #[qproperty(f64, progress, READ, NOTIFY)]
+        #[qproperty(bool, has_primary, READ, NOTIFY)]
         #[qproperty(QStringList, actions, READ, NOTIFY)]
         #[qproperty(QStringList, action_texts, READ, NOTIFY)]
         #[qproperty(bool, shown, READ, NOTIFY)]
@@ -75,6 +76,10 @@ pub mod qobject {
         /// Chooses a message.
         #[qinvokable]
         fn select_row(self: Pin<&mut Outbox>, row: i32);
+
+        /// Chooses a message and, where there is no reading pane, opens it in the list's place.
+        #[qinvokable]
+        fn open_row(self: Pin<&mut Outbox>, row: i32);
 
         /// Does something about the chosen message.
         #[qinvokable]
@@ -166,6 +171,7 @@ pub struct OutboxRust {
     problem_title: QString,
     problem_text: QString,
     progress: f64,
+    has_primary: bool,
     actions: QStringList,
     action_texts: QStringList,
     shown: bool,
@@ -179,6 +185,7 @@ impl Default for OutboxRust {
         Self {
             current_row: -1,
             progress: -1.0,
+            has_primary: false,
             count_text: QString::default(),
             kind: QString::default(),
             subject: QString::default(),
@@ -216,7 +223,7 @@ impl cxx_qt::Initialize for qobject::Outbox {
                 return Delivery::Delivered;
             }
             let event = event.clone();
-            match thread.queue(move |outbox| outbox.with(|view| view.apply(&event))) {
+            match thread.queue(move |outbox| outbox.heard(&event)) {
                 Ok(()) => Delivery::Delivered,
                 Err(_) => Delivery::Gone,
             }
@@ -245,6 +252,16 @@ impl qobject::Outbox {
                 Effect::Counts(all, needing) => hub::outbox_counts(all, needing),
                 Effect::Announce(words) => self.as_mut().announcement(QString::from(&words)),
             }
+        }
+    }
+
+    /// The core says what waits now. When the message that is open in the list's place has gone out, one is
+    /// back in the list: another one does not open by itself.
+    fn heard(mut self: Pin<&mut Self>, event: &Event) {
+        let before = self.view.current_draft();
+        self.as_mut().with(|view| view.apply(event));
+        if self.shown && before.is_some() && self.view.current_draft() != before {
+            hub::outbox_message_gone();
         }
     }
 
@@ -294,6 +311,7 @@ impl qobject::Outbox {
             problem_title => problem_title_changed,
             problem_text => problem_text_changed,
             progress => progress_changed,
+            has_primary => has_primary_changed,
             action_texts => action_texts_changed,
             actions => actions_changed,
             current_row => current_row_changed,
@@ -304,6 +322,11 @@ impl qobject::Outbox {
         if let Ok(row) = usize::try_from(row) {
             self.with(|view| view.select(row));
         }
+    }
+
+    fn open_row(self: Pin<&mut Self>, row: i32) {
+        self.select_row(row);
+        hub::open_in_place();
     }
 
     fn act(self: Pin<&mut Self>, action: &QString) {

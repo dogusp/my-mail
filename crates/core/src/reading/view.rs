@@ -9,14 +9,16 @@ use std::sync::Arc;
 
 use my_mail_graph::TimeSpan;
 use my_mail_model::{
-    AccountId, ClaimedAddress, ConversationKey, Day, FolderRole, Mailbox, MessageId,
-    MessageSummary, SafeFileName, ServerId, Subject, Timestamp,
+    AccountId, ClaimedAddress, ConversationKey, Day, FolderId, FolderRole, Mailbox, MessageId,
+    MessageSummary, SUMMARY_RECIPIENTS, SafeFileName, ServerId, Subject, Timestamp,
 };
 use my_mail_pictures::Picture;
 use my_mail_sanitize::{Link, RemoteContent, Sanitized};
 use my_mail_store::{InvitationAnswer, PictureSender as AllowedSender};
 
+use super::sender;
 use crate::ParentWindow;
+use crate::search::ServerMessage;
 
 /// One showing of a message or a conversation. The interface takes a new number each time it opens
 /// something, so what is said of an earlier showing is recognised and ignored.
@@ -527,6 +529,59 @@ pub struct ReadMessage {
     pub can_always_show_pictures: bool,
 }
 
+impl ReadMessage {
+    /// A message that only the server has, as its search told it: what is shown while it is fetched, and when that
+    /// fails. my-mail has no id for it yet, so it stands under the highest number there is, which no message
+    /// gets: nothing can be done with it by that. `own_address` is its account's.
+    #[must_use]
+    pub fn on_server(found: &ServerMessage, own_address: &str) -> Option<Self> {
+        let message = &found.message;
+        let role = found.folder.as_ref().map(|(_, role)| *role);
+        Some(Self {
+            message: MessageSummary {
+                id: MessageId::from_raw(i64::MAX)?,
+                account: found.account,
+                folder: FolderId::from_raw(i64::MAX)?,
+                server_id: message.server_id.clone(),
+                conversation: message.conversation.clone(),
+                from: message.from.clone(),
+                sender: message.sender.clone(),
+                to: message
+                    .to
+                    .iter()
+                    .take(SUMMARY_RECIPIENTS)
+                    .cloned()
+                    .collect(),
+                to_count: u32::try_from(message.to.len()).unwrap_or(u32::MAX),
+                subject: message.subject.clone(),
+                preview: message.preview.clone(),
+                received_at: message.received_at,
+                sent_at: message.sent_at,
+                read: message.read,
+                draft: message.draft,
+                flag: message.flag,
+                flag_dates: message.flag_dates,
+                categories: message.categories.clone(),
+                importance: message.importance,
+                has_attachments: message.has_attachments,
+                meeting: message.meeting,
+                classification: message.classification,
+                size: message.size,
+                snoozed_until: None,
+                woken_at: None,
+            },
+            to: message.to.clone(),
+            cc: message.cc.clone(),
+            folder_role: role.unwrap_or(FolderRole::Regular),
+            open: true,
+            own: vec![ClaimedAddress::new(own_address).key()],
+            name_claims: message.from.as_ref().and_then(sender::name_claims),
+            pictures_allowed: false,
+            can_always_show_pictures: false,
+        })
+    }
+}
+
 /// A message's body, or what is there instead.
 #[derive(Clone, PartialEq, Eq)]
 pub enum BodyState {
@@ -823,10 +878,22 @@ pub struct Invitation {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvitationNote {
-    /// Nobody can tell whether the change or cancellation really came from the organiser, so the calendar has not changed.
+    /// Nobody can tell whether the change or cancellation really came from the organiser, so the calendar has not changed:
+    /// what the card says of it is only what the mail claims.
     SenderUncertain {
         /// Whoever holds the meeting.
         organiser: Option<Mailbox>,
+        /// See above.
+        is_there: bool,
+    },
+    /// What the calendar has where the mail says something else, beside [`Invitation::instead_of`]: "Room 2 instead of Room 4".
+    InCalendar {
+        /// Its title, when the mail has another.
+        title: Option<Subject>,
+        /// Its place, when the mail has another; empty when the calendar has none.
+        location: Option<String>,
+        /// It repeats in another way.
+        repeats_otherwise: bool,
     },
     /// The mail speaks for `person`, and came from somebody else.
     FromSomebodyElse {
@@ -863,6 +930,7 @@ impl fmt::Debug for InvitationNote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::SenderUncertain { .. } => "SenderUncertain",
+            Self::InCalendar { .. } => "InCalendar",
             Self::FromSomebodyElse { .. } => "FromSomebodyElse",
             Self::SenderFailed { .. } => "SenderFailed",
             Self::OtherMeetingThere { .. } => "OtherMeetingThere",

@@ -80,14 +80,21 @@ not sent yet.
 
 ## The window
 
-- **Left:** your folders. Favourites are on top. The Mail, Calendar and Settings buttons are at the
+- **Left:** your folders. Favourites are on top. The Mail and Calendar buttons are at the
   bottom.
 - **Middle:** the list of messages.
 - **Right:** the message you read.
-- **Top:** the search box.
+- **Top:** the search box. At its right are the button for the reading pane and the main menu (the three
+  lines, `F10`): sync now, the command palette, automatic replies, Settings, the keyboard shortcuts and
+  what my-mail is.
 - **Bottom:** the status bar. It says whether your mail is up to date.
 
 Drag the lines between the parts to make them wider or narrower. `Ctrl+B` hides and shows the folders.
+
+**Without the reading pane.** `Ctrl+Shift+B`, or its button at the top, hides the part at the right, and the
+list has all the room. The arrows then only choose a message: nothing is opened, and nothing counts as read.
+A click or `Enter` opens it in the list's place. The arrow at the top left of the message, `Esc` or
+`Alt+Left` goes back to the list. A double click opens it in its own window and leaves the list where it is.
 
 my-mail ends when you close its last window. It does not go on in the background, so there are no
 notifications while it is closed.
@@ -377,6 +384,8 @@ Settings → Mail → **Show me how** has the steps.
 | --- | --- |
 | Command palette | `Ctrl+K`, `Ctrl+Shift+P` |
 | Folder list | `Ctrl+B` |
+| Reading pane | `Ctrl+Shift+B` |
+| Main menu | `F10` |
 | Sync now | `F9`, `F5` |
 | Zoom in | `Ctrl++`, `Ctrl+=` |
 | Zoom out | `Ctrl+-` |

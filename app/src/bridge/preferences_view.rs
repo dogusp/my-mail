@@ -13,20 +13,6 @@ use super::reading_text::size;
 use super::reading_view::{Notice, Offer};
 use super::values::Switches;
 
-/// The colours in the order of the page (DESIGN §2.3), after "System".
-const COLOURS: [AccentColour; 10] = [
-    AccentColour::Orange,
-    AccentColour::Blue,
-    AccentColour::Magenta,
-    AccentColour::Olive,
-    AccentColour::PrussianGreen,
-    AccentColour::Purple,
-    AccentColour::Red,
-    AccentColour::Sage,
-    AccentColour::WartyBrown,
-    AccentColour::Yellow,
-];
-
 /// What the object shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[allow(clippy::struct_excessive_bools)] // one flag per property
@@ -35,6 +21,7 @@ pub(crate) struct Face {
     pub(crate) theme_note: &'static str,
     pub(crate) accent: i32,
     pub(crate) accent_note: &'static str,
+    pub(crate) accent_colours: Vec<String>,
     pub(crate) density: i32,
     pub(crate) text_size: i32,
     pub(crate) text_size_text: String,
@@ -91,13 +78,16 @@ fn at<T: Copy>(all: &[T], index: i32) -> Option<T> {
 
 /// "System", then every colour.
 pub(crate) fn accent_names() -> Vec<&'static str> {
-    let colours = COLOURS.iter().map(|colour| colour.name());
+    let colours = AccentColour::ALL.iter().map(|colour| colour.name());
     std::iter::once("System").chain(colours).collect()
 }
 
-/// The swatch of each; the desktop's has none.
-pub(crate) fn accent_colours() -> Vec<String> {
-    let colours = COLOURS.iter().map(|colour| colour.base().to_string());
+/// The swatch of each in the theme that is shown; the desktop's has none.
+fn accent_colours(dark: bool) -> Vec<String> {
+    let colours = AccentColour::ALL.iter().map(|colour| {
+        let base = colour.base();
+        if dark { base.dark } else { base.light }.to_string()
+    });
     std::iter::once(String::new()).chain(colours).collect()
 }
 
@@ -108,7 +98,7 @@ pub(crate) fn theme(index: i32) -> Option<SettingChange> {
 pub(crate) fn accent(index: i32) -> Option<SettingChange> {
     let accent = match index {
         0 => AccentPreference::System,
-        _ => AccentPreference::Colour(at(&COLOURS, index.checked_sub(1)?)?),
+        _ => AccentPreference::Colour(at(&AccentColour::ALL, index.checked_sub(1)?)?),
     };
     Some(SettingChange::Accent(accent))
 }
@@ -282,8 +272,9 @@ impl PreferencesView {
             },
             accent: match settings.accent {
                 AccentPreference::System => 0,
-                AccentPreference::Colour(colour) => 1 + place(&COLOURS, &colour),
+                AccentPreference::Colour(colour) => 1 + place(&AccentColour::ALL, &colour),
             },
+            accent_colours: accent_colours(self.dark),
             accent_note: match settings.accent {
                 AccentPreference::System => "From your desktop",
                 AccentPreference::Colour(colour) => colour.name(),
@@ -348,7 +339,7 @@ mod tests {
         type Shown = fn(&Face) -> i32;
         let cases: [(Chosen, i32, Shown); 7] = [
             (theme, 3, |face| face.theme),
-            (accent, 11, |face| face.accent),
+            (accent, 9, |face| face.accent),
             (density, 2, |face| face.density),
             (motion, 3, |face| face.motion),
             (mark_read, 3, |face| face.mark_read),
@@ -370,21 +361,32 @@ mod tests {
 
     #[test]
     fn the_accents_are_the_desktops_and_ours_with_their_colours() {
-        let (names, colours) = (accent_names(), accent_colours());
-        assert_eq!(names.len(), 11);
-        assert_eq!(colours.len(), 11);
-        assert_eq!((names[0], &*colours[0]), ("System", ""));
-        assert_eq!((names[2], &*colours[2]), ("Blue", "#0073e5"));
-        for colour in AccentColour::ALL {
-            assert!(names.contains(&colour.name()), "{colour:?}");
-        }
-        let view = PreferencesView::default();
+        assert_eq!(
+            accent_names(),
+            [
+                "System", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"
+            ]
+        );
+        let mut view = PreferencesView::default();
+        let colours = |view: &PreferencesView| view.face(&Settings::default()).accent_colours;
+        let light = colours(&view);
+        assert_eq!(light.len(), 9);
+        assert_eq!(
+            (&*light[0], &*light[1], &*light[8]),
+            ("", "#0088ff", "#8e8e93")
+        );
+        view.dark(true);
+        let dark = colours(&view);
+        assert_eq!(
+            (&*dark[0], &*dark[1], &*dark[8]),
+            ("", "#0091ff", "#8e8e93")
+        );
         let note = |index| {
             let settings = Settings::default().after(accent(index).expect("a colour"));
             view.face(&settings).accent_note
         };
         assert_eq!(note(0), "From your desktop");
-        assert_eq!(note(5), "Prussian Green");
+        assert_eq!(note(5), "Orange");
     }
 
     #[test]

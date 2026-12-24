@@ -91,6 +91,8 @@ Item {
                                      - (saveIcon.visible ? saveIcon.width + Theme.space6 : 0)
 
         objectName: "saveState"
+        // Nothing is said of a mail that has nothing to save yet: no nameless status for a screen reader.
+        visible: bar.draft.saveText.length > 0
         anchors.right: trailing.left
         anchors.rightMargin: Theme.space8
         anchors.verticalCenter: parent.verticalCenter

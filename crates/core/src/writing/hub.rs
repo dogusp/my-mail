@@ -61,7 +61,7 @@ use super::signatures::Shelf;
 use super::view::{
     Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress, FileRow, MailTask,
     Notice, OutboxMessage, OutboxTask, PictureFrom, Question, SaveState, SendBlocker,
-    ShownSignature, Start, WritingCommand, WritingEvent,
+    ShownSignature, SignatureChange, Start, WritingCommand, WritingEvent,
 };
 use super::{Input, Parts, WritingConfig};
 use crate::accounts::tokens::Mailboxes;
@@ -460,9 +460,21 @@ impl Queued {
     }
 }
 
+/// The mail here that a [`Notice`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mail {
+    /// There is none any more.
+    None,
+    Draft(DraftId),
+    /// What is, or was, written in this window. It may not be stored.
+    In(ComposeId),
+}
+
 /// A copy that was made past the store, once the mail is written down here or not wanted.
 pub(super) struct Leftover {
     past: Past,
+    /// The window of its mail.
+    compose: ComposeId,
     subject: String,
     tries: usize,
     /// When it is thrown away, or that is tried again.
@@ -520,7 +532,12 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
+    /// Tells the interface. What says that another device sent a mail goes by [`Self::tell_of_another`] alone, which every test checks here.
     pub(super) fn emit(&self, event: WritingEvent) {
+        debug_assert!(
+            !matches!(&event, WritingEvent::Notice(notice) if notice.says_it_was_sent()),
+            "Send is not stopped by this"
+        );
         self.events.emit(Event::Writing(event));
     }
 
@@ -575,7 +592,10 @@ impl<M: Mailbox> Hub<M> {
             Ok(loaded) => self.shelf = loaded,
             Err(error) => {
                 tracing::error!(%error, "the signatures cannot be read");
-                self.emit(WritingEvent::SignaturesFailed(Problem::from_store(&error)));
+                self.emit(WritingEvent::SignaturesFailed {
+                    change: SignatureChange::Other,
+                    problem: Problem::from_store(&error),
+                });
             }
         }
         self.follow_accounts().await;
@@ -1083,6 +1103,16 @@ impl<M: Mailbox> Hub<M> {
     }
 
     async fn signature_command(&mut self, command: WritingCommand) {
+        let change = match &command {
+            WritingCommand::AddSignature { name } => SignatureChange::Added(name.clone()),
+            WritingCommand::RenameSignature { signature, .. } => {
+                SignatureChange::Renamed(*signature)
+            }
+            WritingCommand::ChangeSignature { signature, .. } => {
+                SignatureChange::Changed(*signature)
+            }
+            _ => SignatureChange::Other,
+        };
         let result = match command {
             WritingCommand::QuerySignatures => {
                 self.signatures_asked = true;
@@ -1108,7 +1138,10 @@ impl<M: Mailbox> Hub<M> {
                 match self.shelf.change(&self.store, signature, html).await {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(_)) => {
-                        self.emit(WritingEvent::SignaturesFailed(stopped_problem()));
+                        self.emit(WritingEvent::SignaturesFailed {
+                            change: SignatureChange::Other,
+                            problem: stopped_problem(),
+                        });
                         return;
                     }
                     Err(error) => Err(error),
@@ -1141,7 +1174,10 @@ impl<M: Mailbox> Hub<M> {
         };
         if let Err(error) = result {
             tracing::error!(%error, "a signature could not be written");
-            self.emit(WritingEvent::SignaturesFailed(Problem::from_store(&error)));
+            self.emit(WritingEvent::SignaturesFailed {
+                change,
+                problem: Problem::from_store(&error),
+            });
         }
         self.tell_signatures();
     }
@@ -1412,7 +1448,11 @@ impl<M: Mailbox> Hub<M> {
         }
         let senders: Vec<Sender> = self.accounts.iter().map(|own| own.sender.clone()).collect();
         let (store, known) = (self.store.clone(), self.shelf.known());
+        #[cfg(test)]
+        let gate = Arc::clone(&self.config.open_gate);
         let work = self.tasks.spawn(async move {
+            #[cfg(test)]
+            gate.pass().await;
             let sender = |account| senders.into_iter().find(|one| one.account == account);
             let opening = open::stored(store, draft, sender, known).await;
             let opening =
@@ -2511,6 +2551,7 @@ impl<M: Mailbox> Hub<M> {
         self.drop_past(compose);
         self.take_on(id).await;
         if let Some(parcel) = self.parcels.get_mut(&id) {
+            parcel.written_in = Some(compose);
             parcel.changed();
         }
         Ok(())
@@ -2523,13 +2564,14 @@ impl<M: Mailbox> Hub<M> {
             && let Some(past) = window.past.take()
         {
             let subject = window.draft.subject.to_string();
-            self.throw_past_away(past, subject);
+            self.throw_past_away(compose, past, subject);
         }
     }
 
-    fn throw_past_away(&mut self, past: Past, subject: String) {
+    fn throw_past_away(&mut self, compose: ComposeId, past: Past, subject: String) {
         self.leftovers.push(Leftover {
             past,
+            compose,
             subject,
             tries: 0,
             at: Instant::now(),
@@ -2545,10 +2587,15 @@ impl<M: Mailbox> Hub<M> {
             .partition(|leftover| leftover.at <= now);
         self.leftovers = rest;
         for leftover in due {
-            match self.hand_over(&leftover, now).await {
-                Ok(()) => continue,
-                Err(problem) => {
-                    tracing::warn!(reason = ?problem.reason, "a second copy of a draft could not be written down");
+            let mail = self.mail_of(leftover.compose);
+            // As long as its mail is not written down itself, the note could not say whose copy it was.
+            let is_known = mail.is_some() || !self.windows.contains_key(&leftover.compose);
+            if is_known {
+                match self.hand_over(&leftover, mail, now).await {
+                    Ok(()) => continue,
+                    Err(problem) => {
+                        tracing::warn!(reason = ?problem.reason, "a second copy of a draft could not be written down");
+                    }
                 }
             }
             // Signed out, or without a connection: that may pass.
@@ -2568,7 +2615,12 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Writes a copy down as a draft that was thrown away: all of that, or nothing.
-    async fn hand_over(&mut self, leftover: &Leftover, now: Instant) -> Result<(), Problem> {
+    async fn hand_over(
+        &mut self,
+        leftover: &Leftover,
+        mail: Option<DraftId>,
+        now: Instant,
+    ) -> Result<(), Problem> {
         let (server, words) = leftover.past.as_kept().ok_or_else(Problem::not_found)?;
         let fields = Fields {
             subject: leftover.subject.clone(),
@@ -2582,7 +2634,7 @@ impl<M: Mailbox> Hub<M> {
             body: String::new(),
             server: Some(server),
         };
-        let kept = self.store.add_dropped_draft(new, words).await;
+        let kept = self.store.add_dropped_draft(new, words, mail).await;
         let (id, touched) = kept.map_err(|error| Problem::from_store(&error))?;
         self.is_hidden(id, touched, now).await;
         Ok(())
@@ -2595,13 +2647,24 @@ impl<M: Mailbox> Hub<M> {
         self.leftovers.push(leftover);
     }
 
-    /// Another device changed or sent a copy that was made past the store.
-    pub(super) fn past_changed(&self, subject: String, change: PastChange) {
-        self.emit(WritingEvent::Notice(Notice::CopyKept {
+    /// Another device changed or sent a copy that was made past the store. `mail`: what is written here beside it.
+    async fn past_changed(&mut self, subject: String, change: PastChange, mail: Mail) {
+        let notice = Notice::CopyKept {
             subject,
             was_sent: change.was_sent,
             changed_at: change.changed_at,
-        }));
+        };
+        self.tell_of_another(notice, mail).await;
+    }
+
+    /// The draft that was written in this window, also once that is closed.
+    fn mail_of(&self, compose: ComposeId) -> Option<DraftId> {
+        if let Some(window) = self.windows.get(&compose) {
+            return window.id;
+        }
+        let mut parcels = self.parcels.iter();
+        let found = parcels.find(|(_, parcel)| parcel.written_in == Some(compose));
+        found.map(|(id, _)| *id)
     }
 
     /// Saves a mail the store does not take with Microsoft, for its window to close.
@@ -2647,7 +2710,7 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// The mail is saved past the store, or nowhere.
-    fn past_ended(&mut self, compose: ComposeId, problem: Problem, result: PastEnd) {
+    async fn past_ended(&mut self, compose: ComposeId, problem: Problem, result: PastEnd) {
         if let Ok((past, _)) = &result {
             self.wrote(past.account, SAVED);
         }
@@ -2657,15 +2720,21 @@ impl<M: Mailbox> Hub<M> {
         window.leaving = false;
         match result {
             Ok((past, change)) => {
+                let is_sending = matches!(window.after, Some(After::Send { .. }));
                 let is_wanted = window.went_on || !window.unsaved || window.after.is_some();
                 let subject = window.draft.subject.to_string();
                 let account = past.account;
                 let before = window.past.replace(past);
                 if let Some(before) = before.filter(|before| before.account != account) {
-                    self.throw_past_away(before, subject.clone());
+                    self.throw_past_away(compose, before, subject.clone());
                 }
                 if let Some(change) = change {
-                    self.past_changed(subject, change);
+                    self.past_changed(subject, change, Mail::In(compose)).await;
+                    let window = self.windows.get(&compose);
+                    if is_sending && window.is_none_or(|window| window.after.is_none()) {
+                        // Send does not go on, and the window stays for the user to press it again.
+                        return;
+                    }
                 }
                 if is_wanted {
                     // What was written meanwhile is not in it, the store took it after all, or another button
@@ -2721,16 +2790,31 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    /// The user was told that another device sent the draft `id`, which may be open here.
-    pub(super) fn sending_twice_is_told(&mut self, id: DraftId) {
-        for compose in self.window_ids() {
-            if self
-                .windows
-                .get(&compose)
-                .is_some_and(|window| window.id == Some(id))
-            {
-                self.has_to_see(compose, SendBlocker::SentElsewhere);
+    /// Tells what another device made of a mail. This is the only way by which the user hears that it was sent there: then `mail` does not
+    /// go before they press Send once more, whether that waits in its window, was pressed a moment ago, or put it in the outbox.
+    pub(super) async fn tell_of_another(&mut self, notice: Notice, mail: Mail) {
+        let was_sent = notice.says_it_was_sent();
+        self.events
+            .emit(Event::Writing(WritingEvent::Notice(notice)));
+        if !was_sent {
+            return;
+        }
+        let (compose, draft) = match mail {
+            Mail::None => return,
+            Mail::Draft(draft) => {
+                let mut windows = self.windows.iter();
+                let open = windows.find(|(_, window)| window.id == Some(draft));
+                (open.map(|(compose, _)| *compose), Some(draft))
             }
+            Mail::In(compose) => (Some(compose), self.mail_of(compose)),
+        };
+        if let Some(compose) = compose {
+            self.has_to_see(compose, SendBlocker::SentElsewhere);
+            self.send_no_more(compose).await;
+        }
+        if let Some(draft) = draft.filter(|draft| self.is_waiting(*draft)) {
+            self.failed(draft, my_mail_compose::FailureReason::SentElsewhere)
+                .await;
         }
     }
 
@@ -2755,11 +2839,10 @@ impl<M: Mailbox> Hub<M> {
     /// The draft was sent from another device, which the user did not know when Send was pressed: the window
     /// stays, and they press it again. When my-mail is ending there is no window to stay, and the outbox says it at
     /// the next start.
-    pub(super) async fn send_no_more(&mut self, draft: DraftId) {
-        let Some(compose) = self.sending_window(draft) else {
-            return;
-        };
-        if self.stop_at.is_some() && self.hold_send(compose).await.is_some() {
+    async fn send_no_more(&mut self, compose: ComposeId) {
+        if self.stop_at.is_some()
+            && let Some((draft, _)) = self.hold_send(compose).await
+        {
             self.failed(draft, my_mail_compose::FailureReason::SentElsewhere)
                 .await;
         } else {
@@ -3169,7 +3252,7 @@ impl<M: Mailbox> Hub<M> {
     async fn report(&mut self, task: Id, report: Report<M>) {
         match report {
             Report::OtherDropped(draft, other, result) => {
-                self.other_dropped(draft, other, result);
+                self.other_dropped(draft, other, result).await;
             }
             Report::Opened(compose, opening) => {
                 if self.coming.remove(&compose).is_none() {
@@ -3203,11 +3286,14 @@ impl<M: Mailbox> Hub<M> {
             }
             Report::Copied(compose, id, taken) => self.copied(compose, id, taken).await,
             Report::PastStore(compose, problem, result) => {
-                self.past_ended(compose, problem, *result);
+                self.past_ended(compose, problem, *result).await;
             }
             Report::PastDropped(leftover, result) => match result {
                 Ok(None) => self.wrote(leftover.past.account, DISCARDED),
-                Ok(Some(change)) => self.past_changed(leftover.subject, change),
+                Ok(Some(change)) => {
+                    let mail = Mail::In(leftover.compose);
+                    self.past_changed(leftover.subject, change, mail).await;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "a second copy of a draft is still in Drafts");
                     self.put_off_leftover(*leftover, Instant::now());

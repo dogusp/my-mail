@@ -91,6 +91,7 @@ mod preferences_view;
 pub(crate) mod reading;
 mod reading_aloud;
 pub(crate) mod reading_part;
+mod reading_room;
 mod reading_text;
 mod reading_view;
 pub(crate) mod recipients;

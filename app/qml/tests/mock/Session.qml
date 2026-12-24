@@ -23,11 +23,15 @@ QtObject {
     property bool ownTitleBar: true
     property real textScale: 1.0
     // The default accent, blue.
-    property color accent: dark ? "#62a9ef" : "#005db9"
-    property color accentOn: dark ? "#0d0f12" : "#ffffff"
-    property color accentHover: dark ? "#89bef3" : "#004990"
-    property color selection: dark ? "#203f5f" : "#bfd2e6"
-    property color paperSelection: "#bfd2e6"
+    property color accent: dark ? "#47b0ff" : "#0062b8"
+    property color accentHover: dark ? "#75c4ff" : "#004c90"
+    property color accentFill: dark ? "#0161ae" : "#036ac9"
+    property color accentFillHover: dark ? "#136cb4" : "#1574cd"
+    property color accentFillPress: dark ? "#01569b" : "#035eb3"
+    property color controlOn: dark ? "#0091ff" : "#036ac9"
+    property color selection: dark ? "#2a4a62" : "#d1e3f2"
+    property color accentOn: "#ffffff"
+    property color paperSelection: "#d1e3f2"
 
     signal quitRequested()
 
@@ -54,10 +58,14 @@ QtObject {
         focusReports = []
         textScale = 1.0
         ownTitleBar = true
-        accent = Qt.binding(() => dark ? "#62a9ef" : "#005db9")
-        accentOn = Qt.binding(() => dark ? "#0d0f12" : "#ffffff")
-        accentHover = Qt.binding(() => dark ? "#89bef3" : "#004990")
-        selection = Qt.binding(() => dark ? "#203f5f" : "#bfd2e6")
-        paperSelection = "#bfd2e6"
+        accent = Qt.binding(() => dark ? "#47b0ff" : "#0062b8")
+        accentHover = Qt.binding(() => dark ? "#75c4ff" : "#004c90")
+        accentFill = Qt.binding(() => dark ? "#0161ae" : "#036ac9")
+        accentFillHover = Qt.binding(() => dark ? "#136cb4" : "#1574cd")
+        accentFillPress = Qt.binding(() => dark ? "#01569b" : "#035eb3")
+        controlOn = Qt.binding(() => dark ? "#0091ff" : "#036ac9")
+        selection = Qt.binding(() => dark ? "#2a4a62" : "#d1e3f2")
+        accentOn = "#ffffff"
+        paperSelection = "#d1e3f2"
     }
 }

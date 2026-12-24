@@ -8,7 +8,9 @@
 
 mod desk;
 
-use desk::{App, Desk, PEOPLE, Visit, fake, first_sign_in, keysym, open_accounts, shown};
+use desk::{
+    App, Desk, PEOPLE, Visit, choose_microsoft, fake, first_sign_in, keysym, open_accounts, shown,
+};
 
 /// The Inbox: more messages than the window keeps at once, the first (oldest) five of them under
 /// Other, and one conversation of three with the newest message. All are read but the newest ten.
@@ -75,13 +77,18 @@ fn mail_comes_in_and_is_walked_with_the_keyboard() {
     // To the end of the list: its rows are read there.
     app.press(&[keysym::END]);
     app.expect(&format!("message selected row={}", FOCUSED - 1));
-    let held = app.expect("list rows held");
-    let number = |name: &str| -> usize {
+    let number = |held: &str, name: &str| -> usize {
         let rest = held.split(name).nth(1).unwrap();
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         digits.parse().unwrap()
     };
-    assert_eq!(number("first=") + number("count="), FOCUSED, "{held}");
+    // What was asked for before may still be answered first; the end comes after it, or this waits in vain.
+    loop {
+        let held = app.expect("list rows held");
+        if number(&held, "first=") + number(&held, "count=") == FOCUSED {
+            break;
+        }
+    }
 
     // Something changes on the server; F9 asks for it now. The selected message stays selected,
     // one row further down.
@@ -230,6 +237,7 @@ fn an_account_added_from_the_palette_opens_its_inbox() {
     app.press(&[keysym::SPACE]);
     app.type_text("an");
     app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect_each(&[
         "sign-in finished with_account=true",
         "accounts shown count=2",

@@ -271,7 +271,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             readings,
             report,
             reports,
-            locks: Locks::default(),
+            locks: parts.locks,
             last_number: 0,
             showings: Vec::new(),
             refresh_at: None,
@@ -512,11 +512,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             ReadingCommand::TryAgain { pane, message } => {
                 self.start_reading(pane, message, false);
             }
-            ReadingCommand::FetchAhead { messages } => {
-                self.stop_ahead();
-                self.ahead = messages.into_iter().take(MAX_AHEAD).collect();
-                self.fetch_ahead();
-            }
+            ReadingCommand::FetchAhead { messages } => self.want_ahead(messages),
             ReadingCommand::ShowPictures { pane, message } => self.show_pictures(pane, message),
             ReadingCommand::AlwaysShowPictures { pane, message } => {
                 self.always_show_pictures(pane, message).await;
@@ -588,6 +584,19 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 until,
             } => self.query_calendar(request, message, from, until).await,
         }
+    }
+
+    /// What is on its way comes sooner than if it were asked for again, for the next one or for the message that was just
+    /// opened.
+    fn want_ahead(&mut self, messages: Vec<MessageId>) {
+        let coming = self.fetching_ahead.as_ref().map(|(id, _)| *id);
+        let coming = coming.filter(|id| messages.contains(id) || self.is_shown(*id));
+        if coming.is_none() {
+            self.stop_ahead();
+        }
+        let messages = messages.into_iter().take(MAX_AHEAD);
+        self.ahead = messages.filter(|id| coming != Some(*id)).collect();
+        self.fetch_ahead();
     }
 
     async fn tell_senders(&self) {
@@ -1019,6 +1028,11 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         if let Some((_, work)) = self.fetching_ahead.take() {
             work.abort();
         }
+    }
+
+    fn is_shown(&self, id: MessageId) -> bool {
+        let mut entries = self.showings.iter().flat_map(|showing| &showing.entries);
+        entries.any(|entry| entry.read.message.id == id)
     }
 
     /// Whether something is read that the user looks at.

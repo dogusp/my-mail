@@ -59,9 +59,65 @@ fn button(action: &'static str, text: &str) -> Button {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Step {
     pub(crate) text: String,
+    /// The part of it that is typed or pressed there, which stands out.
+    pub(crate) strong: &'static [&'static str],
     pub(crate) more: String,
     /// The page its "Open" button shows; empty for none.
     pub(crate) page: &'static str,
+}
+
+/// What has to be typed or pressed on a provider's page, in the words of the steps.
+const STANDS_OUT: &[&str] = &["my-mail", "Desktop app", "Continue", "Download JSON"];
+
+impl Step {
+    /// The words one by one, and whether each stands out: they are drawn beside each other, never as markup.
+    pub(crate) fn words(&self) -> Vec<(&str, bool)> {
+        let mut places = Vec::new();
+        for strong in self.strong {
+            places.extend(
+                self.text
+                    .match_indices(strong)
+                    .map(|(at, _)| at..at + strong.len()),
+            );
+        }
+        let mut at = 0;
+        let mut words = Vec::new();
+        for word in self.text.split(' ') {
+            let is_strong = places
+                .iter()
+                .any(|place| at < place.end && place.start < at + word.len());
+            words.push((word, is_strong && !word.is_empty()));
+            at += word.len() + 1;
+        }
+        words
+    }
+}
+
+/// A word of a paragraph in which some stand out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Word {
+    pub(crate) text: String,
+    pub(crate) strong: bool,
+    /// What follows it without a space.
+    pub(crate) after: &'static str,
+}
+
+impl Word {
+    fn plain(text: &str) -> Vec<Self> {
+        let words = text.split(' ').map(|word| Self {
+            text: word.to_owned(),
+            ..Self::default()
+        });
+        words.collect()
+    }
+
+    fn strong(text: &str, after: &'static str) -> Self {
+        Self {
+            text: text.to_owned(),
+            strong: true,
+            after,
+        }
+    }
 }
 
 /// One line of a list: of the check, of the servers in a box, or of what an account does.
@@ -126,6 +182,8 @@ pub(crate) struct Card {
     pub(crate) sign: &'static str,
     pub(crate) title: String,
     pub(crate) text: String,
+    /// `text` word by word, where some of them stand out; else empty.
+    pub(crate) words: Vec<Word>,
     pub(crate) note: String,
     /// Beside the spinner.
     pub(crate) busy: String,
@@ -169,6 +227,15 @@ impl Card {
 
     fn text(mut self, text: impl Into<String>) -> Self {
         self.text = text.into();
+        self
+    }
+
+    fn words(mut self, words: Vec<Word>) -> Self {
+        let whole = words
+            .iter()
+            .map(|word| format!("{}{}", word.text, word.after));
+        self.text = whole.collect::<Vec<_>>().join(" ");
+        self.words = words;
         self
     }
 
@@ -216,6 +283,7 @@ pub(crate) fn domain_of(address: &str) -> &str {
 
 /// What the cards need to know that is not in the core's state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one flag per thing that changes a card
 pub(crate) struct Around {
     /// The address that is added, as typed.
     pub(crate) address: String,
@@ -227,6 +295,8 @@ pub(crate) struct Around {
     pub(crate) outgoing_refused: bool,
     /// The servers in the last form were typed.
     pub(crate) from_form: bool,
+    /// The account is in my-mail already.
+    pub(crate) is_here: bool,
 }
 
 impl Around {
@@ -270,7 +340,7 @@ pub(crate) fn card(
                 .buttons([(action::CANCEL, "Cancel")])
                 .plain()
         },
-        AddingState::Google(problem) => google_problem(problem),
+        AddingState::Google(problem) => google_problem(problem, around.is_here),
         AddingState::Password(card) => password(card, around.refused || around.outgoing_refused),
         AddingState::NotFound {
             domain,
@@ -427,9 +497,9 @@ fn own_client(problem: Option<ClientProblem>, renews: bool) -> Card {
             let mut card = paste();
             let words = match problem {
                 ClientProblem::Id => {
-                    "This isn't a client ID: it ends in .apps.googleusercontent.com"
+                    "This isn't a client ID. One ends in “.apps.googleusercontent.com”."
                 }
-                _ => "This isn't a client secret. Copy it again from Google's window.",
+                _ => "This can't be a client secret: it has no spaces. Copy it once more.",
             };
             words.clone_into(&mut card.field_problem);
             card.wrong_field = if problem == ClientProblem::Id {
@@ -441,9 +511,9 @@ fn own_client(problem: Option<ClientProblem>, renews: bool) -> Card {
         }
         let (title, text) = match problem {
             ClientProblem::ServiceAccount => (
-                "That file isn't a desktop client",
-                "my-mail needs the file Google gives for “Desktop app”. This one is the key of a service account. Go back to \
-                 Google's page and choose Desktop app.",
+                "That file is a service account's key",
+                "It is made for programs that run without a person, and it can't open your mailbox. my-mail needs the file \
+                 Google gives for “Desktop app”.",
             ),
             ClientProblem::NotAClient => (
                 "That file isn't a desktop client",
@@ -459,11 +529,18 @@ fn own_client(problem: Option<ClientProblem>, renews: bool) -> Card {
                  Google's page and choose Desktop app.",
             ),
         };
+        let is_a_key = problem == ClientProblem::ServiceAccount;
         return Card {
             page: GOOGLE_PERSONAL.to_owned(),
             ..Card::new("wrong-file", title)
-                .sign("warning")
+                .sign(if is_a_key { "info" } else { "warning" })
                 .text(text)
+                .note(if is_a_key {
+                    "my-mail kept nothing from it. Whoever has this file can use that service account: if you don't need \
+                     it, delete the key at Google."
+                } else {
+                    ""
+                })
                 .links([(action::PASTE, "Paste the id and the secret instead")])
                 .buttons([
                     (action::CHOOSE_FILE, "Choose another file…"),
@@ -473,6 +550,7 @@ fn own_client(problem: Option<ClientProblem>, renews: bool) -> Card {
     }
     let step = |text: &str, more: &str, page| Step {
         text: text.to_owned(),
+        strong: STANDS_OUT,
         more: more.to_owned(),
         page,
     };
@@ -610,15 +688,33 @@ fn google_message(client_id: &str) -> String {
     )
 }
 
-fn google_problem(problem: &GoogleProblem) -> Card {
+fn google_problem(problem: &GoogleProblem, is_here: bool) -> Card {
+    let kept = if is_here {
+        "Nothing was changed."
+    } else {
+        "The account wasn't added. Your Google client is still here."
+    };
     match problem {
-        GoogleProblem::Declined => Card::new("cancelled", "Sign-in was cancelled")
-            .sign("info")
-            .text("Nothing was added. You can start again whenever you like.")
-            .buttons([(action::GOOGLE, "Try again"), (action::CANCEL, "Cancel")]),
+        GoogleProblem::Declined => {
+            let mut card = Card::new("declined", "The sign-in was declined")
+                .sign("info")
+                .text(
+                    "Google says that somebody pressed Cancel or No on its page. If that was a mistake, sign in once more.",
+                )
+                .note(kept)
+                .buttons([(action::GOOGLE, "Sign in with Google"), (action::CANCEL, "Cancel")]);
+            if !is_here {
+                card.links = vec![button(action::APP_PASSWORD, "Use an app password instead")];
+            }
+            card
+        }
         GoogleProblem::MailNotAllowed => Card::new("mail-not-allowed", "Google didn't allow your mail")
             .sign("warning")
-            .text("The box for mail was left unticked, and my-mail can't do anything without it. Nothing was added.")
+            .text(
+                "The box for mail was left unticked, and without it my-mail can't show this account. Sign in once more and \
+                 leave that box ticked.",
+            )
+            .note(kept)
             .buttons([(action::GOOGLE, "Ask Google again"), (action::CANCEL, "Cancel")]),
         GoogleProblem::GmailOff { page } => Card {
             page: page.clone(),
@@ -740,6 +836,7 @@ fn steps_of(steps: &[HelpStep]) -> Vec<Step> {
         .iter()
         .map(|step| Step {
             text: step.text.to_owned(),
+            strong: STANDS_OUT,
             more: step.more.unwrap_or_default().to_owned(),
             page: step.open.unwrap_or_default(),
         })
@@ -747,6 +844,25 @@ fn steps_of(steps: &[HelpStep]) -> Vec<Step> {
 }
 
 const NOT_ACCEPTED: &str = "Not accepted for this user name";
+
+/// Every name the password goes to is in the sentence, and stands out: a forged one may be only that of outgoing mail.
+fn confirm_words(domain: &str, incoming: &str, outgoing: &str) -> Vec<Word> {
+    let mut words = Word::plain(&format!("{domain} says that its mail is at"));
+    if incoming.eq_ignore_ascii_case(outgoing) {
+        words.push(Word::strong(incoming, "."));
+        words.extend(Word::plain(
+            "Go on only if you know that name: your password goes there.",
+        ));
+    } else {
+        words.push(Word::strong(incoming, ""));
+        words.extend(Word::plain("and"));
+        words.push(Word::strong(outgoing, "."));
+        words.extend(Word::plain(
+            "Go on only if you know both names: your password goes to both.",
+        ));
+    }
+    words
+}
 
 fn password(card: &PasswordCard, refused: bool) -> Card {
     let domain = domain_of(&card.address);
@@ -780,9 +896,10 @@ fn password(card: &PasswordCard, refused: bool) -> Card {
                     server_line("Incoming", &confirm.incoming, "encrypted", "Encrypted"),
                     server_line("Outgoing", &confirm.outgoing, "encrypted", "Encrypted"),
                 ],
-                ..Card::new("confirm", "Is this your mail server?").text(format!(
-                    "{domain} says that its mail is at {}. Go on only if you know that name: your password goes there.",
-                    confirm.incoming.domain
+                ..Card::new("confirm", "Is this your mail server?").words(confirm_words(
+                    domain,
+                    &confirm.incoming.domain,
+                    &confirm.outgoing.domain,
                 ))
             }
         } else {

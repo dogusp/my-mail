@@ -808,7 +808,7 @@ impl Store {
 
     /// Keeps a copy of a draft that is one too many at the server as a draft the user threw away, all of it or nothing: `new` with the
     /// server's copy, the words that say that nobody else changed it ([`Store::draft_writing`]), and that it is hidden
-    /// ([`Store::drop_draft`]). Were these written one after the other, my-mail could end in between and the copy would be a draft like any other.
+    /// ([`Store::drop_draft`]). `left_for` is the draft that took its place ([`DraftRow::left_for`]). Were these written one after the other, my-mail could end in between and the copy would be a draft like any other.
     ///
     /// # Errors
     ///
@@ -817,10 +817,16 @@ impl Store {
         &self,
         new: NewDraft,
         words: Vec<[u8; 32]>,
+        left_for: Option<DraftId>,
     ) -> Result<(DraftId, Touched), StoreError> {
         self.call(move |connection, path| {
             lasting(connection, path, |db| {
                 let id = insert_draft(db, &new)?;
+                // Nobody waits for it when that one is gone by now.
+                db.run(
+                    "UPDATE drafts SET left_for = (SELECT id FROM drafts WHERE id = ?2) WHERE id = ?1",
+                    params![id.raw(), left_for.map(DraftId::raw)],
+                )?;
                 note_words(db, id, words)?;
                 Ok((id, drop_draft(db, id, true)?))
             })

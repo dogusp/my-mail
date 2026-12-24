@@ -1,20 +1,24 @@
 //! The calendars and contacts beside an account's mail server, against a mail server and a calendar server on this computer.
 
 use my_mail_auth::AccountSecret;
-use my_mail_dav::Finder;
 use my_mail_dav::fake::{FakeDav, Fault, Manner};
+use my_mail_dav::{Finder, Kind, Service};
+use my_mail_discover::Provider;
 use my_mail_model::{AccountId, DavOrigin, DavServer, DavServers};
 use my_mail_store::StoreError;
 use secrecy::ExposeSecret as _;
 
-use super::adding::{FILE, HOST, World, typed};
+use super::adding::{FILE, HOST, World, servers, typed};
 use super::changing::until;
+use super::imap_server::{EVERYTHING, Fake};
 use super::internet::{PASSWORD, Page, settings_file};
 use super::support::{Call, Door, Op, PATIENCE, failed, unavailable};
+use super::syncing;
+use crate::accounts::manager::beside::is_the_mails;
 use crate::accounts::tokens::Davs;
 use crate::accounts::{
-    AddingState, Beside, BesideCommand, BesideKind, BesideProblem, BesideState, LocalProblem,
-    ServerName,
+    AddingCommand, AddingState, Beside, BesideCommand, BesideKind, BesideProblem, BesideState,
+    LocalProblem, ServerName,
 };
 use crate::{Command, Event};
 
@@ -566,6 +570,87 @@ async fn an_account_that_waits_for_its_removal_gets_no_calendars() {
     assert_eq!(count(Op::Save), saves);
 }
 
+/// The address is of a provider my-mail knows, but the mail is read elsewhere: that password is not the provider's.
+#[tokio::test]
+async fn a_password_for_ones_own_server_does_not_go_to_the_provider_of_the_address() {
+    for host in ["localhost", HOST] {
+        let (mut world, fake) = world(Manner::default(), false).await;
+        let mut servers = servers(host);
+        servers.incoming.user = "ann@example.org".to_owned();
+        world.start("ann@fastmail.com");
+        world.press(AddingCommand::EnterServers);
+        while !matches!(world.state().await, AddingState::ByHand { .. }) {}
+        world.press(AddingCommand::UseServers(Box::new(servers)));
+        let (account, _) = world.added().await;
+        let beside = settled(&mut world).await;
+        assert_eq!(beside.calendars, BesideState::Nothing, "{host}");
+        assert_eq!(beside.contacts, BesideState::Nothing, "{host}");
+        assert!(fake.requests().is_empty(), "{host}");
+        // The user can still say where they are.
+        press(
+            &world,
+            enter(account.id, Calendars, "dav.example.org", None),
+        );
+        assert_eq!(
+            settled(&mut world).await.calendars,
+            there("dav.", "example.org"),
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn whose_a_mail_server_is() {
+    let service =
+        |base: &str| Service::of_account(Kind::Contacts, base, false, Vec::new()).unwrap();
+    for (base, mail, provider, is_same) in [
+        (
+            "https://carddav.fastmail.com/",
+            "imap.fastmail.com",
+            None,
+            true,
+        ),
+        (
+            "https://carddav.fastmail.com/",
+            "mail.example.net",
+            None,
+            false,
+        ),
+        ("https://carddav.fastmail.com/", "192.0.2.1", None, false),
+        (
+            "https://contacts.icloud.com/",
+            "imap.mail.me.com",
+            Some(Provider::ICloud),
+            true,
+        ),
+        (
+            "https://contacts.icloud.com/",
+            "imap.fastmail.com",
+            Some(Provider::Fastmail),
+            false,
+        ),
+        (
+            "https://carddav.gmx.de/",
+            "imap.gmx.net",
+            Some(Provider::Gmx),
+            true,
+        ),
+        (
+            "https://carddav.gmx.com/",
+            "imap.gmx.net",
+            Some(Provider::Gmx),
+            false,
+        ),
+    ] {
+        let service = service(base);
+        assert_eq!(
+            is_the_mails(&service, mail, provider),
+            is_same,
+            "{base} {mail}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_password_for_one_server_is_not_tried_at_another() {
     let (mut world, fake) = world(Manner::default(), true).await;
@@ -646,4 +731,144 @@ async fn the_accounts_page_says_what_works_and_where_it_is() {
     assert!(matches!(world.bench.next().await, Event::AccountRemoved(_)));
     world.bench.send(Command::ShowAccount { account });
     world.bench.quiet().await;
+}
+
+/// Everything the calendar server was shown to let somebody in.
+fn shown_to(fake: &FakeDav) -> Vec<String> {
+    let requests = fake.requests();
+    let shown = requests
+        .iter()
+        .filter_map(|one| one.header("authorization"));
+    shown.map(str::to_owned).collect()
+}
+
+/// The mail's password was typed for the old mail server and agreed to go to the calendar server; the one of the new mail server was not.
+#[tokio::test]
+async fn the_password_of_another_mail_server_never_goes_to_the_old_calendars() {
+    const NEW: &str = "secret of the new server";
+    // The answer the old server gave, and what the user presses once the mail is somewhere else.
+    for (fails, asks) in [(Some(500), "again"), (None, "allow"), (None, "sign in")] {
+        let manner = Manner {
+            home_host: (asks == "allow").then(|| "p1.example.net".to_owned()),
+            ..Manner::default()
+        };
+        let (mut world, dav) = world(manner, false).await;
+        dav.host("p1.example.net", HERE);
+        let (old, new) = (
+            Fake::with_mails(EVERYTHING, 1),
+            Fake::with_mails(EVERYTHING, 2),
+        );
+        NEW.clone_into(&mut new.state().password);
+        let old_port = syncing::put_up(&world, &old).await;
+        let new_port = syncing::put_up(&world, &new).await;
+        let account = syncing::add(&mut world, old_port).await.id;
+        settled(&mut world).await;
+        if let Some(status) = fails {
+            dav.fail("PROPFIND", "/dav/", Fault::status(status), usize::MAX);
+        } else if asks == "sign in" {
+            dav.set_password(OWN);
+        }
+        press(&world, enter(account, Calendars, "dav.example.org", None));
+        settled(&mut world).await;
+        assert!(!shown_to(&dav).is_empty(), "the old one was agreed to");
+
+        syncing::servers_card(&mut world, account).await;
+        let mut to = syncing::other(new_port);
+        to.password = typed(NEW);
+        world.press(AddingCommand::UseServers(Box::new(to)));
+        until("the servers changed", async || {
+            syncing::port_of(&world, account).await == new_port
+        })
+        .await;
+        let changed = syncing::end(&mut world).await;
+        assert!(
+            matches!(changed, AddingState::ServersChanged { .. }),
+            "{changed:?}"
+        );
+        let beside = settled(&mut world).await;
+        assert_eq!(
+            beside.calendars,
+            BesideState::Unknown,
+            "what was asked is over"
+        );
+
+        dav.recover();
+        dav.set_password(NEW);
+        dav.clear_requests();
+        let kind = Calendars;
+        press(
+            &world,
+            match asks {
+                "again" => BesideCommand::TryAgain { account, kind },
+                "allow" => BesideCommand::Allow { account, kind },
+                _ => sign_in(account, kind, OWN),
+            },
+        );
+        press(&world, BesideCommand::Show { account });
+        settled(&mut world).await;
+        assert_eq!(shown_to(&dav), [] as [String; 0], "{asks}");
+        assert_eq!(stored(&world, account).await.calendars, None);
+    }
+}
+
+/// "Try again" is never a button that does nothing, also where nothing was asked of a server yet.
+#[tokio::test]
+async fn trying_again_begins_again_where_the_mails_servers_could_not_be_read() {
+    let (mut world, _fake, account, _) = added(Manner::default(), true).await;
+    for begin in [
+        enter(account, Calendars, "mail.example.net", None),
+        BesideCommand::Look { account },
+    ] {
+        let kind = Calendars;
+        press(&world, BesideCommand::Leave { account, kind });
+        settled(&mut world).await;
+        let failing = StoreError::Closed;
+        world.bench.records.fail(Call::MailServers, failing);
+        press(&world, begin.clone());
+        let state = settled(&mut world).await.calendars;
+        assert!(matches!(state, BesideState::Failed(_)), "{state:?}");
+        press(&world, BesideCommand::TryAgain { account, kind });
+        let state = settled(&mut world).await.calendars;
+        assert!(
+            matches!(state, BesideState::There { .. }),
+            "{begin:?}: {state:?}"
+        );
+        assert!(stored(&world, account).await.calendars.is_some());
+    }
+}
+
+#[tokio::test]
+async fn trying_again_after_leaving_failed_leaves() {
+    let (mut world, fake, account, _) = added(Manner::default(), true).await;
+    let kind = Calendars;
+    fake.clear_requests();
+    let failing = StoreError::Closed;
+    world.bench.records.fail(Call::SetDavServers, failing);
+    press(&world, BesideCommand::Leave { account, kind });
+    let state = settled(&mut world).await.calendars;
+    assert!(matches!(state, BesideState::Failed(_)), "{state:?}");
+    assert!(stored(&world, account).await.calendars.is_some());
+    press(&world, BesideCommand::TryAgain { account, kind });
+    assert_eq!(settled(&mut world).await.calendars, BesideState::Unknown);
+    assert_eq!(stored(&world, account).await.calendars, None);
+    assert_eq!(fake.requests().len(), 0, "the server is not asked for it");
+}
+
+#[tokio::test]
+async fn trying_again_reads_what_the_account_has_when_that_could_not_be_read() {
+    let (mut world, _fake, account, _) = added(Manner::default(), true).await;
+    let kind = Calendars;
+    let before = stored(&world, account).await;
+    press(&world, BesideCommand::Leave { account, kind });
+    settled(&mut world).await;
+    let store = &world.bench.records.store;
+    store.set_dav_servers(account, before).await.unwrap();
+    let failing = StoreError::Closed;
+    world.bench.records.fail(Call::DavServers, failing);
+    press(&world, BesideCommand::Show { account });
+    let state = settled(&mut world).await.calendars;
+    assert!(matches!(state, BesideState::Failed(_)), "{state:?}");
+    press(&world, BesideCommand::TryAgain { account, kind });
+    let state = settled(&mut world).await.calendars;
+    assert!(matches!(state, BesideState::There { .. }), "{state:?}");
 }

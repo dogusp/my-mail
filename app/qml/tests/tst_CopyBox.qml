@@ -119,7 +119,7 @@ TestCase {
         field.accepted.connect(() => accepted++)
         mouseClick(field.input)
         verify(field.input.activeFocus, "a field takes the focus on click")
-        verify(findChild(field.input, "focusRing").visible, "and shows it")
+        verify(findChild(field.input.background, "focusRing").visible, "and shows it")
         keyClick("a")
         compare(field.text, "a")
         keyClick(Qt.Key_Return)

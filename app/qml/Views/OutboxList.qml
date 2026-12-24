@@ -6,12 +6,18 @@ import MyMail
 
 // The Outbox in place of the message list (DESIGN §3.8): the messages of all accounts that wait to go
 // out, first those that need the user. One Tab stop: Up, Down, Home and End choose, Enter or a double
-// click takes the message back to be edited, Delete deletes it.
+// click takes the message back to be edited, Delete deletes it. Without the reading pane a click or Enter
+// opens it first.
 FocusScope {
     id: root
 
     required property var outbox
     property bool windowActive: true
+    // There is no reading pane beside the list.
+    property bool inPlace: false
+
+    signal rowClicked(point at)
+    signal openRequested()
 
     Row {
         id: title
@@ -72,6 +78,10 @@ FocusScope {
                     control.focusReason = Qt.MouseFocusReason
                     root.outbox.selectRow(index)
                 }
+                onClicked: (at) => {
+                    root.rowClicked(at)
+                    root.outbox.openRow(index)
+                }
                 onEditRequested: root.outbox.act("edit")
             }
 
@@ -89,7 +99,10 @@ FocusScope {
                 if (steps[event.key] !== at && last >= 0)
                     root.outbox.selectRow(steps[event.key])
             } else if (at >= 0 && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-                root.outbox.act("edit")
+                if (root.inPlace)
+                    root.openRequested()
+                else
+                    root.outbox.act("edit")
             } else if (at >= 0 && event.key === Qt.Key_Delete) {
                 root.outbox.act("delete")
             } else {

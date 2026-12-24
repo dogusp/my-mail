@@ -258,11 +258,14 @@ impl qobject::Folders {
 
     fn show(mut self: Pin<&mut Self>) {
         let new = self.view.rows();
-        let count = self.rows.len();
-        for step in plan(&self.rows, &new) {
+        let steps = plan(&self.rows, &new);
+        let moved = steps
+            .iter()
+            .any(|step| !matches!(step, Step::Change { .. }));
+        for step in steps {
             self.as_mut().replay(step);
         }
-        if self.rows.len() != count {
+        if moved {
             tracing::debug!(rows = self.rows.len(), "folders shown");
         }
         debug_assert_eq!(self.rows, new);

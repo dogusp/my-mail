@@ -157,9 +157,11 @@ TestCase {
         // Selected: the fill, and everything on it readable.
         host.messages.selectRow(0)
         verify(part(maya, "rowSelection").visible)
-        verify(Qt.colorEqual(part(maya, "rowPreview").color, Theme.textSoft))
-        verify(Qt.colorEqual(part(maya, "rowTime").color, Theme.textSoft))
+        verify(Qt.colorEqual(part(maya, "rowPreview").color, Theme.accentOn))
+        verify(Qt.colorEqual(part(maya, "rowTime").color, Theme.accentOn))
+        verify(Qt.colorEqual(part(maya, "selectionShape").color, Theme.accentFill))
         maya.windowActive = false
+        verify(Qt.colorEqual(part(maya, "rowPreview").color, Theme.textSoft))
         verify(Qt.colorEqual(part(maya, "selectionShape").color, Theme.selectionInactive))
     }
 
@@ -583,6 +585,22 @@ TestCase {
         compare(host.signIn.calls, ["signInAgain a1"])
         compare(asked.count, 1)
         // A long name wraps instead of running under the button.
+        // The server leads into this network: its settings, and no button for a provider my-mail knows.
+        host.messages.signInAccount = ""
+        host.messages.signInText = "Fastmail's server leads into the network you are in. my-mail tries again by itself. No password was sent."
+        verify(bar.visible)
+        verify(!findChild(host, "signInButton").visible)
+        host.messages.serversAccount = "a1"
+        const servers = spy(host.pane, "serversRequested")
+        const button = findChild(host, "signInButton")
+        compare(button.text, "Server settings")
+        waitForRendering(host)
+        mouseClick(button)
+        compare(servers.count, 1)
+        compare(servers.signalArguments[0][0], "a1")
+        compare(host.signIn.calls, ["signInAgain a1"])
+        host.messages.serversAccount = ""
+        host.messages.signInAccount = "a1"
         host.messages.signInText = "Sign in again to keep the account of a very long company name up to date."
         host.width = 320
         waitForRendering(host)
@@ -1039,6 +1057,8 @@ TestCase {
         // Its contrast is checked with every colour of the theme (`theme_contrast` in app/tests/qml.rs).
         compare(here.color, Theme.muted)
         messages.selectRow(0)
+        compare(here.color, Theme.accentOn)
+        shown.windowActive = false
         compare(here.color, Theme.textSoft)
         // Once the server has it the words go, and the subject has their room.
         const before = subject.width

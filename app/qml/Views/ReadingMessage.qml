@@ -125,7 +125,7 @@ Item {
         anchors.fill: parent
         anchors.topMargin: message.cardTop
         radius: Theme.radiusCard
-        color: Theme.none
+        color: Theme.window
         border.width: Theme.borderWidth
         border.color: Theme.border
     }
@@ -243,6 +243,8 @@ Item {
             delegate: ReadingInvitation {
                 objectName: "invitationCard"
                 width: message.width - 2 * whole.x
+                // It differs from what is round it.
+                color: message.card ? Theme.pane : Theme.window
                 onAnswered: (answer) => message.reading.answerInvitation(message.index, answer)
                 onProposeRequested: (button, fromKeyboard) => message.proposeRequested(button, fromKeyboard)
                 onRemoveRequested: message.reading.removeFromCalendar(message.index)
@@ -318,6 +320,7 @@ Item {
             links: message.links
             page: message.page
             paper: message.paper
+            ground: message.card ? Theme.window : Theme.pane
             errorReason: message.errorReason
             errorDetails: message.errorDetails
             search: message.search

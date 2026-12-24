@@ -122,9 +122,9 @@ TestCase {
     function test_surfaces_data() {
         return [
             { tag: "popup, light", dark: false, elevation: FloatingSurface.Popup, fill: "raised",
-              radius: "radiusCard", y: "shadowPopupOffsetY", blur: "shadowPopupBlur", colour: "shadowPopupColor" },
+              radius: "radiusFloating", y: "shadowPopupOffsetY", blur: "shadowPopupBlur", colour: "shadowPopupColor" },
             { tag: "popup, dark", dark: true, elevation: FloatingSurface.Popup, fill: "raised",
-              radius: "radiusCard", y: "shadowPopupOffsetY", blur: "shadowPopupBlur", colour: "shadowPopupColor" },
+              radius: "radiusFloating", y: "shadowPopupOffsetY", blur: "shadowPopupBlur", colour: "shadowPopupColor" },
             { tag: "dialog, light", dark: false, elevation: FloatingSurface.Dialog, fill: "pane",
               radius: "radiusLarge", y: "shadowDialogOffsetY", blur: "shadowDialogBlur", colour: "shadowDialogColor" },
             { tag: "dialog, dark", dark: true, elevation: FloatingSurface.Dialog, fill: "pane",

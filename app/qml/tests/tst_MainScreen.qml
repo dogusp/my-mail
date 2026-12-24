@@ -230,6 +230,30 @@ TestCase {
         tryVerify(() => find(host, "messageList").activeFocus)
     }
 
+    // Enter on the Outbox in the folder pane, where it stands already: nothing changes, and the keyboard still
+    // goes to it.
+    function test_enter_on_the_open_outbox_goes_to_it() {
+        const host = make()
+        host.outbox.fill()
+        host.outbox.shown = true
+        const pane = find(host, "folderPane")
+        pane.focusTree(Qt.TabFocusReason)
+        pane.folderOpened(true)
+        const focused = () => host.screen.focusItem
+        tryVerify(() => focused() === find(host, "outboxRows"))
+        verify(focused().visible)
+        // From there another folder is opened: its messages have the keyboard once they stand there.
+        pane.focusTree(Qt.TabFocusReason)
+        pane.folderOpened(true)
+        host.outbox.shown = false
+        tryVerify(() => find(host, "messageList").activeFocus)
+        // The same with the agenda open: its folder is chosen from there.
+        host.screen.show("calendar")
+        pane.focusTree(Qt.TabFocusReason)
+        pane.folderOpened(true)
+        tryVerify(() => find(host, "messageList").activeFocus)
+    }
+
     // --- Searching --------------------------------------------------------------------------------------------
 
     function test_results_stand_in_the_lists_place_and_esc_goes_back() {
@@ -275,7 +299,7 @@ TestCase {
         host.screen.listening = true
         tryVerify(() => find(host, "messageList").activeFocus)
         // What has the keyboard keeps it.
-        const settings = find(host, "openSettings")
+        const settings = find(host, "showCalendar")
         host.screen.listening = false
         settings.forceActiveFocus(Qt.TabFocusReason)
         host.screen.listening = true
@@ -491,12 +515,11 @@ TestCase {
         // Each pane gets the focus where it was left.
         keyClick(Qt.Key_Tab)
         keyClick(Qt.Key_Tab)
-        keyClick(Qt.Key_Tab)
-        verify(find(host, "openSettings").activeFocus)
+        verify(find(host, "showCalendar").activeFocus)
         keyClick(Qt.Key_F6)
         verify(find(host, "messageList").activeFocus)
         keyClick(Qt.Key_F6, Qt.ShiftModifier)
-        verify(find(host, "openSettings").activeFocus)
+        verify(find(host, "showCalendar").activeFocus)
         keyClick(Qt.Key_F6, Qt.ShiftModifier)
         verify(find(host, "folderToggle").activeFocus)
         keyClick(Qt.Key_F6, Qt.ShiftModifier)
@@ -509,7 +532,7 @@ TestCase {
         tryVerify(() => host.toastHost.toast.holdsFocus)
         keyClick(Qt.Key_F6)
         tryVerify(() => !host.toastHost.toast.holdsFocus)
-        verify(find(host, "openSettings").activeFocus)
+        verify(find(host, "showCalendar").activeFocus)
         // Hidden panes are passed over.
         host.toasts.dismiss()
         tryVerify(() => !host.toastHost.toast.opened)
@@ -673,7 +696,10 @@ TestCase {
         const settings = spy(host.screen, "settingsRequested")
         keyClick(Qt.Key_Comma, Qt.ControlModifier)
         compare(settings.count, 1)
-        mouseClick(find(host, "openSettings"))
+        mouseClick(find(host, "mainMenuButton"))
+        const menu = find(host, "actionsHost").mainMenu
+        tryVerify(() => menu.opened)
+        mouseClick(findChild(menu.contentItem, "menu-open-settings"))
         compare(settings.count, 2)
     }
 
@@ -705,7 +731,7 @@ TestCase {
         compare(host.signIn.calls, ["signInAgain a1", "signInAgain a1", "signInAgain a1"])
         host.commands.requested("add-account")
         compare(asked.signalArguments[3][0], true)
-        compare(host.signIn.calls[3], "start")
+        compare(host.signIn.calls.length, 3, "the card asks for the address first")
     }
 
     function test_window_buttons() {
@@ -722,7 +748,8 @@ TestCase {
     function test_tab_order() {
         const host = make()
         find(host, "folderToggle").forceActiveFocus(Qt.TabFocusReason)
-        const order = ["searchBoxField", "minimiseButton", "maximiseButton", "closeButton", "folderTree", "showMail", "showCalendar", "openSettings",
+        const order = ["searchBoxField", "readingToggle", "mainMenuButton", "minimiseButton", "maximiseButton", "closeButton",
+                       "folderTree", "showMail", "showCalendar",
                        "folderSplitter", "sortAndView", "filterChips", "messageList", "listSplitter", "folderToggle"]
         for (const name of order) {
             keyClick(Qt.Key_Tab)
@@ -751,7 +778,8 @@ TestCase {
         Session.textScale = data.scale
         const host = make({ width: data.width, height: 560 })
         const edge = name => leftOf(host, name) + find(host, name).width
-        verify(edge("searchField") <= leftOf(host, "minimiseButton"))
+        verify(edge("searchField") <= leftOf(host, "readingToggle"))
+        verify(edge("mainMenuButton") <= leftOf(host, "minimiseButton"))
         verify(leftOf(host, "searchField") >= leftOf(host, "headerTitle"))
         verify(edge("sortAndView") <= leftOf(host, "readingArea"))
         verify(edge("filterChips") <= leftOf(host, "readingArea"))

@@ -4,8 +4,8 @@
 //! of the core crate; the status follows the core's [`Event::Status`]; `dark`, `highContrast` and
 //! `reduceMotion` are the core's resolved [`Appearance`] (the theme choice against the desktop's
 //! portal settings); `compositing` says whether the window system can show see-through corners.
-//! `accent`, `accentOn`, `accentHover` and `selection` are the accent's colours in the theme that is
-//! shown (DESIGN §2.3). `compactDensity` and `textScale` are settings, and so
+//! `accent…`, `controlOn` and the selections are the accent's colours in the theme that is shown
+//! (DESIGN §2.3). `compactDensity` and `textScale` are settings, and so
 //! is `ownTitleBar`, where the desktop can draw one. When the core asks the
 //! application to quit (a termination signal), the `quitRequested` signal tells the window to
 //! close.
@@ -58,6 +58,10 @@ pub mod qobject {
         #[qproperty(QColor, accent, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, accent_on, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, accent_hover, READ, NOTIFY = accent_changed)]
+        #[qproperty(QColor, accent_fill, READ, NOTIFY = accent_changed)]
+        #[qproperty(QColor, accent_fill_hover, READ, NOTIFY = accent_changed)]
+        #[qproperty(QColor, accent_fill_press, READ, NOTIFY = accent_changed)]
+        #[qproperty(QColor, control_on, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, selection, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, paper_selection, READ, NOTIFY = accent_changed)]
         type Session = super::SessionRust;
@@ -105,6 +109,10 @@ pub struct SessionRust {
     accent: QColor,
     accent_on: QColor,
     accent_hover: QColor,
+    accent_fill: QColor,
+    accent_fill_hover: QColor,
+    accent_fill_press: QColor,
+    control_on: QColor,
     selection: QColor,
     paper_selection: QColor,
     view: SessionView,
@@ -134,6 +142,10 @@ impl Default for SessionRust {
             accent: colour(accent.accent),
             accent_on: colour(accent.accent_on),
             accent_hover: colour(accent.accent_hover),
+            accent_fill: colour(accent.accent_fill),
+            accent_fill_hover: colour(accent.accent_fill_hover),
+            accent_fill_press: colour(accent.accent_fill_press),
+            control_on: colour(accent.control_on),
             selection: colour(accent.selection),
             paper_selection: colour(accent.paper_selection),
             view,
@@ -269,6 +281,10 @@ impl qobject::Session {
             accent.accent,
             accent.accent_on,
             accent.accent_hover,
+            accent.accent_fill,
+            accent.accent_fill_hover,
+            accent.accent_fill_press,
+            accent.control_on,
             accent.selection,
             accent.paper_selection,
         ]
@@ -278,6 +294,10 @@ impl qobject::Session {
             &shown.accent,
             &shown.accent_on,
             &shown.accent_hover,
+            &shown.accent_fill,
+            &shown.accent_fill_hover,
+            &shown.accent_fill_press,
+            &shown.control_on,
             &shown.selection,
             &shown.paper_selection,
         ] != colours.each_ref()
@@ -287,6 +307,10 @@ impl qobject::Session {
                 rust.accent,
                 rust.accent_on,
                 rust.accent_hover,
+                rust.accent_fill,
+                rust.accent_fill_hover,
+                rust.accent_fill_press,
+                rust.control_on,
                 rust.selection,
                 rust.paper_selection,
             ] = colours;

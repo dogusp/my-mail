@@ -79,6 +79,7 @@ pub mod qobject {
         #[qproperty(bool, can_group, READ, NOTIFY)]
         #[qproperty(QString, sign_in_text, READ, NOTIFY)]
         #[qproperty(QString, sign_in_account, READ, NOTIFY)]
+        #[qproperty(QString, servers_account, READ, NOTIFY)]
         type Messages = super::MessagesRust;
 
         /// The rows on screen.
@@ -253,6 +254,7 @@ pub struct MessagesRust {
     can_group: bool,
     sign_in_text: QString,
     sign_in_account: QString,
+    servers_account: QString,
     /// The rows as Qt knows them.
     rows: Rows<Item>,
     face: Face,
@@ -297,6 +299,7 @@ impl Default for MessagesRust {
             can_group: face.can_group,
             sign_in_text: QString::from(&face.sign_in_text),
             sign_in_account: QString::from(&face.sign_in_account),
+            servers_account: QString::from(&face.servers_account),
             rows: Rows::default(),
             face,
             selection: Selection::default(),
@@ -613,6 +616,7 @@ impl qobject::Messages {
         flag!(can_group, can_group_changed);
         text!(sign_in_text, sign_in_text_changed);
         text!(sign_in_account, sign_in_account_changed);
+        text!(servers_account, servers_account_changed);
         // The state last, so that what a view shows for it is there already.
         text!(state, state_changed);
         // While another list is on its way, the counts of the one before stay.
@@ -680,6 +684,8 @@ impl qobject::Messages {
         let at = usize::try_from(row).ok();
         if let Some(draft) = at.and_then(|row| self.view.draft_here_at(row)) {
             run(|desk| desk.go_on_here(draft));
+        } else {
+            hub::open_in_place();
         }
     }
 

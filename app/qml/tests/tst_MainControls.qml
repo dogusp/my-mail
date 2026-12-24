@@ -405,6 +405,9 @@ TestCase {
         verify(Qt.colorEqual(fill.color, Theme.accent))
         verify(Qt.colorEqual(shape.color, Theme.selection))
         compare(shape.x, Theme.selectionBar)
+        fill.content = true
+        verify(Qt.colorEqual(shape.color, Theme.accentFill))
+        verify(Qt.colorEqual(fill.color, Theme.accent), "the bar stays")
         fill.windowActive = false
         verify(Qt.colorEqual(shape.color, Theme.selectionInactive))
     }

@@ -70,6 +70,78 @@ fn a_mail_waits_for_the_network_and_goes_by_itself() {
     end(app);
 }
 
+/// Without the reading pane a message of the Outbox stands in its list's place too, until it has gone out.
+#[test]
+fn without_the_reading_pane_a_waiting_mail_opens_in_the_list_s_place() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    let read = |opened: bool| format!("where a message is read beside=false opened={opened}");
+    desk.network(false);
+    app.expect("sync state shown state=\"offline\"");
+    send(&mut app);
+    outbox_is(&mut app, "offline");
+    app.press(&[keysym::CONTROL, keysym::SHIFT, u32::from(b'b')]);
+    app.expect(&read(false));
+    open_outbox(&mut app);
+    app.press(&[keysym::RETURN]);
+    app.expect_each(&[&read(true), "focus moved item=outboxEdit "]);
+    app.press(&[keysym::ESCAPE]);
+    app.expect_each(&[&read(false), "focus moved item=outboxRows "]);
+    app.press(&[keysym::RETURN]);
+    app.expect(&read(true));
+    desk.network(true);
+    app.expect_each(&[
+        "outbox on screen shown=false",
+        &read(false),
+        "focus moved item=messageList ",
+    ]);
+    assert_eq!(sends(&desk), 1);
+    end(app);
+}
+
+#[test]
+fn a_result_over_the_outbox_is_read_and_stays_when_the_mail_goes_out() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    let read = |opened: bool| format!("where a message is read beside=false opened={opened}");
+    desk.network(false);
+    app.expect("sync state shown state=\"offline\"");
+    send(&mut app);
+    outbox_is(&mut app, "offline");
+    app.press(&[keysym::CONTROL, keysym::SHIFT, u32::from(b'b')]);
+    app.expect(&read(false));
+    open_outbox(&mut app);
+    app.press(&[keysym::CONTROL, u32::from(b'e')]);
+    app.focus("searchBoxField");
+    app.type_text("inbox");
+    app.expect_state("search shown", "state=\"rows\" messages=3 ");
+    app.press(&[keysym::DOWN]);
+    app.focus("resultsControl");
+    app.expect_state("message shown", "state=\"none\"");
+    app.press(&[keysym::RETURN]);
+    app.expect_each(&[&read(true), "focus moved item=readingScroller "]);
+    app.expect_state("message shown", "messages=1 ");
+    let mark = app.seen.len();
+    desk.network(true);
+    outbox_is_empty(&mut app);
+    assert_eq!(sends(&desk), 1);
+    std::thread::sleep(Duration::from_secs(1));
+    app.drain();
+    assert!(
+        !app.seen[mark..]
+            .iter()
+            .any(|line| line.contains(&read(false)))
+    );
+    // Nothing waits any more: under the results is the list.
+    app.press(&[keysym::ESCAPE]);
+    app.expect_each(&[&read(false), "focus moved item=resultsControl "]);
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    end(app);
+}
+
 #[test]
 fn a_refused_mail_is_tried_again_or_edited() {
     let Some((desk, mut app)) = start() else {

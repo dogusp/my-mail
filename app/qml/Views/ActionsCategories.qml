@@ -23,8 +23,11 @@ Flow {
 
             required property var modelData
 
+            // The circle is as far from the end as from the top.
+            readonly property real inset: Math.round((height - Theme.controlXs) / 2) - remove.reach
+
             objectName: "categoryChip"
-            width: Math.min(chips.width, name.x + name.implicitWidth + Theme.space4 + remove.width + Theme.space4)
+            width: Math.min(chips.width, name.x + name.implicitWidth + Theme.space6 - remove.reach + remove.width + inset)
             height: Theme.controlSm
             radius: height / 2
             color: Theme.none
@@ -45,7 +48,7 @@ Flow {
 
                 objectName: "chipName"
                 x: dot.x + dot.width + Theme.space6
-                width: remove.x - Theme.space4 - x
+                width: remove.x + remove.reach - Theme.space6 - x
                 anchors.verticalCenter: parent.verticalCenter
                 textStyle: Label.Sm
                 weight: Theme.weightMedium
@@ -55,17 +58,13 @@ Flow {
                 Accessible.ignored: true
             }
 
-            IconButton {
+            RemoveButton {
                 id: remove
 
                 objectName: "chipRemove"
                 anchors.right: parent.right
-                anchors.rightMargin: Theme.space4
+                anchors.rightMargin: chip.inset
                 anchors.verticalCenter: parent.verticalCenter
-                implicitWidth: Theme.controlXs
-                implicitHeight: Theme.controlXs
-                iconName: "window-close"
-                iconSize: Theme.iconRemove
                 text: "Remove " + chip.modelData.name
                 onClicked: chips.removeRequested(chip.modelData.name)
             }

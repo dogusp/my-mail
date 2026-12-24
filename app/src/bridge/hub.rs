@@ -29,8 +29,8 @@ use super::agenda::qobject::Agenda;
 use super::agenda_details::qobject::AgendaDetails;
 use super::category_picker::qobject::CategoryPicker;
 use super::command_palette::qobject::CommandPalette;
-use super::commands::qobject::Commands;
-use super::commands_view::Naming;
+use super::commands::{perform, qobject::Commands};
+use super::commands_view::{Naming, ready};
 use super::compose::{qobject::Compose, run};
 use super::draft::qobject::Draft;
 use super::draft_files::qobject::DraftFiles;
@@ -50,6 +50,7 @@ use super::open_messages::qobject::OpenMessages;
 use super::outbox::qobject::Outbox;
 use super::preferences::qobject::Preferences;
 use super::reading::qobject::Reading;
+use super::reading_room::{Place, Room};
 use super::reading_view::{Notice, Offer, Selection};
 use super::recipients::qobject::Recipients;
 use super::replies::qobject::Replies;
@@ -163,12 +164,8 @@ struct Hub {
     result: Option<(MessageId, SelectionFacts)>,
     /// The number of the last search, for a `Search` that comes later.
     last_search: u64,
-    /// The results stand in the list's place.
-    searching: bool,
-    /// The agenda does.
-    agenda_shown: bool,
-    /// The outbox does.
-    outbox_shown: bool,
+    /// What stands where in the main window, and where a message is read.
+    room: Room,
     /// The two days the search is between, for `SearchDates`.
     search_dates: Option<(Day, Day)>,
     sessions: Vec<CxxQtThread<Session>>,
@@ -438,6 +435,11 @@ pub(crate) fn attach_writing(thread: CxxQtThread<Writing>) {
     with(|hub| hub.writings.push(thread));
 }
 
+/// The signatures' "Try again", after the current call.
+pub(crate) fn save_signatures_again() {
+    post(|hub| &mut hub.writings, Writing::save_again);
+}
+
 pub(crate) fn attach_spelling(thread: CxxQtThread<Spelling>) {
     with(|hub| hub.spellings.push(thread));
 }
@@ -485,6 +487,8 @@ pub(crate) fn sending_over(draft: DraftId) {
 /// shown for it when the agenda is.
 pub(crate) fn open_outbox(draft: Option<DraftId>) {
     search(super::search::qobject::Search::close);
+    // Also when it is there already, with one of its messages open.
+    change_room(Room::leave);
     set_outbox_shown(true);
     post(
         |hub| &mut hub.outboxes,
@@ -495,7 +499,7 @@ pub(crate) fn open_outbox(draft: Option<DraftId>) {
 
 /// The outbox leaves the list's place: another list is opened, or nothing waits any more.
 pub(crate) fn close_outbox() {
-    if outbox_shown() {
+    if room().outbox() {
         set_outbox_shown(false);
         post(
             |hub| &mut hub.outboxes,
@@ -505,15 +509,14 @@ pub(crate) fn close_outbox() {
 }
 
 fn set_outbox_shown(shown: bool) {
-    with(|hub| hub.outbox_shown = shown);
-    acting::with(|acting| acting.outbox = shown);
+    change_room(|room| room.set_outbox(shown));
     folders(move |folders| folders.set_outbox_shown(shown));
     status(move |status| status.set_outbox_shown(shown));
-    acting_changed();
 }
 
-pub(crate) fn outbox_shown() -> bool {
-    with(|hub| hub.outbox_shown)
+/// The message of the outbox that was shown has gone out, or was thrown away.
+pub(crate) fn outbox_message_gone() {
+    change_room(|room| room.gone(Place::Outbox));
 }
 
 /// How many messages wait to go out, and how many of them need the user.
@@ -686,20 +689,137 @@ pub(crate) fn select(selection: Selection) {
         hub.selection.clone_from(&selection);
         hub.instead.is_none()
     });
+    if selection.target.is_none() {
+        // Nothing is left to be read in the list's place.
+        change_room(|room| room.gone(Place::List));
+    }
     if shown {
         read_now(selection);
     }
 }
 
-/// The reading pane shows this. A reply that is written there belongs to what was read, and leaves
-/// with it.
+/// What is selected is read, in the reading pane or where it was opened; without either it is only chosen,
+/// and nothing is read. A reply that is written there belongs to what was read, and leaves with it.
 fn read_now(selection: Selection) {
     let target = selection.target.clone();
     if front().is_none() {
         acting::with(|acting| acting.reading.clone_from(&target));
     }
-    run(|desk| desk.read(target));
+    let reads = with(|hub| {
+        hub.room.follow(target.as_ref());
+        hub.room.reads()
+    });
+    let selection = if reads {
+        selection
+    } else {
+        Selection::default()
+    };
+    run(|desk| desk.read(selection.target.clone()));
     reading(move |reading| reading.select(selection));
+}
+
+/// What stands where in the main window, and where a message is read.
+pub(crate) fn room() -> Room {
+    with(|hub| {
+        kept(hub);
+        hub.room.clone()
+    })
+}
+
+fn change_room(change: impl FnOnce(&mut Room)) {
+    let (before, now) = with(|hub| {
+        kept(hub);
+        let before = hub.room.clone();
+        change(&mut hub.room);
+        (before, hub.room.clone())
+    });
+    if before == now {
+        return;
+    }
+    if (before.beside(), before.opened()) != (now.beside(), now.opened()) {
+        tracing::debug!(
+            beside = now.beside(),
+            opened = now.opened(),
+            "where a message is read"
+        );
+    }
+    tell_room(&now);
+    if before.reads() != now.reads() {
+        read_now(selection());
+    }
+    post(|hub| &mut hub.main_views, MainView::refresh);
+    acting_changed();
+}
+
+fn tell_room(room: &Room) {
+    acting::with(|acting| {
+        acting.place = room.place();
+        acting.agenda = room.agenda();
+        acting.in_place = !room.beside();
+        acting.one_pane = room.one_pane();
+    });
+}
+
+/// The window has room for one pane only, or for more again; the keyboard is on the message, or is not.
+pub(crate) fn set_one_pane(one_pane: bool, on_message: bool) {
+    let stays = on_message || writes_in_the_pane();
+    change_room(|room| room.set_one_pane(one_pane, stays));
+}
+
+fn writes_in_the_pane() -> bool {
+    desk::with(|desk| desk.inline().is_some())
+}
+
+/// A row was clicked, or Enter pressed on it: without the reading pane its message opens in the list's
+/// place.
+pub(crate) fn open_in_place() {
+    let anything = with(|hub| {
+        hub.room.place() != Place::List || {
+            let shown = hub.instead.as_ref().unwrap_or(&hub.selection);
+            shown.target.is_some()
+        }
+    });
+    if anything {
+        change_room(Room::open);
+    }
+}
+
+/// Back from the message to the list.
+pub(crate) fn back_to_list() {
+    change_room(Room::back);
+}
+
+/// Whether this command waits: without the reading pane an answer opens its message first, and which one
+/// is the newest of a conversation is only known when that is read.
+pub(crate) fn opens_first(id: CommandId) -> bool {
+    let answers = matches!(id, CommandId::Reply | CommandId::ReplyAll);
+    if !(answers || matches!(id, CommandId::Forward | CommandId::OpenWindow)) || front().is_some() {
+        return false;
+    }
+    let (runs, target, known) = acting::with(|acting| {
+        let runs = acting.in_place && ready(id, acting);
+        (runs, acting.reading.clone(), acting.to_answer().is_some())
+    });
+    let Some(target) = target.filter(|_| runs) else {
+        return false;
+    };
+    change_room(|room| {
+        if answers {
+            room.open();
+        }
+        if !known {
+            room.wait(target, id);
+        }
+    });
+    !known
+}
+
+/// The newest message of what is read is known: a command may have waited for it.
+pub(crate) fn newest_known(target: &ReadingTarget) {
+    if let Some(id) = with(|hub| hub.room.known(target)) {
+        perform(id, None);
+        change_room(Room::done);
+    }
 }
 
 /// A result is read, in place of what the list has selected.
@@ -711,7 +831,19 @@ pub(crate) fn read_instead(selection: Selection) {
             .take_if(|(message, _)| read != Some(&ReadingTarget::Message(*message)));
     });
     act_on_what_is_read();
+    if selection.target.is_none() && selection.fetching.is_none() {
+        change_room(|room| room.gone(Place::Results));
+    }
     read_now(selection);
+}
+
+/// What the main window reads is gone altogether, with its account: a result leaves nothing to look at, while
+/// the list says itself what comes after.
+pub(crate) fn read_is_gone() {
+    if room().place() == Place::Results && with(|hub| hub.instead.is_some()) {
+        with(|hub| hub.result = None);
+        read_instead(Selection::default());
+    }
 }
 
 /// A result is chosen: commands are about it from now on, whenever it is read.
@@ -752,6 +884,13 @@ fn act_on_what_is_read() {
     act_on_another(another);
 }
 
+/// Something was sent to be done to the selection: the core is asked what is so after that.
+pub(crate) fn ask_about_selection() {
+    if let Some((request, selection)) = acting::with(acting::Acting::ask_again) {
+        send(act(ActionCommand::DescribeSelection { request, selection }));
+    }
+}
+
 /// Has commands act on another message than the list's selection, or on that again.
 fn act_on_another(read: Read) {
     let asked = acting::with(|acting| {
@@ -766,6 +905,7 @@ fn act_on_another(read: Read) {
 
 /// The search is over: what the list has selected is read again.
 pub(crate) fn give_reading_back() {
+    change_room(Room::leave);
     let (chosen, back) = with(|hub| {
         let chosen = hub.result.take().is_some();
         (chosen, hub.instead.take().map(|_| hub.selection.clone()))
@@ -788,6 +928,7 @@ pub(crate) fn selection() -> Selection {
 
 /// The folder pane opens a list; a search that stands over it is over.
 pub(crate) fn open_list(scope: ListScope) {
+    change_room(Room::leave);
     with(|hub| hub.opened = Some(scope));
     close_outbox();
     search(move |search| search.list_opened(scope));
@@ -798,17 +939,18 @@ pub(crate) fn open_list(scope: ListScope) {
 pub(crate) fn open_message(message: MessageId) {
     search(super::search::qobject::Search::close);
     close_outbox();
-    messages(move |messages| messages.open_message(message));
+    messages(move |messages| {
+        messages.open_message(message);
+        open_in_place();
+    });
 }
 
 /// The next message of what stands in the list's place, or the one before.
 pub(crate) fn step(step: isize) {
-    if with(|hub| hub.searching) {
-        search(move |search| search.step(step));
-    } else if outbox_shown() {
-        post(|hub| &mut hub.outboxes, move |outbox| outbox.step(step));
-    } else {
-        messages(move |messages| messages.step(step));
+    match room().place() {
+        Place::Results => search(move |search| search.step(step)),
+        Place::Outbox => post(|hub| &mut hub.outboxes, move |outbox| outbox.step(step)),
+        Place::List => messages(move |messages| messages.step(step)),
     }
 }
 
@@ -826,18 +968,12 @@ pub(crate) fn searched(command: &SearchCommand) {
 
 /// The results came to stand in the list's place, or left it.
 pub(crate) fn set_searching(searching: bool) {
-    with(|hub| hub.searching = searching);
-    acting::with(|acting| acting.searching = searching);
-    acting_changed();
+    change_room(|room| room.set_results(searching));
 }
 
 /// The agenda came to stand in the list's place, or left it.
 pub(crate) fn set_agenda_shown(shown: bool) {
-    with(|hub| hub.agenda_shown = shown);
-}
-
-pub(crate) fn agenda_shown() -> bool {
-    with(|hub| hub.agenda_shown)
+    change_room(|room| room.set_agenda(shown));
 }
 
 /// The days the search is between, for "Between two dates…".
@@ -862,7 +998,10 @@ pub(crate) fn settings() -> Settings {
 fn kept(hub: &mut Hub) -> &mut Kept {
     hub.kept.get_or_insert_with(|| {
         let settings = context::get().map(|context| context.settings);
-        Kept::new(settings.unwrap_or_default())
+        let settings = settings.unwrap_or_default();
+        hub.room = Room::new(settings.reading_pane_shown);
+        tell_room(&hub.room);
+        Kept::new(settings)
     })
 }
 
@@ -882,6 +1021,9 @@ pub(crate) fn settings_told(settings: Settings) {
 }
 
 fn tell_settings() {
+    let pane = settings().reading_pane_shown;
+    let stays = writes_in_the_pane();
+    change_room(|room| room.set_pane(pane, stays));
     post(|hub| &mut hub.sessions, Session::refresh_settings);
     post(|hub| &mut hub.main_views, MainView::refresh);
     messages(Messages::refresh_settings);
@@ -941,6 +1083,7 @@ mod tests {
         for change in [
             SettingChange::ListPaneWidth(Some(400)),
             SettingChange::FolderPaneShown(false),
+            SettingChange::ReadingPaneShown(false),
             SettingChange::Density(my_mail_core::Density::Compact),
             SettingChange::Previews(false),
             SettingChange::Conversations(false),
@@ -950,7 +1093,7 @@ mod tests {
             SettingChange::NextMeeting(false),
             SettingChange::NotificationContent(my_mail_core::NotificationContent::SenderOnly),
             SettingChange::Accent(my_mail_core::AccentPreference::Colour(
-                my_mail_core::AccentColour::Sage,
+                my_mail_core::AccentColour::Graphite,
             )),
             SettingChange::TextSize(120),
             SettingChange::Motion(my_mail_core::MotionPreference::Reduced),

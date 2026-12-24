@@ -86,6 +86,10 @@ pub mod qobject {
         #[qinvokable]
         fn run_on_folder(self: Pin<&mut Actions>, command: &QString, row: i32);
 
+        /// The main menu's lines.
+        #[qinvokable]
+        fn main_entries(self: &Actions) -> QVariant;
+
         /// Shows the boxes, or puts them away.
         #[qinvokable]
         fn set_selecting(self: Pin<&mut Actions>, on: bool);
@@ -437,6 +441,10 @@ impl qobject::Actions {
 
     fn message_entries(&self) -> QVariant {
         values(&acting::with(|acting| entries::message_entries(acting)))
+    }
+
+    fn main_entries(&self) -> QVariant {
+        values(&acting::with(|acting| entries::main_entries(acting)))
     }
 
     fn more_entries(&self) -> QVariant {

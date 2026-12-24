@@ -15,7 +15,7 @@ Rectangle {
     implicitWidth: Theme.scaled(Theme.firstDaysWidth)
     implicitHeight: column.implicitHeight
     radius: Theme.radiusCard
-    color: Theme.pane
+    color: Theme.window
     border.width: Theme.borderWidth
     border.color: Theme.border
 

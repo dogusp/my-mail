@@ -23,6 +23,8 @@ Rectangle {
         "dark-cranberry": Theme.categoryDarkCranberry, "dark-steel": Theme.categoryDarkSteel,
         "dark-grey": Theme.categoryDarkGrey
     })
+    // On the `accentFill` of a chosen message: with a 1 px ring in `accentOn` round it.
+    property bool onAccent: false
     readonly property bool known: shades[colour] !== undefined
 
     implicitWidth: size
@@ -30,7 +32,18 @@ Rectangle {
     radius: width / 2
     color: known ? shades[colour] : Theme.none
     border.width: known ? 0 : Theme.checkBoxLine
-    border.color: Theme.muted
+    border.color: onAccent ? Theme.accentOn : Theme.muted
+
+    Rectangle {
+        objectName: "dotRing"
+        visible: dot.onAccent && dot.known
+        anchors.fill: parent
+        anchors.margins: -border.width
+        radius: width / 2
+        color: Theme.none
+        border.width: Theme.borderWidth
+        border.color: Theme.accentOn
+    }
 
     Accessible.ignored: true
 }

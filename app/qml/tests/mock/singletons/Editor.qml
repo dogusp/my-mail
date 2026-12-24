@@ -30,7 +30,7 @@ QtObject {
         calls = calls.concat([call])
     }
 
-    function look(document: TextDocument, linkColour: color, markColour: color) {}
+    function look(document: TextDocument, linkColour: color, markColour: color, inks: list<color>, shown: list<color>) {}
 
     function mark(document: TextDocument, words: string) {
         record("mark " + words)

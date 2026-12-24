@@ -74,7 +74,7 @@ pub mod times;
 mod words;
 pub mod writing;
 
-pub use accent::{AccentColour, AccentTokens, Rgb};
+pub use accent::{AccentBase, AccentColour, AccentTokens, Rgb};
 pub use accounts::{
     AccountAction, AccountPage, AccountPermissions, AccountSummary, AccountsConfig, AccountsError,
     AccountsProblem, AddingCommand, AddingState, Beside, BesideCommand, BesideKind, BesideProblem,

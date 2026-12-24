@@ -53,7 +53,7 @@ pub struct MailStatusRust {
     folder_text: QString,
     waiting_text: QString,
     outbox_text: QString,
-    /// "Esc goes back to Inbox" while a search is shown, else "Press ? for keyboard shortcuts".
+    /// "Esc goes back to Inbox" while a search is shown, else empty.
     hint: QString,
     sign_in_account: QString,
     shown: Face,

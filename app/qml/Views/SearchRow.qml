@@ -42,7 +42,7 @@ Item {
     property bool focusShown: false
     property bool listFocused: false
 
-    signal pressed()
+    signal pressed(point at)
     signal actionRequested()
     // A right-click, at a point of `body`.
     signal menuRequested(var at)
@@ -52,7 +52,10 @@ Item {
     readonly property bool person: kind === "person"
     readonly property bool previewShown: previews && Theme.messageRowLines > 2
     readonly property bool avatarShown: person || Theme.messageRowAvatar > 0
-    readonly property color secondary: selected ? Theme.textSoft : Theme.muted
+    // Everything on `accentFill` is `accentOn` (DESIGN §2.1, "Two selections").
+    readonly property bool lit: selected && windowActive
+    readonly property color ink: lit ? Theme.accentOn : Theme.text
+    readonly property color secondary: lit ? Theme.accentOn : selected ? Theme.textSoft : Theme.muted
     readonly property real headingHeight: heading.length > 0
         ? Theme.groupHeaderHeight + (index > 0 ? Theme.groupHeaderGap : 0) : 0
 
@@ -95,6 +98,7 @@ Item {
             objectName: "resultSelection"
             anchors.fill: parent
             visible: row.selected
+            content: true
             windowActive: row.windowActive
         }
         Rectangle {
@@ -109,7 +113,7 @@ Item {
             id: hover
         }
         TapHandler {
-            onTapped: row.pressed()
+            onTapped: (eventPoint) => row.pressed(eventPoint.scenePosition)
         }
         TapHandler {
             acceptedButtons: Qt.RightButton
@@ -124,7 +128,7 @@ Item {
             size: Theme.avatarSm
             textSize: Theme.textSm
             initials: row.initials
-            textColor: row.selected ? Theme.textSoft : row.unread ? Theme.accent : Theme.muted
+            textColor: row.lit ? Theme.text : row.selected ? Theme.textSoft : row.unread ? Theme.accent : Theme.muted
         }
 
         Item {
@@ -147,7 +151,7 @@ Item {
                 height: Theme.unreadDot
                 radius: width / 2
                 y: Math.round((Theme.textBaseLine - height) / 2)
-                color: Theme.accent
+                color: row.lit ? Theme.accentOn : Theme.accent
             }
 
             Found {
@@ -162,7 +166,7 @@ Item {
                 text: row.sender
                 marks: row.senderMarks
                 pixelSize: Theme.textBase
-                color: Theme.text
+                color: row.ink
             }
 
             Rectangle {
@@ -178,7 +182,7 @@ Item {
                 radius: Math.min(Theme.radiusBadge, height / 2)
                 color: Theme.none
                 border.width: Theme.borderWidth
-                border.color: row.selected ? Theme.borderStrong : Theme.border
+                border.color: row.lit ? Theme.accentOn : row.selected ? Theme.borderStrong : Theme.border
 
                 Text {
                     id: countLabel
@@ -238,7 +242,7 @@ Item {
                 implicitHeight: Theme.control
                 // The list is the Tab stop; Enter on the row does the same.
                 focusPolicy: Qt.NoFocus
-                tone: row.selected ? TextButton.Soft : TextButton.Accent
+                tone: row.lit ? TextButton.AccentOn : row.selected ? TextButton.Soft : TextButton.Accent
                 text: row.action
                 onClicked: row.actionRequested()
             }
@@ -257,7 +261,7 @@ Item {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textSm
                 font.weight: Theme.weightMedium
-                color: row.selected ? Theme.text : Theme.negative
+                color: row.selected ? row.ink : Theme.negative
             }
 
             Found {
@@ -274,7 +278,7 @@ Item {
                 text: row.subject
                 marks: row.subjectMarks
                 pixelSize: Theme.textMd
-                color: Theme.text
+                color: row.ink
             }
 
             Text {
@@ -308,7 +312,7 @@ Item {
                 Icon {
                     glyph: row.importance ? "importance" : ""
                     size: Theme.iconRow
-                    color: Theme.negative
+                    color: row.lit ? Theme.accentOn : Theme.negative
                 }
                 Icon {
                     glyph: row.invitation ? "calendar" : ""
@@ -324,7 +328,7 @@ Item {
                 Icon {
                     glyph: row.flagged ? "flag" : ""
                     size: Theme.iconRow
-                    color: Theme.warning
+                    color: row.lit ? Theme.accentOn : Theme.warning
                 }
             }
 
@@ -370,10 +374,12 @@ Item {
         FocusRing {
             shown: row.focusShown
             inside: true
+            onAccent: row.lit
         }
     }
 
-    // A line with the found words in 600. In mail that was not read the whole line is 600 already.
+    // A line with the found words in 600, and on a chosen row with a line under them. In mail that was
+    // not read the whole line is 600 already.
     component Found: Item {
         id: found
 
@@ -383,7 +389,7 @@ Item {
         property color color
         property bool heavy: row.unread
 
-        readonly property bool marked: !heavy && marks.length > 0
+        readonly property bool marked: (!heavy || row.lit) && marks.length > 0
 
         Text {
             objectName: "plainLine"
@@ -409,6 +415,8 @@ Item {
             marks: found.marked ? found.marks : ""
             pixelSize: found.pixelSize
             color: found.color
+            heavy: found.heavy
+            underlined: row.lit
         }
     }
 
@@ -419,5 +427,5 @@ Item {
     Accessible.selected: selected
     Accessible.focusable: true
     Accessible.focused: focusShown || (listFocused && selected)
-    Accessible.onPressAction: person ? actionRequested() : pressed()
+    Accessible.onPressAction: person ? actionRequested() : pressed(mapToItem(null, 0, 0))
 }

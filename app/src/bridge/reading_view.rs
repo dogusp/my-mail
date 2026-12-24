@@ -35,6 +35,16 @@ use super::when::Calendar;
 pub(crate) struct Selection {
     pub(crate) target: Option<ReadingTarget>,
     pub(crate) ahead: Vec<MessageId>,
+    /// While there is no target: a message that is on its way from the server, or couldn't be had.
+    pub(crate) fetching: Option<Fetching>,
+}
+
+/// A result that only the server has, as its search told it, and how it goes with fetching it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fetching {
+    pub(crate) message: Box<ReadMessage>,
+    /// Loading, or why it isn't there.
+    pub(crate) body: BodyState,
 }
 
 /// A value in a row of one of the lists inside a message.
@@ -235,6 +245,8 @@ pub(crate) struct Face {
     pub(crate) subject: String,
     pub(crate) unread: bool,
     pub(crate) flagged: bool,
+    /// It is not on this computer yet: nothing can be done with it.
+    pub(crate) only_on_server: bool,
     pub(crate) allowed_senders: Vec<String>,
 }
 
@@ -249,6 +261,8 @@ pub(crate) enum Offer {
     Outbox(my_mail_core::writing::DraftId),
     /// Opens these drafts again, which were open when my-mail stopped, then.
     OpenDrafts(Vec<my_mail_core::writing::DraftId>, Timestamp),
+    /// Settings → Writing has changes of signatures that could not be written down: it asks for them again.
+    SaveSignatures,
 }
 
 /// Something to say in the toast.
@@ -286,13 +300,17 @@ pub(crate) enum Effect {
     /// Something else is shown: from its top.
     Reveal,
     /// This message was read.
-    Seen(MessageId),
+    Seen(Option<ReadingTarget>, MessageId),
+    /// What was read is gone altogether, and nothing came in its place.
+    Gone,
     Announce(String),
     Tell(Notice),
     Copy(String),
     /// Collects what these messages say, away from the interface; the answers go to
     /// [`ReadingView::collected`].
     Collect(Vec<Wanted>),
+    /// The result that couldn't be fetched is asked for again.
+    FetchAgain,
 }
 
 /// A message on screen.
@@ -386,6 +404,10 @@ pub(crate) struct ReadingView {
     shown: Option<PaneId>,
     panes: u64,
     target: Option<ReadingTarget>,
+    /// The showing of a message that is not on this computer yet: the core knows nothing of it.
+    fetching: Option<PaneId>,
+    /// Nobody was told yet that a message of it was seen.
+    unseen: bool,
     ahead: Vec<MessageId>,
     messages: Vec<Message>,
     /// What the pictures of all of them share: each showing has its own, since the views of the one
@@ -430,6 +452,7 @@ impl ReadingView {
         let mut view = Self {
             wanted: Some(pane),
             target: Some(target.clone()),
+            unseen: true,
             in_window: true,
             // The answers of the file chooser go to every `Reading`, so the numbers differ.
             requests: pane.0 << REQUESTS_OF_A_WINDOW,
@@ -476,6 +499,7 @@ impl ReadingView {
         let messages = || self.messages.iter().map(|message| &message.read.message);
         face.unread = self.unread > 0 || messages().any(|message| !message.read);
         face.flagged = messages().any(|message| message.flag == FlagStatus::Flagged);
+        face.only_on_server = self.shown.is_some() && self.shown == self.fetching;
         face.allowed_senders = self.allowed().map(|(_, name)| name).collect();
         face
     }
@@ -701,18 +725,18 @@ impl ReadingView {
 
     /// The list has something else selected, or something else comes after it.
     pub(crate) fn select(&mut self, selection: Selection) {
-        let another = selection.target != self.target;
-        if another {
+        let is_fetched = self.wanted.is_some() && self.wanted == self.fetching;
+        if let (None, Some(fetching)) = (&selection.target, selection.fetching) {
+            self.fetch(fetching, is_fetched);
+        } else if selection.target != self.target || is_fetched {
             self.target.clone_from(&selection.target);
+            self.unseen = self.target.is_some();
             if let Some(target) = selection.target {
-                self.panes += 1;
-                let pane = PaneId(self.panes);
+                let pane = self.next_pane();
                 self.wanted = Some(pane);
                 self.send(ReadingCommand::Open { pane, target });
             } else {
-                if let Some(pane) = self.wanted.take() {
-                    self.send(ReadingCommand::Close { pane });
-                }
+                self.close();
                 self.clear();
             }
         }
@@ -721,6 +745,44 @@ impl ReadingView {
             self.send(ReadingCommand::FetchAhead {
                 messages: selection.ahead,
             });
+        }
+    }
+
+    /// Shows a message that is not on this computer yet, with what is there in place of its text.
+    fn fetch(&mut self, fetching: Fetching, is_fetched: bool) {
+        let Fetching { message, body } = fetching;
+        let is_shown = is_fetched
+            && self
+                .messages
+                .first()
+                .is_some_and(|shown| shown.read.message == message.message);
+        if !is_shown {
+            self.close();
+            self.clear();
+            self.target = None;
+            let pane = self.next_pane();
+            (self.wanted, self.shown, self.fetching) = (Some(pane), Some(pane), Some(pane));
+            self.total = 1;
+            self.messages.push(Message::new(*message));
+            self.effects.push(Effect::Reveal);
+        }
+        let room = self.room.clone();
+        if let Some(message) = self.messages.first_mut() {
+            message.set_body(body, &room);
+        }
+    }
+
+    fn next_pane(&mut self) -> PaneId {
+        self.panes += 1;
+        PaneId(self.panes)
+    }
+
+    /// Nothing is waited for any more; the core hears so of what it knows.
+    fn close(&mut self) {
+        if let Some(pane) = self.wanted.take()
+            && self.fetching != Some(pane)
+        {
+            self.send(ReadingCommand::Close { pane });
         }
     }
 
@@ -754,12 +816,29 @@ impl ReadingView {
         self.effects.push(Effect::Send(Command::Reading(command)));
     }
 
+    /// Whether this showing is, or was, one of this object: every `Reading` hears of all of them.
+    fn is_own(&self, pane: PaneId) -> bool {
+        self.wanted == Some(pane) || (!self.in_window && pane.0 <= self.panes)
+    }
+
+    pub(crate) const fn target(&self) -> Option<&ReadingTarget> {
+        self.target.as_ref()
+    }
+
+    /// Whether a message of what is read may still be seen for the first time.
+    pub(crate) const fn unseen(&self) -> bool {
+        self.unseen
+    }
+
     // ----- What the core says -----
 
     pub(crate) fn apply(&mut self, event: ReadingEvent) {
         match event {
             ReadingEvent::Shown(shown) if self.wanted == Some(shown.pane) => self.show(shown),
-            ReadingEvent::Gone { pane } if self.wanted == Some(pane) => self.clear(),
+            ReadingEvent::Gone { pane } if self.wanted == Some(pane) => {
+                self.clear();
+                self.effects.push(Effect::Gone);
+            }
             ReadingEvent::Body {
                 pane,
                 message,
@@ -806,8 +885,14 @@ impl ReadingView {
             } if self.shown == Some(pane) => self.ask_about(pane, message, url, claims.as_deref()),
             // Whether it is marked is the user's (`Settings::mark_read`); when it counts as seen, and
             // that it is told once, is the core's.
-            ReadingEvent::Seen { message, .. } => {
-                self.effects.push(Effect::Seen(message));
+            ReadingEvent::Seen { pane, message } if self.is_own(pane) => {
+                let target = if self.wanted == Some(pane) {
+                    self.unseen = false;
+                    self.target.clone()
+                } else {
+                    None
+                };
+                self.effects.push(Effect::Seen(target, message));
             }
             ReadingEvent::LinkFailed { pane, url, .. } if self.shown == Some(pane) => {
                 self.effects.push(Effect::Tell(Notice {
@@ -1022,6 +1107,10 @@ impl ReadingView {
 
     pub(crate) fn try_again(&mut self, row: usize) {
         if let Some((pane, message)) = self.at(row) {
+            if self.fetching == Some(pane) {
+                self.effects.push(Effect::FetchAgain);
+                return;
+            }
             let message = message.id();
             self.send(ReadingCommand::TryAgain { pane, message });
         }

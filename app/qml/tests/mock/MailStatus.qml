@@ -8,7 +8,7 @@ QtObject {
     property string folderText: "Inbox · 214 messages, 7 unread"
     property string waitingText
     property string outboxText
-    property string hint: "Press ? for keyboard shortcuts"
+    property string hint
     property string signInAccount
 
     signal announcement(string text)

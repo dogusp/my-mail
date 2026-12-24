@@ -168,14 +168,18 @@ commands! {
     RemoveFavourite "remove-favourite" "Remove from Favourites" Folders Folder "star" [] ["favorite", "unpin", "star"];
     ManageCategories "manage-categories" "Manage categories…" Folders Window "tag" [] ["label", "tag", "colour", "color"];
 
-    CommandPalette "command-palette" "Command palette" Window Window "" ["Ctrl+K", "Ctrl+Shift+P"] [];
+    CommandPalette "command-palette" "Command palette" Window Window "command" ["Ctrl+K", "Ctrl+Shift+P"] [];
     ToggleFolders "toggle-folders" "Folder list" Window Window "" ["Ctrl+B"] ["sidebar", "hide", "show"];
+    ToggleReadingPane "toggle-reading-pane" "Reading pane" Window Window "panes" ["Ctrl+Shift+B"] ["preview", "hide", "show"];
+    MainMenu "main-menu" "Main menu" Window Window "lines" ["F10"] ["hamburger"];
     SyncNow "sync-now" "Sync now" Window Window "retry" ["F9", "F5"] ["refresh", "check mail", "send and receive", "update"];
     ZoomIn "zoom-in" "Zoom in" Window Window "" ["Ctrl++", "Ctrl+="] ["larger", "bigger"];
     ZoomOut "zoom-out" "Zoom out" Window Window "" ["Ctrl+-"] ["smaller"];
     ZoomReset "zoom-reset" "Actual size" Window Window "" ["Ctrl+0"] ["zoom", "reset", "100%"];
+    AutomaticReplies "automatic-replies" "Automatic replies…" Window Window "away" [] ["out of office", "vacation", "holiday", "away"];
     OpenSettings "open-settings" "Settings" Window Window "settings" ["Ctrl+,"] ["preferences", "options"];
-    Shortcuts "shortcuts" "Keyboard shortcuts" Window Window "" ["?", "Ctrl+?", "F1"] ["keys", "help", "hotkeys"];
+    Shortcuts "shortcuts" "Keyboard shortcuts" Window Window "keyboard" ["?", "Ctrl+?", "F1"] ["keys", "help", "hotkeys"];
+    About "about" "About my-mail" Window Window "info" [] ["version", "licence", "license", "help"];
     AddAccount "add-account" "Add an account" Window Window "person" [] ["sign in", "log in"];
     DarkTheme "dark-theme" "Use the dark theme" Window Window "appearance" [] ["night", "black", "appearance"];
     LightTheme "light-theme" "Use the light theme" Window Window "appearance" [] ["day", "white", "dark", "appearance"];
@@ -243,6 +247,15 @@ pub struct Situation {
     pub can_undo: bool,
     /// Whether what is read has one message to answer, though all of its conversation is selected.
     pub one_to_answer: bool,
+    /// Whether the message is open, and still shown as unread only because my-mail is about to mark it.
+    pub read_soon: bool,
+    /// Whether every account has to sign in again.
+    pub signed_out: bool,
+    /// Whether no account can have automatic replies.
+    pub no_replies: bool,
+    /// Whether there is no reading pane to hide or show: outside the mail, and where the window has
+    /// room for one pane only.
+    pub no_reading_pane: bool,
 }
 
 /// Why a command cannot run now. `Display` is the reason as drawn.
@@ -283,6 +296,12 @@ pub enum Unavailable {
     PicturesBlocked,
     /// The history is empty.
     NothingToUndo,
+    /// No account can be reached: each has to sign in again.
+    SignedOut,
+    /// No account can have automatic replies.
+    NoReplies,
+    /// There is no reading pane to hide or show.
+    NoReadingPane,
 }
 
 impl fmt::Display for Unavailable {
@@ -305,6 +324,9 @@ impl fmt::Display for Unavailable {
             Self::NoProposals => f.write_str("Not for this meeting"),
             Self::PicturesBlocked => f.write_str("Pictures are blocked already"),
             Self::NothingToUndo => f.write_str("Nothing to undo yet"),
+            Self::SignedOut => f.write_str("Sign in again first"),
+            Self::NoReplies => f.write_str("Not in any of your accounts"),
+            Self::NoReadingPane => f.write_str("No reading pane here"),
         }
     }
 }
@@ -376,8 +398,9 @@ pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
         }
         CommandId::Unsnooze => unless(facts.snoozed == 0, Unavailable::NotSnoozed),
         CommandId::MarkRead => unless(facts.unread == 0, Unavailable::Already("read")),
+        // One that is about to count as read can be kept unread.
         CommandId::MarkUnread => unless(
-            facts.unread == facts.messages,
+            facts.unread == facts.messages && !now.read_soon,
             Unavailable::Already("unread"),
         ),
         CommandId::MoveToOther => {
@@ -395,6 +418,9 @@ pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
         }
         CommandId::NotJunk => unless(role != Some(FolderRole::JunkEmail), Unavailable::NotInJunk),
         CommandId::Undo => unless(!now.can_undo, Unavailable::NothingToUndo),
+        CommandId::SyncNow => unless(now.signed_out, Unavailable::SignedOut),
+        CommandId::AutomaticReplies => unless(now.no_replies, Unavailable::NoReplies),
+        CommandId::ToggleReadingPane => unless(now.no_reading_pane, Unavailable::NoReadingPane),
         CommandId::Reply | CommandId::ReplyAll | CommandId::Forward => {
             place(FolderRole::Drafts, "Drafts")?;
             unless(
@@ -493,6 +519,8 @@ pub struct MenuLine {
     pub icon: &'static str,
     /// Whether it cannot be taken back: it is drawn in `negative`.
     pub destructive: bool,
+    /// Whether it can be done now: only the main menu shows what cannot.
+    pub available: bool,
 }
 
 /// The lines of `groups` that can run now, and that the interface has (`offered`).
@@ -531,6 +559,7 @@ fn lines(
                 },
                 icon: command.icon,
                 destructive,
+                available: true,
             });
         }
         if lines.len() > before {
@@ -653,6 +682,38 @@ pub fn folder_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<
         now,
         offered,
     )
+}
+
+/// The main menu (`docs/DESIGN.md` §3.1): what belongs to the whole program. What cannot be done now is
+/// shown and rests, so that the menu is always the same; `offered` says which commands the interface has.
+#[must_use]
+pub fn main_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<MenuLine> {
+    use CommandId as C;
+    let groups: [&[CommandId]; 4] = [
+        &[C::SyncNow, C::CommandPalette],
+        &[C::AutomaticReplies],
+        &[C::OpenSettings, C::Shortcuts],
+        &[C::About],
+    ];
+    let line = |group, id: CommandId| MenuLine {
+        group,
+        command: id,
+        text: match id {
+            C::CommandPalette => "Command palette…".to_owned(),
+            id => label(id, now),
+        },
+        keys: command(id).keys.first().copied().unwrap_or(""),
+        icon: command(id).icon,
+        destructive: false,
+        available: availability(id, now).is_ok(),
+    };
+    groups
+        .into_iter()
+        .map(|ids| ids.iter().filter(|id| offered(**id)).collect::<Vec<_>>())
+        .filter(|ids| !ids.is_empty())
+        .enumerate()
+        .flat_map(|(group, ids)| ids.into_iter().map(move |id| line(group, *id)))
+        .collect()
 }
 
 /// Lines of the folder pane's menus that are the pane's own, not commands.
@@ -893,6 +954,8 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
                 C::ShowMail,
                 C::ShowCalendar,
             ]));
+            // From a message that stands in the list's place.
+            lines.push(keys("Back to the list", "Alt+Left"));
             lines
         }),
         (
@@ -914,7 +977,13 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
             ],
         ),
         (Group::Window, {
-            let mut lines = own(&[C::CommandPalette, C::ToggleFolders, C::SyncNow]);
+            let mut lines = own(&[
+                C::MainMenu,
+                C::CommandPalette,
+                C::ToggleFolders,
+                C::ToggleReadingPane,
+                C::SyncNow,
+            ]);
             lines.push(keys("Zoom in or out", "Ctrl++ / Ctrl+-"));
             lines.push(named(C::OpenSettings, "Settings"));
             lines.push(named(C::Shortcuts, "This list"));
@@ -1081,6 +1150,62 @@ mod tests {
     }
 
     #[test]
+    fn what_no_account_or_window_has_says_why() {
+        let now = Situation {
+            signed_out: true,
+            no_replies: true,
+            no_reading_pane: true,
+            ..Situation::default()
+        };
+        for (id, reason) in [
+            (CommandId::SyncNow, "Sign in again first"),
+            (CommandId::AutomaticReplies, "Not in any of your accounts"),
+            (CommandId::ToggleReadingPane, "No reading pane here"),
+        ] {
+            assert_eq!(why(id, &now), reason);
+            assert_eq!(availability(id, &Situation::default()), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_main_menu_is_always_the_same() {
+        let lines = main_menu(&Situation::default(), |_| true);
+        let shown: Vec<_> = lines
+            .iter()
+            .map(|line| (line.group, line.text.as_str(), line.keys, line.icon))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (0, "Sync now", "F9", "retry"),
+                (0, "Command palette…", "Ctrl+K", "command"),
+                (1, "Automatic replies…", "", "away"),
+                (2, "Settings", "Ctrl+,", "settings"),
+                (2, "Keyboard shortcuts", "?", "keyboard"),
+                (3, "About my-mail", "", "info"),
+            ]
+        );
+        assert!(lines.iter().all(|line| line.available && !line.destructive));
+
+        let off = Situation {
+            signed_out: true,
+            no_replies: true,
+            ..Situation::default()
+        };
+        let rests = main_menu(&off, |_| true);
+        assert_eq!(ids(&rests), ids(&lines));
+        let off: Vec<_> = rests.iter().filter(|line| !line.available).collect();
+        assert_eq!(off.len(), 2);
+        assert_eq!(off[0].command, CommandId::SyncNow);
+        assert_eq!(off[1].command, CommandId::AutomaticReplies);
+        // What the interface does not have leaves no hole in the groups.
+        let fewer = main_menu(&Situation::default(), |id| {
+            id != CommandId::AutomaticReplies
+        });
+        assert_eq!(ids(&fewer)[2], (1, "open-settings"));
+    }
+
+    #[test]
     fn a_draft_of_this_computer_is_opened_and_deleted_and_nothing_else() {
         let drafts = |ids: &[i64]| {
             let ids = ids.iter().map(|id| DraftId::from_raw(*id).unwrap());
@@ -1142,6 +1267,9 @@ mod tests {
         assert_eq!(why(CommandId::Unsnooze, &now), "Not snoozed");
         now.selection.unread = 2;
         assert_eq!(why(CommandId::MarkUnread, &now), "Already unread");
+        now.read_soon = true;
+        assert_eq!(availability(CommandId::MarkUnread, &now), Ok(()));
+        now.read_soon = false;
         now.selection.messages = 1;
         assert_eq!(
             why(CommandId::BlockPictures, &now),

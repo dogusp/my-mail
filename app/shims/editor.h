@@ -18,7 +18,8 @@ namespace mymail {
 
 // How the text looks, which is no part of it: links in `linkColour`, underlined; marked words
 // underlined in `markColour`.
-void setEditorLook(QQuickTextDocument* document, const QColor& linkColour, const QColor& markColour);
+void setEditorLook(QQuickTextDocument* document, const QColor& linkColour, const QColor& markColour,
+                   const QList<QColor>& inks, const QList<QColor>& shown);
 // Marks the first place where `words` stand as whole words, and nothing else; none for no words. The
 // mark moves with the text and is gone when its words change.
 void markText(QQuickTextDocument* document, const QString& words);

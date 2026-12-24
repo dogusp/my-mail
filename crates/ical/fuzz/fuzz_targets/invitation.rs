@@ -26,6 +26,10 @@ fuzz_target!(|bytes: &[u8]| {
         let me = [me];
         let parties = Parties { me: &me, from: &from, zone: &zone };
         let find = |uid: &str| held.series.iter().find(|series| series.uid() == uid).cloned();
+        for there in held.series.iter().take(8) {
+            let _ = message.unlike(there, &zone).is_any();
+            let _ = message.sent_by(&there.clone().into(), &parties);
+        }
         for verdict in message.judge(parties, find).take(8) {
             let series = match verdict {
                 Verdict::Update(update) => update.series,

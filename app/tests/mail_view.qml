@@ -168,7 +168,7 @@ Window {
     function showColours() {
         check("nothing at first", view.bodyState === "empty" && view.implicitHeight === 0 && !view.engine)
         show("plain")
-        untilPixel("the theme's ground", 390, 5, Theme.window)
+        untilPixel("the theme's ground", 390, 5, Theme.pane)
         view.paper = true
         test.wait(0)
         until("on paper", () => view.shown)

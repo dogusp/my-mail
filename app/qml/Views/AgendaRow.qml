@@ -38,7 +38,10 @@ Item {
 
     readonly property bool allDay: kind === "all-day" || kind === "more"
     readonly property bool choosable: allDay || kind === "event"
-    readonly property color secondary: current ? Theme.textSoft : Theme.muted
+    // Everything on `accentFill` is `accentOn` (DESIGN §2.1, "Two selections").
+    readonly property bool lit: current && windowActive
+    readonly property color ink: lit ? Theme.accentOn : Theme.text
+    readonly property color secondary: lit ? Theme.accentOn : current ? Theme.textSoft : Theme.muted
 
     implicitHeight: loader.implicitHeight
 
@@ -110,7 +113,7 @@ Item {
                 y: row.start.length > 0 ? Theme.space4 : 0
                 height: Theme.controlSm
                 radius: Theme.radiusControl
-                color: row.current && row.windowActive ? Theme.selection : Theme.selectionInactive
+                color: row.lit ? Theme.accentFill : Theme.selectionInactive
                 border.width: row.current ? Theme.borderWidth : 0
                 border.color: Theme.accent
 
@@ -129,6 +132,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     horizontalAlignment: Text.AlignLeft
                     textStyle: Label.Md
+                    color: row.ink
                     text: row.title
                     elide: Text.ElideRight
                     maximumLineCount: 1
@@ -138,6 +142,7 @@ Item {
                 FocusRing {
                     shown: row.focusShown
                     inside: true
+                    onAccent: row.lit
                 }
                 HoverHandler {
                     id: hover
@@ -166,6 +171,7 @@ Item {
                     objectName: "agendaSelection"
                     anchors.fill: parent
                     visible: row.current
+                    content: true
                     windowActive: row.windowActive
                 }
                 Rectangle {
@@ -188,7 +194,7 @@ Item {
                         lineHeight: Theme.textBaseLine
                         weight: Theme.weightMedium
                         font.features: { "tnum": 1 }
-                        tone: row.past && !row.current ? Label.Muted : Label.Normal
+                        color: row.lit ? Theme.accentOn : row.past && !row.current ? Theme.muted : Theme.text
                         text: row.start
                         Accessible.ignored: true
                     }
@@ -196,7 +202,7 @@ Item {
                         objectName: "agendaEnd"
                         textStyle: Label.Sm
                         font.features: { "tnum": 1 }
-                        tone: row.current ? Label.Soft : Label.Muted
+                        color: row.secondary
                         text: row.end
                         Accessible.ignored: true
                     }
@@ -217,7 +223,7 @@ Item {
                         horizontalAlignment: Text.AlignLeft
                         textStyle: Label.Base
                         weight: row.past ? Theme.weightRegular : Theme.weightMedium
-                        tone: row.past && !row.current ? Label.Muted : Label.Normal
+                        color: row.lit ? Theme.accentOn : row.past && !row.current ? Theme.muted : Theme.text
                         text: row.title
                         elide: Text.ElideRight
                         maximumLineCount: 1
@@ -235,8 +241,8 @@ Item {
                         objectName: "agendaOverlap"
                         width: parent.width
                         glyph: "warning"
-                        glyphColor: Theme.warning
-                        color: Theme.textSoft
+                        glyphColor: row.lit ? Theme.accentOn : Theme.warning
+                        color: row.lit ? Theme.accentOn : Theme.textSoft
                         text: row.overlap
                     }
                 }
@@ -244,6 +250,7 @@ Item {
                 FocusRing {
                     shown: row.focusShown
                     inside: true
+                    onAccent: row.lit
                 }
                 HoverHandler {
                     id: hover
@@ -263,6 +270,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     variant: Button.Primary
                     size: Button.Compact
+                    onSelection: row.lit
                     focusPolicy: Qt.NoFocus
                     text: "Join"
                     Accessible.description: row.title

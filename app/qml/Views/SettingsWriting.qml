@@ -30,9 +30,10 @@ Flickable {
 
     function add() {
         keep()
-        nameField.awaited = true
         writing.add()
         nameField.forceActiveFocus(Qt.TabFocusReason)
+        // What is typed takes the place of the name it comes with.
+        nameField.selectAll()
     }
 
     // The control with the focus stays in sight.
@@ -277,20 +278,6 @@ Flickable {
 
                     T.TextField {
                         id: nameField
-
-                        // A new signature was asked for: its name comes from the core, and what is typed then
-                        // takes its place.
-                        property bool awaited: false
-
-                        Connections {
-                            target: page.writing
-
-                            function onSignatureNamesChanged() {
-                                if (nameField.awaited)
-                                    Qt.callLater(nameField.selectAll)
-                                nameField.awaited = false
-                            }
-                        }
 
                         objectName: "signatureNameField"
                         anchors.left: nameLabel.right

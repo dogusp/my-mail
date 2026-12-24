@@ -433,8 +433,10 @@ void lookAtMailView(QObject* view)
     }
     // Until Qt is done with it the grab is connected to the window's signals on the render thread, and
     // Qt (6.12, QObject::~QObject and doActivate) does not bear that a receiver is destroyed while such
-    // a signal is on its way: the render thread then jumps to an address that is gone. So a grab
-    // outlives its view and goes when it is done, or with the window, whose render thread has ended.
+    // a signal is on its way: the render thread then jumps to an address that is gone. And while it draws
+    // the grab the render thread holds it too (QQuickItem::grabToImage): were ours let go meanwhile, the
+    // render thread would delete the grab, just as this thread sends its ready(). So a grab outlives its
+    // view and goes when it is done, or with the window, whose render thread has ended.
     const auto kept = std::make_shared<QSharedPointer<QQuickItemGrabResult>>(grab);
     const auto letGo = [kept] { const auto last = std::exchange(*kept, {}); };
     QObject::connect(item->window(), &QObject::destroyed, grab.data(), letGo);

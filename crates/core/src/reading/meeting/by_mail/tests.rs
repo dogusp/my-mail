@@ -230,12 +230,22 @@ fn a_sender_who_did_not_pass_gets_no_buttons() {
 fn a_cancellation_is_only_as_good_as_its_sender() {
     let off = with(&[("SEQUENCE:1", "SEQUENCE:2")]) + "STATUS:CANCELLED\r\n";
     let (card, asks, _) = seen(&mail("CANCEL", &off), &priya(), Held::NotAsked);
-    // Nobody looked into the calendar, so nothing is said about it.
+    // Nobody looked into the calendar, so nothing is said about it; but that it is off is only what the mail says.
     assert_eq!(
         card.state,
         InvitationState::Cancelled { in_calendar: false }
     );
-    assert!(card.notes.is_empty() && !asks);
+    let [
+        InvitationNote::SenderUncertain {
+            organiser: Some(organiser),
+            is_there: false,
+        },
+    ] = card.notes.as_slice()
+    else {
+        panic!("{card:?}");
+    };
+    assert_eq!(organiser.address.as_str(), PRIYA);
+    assert!(!asks);
 
     let sam = from("Sam Lee", SAM);
     let there = known(EVENT);
@@ -266,11 +276,32 @@ fn a_cancellation_is_only_as_good_as_its_sender() {
         card.state,
         InvitationState::Cancelled { in_calendar: false }
     );
-    assert_eq!(notes(&card), ["SenderUncertain"]);
+    assert!(matches!(
+        card.notes.as_slice(),
+        [InvitationNote::SenderUncertain { is_there: true, .. }]
+    ));
     let mut checked = mail("CANCEL", &off);
     checked.sender = Sender::Checked;
-    let (card, ..) = seen(&checked, &priya(), Held::There(&there));
-    assert_eq!(card.notes, []);
+    for held in [Held::There(&there), Held::NotAsked] {
+        let (card, ..) = seen(&checked, &priya(), held);
+        assert_eq!(card.notes, []);
+    }
+    // The calendar has it as cancelled: that is no claim any more.
+    let gone = known(&off);
+    let (card, ..) = seen(&mail("CANCEL", &off), &priya(), Held::There(&gone));
+    assert_eq!(
+        (card.state, card.notes.len()),
+        (InvitationState::Cancelled { in_calendar: false }, 0)
+    );
+    // The numbers of the version the calendar has make no fact of it.
+    let same = format!("{EVENT}STATUS:CANCELLED\r\n");
+    for method in ["CANCEL", "REQUEST"] {
+        let (card, ..) = seen(&mail(method, &same), &priya(), Held::There(&there));
+        assert_eq!(notes(&card), ["SenderUncertain"], "{method}");
+        let (card, ..) = seen(&mail(method, &same), &sam, Held::There(&there));
+        assert_eq!(card.state, InvitationState::Open);
+        assert_eq!(notes(&card), ["FromSomebodyElse"], "{method}");
+    }
     let (card, ..) = seen(&mail("CANCEL", &off), &priya(), Held::NotThere);
     assert_eq!(card.state, InvitationState::NotInCalendar);
 }
@@ -281,6 +312,7 @@ fn an_invitation_that_calls_a_meeting_off_is_a_cancellation() {
     let (card, asks, _) = seen(&mail("REQUEST", &off), &priya(), Held::NotAsked);
     let cancelled = InvitationState::Cancelled { in_calendar: false };
     assert_eq!((card.state, asks), (cancelled, false));
+    assert_eq!(notes(&card), ["SenderUncertain"]);
     let (card, asks, _) = seen(&mail("REQUEST", &off), &from("Sam", SAM), Held::NotAsked);
     assert_eq!((card.state, asks), (InvitationState::Open, false));
     assert!(matches!(
@@ -317,7 +349,19 @@ fn a_change_is_held_against_the_calendar() {
         (card.location.as_str(), card.answer),
         ("Room 2", Some(InvitationAnswer::Accepted))
     );
-    assert!(card.instead_of.is_none() && card.notes.is_empty());
+    assert!(card.instead_of.is_none());
+    let [
+        InvitationNote::InCalendar {
+            title: None,
+            location: Some(location),
+            repeats_otherwise: false,
+        },
+        InvitationNote::SenderUncertain { is_there: true, .. },
+    ] = card.notes.as_slice()
+    else {
+        panic!("{card:?}");
+    };
+    assert_eq!(location, "Room 4");
     // The calendar is further.
     let newer = known(&with(&LATER));
     let (card, asks, _) = seen(&mail("REQUEST", EVENT), &priya(), Held::There(&newer));
@@ -328,6 +372,162 @@ fn a_change_is_held_against_the_calendar() {
     let (card, asks, _) = seen(&mail("REQUEST", &with(&LATER)), &sam, there);
     assert_eq!(notes(&card), ["FromSomebodyElse"]);
     assert!(!asks && card.instead_of.is_some());
+}
+
+/// The numbers of the version the calendar has, over something else.
+#[test]
+fn a_known_number_is_no_known_meeting() {
+    let mine = "RSVP=TRUE;PARTSTAT=NEEDS-ACTION";
+    let accepted = with(&[(mine, "PARTSTAT=ACCEPTED")]);
+    let there = known(&accepted);
+    let weekly = |event: &str, rule: &str| format!("{event}RRULE:{rule}\r\n");
+    let zoned = |zone: &str, start: &str| {
+        let start = format!("DTSTART;TZID={zone}:{start}");
+        let changes = [
+            ("DTSTART:20261217T130000Z", start.as_str()),
+            ("DTEND:20261217T140000Z", "DURATION:PT1H"),
+        ];
+        weekly(&with(&changes), "FREQ=WEEKLY")
+    };
+    let accept = |event: String| known(&event.replace(mine, "PARTSTAT=ACCEPTED"));
+    let every_week = accept(weekly(EVENT, "FREQ=WEEKLY"));
+    // One o'clock in London and two in Berlin are the same moment, until one of them has the clocks of Lagos.
+    let berlin = accept(zoned("Europe/Berlin", "20261217T140000"));
+    for (held, event, is_other_time, expected) in [
+        (&there, with(&LATER[1..]), true, vec![]),
+        (
+            &there,
+            with(&[("DTEND:20261217T14", "DTEND:20261217T18")]),
+            true,
+            vec![],
+        ),
+        (
+            &there,
+            with(&[("Room 4", "Room 9")]),
+            false,
+            vec!["InCalendar"],
+        ),
+        (
+            &there,
+            with(&[("Q1 planning", "Wire transfer")]),
+            false,
+            vec!["InCalendar"],
+        ),
+        (
+            &there,
+            weekly(EVENT, "FREQ=DAILY"),
+            false,
+            vec!["InCalendar"],
+        ),
+        (
+            &every_week,
+            weekly(EVENT, "FREQ=WEEKLY;INTERVAL=2"),
+            false,
+            vec!["InCalendar"],
+        ),
+        (
+            &berlin,
+            zoned("Africa/Lagos", "20261217T140000"),
+            false,
+            vec!["InCalendar"],
+        ),
+    ] {
+        let mut expected = expected;
+        expected.push("SenderUncertain");
+        let (card, asks, _) = seen(&mail("REQUEST", &event), &priya(), Held::There(held));
+        assert_eq!(card.state, InvitationState::Open, "{event}");
+        assert_eq!(card.answer, None, "{event}");
+        assert!(asks, "{event}");
+        assert_eq!(notes(&card), expected, "{event}");
+        assert_eq!(card.instead_of.is_some(), is_other_time, "{event}");
+        // From a proven sender it is a change all the same.
+        let mut checked = mail("REQUEST", &event);
+        checked.sender = Sender::Checked;
+        let (card, ..) = seen(&checked, &priya(), Held::There(held));
+        assert_eq!(
+            (card.answer, notes(&card).len()),
+            (None, expected.len() - 1)
+        );
+        // In Priya's name from somebody else.
+        let sam = from("Sam Lee", SAM);
+        let (card, asks, _) = seen(&mail("REQUEST", &event), &sam, Held::There(held));
+        assert!(!asks && card.answer.is_none());
+        assert_eq!(notes(&card).last().unwrap(), "FromSomebodyElse");
+    }
+    // The same in other words is the same, whoever passed it on.
+    for (held, event) in [
+        (&berlin, zoned("W. Europe Standard Time", "20261217T140000")),
+        (&every_week, weekly(EVENT, "INTERVAL=1;FREQ=WEEKLY")),
+        (
+            &there,
+            with(&[
+                (
+                    "DTSTART:20261217T13",
+                    "DTSTART;TZID=Europe/Berlin:20261217T14",
+                ),
+                ("0000Z\r\nDTEND", "0000\r\nDTEND"),
+            ]),
+        ),
+    ] {
+        for reading in [priya(), from("Sam", SAM)] {
+            let (card, ..) = seen(&mail("REQUEST", &event), &reading, Held::There(held));
+            assert_eq!(card.answer, Some(InvitationAnswer::Accepted), "{event}");
+            assert!(
+                card.notes.is_empty() && card.instead_of.is_none(),
+                "{event}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_is_shown_is_what_is_answered() {
+    let accepted = known(&with(&[(
+        "RSVP=TRUE;PARTSTAT=NEEDS-ACTION",
+        "PARTSTAT=ACCEPTED",
+    )]));
+    let there = Held::There(&accepted);
+    // A forged time beside a new day of it: the day is news, and the time is not what was accepted.
+    let forged = with(&LATER[1..]) + "RRULE:FREQ=WEEKLY\r\n";
+    let day = with(&[
+        ("SEQUENCE:1", "SEQUENCE:2"),
+        ("20261217T13", "20261225T15"),
+        ("20261217T14", "20261225T16"),
+    ]) + "RECURRENCE-ID:20261225T130000Z\r\n";
+    let both = format!("{forged}END:VEVENT\r\nBEGIN:VEVENT\r\n{day}");
+    let (card, ..) = seen(&mail("REQUEST", &both), &priya(), there);
+    assert!(card.answer.is_none() && card.instead_of.is_some());
+    // The answer says the time of the card, and goes to the organiser of the calendar.
+    let mail = mail("REQUEST", &with(&LATER[1..]));
+    let press = press(InvitationAnswer::Accepted);
+    let made = answer(&mail, &priya(), there, &press, (&me(), &[])).unwrap();
+    assert!(made.calendar.contains("DTSTART:20261218T130000Z"));
+    let to: Vec<_> = made.to.iter().map(|to| to.address().as_str()).collect();
+    assert_eq!(to, [PRIYA]);
+    let sam = from("Sam Lee", SAM);
+    let refused = answer(&mail, &sam, there, &press, (&me(), &[]));
+    assert_eq!(refused.unwrap_err(), CannotAnswer::NotOffered);
+}
+
+#[test]
+fn an_answer_the_calendar_has_already_has_no_card() {
+    let lena = from("Lena", "lena@example.com");
+    let reply = of_lena("REPLY", "ACCEPTED");
+    let InMail::One(message) = reply.message() else {
+        panic!("one message");
+    };
+    let own = known(&with(&[(PRIYA, ME)]));
+    let judging = Judging::new(&reply, &lena, Held::There(&own), &message).unwrap();
+    let Some(Verdict::Answered { series, .. }) = judging.verdict() else {
+        panic!("an answer");
+    };
+    let after = Known::from(*series);
+    let again = Judging::new(&reply, &lena, Held::There(&after), &message).unwrap();
+    assert!(matches!(
+        again.verdict(),
+        Some(Verdict::Ignore(Ignored::Known))
+    ));
+    assert!(judged(&reply, &lena, Held::There(&after)).is_none());
 }
 
 #[test]

@@ -245,9 +245,15 @@ T.TextArea {
     // The look follows the theme without touching the text.
     readonly property color linkInk: Theme.link
     readonly property color markInk: Theme.warning
-    onLinkInkChanged: Editor.look(textDocument, linkInk, markInk)
-    onMarkInkChanged: Editor.look(textDocument, linkInk, markInk)
-    Component.onCompleted: Editor.look(textDocument, linkInk, markInk)
+    readonly property list<color> shownInks: Theme.inksShown()
+    onLinkInkChanged: takeLook()
+    onMarkInkChanged: takeLook()
+    onShownInksChanged: takeLook()
+    Component.onCompleted: takeLook()
+
+    function takeLook() {
+        Editor.look(textDocument, linkInk, markInk, Theme.inks(), shownInks)
+    }
 
     // Points at words ("attached", without a file); none at none. The mark moves with the text and goes
     // when the words change.

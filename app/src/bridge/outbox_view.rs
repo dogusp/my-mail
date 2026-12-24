@@ -40,6 +40,7 @@ pub(crate) struct Face {
     pub(crate) body_text: String,
     pub(crate) problem_title: String,
     pub(crate) problem_text: String,
+    pub(crate) has_primary: bool,
     /// -1 for none.
     pub(crate) progress: f64,
     pub(crate) actions: Vec<&'static str>,
@@ -152,6 +153,11 @@ impl OutboxView {
 
     fn message(&self, draft: DraftId) -> Option<&OutboxMessage> {
         self.messages.iter().find(|message| message.draft == draft)
+    }
+
+    /// The draft of the chosen message.
+    pub(crate) const fn current_draft(&self) -> Option<DraftId> {
+        self.chosen
     }
 
     pub(crate) fn current(&self) -> Option<usize> {
@@ -285,6 +291,7 @@ impl OutboxView {
             body_text: self.texts.get(&message.draft).cloned().unwrap_or_default(),
             problem_title: card.title,
             problem_text: card.text,
+            has_primary: card.has_primary,
             progress: card.progress,
             actions: card.actions.iter().map(|(action, _)| *action).collect(),
             action_texts: card.actions.iter().map(|(_, text)| *text).collect(),
@@ -313,6 +320,7 @@ impl Default for Face {
             body_text: String::new(),
             problem_title: String::new(),
             problem_text: String::new(),
+            has_primary: false,
             progress: -1.0,
             actions: Vec::new(),
             action_texts: Vec::new(),

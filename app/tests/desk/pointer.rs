@@ -209,7 +209,14 @@ impl Eyes {
     /// the one that opened last when there are several.
     pub(crate) fn place(&self, desk: &Desk, name: &str) -> (i32, i32) {
         self.place_of(desk, name, |role, said| {
-            matches!(role, "push button" | "text") && said == name
+            matches!(role, "push button" | "button menu" | "text") && said == name
+        })
+    }
+
+    /// Where the row of a list with these words is.
+    pub(crate) fn row(&self, desk: &Desk, words: &str) -> (i32, i32) {
+        self.place_of(desk, words, |role, said| {
+            role == "list item" && said.contains(words)
         })
     }
 

@@ -23,6 +23,8 @@ Item {
     required property bool needsSignIn
     required property bool current
     required property string spokenName
+    // "Enter password" for an account with one.
+    property string signInWord: "Sign in again"
 
     property bool windowActive: true
     // Whether the tree's keys are on this row, and whether that shows (the tree has the focus).
@@ -170,7 +172,7 @@ Item {
                 visible: row.needsSignIn
                 small: true
                 strong: true
-                text: "Sign in again"
+                text: row.signInWord
                 // A Tab stop only while the keys are on its row, so the tree stays one stop.
                 focusPolicy: row.cursor ? Qt.TabFocus : Qt.NoFocus
                 onClicked: row.signInRequested()

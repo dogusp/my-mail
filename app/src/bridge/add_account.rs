@@ -11,7 +11,7 @@ use my_mail_core::{
 };
 
 use super::acting;
-use super::adding_card::{Boxed, Button, Choice, Fields, Form, Line, Step};
+use super::adding_card::{Boxed, Button, Choice, Fields, Form, Line, Step, Word};
 use super::adding_view::{AddingView, Effect, KINDS};
 use super::desktop::ffi::copy_to_clipboard;
 use super::desktop::parent_window;
@@ -46,6 +46,7 @@ pub mod qobject {
         #[qproperty(QString, sign, READ, NOTIFY)]
         #[qproperty(QString, title, READ, NOTIFY)]
         #[qproperty(QString, text, READ, NOTIFY)]
+        #[qproperty(QVariant, words, READ, NOTIFY)]
         #[qproperty(QString, note, READ, NOTIFY)]
         #[qproperty(QString, busy_text, READ, NOTIFY)]
         #[qproperty(QString, copy_text, READ, NOTIFY)]
@@ -136,6 +137,10 @@ pub mod qobject {
         #[qinvokable]
         fn sign_in_word(self: &AddAccount, account_id: &QString) -> QString;
 
+        /// "Server settings" over the list: `opened` follows.
+        #[qinvokable]
+        fn change_servers_of(self: Pin<&mut AddAccount>, account_id: &QString);
+
         /// Copies `copyText`.
         #[qinvokable]
         fn copy(self: &AddAccount);
@@ -159,6 +164,7 @@ struct Face {
     sign: &'static str,
     title: String,
     text: String,
+    words: Vec<Word>,
     note: String,
     busy_text: String,
     copy_text: String,
@@ -218,8 +224,28 @@ impl ToQt for Vec<Step> {
         list(self.iter().map(|step| {
             object([
                 ("text", text(&step.text)),
+                (
+                    "words",
+                    list(step.words().into_iter().map(|(word, is_strong)| {
+                        object([("text", text(word)), ("strong", QVariant::from(&is_strong))])
+                    })),
+                ),
                 ("more", text(&step.more)),
                 ("opens", QVariant::from(&!step.page.is_empty())),
+            ])
+        }))
+    }
+}
+
+impl ToQt for Vec<Word> {
+    type Qt = QVariant;
+
+    fn to_qt(&self) -> QVariant {
+        list(self.iter().map(|word| {
+            object([
+                ("text", text(&word.text)),
+                ("strong", QVariant::from(&word.strong)),
+                ("after", text(word.after)),
             ])
         }))
     }
@@ -286,6 +312,7 @@ pub struct AddAccountRust {
     sign: QString,
     title: QString,
     text: QString,
+    words: QVariant,
     note: QString,
     busy_text: QString,
     copy_text: QString,
@@ -321,6 +348,16 @@ impl cxx_qt::Initialize for qobject::AddAccount {
                 ("line", text(line)),
             ])
         }));
+        // What the first card doesn't have is empty, not undefined: only what differs is given to Qt after this.
+        let face = Face::default();
+        let mut object = self.as_mut().rust_mut();
+        object.words = face.words.to_qt();
+        object.steps = face.steps.to_qt();
+        object.lines = face.lines.to_qt();
+        object.choices = face.choices.to_qt();
+        object.buttons = face.buttons.to_qt();
+        object.links = face.links.to_qt();
+        object.form = face.form.to_qt();
         self.as_mut().show();
         let thread = self.qt_thread();
         hub::attach_add_account(thread.clone());
@@ -425,6 +462,7 @@ impl qobject::AddAccount {
             sign: card.sign,
             title: card.title,
             text: card.text,
+            words: card.words,
             note: card.note,
             busy_text: card.busy,
             copy_text: card.copy_text,
@@ -455,6 +493,7 @@ impl qobject::AddAccount {
             sign => sign_changed,
             title => title_changed,
             text => text_changed,
+            words => words_changed,
             note => note_changed,
             busy_text => busy_text_changed,
             copy_text => copy_text_changed,
@@ -553,6 +592,19 @@ impl qobject::AddAccount {
 
     fn cancel(self: Pin<&mut Self>) {
         self.with(AddingView::cancel);
+    }
+
+    fn change_servers_of(self: Pin<&mut Self>, account_id: &QString) {
+        let account = account_id
+            .to_string()
+            .parse()
+            .ok()
+            .and_then(|id| acting::with(|acting| acting.data.account(id).cloned()));
+        if let Some(account) = account {
+            self.change_servers(&account);
+        } else {
+            tracing::debug!("the servers of an account that is not here");
+        }
     }
 
     fn sign_in_word(&self, account_id: &QString) -> QString {

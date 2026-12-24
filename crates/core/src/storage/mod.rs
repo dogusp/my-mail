@@ -20,6 +20,7 @@ use crate::driver::Work;
 use crate::event::EventSink;
 use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
+use crate::reading::Locks;
 use crate::{Event, Settings};
 
 /// Below this much free space the disk is nearly full, and nothing is fetched ahead.
@@ -126,6 +127,8 @@ pub(crate) struct Parts<M> {
     pub(crate) metered: watch::Receiver<bool>,
     /// Whether the user waits for a message.
     pub(crate) waited_for: watch::Receiver<bool>,
+    /// Shared with what shows messages.
+    pub(crate) locks: Locks,
     pub(crate) settings: watch::Receiver<Settings>,
     pub(crate) free_space: FreeSpace,
     pub(crate) pace: Pace,

@@ -20,6 +20,8 @@ Dialog {
     required property var settings
     required property var accounts
     required property var signIn
+    property var adding: AddAccount
+    property var accountPage: AccountPage
     // The other sections' objects. The core lists a section only once it has its object.
     property var preferences: null
     property var senders: null
@@ -29,6 +31,38 @@ Dialog {
     property var shortcuts: null
     property var about: null
     property var licences: null
+
+    // Into the page of an account, and the card of what its rows change.
+    function openAccount(accountId: string, fromKeyboard: bool) {
+        dialog.accountPage.open(accountId)
+        openSubPage("account", fromKeyboard)
+    }
+
+    function leaveAccount() {
+        const keyboard = page?.backButton.visualFocus ?? false
+        subPage = ""
+        accountPage.close()
+        accountsPage?.listControl.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
+    }
+
+    property string cardTitle: "Sign in again"
+
+    // The core opened a card for an account that is here.
+    function showCard() {
+        if (!signInPopup.visible)
+            signInPopup.show(false, dialog.cardTitle, dialog.keyboardFocus)
+        dialog.cardTitle = "Sign in again"
+    }
+
+    Connections {
+        target: dialog.accountPage
+
+        // The account was removed meanwhile.
+        function onShownChanged() {
+            if (!dialog.accountPage.shown && dialog.subPage === "account")
+                dialog.leaveAccount()
+        }
+    }
 
     readonly property string section: settings.sections[settings.section] ?? ""
     // A page inside a section: "senders" in Mail, "licences" in About, or none.
@@ -119,7 +153,10 @@ Dialog {
         Qt.callLater(dialog.showPendingAccount)
         Qt.callLater(dialog.showPendingSetting)
     }
-    onClosed: subPage = ""
+    onClosed: {
+        subPage = ""
+        accountPage.close()
+    }
 
     function showSection(index: int) {
         if (index < 0 || index >= navList.count || index === dialog.settings.section)
@@ -235,17 +272,18 @@ Dialog {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: active
-                        active: dialog.section === "Accounts"
+                        active: dialog.section === "Accounts" && dialog.subPage !== "account"
                         sourceComponent: AccountsPage {
                             accounts: dialog.accounts
                             signIn: dialog.signIn
+                            adding: dialog.adding
                             onSignInRequested: (newAccount) => {
-                                signInPopup.title = newAccount ? "Add an account" : "Sign in again"
-                                if (dialog.keyboardFocus)
-                                    signInPopup.openFromKeyboard()
+                                if (newAccount)
+                                    signInPopup.add(dialog.keyboardFocus)
                                 else
-                                    signInPopup.openFromPointer()
+                                    signInPopup.show(false, "Sign in again", dialog.keyboardFocus)
                             }
+                            onPageRequested: (accountId, fromKeyboard) => dialog.openAccount(accountId, fromKeyboard)
                         }
                     }
 
@@ -275,6 +313,8 @@ Dialog {
 
                     anchors.fill: parent
                     sourceComponent: {
+                        if (dialog.section === "Accounts" && dialog.subPage === "account")
+                            return accountPageView
                         if (dialog.section === "Appearance" && dialog.preferences)
                             return appearancePage
                         if (dialog.section === "Mail" && dialog.preferences)
@@ -294,6 +334,16 @@ Dialog {
                 Accessible.role: Accessible.PageTab
                 Accessible.name: dialog.section
             }
+        }
+    }
+
+    Component {
+        id: accountPageView
+
+        SettingsAccount {
+            account: dialog.accountPage
+            onBackRequested: dialog.leaveAccount()
+            onCardRequested: (action, title) => dialog.cardTitle = title
         }
     }
 
@@ -373,6 +423,7 @@ Dialog {
         id: signInPopup
 
         signIn: dialog.signIn
+        adding: dialog.adding
         onClosed: {
             dialog.showPendingAccount()
         }

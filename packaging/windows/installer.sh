@@ -36,7 +36,8 @@ get() {
   local folder=$1 sum address
   read -r sum address < <(grep -v '^#' "$here/inno.txt" | tr -d '\r')
   # Not inno.exe: cygpath would take the folder "inno", which is not there yet, for that program and add its ".exe".
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 --retry-all-errors -fsSL -o "$folder/get-inno.exe" "$address"
+  # In the folder: curl is a program of Windows, which cannot read our paths where nothing translates them (called by build.sh).
+  (cd "$folder" && curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 --retry-all-errors -fsSL -o get-inno.exe "$address")
   echo "$sum *$folder/get-inno.exe" | sha256sum --check --quiet
   # For this user and "portable", its own word for: the files, and nothing in the registry or the Start menu.
   quietly "$folder/inno.log" "$folder/get-inno.exe" /CURRENTUSER /PORTABLE=1 "/DIR=$(windows "$folder/inno")"

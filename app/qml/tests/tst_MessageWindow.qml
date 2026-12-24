@@ -157,7 +157,8 @@ TestCase {
     }
 
     function test_open_already_it_comes_to_the_front() {
-        ignoreWarning("This plugin does not support raise()")
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
         const h = make()
         const first = shown(h.open("a", "text"))
         shown(h.open("b", "text"))
@@ -259,7 +260,8 @@ TestCase {
 
     // Reply opens in it (DESIGN §3.26).
     function test_an_answer_is_written_in_it() {
-        ignoreWarning("This plugin does not support raise()")
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
         const h = make()
         const first = shown(h.open("a", "text"))
         const second = shown(h.open("b", "text"))
@@ -276,7 +278,8 @@ TestCase {
 
     // my-mail ends with its last window, so none stays, and what is written is handed over first.
     function test_quitting_closes_every_window() {
-        ignoreWarning("This plugin does not support raise()")
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
         const h = make()
         const first = shown(h.open("a", "text"))
         const second = shown(h.open("b", "text"))

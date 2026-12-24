@@ -23,6 +23,8 @@ pub(super) enum Step {
     Close,
     Discard,
     UndoDiscard,
+    /// The same, and my-mail is killed, or quits, when that is done and nobody has heard it.
+    UndoUnheard(bool),
     /// The mail is opened again: from this computer, from the list, or both at once.
     Open(u8),
     TakeBack,
@@ -426,13 +428,16 @@ pub(super) fn story_here() -> impl Strategy<Value = Vec<Step>> {
 
 /// What went wrong once without a connection.
 pub(super) fn cases_here() -> Vec<Vec<Step>> {
-    use Step::{Attach, Kill, Quit, Run, Send, TakeBack, Type, UndoTime};
+    use Step::{Attach, Discard, Kill, Quit, Run, Send, TakeBack, Type, UndoTime, UndoUnheard};
     vec![
         // It ends while Send can still be undone, and at the next start nothing has to be written down.
         vec![UndoTime(true), Type, Attach, Send, Run(60), Kill],
         vec![UndoTime(true), Type, Attach, Send, Quit],
         // It ends before it hears that the mail is taken back.
         vec![Type, Attach, Send, Run(60), TakeBack, Kill],
+        // It ends before it is heard that a mail is not thrown away after all.
+        vec![Type, Attach, Run(59), Discard, Run(200), UndoUnheard(true)],
+        vec![Type, Attach, Run(59), Discard, Run(200), UndoUnheard(false)],
     ]
 }
 

@@ -73,7 +73,7 @@ Item {
         y: Math.max(0, Math.min(drag.height - height, drag.at.y + Theme.dragLabelOffset))
         width: Math.min(words.x + words.implicitWidth + Theme.space12, drag.width / 2)
         height: Theme.controlLg
-        radius: Theme.radiusCard
+        radius: Theme.radiusFloating
         color: Theme.raised
         border.width: Theme.borderWidth
         border.color: Theme.borderStrong

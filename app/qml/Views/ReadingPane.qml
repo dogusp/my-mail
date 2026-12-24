@@ -25,6 +25,14 @@ FocusScope {
     // Draws an HTML body (ARCHITECTURE §9.5).
     required property Component htmlView
 
+    // Of its two lower corners, where they are the window's own.
+    property real cornerRadius: 0
+
+    // In the list's place: what the arrow back says, and the name of what one goes back to; empty where the
+    // list stands beside it.
+    property string backText
+    property string placeName
+
     // Several messages are selected: this stands in the pane's place.
     property alias severalSlot: several.sourceComponent
     // A place for what a later milestone brings, empty until then: the reply written above the
@@ -58,6 +66,7 @@ FocusScope {
     function focusReading(reason: int) {
         byKeyboard = reason === Qt.TabFocusReason || reason === Qt.BacktabFocusReason
                      || reason === Qt.ShortcutFocusReason
+        opening = null
         if (hasMessage)
             scroller.stop.forceActiveFocus(reason)
         else if (hasSeveral)
@@ -66,6 +75,21 @@ FocusScope {
             bar.stop.forceActiveFocus(reason)
         else
             pane.forceActiveFocus(reason)
+        if (!hasMessage && !hasSeveral) {
+            opening = Window.activeFocusItem
+            openingReason = reason
+        }
+    }
+
+    // A message that was just opened is still being read: what has the keyboard until it is here. It goes on
+    // to the message then, unless it was taken elsewhere meanwhile.
+    property Item opening: null
+    property int openingReason: Qt.OtherFocusReason
+
+    onHasMessageChanged: {
+        if (hasMessage && opening?.activeFocus)
+            focusReading(openingReason)
+        opening = null
     }
 
     // Space and Shift+Space in the list read on here without leaving it: false at the end.
@@ -74,6 +98,14 @@ FocusScope {
     }
 
     property var notes: actions?.notes ?? ({ junk: false, flag: "", snooze: "", categories: [] })
+
+    Rectangle {
+        objectName: "readingGround"
+        anchors.fill: parent
+        color: Theme.pane
+        bottomLeftRadius: pane.cornerRadius
+        bottomRightRadius: pane.cornerRadius
+    }
 
     ReadingToolbar {
         id: bar
@@ -84,7 +116,10 @@ FocusScope {
         anchors.top: parent.top
         commands: pane.commands
         reading: pane.reading
+        backText: pane.backText
+        placeName: pane.placeName
         visible: !pane.hasSeveral
+        onBackRequested: pane.leaveRequested()
         onMoreRequested: (button, byKeyboard) => pane.moreRequested(button, byKeyboard)
         onDatesRequested: (button, byKeyboard) => pane.datesRequested(button, byKeyboard)
     }

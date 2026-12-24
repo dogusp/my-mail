@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use my_mail_core::{
-    AccountKind, AddressProblem, CheckFailure, CheckStep, CheckSteps, ClientProblem, GoogleProblem,
-    LocalProblem, Losses, PasswordCard, ServerFields, ServerName, ServerProblem,
+    AccountKind, AddressProblem, CheckFailure, CheckStep, CheckSteps, ClientProblem,
+    ConfirmServers, GoogleProblem, LocalProblem, Losses, PasswordCard, ServerFields, ServerName,
+    ServerProblem,
 };
 
 use super::*;
@@ -352,7 +353,7 @@ fn a_file_chooser_that_fails_says_so() {
 #[test]
 fn googles_problems_have_their_cards() {
     let problems = [
-        (GoogleProblem::Declined, "cancelled"),
+        (GoogleProblem::Declined, "declined"),
         (GoogleProblem::MailNotAllowed, "mail-not-allowed"),
         (
             GoogleProblem::GmailOff {
@@ -391,6 +392,11 @@ fn googles_problems_have_their_cards() {
         assert_eq!(view.card().state, state);
         assert!(!view.card().buttons.is_empty() && !view.card().title.is_empty());
     }
+    // Another way in is offered to a new account.
+    let mut view = started("sam@gmail.com");
+    told(&mut view, &AddingState::Google(GoogleProblem::Declined));
+    let words: Vec<&str> = view.card().links.iter().map(|link| &*link.1).collect();
+    assert_eq!(words, ["Use an app password instead"]);
     let mut view = started("sam@gmail.com");
     told(
         &mut view,
@@ -863,4 +869,40 @@ fn the_link_for_another_browser_can_be_copied() {
         );
     }
     assert_eq!(view.copy_details(), [] as [Effect; 0]);
+}
+
+/// A forged server for outgoing mail gets the password as well, so its name is in the sentence and not only in the box.
+#[test]
+fn every_name_the_password_goes_to_is_in_the_sentence() {
+    let confirm = |incoming: &str, outgoing: &str| {
+        let server = |before: &str, domain: &str| ServerName {
+            before: before.to_owned(),
+            domain: domain.to_owned(),
+        };
+        let AddingState::Password(card) = password() else {
+            unreachable!("password() is one");
+        };
+        let mut view = AddingView::default();
+        told(
+            &mut view,
+            &AddingState::Password(PasswordCard {
+                confirm: Some(ConfirmServers {
+                    incoming: server("imap.", incoming),
+                    outgoing: server("smtp.", outgoing),
+                    is_elsewhere: true,
+                }),
+                ..card
+            }),
+        );
+        view.card().text.clone()
+    };
+    assert_eq!(
+        confirm("example.net", "example.net"),
+        "example.org says that its mail is at example.net. Go on only if you know that name: your password goes there."
+    );
+    assert_eq!(
+        confirm("example.net", "example.com"),
+        "example.org says that its mail is at example.net and example.com. Go on only if you know both names: your password \
+         goes to both."
+    );
 }

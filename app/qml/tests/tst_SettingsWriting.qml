@@ -46,7 +46,7 @@ TestCase {
 
     function make(): var {
         const host = createTemporaryObject(hostComponent, testCase)
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         return host
     }
 
@@ -116,7 +116,7 @@ TestCase {
         verify(part(host.page, "noSignatures").visible)
         verify(!part(host.page, "signatureBox").visible)
         verify(!part(host.page, "signatureChoices").visible)
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         mouseClick(part(host.page, "addFirstSignature"))
         compare(host.writing.signatureNames.length, 1)
     }

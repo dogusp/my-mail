@@ -20,6 +20,8 @@ Item {
     required property string kindLine
     required property bool needsSignIn
     required property string spokenName
+    // The words of the button that signs in: "Enter password" for an account with one.
+    property string signInWord: "Sign in again"
     // What the row reports; the page acts on it.
     signal menuRequested(var point)
     signal menuKeyed()
@@ -201,7 +203,7 @@ Item {
             objectName: "rowSignInAgain"
             visible: row.needsSignIn
             size: Button.Small
-            text: "Sign in again"
+            text: row.signInWord
             focusPolicy: row.current ? Qt.TabFocus : Qt.NoFocus
             onClicked: row.signInAgainClicked()
         }

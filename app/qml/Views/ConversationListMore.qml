@@ -10,6 +10,8 @@ Item {
     property string text
     property bool current: false
     property bool focusShown: false
+    property bool windowActive: true
+    readonly property bool lit: current && windowActive
 
     signal unfoldRequested()
 
@@ -21,7 +23,7 @@ Item {
         width: Math.min(words.implicitWidth + 2 * Theme.space10, parent.width - x)
         height: Theme.control
         radius: Theme.radiusControl
-        color: more.current ? Theme.selection : press.pressed ? Theme.press : hover.hovered ? Theme.hover : Theme.none
+        color: more.lit ? Theme.accentFill : more.current ? Theme.selectionInactive : press.pressed ? Theme.press : hover.hovered ? Theme.hover : Theme.none
 
         Label {
             id: words
@@ -31,7 +33,7 @@ Item {
             width: parent.width - 2 * x
             anchors.verticalCenter: parent.verticalCenter
             weight: Theme.weightMedium
-            color: more.current ? Theme.text : Theme.accent
+            color: more.lit ? Theme.accentOn : more.current ? Theme.text : Theme.accent
             elide: Text.ElideRight
             text: more.text
             Accessible.ignored: true
@@ -40,6 +42,7 @@ Item {
         FocusRing {
             shown: more.current && more.focusShown
             inside: true
+            onAccent: more.lit
         }
         HoverHandler {
             id: hover

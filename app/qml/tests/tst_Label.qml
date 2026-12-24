@@ -102,9 +102,9 @@ TestCase {
     function test_colour_follows_a_theme_change() {
         Session.dark = true
         const label = makeLabel({ tone: Label.Muted })
-        verify(Qt.colorEqual(label.color, "#9aa3b2"))
+        verify(Qt.colorEqual(label.color, "#b4b4b4"))
         Session.dark = false
-        verify(Qt.colorEqual(label.color, "#565d6a"))
+        verify(Qt.colorEqual(label.color, "#636363"))
     }
 
     function test_disabled_text_is_faint() {
@@ -203,6 +203,6 @@ TestCase {
         Session.highContrast = true
         verify(Qt.colorEqual(label.color, Theme.textSoft))
         Session.highContrast = false
-        verify(Qt.colorEqual(label.color, "#9aa3b2"))
+        verify(Qt.colorEqual(label.color, "#b4b4b4"))
     }
 }

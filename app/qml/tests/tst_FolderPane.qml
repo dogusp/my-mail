@@ -420,14 +420,12 @@ TestCase {
         host.pane.calendar = true
         verify(!findChild(host, "showMail").current && calendar.current)
         host.pane.calendar = false
-        mouseClick(findChild(host, "openSettings"))
-        compare(host.commands.calls, ["open-settings"])
         mouseClick(findChild(host, "showMail"))
         host.commands.available = host.commands.available.concat(["new-mail"])
         verify(newMail.enabled)
         mouseClick(newMail)
         mouseClick(calendar)
-        compare(host.commands.calls, ["open-settings", "show-mail", "new-mail", "show-calendar"])
+        compare(host.commands.calls, ["show-mail", "new-mail", "show-calendar"])
     }
 
     // The next meeting stands between the tree and the buttons, which keep their place.
@@ -460,7 +458,7 @@ TestCase {
     function test_tab_order() {
         const host = make()
         tree(host).forceActiveFocus(Qt.TabFocusReason)
-        for (const name of ["showMail", "showCalendar", "openSettings", "folderTree"]) {
+        for (const name of ["showMail", "showCalendar", "folderTree"]) {
             keyClick(Qt.Key_Tab)
             verify(findChild(host, name).activeFocus, name)
         }

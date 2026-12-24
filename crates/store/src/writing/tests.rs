@@ -395,17 +395,19 @@ async fn a_copy_too_many_is_written_down_as_thrown_away_or_not_at_all() {
                 "CREATE TRIGGER full BEFORE UPDATE OF {column} ON drafts BEGIN SELECT RAISE(FAIL, 'full'); END;"
             ))
             .unwrap();
-        let refused = store.add_dropped_draft(copy(), vec![[3; 32]]).await;
+        let refused = store.add_dropped_draft(copy(), vec![[3; 32]], None).await;
         assert!(refused.is_err(), "{column}");
         beside.execute_batch("DROP TRIGGER full").unwrap();
         assert_eq!(store.drafts().await.unwrap().len(), 0, "{column}");
     }
+    let next = store.add_draft(new(account, "next")).await.unwrap();
     let (id, _) = store
-        .add_dropped_draft(copy(), vec![[3; 32]])
+        .add_dropped_draft(copy(), vec![[3; 32]], Some(next))
         .await
         .unwrap();
     let row = store.draft(id).await.unwrap().unwrap();
     assert!(row.dropped);
+    assert_eq!(row.left_for, Some(next));
     assert_eq!(
         (row.written, row.server),
         (vec![[3; 32]], Some(server("m1")))

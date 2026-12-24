@@ -43,7 +43,7 @@ TestCase {
     function make(): var {
         const host = createTemporaryObject(hostComponent, testCase)
         host.outbox.fill()
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         return host
     }
 
@@ -130,7 +130,7 @@ TestCase {
         compare(part(host.message, "outboxCardIcon").glyph, data.icon)
         compare(part(host.message, "outboxProgress").visible, data.tag === "files")
         compare(part(host.message, "outboxMore").visible, data.actions > 0)
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         for (let at = 0; at < data.actions; ++at) {
             const button = part(host.message, "outboxAction" + at)
             compare(button.primary, at === 0 && data.primary)
@@ -146,7 +146,7 @@ TestCase {
     function test_the_more_menu() {
         const host = make()
         host.outbox.selectRow(0)
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         mouseClick(part(host.message, "outboxMore"))
         const menu = part(host.message, "outboxMoreMenu")
         tryCompare(menu, "opened", true)

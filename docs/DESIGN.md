@@ -9,9 +9,9 @@ those drawings into rules that `qml-ui` builds from. Every value here belongs in
 the owner before any interface code is written for it. Anything below marked **(to be drawn)** is
 decided in words only. It gets drawn and approved before it is built. What has no drawing yet is listed in §3.11.
 
-The visual language comes from the owner's my-kde theme: a graphite palette, Ubuntu Sans, Ubuntu's
-accent colours and thin stroke icons. my-mail shares no code with my-kde. The values it uses are
-restated here, and the few places where it differs are called out.
+The visual language comes from the owner's my-kde theme, since 2026-12-23 in its version 2.9: neutral greys, the eight accent
+colours of macOS, round window buttons, Ubuntu Sans and thin stroke icons. my-mail shares no code with my-kde. The values it uses
+are restated here, and the few places where it differs are called out.
 
 ---
 
@@ -48,52 +48,71 @@ inline.
 
 ### 2.1 Colours by role
 
-Hex values for the default accent (blue). The neutral colours are my-kde's graphite palette (dark
-`colors`, light `variants.light.colors`). The accent-derived rows are computed by the rule in §2.3.
+Hex values for the default accent (blue). The neutral colours are those of my-kde 2.9 (drawn and approved on 2026-12-23, board
+Header2Colours). The accent-derived rows are computed by the rule in §2.3.
 
 | Token | Dark | Light | Used for |
 | --- | --- | --- | --- |
-| `window` | `#14171c` | `#e1e4ea` | the window: header, folder pane, reading pane, status bar, writing window (my-kde `bg1`) |
-| `pane` | `#1a1e24` | `#e9ecf0` | message list, cards, search field, invitation card (my-kde `bg2`) |
-| `raised` | `#232830` | `#e9ecf0` | menus, popups, tooltips, toasts, the command palette (dark `bg3`, light `bg2`: a raised surface is never darker than what is under it) |
-| `border` | `#2c323b` | `#c5ccd6` | separators, outlines of cards, chips, fields and secondary buttons |
-| `borderStrong` | `#4a5361` | `#a3adba` | outline of everything that floats: menus, popups, toasts, and dialogs (which are `pane` filled, §3.9); field outlines in higher contrast mode |
-| `text` | `#e6e9ef` | `#232831` | primary text, titles, sender and subject |
-| `textSoft` | `#c9cfd8` | `#3a414c` | body text, toolbar labels, secondary text **on a selected row** |
-| `muted` | `#9aa3b2` | `#565d6a` | metadata: times, previews, counts, labels, placeholders, idle icons |
-| `faint` | `#6b7381` | `#7d8592` | **disabled** text and icons, and purely decorative marks (the drag grip in Settings → Accounts). It never carries information (fails 4.5:1) |
-| `accent` | `#62a9ef` | `#005db9` | primary buttons, unread dot and counts, links, focus ring, progress, active tab underline |
-| `accentOn` | `#0d0f12` | `#ffffff` | text and icons on `accent` (my-kde dark `bg0` / white) |
-| `accentHover` | `#89bef3` | `#004990` | links and text buttons under the pointer (links also get an underline); the **fill** of a primary button under the pointer (as drawn) |
+| `window` | `#323232` | `#ececec` | what surrounds: header, folder pane, status bar, writing window, first start; cards and boxes that stand on `pane` |
+| `pane` | `#1e1e1e` | `#ffffff` | what is read: message list, reading pane, the calendar's work hours, dialogs; the search field and cards that stand on `window` |
+| `raised` | `#383838` | `#fafafa` | menus, popups, tooltips, toasts, the command palette |
+| `border` | `#464646` | `#d5d5d5` | separators, outlines of cards, chips, fields and secondary buttons |
+| `borderStrong` | `#656565` | `#b2b2b2` | outline of everything that floats: menus, popups, toasts, and dialogs (which are `pane` filled, §3.9); field outlines in higher contrast mode |
+| `text` | `#e0e0e0` | `#242424` | primary text, titles, sender and subject; the signs of the window buttons |
+| `textSoft` | `#d0d0d0` | `#3b3b3b` | body text, toolbar labels, secondary text on `selection` and `selectionInactive` |
+| `muted` | `#b4b4b4` | `#636363` | metadata: times, previews, counts, labels, placeholders, idle icons (dark is lighter than my-kde's `#a6a6a6`, see §2.2) |
+| `faint` | `#8a8a8a` | `#8a8a8a` | **disabled** text and icons, and purely decorative marks (the drag grip in Settings → Accounts). It never carries information (fails 4.5:1) |
+| `accent` | `#47b0ff` | `#0062b8` | links, text buttons, unread dot and counts, focus ring, progress, active tab underline, the bar and the outline of what is selected. Never a fill with words on it |
+| `accentHover` | `#75c4ff` | `#004c90` | links and text buttons under the pointer (links also get an underline) |
+| `accentFill` | `#0161ae` | `#036ac9` | the fill of primary buttons, of the chosen row in a list of content and of the chosen day in a month, with `accentOn` on it |
+| `accentFillHover` | `#136cb4` | `#1574cd` | a primary button under the pointer |
+| `accentFillPress` | `#01569b` | `#035eb3` | a primary button while pressed |
+| `accentOn` | `#ffffff` | `#ffffff` | text and icons on `accentFill`, and the mark or knob on `controlOn` |
+| `controlOn` | `#0091ff` | `#036ac9` | a switch, check box or round choice that is on. Only a mark stands on it, never words |
 | `link` | = `accent` | = `accent` | links in our own interface and in message bodies |
-| `selection` | `#203f5f` | `#bfd2e6` | the selected row, folder, chip and switch segment; the invitation's month strip |
-| `selectionInactive` | `#262e3a` | `#d6dce4` | selection while the window is not active; recipient chips; the remote-pictures bar; progress track |
-| `avatar` | `#262e3a` | `#d9dfe7` | the circle behind initials (light differs from my-kde's `selection_inactive`, see §2.2) |
+| `selection` | `#2a4a62` | `#d1e3f2` | the quiet selection: folder, section of Settings, chip, tab, segment, date strip, marked row of a picker; selected text; the words that were searched for |
+| `selectionInactive` | `#464646` | `#dcdcdc` | selected rows while another window is in front; recipient chips; the remote-pictures bar; progress track |
+| `avatar` | `#3c3c3c` | `#e0e0e0` | the circle behind initials |
 | `paper` | `#ffffff` | `#ffffff` | the sheet under a message that brings its own colours (M3) |
-| `paperText` | `#232831` | `#232831` | the text on `paper` that has no colour of its own: the light theme's `text`, in both themes |
-| `paperLink` | `#005db9` | `#005db9` | the same for links: the light theme's `link` |
-| `paperSelection` | `#bfd2e6` | `#bfd2e6` | the bands of the words that were searched for (§3.16) on `paper`: the light theme's `selection` |
-| `hover` | `rgba(230,233,239,0.07)` | `rgba(35,40,49,0.06)` | overlay under the pointer: `text` at 7 % (dark) and 6 % (light), as drawn |
-| `press` | `rgba(230,233,239,0.11)` | `rgba(35,40,49,0.10)` | overlay while pressed or while the control's menu is open |
-| `focusRing` | = `accent` | = `accent` | 2 px keyboard focus ring |
-| `positive` | `#36c888` | `#146c43` | "You are free then", the synced dot, the lock on first start (light differs from my-kde, see §2.2) |
-| `warning` | `#feca6e` | `#84550b` | flag, conflict, offline dot, sign-in warning and lock circles; as **text** only for the account warning line in Settings → Accounts (dark is my-kde `neutral`; light is `neutral` `#8f5c0c` darkened 8 % toward black so it reads as text, §2.2) |
-| `negative` | `#f15e5f` | `#a11620` | errors, high importance, failed sending, invalid recipient, destructive menu items ("Remove from my-mail") |
-| `negativeHover` | `#f47b7c` | `#a11620` | a destructive menu item under the pointer (dark: `mix(negative, white, 0.18)`, §2.2; light: unchanged) |
+| `paperText` | `#232831` | `#232831` | the text on `paper` that has no colour of its own, in both themes. The paper, its text and its links stayed as they were on 2026-12-23 |
+| `paperLink` | `#005db9` | `#005db9` | the same for links |
+| `paperSelection` | `#d1e3f2` | `#d1e3f2` | the bands of the words that were searched for (§3.16) on `paper`: the light theme's `selection`, following the accent, in both themes |
+| `hover` | `rgba(224,224,224,0.07)` | `rgba(36,36,36,0.06)` | overlay under the pointer: `text` at 7 % (dark) and 6 % (light) |
+| `press` | `rgba(224,224,224,0.11)` | `rgba(36,36,36,0.10)` | overlay while pressed or while the control's menu is open |
+| `titleButton` | `rgba(224,224,224,0.09)` | `rgba(36,36,36,0.09)` | the circle of a window button at rest (§3.1), and the circle round a chip's × |
+| `titleButtonHover` | `rgba(224,224,224,0.16)` | `rgba(36,36,36,0.16)` | the same under the pointer |
+| `titleButtonPress` | `rgba(224,224,224,0.20)` | `rgba(36,36,36,0.20)` | the same while pressed |
+| `focusRing` | = `accent` | = `accent` | 2 px keyboard focus ring; inside a row that is `accentFill` it is `accentOn` |
+| `positive` | `#55d976` | `#207a37` | "You are free then", the synced dot, the lock on first start |
+| `warning` | `#ffde33` | `#685200` | flag, conflict, offline dot, sign-in warning and lock circles; as **text** only for the account warning line in Settings → Accounts |
+| `negative` | `#ff7577` | `#7d1b1e` | errors, high importance, failed sending, invalid recipient, destructive menu items ("Remove from my-mail") |
+| `negativeHover` | `#ff9ea0` | `#7d1b1e` | a destructive menu item under the pointer (dark: `mix(negative, white, 0.30)`, §2.2; light: unchanged) |
 | `scrimTint` | `window` at 0.45 | `window` at 0.45 | first scrim layer behind a modal dialog: it dims the window toward its own ground (the drawing shows the window at 55 %) |
-| `scrim` | `rgba(0,0,0,0.40)` | `rgba(35,40,49,0.20)` | second scrim layer, over `scrimTint` |
+| `scrim` | `rgba(0,0,0,0.40)` | `rgba(36,36,36,0.20)` | second scrim layer, over `scrimTint` |
+
+**Which ground.** What is read stands on `pane`, what surrounds it on `window`. A card, box or field on `window` is filled with `pane`, one on `pane`
+with `window`, so it always differs from what is round it.
 
 **State overlays.** For hover and press, the state colour is drawn over whatever is underneath. A
-selected row shows no hover overlay. Three exceptions, as drawn on 2026-12-15:
-- a **primary button** under the pointer changes its fill to `accentHover`. Pressed, it gets
-  `accentOn` at `pressOpacity` over `accentHover`;
+selected row shows no hover overlay. Three exceptions:
+- a **primary button** changes its fill: `accentFillHover` under the pointer (`accentFill` mixed with 7 % white), `accentFillPress`
+  while pressed (with 11 % black);
 - a **text button** (`tx`) under the pointer gets the `hover` overlay and its text turns
   `accentHover`;
 - a **destructive menu item** under the pointer gets the overlay and its text turns `negativeHover`.
 
-**Text on a selected row** (active or inactive selection): `text` stays `text`. `muted` becomes
-`textSoft`. `accent` text (unread counts) becomes `text`. Icons keep their colours (they pass 3:1).
-This rule exists because `muted` and `accent` fail 4.5:1 on `selection` (§2.2).
+**Two selections** (approved on 2026-12-23, board Header2Colours).
+- **The chosen row of a list of content** (messages, results of a search, the Outbox, the agenda, contacts) is filled with `accentFill`. Everything on it
+  is `accentOn`: words, the unread dot, every icon with the flag among them, a calendar's shape. The picture keeps `avatar`, with initials in `text`. The
+  dot of a category keeps its colour and gets a 1 px ring in `accentOn`. Found words have a 1 px line in `accentOn` under them in place of their band. The
+  ticked box is white (`accentOn`) with its mark in `accentFill`, and so is a primary button on the row (Join). When several rows are selected, all of
+  them look so.
+- **Everything else that is on or chosen** (folder, section of Settings, chip, tab, segment, format button, marked row of the palette and of pickers, a
+  folder one drags to) is filled with `selection`. Its words are `text`, `muted` becomes `textSoft`, `accent` words (unread counts) become `text`,
+  icons keep their colours.
+- **While another window is in front** both are `selectionInactive`, with words in `text` and `textSoft` and icons in their own colours.
+- Rows keep the 3 px `accent` bar at the leading edge, chips and segments the 1 px `accent` outline: on the dark `pane` the fill alone is 2.6:1 and
+  `selection` 1.8:1, the bar is 7.1:1.
 
 **Disabled controls.** Disabled controls are drawn with tokens, never by fading the whole control
 with opacity. A fade mixes the control with whatever is behind it, so its colours change with the
@@ -113,13 +132,13 @@ recipient, §3.2).
 | Text button, toolbar button, icon button | none | none | `faint` |
 | Chip, not selected | none | 1 px `border` (unchanged) | `faint` |
 | Chip or switch segment, selected | `selectionInactive` | none (the accent outline is dropped) | `faint` |
-| Text field | none (`pane` is dropped, so the field sits flush on its ground) | 1 px `border` (unchanged) | value and placeholder `faint` |
+| Text field | none (its fill is dropped, so the field sits flush on its ground) | 1 px `border` (unchanged) | value and placeholder `faint` |
 | Check box, switch | off: none, on: `faint` | 1 px `border` | mark or knob in `window` |
 | Menu item, palette row | none | none | name and shortcut `faint` |
 
 A **read-only** field is not disabled. It keeps the normal look and its text stays selectable.
 Disabled controls are exempt from WCAG's contrast minimums. As a check, `faint` on
-`selectionInactive` is about 2.9:1 in dark and 2.7:1 in light (hand-computed), so a disabled primary
+`selectionInactive` is 2.7:1 in dark and 2.5:1 in light, so a disabled primary
 button is still legible.
 
 ### 2.2 Contrast
@@ -130,117 +149,120 @@ WCAG 2.x relative luminance, computed from the hex values above. Body text needs
 Theme's own colours with the default accent, blue: each pair meets its minimum (by its row: text
 4.5:1, icons and the focus ring 3:1, disabled exempt), a pair marked ✗ still fails and its
 replacement passes, and every value here is the measured one rounded to the decimals it is written
-with. An overlay is measured the way Qt Quick draws it, 8 bits a channel (an alpha of 0.06 is
-15/255). Values marked "measured" come from that test (2026-12-15). The others were computed by
-hand and agree with it. Wherever the test and this table disagree, the test is right and the table
-gets corrected. All ten accents are in §2.3.
+with. An overlay is measured the way Qt Quick draws it, 8 bits a channel (an alpha of 0.07 is 18/255, one of 0.06 is
+15/255). The values of 2026-12-23 were computed by the same formula and wait for the test to confirm them. Wherever the test and this
+table disagree, the test is right and the table gets corrected. All eight accents are in §2.3.
 
 **Dark**
 
-| Foreground | on `window` | on `pane` | on `raised` | on `selection` | on `selectionInactive` / `avatar` | on `hover` over `pane` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `text` | 14.8 | 13.8 | 12.2 | 8.9 | 11.3 | 11.5 |
-| `textSoft` | 11.5 | 10.7 | – | 6.9 | 8.7 | – |
-| `muted` | 7.1 | 6.6 | 5.8 | **4.3 ✗** → `textSoft` | 5.4 | 5.5 |
-| `accent` | 7.2 | 6.7 | 6.0 | **4.4 ✗** → `text` | 5.5 | 5.6 (6.1 over `window`) |
-| `accentHover` | 9.2 | – | – | – | – | – |
-| `positive` | 8.4 | 7.8 | – | – | – | – |
-| `negative` | 5.6 | 5.2 | 4.6 | – | – | – |
-| `warning` | 11.9 | 11.1 | 9.8 | 7.2 | 9.1 | 9.2 (measured) |
-| `faint` (disabled) | 3.8 | 3.5 | – | – | – | – |
-| `accentOn` on `accent` | 7.7 (hover on `accentHover` 9.8, press 7.9) | | | | | |
-| `focusRing` | 7.2 | 6.7 | 6.0 | 4.4 | 5.5 | – |
+| Foreground | on `window` | on `pane` | on `raised` | on `selection` | on `selectionInactive` | on `avatar` | on `hover` over `window` | on `hover` over `pane` | on `hover` over `raised` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `text` | 9.7 | 12.6 | 8.9 | 7.1 | 7.1 | 8.4 | 8.1 | 10.6 | 7.4 |
+| `textSoft` | 8.3 | 10.8 | 7.6 | 6.0 | 6.1 | 7.2 | 6.9 | 9.1 | 6.3 |
+| `muted` | 6.2 | 8.0 | 5.7 | **4.49 ✗** → `textSoft` | 4.6 | 5.3 | 5.1 | 6.8 | 4.7 |
+| `accent` | 5.4 | 7.1 | 5.0 | **4.0 ✗** → `text` | **4.0 ✗** → `text` | 4.7 | 4.5 | 6.0 | **4.1 ✗** → `accentHover` |
+| `accentHover` | 6.8 | 8.8 | 6.2 | – | – | – | 5.6 | 7.4 | 5.2 |
+| `positive` | 7.1 | 9.2 | 6.5 | 5.1 | 5.2 | – | – | – | – |
+| `negative` | 4.9 | 6.4 | 4.5 | **3.6 ✗** → `text` | **3.6 ✗** → `text` | – | – | 5.4 | **3.7 ✗** → `negativeHover` |
+| `negativeHover` | – | – | – | – | – | – | – | – | 5.0 |
+| `warning` | 9.6 | 12.5 | 8.8 | 7.0 | 7.1 | 8.3 | 8.0 | 10.5 | 7.3 |
+| `faint` (disabled) | 3.7 | 4.8 | 3.4 | – | 2.7 | – | – | – | – |
+| `focusRing` | 5.4 | 7.1 | 5.0 | 4.0 | 4.0 | 4.7 | – | – | – |
+| `accentOn` on `accentFill` | 6.3 (hover on `accentFillHover` 5.5, press on `accentFillPress` 7.5) | | | | | | | | |
 
 **Light**
 
-| Foreground | on `window` | on `pane` / `raised` | on `selection` | on `selectionInactive` | on `avatar` | on `hover` over `window` / `pane` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `text` | 11.6 | 12.5 | 9.6 | 10.7 | – | – |
-| `textSoft` | 8.1 | 8.7 | 6.7 | 7.5 | 7.7 | – |
-| `muted` | 5.2 | 5.6 | **4.3 ✗** → `textSoft` | 4.8 | 4.9 | 4.7 / 5.0 |
-| `accent` | 5.05 (measured) | 5.4 | **4.2 ✗** → `text` | – | 4.8 | 4.54 (measured) / 4.9 |
-| `accentHover` | 7.0 | – | – | – | – | – |
-| `positive` | 5.1 | 5.4 | – | – | – | – |
-| `negative` | 6.2 | 6.7 | – | – | – | – |
-| `warning` | 5.0 | 5.4 | – | 4.6 | 4.8 | 4.5 / 4.8 |
-| `faint` (disabled) | 2.9 | 3.1 | – | – | – | – |
-| `accentOn` on `accent` | 6.4 (hover on `accentHover` 8.9, press 6.9) | | | | | |
-| `focusRing` | 5.05 (measured) | 5.4 | 4.2 | – | – | – |
+| Foreground | on `window` | on `pane` | on `raised` | on `selection` | on `selectionInactive` | on `avatar` | on `hover` over `window` | on `hover` over `pane` | on `hover` over `raised` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `text` | 13.1 | 15.5 | 14.9 | 11.8 | 11.3 | 11.8 | 11.8 | 13.9 | 13.3 |
+| `textSoft` | 9.5 | 11.2 | 10.7 | 8.5 | 8.2 | 8.5 | 8.5 | 10.0 | 9.6 |
+| `muted` | 5.1 | 6.0 | 5.8 | 4.6 | **4.4 ✗** → `textSoft` | 4.6 | 4.6 | 5.4 | 5.2 |
+| `accent` | 5.2 | 6.1 | 5.9 | 4.6 | **4.45 ✗** → `text` | 4.6 | 4.6 | 5.5 | 5.2 |
+| `accentHover` | 7.3 | 8.6 | 8.3 | – | – | – | 6.5 | 7.7 | 7.4 |
+| `positive` | 4.6 | 5.4 | 5.2 | – | – | – | – | – | – |
+| `negative` | 8.7 | 10.3 | 9.8 | 7.8 | 7.5 | – | – | 9.2 | 8.8 |
+| `negativeHover` | – | – | – | – | – | – | – | – | 8.8 |
+| `warning` | 6.4 | 7.5 | 7.2 | 5.7 | 5.5 | 5.7 | 5.7 | 6.7 | 6.4 |
+| `faint` (disabled) | 2.9 | 3.5 | 3.3 | – | 2.5 | – | – | – | – |
+| `focusRing` | 5.2 | 6.1 | 5.9 | 4.6 | 4.5 | 4.6 | – | – | – |
+| `accentOn` on `accentFill` | 5.4 (hover on `accentFillHover` 4.8, press on `accentFillPress` 6.4) | | | | | | | | |
 
-**Failures found in the drawings and how they are fixed**
+**What the numbers changed**
 
-| Pair (as drawn) | Ratio | Fix |
+| Pair | Ratio | What is done |
 | --- | --- | --- |
-| `muted` on `selection` (preview, time, count on the selected row), both themes | 4.3 / 4.3 | secondary text on a selected row uses `textSoft` (6.9 / 6.7) |
-| `accent` on `selection` (the selected folder's unread count), both themes | 4.4 / 4.0 | accent text on a selected row uses `text` (8.9 / 9.6) |
-| light `positive` `#20905c` as text ("You are free then") | 3.4 on `pane`, 3.2 on `window` | light `positive` is `#146c43` (5.4 / 5.1). Dark is unchanged |
-| light `accent` `#005fbf` on a hovered folder row (unread count) | 4.4 | the accent rule's guard (§2.3) takes blue one step darker, to `#005db9` (4.54). The selection follows: `#bfd3e7` becomes `#bfd2e6`. Neither change is visible to the eye |
-| light `accent` on my-kde `selection_inactive` `#d6dce4` (avatar initials of unread mail) | 4.5 for blue, below 4.5 for some accents | light `avatar` is its own token, `#d9dfe7`, so that any accent the rule produces reads at 4.5:1 or more |
-| **state** of selected rows, folders, chips and the Mail/Calendar switch: `selection` against its ground (WCAG 1.4.11) | 1.5 dark, 1.3 light | the fill stays, and a second cue is added: a 3 px `accent` bar at the leading edge of a selected row or folder, and a 1 px `accent` outline on a selected chip or switch segment. Drawn and approved by the owner on 2026-12-15. |
-| dark `negative` on a menu row under the pointer ("Remove from my-mail", Settings → Accounts drawing) | 3.8 on `hover` over `raised` | under the pointer a destructive label turns `negativeHover` `#f47b7c` (4.6). Light `negative` passes (6.0) and stays |
-| light `warning` `#8f5c0c` as text (the account warning line) on a hovered row | 4.3 on `hover` over `pane` | light `warning` is `#84550b` (4.8 there, 5.4 on `pane`). It is still `warning`, only darker |
-| the primary button under the pointer is drawn with an `accentHover` fill, not the old `accentOn` overlay (sign-in and Settings drawings) | 9.8 dark / 8.9 light | none needed. This replaces the measured overlay values (5.71 / 5.23 light) of the M0 review, and `theme_contrast` measures the new rule |
+| my-kde's dark `muted` `#a6a6a6` as a key in a menu under the pointer | 4.0 | dark `muted` is `#b4b4b4` (4.7 there, 6.2 on `window`) |
+| white on macOS's own blue | 3.2 dark, 3.5 light | words stand on `accentFill` (6.3 / 5.4); the bright one is the dark `controlOn` and carries only marks, which need 3:1 |
+| dark `accent` on `accentFill`: ring, dot and links on a chosen row | 2.7 (light 1.1) | everything on it is `accentOn` (6.3 / 5.4), the focus ring inside the row too |
+| light `warning` on `accentFill`: the flag of a chosen row | 1.4 (dark 4.7) | it is `accentOn` there in both themes; its shape says what it is |
+| **state** of what is selected against its ground (WCAG 1.4.11): `accentFill` on `pane`; `selection` on `window` | 2.6 dark, 5.4 light; 1.4 dark, 1.1 light | the fill stays, and a second cue comes with it: the 3 px `accent` bar at the leading edge of a row or folder, the 1 px `accent` outline of a chip or segment |
+| dark `negative` on a menu row under the pointer ("Remove from my-mail") | 3.7 | it turns `negativeHover` (5.0 there). Light `negative` passes (8.8) and stays |
+| `muted` and `accent` on `selection` and `selectionInactive` | 4.0 to 4.6 | `textSoft` and `text`, in both themes and also where one of them would just pass: one rule |
+
+**The window buttons** (icons, 3:1), `text` on their circle over `window`: at rest 7.6 dark, 11.1 light; under the pointer 6.3 and 9.7; pressed 5.7 and
+8.9; `muted` while another window is in front 4.9 and 4.3.
 
 `faint` stays below 4.5:1 on purpose and is only allowed for disabled things and decorative marks,
-which WCAG exempts. `warning` never sits on `selection`: on a selected row only the flag icon uses
-it, and it measures 4.1:1 there in light (3:1 is enough for an icon).
-`border` (1.4:1 dark) is decorative. Every bordered control is identified by its label, icon or
+which WCAG exempts.
+`border` (1.4:1 on `window` in dark) is decorative. Every bordered control is identified by its label, icon or
 placeholder, and its focus ring is ≥ 3:1. When the portal asks for higher contrast (§2.10), borders
 become `borderStrong` and `muted` becomes `textSoft`.
 
 ### 2.3 Accent colours
 
-The accent is a setting: **System** (the portal's `accent-color`), or one of Ubuntu's ten accents.
-Blue is the default.
+The accent is a setting: **System** (the portal's `accent-color`), or one of macOS's eight accents, which my-kde has since 2.9
+(approved on 2026-12-23, board Header2Colours). Each has a base for dark and one for light. Blue is the default.
 
-| Name | Base | Name | Base |
-| --- | --- | --- | --- |
-| Orange | `#e95420` | Purple | `#7764d8` |
-| **Blue** (default) | `#0073e5` | Red | `#da3450` |
-| Magenta | `#b34cb3` | Sage | `#657b69` |
-| Olive | `#4b8501` | Warty Brown | `#b39169` |
-| Prussian Green | `#308280` | Yellow | `#c88800` |
+**How a base colour becomes tokens.** This is my-kde 2.9's rule plus one guard. It is written in Rust, because it is logic, and exposed to `Theme`.
+`mix(a, b, t)` blends each 8-bit sRGB channel, `a + (b − a)·t`, and rounds half to even. **Deepen** makes a colour darker in OKLCH: its lightness goes
+down in steps of 0.002, its hue stays, and it keeps as much of its chroma as sRGB holds (less by steps of 0.002 until the colour exists).
 
-**How a base colour becomes tokens.** This is my-kde's `derive` (Yaru's optimize-contrast) plus one
-guard. It is written in Rust, because it is logic, and exposed to `Theme`.
-`mix(a, b, t)` blends each 8-bit sRGB channel, `a + (b − a)·t`, and rounds half to even.
+1. **accent** = `mix(base, white, t)` in dark, `mix(base, black, t)` in light, for the smallest `t` in 0.00, 0.01 … 1.00 with contrast ≥ 4.8 against
+   both `window` and `pane`,
+2. and with the **guard (my-mail's addition)**: ≥ 4.5 on `raised`, on `avatar`, and on `text` at 18/255 over `window` and over `pane` (the dark `hover`; light
+   uses the same, though its own is a little weaker), measured before it is rounded to 8 bits. Without this a folder's unread count fails when the pointer is over it.
+3. **accentHover** = `mix(accent, white, 0.25)` in dark, `mix(accent, black, 0.22)` in light.
+4. **accentFill** = `base`, deepened until white on it reads at 6.27 in dark, 5.37 in light. Those are the contrasts of macOS's own selection.
+   **accentFillHover** = `mix(accentFill, white, 0.07)`, **accentFillPress** = `mix(accentFill, black, 0.11)`.
+5. **controlOn** = `base`, deepened until white on it reads at 3.0, in dark (at least 3.5 against `window`: a desktop's colour that is darker gets white first, in the steps of 1). In light it is `accentFill`: the brighter one would
+   be 2.5 against `window`, and a control has to be seen there too.
+6. **selection** = `mix(pane, accent, 0.30)` in dark, `mix(pane, accent, 0.18)` in light; in dark then deepened until `text` on it reads at 7.0.
+7. **accentOn** = `#ffffff`.
 
-1. **strong** = `mix(base, white, t)` in dark, `mix(base, black, t)` in light, for the smallest
-   `t` in 0.00, 0.01 … 1.00 with contrast ≥ 4.8 against both `window` and `pane`
-   (my-kde `derive.target`).
-2. **Guard (my-mail's addition):** keep raising `t` until `accent` (step 3) also reads at ≥ 4.5:1
-   on `raised`, on `avatar`, and on `hover` over `window` and over `pane`. Without this a folder's
-   unread count fails when the pointer is over it (§2.2).
-3. **accent** = `mix(strong, white, 0.25)` in dark (my-kde `accent_soft`, what the dark drawing uses)
-   and `strong` in light.
-4. **selection** = `mix(pane, strong, 0.30)` in dark, `mix(pane, strong, 0.18)` in light
-   (my-kde `derive.selection`).
-5. **accentHover** = `mix(accent, white, 0.25)` in dark, `mix(accent, black, 0.22)` in light.
-6. **accentOn** = `#0d0f12` in dark, `#ffffff` in light. Step 1 already guarantees ≥ 5.5:1 and
-   ≥ 6.1:1 for every possible accent.
+**The eight, by this rule.** "Lowest" is the lowest contrast of `accent` as text on every ground it may stand on, then that of white on a primary button
+in any state. A test in `crates/core/src/accent.rs` keeps the tables true.
 
-**The ten, by this rule.** `accent` · `accentHover` · `selection`. The lowest contrast is that of `accent` as text on every
-ground it may stand on, then that of `accentOn` on it. A test in `crates/core/src/accent.rs` keeps the table true.
+**Dark**
 
-| Name | Dark | Lowest | Light | Lowest |
-| --- | --- | --- | --- | --- |
-| Orange | `#ef845e` · `#f3a386` · `#583026` | 5.3, 7.4 | `#a53c17` · `#812f12` · `#ddccc9` | 4.6, 6.4 |
-| Blue | `#62a9ef` · `#89bef3` · `#203f5f` | 5.5, 7.7 | `#005db9` · `#004990` · `#bfd2e6` | 4.5, 6.4 |
-| Purple | `#aa9ee6` · `#bfb6ec` · `#3c3a5c` | 5.7, 8.0 | `#6051af` · `#4b3f88` · `#d0d0e4` | 4.5, 6.4 |
-| Red | `#e98798` · `#eea5b2` · `#56323c` | 5.5, 7.7 | `#b12a41` · `#8a2133` · `#dfc9d0` | 4.5, 6.4 |
-| Magenta | `#d08fd0` · `#dcabdc` · `#4c3553` | 5.6, 7.8 | `#8f3d8f` · `#703070` · `#d9ccdf` | 4.6, 6.5 |
-| Sage | `#9daba0` · `#b6c0b8` · `#374040` | 5.7, 8.0 | `#516254` · `#3f4c42` · `#ced3d4` | 4.6, 6.5 |
-| Olive | `#8eb25f` · `#aac587` · `#314326` | 5.7, 7.9 | `#3c6a01` · `#2f5301` · `#cad5c5` | 4.6, 6.5 |
-| Warty Brown | `#c6ac8e` · `#d4c1aa` · `#484039` | 6.3, 8.9 | `#715b42` · `#584733` · `#d3d2d1` | 4.5, 6.4 |
-| Prussian Green | `#7bb0ae` · `#9cc4c2` · `#2a4245` | 5.6, 7.9 | `#266866` · `#1e5150` · `#c6d4d7` | 4.6, 6.5 |
-| Yellow | `#d6a640` · `#e0bc70` · `#4e3e19` | 6.1, 8.6 | `#805700` · `#644400` · `#d6d1c5` | 4.5, 6.4 |
+| Name | Base | `accent` | `accentHover` | `accentFill` | `controlOn` | `selection` | Lowest |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Blue** (default) | `#0091ff` | `#47b0ff` | `#75c4ff` | `#0161ae` | `#0091ff` | `#2a4a62` | 4.5, 5.5 |
+| Purple | `#db34f2` | `#e981f7` | `#eea0f9` | `#a600ba` | `#db34f2` | `#5b3c5f` | 4.6, 5.8 |
+| Pink | `#ff375f` | `#ff839c` | `#ffa2b5` | `#c1013d` | `#ff375f` | `#623c44` | 4.6, 5.9 |
+| Red | `#ff4245` | `#ff8486` | `#ffa3a4` | `#c3021e` | `#ff4245` | `#623d3d` | 4.5, 5.9 |
+| Orange | `#ff9230` | `#ff9230` | `#ffad64` | `#934d02` | `#e17906` | `#614022` | 4.8, 5.5 |
+| Yellow | `#ffd600` | `#ffd600` | `#ffe040` | `#715e01` | `#af9308` | `#534703` | 7.6, 5.4 |
+| Green | `#30d158` | `#30d158` | `#64dc82` | `#016f26` | `#04ac3f` | `#1f512c` | 5.3, 5.5 |
+| Graphite | `#8e8e93` | `#a9a9ad` | `#bebec2` | `#5f5f64` | `#8e8e93` | `#474748` | 4.6, 5.4 |
 
-For blue this gives: dark strong `#2e8cea` (t = 0.18), accent `#62a9ef`, selection `#203f5f`, which
-are exactly the drawn values. Light strong = accent `#005db9` (t = 0.19; the 4.8 target alone stops
-at 0.17 with `#005fbe`, the guard needs 0.19), selection `#bfd2e6`. The drawing has `#005fbf` /
-`#bfd3e7`. The difference is at most 6/255 in one channel and cannot be seen.
-`selectionInactive`, `avatar` and every other neutral are fixed per theme and do not follow the
-accent.
+**Light**
+
+| Name | Base | `accent` | `accentHover` | `accentFill` | `controlOn` | `selection` | Lowest |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Blue** (default) | `#0088ff` | `#0062b8` | `#004c90` | `#036ac9` | `#036ac9` | `#d1e3f2` | 4.6, 4.8 |
+| Purple | `#cb30e0` | `#a226b3` | `#7e1e8c` | `#b605cb` | `#b605cb` | `#eed8f1` | 4.6, 5.1 |
+| Pink | `#ff2d55` | `#bd213f` | `#931a31` | `#d4023e` | `#d4023e` | `#f3d7dc` | 4.6, 5.1 |
+| Red | `#ff383c` | `#ba292c` | `#912022` | `#d60520` | `#d60520` | `#f3d8d9` | 4.6, 5.1 |
+| Orange | `#ff8d28` | `#915017` | `#713e12` | `#a45504` | `#a45504` | `#ebe0d5` | 4.7, 4.7 |
+| Yellow | `#ffcc00` | `#755e00` | `#5b4900` | `#836703` | `#836703` | `#e6e2d1` | 4.7, 4.6 |
+| Green | `#34c759` | `#1d6f32` | `#175727` | `#027b2d` | `#027b2d` | `#d6e5da` | 4.7, 4.8 |
+| Graphite | `#8e8e93` | `#626265` | `#4c4c4f` | `#6a6a6f` | `#6a6a6f` | `#e3e3e3` | 4.6, 4.6 |
+
+**Accents of before.** Ubuntu's ten were offered until 2026-12-23. Orange, Blue, Purple, Red and Yellow keep their names and take the new colours; whoever
+had one that is gone gets the nearest: Magenta → Purple, Olive → Green, Prussian Green → Green, Sage → Graphite, Warty Brown → Orange. Nothing is asked or
+announced; Settings → Appearance shows the new one as chosen. **System** takes whatever colour the desktop gives, through the same rule.
+
+`selectionInactive`, `avatar` and every other neutral are fixed per theme and do not follow the accent.
 
 ### 2.4 Type
 
@@ -275,9 +297,9 @@ A 2 px base. The tokens are named by their size (`space2` … `space48`) so they
 | --- | --- | --- |
 | `space2` | 2 | gap between icon buttons (a row's text lines are 1 px apart: `rowLineGap`, §2.7) |
 | `space4` | 4 | sidebar bottom bar gap, chip close inset |
-| `space6` | 6 | chip gap, row horizontal inset (`margin 0 6`), header right padding |
-| `space8` | 8 | header gap, sidebar side padding, button groups |
-| `space10` | 10 | **gutter**: folder row padding, row avatar gap, chip padding (my-kde `space.gutter`) |
+| `space6` | 6 | chip gap, row horizontal inset (`margin 0 6`) |
+| `space8` | 8 | header gap and left padding, sidebar side padding, button groups |
+| `space10` | 10 | **gutter**: folder row padding, row avatar gap, chip padding (my-kde `space.gutter`), header right padding |
 | `space12` | 12 | row padding, pane top padding, status bar padding, toolbar padding |
 | `space14` | 14 | reading pane block gap, invitation card padding (vertical) |
 | `space16` | 16 | invitation card padding (horizontal), writing field left inset |
@@ -297,11 +319,12 @@ A 2 px base. The tokens are named by their size (`space2` … `space48`) so they
 | --- | --- | --- |
 | `radiusSmall` | 4 | `kbd` hints, items inside a control, check boxes |
 | `radiusControl` | 6 | buttons, icon buttons, fields, folder and message rows, bars, attachment cards, date tile |
-| `radiusCard` | 8 | the window, cards (next meeting, invitation, consent message), menus, popups, toasts, palette |
+| `radiusCard` | 8 | the window, cards (next meeting, invitation, consent message) |
+| `radiusFloating` | 10 | menus, popups, toasts, the palette (my-kde's popup) |
 | `radiusLarge` | 12 | sign-in cards, dialogs |
 | `radiusPill` | 13 | chips and recipient chips (both `controlSm`, 26 tall: half the height) |
 | `radiusBadge` | 8 | conversation count badge (as drawn) |
-| `radiusRemove` | 10 | recipient-chip remove button (`controlXs` / 2) |
+| `radiusRemove` | 8 | the circle round a chip's × (`controlXs` / 2) |
 | `radiusProgress` | 2 | upload and download progress bars (3 px tall, as drawn) |
 | `radiusTile` | 14 | the 56 px app mark (25 % of its size) |
 | round | 50 % | avatars, the unread dot, the status dot, switches (a property of the shape, not a token) |
@@ -313,7 +336,7 @@ new pill height gets its own token here, rather than computing it in QML.
 
 | Token | px | |
 | --- | --- | --- |
-| `controlXs` | 20 | recipient-chip remove button (its pointer target is 24) |
+| `controlXs` | 16 | the circle (`titleButton`) round the × of a recipient, category or search chip; its pointer target is 24 |
 | `controlSm` | 26 | chips, recipient chips, "Show quoted text" |
 | `controlMd` | 30 | search field, folder rows (comfortable) |
 | `control` | 32 | buttons, icon buttons, toolbar buttons, Mail/Calendar |
@@ -349,7 +372,7 @@ new pill height gets its own token here, rather than computing it in QML.
 | `menuPadding` / `menuRowHeight` / `menuSeparatorMargin` | 6 / 32 / 4 | menus |
 | `unreadDot` / `statusDot` | 7 / 6 | |
 | `rowLineGap` | 1 | between the text lines of a message row (comfortable) |
-| `focusRingWidth` | 2 | drawn 1 px outside the control (inside for list rows) |
+| `focusRingWidth` | 2 | drawn 1 px outside the control (inside for list rows; on a selected one 2 px in from its edge, or white would run into the white pane) |
 | `selectionBar` | 3 | leading accent bar on a selected row or folder |
 
 **Panes and windows**
@@ -378,7 +401,7 @@ new pill height gets its own token here, rather than computing it in QML.
 | `resizeBand` | 6 | window resize band inside the frame (§3.1) |
 | `resizeCorner` | 16 | diagonal resize zone, along each edge from a corner |
 
-Pane widths are remembered. Below `folderPaneAutoHide` the folder toggle shows the folder pane over
+Pane widths are remembered. Below `folderPaneAutoHide` (740 while the reading pane is hidden, §3.1) the folder toggle shows the folder pane over
 the list, and it closes after a choice or `Esc`. Below 740 there is one pane at a time (§3.44).
 
 **Density** (a setting, both from `Theme`; both drawn, compact approved on 2026-12-22)
@@ -431,8 +454,8 @@ keyboard at once, with or without it.
 
 ### 2.9 Elevation
 
-Surfaces in the window are told apart by tone (`window` < `pane` < `raised` in dark; `window` <
-`pane` = `raised` in light) and by 1 px borders. They have no shadows. Only things that float above
+Surfaces in the window are told apart by tone (from dark to light `pane`, `window`, `raised` in dark; `window`, `raised`,
+`pane` in light) and by 1 px borders. They have no shadows. Only things that float above
 the window cast a shadow, because the shadow says "this is on top and will go away", which is
 information, not decoration. That covers menus, popups, tooltips, toasts, the palette and dialogs
 (as drawn and approved on 2026-12-15).
@@ -454,7 +477,7 @@ reads far heavier. "Blur" is the CSS blur radius. Qt Quick's `MultiEffect` takes
 
 - **Appearance:** System (default, the portal's `color-scheme`, which Qt reads as
   `Qt.styleHints.colorScheme`), Light or Dark.
-- **Accent:** System or one of the ten (§2.3). With System, the portal's `accent-color` goes through
+- **Accent:** System or one of the eight (§2.3). With System, the portal's `accent-color` goes through
   the same rule.
 - **Higher contrast:** when the portal's `contrast` preference asks for it, `border` uses
   `borderStrong` and `muted` uses `textSoft`.
@@ -469,15 +492,15 @@ Our own SVG set in `app/resources/icons`, tinted from `Theme` (never multi-colou
 text-colour swatch). Drawn on a **16 px grid**, **1.4 px stroke**, **round caps and round joins**, no
 fills except small dots. 12 px glyphs (window buttons, chevrons) use the same stroke at their size.
 File icons are 18 px with a 1.3 px stroke. Idle icons are `muted`. Under the pointer they turn
-`text`. On `accent` they are `accentOn`. The flag is `warning`, high importance is `negative`.
+`text`. On `accentFill` they are `accentOn`. The flag is `warning`, high importance is `negative`.
 
 **The app icon** (chosen by the owner, 2026-12-23) is a letter coming out of its envelope, flat, on a tile with a radius
-of 25 %. `packaging/flatpak/io.github.dogusp.my-mail.svg` is the one file with colours in it: the light theme's blue.
+of 25 %. `packaging/flatpak/io.github.dogusp.my-mail.svg` is the one file with colours in it: the blue `#005db9` it was chosen with, which stayed when the accents changed.
 Desktops find it by the application id; the running windows carry the same file as well, for a desktop that asks the
 window (X11) or where my-mail is not installed. Windows needs it in 16, 24, 32, 48 and 256 px at least; macOS gets the same drawing as square
 layers and cuts the corners itself, with a dark variant on `#12304f` (§3.46). Inside the app the same drawing is the **app mark** (`AppMark`), coloured
-by the theme: the tile and the letter's lines `accent`, the letter `accentOn`, the envelope `appMarkEnvelope`, halfway
-between the two in sRGB. That keeps it apart from both with every accent (lowest contrast 2.8 and 2.7 in dark, 2.0 and 2.2
+by the theme: the tile and the letter's lines `accentFill`, the letter `accentOn`, the envelope `appMarkEnvelope`, halfway
+between the two in sRGB. That keeps it apart from both with every accent (lowest contrast 2.3 and 2.2 in dark, 2.1 and 2.1
 in light); it is a decoration, always beside the product's name, and screen readers pass over it.
 
 The three pictures of the empty states (`empty-inbox`, `empty-folder`, `empty-filter`) are 16 px
@@ -492,14 +515,24 @@ undo, error, offline, high importance, conversation, picture, open in a window, 
 category (tag), folder, cloud, away, block. New with the screens of 2026-12-23, on the same grid and stroke: `reminder` (a bell), `star`
 (outlined; filled in `warning` when on), `phone`, `key`, `eye` ("Show the password").
 
+New with the header (board Header1Buttons), each on the 16 px grid with the 1.4 stroke, given as it is drawn:
+
+| Icon | For | Drawing |
+| --- | --- | --- |
+| `panes` | the reading pane's button | a rectangle 12 × 10 at 2, 3 with corners of 1.5, and a line down its middle: `M8 3v10` |
+| `lines` | the main menu | three lines, 11 wide: `M2.5 4.5h11 M2.5 8h11 M2.5 11.5h11` |
+| `command` | Command palette… | a rectangle 13 × 10 at 1.5, 3 with corners of 1.5, and in it a prompt: `M4.5 6.2L6.5 8l-2 1.8 M8.5 10h3` |
+| `keyboard` | Keyboard shortcuts | a rectangle 13 × 8.5 at 1.5, 4 with corners of 1.5; four dots at height 6.8 (4, 6.7, 9.3, 12) and the long key `M5 9.8h6` |
+| `new-version` | Check for a new version… | a circle of radius 5.8 round 8, 8, and an arrow up: `M8 11V5.5 M5.7 7.6L8 5.3l2.3 2.3` |
+
 ### 2.12 Other fixed values
 
 These values appear in §3 but belong in `Theme` too, so the 1:1 test covers them.
 
 | Token | Value | |
 | --- | --- | --- |
-| `hoverOpacity` | 0.07 dark / 0.06 light | the `hover` overlay's alpha (of `text`). Primary buttons use an `accentHover` fill instead (§2.1) |
-| `pressOpacity` | 0.11 dark / 0.10 light | the `press` overlay's alpha (of `text`, or of `accentOn` over a pressed primary button) |
+| `hoverOpacity` | 0.07 dark / 0.06 light | the `hover` overlay's alpha (of `text`). Primary buttons have fills of their own instead (§2.1) |
+| `pressOpacity` | 0.11 dark / 0.10 light | the `press` overlay's alpha (of `text`) |
 | `scrimTintOpacity` | 0.45 | `scrimTint`'s alpha of `window` |
 | `headerTitleWidth` | 190 | the "my-mail" zone in the header |
 | `searchWidth` / `searchMinWidth` | 460 / 240 | header search field |
@@ -549,43 +582,62 @@ These values appear in §3 but belong in `Theme` too, so the 1:1 test covers the
 | `outboxRowHeight` / `outboxPadding` | 78 / 28 | a message in the Outbox, and the sides of the one shown (M5) |
 | `signatureEditorLeast` | 240 | with less room beside the list, the editor is below it, and the choices of an account are below its name (2026-12-23) |
 | `signatureListWidth` / `signatureBoxHeight` / `signatureChoiceWidth` / `signatureChoiceHeight` | 176 / 178 / 176 / 42 | Settings → Writing (M5) |
-| `inkBrown` / `inkGrey` / `inkRed` / `inkOrange` / `inkYellow` / `inkGreen` / `inkTeal` / `inkBlue` / `inkPurple` / `inkMagenta` | `#96632f` / `#7d8592` / `#c7162b` / `#c4441a` / `#a87400` / `#2c7a3f` / `#308280` / `#1d6fd0` / `#7764d8` / `#b34cb3` | the ten colours of text in a mail; the same in both themes, because they are part of the message (M5) |
+| `inkBrown` / `inkGrey` / `inkRed` / `inkOrange` / `inkYellow` / `inkGreen` / `inkTeal` / `inkBlue` / `inkPurple` / `inkMagenta` | `#96632f` / `#7d8592` / `#c7162b` / `#c4441a` / `#a87400` / `#2c7a3f` / `#308280` / `#1d6fd0` / `#7764d8` / `#b34cb3` | the ten colours of text in a mail as they are sent; the same in both themes, because they are part of the message (M5). While writing they are shown as in the next table |
 | `bodyZoomMin` / `bodyZoomMax` | 0.5 / 2.0 | `Ctrl` `+`/`−` |
+
+**The ten colours of text while writing.** On the greys of 2026-12-23 some were hard to read (red 2.2:1 in dark), so the editor shows each in a shade that
+reads: `mix(colour, white, t)` in dark, `mix(colour, black, t)` in light, with the smallest `t` in 0.00, 0.01 … that gives 4.5:1 on `window`. What is
+saved, copied and sent is always the colour of the table above; each shown colour stands for exactly one of them. The menu's circles have the shown
+shade. *Not drawn.*
+
+| Token | Dark | Light |
+| --- | --- | --- |
+| `inkBrownShown` | `#b7936f` | `#92602e` |
+| `inkGreyShown` | `#939aa5` | `#646a75` |
+| `inkRedShown` | `#e07d88` | `#c7162b` |
+| `inkOrangeShown` | `#d88468` | `#bc4119` |
+| `inkYellowShown` | `#bc943b` | `#8d6100` |
+| `inkGreenShown` | `#72a67e` | `#2c793e` |
+| `inkTealShown` | `#68a4a2` | `#2b7573` |
+| `inkBlueShown` | `#659ddf` | `#1c69c6` |
+| `inkPurpleShown` | `#9c8ee3` | `#6c5bc5` |
+| `inkMagentaShown` | `#c980c9` | `#a345a3` |
 
 ### 2.13 Actions, pickers and the palette (M4)
 
 The 25 colours of Outlook's categories, in a shade for each theme. For a category or a label they are only ever a dot beside its
 name, never text and never the only sign. They are the calendars' colours too, with a shape beside them (§2.16, §3.27). The ratios are the lowest against `window`, `pane` and
-`raised`, dark / light: every dot has at least 3:1 there (WCAG 1.4.11). On `selection` and under the pointer
-some have less (down to 2.2:1); the name beside the dot says the same.
+`raised`, dark / light: every dot has at least 3:1 there (WCAG 1.4.11). For the greys of 2026-12-23 thirteen dark ones went lighter:
+`mix(colour, white, t)` with the smallest `t` in 0.00, 0.01 … that gives 3:1 on all three. On `selection` and under the pointer
+some have less (down to 2.4:1); the name beside the dot says the same. On `accentFill` a dot has a 1 px ring in `accentOn`.
 
 | Token | Dark | Light | Used for |
 | --- | --- | --- | --- |
-| `categoryRed` | `#e97276` | `#e0393e` | Red: 5.0:1 / 3.4:1 |
-| `categoryOrange` | `#ef7b1c` | `#c66617` | Orange: 5.3:1 / 3.1:1 |
-| `categoryBrown` | `#be8c5c` | `#a67648` | Brown: 5.0:1 / 3.1:1 |
-| `categoryYellow` | `#e8c400` | `#947d00` | Yellow: 8.7:1 / 3.2:1 |
-| `categoryGreen` | `#45ab4b` | `#36903b` | Green: 5.1:1 / 3.2:1 |
-| `categoryTeal` | `#1ca89d` | `#168e85` | Teal: 5.0:1 / 3.1:1 |
-| `categoryOlive` | `#909e37` | `#798629` | Olive: 5.0:1 / 3.1:1 |
-| `categoryBlue` | `#5999e6` | `#2f7fe0` | Blue: 5.0:1 / 3.2:1 |
-| `categoryPurple` | `#a886e1` | `#8a5bd6` | Purple: 5.1:1 / 3.6:1 |
-| `categoryCranberry` | `#df74a6` | `#d23b82` | Cranberry: 5.1:1 / 3.5:1 |
-| `categorySteel` | `#8598b1` | `#708198` | Steel: 5.0:1 / 3.1:1 |
-| `categoryGrey` | `#969696` | `#808080` | Grey: 5.0:1 / 3.1:1 |
-| `categoryBlack` | `#727272` | `#4e4e4e` | Black: 3.1:1 / 6.5:1 |
-| `categoryDarkRed` | `#d3363a` | `#922528` | Dark red: 3.1:1 / 6.5:1 |
-| `categoryDarkOrange` | `#b15b15` | `#773d0e` | Dark orange: 3.1:1 / 6.7:1 |
-| `categoryDarkBrown` | `#946940` | `#66482c` | Dark brown: 3.1:1 / 6.5:1 |
-| `categoryDarkYellow` | `#877200` | `#5a4c00` | Dark yellow: 3.1:1 / 6.7:1 |
-| `categoryDarkGreen` | `#318336` | `#215925` | Dark green: 3.1:1 / 6.5:1 |
-| `categoryDarkTeal` | `#147f77` | `#0e5751` | Dark teal: 3.1:1 / 6.6:1 |
-| `categoryDarkOlive` | `#6c7825` | `#4a5219` | Dark olive: 3.1:1 / 6.6:1 |
-| `categoryDarkBlue` | `#2a72ca` | `#1d4d89` | Dark blue: 3.1:1 / 6.7:1 |
-| `categoryDarkPurple` | `#8759d2` | `#5c3d8f` | Dark purple: 3.1:1 / 6.5:1 |
-| `categoryDarkCranberry` | `#ca397d` | `#8b2756` | Dark cranberry: 3.1:1 / 6.5:1 |
-| `categoryDarkSteel` | `#637387` | `#454f5d` | Dark steel: 3.1:1 / 6.5:1 |
-| `categoryDarkGrey` | `#727272` | `#4d4d4d` | Dark grey: 3.1:1 / 6.6:1 |
+| `categoryRed` | `#e97276` | `#e0393e` | Red: 4.0:1 / 3.7:1 |
+| `categoryOrange` | `#ef7b1c` | `#c66617` | Orange: 4.2:1 / 3.3:1 |
+| `categoryBrown` | `#be8c5c` | `#a67648` | Brown: 4.0:1 / 3.3:1 |
+| `categoryYellow` | `#e8c400` | `#947d00` | Yellow: 6.9:1 / 3.4:1 |
+| `categoryGreen` | `#45ab4b` | `#36903b` | Green: 4.0:1 / 3.4:1 |
+| `categoryTeal` | `#1ca89d` | `#168e85` | Teal: 4.0:1 / 3.4:1 |
+| `categoryOlive` | `#909e37` | `#798629` | Olive: 4.0:1 / 3.4:1 |
+| `categoryBlue` | `#5999e6` | `#2f7fe0` | Blue: 4.0:1 / 3.4:1 |
+| `categoryPurple` | `#a886e1` | `#8a5bd6` | Purple: 4.0:1 / 3.9:1 |
+| `categoryCranberry` | `#df74a6` | `#d23b82` | Cranberry: 4.0:1 / 3.8:1 |
+| `categorySteel` | `#8598b1` | `#708198` | Steel: 4.0:1 / 3.4:1 |
+| `categoryGrey` | `#969696` | `#808080` | Grey: 4.0:1 / 3.3:1 |
+| `categoryBlack` | `#828282` | `#4e4e4e` | Black: 3.1:1 / 7.0:1 |
+| `categoryDarkRed` | `#da5458` | `#922528` | Dark red: 3.0:1 / 7.1:1 |
+| `categoryDarkOrange` | `#ba6f31` | `#773d0e` | Dark orange: 3.0:1 / 7.2:1 |
+| `categoryDarkBrown` | `#a07a55` | `#66482c` | Dark brown: 3.0:1 / 7.0:1 |
+| `categoryDarkYellow` | `#94821c` | `#5a4c00` | Dark yellow: 3.1:1 / 7.2:1 |
+| `categoryDarkGreen` | `#48914c` | `#215925` | Dark green: 3.0:1 / 7.1:1 |
+| `categoryDarkTeal` | `#339089` | `#0e5751` | Dark teal: 3.1:1 / 7.1:1 |
+| `categoryDarkOlive` | `#7c873d` | `#4a5219` | Dark olive: 3.0:1 / 7.1:1 |
+| `categoryDarkBlue` | `#4483d0` | `#1d4d89` | Dark blue: 3.0:1 / 7.2:1 |
+| `categoryDarkPurple` | `#956dd7` | `#5c3d8f` | Dark purple: 3.0:1 / 7.1:1 |
+| `categoryDarkCranberry` | `#d1558f` | `#8b2756` | Dark cranberry: 3.0:1 / 7.0:1 |
+| `categoryDarkSteel` | `#768495` | `#454f5d` | Dark steel: 3.1:1 / 7.0:1 |
+| `categoryDarkGrey` | `#828282` | `#4d4d4d` | Dark grey: 3.1:1 / 7.2:1 |
 
 | Token | px | |
 | --- | --- | --- |
@@ -616,7 +668,7 @@ some have less (down to 2.2:1); the name beside the dot says the same.
 | `categoryDotRow` | 8 | in a row of the list |
 | `categoryDotButton` | 14 | in the management dialog |
 | `categoryDotGap` | 5 | dot to name in a row of the list |
-| `iconRemove` | 9 | the × of a category chip |
+| `iconRemove` | 8 | the × of a chip |
 | `rowAction` | 28 | a quick action |
 | `weekdayHeight` | 24 |  |
 | `timeFieldWidth` | 62 |  |
@@ -652,9 +704,9 @@ some have less (down to 2.2:1); the name beside the dot says the same.
 | `themeCardWidth` / `themeCardHeight` | 132 / 54 | the picture of a theme |
 | `previewBarShort` / `previewBarMiddle` / `previewBarLast` / `previewBarLong` | 26 / 36 / 30 / 44 | the bars in it, as widths |
 | `previewBarTop` / `previewBar` / `previewBarSecond` / `previewBarThird` | 6 / 5 / 25 / 36 | the first bar from the top, its height, and where the others start |
-| `previewDarkWindow` / `previewDarkAccent` / `previewDarkText` / `previewDarkLine` | `#14171c` / `#62a9ef` / `#9aa3b2` / `#4a5361` | the dark theme in its picture, whichever theme is on |
-| `previewLightWindow` / `previewLightAccent` / `previewLightText` / `previewLightLine` | `#e1e4ea` / `#005db9` / `#565d6a` / `#a3adba` | the light theme in its picture |
-| `wheelFirst` / `wheelSecond` / `wheelThird` / `wheelFourth` | `#e95420` / `#0073e5` / `#4b8501` / `#b34cb3` | the desktop's accent, as a wheel of four |
+| `previewDarkWindow` / `previewDarkAccent` / `previewDarkText` / `previewDarkLine` | `#323232` / `#47b0ff` / `#b4b4b4` / `#656565` | the dark theme in its picture, whichever theme is on |
+| `previewLightWindow` / `previewLightAccent` / `previewLightText` / `previewLightLine` | `#ececec` / `#0062b8` / `#636363` / `#b2b2b2` | the light theme in its picture |
+| `wheelFirst` / `wheelSecond` / `wheelThird` / `wheelFourth` | `#ff9230` / `#0091ff` / `#30d158` / `#db34f2` | the desktop's accent, as a wheel of four |
 | `menuRowTall` | 44 | a choice with a line of explanation |
 | `replyLabelWidth` / `replyDateWidth` / `replyTimeWidth` | 40 / 190 / 76 | "From" and "Until", a date, a time |
 | `replyTimesWidth` / `replyTimesRows` | 130 / 7 | the list of times: its width, and the rows it shows |
@@ -670,7 +722,7 @@ some have less (down to 2.2:1); the name beside the dot says the same.
 | `messageWindowMinWidth` / `messageWindowMinHeight` | 480 / 360 | and the smallest |
 | `firstDaysWidth` | 360 | the keys of the first days |
 
-### 2.16 The whole product (approved on 2026-12-23, not in `Theme` yet)
+### 2.16 The whole product (approved on 2026-12-23, not all in `Theme` yet)
 
 These tables say **New token**: the test that compares this file with `Theme` reads only tables whose first column is called "Token". Whoever builds a part adds
 its tokens to `Theme` and moves their rows into a table of that kind, in the same change.
@@ -695,15 +747,32 @@ its tokens to `Theme` and moves their rows into a table of that kind, in the sam
 | `freeTimesWidth` / `freeTimesHour` | 340 / 40 | the panel "When everybody can" |
 | `remindersWidth` | 372 | the list after a start |
 
-**Contrast in the calendar**, computed over all 25 colours in both themes: `text` on a fill at least 7.8 dark and 8.5 light; `textSoft` 6.1 and 5.9; `muted` on an event that
-is over 5.2 and 4.7; the shape on its fill 4.1 and 3.8 (3 is needed). The ghost of a dragged event is exempt. `theme_contrast` gets all of these with the calendar.
+**Contrast in the calendar**, measured again on 2026-12-23 over all 25 colours, dark / light. The mixes above stay: with the thirteen lighter colours of
+§2.13 nothing falls short.
+
+| | On | Lowest | Needs |
+| --- | --- | --- | --- |
+| `text` | the fill of an event · the same under the pointer | 7.2 / 10.5 · 6.1 / 9.5 | 4.5 |
+| `textSoft` | the same two | 6.1 / 7.6 · 5.2 / 6.8 | 4.5 |
+| `muted` | an event that is over | 6.4 / 5.1 | 4.5 |
+| `muted` signs, the `negative` sign | the fill | 4.6 / 4.1, 3.6 / 7.0 | 3 |
+| the shape | the fill · an event that is over | 4.4 / 4.6 · 5.2 / 5.3 | 3 |
+| the bar at the left | the fill (under the pointer 2.6 / 2.7, where the shape says the same) | 3.1 / 3.0 | 3 |
+| the outline of a free or unanswered event | `pane`, `window` | 3.3 / 3.3 | 3 |
+| the `accent` ring of the chosen event | `pane` · the fill | 7.1 / 6.1 · 4.0 / 4.1 | 3 |
+
+The ghost of a dragged event is exempt. `theme_contrast` gets all of these with the calendar.
 
 **Accounts, contacts, encryption, rules** (§3.32–3.43)
 
-| New token | Value | |
+| Token | Value | |
 | --- | --- | --- |
 | `kindHeight` | 48 | a kind of account on the first card |
 | `stepMark` | 22 | the circle of a numbered step: 1 px `borderStrong`, number 12/600 |
+| `whyWidth` | 326 | "Why isn't it one click?" |
+
+| New token | Value | |
+| --- | --- | --- |
 | `contactAvatar` / `personCardAvatar` | 72 / 44 | the person's page; the small card |
 | `contactRow` / `fieldLabelWidth` | 52 / 92 | a contact in the list; "Email", "Phone" on the person |
 | `personCardWidth` | 340 | the small card |
@@ -711,12 +780,23 @@ is over 5.2 and 4.7; the shape on its fill 4.1 and 3.8 (3 is needed). The ghost 
 | `keyDialogWidth` / `keyDialogHeight` | 404 / 440 | the steps for a key; import and export have 500 for the height |
 | `ruleRow` / `ruleDialogWidth` | 60 / 580 | |
 
+**The header** (§3.1)
+
+| Token | Value | |
+| --- | --- | --- |
+| `titleCircle` / `titleCircleGap` / `titleCircleInset` | 24 / 3 / 10 | a round window button; between two; from the last to the window's right edge |
+| `headerButtonsGap` | 10 | from the main menu's button to the first circle |
+| `mainMenuWidth` | 276 | the main menu |
+
 **Systems and windows** (§3.44–3.46)
 
-| New token | Value | |
+| Token | Value | |
 | --- | --- | --- |
 | `onePaneBelow` | 740 | the width under which there is one pane at a time: `listPaneMin` + `readingPaneMin` |
 | `searchWidthNarrow` | 300 | the search field then |
+
+| New token | Value | |
+| --- | --- | --- |
 | `dialogMarginNarrow` | 12 | the gap between a dialog and the window edge then |
 | `headerHeightWindows` | 48 | the title area on Windows |
 | `captionButtonWidth` / `captionButtonHeight` | 46 / 47 | its three buttons, to the corner |
@@ -752,7 +832,7 @@ as unread (§3.1).
 
 ```
 ┌ header 44 ───────────────────────────────────────────────────────────────────────┐
-│ [≡] my-mail          [ 🔍 Search mail and people            Ctrl E ]     [–][□][×] │
+│ [◧] my-mail          [ 🔍 Search mail and people       Ctrl E ]  [◫][≡] (–)(□)(×) │
 ├ folders 240 ─────┬ list 384 (pane) ─────────┬ reading (rest) ─────────────────────┤
 │ [ ✎ New mail   ] │ Inbox  Work      [☑][≡]  │ Reply  Reply all  Forward │ ▣ 🗑 ↦ ⚑ ✉ … │
 │ Favourites       │ (Focused  Other)          ├─────────────────────────────────────┤
@@ -764,14 +844,14 @@ as unread (§3.1).
 │    …             │ …                         │ body                                 │
 │ ▸ Personal     3 │ Yesterday                 │                                      │
 │ [next meeting]   │ …                         │                                      │
-│ [✉ Mail] ▦ ☺   ⚙ │                           │                                      │
+│ [✉ Mail] ▦ ☺     │                           │                                      │
 ├ status bar 28 ───┴───────────────────────────┴──────────────────────────────────────┤
-│ ● Synced just now   Inbox · 214 messages, 7 unread         Press ? for keyboard shortcuts │
+│ ● Synced just now   Inbox · 214 messages, 7 unread                                │
 └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Surfaces: header, folder pane, reading pane and status bar are `window`. The message list is
-`pane`, with 1 px `border` on both sides. 1 px `border` lines sit under the header, above the status
+Surfaces: header, folder pane and status bar are `window`. The message list and the reading pane are
+`pane` (since 2026-12-23), with a 1 px `border` before each. 1 px `border` lines sit under the header, above the status
 bar and under the reading toolbar.
 
 **Changes to the first drawing.** Drawn and approved by the owner on 2026-12-15, so they are built
@@ -789,14 +869,94 @@ pretends to work. What is only in a menu or on a hover (the row's context menu, 
 place of the avatar, dragging) is not there until it works. The next-meeting card comes with the
 calendar.
 
-#### Header (44)
+#### Header (44, padding 0 10 0 8)
+
+The round window buttons, the reading pane's button and the main menu: drawn and approved on 2026-12-23, board Header1Buttons.
 
 | Part | Behaviour |
 | --- | --- |
-| Folder toggle (32 icon button, left) | Hides or shows the folder pane (`Ctrl+B`). Its name follows its state: "Hide the folder list" / "Show the folder list". |
-| "my-mail" (13 `muted`, 190 wide) | App name. The area is also a drag handle. |
+| Folder toggle (32 icon button `sidebar`, left) | Hides or shows the folder pane (`Ctrl+B`). Its name follows its state: "Hide the folder list" / "Show the folder list". |
+| "my-mail" (13 `muted`; with the folder toggle a zone of 236) | App name. The area is also a drag handle. |
 | Search field (460 × 30, centred, `pane` fill, `border`, radius 6) | Search icon, placeholder "Search mail and people" (`muted`; "Search the calendar" and "Search contacts" there), and a `kbd` hint "Ctrl E" that hides once there is text. It shrinks down to 240 px. `Ctrl+E` or `F3` focuses it. Results update as you type (150 ms after the last key) and replace the list (§3.1 List, "Search"). `Esc` clears it and returns to the folder and the message that was open. All of it is in §3.16. |
-| Window buttons (three 32 px icon buttons, right, gap 2; the zone is 236 wide to keep search centred) | Minimise, Maximise/Restore, Close. Hover uses the ordinary `hover` overlay. No red close on Linux: calm. Windows has its own sizes and a red Close (§3.45), a Mac its own buttons at the left (§3.46). |
+| Reading pane (32 icon button `panes`) | Hides or shows the reading pane (`Ctrl+Shift+B`). "Hide the reading pane" / "Show the reading pane". Below. |
+| Main menu (32 icon button `lines`, 2 px further) | "Main menu", `F10`. While its menu is open the button has the `press` overlay. Below. |
+| Window buttons (10 px further: three circles of 24, 3 apart, the last 10 from the right edge; with the two buttons before them a zone of 236, which keeps the search centred) | Minimise, Maximise or Restore, Close. Below. |
+
+**The window buttons on Linux** (Windows: §3.45, macOS: §3.46). A round 24 px button with its sign (12 px, `window-minimize`, `window-maximize` or
+`window-restore`, `window-close`) in the middle, 10 px from the top of the 44:
+
+| State | Circle | Sign |
+| --- | --- | --- |
+| At rest | `titleButton` | `text` |
+| Under the pointer | `titleButtonHover`; Close too, no red | `text` |
+| Pressed | `titleButtonPress` | `text` |
+| Focus from the keyboard | as at rest, with a 2 px `focusRing` inside its edge | `text` |
+| Another window in front | `titleButton` | `muted` |
+| Higher contrast (§2.10) | also a 1 px line in `borderStrong` round it | `text` |
+
+- **What can be pressed is more than the circle**: the whole height of the header, half of the gap to the neighbour on each side, and for Close
+  everything as far as the window's corner. The resize band (6 px, below) goes first, except where the window is maximised: there the corner itself
+  closes.
+- Each has a tooltip with its name and says it to a screen reader. A click leaves the keyboard focus where it was (§4.3).
+- When the window is maximised the second is "Restore" with its own sign, and the window has square corners.
+
+**The reading pane's button.** It is there in Mail only: the calendar and the contacts have no pane to hide. Below 740 it goes, as there is one pane
+anyway (§3.44).
+- **Hidden**, the list takes the pane's room, with the same rows, and the splitter between them goes. The folder pane stays as it was, and doesn't
+  hide by itself down to 740.
+- **The arrows and a click with `Ctrl` or `Shift` only choose.** Nothing is opened and nothing counts as read. With several chosen the bar over the
+  list is there as always; what can be done with them is in the menu of the row, on the keys and in the palette.
+- **A click or `Enter` opens the message** in the list's place, beside the folder pane, as in a narrow window: its toolbar begins with the arrow "Back
+  to Inbox" and the folder's name, a separator, and then the buttons as always. A double click opens it in its own window and the list stays: the
+  second press counts for the row, though the first has already opened the message. A notification, a link from the agenda and a result of the search
+  open it in the same place; from a result the arrow says "Back to the results".
+- **The arrow, `Esc` and `Alt+Left`** go back to the list, which is where it was, with the focus on the row of the message shown last. `Esc` first
+  closes what is open over it, a menu for example.
+- **Next and previous message** (`Ctrl+.`, `Ctrl+Shift+.`) go on in the open message, and the list moves along unseen. In the list they only move the
+  choice.
+- **After Archive, Delete, Move or Snooze** it goes on as set under "After archiving, deleting or moving" (§3.19); with "Open nothing", or when no
+  message is left, one is back in the list.
+- **Reply and Reply all** open above the message as in the pane (§3.2); from the list, the message opens with them. Going back keeps the draft, as
+  choosing another message does. Gone back before the message was there, the answer isn't begun any more.
+- **Another search** while a result is open shows its results in the place of that message, and so does `Down` in the search field.
+- **A message that is gone**, with its account for example, leaves what it covered.
+- **Hiding it while a message is open** goes to the list, with the focus on its row. While an answer is being written there, the message and the
+  answer take the whole width instead, so that nothing disappears that somebody is writing. **Showing it** puts the open message beside the list, and
+  the focus stays where it is.
+- It is remembered, for all folders, also after a restart, when one begins in the list. A window that gets narrow and wide again has it as before.
+- Without the pane `F6` goes from the folders to the list to the header.
+
+**The main menu** (276 wide, `raised`, `borderStrong`, corners of 10; under its button, the right edges in line). What belongs to the whole program
+and has no other place:
+
+| Entry | Icon | Key | What it does, and when it is off |
+| --- | --- | --- | --- |
+| Sync now | `retry` | `F9` | Fetches in every account. Also offline: it tries, and the status bar says what came of it. Off while no account can be reached for want of a sign-in; the bar over the list has the way |
+| Command palette… | `command` | `Ctrl K` | §3.4 |
+| – | | | |
+| Automatic replies… | `away` | | Settings → Automatic replies (§3.22). Off while no account can have them (Microsoft's can, and Google's with one's own client) |
+| Import and export… | `save` | | Settings → Import and export (§3.43) |
+| – | | | |
+| Settings | `settings` | `Ctrl ,` | §3.9, at the page last shown |
+| Keyboard shortcuts | `keyboard` | `?` | §3.14 |
+| – | | | |
+| Check for a new version… | `new-version` | | Settings → About, with the row about new versions chosen (§3.47). It asks nobody by itself: the button there does |
+| About my-mail | `info` | | Settings → About (§3.21) |
+
+- An entry that is off is `faint`, and the arrows pass over it (§2.1). The others are never off: what they open says itself what can't be done now,
+  for example offline.
+- Opened by a click nothing is marked; opened with `F10` or from the keyboard the first entry is. `Up`, `Down`, `Home`, `End` and first letters move,
+  `Enter` chooses, `Esc`, `F10` or a press outside closes it. The focus goes back to the button when it had it, otherwise to where it was.
+- It is the same in Mail, Calendar and Contacts. Settings has no other button: the gear in the bottom bar and the hint about the keys in the status
+  bar went when it came.
+
+**When there is little room.** Below 740 "my-mail" and the reading pane's button go and the field is 300 at most; at 500 px it still has 292. Only
+where less than `searchMinWidth` (240) is left, for example at 500 px with text at 150 %, a 32 px button `search` ("Search", `Ctrl+E`) stands in its
+place, before the main menu. Pressed, the field covers the whole header, with a back arrow ("Close the search") at its left and the focus in it; the
+arrow or `Esc` closes it, clears it, and brings back the list as before the search. While something is searched for it stays.
+
+**Other windows** (writing, a message, an event, first start) have their title in the middle and the round buttons, nothing else: search, panes and
+the main menu belong to the main window. `F10` does nothing there.
 
 **Window decorations on Linux** (Windows: §3.45, macOS: §3.46). my-mail draws its own title bar (client-side decorations) **by default on
 every Linux desktop, on Wayland and on X11**. That keeps it the same product everywhere.
@@ -807,8 +967,8 @@ every Linux desktop, on Wayland and on X11**. That keeps it the same product eve
   for diagonal resizing. The window surface is exactly the visible window. A transparent margin
   outside it would make the compositor count that margin as part of the window, because Qt cannot
   declare the xdg window geometry, so snapping, tiling and placement would be off by the margin.
-  The band wins over whatever is under it. Interactive parts stay out of it: the header's 6 px
-  right padding already keeps the Close button clear, and scroll bars end `resizeBand` from the
+  The band wins over whatever is under it. What is drawn stays out of it: the circle of Close ends 10 px
+  from the frame, though a press counts for it up to the band, and scroll bars end `resizeBand` from the
   frame. Maximised and full-screen windows have no band.
 - Floating windows have `radiusCard` (8 px) corners and a 1 px `border` frame. Maximised and
   full-screen windows have square corners and no frame line where they touch the screen edge.
@@ -822,14 +982,14 @@ every Linux desktop, on Wayland and on X11**. That keeps it the same product eve
 - **Setting "Use the desktop's title bar"** (off by default). It is offered on X11 and on Wayland
   compositors that offer server-side decorations (`zxdg_decoration_manager_v1`, e.g. KDE Plasma,
   Sway). It is hidden where the compositor draws none (GNOME). When it is on, the desktop draws
-  the frame and buttons. Our header stays as a 44 px toolbar with the folder toggle and search,
-  without "my-mail" or the window buttons.
+  the frame and buttons. Our header stays as a 44 px toolbar with the folder toggle, the search, the
+  reading pane's button and the main menu, the last at the right edge, without "my-mail" or the window buttons.
 
 #### Folder pane (240, `window`, padding 12 8 8)
 
 From top to bottom:
 
-1. **New mail** (36, full width minus 4, primary: `accent` fill, `accentOn` 14/600, pencil icon),
+1. **New mail** (36, full width minus 4, primary: `accentFill`, `accentOn` 14/600, pencil icon),
    10 px below it. `Ctrl+N`.
 2. **Favourites** label (12/500 `muted`), then favourite folders. The default set is All inboxes,
    Flagged, Drafts (across accounts). Any folder can be added or removed from its context menu
@@ -846,7 +1006,7 @@ From top to bottom:
 4. A flexible gap.
 5. **Next meeting card** (`pane`, `border`, radius 8, padding 10 12): §3.15.
 6. **Bottom bar** (border above, padding 8 2 0), the same in all three places: Mail, Calendar and Contacts (`Ctrl+1`, `Ctrl+2`,
-   `Ctrl+3`), then Settings at the far end (32 icon button, `Ctrl+,`). The place one is in has icon and word, in `selection` with an accent
+   `Ctrl+3`). Settings is in the main menu (above). The place one is in has icon and word, in `selection` with an accent
    outline (§2.2); the others are 32 px icon buttons whose name is in the tooltip and is what a screen reader says (approved on 2026-12-23; three words
    don't fit into 240 px).
 
@@ -907,7 +1067,7 @@ scrolls, and the next one pushes it out. A list that is not by date has no group
 | Inside a conversation | Drawn and approved on 2026-12-22. Indented by 16 px, no avatar and no subject: sender and time, then the preview, also in compact and with previews off (there it is all that tells the messages apart). The user's own messages say "You". 59 tall, 50 in compact. |
 | Not read from the cache yet | Three static bars (`selectionInactive`) and the avatar's circle, in a row of the same height, so nothing moves when it arrives. |
 | Time format | today: clock time ("09:58"); this week: weekday ("Mon"); this year: date ("12 Dec"); older: "12 Dec 2025". In Snoozed: the wake time ("Tue 08:00"). Format rules in §6. |
-| States | hover: overlay. Selected: `selection` + accent bar + the selected-row text rule. Window inactive: `selectionInactive`. Keyboard focus: 2 px ring inside the row. Multi-selected: every selected row has `selection` and a checked box in place of the avatar. |
+| States | hover: overlay. Selected: `accentFill` with everything on it in `accentOn`, and the accent bar (§2.1, "Two selections"). Another window in front: `selectionInactive`. Keyboard focus: 2 px ring inside the row, on a selected one in `accentOn` and 2 px in from its edge. Multi-selected: every selected row looks so, with a checked box in place of the avatar. |
 
 **Interaction.** Click selects and shows the message. `Ctrl`-click and `Shift`-click select several.
 Double-click on a draft opens it in the writing window, on any other message its own window (§3.26). Drag rows to a
@@ -939,7 +1099,7 @@ list (it will drag messages); touch does.
 | Offline | The list works from the cache, and everything stays usable. Only the status bar says so. |
 | Account needs sign-in | A bar between the title and the tabs in that account's folders (the remote-pictures bar style, margin 0 12 10, `warning` icon): "Sign in again to keep Work up to date." with a "Sign in" button (`buttonCompact`). A long account name wraps. |
 
-#### Reading pane (`window`)
+#### Reading pane (`pane`)
 
 **Toolbar** (48, padding 0 12, gap 2, `border` below): Reply, Reply all, Forward (32 text buttons
 with icons) · separator (1 × 18 `border`, margin 0 8) · Archive, Delete, Move to folder, Snooze
@@ -959,7 +1119,7 @@ full ("Tuesday 15 December 2026, 08:05"). If the display name itself contains an
 real sender, the header shows a `warning` icon and "This name doesn't match the sender's address." Signed and encrypted mail has its marks under
 this row (§3.39).
 
-**Invitation card** (meeting requests; `pane`, `border`, radius 8, padding 14 16, gap 14):
+**Invitation card** (meeting requests; `window`, `border`, radius 8, padding 14 16, gap 14):
 - date tile (46 wide, radius 6, `border`): month strip "DEC" 11/600 on `selection` with `text`, day
   20/600, weekday 11 `muted`;
 - title 15/600, "Thursday 17 December, 14:00–15:00 · Room 4 and online" 13 `textSoft`;
@@ -1041,7 +1201,7 @@ in the status bar. Clicking opens the system browser. `Ctrl` `+`/`−`/`0` zoom 
 remembered).
 
 **Conversations** (drawn and approved on 2026-12-22): the subject with "3 messages" beside it, then the
-conversation's messages, newest on top (Outlook's default), as cards (`border`, radius 8). The newest
+conversation's messages, newest on top (Outlook's default), as cards (`window`, `border`, radius 8). The newest
 and any unread message are open (padding 14 16, 28 px avatar). Older ones are one line (padding
 10 12: name 14/500, preview, time) that opens on click.
 
@@ -1059,8 +1219,8 @@ and any unread message are open (padding 14 16, 28 px avatar). Older ones are on
 
 #### Status bar (28, `window`, padding 0 12, gap 16, 12 `muted`, `border` above; drawn and approved on 2026-12-22)
 
-Left: a 6 px status dot and text, then "Inbox · 214 messages, 7 unread". Right: a context hint,
-"Press ? for keyboard shortcuts" by default, and a link's real address while one is pointed at.
+Left: a 6 px status dot and text, then "Inbox · 214 messages, 7 unread". Right: a link's
+real address while one is pointed at, otherwise nothing (the hint about the keys went on 2026-12-23: they are in the main menu).
 
 | Sync state | Dot | Text |
 | --- | --- | --- |
@@ -1075,7 +1235,7 @@ Left: a 6 px status dot and text, then "Inbox · 214 messages, 7 unread". Right:
 | A change has waited for more than a day, though the account is up to date (drawn 2026-12-24, approved by the owner, 2026-12-24, board Small2) | as the state | "3 changes waiting" (a second item, beside "Synced 5 min ago"). Under the pointer or with the focus on it: "Rowing club: waiting since yesterday, 09:41. my-mail goes on trying." It goes once the server has taken them |
 | Outbox not empty | – | "1 message waiting to send" (a second item; click opens Outbox) |
 
-Too narrow for all of it, the hint goes first, then the counts are cut; what the state says stays.
+Too narrow for all of it, the counts are cut; what the state says stays.
 
 The status text is a polite live region (screen readers hear changes, at most once per 10 s for
 the same state).
@@ -1092,13 +1252,13 @@ the same editor in both places.
 | Title bar (44) | Centred: subject (13 `textSoft`), "New message" while it is empty. Minimise, Maximise, and Close, whose name is "Close and keep the draft". |
 | Action bar (52, padding 0 12 0 16, gap 8) | **Send** (primary, 36, send icon), `kbd` "Ctrl Enter", a line, **Attach** (toolbar button), **Encrypt** where the account has a key (§3.40), spacer, save state (12 `muted`, with an icon when something is wrong), **Discard draft**. Below 656 wide Attach is its icon and the key hint goes; the save state takes its short form where the long one does not fit. |
 | From (44 row) | Label 64 wide 13 `muted`. Account button "Work · Microsoft 365" with a chevron; its menu (330) has each account's name and address and a check. With one account it is plain text. At the right "Signature **Work**": the signatures, "No signature", "Edit signatures…". |
-| To (44 row, grows) | Recipient chips (26, pill, `selectionInactive`, 13 `text`, remove button 20 with a 24 px target), then the input (14). "Cc" and "Bcc" at the right reveal their rows, each its own. |
+| To (44 row, grows) | Recipient chips (26, pill, `selectionInactive`, 13 `text`, a × of 8 in a circle of 16 (`titleButton`) with a 24 px target), then the input (14). "Cc" and "Bcc" at the right reveal their rows, each its own. |
 | Subject (44 row) | 15/600 input. `Enter` goes to the text. |
 | Formatting bar (44, one `Tab` stop) | Bold, Italic, Underline · Bulleted list, Numbered list, Quote · Link, Picture, Text colour ("A" over the colour at the cursor), Clear formatting. On: `selection` fill and accent outline. Where they do not fit (a narrow reading pane), the rarer ones are in "More formatting". |
 | Text (padding 18 24; in the reading pane 14 16) | 15/24 `text`. The signature 18 below, 14/21 `muted`, can be changed for this mail; it is sent without a colour. An answer ends with "Show quoted text" (26, outlined), which unfolds the original behind a 2 px bar; it can be edited too. `Up` and `Down` go from one part to the next. |
 | Attachment tray (border above, padding 12 16, gap 10, wraps; at most a quarter of the window, then it scrolls) | Cards 240–300 wide with Remove. Uploading: "18.4 MB · uploading, 62%" and a 3 px bar, and the button is "Cancel the upload of …". Too large: "412 MB · the limit is 150 MB" with an error icon. Failed: "Couldn't upload." and Try again. |
 
-**In the reading pane** the card has a 1 px `borderStrong` outline and radius 8, no From and no Subject, and
+**In the reading pane** the card is filled with `window` and has a 1 px `borderStrong` outline and radius 8, no From and no Subject, and
 is as tall as its text until it scrolls inside.
 
 **Recipients.** Typing suggests contacts and groups, then people from mail on this computer (§3.38), in a 380 wide popup: avatar, name and
@@ -1118,8 +1278,8 @@ half of the window.
   menu (right click, `Menu`): Fit to the text, Small, Original size, Describe the picture…, Send as an
   attachment.
 - *Direction*: each paragraph starts at the side its own words do.
-- *Text colour*: the ten colours of §2.12 and Automatic. They are part of the message, so they are the same in
-  both themes; on the light window Grey reaches 2.9:1 (3.7:1 on white, where mail is read).
+- *Text colour*: the ten colours of §2.12 and Automatic. They are part of the message, so what is sent is the same in
+  both themes; the editor shows them in shades that read on its ground (§2.12).
 - *Pasting* keeps structure (paragraphs, lists, quotes, bold, italic, underline, links) and drops fonts,
   sizes, colours, remote pictures and anything active. `Ctrl+Shift+V` pastes only the words. A picture goes
   into the text, files become attachments. A middle click pastes the selection the same way.
@@ -1317,7 +1477,7 @@ or the account context menu. It shows the card with the address field (title "Ad
 
 ### 3.4 Command palette (`Ctrl+K`; also `Ctrl+Shift+P`) (drawn and approved on 2026-12-22)
 
-- A `raised` panel, 560 wide, `borderStrong`, radius 8, 72 px from the top of the window, horizontally
+- A `raised` panel, 560 wide, `borderStrong`, radius 10, 72 px from the top of the window, horizontally
   centred, with no scrim. A 52 px field (18 px text) with the placeholder "Type a command or a folder…", the
   results (36 px: icon 16, name 14, 12 px `muted` words, then the keys), and a 34 px foot that says what
   `Up / Down`, `Enter` and `Esc` do here.
@@ -1385,7 +1545,7 @@ are kept.
   the toast (a pane, a list without a current row) is seen around it and moves nothing. It moves at once, without
   sliding, and stays where it is while the focus is in the toast. The look is the approved one; it is most needed in small windows and with larger text.
 - **Look**:
-  - `raised` fill, 1 px `borderStrong`, radius 8 (`radiusCard`), `shadowPopup` (§2.9);
+  - `raised` fill, 1 px `borderStrong`, radius 10 (`radiusFloating`), `shadowPopup` (§2.9);
   - padding 10 10 10 16, gap 16, content centred vertically;
   - the message in 14 `text` (`textBase`), on one line while it fits;
   - then the action as a text button (`tx`, 32 tall) in `accent` at weight 600 ("Undo", "Try
@@ -1428,7 +1588,7 @@ are kept.
 
 **The Outbox** (M5) is under Favourites only while something is in it, for all accounts together. Its list has
 the messages under "Needs you" first, then "Goes by itself"; rows are 78 with whom it is for, the subject
-and its state with an icon (13). The message shows a card (`pane`, `border`, radius 8, padding 14 16) with what
+and its state with an icon (13). The message shows a card (`window`, `border`, radius 8, padding 14 16) with what
 is wrong or what it waits for and what can be done, the best first:
 - "We don't know if this was sent" (one title for every provider since 2026-12-23, before that "my-mail isn't sure this was sent"): "Look in Sent
   again", "Send again", "It was sent, remove it" (the folder by its own name). my-mail never sends twice by itself. What it does before it asks, and the
@@ -1463,7 +1623,7 @@ sends nothing and moves the focus into the bar.
 ### 3.9 Settings (drawn and approved on 2026-12-15)
 
 **Opening and closing.**
-- **Opens**: `Ctrl+,`, the Settings button in the folder pane, or the palette ("Settings").
+- **Opens**: `Ctrl+,`, the main menu (§3.1), or the palette ("Settings").
 - **Closes**: `Esc`, the Close button, or `Ctrl+,` again. Below 740 `Esc` on a page goes back to the list of pages first (§3.44).
 - Changes apply at once. There is no Save and no Cancel (GNOME and KDE convention), and anything
   that can be lost is undoable (§3.10).
@@ -1533,7 +1693,7 @@ square):
 | Sign in again ("Enter password") | Only on rows that need it. A small secondary button (`buttonSmall`: 32 tall, padding 0 12, 13/500). It opens the sign-in card for that account. |
 | More | A 32 px icon button with three dots (radius 1.3), named "More for this account". `Menu`, `Shift+F10` or right-click on the row open the same menu. |
 
-**The row's menu** (`menuWidth` 230, padding 6, gap 1, `raised`, 1 px `borderStrong`, radius 8,
+**The row's menu** (`menuWidth` 230, padding 6, gap 1, `raised`, 1 px `borderStrong`, radius 10,
 `shadowPopup`; it opens under the More button, right edges aligned):
 - **Account settings…** (first, since 2026-12-23): the account's own page, §3.35;
 - **Sign in again**, or **Enter password again** for an account that has a password: always offered (it renews the sign-in even when nothing is wrong);
@@ -1644,7 +1804,7 @@ else; which key), §3.43 (labels from Google Takeout). What comes up later is li
   a × under the subject in the reading pane.
 - **Flag with a date**: Today, Tomorrow, This week, Next week and "Choose a date…"; "No date", "Clear flag". The
   header says "Flagged · due Friday 18 December" with **Change** and **Clear flag**.
-- **The month**: the chosen day filled with `accent`, today's number in `accent`, days gone by in `faint`
+- **The month**: the chosen day filled with `accentFill` (its number `accentOn`), today's number in `accent`, days gone by in `faint`
   and not to be chosen. One `Tab` stop: arrows a day or a week, `Home` and `End` the ends of the week,
   `Page Up` and `Page Down` a month, `Enter` confirms. For snoozing also a time: three usual ones, and a field
   that takes "8", "0800" or "8:00". What was chosen is written out beside the button.
@@ -1717,6 +1877,8 @@ and the count, "Sort and view" (Newest first, Best match first, Show previews), 
   sender, the subject and the preview, which shows the part that matched. In unread mail sender and subject are 600 as a whole.
   They have the message menu of §3.12, and the commands are about the chosen one. A draft that only this computer has
   says so here too, and can be opened and deleted as in Drafts. One result is chosen at a time;
+- a message that only the server has opens at once with its header, and while it is fetched and when that fails its text has the reading
+  pane's states (§3.1), "Try again" among them; the buttons above it are off until it is here. Where its page isn't open a toast says why;
 - at the end what was searched ("Searched the mail on this computer, back to 15 September.") and "Search on the server"
   (secondary, 32). What was found stays while it is searched ("Searching Microsoft…"); the rest comes under
   "On the server · 12". Offline there is no button, and the line says so.
@@ -1750,7 +1912,7 @@ approved month*): the first day chosen, it goes on to the last; days to come can
 **Nothing found**: "No results for “bugdet”", "Check the spelling, try fewer words, or look further back.", and
 "Search on the server".
 
-**In the message** the words have a `selection` band behind them, in the subject and in the text.
+**In the message** the words have a `selection` band behind them, in the subject and in the text. On a chosen result, what matched has a line under it (§2.1).
 
 ### 3.17 Settings → Notifications (D1, drawn and approved on 2026-12-22)
 
@@ -1764,7 +1926,8 @@ the taskbar icon" on Windows, "Unread mail in the inboxes, 10 now." (§3.45, §3
 
 "What notifications show", between them, a choice that applies at once: "Sender, subject and first line" (the default),
 "Sender only", "Only that there is new mail", each with a line that says when it is good (12 `muted`). A round 16 px
-mark: a 1.4 px `muted` ring, `accent` with a 6 px `pane` dot when chosen.
+mark: a 1.4 px `muted` ring, `controlOn` with a 6 px `accentOn` dot when chosen. A switch and a check box that are on are `controlOn` too, with the knob or the
+mark in `accentOn`.
 
 ### 3.18 Settings → Appearance (M7, drawn and approved on 2026-12-22)
 
@@ -1773,8 +1936,11 @@ When less than 220 is left for the words, the control goes below them. A group s
 
 - **Theme**: three pictures (132 × 54) of the app in it: System (half dark, half light), Light, Dark; the chosen one has a 2 px `accent`
   ring. Under them what System gives now: "Your desktop is dark now, and my-mail follows it."
-- **Accent colour**: System (a wheel of four colours) and the ten of §2.3 as circles; the name of the chosen one beside "Accent colour".
-- **Density**, **Text size** (− 100 % +, 90 to 150), **Motion** (System, Reduced, Full), **Use the desktop's title bar** (Linux only).
+- **Accent colour**: System (a wheel of four colours) and the eight of §2.3 as circles in their base colour, in the order Blue, Purple,
+  Pink, Red, Orange, Yellow, Green, Graphite; the name of the chosen one beside "Accent colour". Whoever had one of the five that are gone finds the
+  nearest chosen (§2.3).
+- **Density**, **Text size** (− 100 % +, 90 to 150), **Motion** (System, Reduced, Full), **Use the desktop's title bar** (Linux only; what
+  stays in our header: §3.1).
 
 Everything applies at once, in this dialog too.
 
@@ -1869,7 +2035,8 @@ becomes "Newest first"; the next one begins with its newest again, because a sho
 
 ### 3.26 A message in its own window (M7, drawn and approved on 2026-12-22)
 
-Double click, `Ctrl+O` or "Open in its own window". The reading pane under a title bar with the subject; 900 × 680 at first, then as the last one was left; at
+Double click, `Ctrl+O` or "Open in its own window". The reading pane under a title bar with the subject and the round
+buttons (§3.1), without search and main menu; 900 × 680 at first, then as the last one was left; at
 least 480 × 360. Several can be open; one that is open already comes to the front. `Ctrl+W` and `Esc` close it. After Archive, Delete or Move here it closes, and the
 toast is in the main window (Undo brings back the message, not the window); when that happened elsewhere it stays and says so. Reply opens in it.
 
@@ -2041,8 +2208,8 @@ something: when ("Today, 10:00–10:15 · in 12 min"), how often, where ("Online
 Private: "Private: others see only that you are busy". `Esc` or a press elsewhere closes it and gives the focus back to the event.
 
 **An event in its own window**: double click, `Ctrl+O` or its button. A window like a message's (900 × 680, §3.26). A 48 px toolbar: Edit, Mail
-everyone, Cancel the meeting; at the right Categories and More. Left (`window`, padding 22 28): the title 22/600, the rows as above ("Every second
-Tuesday until 30 March 2027"), Join and Copy the link, the description 15/24, files as cards (§3.1). Right (320, `pane`): "You invited 5 people · 2
+everyone, Cancel the meeting; at the right Categories and More. Left (`pane`, padding 22 28): the title 22/600, the rows as above ("Every second
+Tuesday until 30 March 2027"), Join and Copy the link, the description 15/24, files as cards (§3.1). Right (320, `window`): "You invited 5 people · 2
 accepted", a row of 32 for each with a 28 px avatar and the answer (icon and word; "· optional" after the name), what they wrote under it in quotes,
 "Remind those who haven't answered" (secondary); under a line Calendar, Shows as, Reminder, Category.
 
@@ -2666,7 +2833,7 @@ their letters (headings, 12/500 `muted`), rows of 52: avatar 32 (`textSoft` init
 `muted`, the star at the right (`warning`) for favourites. Selected and hovered as in the message list. **One person is one row**, also when two
 accounts have them: they are joined on screen when an address is the same, and nothing is written for that.
 
-**The person** (`window`): toolbar (48) Edit, "Groups…" · Delete, More ("Find duplicates…", and at Microsoft the sentence "Outlook's contact lists
+**The person** (`pane`): toolbar (48) Edit, "Groups…" · Delete, More ("Find duplicates…", and at Microsoft the sentence "Outlook's contact lists
 can't be read by other apps."). Then avatar 72, name 22/600 with the star ("In Favourites" / "Add to Favourites", 28), "Platform lead · Example Ltd"
 13 `muted`; **Write mail** (primary, 36), "New meeting", "Mail with Lena" (searches). Then the fields, label 92 wide 13 `muted`, value 14, rows 36
 apart: Email (a link that writes), Phone, Address, Birthday ("Show in calendar"), Notes; each address and number with Copy and its kind behind it
@@ -3429,16 +3596,42 @@ toolbar has Reply, Forward and "Copy to a folder…", and a notice says "This me
 **Dragging**: `.eml` and `.mbox` files onto a folder ("Bring 3 messages into Travel" beside the pointer, the folder outlined); up to 100 messages at
 once, more opens the dialog. Messages dragged into a file manager become `.eml` files. Both have another way: this page, and "Save as file…".
 
+**More words for an import** (approved without a drawing, 2026-12-24). "Work" is the account's name.
+
+- **Not certain, and nobody could look** (stopped before, offline, sign-in needed, no answer), after "my-mail isn't sure whether 5
+  messages arrived.": "They were sent, but Work didn't answer, and my-mail couldn't look for them afterwards. They weren't sent
+  again, so that nothing is in twice. Keep your file until you have looked."
+- **Not certain, looked and not found**: "They were sent, but Work didn't answer and doesn't show them. They weren't sent again, so
+  that nothing is in twice. Keep your file until you have looked." For one message both say "It was sent … It wasn't sent again".
+  Several reasons in one import have a line and a number each. The row in the list stays "not certain whether it arrived".
+- **Events and contacts that came in with a loss**, in the result's list and in the saved one:
+
+| When | Words |
+| --- | --- |
+| The file breaks off inside it | "the end is missing" |
+| Lines nobody can read | "1 line couldn't be read", "3 lines couldn't be read" |
+| The file doesn't say who holds the meeting | "the file doesn't say who organizes this meeting, so you can't answer it" |
+| The organizer has a name and no address | "the file has no address for Priya Shah, so you can't answer this meeting" |
+| Reminders that would have come by mail | "1 reminder by mail was left out", "2 reminders by mail were left out" |
+| The same event more than once, the newest came in | "1 older copy of it was left out", "3 older copies of it were left out" (under "Not missing, only noticed") |
+| Its time zone can't be read | "its time zone couldn't be read, check the time" |
+
+- **An account whose server never says which message it was given**, a note under the account on "Where to", before it begins:
+  "my-mail can't take this out again by itself: Work doesn't say which messages it was given." In a new folder it goes on "To undo
+  it, delete the new folder.", in one that is there already "A new folder is easier to undo." "Take out again" isn't offered then.
+
 ### 3.44 One pane at a time (approved on 2026-12-23, boards Win1Window and Last3Narrow; every system)
 
 The smallest main window is **500** wide (560 high as before). Under `onePaneBelow` (740) the window shows one pane at a time:
-- **The header** has the folder button, the search field (300) and the window buttons, without "my-mail".
+- **The header** has the folder button, the search field (300 at most), the main menu and the window buttons, without "my-mail" and without the
+  reading pane's button. Where less than 240 px are left for the field, the magnifier stands in its place (§3.1).
 - **The list** fills the window. The folder list opens over it from its button and closes after a choice or `Esc`.
 - **A message** opens over the whole width with a click or `Enter`. Its toolbar begins with a 32 px back arrow ("Back to Inbox") and the folder's name
   (13 `textSoft`), a separator, then Reply, Reply all and Forward as icons and the other buttons. The arrow, `Esc` and `Alt+Left` go back to the same
   row, which has the focus.
 - **The status bar** is short: "Inbox · 7 unread" with the list, "1 of 214" with a message.
-- When the window gets wider the panes come back, with the message that was open beside the list.
+- When the window gets wider the panes come back, with the message that was open beside the list; the reading pane only when it isn't hidden (§3.1),
+  otherwise the message stays open in the list's place.
 
 **Below 740 everywhere else** (drawn and approved on 2026-12-23, board Last3Narrow). The arrow, `Esc` and `Alt+Left` go one step back, and the focus
 returns to the row or button one came from. Dialogs and account cards keep 12 px to the window's edges in place of `dialogMargin` (476 wide at 500);
@@ -3473,7 +3666,8 @@ their text scrolls and their buttons stay in sight.
 
 Everything is as in §3.1 to §3.44 but for this. Nothing here ran on Windows yet.
 - **The title area** is 48 high. Minimise, Maximise or Restore, and Close are 46 × 47 each and fill the upper right corner; "my-mail" and the folder
-  button at the left, the search centred. Under the pointer **Close is `#c42b1c` with a white glyph**, as in every Windows app; the others have the
+  button at the left, the search centred, and before the system's three the reading pane's button and the main menu (32 each, 10 px between the menu
+  and Minimise). They are not round here. Under the pointer **Close is `#c42b1c` with a white glyph**, as in every Windows app; the others have the
   `hover` overlay. When another window is in front, title and buttons are `muted`.
 - Empty space moves the window, a double click maximises, a right click or `Alt+Space` opens the system's window menu. Resting on Maximise, or
   `Win+Z`, shows the snap layouts: the button must answer the system as its maximise button (`HTMAXBUTTON`).
@@ -3501,25 +3695,27 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on Windows ye
 
 Everything is as in §3.1 to §3.44 but for this. Nothing here ran on a Mac yet.
 - **The title area** (44): the system's own three buttons at the left, 16 px in, then the folder button; no "my-mail", because the menu bar says it;
-  the search centred with the hint "⌥⌘F". With another window in front the buttons are grey, as the system draws them. In full screen they leave and
-  the folder button moves to the edge. A message's or a draft's window has its title centred (13). Corners and shadow are the system's; a double click
-  on empty space does what macOS is set to. "Use the desktop's title bar" isn't offered.
+  the search centred with the hint "⌥⌘F"; at the right end, 10 px in, the reading pane's button and no main menu, as the menu bar has it all. With
+  another window in front the Mac's buttons are grey, as the system draws them. In full screen they leave and the folder button moves to the edge. A
+  message's or a draft's window has its title centred (13). Corners and shadow are the system's; a double click on empty space does what macOS is set
+  to. "Use the desktop's title bar" isn't offered.
 - **The menu bar**, drawn by the system. What can't be done now is dimmed, never hidden. Here and on notification buttons every word begins with a
   capital, as macOS has it; nowhere else.
 
   | Menu | Entries (a dot is a separator) |
   | --- | --- |
-  | my-mail | About my-mail · Settings… ⌘, · Check for a New Version… · Add an Account… · Services · Hide my-mail ⌘H, Hide Others ⌥⌘H, Show All · Quit my-mail ⌘Q |
+  | my-mail | About my-mail · Settings… ⌘,, Automatic Replies… · Check for a New Version… · Add an Account… · Services · Hide my-mail ⌘H, Hide Others ⌥⌘H, Show All · Quit my-mail ⌘Q |
   | File | New Mail ⌘N, New Event, New Contact, New Folder… ⇧⌘N · Open in Its Own Window ⌘O, Close ⌘W · Save Message as File…, Import and Export… |
   | Edit | Undo … ⌘Z, Redo ⇧⌘Z · Cut ⌘X, Copy ⌘C, Paste ⌘V, Paste Without Formatting ⌥⇧⌘V, Select All ⌘A · Search ⌥⌘F |
   | Format (dimmed outside writing) | Bold ⌘B, Italic ⌘I, Underline ⌘U · Bulleted List ⇧⌘8, Numbered List ⇧⌘7, Quote ⇧⌘9 · Link… ⌘K, Clear Formatting ⌘\ |
-  | View | Hide Folder List ⌃⌘S · Zoom In ⌘+, Zoom Out ⌘−, Actual Size ⌘0 · Theme ▸ · Enter Full Screen ⌃⌘F |
+  | View | Hide Folder List ⌃⌘S, Hide Reading Pane ⇧⌘B · Zoom In ⌘+, Zoom Out ⌘−, Actual Size ⌘0 · Theme ▸ · Enter Full Screen ⌃⌘F |
   | Go | Mail ⌘1, Calendar ⌘2, Contacts ⌘3 · Inbox ⇧⌘I, Folder… ⌘Y, Focused or Other ⌃⇥ · Next Message ⌃], Previous Message ⌃[ · Command Palette… ⌘K |
   | Folder | Sync Now ⌃⌘K · New Folder Inside…, Rename…, Delete Folder · Mark All as Read, Empty Inbox… · Add to Favourites |
   | Message | Reply ⌘R, Reply All ⇧⌘R, Forward ⌘J · Archive ⌃E, Delete ⌫, Move to… ⇧⌘M, Snooze… ⇧⌘H · Mark as Read ⌘T, Mark as Unread ⇧⌘T, Flag or Clear Flag ⇧⌘L, Flag with a Date…, Categories… · Move to Other, Mark as Junk, Block Pictures from Sender · View Source |
   | Window | Minimise ⌘M, Zoom · Bring All to Front · the open windows |
   | Help | Search · Keyboard Shortcuts ?, Source Code, Report a Problem |
 
+  Hide Folder List and Hide Reading Pane become "Show …" when they are hidden; the second is dimmed in the calendar, in the contacts and below 740.
 - **The Dock**: the number on the icon as on Windows; its menu has the open windows, then New Mail, New Event and Search.
 - **Notifications** are drawn by the system, without our name in them and without a button that only opens the app. When they are refused, Settings →
   Notifications says "macOS doesn't let my-mail show notifications. Until then you see new mail only here, in my-mail." with "Open System Settings".
@@ -3602,12 +3798,12 @@ of contacts it goes to a name (§4.5). A Mac has keys of its own: §4.7.
 | `Ctrl+Shift+V` | Move to folder… | Outlook |
 | `Insert` | Flag / clear flag | Outlook |
 | `Ctrl+Q` | Mark as read | Outlook. A misfire is harmless, while Linux's "quit" misfiring for an Outlook user would not be. Quit is the window's Close or the palette. |
-| `Ctrl+U` | Mark as unread | Outlook |
+| `Ctrl+U` | Mark as unread | Outlook. A message that was just opened stays unread with it, even before it counts as read |
 | `Ctrl+H` | Snooze… | our choice (no Outlook key; "hold") |
 | `Ctrl+Z` | Undo the last action (repeatable, 20 deep). It also works in Settings, where it undoes an account removal while that toast shows | universal |
 | `Ctrl+K`, `Ctrl+Shift+P` | Command palette | owner-approved; VS Code |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Mail / Calendar / Contacts | Outlook |
-| `Alt+Left` (one pane at a time) | Back to the list; `Esc` too | browsers |
+| `Alt+Left` (one pane at a time, or the reading pane hidden) | Back to the list; `Esc` too | browsers |
 | `Ctrl+Shift+I` | Go to Inbox | Outlook |
 | `Ctrl+Y` | Go to folder… | Outlook |
 | `Ctrl+Shift+E` | New folder | Outlook ("Create a folder") |
@@ -3616,6 +3812,8 @@ of contacts it goes to a name (§4.5). A Mac has keys of its own: §4.7.
 | `F2` (on a folder) | Rename it | Outlook, file managers |
 | `Delete` (on a folder) | Delete it (to Deleted Items, undoable) | file managers; Outlook has only `Shift+F10`, `D` |
 | `Ctrl+B` | Hide / show the folder list | VS Code (no Outlook key; `Alt+F1` is the launcher on Linux desktops) |
+| `Ctrl+Shift+B` | Hide / show the reading pane (in Mail, from 740 up) | our choice, beside `Ctrl+B`; while writing it shows Bcc (§4.2) |
+| `F10` | The main menu | GNOME, KDE; not on a Mac |
 | `F6` / `Shift+F6` | Next / previous pane (folders → list → reading → header → the toast while one shows) | Outlook, GNOME |
 | `F9`, `F5` | Sync now | Outlook `F9` |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Focused ↔ Other | tab convention |
@@ -3627,7 +3825,7 @@ of contacts it goes to a name (§4.5). A Mac has keys of its own: §4.7.
 
 **In the list**: `Up`/`Down` move, `Home`/`End`, `Page Up`/`Page Down`, `Shift+arrows` extend the
 selection, `Ctrl+Space` toggles a row, `Ctrl+A` selects all, `Enter` moves focus to the reading
-pane (or opens a draft), `Right`/`Left` expand/collapse a conversation, `Space`/`Shift+Space`
+pane (or opens a draft; with the pane hidden it opens the message in the list's place), `Right`/`Left` expand/collapse a conversation, `Space`/`Shift+Space`
 page the reading pane, `Menu`/`Shift+F10` opens the context menu. `Right` on an open conversation goes to
 its first message, `Left` on a message inside goes back to the conversation.
 
@@ -3698,9 +3896,9 @@ searches `Up`/`Down` move, `Enter` searches, `Delete` removes one; the focus sta
 ### 4.3 Focus order
 
 - **Main window, at start:** the message list, on the selected (or first) row.
-- **`Tab` order:** header (folder toggle → search → window buttons) → folder pane (New mail →
-  Favourites and folders as one tree, a single tab stop → next-meeting card → Mail → Calendar → Contacts →
-  Settings) → its splitter → list (Select → Sort and view → Sign in, while the bar shows →
+- **`Tab` order:** header (folder toggle → search → reading pane → main menu → Minimise → Maximise → Close) → folder pane (New mail →
+  Favourites and folders as one tree, a single tab stop → next-meeting card → Mail → Calendar → Contacts)
+  → its splitter → list (Select → Sort and view → Sign in, while the bar shows →
   Focused/Other (one tab stop) → chips (one tab stop, arrows move
   between them) → rows (one tab stop, arrows inside)) → its splitter → reading pane (toolbar, one tab stop with
   arrows inside → the sender's name, which opens the small card → the arrow of the address details → the marks of protection → a notice's buttons →
@@ -3716,6 +3914,8 @@ searches `Up`/`Down` move, `Enter` searches, `Delete` removes one; the focus sta
 - **Agenda:** one tab stop for the list, then the details: toolbar → Join → Copy the link → the text when it scrolls. The
   next-meeting card is three: the card, "Today", "Join".
 - **`F6`** jumps between panes and remembers where focus was in each.
+- **A pane with only words** (an agenda without a calendar, "Select a meeting to see its details") has the focus on the words, with the ring inside
+  the pane's edge, and a screen reader hears them.
 - **Writing window:** To (or the text when it is known whom it is for) → Cc → Bcc → Subject → text →
   signature → "Show quoted text" → formatting bar (one tab stop, arrows inside) → attachments → action bar
   (Send → Attach → Encrypt → Discard) → From → Signature. A question before sending takes the focus.
@@ -3726,7 +3926,7 @@ searches `Up`/`Down` move, `Enter` searches, `Delete` removes one; the focus sta
 - **Settings:** it opens with focus on the selected section in the navigation (Accounts the first
   time). The `Tab` order is navigation → the section's controls in reading order → Close, then
   round again. Focus stays inside while it is open. On closing, focus returns to what opened it
-  (the Settings button, or the control that had focus when `Ctrl+,` was pressed). A dialog opened
+  (the main menu's button, or the control that had focus when `Ctrl+,` was pressed). A dialog opened
   from Settings ("Add an account", a confirmation) returns focus to the control in Settings that
   opened it.
 - **Toast:** while one shows, `F6` includes it after the last pane. `Tab` inside it goes action →
@@ -3812,6 +4012,7 @@ writes them with Apple's signs in the order ⌃⌥⇧⌘. The list of shortcuts 
 | Next · previous message | `Ctrl+.` · `Ctrl+Shift+.` | ⌃] · ⌃[ | ⌘. cancels; Outlook |
 | Focused or Other | `Ctrl+Tab` | ⌃⇥ | the same key |
 | Folder list | `Ctrl+B` | ⌃⌘S | Apple Mail's sidebar |
+| Reading pane · main menu | `Ctrl+Shift+B` · `F10` | ⇧⌘B · none | ours; the menu bar is the main menu |
 | Sync now | `F9` | ⌃⌘K | Outlook |
 | One row on or off | `Ctrl+Space` | ⌘↩ | ⌘Space and ⌃Space belong to the system |
 | The menu of what is chosen | `Shift+F10` | ⌃↩ | the system's own from macOS 15 on; before that the menu bar |
@@ -3969,6 +4170,7 @@ New strings in the drawings of 2026-12-22 (exact), and the few written to go wit
 
 | Where | Strings |
 | --- | --- |
+| The header (§3.1, 2026-12-23) | "Hide the reading pane", "Show the reading pane", "Main menu", "Minimise", "Maximise", "Restore", "Close", "Search", "Close the search", "Back to Inbox", "Back to the results"; the menu: "Sync now", "Command palette…", "Automatic replies…", "Import and export…", "Settings", "Keyboard shortcuts", "Check for a new version…", "About my-mail" |
 | The list (§3.1, §3.6) | "Focused", "Other · 3", "You're all caught up", "New mail shows up here.", "Nothing in Archive", "No unread messages", "Show all", "Nothing in Focused", "3 new in Other", "Sign in again to keep Work up to date.", "Sign in" |
 | The list, not drawn, approved by the owner, 2026-12-24 | "No flagged messages", "No messages to you", "No messages with files"; the Sort and view menu: "Sort by", "Date", "From", "Subject", "Newest first", "Oldest first", "A to Z", "Z to A", "Show as conversations", "Show previews", "Density", "Comfortable", "Compact"; for screen readers, a row not read yet: "Getting this message…" |
 | The list, when its data can't be read, and Other when empty (not drawn, approved by the owner, 2026-12-24) | "Couldn't show Inbox", "my-mail couldn't read its data on this computer.", "Try again"; "Nothing in Other"; "Show Other" (nothing new there) |
@@ -4030,7 +4232,7 @@ Settings, automatic replies and what is around them (M7):
 
 | Where | Strings |
 | --- | --- |
-| Appearance (§3.18) | "Theme", "System", "Light", "Dark", "Your desktop is dark now, and my-mail follows it.", "Accent colour", "From your desktop", "Density", "How close the rows of the lists are.", "Text size", "For the whole window. Ctrl + and − change only the message.", "Motion", "Reduced", "Full", "System follows your desktop's setting.", "Use the desktop's title bar", "The window buttons move there; the header keeps the search." |
+| Appearance (§3.18) | "Theme", "System", "Light", "Dark", "Your desktop is dark now, and my-mail follows it.", "Accent colour", "From your desktop", "Density", "How close the rows of the lists are.", "Text size", "For the whole window. Ctrl + and − change only the message.", "Motion", "Reduced", "Full", "System follows your desktop's setting.", "Use the desktop's title bar", "The window buttons move there; the header keeps the rest.", the accents "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite" |
 | Mail (§3.19) | "Reading", "Show as conversations", "Messages and their answers are one row in the list.", "Show previews", "Mark as read", "When I open it", "After 3 seconds", "Only when I mark it", "After archiving, deleting or moving", "Open the next message", "Open the previous message", "Open nothing", "Pictures from the internet", "Allowed senders", "Mail on this computer", "Keep text and files for", "Newer mail opens without a connection.", "Mail that came after you freed up space opens without a connection.", "Space used", "Free up space", "Links to mail addresses", "Open them in my-mail" |
 | Keyboard, About (§3.20, §3.21) | "Every command is in the command palette, with or without a key.", "Copy details", "Nothing is tracked.", "Free and open source, for good", "Read the licence", "Source code", "Report a problem", "Made with", "Show their licences", "Released on 20 January 2027", "my-mail never looks for a newer version by itself.", "Check for a new version" (all states: §3.47) |
 | Automatic replies (§3.22) | "Off", "On", "Between two dates", "What it says", "Your organisation", "Everyone else", "Who gets it", "Anyone", "My contacts", "Nobody", "Copy the other text", "Turn on", "Save changes", "Discard changes", "Each person gets it once, however often they write.", "People still get the text from before.", "Your text is kept.", "The end is before the start." |
@@ -4088,27 +4290,39 @@ on, on 2026-12-22 and 2026-12-23. The decisions about the whole product have a t
 | Decision | Why |
 | --- | --- |
 | Design D (three panes, header search, sidebar with Favourites, accounts and next meeting, status bar) is the look | Approved by the owner. It is the layout Outlook users already know. |
-| Neutral palette = my-kde graphite (dark `colors`, light `variants.light.colors`), restated here | The owner's visual language; no code is shared. |
-| Dark uses my-kde's `accent_soft` as `accent`, and light uses `accent` | That is what the approved drawings use, and it matches my-kde's own choice for highlights. |
-| Accent derivation = my-kde `derive` plus a guard (≥ 4.5:1 on raised, avatar and hover) | One rule for ten accents and the system colour, and AA holds in every state. |
-| Light blue accent `#005db9` / selection `#bfd2e6` instead of the drawn `#005fbf` / `#bfd3e7` | The guard's result. It fixes a 4.4:1 unread count under the pointer, and the change is invisible. |
-| Light `positive` `#146c43` instead of `#20905c` | The drawn green was 3.4:1 as text. |
-| Light `avatar` `#d9dfe7` as its own token | Accent initials must read at 4.5:1 for every accent. |
-| On a selected row, `muted` → `textSoft` and `accent` → `text` | Both fail 4.5:1 on the selection colour. |
-| Selected rows/folders get a 3 px accent bar, and selected chips/segments a 1 px accent outline (drawn and approved 2026-12-15) | The selection fill alone is 1.3–1.5:1, which fails WCAG 1.4.11 for states. Outlook draws the same bar. |
-| `faint` is only for disabled things and decorative marks; `warning` was icons-only until the light value changed (see the `#84550b` row) | `faint` doesn't reach 4.5:1 as text. |
-| Solid 2 px accent focus ring, keyboard-only | ≥ 3:1 on every surface, including the selection, and no rings on mouse clicks. |
+| Neutral palette = my-kde 2.9's neutral greys, restated here (2026-12-23, before that its graphite) | The owner's visual language; no code is shared. What is read stands on the calmest tone, what surrounds it recedes, as in every my-kde view. |
+| macOS's eight accents in place of Ubuntu's ten (2026-12-23); one that is gone becomes the nearest without a question | They are my-kde's since 2.9. A question about a colour isn't worth an interruption, and the setting is one click away. |
+| Accent derivation = my-kde 2.9's rule plus a guard (≥ 4.5:1 on raised, avatar and hover) | One rule for eight accents and the system colour, and AA holds in every state. |
+| `accentFill` beside `accent`: words on a fill are white and stand on the darkened one (2026-12-23) | One colour can't be both light enough to be read on dark grey and dark enough for white words. White on macOS's own blue is 3.2:1. |
+| The chosen row of a list of content is `accentFill`, everything else that is chosen stays the quiet `selection` | my-kde's and macOS's way. The eye finds the open message at once, and folders and chips don't compete with it. |
+| Everything on a chosen row is white, the flag included | In light the flag is 1.4:1 on the fill. Its shape says what it is. |
+| Dark `muted` `#b4b4b4` instead of my-kde's `#a6a6a6` | A key in a menu under the pointer was 4.0:1. |
+| `faint` `#8a8a8a` in both themes instead of my-kde's `#656565` and `#afafaf` | A disabled button would be 1.6:1 in dark. It is exempt, but one should still be able to read what is off. |
+| Thirteen dark category colours went lighter, the light ones stayed | On the new greys they were down to 2.4:1, and a dot needs 3:1. |
+| Text colours are shown in readable shades while writing, and sent as they are | Red was 2.2:1 on the dark grey. The colour belongs to the message, how it is shown here to us. |
+| On `selection`, `muted` → `textSoft` and `accent` → `text` | Both fail 4.5:1 there. |
+| Selected rows/folders get a 3 px accent bar, and selected chips/segments a 1 px accent outline (drawn and approved 2026-12-15) | The quiet fill alone is 1.1–1.8:1 and the strong one 2.6:1 in dark, which fails WCAG 1.4.11 for states. Outlook draws the same bar. |
+| `faint` is only for disabled things and decorative marks; `warning` was icons-only until the light value changed | `faint` doesn't reach 4.5:1 as text. |
+| Solid 2 px accent focus ring, keyboard-only | ≥ 3:1 on every surface, including the quiet selection (white on the strong one), and no rings on mouse clicks. |
 | ~~No shadows at all~~ superseded: only floating layers cast a shadow (`shadowPopup` for menus, popups, tooltips, toasts and the palette; `shadowDialog` for dialogs), the window and its surfaces none, and floating layers keep their `borderStrong` outline | As drawn and approved on 2026-12-15. A shadow there says "on top, temporary", which is information. Light alphas are derived from my-kde's shadow ratio because only dark was drawn. |
 | Hover = text colour at 7 % (dark) / 6 % (light), press 11 % / 10 % | As drawn, and the same rule as my-kde's states. |
 | Ubuntu Sans and Ubuntu Sans Mono bundled, pixel sizes with fixed line heights | Identical measurement on every desktop. |
 | Type scale 11/12/13/14/15/18/20/22/26 | Exactly the sizes the drawings use, plus 18 for dialogs and empty states. |
 | Spacing tokens named by pixel size | No lookup table, and the drawings' values map one to one. |
-| Radii 4/6/8/12, pill, and 14 for the app mark | As drawn. my-kde's control and card radii. |
+| Radii 4/6/8/10/12, pill, and 14 for the app mark | As drawn. my-kde's control, card and popup radii; the window keeps its 8. |
 | Control heights 20/26/30/32/36/44, Send normalised from 34 to 36 | One scale. 34 was the only odd one out. |
 | Pane widths 240/384 with minimums 200/320/420, and the folder pane hiding when narrow | As drawn, and the reading pane never gets unreadably narrow. |
 | Comfortable 78 px rows (as drawn), compact 50 px with two lines and no avatar | Outlook's two densities, and compact still shows sender and subject. |
 | Motion 100/150/200 ms, OutCubic in / InCubic out, nothing loops, reduced motion honoured | Short and calm, and the portal preference is respected. |
 | On Linux client-side decorations by default on Wayland and X11, plus an optional "Use the desktop's title bar" where the desktop can draw one | The same product everywhere, while desktop purists can opt out (Chrome, VS Code and Firefox do the same). |
+| Round window buttons on Linux, 24 px, 3 apart, pressed over the whole height of the header (2026-12-23) | my-kde's. A circle of 24 looks light, and the area round it is as easy to hit as before; the corner closes, as people throw the pointer there. |
+| The window buttons stand 10 px from the top and 10 from the right | my-kde has 5 and 5 in a lower title bar; equal distances are what makes the corner look right. |
+| The reading pane can be hidden with a button, and a message then opens in the list's place | A long list is easier to go through at full width. The way back is that of the narrow window, so there is one to learn. |
+| With the pane hidden the arrows only choose | Opening at each step would hide the list and mark mail as read that nobody read. |
+| The search field stays a field; the magnifier only below 240 px | One press less, and it says that people are found too. |
+| One main menu for what belongs to the whole program; the gear and the hint about the keys went | Everything in it had no place one would look for, or two. GNOME, KDE and browsers have the three lines there. |
+| `Ctrl+Shift+B` for the reading pane, `F10` for the menu | Beside `Ctrl+B`; `Alt` with an F key belongs to the desktops. `F10` is the menu's key everywhere. |
+| "Check for a new version…" opens the page and asks nobody | §3.47: GitHub is asked only when its button is pressed. |
 | No red close button on Linux (red on Windows, 2026-12-23), window corners 8 px floating and square when maximised | Calm, and the usual CSD behaviour. |
 | The resize band is 6 px inside the frame (16 px corners), with no transparent margin outside it | Qt can't declare the xdg window geometry, so an outside margin would break snapping and tiling (M0 review). |
 | X11 without a compositor: an opaque window with square corners, following a compositing flag from Rust | Transparent corners render black there. |
@@ -4145,9 +4359,9 @@ on, on 2026-12-22 and 2026-12-23. The decisions about the whole product have a t
 | Settings is a modal dialog inside the main window (880 × 600, shrinking to window − 24 px) with left navigation; changes apply at once; `Esc`/Close/`Ctrl+,` close it; it reopens at the last section | As drawn. The GNOME and KDE convention is that preferences apply live, so there is no Save or Cancel. |
 | Accounts are ordered in Settings by drag, `Alt+Up`/`Alt+Down` or the row menu, and the folder pane follows | As drawn. The keyboard keys make the drag optional (WCAG 2.5.7). |
 | The menu style is the drawn account menu (32 px rows, 14 px text, `kbd` on the right, padding 6, separators with 4 px margins) for every menu | One menu look everywhere. |
-| A primary button under the pointer fills with `accentHover`, and text buttons turn `accentHover` | As drawn. It replaces the earlier overlay rule and still meets AA (9.8 / 8.9). |
-| Dark `negativeHover` `#f47b7c` for destructive menu items under the pointer | The drawn `#f15e5f` is 3.8:1 on a hovered menu row. |
-| Light `warning` `#84550b` (was `#8f5c0c`), which may now be text | The account warning line is drawn as text, and the old value was 4.3:1 on a hovered row. |
+| A primary button fills with `accentFillHover` under the pointer and `accentFillPress` while pressed; text buttons turn `accentHover` | The words stay white and read in every state (5.5 and 7.5 dark, 4.8 and 6.4 light). |
+| Dark `negativeHover` `#ff9ea0` for destructive menu items under the pointer | `negative` is 3.7:1 on a hovered menu row. |
+| `warning` may be text (the account warning line) | 5.7:1 or more on every ground, also under the pointer. |
 | New type tokens `paragraph` 14/21, `note` 13/19.5, `textHeading` 16/20; new spacing `space22`, `space36`; new sizes `avatarMd` 36, `iconInline` 13, `buttonCompact` 30, `buttonSmall` 32, the spinner, the grip, the dialog and menu sizes; `scrimTint` | Values the approved drawings use that were not tokens yet. |
 | Sign-in is one centred card whose content changes by state | The two drawn cards are states, not a layout. |
 | Tenant field accepts a GUID or a domain; the client id must be a GUID | Entra accepts both for the tenant. |
@@ -4181,7 +4395,7 @@ on, on 2026-12-22 and 2026-12-23. The decisions about the whole product have a t
 | `retry` is a whole circular arrow | The board's arc was broken: its two ends did not meet the arrow head. |
 | Compact keeps the unread dot on line 1 and the 28 px headings (the earlier plan had a dot column and 24) | As drawn: the dot stays next to the name it belongs to in both densities. |
 | An empty filter's button says "Show all", not "All" | As drawn. "All" is the chip's name; the button is a verb phrase (§6). |
-| On a selected row the time, preview and initials follow the selected-row rule (`textSoft`, and `text` for counts), although the drawings kept `muted` and `accent` there | The §2.2 rule: both fail 4.5:1 on the selection colour. |
+| On a chosen row the time, the preview and the marks are `accentOn` like the rest (2026-12-23, before that `textSoft`) | Every softer white falls towards 4.5:1 on the fill, and weight and size already say what comes first. |
 | Controls of later milestones that the drawing places are shown disabled; menu entries, hover controls and dragging appear only when they work | The window looks as approved and never pretends. A disabled button says "not yet"; a dead menu entry only gets in the way. |
 | No context menu on message rows before M4 | All its entries belong to later milestones. |
 | Mail and Calendar have their icons, as in design D (replaced on 2026-12-23 by one word and two signs, §3.1) | The board repeats the pane at a smaller scale; the whole window is the drawing of that bar. |

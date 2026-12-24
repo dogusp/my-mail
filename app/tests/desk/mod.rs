@@ -268,6 +268,8 @@ fn respond(
 /// when that is empty.
 pub(crate) struct FakeChooser {
     choices: Arc<Mutex<Vec<PathBuf>>>,
+    /// How often it was opened.
+    times: Arc<AtomicU32>,
 }
 
 impl FakeChooser {
@@ -278,6 +280,7 @@ impl FakeChooser {
         connection: &zbus::Connection,
     ) -> OwnedObjectPath {
         let mut choices = self.choices.lock().unwrap();
+        self.times.fetch_add(1, Ordering::SeqCst);
         let (response, results) = if choices.is_empty() {
             (1, HashMap::new())
         } else {
@@ -352,6 +355,16 @@ pub(crate) struct Display {
 /// The compositor's socket in the desk's runtime folder.
 const WAYLAND_SOCKET: &str = "my-mail-accounts-test";
 
+/// The number of a display nobody else has. The servers would look for a free one themselves (`-displayfd` alone), but
+/// then the lowest is taken again at once: one that ends removes the socket's file last, and by then it can be that of the
+/// next server, which no connection by that file reaches any more.
+fn own_number() -> u32 {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let made = MADE.fetch_add(1, Ordering::Relaxed);
+    // Sixteen for each process, as long as there are numbers (a port for each is below 65,536).
+    100 + (std::process::id().wrapping_mul(16).wrapping_add(made)) % 59_000
+}
+
 impl Display {
     /// `Xvfb`, else `KWin`'s virtual output with `Xwayland`; `None` when neither runs here.
     /// With `MY_MAIL_DESK=wayland` there is no X server: the app is a client of `KWin` itself.
@@ -364,6 +377,7 @@ impl Display {
 
     pub(crate) fn xvfb() -> Option<Self> {
         let mut server = guarded("Xvfb")
+            .arg(format!(":{}", own_number()))
             .args([
                 "-displayfd",
                 "1",
@@ -404,14 +418,19 @@ impl Display {
         let said = folder.join("display");
         std::fs::write(
             &session,
-            "#!/bin/sh\nXwayland -geometry 1280x800 -nolisten tcp -displayfd 3 3> \"$1.part\" &\n\
+            "#!/bin/sh\nXwayland \":$2\" -geometry 1280x800 -nolisten tcp -displayfd 3 3> \"$1.part\" &\n\
              while [ ! -s \"$1.part\" ]; do sleep 0.05; done\nmv \"$1.part\" \"$1\"\nwait\n",
         )
         .unwrap();
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700)).unwrap();
         let server = Self::compositor(folder, bus)
             .arg("--exit-with-session")
-            .arg(format!("{} {}", session.display(), said.display()))
+            .arg(format!(
+                "{} {} {}",
+                session.display(),
+                said.display(),
+                own_number()
+            ))
             .spawn()
             .ok()?;
         let mut server = server;
@@ -505,6 +524,8 @@ pub(crate) struct Desk {
     pub(crate) files: Arc<Mutex<Vec<Vec<u8>>>>,
     /// What the user chooses in the file chooser, in order; nothing when it is empty.
     pub(crate) choices: Arc<Mutex<Vec<PathBuf>>>,
+    /// How often the file chooser was opened.
+    pub(crate) choosers: Arc<AtomicU32>,
     /// What the platform answers next (then tokens).
     pub(crate) answers: Arc<Mutex<Vec<Answer>>>,
     /// Which of [`PEOPLE`] the platform signs in next.
@@ -588,6 +609,7 @@ impl Desk {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let files = Arc::new(Mutex::new(Vec::new()));
         let choices = Arc::new(Mutex::new(Vec::new()));
+        let choosers = Arc::new(AtomicU32::new(0));
         let portal = runtime
             .block_on(
                 zbus::connection::Builder::address(address.as_str())
@@ -604,6 +626,7 @@ impl Desk {
                         "/org/freedesktop/portal/desktop",
                         FakeChooser {
                             choices: Arc::clone(&choices),
+                            times: Arc::clone(&choosers),
                         },
                     )
                     .serve_at(
@@ -627,6 +650,7 @@ impl Desk {
             opened,
             files,
             choices,
+            choosers,
             answers,
             person,
             portal,
@@ -695,7 +719,7 @@ impl Desk {
     /// Keeps the app from writing to its database until what this gives is dropped, as a full disk does: it
     /// holds the lock of whoever writes (byte 120 of the file `-shm`, "WAL-mode File Format" of `SQLite`).
     #[allow(unsafe_code)]
-    pub(crate) fn lock_the_store(&self) -> File {
+    fn lock_the_store(&self) -> File {
         let mut folders = vec![self.folder.join("data"), self.folder.join("state")];
         let mut found = None;
         while let Some(folder) = folders.pop() {
@@ -818,6 +842,22 @@ impl Desk {
         })
     }
 
+    /// The names and texts of the signatures in the database.
+    pub(crate) fn signatures(&self) -> Vec<(String, String)> {
+        let mail = self.folder.join("data").join("my-mail");
+        self.runtime.block_on(async move {
+            let store = Store::open(mail).await.unwrap();
+            let (all, _) = store.signatures().await.unwrap();
+            store.close().await.unwrap();
+            all.into_iter().map(|one| (one.name, one.html)).collect()
+        })
+    }
+
+    /// Whether my-mail runs on Wayland here, and not on X11.
+    pub(crate) fn is_wayland(&self) -> bool {
+        self.display.as_ref().unwrap().is_wayland
+    }
+
     /// Waits until `check` holds.
     pub(crate) fn wait_until(&self, what: &str, check: impl Fn(&Self) -> bool) {
         self.wait_up_to(PATIENCE, what, check);
@@ -919,20 +959,24 @@ impl Desk {
     fn follow(&self, mut child: Child) -> App {
         let stderr = child.stderr.take().unwrap();
         let mut app = App {
+            log: Log::follow(stderr, self.folder.join("app.log")).of(child.id()),
             child,
-            log: Log::follow(stderr, self.folder.join("app.log")),
             keys: None,
             display: self.display.as_ref().unwrap().name.clone(),
         };
         app.expect("window created");
-        app.keys = Some(if self.display.as_ref().unwrap().is_wayland {
+        app.keys = Some(if self.is_wayland() {
             let socket = self.folder.join("run").join(&app.display);
-            let keyboard = wayland::Keyboard::connect(&socket);
-            // The compositor gives the window the keyboard in its own time.
+            let keyboard = wayland::Keyboard::connect(&socket, self.folder.join("app.log"));
+            // The compositor gives the window the keyboard in its own time. A link starts my-mail with a writing
+            // window alone.
             self.wait_until("the window has the keyboard", |desk| {
                 let log = std::fs::read_to_string(desk.folder.join("app.log")).unwrap_or_default();
                 let now = log.rsplit("window created").next();
-                now.is_some_and(|now| now.contains("main window active active=true"))
+                now.is_some_and(|now| {
+                    now.contains("main window active active=true")
+                        || now.contains("writing windows shown windows=1")
+                })
             });
             Keys::Wayland(keyboard.into())
         } else {
@@ -1299,6 +1343,14 @@ impl std::ops::DerefMut for App {
 }
 
 impl App {
+    /// [`Desk::lock_the_store`], after which whatever my-mail wants to write says that it cannot, whenever that
+    /// is. Other problems with the database are still problems.
+    pub(crate) fn lock_the_store(&mut self, desk: &Desk) -> File {
+        self.expected_warnings
+            .push("the mail database is busy in another process");
+        desk.lock_the_store()
+    }
+
     /// Types `text` (lower-case letters, digits, `-` and `.`: their keysyms are their ASCII
     /// codes).
     pub(crate) fn type_text(&self, text: &str) {
@@ -1341,12 +1393,21 @@ impl Drop for App {
     }
 }
 
-/// Signs in the first account from first start, with Return on "Add a Microsoft account": the main
+/// The first card, with the keyboard in its address: Microsoft is chosen below it, without an address.
+pub(crate) fn choose_microsoft(app: &mut App) {
+    app.focus("fieldInput");
+    app.press(&[keysym::TAB]);
+    app.focus("continueWithAddress");
+    app.press(&[keysym::TAB]);
+    app.focus("kind-microsoft");
+    app.press(&[keysym::RETURN]);
+}
+
+/// Signs in the first account from first start, with "Microsoft" on its card: the main
 /// screen shows, with the keyboard on the message list.
 pub(crate) fn first_sign_in(desk: &Desk, app: &mut App) {
     app.expect("screen shown screen=\"first-start\"");
-    app.focus("addMicrosoftAccount");
-    app.press(&[keysym::RETURN]);
+    choose_microsoft(app);
     app.expect_all(&[&shown("waiting"), "link_ready=false"]);
     app.expect_each(&[
         "accounts shown count=1",

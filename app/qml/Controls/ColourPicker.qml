@@ -4,15 +4,14 @@ import QtQuick
 import QtQuick.Templates as T
 import MyMail
 
-// The ten colours of text (DESIGN §3.2), and Automatic, which is no colour at all. Arrows move,
+// The ten colours of text (DESIGN §3.2), each in the shade that reads on this theme (§2.12), and Automatic, which is no colour at all. Arrows move,
 // Enter or Space takes the colour, Esc closes; the focus goes back to where it was.
 T.Popup {
     id: picker
 
     // The colour of the text, as `#rrggbb`; empty for Automatic, "mixed" for several.
     property string current
-    readonly property list<color> colours: [Theme.inkBrown, Theme.inkGrey, Theme.inkRed, Theme.inkOrange,
-        Theme.inkYellow, Theme.inkGreen, Theme.inkTeal, Theme.inkBlue, Theme.inkPurple, Theme.inkMagenta]
+    readonly property list<color> colours: Theme.inks()
     readonly property list<string> names: ["Brown", "Grey", "Red", "Orange", "Yellow", "Green", "Teal", "Blue",
         "Purple", "Magenta"]
     readonly property int columns: 5
@@ -144,7 +143,7 @@ T.Popup {
                         width: Theme.colourDot
                         height: Theme.colourDot
                         radius: Theme.colourDot / 2
-                        color: dot.modelData
+                        color: Theme.inkShown(dot.modelData)
                     }
 
                     Accessible.role: Accessible.RadioButton

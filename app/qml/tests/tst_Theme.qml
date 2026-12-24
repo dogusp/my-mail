@@ -12,7 +12,8 @@ TestCase {
     readonly property var colourTokens: [
         "window", "pane", "raised", "border", "borderStrong", "text", "textSoft", "muted",
         "faint", "accent", "accentOn", "accentHover", "link", "selection", "selectionInactive",
-        "avatar", "hover", "press", "accentPressOverlay", "focusRing", "positive", "warning",
+        "avatar", "hover", "press", "accentFill", "accentFillHover", "accentFillPress", "controlOn", "titleButton",
+        "titleButtonHover", "titleButtonPress", "focusRing", "positive", "warning",
         "negative", "negativeHover", "scrimTint", "scrim", "shadowPopupColor", "shadowDialogColor"
     ]
 
@@ -35,24 +36,45 @@ TestCase {
         }
     }
 
-    function test_overlays_are_text_and_accent_on_at_the_designed_opacity_data() {
+    function test_overlays_are_text_at_the_designed_opacity_data() {
         return [
             { tag: "dark", theme: "dark", hover: 0.07, press: 0.11, scrim: Qt.rgba(0, 0, 0, 0.40) },
             { tag: "light", theme: "light", hover: 0.06, press: 0.10,
-              scrim: Qt.rgba(35 / 255, 40 / 255, 49 / 255, 0.20) }
+              scrim: Qt.rgba(36 / 255, 36 / 255, 36 / 255, 0.20) }
         ]
     }
 
-    function test_overlays_are_text_and_accent_on_at_the_designed_opacity(data) {
+    function test_overlays_are_text_at_the_designed_opacity(data) {
         Session.dark = data.theme === "dark"
         const text = Theme.text
-        const on = Theme.accentOn
         verify(Qt.colorEqual(Theme.hover, Qt.rgba(text.r, text.g, text.b, data.hover)))
         verify(Qt.colorEqual(Theme.press, Qt.rgba(text.r, text.g, text.b, data.press)))
-        verify(Qt.colorEqual(Theme.accentPressOverlay, Qt.rgba(on.r, on.g, on.b, data.press)))
+        // The circle of a window button.
+        verify(Qt.colorEqual(Theme.titleButton, Qt.rgba(text.r, text.g, text.b, 0.09)))
+        verify(Qt.colorEqual(Theme.titleButtonHover, Qt.rgba(text.r, text.g, text.b, 0.16)))
+        verify(Qt.colorEqual(Theme.titleButtonPress, Qt.rgba(text.r, text.g, text.b, 0.20)))
         verify(Qt.colorEqual(Theme.scrim, data.scrim))
         const ground = Theme.window
         verify(Qt.colorEqual(Theme.scrimTint, Qt.rgba(ground.r, ground.g, ground.b, 0.45)))
+    }
+
+    // DESIGN §2.12: each of the ten colours of text has a shade of its own while writing.
+    function test_the_colours_of_text_are_shown_in_shades_that_read_data() {
+        return [{ tag: "dark", dark: true }, { tag: "light", dark: false }]
+    }
+
+    function test_the_colours_of_text_are_shown_in_shades_that_read(data) {
+        Session.dark = data.dark
+        const part = (value) => value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4)
+        const luminance = (c) => 0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b)
+        const shown = Theme.inksShown().map(colour => colour.toString())
+        compare(new Set(shown).size, 10)
+        Theme.inks().forEach((ink, at) => {
+            compare(Theme.inkShown(ink).toString(), shown[at])
+            const both = [luminance(Theme.inkShown(ink)), luminance(Theme.window)]
+            verify((Math.max(...both) + 0.05) / (Math.min(...both) + 0.05) >= 4.5, ink + " as " + shown[at])
+        })
+        compare(Theme.inkShown("#123456").toString(), "#123456", "a colour of another mail program stays")
     }
 
     function test_easing_tokens() {
@@ -62,7 +84,7 @@ TestCase {
 
     function test_light_and_dark_differ_in_every_surface_and_text_colour() {
         for (const token of ["window", "pane", "raised", "border", "text", "muted", "accent",
-                             "accentOn", "selection", "positive", "negative"]) {
+                             "accentFill", "selection", "positive", "negative"]) {
             Session.dark = true
             // A string, not the colour: QML colour reads are live references.
             const dark = String(Theme[token])

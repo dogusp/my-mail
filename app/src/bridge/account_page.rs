@@ -99,7 +99,12 @@ pub struct AccountPageRust {
 }
 
 impl cxx_qt::Initialize for qobject::AccountPage {
-    fn initialize(self: Pin<&mut Self>) {
+    fn initialize(mut self: Pin<&mut Self>) {
+        // Empty, not undefined, before there is an account to show.
+        let face = page::Face::default();
+        let mut object = self.as_mut().rust_mut();
+        object.works = face.works.to_qt();
+        object.rows = face.rows.to_qt();
         let thread = self.qt_thread();
         let Some(context) = context::get() else {
             tracing::error!("AccountPage created without an application context: it stays empty");

@@ -413,6 +413,19 @@ impl fmt::Debug for WritingCommand {
     }
 }
 
+/// A change of the signatures that failed ([`WritingEvent::SignaturesFailed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureChange {
+    /// A new one with this name is not there.
+    Added(String),
+    /// It has its old name.
+    Renamed(SignatureId),
+    /// It has its old text.
+    Changed(SignatureId),
+    /// Another one, or none: they could not be read, or a text is too long ever to be kept.
+    Other,
+}
+
 /// What the writing hub tells the interface.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -546,8 +559,13 @@ pub enum WritingEvent {
         /// The signature it is new in, where the cursor is.
         place: Option<SignatureId>,
     },
-    /// The signatures could not be read or written.
-    SignaturesFailed(Problem),
+    /// The signatures could not be read, or a change of them could not be written down.
+    SignaturesFailed {
+        /// What was not done. Whoever shows the signatures still has it, and may ask again.
+        change: SignatureChange,
+        /// Why.
+        problem: Problem,
+    },
     /// A picture for a signature is none that can be shown.
     SignaturePictureRefused {
         /// The signature.
@@ -641,7 +659,7 @@ impl WritingEvent {
             Self::Notice(_) => "Writing.Notice",
             Self::Signatures(_) => "Writing.Signatures",
             Self::SignaturePicture { .. } => "Writing.SignaturePicture",
-            Self::SignaturesFailed(_) => "Writing.SignaturesFailed",
+            Self::SignaturesFailed { .. } => "Writing.SignaturesFailed",
             Self::SignaturePictureRefused { .. } => "Writing.SignaturePictureRefused",
             Self::Answered { .. } => "Writing.Answered",
             Self::NotDone { .. } => "Writing.NotDone",
@@ -893,7 +911,8 @@ pub enum SendBlocker {
     /// It cannot be written down on this computer, and nothing is sent that is not.
     NotKept(Problem),
     /// Another device sent this draft, which became known only after Send was pressed: nobody gets it twice unasked. What is written here is
-    /// a draft of its own now, as [`Notice::ChangedElsewhere`] has said before this, and goes when Send is pressed again.
+    /// a draft of its own now, as [`Notice::ChangedElsewhere`], [`Notice::OtherKept`] or [`Notice::CopyKept`] has said before this, and
+    /// goes when Send is pressed again.
     SentElsewhere,
 }
 
@@ -1170,6 +1189,20 @@ pub enum Notice {
         /// Why.
         problem: Problem,
     },
+}
+
+impl Notice {
+    /// Whether it says that another device sent what may be on its way here, too.
+    pub(super) const fn says_it_was_sent(&self) -> bool {
+        matches!(
+            self,
+            Self::ChangedElsewhere {
+                still_draft: false,
+                ..
+            } | Self::OtherKept { was_sent: true, .. }
+                | Self::CopyKept { was_sent: true, .. }
+        )
+    }
 }
 
 impl fmt::Debug for Notice {

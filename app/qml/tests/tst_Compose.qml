@@ -238,8 +238,15 @@ TestCase {
 
     function test_a_chip_is_removed_with_its_button_and_edited_with_a_double_click() {
         const view = make(["a@example.com", "b@example.com"])
-        wait(20)
-        mouseClick(part(part(view, "toChip0"), "chipRemove"))
+        verify(waitForPolish(testCase.Window.window))
+        // The circle is 16, what can be pressed is 24 around it.
+        const cross = part(part(view, "toChip0"), "chipRemove")
+        compare(cross.width, 24)
+        compare(cross.background.width, 16)
+        compare(cross.iconSize, 8)
+        verify(Qt.colorEqual(cross.background.color, Theme.titleButton))
+        compare(cross.background.radius, 8)
+        mouseClick(cross, 1, 12)
         compare(view.parts.to.count, 1)
         tryVerify(() => view.toField.chipAt(0).name === "b@example.com")
         wait(600)
@@ -446,7 +453,12 @@ TestCase {
         tryCompare(picker, "visible", false)
         compare(Editor.ink, Theme.inkRed.toString())
         compare(focusName(), "bodyArea")
-        compare(part(view, "colourSwatch").color, Theme.inkRed)
+        // It is the colour that is sent; what shows is the shade that reads on this theme.
+        for (const dark of [true, false]) {
+            Session.dark = dark
+            compare(part(view, "colourSwatch").color, Theme.inkRedShown)
+        }
+        compare(Editor.ink, Theme.inkRed.toString())
         // Automatic takes the colour away.
         mouseClick(button)
         tryCompare(picker, "opened", true)
@@ -591,7 +603,7 @@ TestCase {
         view.draft.hasQuote = true
         view.draft.quoteIntro = "On Tuesday, Tom Becker wrote:"
         const fold = part(view, "quoteFold")
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         compare(fold.text, "Show quoted text")
         verify(!view.text.quoteArea.visible)
         mouseClick(fold)
@@ -671,7 +683,7 @@ TestCase {
         verify(bar.visible)
         compare(bar.iconName, data.icon)
         compare(focusName(), data.focus)
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         compare(part(bar, "noticeOther").visible, data.other)
         verify(view.text.y >= bar.y + bar.height)
         if (data.other) {
@@ -687,6 +699,7 @@ TestCase {
 
     function test_the_save_state_data() {
         return [
+            { tag: "none", icon: "", text: "" },
             { tag: "saved", icon: "", text: "Draft saved 09:51 · also in Outlook on your phone" },
             { tag: "local", icon: "offline", text: "Saved on this computer · syncs when you're back online" },
             { tag: "warning", icon: "warning", text: "Couldn't save the draft online · kept on this computer" },
@@ -703,6 +716,7 @@ TestCase {
         compare(part(view, "saveState").text, data.text)
         view.width = 480
         compare(part(view, "saveState").Accessible.name, data.text)
+        compare(part(view, "saveState").visible, data.text.length > 0, "nothing without a name")
         if (data.text.length > 20)
             compare(part(view, "saveState").text, "Saved 09:51")
     }
@@ -718,7 +732,7 @@ TestCase {
         compare(part(uploading, "fileRemove").text, "Cancel the upload of photos.zip")
         verify(!part(uploading, "fileRetry").visible)
         verify(part(view, "file2").wrong)
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         mouseClick(part(part(view, "file3"), "fileRetry"))
         compare(view.parts.files.get(3).status, "uploading")
         mouseClick(part(part(view, "file0"), "fileRemove"))
@@ -761,7 +775,7 @@ TestCase {
         const bar = part(view, "formatBar")
         for (const button of bar.usable)
             verify(button.mapToItem(bar, button.width, 0).x <= bar.width)
-        wait(20)
+        verify(waitForPolish(testCase.Window.window))
         mouseClick(part(view, "formatMore"))
         const menu = part(view, "formatMoreMenu")
         tryCompare(menu, "opened", true)
@@ -866,7 +880,7 @@ TestCase {
         parts.draft.closable = false
         window.close()
         tryCompare(window.question, "opened", true)
-        verify(part(window.question, "confirmCancel").activeFocus)
+        tryCompare(part(window.question, "confirmCancel"), "activeFocus", true)
         mouseClick(part(window.question, "confirmCancel"))
         tryVerify(() => parts.draft.calls.includes("answerClose false"))
         window.close()
@@ -890,8 +904,11 @@ TestCase {
         compare(windows.count, 2)
         const second = windows.objectAt(1)
         verify(second.visible)
-        ignoreWarning("This plugin does not support raise()")
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
         compose.raiseRequested("2")
+        // A window that goes before the desktop has shown it leaves the keyboard nowhere.
+        tryCompare(second, "active", true)
         // The first goes, the second is not touched.
         compose.remove(0)
         compare(windows.count, 1)

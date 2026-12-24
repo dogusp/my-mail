@@ -1,7 +1,7 @@
 use my_mail_core::writing::{FailureReason, OutboxState, RecipientList};
 use my_mail_core::{AccountKind, AccountSummary, Timestamp};
 
-use super::super::mail_data::tests::account;
+use super::super::mail_data::{MailData, tests::account};
 use super::super::when::tests::calendar;
 use super::*;
 
@@ -271,6 +271,25 @@ fn a_mail_server_proves_less_and_the_words_say_so() {
          a copy. Sending again could deliver it twice."
     );
     assert_eq!(card_unsure.actions[0], ("look", "Look in Sent again"));
+    assert!(!card_unsure.has_primary, "looking may prove nothing");
+    // Gmail keeps a copy of everything, so looking again is worth it.
+    let gmail = AccountSummary {
+        server: Some("imap.gmail.com".to_owned()),
+        ..account(AccountKind::MailServer, "sam@gmail.com")
+    };
+    let mut data = MailData::default();
+    data.apply(&Event::Accounts(vec![gmail.clone()]));
+    let kept = words::explained_at(
+        data.at_server(gmail.id).as_ref(),
+        &unsure(),
+        "Work",
+        &calendar(NOW),
+    );
+    assert!(kept.text.ends_with(
+        "did not find it in Sent, where Gmail keeps a copy, so it was probably not sent. Sending again could still \
+         deliver it twice."
+    ));
+    assert!(kept.has_primary);
     let signs_in = card(&OutboxState::SignIn, bench.work.id);
     assert_eq!(signs_in.title, needs);
     assert_eq!(signs_in.actions, [("sign-in", "Enter password")]);

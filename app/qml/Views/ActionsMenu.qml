@@ -12,8 +12,11 @@ Menu {
 
     signal chosen(string command)
 
+    // Each line has its icon.
+    property bool pictures: false
+
     // Shows `entries` at `at` in `item`; without a point, under the item (a button's menu),
-    // `alignRight` with its far edge. Nothing opens without entries.
+    // `alignRight` with its far edge there. Nothing opens without entries.
     function show(entries: var, item: Item, at: var, fromKeyboard: bool, alignRight: bool) {
         while (count > 0) {
             const old = takeItem(0)
@@ -30,7 +33,13 @@ Menu {
             addItem(row.createObject(actionsMenu.contentItem, { entry: entry }) as Item)
         }
         parent = item
-        x = at ? at.x : alignRight ? item.width - width : 0
+        // It grows to its longest line after this.
+        if (alignRight) {
+            const edge = at ? at.x : item.width
+            x = Qt.binding(() => edge - actionsMenu.width)
+        } else {
+            x = at ? at.x : 0
+        }
         y = at ? at.y : item.height + Theme.space6
         if (fromKeyboard)
             openFromKeyboard()
@@ -53,6 +62,7 @@ Menu {
             objectName: "menu-" + entry.command
             text: entry.text
             shortcut: entry.keys
+            iconName: actionsMenu.pictures ? entry.icon : ""
             destructive: entry.destructive
             // Shown, but nothing to do now: the first one cannot move up.
             enabled: entry.available ?? true

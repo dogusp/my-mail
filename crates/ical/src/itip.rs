@@ -13,7 +13,7 @@
 //!   invitation the user takes from a stranger gives the stranger nothing for the next one;
 //! - an answer changes the line of the one who sent it and nothing else.
 //!
-//! The rules are in `itip/trust.rs`.
+//! The rules are in `itip/trust.rs`. Whether something known reads the same too: `itip/unlike.rs`.
 //!
 //! **Which is newer** is told by `SEQUENCE` and then `DTSTAMP`, for the series and for each changed occurrence by
 //! itself (RFC 5546 2.1.5): mails overtake one another.
@@ -37,10 +37,12 @@ use crate::zone::ZoneSource;
 
 mod outside;
 mod trust;
+mod unlike;
 
 use trust::Which;
 pub use trust::{Claim, Delegate, Known, SentBy};
 use trust::{Claims, Proved, version};
+pub use unlike::Unlike;
 
 /// On an `ATTENDEE`: when the answer that is written there was given. It stays in the organiser's own calendar.
 const ANSWERED: &str = "X-MY-MAIL-ANSWERED";

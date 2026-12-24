@@ -52,7 +52,12 @@ Window {
 
     // The core's objects; tests hand in stand-ins.
     property var signIn: SignIn
+    property var adding: AddAccount
     property var accounts: Accounts
+    property var accountPage: AccountPage
+    property var folderRoles: FolderRoles
+    // Of the card that the core opens next.
+    property string cardTitle: "Sign in again"
     property var toasts: Toasts
     property var settings: Settings
     property var folders: Folders
@@ -93,12 +98,14 @@ Window {
     readonly property MainScreen mainScreen: mainScreenLoader.item as MainScreen
     readonly property alias settingsDialog: settingsPopup
     readonly property alias signInDialog: signInPopup
+    readonly property alias folderRolesDialog: folderRolesPopup
     readonly property alias signInCard: firstStartCard
     readonly property alias mailLinkHelp: mailLinkDialog
     readonly property alias writingWindows: writingWindows
     // The main screen's keys, F6 round the toast included, are off under a dialog.
     readonly property bool mainScreenListens: window.shownScreen === "accounts"
                                               && !settingsPopup.engaged && !signInPopup.engaged
+                                              && !folderRolesPopup.engaged
                                               && !mailLinkDialog.engaged
 
     function openSettings() {
@@ -228,6 +235,30 @@ Window {
         }
     }
 
+    // The same for every provider but Microsoft; and a card for an account that is here opens over what is shown.
+    Connections {
+        target: window.adding
+
+        function onFinished(accountId: string) {
+            if (accountId.length === 0 || window.shownScreen !== "accounts")
+                return
+            if (settingsPopup.visible)
+                settingsPopup.showAccount(accountId)
+            else if (signInPopup.visible && signInPopup.newAccount)
+                window.folders.showAccount(accountId)
+        }
+
+        function onOpened() {
+            if (window.shownScreen !== "accounts" || signInPopup.visible)
+                return
+            if (settingsPopup.visible)
+                settingsPopup.showCard()
+            else
+                signInPopup.show(false, window.cardTitle, true)
+            window.cardTitle = "Sign in again"
+        }
+    }
+
     Rectangle {
         id: frame
 
@@ -285,9 +316,6 @@ Window {
                     id: windowButtons
 
                     visible: Session.ownTitleBar
-                    anchors.right: parent.right
-                    anchors.rightMargin: Theme.space6
-                    anchors.verticalCenter: parent.verticalCenter
                     hostWindow: window
                 }
             }
@@ -347,9 +375,14 @@ Window {
                 settingsPopup.showAccount(accountId)
             }
             onSignInRequested: (newAccount) => {
-                signInPopup.newAccount = newAccount
-                signInPopup.title = newAccount ? "Add an account" : "Sign in again"
-                signInPopup.openFromKeyboard()
+                if (newAccount)
+                    signInPopup.add(true)
+                else
+                    signInPopup.show(false, "Sign in again", true)
+            }
+            onServersRequested: (accountId) => {
+                window.cardTitle = "Servers and password"
+                window.adding.changeServersOf(accountId)
             }
         }
     }
@@ -372,13 +405,15 @@ Window {
         barLasts: true
         contentHeight: Math.max(height, needed + 2 * Theme.space16)
 
-        SignInCard {
+        AccountCard {
             id: firstStartCard
 
             anchors.horizontalCenter: parent.horizontalCenter
             // With the line under it, the two are centred together.
             y: Math.round((firstStartPage.contentHeight - firstStartPage.needed) / 2)
-            width: Theme.signInCardWidth
+            width: Math.min(Theme.signInCardWidth, firstStartPage.width - 2 * Theme.space16)
+            height: implicitHeight
+            adding: window.adding
             signIn: window.signIn
             framed: true
         }
@@ -402,6 +437,8 @@ Window {
         settings: window.settings
         accounts: window.accounts
         signIn: window.signIn
+        adding: window.adding
+        accountPage: window.accountPage
         notifications: window.notifications
         writing: window.writing
         preferences: window.preferences
@@ -429,10 +466,21 @@ Window {
     SignInDialog {
         id: signInPopup
 
-        // A new account, or one that signs in again.
-        property bool newAccount: false
-
         signIn: window.signIn
+        adding: window.adding
+    }
+
+    // --- "Which folder is which?" (DESIGN §3.34), when the server doesn't say -------------------
+    FolderRolesDialog {
+        id: folderRolesPopup
+
+        roles: window.folderRoles
+        // It came by itself while the first mail was on its way: the keyboard goes on in the main part, not on what stood in
+        // for it. Over Settings it goes back to its button.
+        onClosed: Qt.callLater(() => {
+            if (window.mainScreen && window.mainScreenListens)
+                window.mainScreen.focusMain(Qt.TabFocusReason)
+        })
     }
 
     // --- The toast (DESIGN §3.8) -------------------------------------------------------------
@@ -447,8 +495,8 @@ Window {
 
     // --- Resize band (inside the frame; see docs/DESIGN.md §3.1) -------------------------------
     // `resizeBand` along each edge, and `resizeCorner` along each edge from every corner for
-    // diagonal resizing. It wins over whatever is under it; the header's right padding keeps
-    // the Close button clear of it. Maximised and full-screen windows have none.
+    // diagonal resizing. It wins over whatever is under it; the window buttons end where
+    // it begins (WindowButtons). Maximised and full-screen windows have none.
 
     component ResizeGrip: Item {
         id: grip

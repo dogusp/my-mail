@@ -81,6 +81,21 @@ TestCase {
         Session.reset()
     }
 
+    // The fill stands around the white ring: beside a white pane it would not be seen at the edge.
+    function test_on_a_chosen_row_the_ring_is_within_the_fill() {
+        Session.dark = false
+        const row = createTemporaryObject(filledComponent, testCase, { x: 40, y: 40, color: Theme.accentFill })
+        const ring = findChild(row, "focusRing")
+        ring.inside = true
+        ring.onAccent = true
+        waitForRendering(row)
+        const image = grabImage(testCase)
+        const middle = 40 + 16
+        for (const [x, color] of [[0, Theme.accentFill], [1, Theme.accentFill], [2, Theme.accentOn], [3, Theme.accentOn], [4, Theme.accentFill]])
+            verify(Qt.colorEqual(image.pixel(40 + x, middle), color), "pixel " + x)
+        Session.reset()
+    }
+
     function test_a_two_pixel_accent_outline() {
         const ring = makeRing()
         compare(ring.border.width, Theme.focusRingWidth)
@@ -114,9 +129,9 @@ TestCase {
     function test_its_colour_follows_the_theme() {
         const ring = makeRing()
         Session.dark = true
-        verify(Qt.colorEqual(ring.border.color, "#62a9ef"))
+        verify(Qt.colorEqual(ring.border.color, "#47b0ff"))
         Session.dark = false
-        verify(Qt.colorEqual(ring.border.color, "#005db9"))
+        verify(Qt.colorEqual(ring.border.color, "#0062b8"))
         Session.reset()
     }
 }

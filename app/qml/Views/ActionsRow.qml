@@ -12,6 +12,8 @@ Row {
 
     // `command`, `text`, `keys`, `icon` and `on` (the flag is set) of each, from the core.
     required property var actions
+    // The row is a chosen one, filled with `accentFill`.
+    property bool onAccent: false
 
     signal chosen(string command)
 
@@ -30,8 +32,8 @@ Row {
             iconName: modelData.icon
             text: modelData.text
             shortcut: modelData.keys
-            idleColor: modelData.on ? Theme.warning : Theme.muted
-            activeColor: modelData.on ? Theme.warning : Theme.text
+            idleColor: bar.onAccent ? Theme.accentOn : modelData.on ? Theme.warning : Theme.muted
+            activeColor: bar.onAccent ? Theme.accentOn : modelData.on ? Theme.warning : Theme.text
             onClicked: bar.chosen(modelData.command)
         }
     }

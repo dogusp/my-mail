@@ -6,7 +6,8 @@ import MyMail
 // The reading pane's toolbar (DESIGN §3.1): Reply, Reply all, Forward, then what is done with the
 // message, and More. A button works when the core offers its command (ARCHITECTURE §9.3) and there
 // is a message; the ones of later milestones are there and disabled. Flag and read show, in
-// their icon and their name, what pressing them does. Narrow, the first three lose their words.
+// their icon and their name, what pressing them does. Narrow, the first three lose their words. In the
+// list's place it begins with the way back.
 Toolbar {
     id: bar
 
@@ -14,14 +15,22 @@ Toolbar {
     required property var reading
 
     readonly property bool hasMessage: reading.state === "message" || reading.state === "conversation"
-    readonly property bool wide: width >= Theme.scaled(Theme.toolbarLabelsMinWidth)
+    readonly property bool wide: width - (back.visible ? back.width + place.implicitWidth : 0)
+                                   >= Theme.scaled(Theme.toolbarLabelsMinWidth)
+    // What the arrow back says, and the name of what one goes back to; empty where the list stands beside it.
+    property string backText
+    property string placeName
+
+    // Nothing can be done with a message that is not on this computer yet.
+    readonly property bool canAct: hasMessage && !reading.onlyOnServer
 
     function offers(command: string): bool {
-        return hasMessage && commands.available.includes(command)
+        return canAct && commands.available.includes(command)
     }
 
     // A place for what the window opens under these buttons; empty where the window has its own.
     property alias menuSlot: menuSlot.sourceComponent
+    signal backRequested()
     // The More menu, and the dates on a right-click of the flag, open under these buttons.
     signal moreRequested(Item button, bool byKeyboard)
     signal datesRequested(Item button, bool byKeyboard)
@@ -48,6 +57,25 @@ Toolbar {
         enabled: bar.offers(command)
         shortcut: bar.commands.keysOf(command)
         onClicked: bar.commands.run(command)
+    }
+
+    IconButton {
+        id: back
+
+        objectName: "backToList"
+        visible: bar.backText.length > 0
+        iconName: "chevron-left"
+        text: bar.backText
+        shortcut: "Esc"
+        onClicked: bar.backRequested()
+    }
+    ToolbarPlace {
+        id: place
+
+        text: bar.backText.length > 0 ? bar.placeName : ""
+        // Beside the arrow, the ten other buttons and their line, inside the margins.
+        room: bar.width - 11 * (Theme.control + Theme.space2) - Theme.borderWidth - 2 * Theme.space8 - 2 * Theme.space12
+              - Theme.space2
     }
 
     Written { objectName: "reply"; command: "reply"; iconName: "reply"; text: "Reply" }
@@ -100,7 +128,7 @@ Toolbar {
         objectName: "moreActions"
         iconName: "more"
         text: "More actions"
-        enabled: bar.hasMessage
+        enabled: bar.canAct
         onClicked: bar.moreRequested(more, visualFocus)
         Accessible.role: Accessible.ButtonMenu
     }

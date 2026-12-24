@@ -57,6 +57,8 @@ pub(crate) enum Does {
     /// The pictures of the sender shown do not load by themselves any more.
     BlockPictures,
     Theme(ThemePreference),
+    /// Hides or shows the reading pane.
+    ReadingPane,
     /// Starts a mail from this account.
     Write(Option<AccountId>),
     /// Starts a reply to this message, or forwards it.
@@ -195,6 +197,7 @@ pub(crate) fn does(id: CommandId, folder: Option<FolderId>, acting: &Acting) -> 
         }
         C::AddFavourite => Does::Favourite(about?, true),
         C::RemoveFavourite => Does::Favourite(about?, false),
+        C::ToggleReadingPane => Does::ReadingPane,
         C::DarkTheme => Does::Theme(ThemePreference::Dark),
         C::LightTheme => Does::Theme(ThemePreference::Light),
         C::SystemTheme => Does::Theme(ThemePreference::System),
@@ -225,6 +228,7 @@ mod tests {
 
     use super::super::acting::tests::{acting, choose};
     use super::super::mail_data::tests::folder_id;
+    use super::super::reading_room::Place;
     use super::*;
 
     #[test]
@@ -263,6 +267,31 @@ mod tests {
         assert!(!ready(CommandId::NextMessage, &acting));
         assert_eq!(does(CommandId::NextTab, None, &acting), None);
         assert_eq!(does(CommandId::SyncNow, None, &acting), Some(Does::SyncNow));
+    }
+
+    #[test]
+    fn the_reading_pane_is_hidden_where_there_is_one() {
+        let (mut acting, ..) = acting();
+        let toggled = |acting: &Acting| does(CommandId::ToggleReadingPane, None, acting);
+        assert_eq!(toggled(&acting), Some(Does::ReadingPane));
+        acting.agenda = true;
+        assert_eq!(toggled(&acting), None);
+        acting.agenda = false;
+        acting.one_pane = true;
+        assert_eq!(toggled(&acting), None);
+        for id in [
+            CommandId::MainMenu,
+            CommandId::AutomaticReplies,
+            CommandId::About,
+        ] {
+            assert_eq!(does(id, None, &acting), Some(Does::Window));
+        }
+        acting.in_window = true;
+        assert_eq!(
+            does(CommandId::MainMenu, None, &acting),
+            None,
+            "F10 is the main window's"
+        );
     }
 
     #[test]
@@ -358,7 +387,7 @@ mod tests {
             "it is not on screen"
         );
         acting.agenda = false;
-        acting.outbox = true;
+        acting.place = Place::Outbox;
         assert_eq!(does(CommandId::Reply, None, &acting), None);
         assert_eq!(does(CommandId::Archive, None, &acting), None);
     }

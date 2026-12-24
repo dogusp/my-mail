@@ -155,7 +155,7 @@ impl StatusView {
             outbox_text: words::waiting(self.outbox.0, self.outbox.1),
             hint: match &self.search_text {
                 Some((_, hint)) if self.agenda_text.is_none() => hint.clone(),
-                _ => "Press ? for keyboard shortcuts".to_owned(),
+                _ => String::new(),
             },
             sign_in_account: if standing == Standing::NeedsSignIn {
                 account.to_string()
@@ -435,7 +435,6 @@ mod tests {
 
     #[test]
     fn a_search_says_what_it_found_and_how_to_leave_it() {
-        let keys = "Press ? for keyboard shortcuts";
         let (mut view, work, _) = two();
         view.apply(&sync(&work, activity(Activity::UpToDate)));
         let found = ("5 results for “budget”", "Esc goes back to Inbox");
@@ -447,13 +446,13 @@ mod tests {
         let shown = face(&mut view);
         assert_eq!(
             (shown.folder_text.as_str(), shown.hint.as_str()),
-            ("Today · 5 meetings", keys)
+            ("Today · 5 meetings", "")
         );
         view.set_agenda_text(None);
         view.set_search_text(None);
         let shown = face(&mut view);
         assert_eq!(shown.folder_text, "Inbox · 214 messages, 7 unread");
-        assert_eq!(shown.hint, keys);
+        assert_eq!(shown.hint, "");
     }
 
     #[test]

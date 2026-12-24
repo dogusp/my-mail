@@ -71,6 +71,7 @@ T.Dialog {
         const window = parent ? parent.Window : null
         returnFocusTo = window ? window.activeFocusItem : null
         closedFromKeyboard = true
+        focusTaken = false
     }
     // As soon as the dialog has the focus itself, not at the end of the fade: a key pressed meanwhile would
     // be lost, or the focus taken back from where it had moved it.
@@ -78,12 +79,15 @@ T.Dialog {
         if (activeFocus && !opened && !keeper.leaving)
             takeFocus()
     }
+    // Not a second time at the end of the fade: a menu opened from the dialog meanwhile has the keys then.
+    property bool focusTaken: false
     onOpened: {
-        if (!keeper.isInside())
+        if (!focusTaken && !keeper.isInside())
             takeFocus()
     }
 
     function takeFocus() {
+        focusTaken = true
         if (initialFocusItem)
             initialFocusItem.forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }

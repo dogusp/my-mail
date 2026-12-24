@@ -18,7 +18,7 @@ use cxx_qt_lib::{
 use my_mail_core::commands::CommandId;
 use my_mail_core::{
     ActionCommand, Command, Event, InvitationAnswer, MailAction, MailCommand, MailEvent, MarkRead,
-    MessageId, PaneId, ReadingCommand, Timestamp,
+    MessageId, PaneId, ReadingCommand, ReadingTarget, Timestamp,
 };
 
 use super::acting;
@@ -80,6 +80,7 @@ pub mod qobject {
         #[qproperty(QString, subject, READ, NOTIFY)]
         #[qproperty(bool, unread, READ, NOTIFY)]
         #[qproperty(bool, flagged, READ, NOTIFY)]
+        #[qproperty(bool, only_on_server, READ, NOTIFY)]
         #[qproperty(f64, zoom, READ, NOTIFY)]
         #[qproperty(QStringList, allowed_senders, READ, NOTIFY)]
         #[qproperty(bool, read_aloud, READ, NOTIFY)]
@@ -361,6 +362,7 @@ pub(crate) fn retire(reading: UniquePtr<qobject::Reading>) {
 }
 
 /// The Rust side of `Reading`.
+#[allow(clippy::struct_excessive_bools)] // one flag per property
 pub struct ReadingRust {
     /// The message of the window it is for; none in the reading pane.
     window: Option<MessageId>,
@@ -372,6 +374,7 @@ pub struct ReadingRust {
     subject: QString,
     unread: bool,
     flagged: bool,
+    only_on_server: bool,
     zoom: f64,
     allowed_senders: QStringList,
     /// A screen reader runs.
@@ -417,6 +420,7 @@ impl Default for ReadingRust {
             subject: QString::default(),
             unread: false,
             flagged: false,
+            only_on_server: false,
             zoom: zoom(),
             allowed_senders: QStringList::default(),
             read_aloud: screen_reader_active(),
@@ -442,6 +446,9 @@ impl cxx_qt::Initialize for qobject::Reading {
         let thread = self.qt_thread();
         let in_window = self.window.is_some();
         if in_window {
+            if let Some(target) = self.view.target() {
+                acting::with(|acting| acting.opens(target));
+            }
             hub::attach_window_reading(thread.clone());
         } else {
             hub::attach_reading(thread.clone());
@@ -481,14 +488,22 @@ impl cxx_qt::Initialize for qobject::Reading {
     }
 }
 
-/// Marks a message as read because it was, if the user wants that.
-fn mark_read(message: MessageId) {
-    if hub::settings().mark_read != MarkRead::Never {
+/// Marks a message as read because it was, if the user wants that and did not keep it unread. What it was
+/// shown with, unless that was left already.
+fn mark_read(target: Option<&ReadingTarget>, message: MessageId) {
+    if marks_read() && acting::with(|acting| acting.seen(target, message)) {
+        // The next key goes by it already.
+        hub::acting_changed();
         send(Command::Mail(MailCommand::Do(ActionCommand::Act {
             selection: my_mail_core::Selection::Messages(vec![message]),
             action: MailAction::Read(true),
         })));
+        hub::ask_about_selection();
     }
+}
+
+fn marks_read() -> bool {
+    hub::settings().mark_read != MarkRead::Never
 }
 
 fn qt_index(index: usize) -> i32 {
@@ -554,11 +569,14 @@ impl qobject::Reading {
                     send(command);
                 }
                 Effect::Reveal => self.as_mut().reveal_requested(-1),
-                Effect::Seen(message) => mark_read(message),
+                Effect::Seen(target, message) => mark_read(target.as_ref(), message),
+                Effect::Gone if self.window.is_none() => hub::read_is_gone(),
+                Effect::Gone => {}
                 Effect::Announce(text) => self.as_mut().announcement(QString::from(&text)),
                 Effect::Tell(notice) => hub::tell(notice),
                 Effect::Copy(text) => copy_to_clipboard(&QString::from(&text)),
                 Effect::Collect(messages) => self.collect(messages),
+                Effect::FetchAgain => hub::search(super::search::qobject::Search::fetch_again),
             }
         }
     }
@@ -703,6 +721,10 @@ impl qobject::Reading {
             self.as_mut().rust_mut().flagged = next.flagged;
             self.as_mut().flagged_changed();
         }
+        if before.only_on_server != next.only_on_server {
+            self.as_mut().rust_mut().only_on_server = next.only_on_server;
+            self.as_mut().only_on_server_changed();
+        }
         if before.allowed_senders != next.allowed_senders {
             let mut names = QStringList::default();
             for name in &next.allowed_senders {
@@ -716,6 +738,11 @@ impl qobject::Reading {
 
     /// The list has something else selected.
     pub(crate) fn select(self: Pin<&mut Self>, selection: Selection) {
+        if let Some(target) = &selection.target
+            && self.view.target() != Some(target)
+        {
+            acting::with(|acting| acting.opens(target));
+        }
         self.with(|view| view.select(selection));
     }
 
@@ -842,11 +869,13 @@ impl qobject::Reading {
         let row = self.view.invitation_row();
         let invitation = row.is_some();
         let takes_proposals = row.is_some_and(|row| self.view.to_propose(row).is_some());
+        let unseen = self.view.unseen() && marks_read();
         let senders = &self.face.allowed_senders;
         let changed = acting::with(|acting| {
             let mut changed = acting.invitation != invitation || acting.allowed_senders != *senders;
             let newest = self.view.to_answer();
             changed |= std::mem::replace(&mut acting.newest, newest.clone()) != newest;
+            changed |= std::mem::replace(&mut acting.unseen, unseen) != unseen;
             changed |= acting.takes_proposals != takes_proposals;
             acting.invitation = invitation;
             acting.takes_proposals = takes_proposals;
@@ -855,6 +884,11 @@ impl qobject::Reading {
         });
         if changed {
             hub::acting_changed();
+        }
+        if self.window.is_none()
+            && let Some((target, _)) = self.view.to_answer()
+        {
+            hub::newest_known(&target);
         }
     }
 

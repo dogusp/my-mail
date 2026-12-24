@@ -281,9 +281,10 @@ impl Around {
     /// Makes the hubs, notes in `opened` where their commands go, and returns them to be run.
     fn hubs(self, mail: MailConfig, notifications: Option<Bus>, opened: &mut Opened) -> Vec<Work> {
         let waited_for = watch::Sender::new(false);
-        let storage = self.storage(waited_for.subscribe());
+        let locks = reading::Locks::default();
+        let storage = self.storage(waited_for.subscribe(), locks.clone());
         let replies = self.replies();
-        let reading = self.reading(mail.reading.clone(), waited_for);
+        let reading = self.reading(mail.reading.clone(), waited_for, locks);
         let agenda = self.agenda();
         let search = self.search();
         let notify = notify::open(notify::Parts {
@@ -344,7 +345,7 @@ impl Around {
         ]
     }
 
-    fn storage(&self, waited_for: watch::Receiver<bool>) -> storage::Opened {
+    fn storage(&self, waited_for: watch::Receiver<bool>, locks: reading::Locks) -> storage::Opened {
         storage::open(storage::Parts {
             store: self.store.clone(),
             clients: self.clients.clone(),
@@ -352,6 +353,7 @@ impl Around {
             network: self.network.clone(),
             metered: self.metered.clone(),
             waited_for,
+            locks,
             settings: self.settings.clone(),
             free_space: storage::free_space,
             pace: storage::Pace::default(),
@@ -375,6 +377,7 @@ impl Around {
         &self,
         config: reading::ReadingConfig,
         waited_for: watch::Sender<bool>,
+        locks: reading::Locks,
     ) -> reading::Opened {
         reading::open(reading::Parts {
             config,
@@ -385,6 +388,7 @@ impl Around {
             settings: self.settings.clone(),
             desktop: reading::DesktopPortal(self.portal.clone()),
             waited_for,
+            locks,
             events: self.events.clone(),
         })
     }

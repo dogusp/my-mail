@@ -287,10 +287,21 @@ fn what_only_the_server_has_is_found_and_opened() {
     app.press(&[keysym::DOWN]);
     app.expect("result chosen row=0");
     app.expect("result read there=true");
-    // The second is gone there by now: said, and nothing else is shown in its place.
+    // The second is gone there by now: its page says so.
     app.press(&[keysym::DOWN]);
     app.expect("result chosen row=1");
-    app.expect("toast shown");
+    app.expect_all(&["message shown state=\"message\"", "body=\"gone\""]);
+    // Without the reading pane its page opens in the place of the results, and says it there. It has come back
+    // meanwhile: opening it asks again.
+    app.press(&[keysym::CONTROL, keysym::SHIFT, u32::from(b'b')]);
+    app.expect("where a message is read beside=false opened=false");
+    desk.graph.mailbox().add_message("old-2", "f-archive", 0);
+    app.press(&[keysym::RETURN]);
+    app.expect_each(&[
+        "where a message is read beside=false opened=true",
+        "result read there=true",
+        "message shown state=\"message\"",
+    ]);
     quit(app);
 }
 

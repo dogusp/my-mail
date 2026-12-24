@@ -124,10 +124,7 @@ impl AccentPreference {
         if word == Self::SYSTEM {
             return Some(Self::System);
         }
-        AccentColour::ALL
-            .into_iter()
-            .find(|colour| colour.as_str() == word)
-            .map(Self::Colour)
+        AccentColour::from_word(word).map(Self::Colour)
     }
 }
 
@@ -239,6 +236,9 @@ pub struct Settings {
     pub list_pane_width: Option<u32>,
     /// Whether the folder pane is shown in a window wide enough for it.
     pub folder_pane_shown: bool,
+    /// Whether the reading pane is shown beside the list in a window wide enough for it. Without it
+    /// a message opens in the list's place.
+    pub reading_pane_shown: bool,
     /// How tightly the lists are drawn.
     pub density: Density,
     /// Whether the message list shows the first words of each message.
@@ -286,6 +286,7 @@ impl Default for Settings {
             folder_pane_width: None,
             list_pane_width: None,
             folder_pane_shown: true,
+            reading_pane_shown: true,
             density: Density::Comfortable,
             previews: true,
             conversations: true,
@@ -319,6 +320,8 @@ pub enum SettingChange {
     ListPaneWidth(Option<u32>),
     /// [`Settings::folder_pane_shown`].
     FolderPaneShown(bool),
+    /// [`Settings::reading_pane_shown`].
+    ReadingPaneShown(bool),
     /// [`Settings::density`].
     Density(Density),
     /// [`Settings::previews`].
@@ -362,6 +365,7 @@ pub enum SettingChange {
 const FOLDER_PANE_WIDTH: &str = "folder_pane_width";
 const LIST_PANE_WIDTH: &str = "list_pane_width";
 const FOLDER_PANE_SHOWN: &str = "folder_pane_shown";
+const READING_PANE_SHOWN: &str = "reading_pane_shown";
 const DENSITY: &str = "density";
 const PREVIEWS: &str = "previews";
 const CONVERSATIONS: &str = "conversations";
@@ -398,6 +402,7 @@ impl Settings {
             folder_pane_width: width(FOLDER_PANE_WIDTH),
             list_pane_width: width(LIST_PANE_WIDTH),
             folder_pane_shown: switch(FOLDER_PANE_SHOWN, default.folder_pane_shown),
+            reading_pane_shown: switch(READING_PANE_SHOWN, default.reading_pane_shown),
             density: match file.get(DENSITY).and_then(Value::as_str) {
                 Some("compact") => Density::Compact,
                 Some("comfortable") => Density::Comfortable,
@@ -503,6 +508,7 @@ impl Settings {
         };
         for (name, value) in [
             (FOLDER_PANE_SHOWN, self.folder_pane_shown.into()),
+            (READING_PANE_SHOWN, self.reading_pane_shown.into()),
             (DENSITY, self.density.as_str().into()),
             (PREVIEWS, self.previews.into()),
             (CONVERSATIONS, self.conversations.into()),
@@ -538,6 +544,7 @@ impl Settings {
             }
             SettingChange::ListPaneWidth(width) if sane(&width) => self.list_pane_width = width,
             SettingChange::FolderPaneShown(shown) => self.folder_pane_shown = shown,
+            SettingChange::ReadingPaneShown(shown) => self.reading_pane_shown = shown,
             SettingChange::Density(density) => self.density = density,
             SettingChange::Previews(shown) => self.previews = shown,
             SettingChange::Conversations(shown) => self.conversations = shown,
@@ -593,6 +600,7 @@ mod tests {
     fn a_value_that_makes_no_sense_is_the_default_and_spoils_no_other() {
         let file = object(json!({
             "folder_pane_width": "wide", "list_pane_width": 400, "folder_pane_shown": 1,
+            "reading_pane_shown": "no",
             "density": "tiny", "previews": false, "conversations": null,
             "notifications": "off", "notification_content": "all of it", "next_meeting": 0,
             "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
@@ -625,6 +633,7 @@ mod tests {
             SettingChange::FolderPaneWidth(Some(250)),
             SettingChange::ListPaneWidth(Some(410)),
             SettingChange::FolderPaneShown(false),
+            SettingChange::ReadingPaneShown(false),
             SettingChange::Density(Density::Compact),
             SettingChange::Previews(false),
             SettingChange::Conversations(false),
@@ -633,7 +642,7 @@ mod tests {
             SettingChange::NotificationContent(NotificationContent::NewMailOnly),
             SettingChange::NextMeeting(false),
             SettingChange::Theme(ThemePreference::Dark),
-            SettingChange::Accent(AccentPreference::Colour(AccentColour::Sage)),
+            SettingChange::Accent(AccentPreference::Colour(AccentColour::Graphite)),
             SettingChange::TextSize(130),
             SettingChange::Motion(MotionPreference::Reduced),
             SettingChange::DesktopTitleBar(true),
@@ -659,6 +668,7 @@ mod tests {
             folder_pane_width: Some(250),
             list_pane_width: Some(410),
             folder_pane_shown: false,
+            reading_pane_shown: false,
             density: Density::Compact,
             previews: false,
             conversations: false,
@@ -666,7 +676,7 @@ mod tests {
             notification_content: NotificationContent::NewMailOnly,
             next_meeting: false,
             theme: ThemePreference::Dark,
-            accent: AccentPreference::Colour(AccentColour::Sage),
+            accent: AccentPreference::Colour(AccentColour::Graphite),
             text_size: 130,
             motion: MotionPreference::Reduced,
             desktop_title_bar: true,
@@ -707,6 +717,29 @@ mod tests {
         assert_eq!(reset.folder_pane_width, None);
     }
 
+    /// Whoever had one of the five colours that are gone gets the nearest one, and the next save
+    /// writes its word.
+    #[test]
+    fn an_accent_of_before_becomes_the_nearest_and_is_written_as_that() {
+        for (old, colour, new) in [
+            ("magenta", AccentColour::Purple, "purple"),
+            ("olive", AccentColour::Green, "green"),
+            ("prussian_green", AccentColour::Green, "green"),
+            ("sage", AccentColour::Graphite, "graphite"),
+            ("warty_brown", AccentColour::Orange, "orange"),
+            ("orange", AccentColour::Orange, "orange"),
+        ] {
+            let mut file = object(json!({ "accent": old }));
+            let settings = Settings::read(&file);
+            assert_eq!(settings.accent, AccentPreference::Colour(colour), "{old}");
+            settings
+                .after(SettingChange::Previews(false))
+                .write(&mut file);
+            assert_eq!(file["accent"], new, "{old}");
+            assert_eq!(Settings::read(&file).accent, settings.accent, "{old}");
+        }
+    }
+
     #[test]
     fn how_long_mail_is_kept_is_what_the_words_say() {
         assert_eq!(Settings::default().keep_offline.months(), Some(3));
@@ -739,7 +772,7 @@ mod tests {
             .prop_map(SpellingLanguages::new);
         (
             widths,
-            any::<[bool; 8]>(),
+            any::<[bool; 9]>(),
             content,
             BODY_ZOOMS,
             look,
@@ -751,6 +784,7 @@ mod tests {
                     folder_pane_width: widths.0,
                     list_pane_width: widths.1,
                     folder_pane_shown: on[0],
+                    reading_pane_shown: on[8],
                     density: if on[1] {
                         Density::Compact
                     } else {

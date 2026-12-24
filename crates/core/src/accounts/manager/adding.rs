@@ -715,7 +715,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             .as_ref()
             .is_some_and(TypedPassword::is_empty);
         let outgoing = read_fields(&typed.outgoing, same_user, no_password);
-        let (incoming, outgoing) = match (incoming, outgoing) {
+        let (mut incoming, mut outgoing) = match (incoming, outgoing) {
             (Ok(incoming), Ok(outgoing)) => (incoming, outgoing),
             (incoming, outgoing) => {
                 self.adding_state(AddingState::BadServers {
@@ -725,6 +725,19 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 return;
             }
         };
+        // A certificate the user has said yes to is not asked about again because of a mistyped password. It is that one
+        // certificate, so another at the same place still stops everything.
+        if let Some(servers) = &adding.servers {
+            let before = servers.settings();
+            for (typed, before) in [
+                (&mut incoming, before.incoming()),
+                (&mut outgoing, before.outgoing()),
+            ] {
+                if (&typed.host, typed.way.port) == (&before.host, before.way.port) {
+                    typed.trust = before.trust;
+                }
+            }
+        }
         // What the user typed needs nobody's word.
         let ready = Ready::of_account(incoming, outgoing, Origin::Typed);
         adding.passwords = Some(Passwords {

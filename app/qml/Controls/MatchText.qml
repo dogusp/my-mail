@@ -16,6 +16,10 @@ Item {
     property string marks
     property color color: Theme.text
     property int pixelSize: Theme.textBase
+    // On a chosen message a 1 px line in the words' colour stands under the found parts.
+    property bool underlined: false
+    // The rest of a line that is 600 anyway: only the line tells the found parts then.
+    property bool heavy: false
 
     // Latin, Greek, Cyrillic, punctuation, and the East Asian scripts: letters that stand alone.
     readonly property bool separable: /^[\u0000-\u0589\u1E00-\u20CF\u2100-\u27BF\u2E80-\uA4CF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]*$/.test(text)
@@ -82,11 +86,20 @@ Item {
             textFormat: Text.PlainText
             font.family: Theme.fontFamily
             font.pixelSize: control.pixelSize
-            font.weight: modelData.strong ? Theme.weightSemiBold : Theme.weightRegular
+            font.weight: modelData.strong || control.heavy ? Theme.weightSemiBold : Theme.weightRegular
             color: control.color
             elide: Text.ElideRight
             horizontalAlignment: Text.AlignLeft
             maximumLineCount: 1
+
+            Rectangle {
+                objectName: "matchLine"
+                visible: control.underlined && run.modelData.strong
+                y: Math.min(run.height - height, Math.round(run.baselineOffset) + Theme.space2)
+                width: Math.min(run.width, run.contentWidth)
+                height: Theme.borderWidth
+                color: control.color
+            }
         }
     }
 

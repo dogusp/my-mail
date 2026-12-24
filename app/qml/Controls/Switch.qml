@@ -3,7 +3,7 @@ import QtQuick.Templates as T
 import MyMail
 
 // An on and off switch in Settings (DESIGN §3.9): 36 × 20 in a pointer target 32 tall; off a `muted`
-// outline and knob, on the `accent` fill with an `accentOn` knob, so its place says it too. It
+// outline and knob, on the `controlOn` fill with an `accentOn` knob, so its place says it too. It
 // decides nothing: a click, Space or Enter only reports `toggleRequested`, and whoever owns the state
 // sets `on`. `text` is its name.
 T.AbstractButton {
@@ -30,7 +30,7 @@ T.AbstractButton {
             radius: height / 2
             color: !control.on ? Theme.none
                  : !control.enabled ? Theme.faint
-                 : control.hovered || control.down ? Theme.accentHover : Theme.accent
+                 : Theme.controlOn
             border.width: control.on ? 0 : Theme.borderWidth
             border.color: control.enabled ? Theme.muted : Theme.border
 

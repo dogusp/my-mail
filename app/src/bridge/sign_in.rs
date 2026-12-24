@@ -281,6 +281,11 @@ impl qobject::SignIn {
     }
 
     fn cancel(self: Pin<&mut Self>) {
+        // A sign-in that worked is over already: its card has nothing to say to whoever adds the next account.
+        if self.view.state == state::SIGNED_IN {
+            let (view, _) = self.view.after(&SignInState::Idle);
+            self.show(&view);
+        }
         send(Command::CancelSignIn);
     }
 

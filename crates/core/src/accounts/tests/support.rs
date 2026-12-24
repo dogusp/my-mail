@@ -825,6 +825,7 @@ pub(super) enum Call {
     NoteEntry,
     EntriesToRemove,
     EntryRemoved,
+    DavServers,
     SetDavServers,
     SetGranted,
     NotOnServer,
@@ -958,6 +959,7 @@ impl Records for FaultyRecords {
     }
 
     async fn dav_servers(&self, id: AccountId) -> Result<DavServers, StoreError> {
+        self.check(Call::DavServers)?;
         self.store.dav_servers(id).await
     }
 

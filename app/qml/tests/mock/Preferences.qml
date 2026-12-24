@@ -6,11 +6,12 @@ QtObject {
     property int theme: 0
     readonly property string themeNote: ["Your desktop is dark now, and my-mail follows it.",
         "my-mail stays light, whatever your desktop does.", "my-mail stays dark, whatever your desktop does."][theme]
-    property list<string> accentNames: ["System", "Orange", "Blue", "Magenta", "Olive", "Prussian Green", "Purple",
-        "Red", "Sage", "Warty Brown", "Yellow"]
-    property list<string> accentColours: ["", "#e95420", "#0073e5", "#b34cb3", "#4b8501", "#308280", "#7764d8",
-        "#da3450", "#657b69", "#b39169", "#c88800"]
-    property int accent: 2
+    property list<string> accentNames: ["System", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green",
+        "Graphite"]
+    // The light theme's.
+    property list<string> accentColours: ["", "#0088ff", "#cb30e0", "#ff2d55", "#ff383c", "#ff8d28", "#ffcc00",
+        "#34c759", "#8e8e93"]
+    property int accent: 1
     readonly property string accentNote: accent === 0 ? "From your desktop" : accentNames[accent]
     property int density: 0
     property int textSize: 100

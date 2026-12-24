@@ -20,6 +20,8 @@ pub(crate) struct Log {
     pub(crate) expected_warnings: Vec<&'static str>,
     /// How long a line is waited for.
     pub(crate) patience: Duration,
+    /// The process whose log it is, for what became of it.
+    process: Option<u32>,
 }
 
 impl Log {
@@ -45,6 +47,27 @@ impl Log {
             seen: Vec::new(),
             expected_warnings: Vec::new(),
             patience: PATIENCE,
+            process: None,
+        }
+    }
+
+    /// Whose log it is.
+    pub(crate) fn of(mut self, process: u32) -> Self {
+        self.process = Some(process);
+        self
+    }
+
+    /// Why a line did not come: an application that crashed is another matter than one that is silent.
+    fn how_it_waited(&self, ended: RecvTimeoutError) -> String {
+        match ended {
+            RecvTimeoutError::Timeout => "never logged".to_owned(),
+            RecvTimeoutError::Disconnected => {
+                format!(
+                    "ended ({}) and never logged",
+                    self.process
+                        .map_or_else(|| "unknown how".to_owned(), how_it_ended)
+                )
+            }
         }
     }
 
@@ -61,8 +84,9 @@ impl Log {
                         return line;
                     }
                 }
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                    "the app never logged {needles:?}; its log:\n{}",
+                Err(ended) => panic!(
+                    "the app {} {needles:?}; its log:\n{}",
+                    self.how_it_waited(ended),
                     self.seen.join("\n")
                 ),
             }
@@ -85,8 +109,9 @@ impl Log {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
                 Ok(line) => self.seen.push(line),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                    "{about:?} never came to be {state:?}; the app's log:\n{}",
+                Err(ended) => panic!(
+                    "the app {} {state:?} of {about:?}; its log:\n{}",
+                    self.how_it_waited(ended),
                     self.seen.join("\n")
                 ),
             }
@@ -105,8 +130,9 @@ impl Log {
                     missing.retain(|needle| !line.contains(needle));
                     self.seen.push(line);
                 }
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                    "the app never logged {missing:?}; its log:\n{}",
+                Err(ended) => panic!(
+                    "the app {} {missing:?}; its log:\n{}",
+                    self.how_it_waited(ended),
                     self.seen.join("\n")
                 ),
             }
@@ -158,7 +184,9 @@ impl Log {
         assert!(leaks.is_empty(), "the log leaks: {leaks:#?}");
     }
 
-    /// No warning or error was logged, by the app or by Qt, but the test platform's own.
+    /// No warning or error was logged, by the app or by Qt, but the test platform's own, and what Chromium's
+    /// page process says now and then on a busy computer when it is sent something for a page that has just
+    /// made way for the next one. Nothing is missing on the screen then.
     pub(crate) fn assert_no_problems(&mut self) {
         self.drain();
         let problems: Vec<&String> = self
@@ -167,6 +195,7 @@ impl Log {
             .filter(|line| {
                 (line.contains(" WARN ") || line.contains("ERROR") || line.contains("qml:"))
                     && !line.contains("signing in against a test identity platform")
+                    && !line.ends_with("Message 2 rejected by interface blink.mojom.Widget")
                     && !self
                         .expected_warnings
                         .iter()
@@ -175,6 +204,32 @@ impl Log {
             .collect();
         assert!(problems.is_empty(), "problems in the log: {problems:#?}");
     }
+}
+
+/// How a process ended, without taking that from whoever waits for it.
+#[cfg(target_os = "linux")]
+fn how_it_ended(process: u32) -> String {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let id = i32::try_from(process).ok().and_then(Pid::from_raw);
+    let status = id.map(|id| {
+        waitid(
+            WaitId::Pid(id),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+    });
+    match status {
+        Some(Ok(Some(status))) => match (status.exit_status(), status.terminating_signal()) {
+            (Some(code), _) => format!("exit status {code}"),
+            (None, Some(signal)) => format!("signal {signal}"),
+            (None, None) => "unknown how".to_owned(),
+        },
+        _ => "unknown how".to_owned(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn how_it_ended(_process: u32) -> String {
+    "unknown how".to_owned()
 }
 
 /// The state line the bridge logs when the sign-in card shows `state`.

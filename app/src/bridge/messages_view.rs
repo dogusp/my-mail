@@ -168,6 +168,8 @@ pub(crate) struct Face {
     pub(crate) can_group: bool,
     pub(crate) sign_in_text: String,
     pub(crate) sign_in_account: String,
+    /// The account whose servers the bar's button opens.
+    pub(crate) servers_account: String,
     /// For the status bar: "Inbox · 214 messages, 7 unread".
     pub(crate) folder_text: String,
     /// For the reading pane: "214 messages, 7 unread".
@@ -441,6 +443,7 @@ impl MessagesView {
             } else {
                 Vec::new()
             },
+            fetching: None,
         }
     }
 
@@ -501,6 +504,13 @@ impl MessagesView {
                 )
             };
             face.sign_in_account = account.to_string();
+        } else if let Some((account, (words, can_change))) =
+            of.and_then(|account| Some((account, self.data.server_in_network(account)?)))
+        {
+            face.sign_in_text = words;
+            if can_change {
+                face.servers_account = account.to_string();
+            }
         }
         let state = open.state.unwrap_or_default();
         if let Some(other) = state.other_unread.filter(|other| *other > 0) {
@@ -1812,7 +1822,10 @@ impl MessagesView {
             return;
         };
         let moved = match &selected.top {
-            RowId::Conversation(key) => behind.conversations.contains(key),
+            // Unless the user took it out: a change of just before that is told together with it.
+            RowId::Conversation(key) => {
+                self.after_removing.is_none() && behind.conversations.contains(key)
+            }
             RowId::Message(_) => false,
         };
         if moved {

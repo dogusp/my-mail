@@ -5,7 +5,7 @@ import QtQuick.Templates as T
 import MyMail
 
 // A month to pick a day in (DESIGN §3.13): its name with the two month buttons, the weekdays, and
-// the days in 32 px cells. Today is `accent`, the chosen day is filled with it, days of the next
+// the days in 32 px cells. Today is `accent`, the chosen day is filled with `accentFill`, days of the next
 // month are `muted`, days gone by are `faint` and cannot be chosen. What the days are, which week
 // day comes first and what each is called are the core's (`dates`); this draws them.
 //
@@ -131,7 +131,7 @@ FocusScope {
                                 width: Theme.control
                                 height: Theme.control
                                 radius: Theme.radiusControl
-                                color: day.chosen ? Theme.accent
+                                color: day.chosen ? Theme.accentFill
                                      : !day.modelData.available ? Theme.none
                                      : press.pressed ? Theme.press : hover.hovered ? Theme.hover : Theme.none
 

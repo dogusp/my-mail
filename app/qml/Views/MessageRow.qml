@@ -61,7 +61,7 @@ Item {
     // function(): var, what the pointer finds on the row (ARCHITECTURE §9.6, `quickActions`).
     property var quickActions: null
 
-    signal pressed()
+    signal pressed(point at)
     // A double click.
     signal openRequested()
     // A click with Ctrl or on the box, and one with Shift.
@@ -111,7 +111,10 @@ Item {
     readonly property bool leading: avatarShown || selecting
     readonly property bool quickShown: quick.item !== null
     readonly property alias body: rowBody
-    readonly property color secondary: filled ? Theme.textSoft : Theme.muted
+    // Everything on `accentFill` is `accentOn` (DESIGN §2.1, "Two selections").
+    readonly property bool lit: filled && windowActive
+    readonly property color ink: lit ? Theme.accentOn : Theme.text
+    readonly property color secondary: lit ? Theme.accentOn : filled ? Theme.textSoft : Theme.muted
     readonly property int lineWeight: unread ? Theme.weightSemiBold : Theme.weightRegular
     readonly property real headingHeight: sectionStart
         ? Theme.groupHeaderHeight + (index > 0 ? Theme.groupHeaderGap : 0) : 0
@@ -129,6 +132,7 @@ Item {
         sourceComponent: ConversationListMore {
             text: row.moreText
             current: row.moreCurrent && row.listFocused
+            windowActive: row.windowActive
             focusShown: row.moreCurrent && row.focusShown
             onUnfoldRequested: row.moreRequested()
         }
@@ -171,6 +175,7 @@ Item {
             objectName: "rowSelection"
             anchors.fill: parent
             visible: row.filled
+            content: true
             windowActive: row.windowActive
         }
 
@@ -197,7 +202,7 @@ Item {
             size: Theme.avatarSm
             textSize: Theme.textSm
             initials: row.initials
-            textColor: row.unread ? Theme.accent : Theme.muted
+            textColor: row.lit ? Theme.text : row.filled ? Theme.textSoft : row.unread ? Theme.accent : Theme.muted
         }
 
         Loader {
@@ -214,6 +219,7 @@ Item {
                 // The row is what the keys and screen readers know; the box is the pointer's.
                 focusPolicy: Qt.NoFocus
                 value: row.checked ? CheckMark.On : CheckMark.Off
+                reversed: row.lit
                 text: "Select"
                 onToggleRequested: row.toggleRequested()
                 Accessible.ignored: true
@@ -242,7 +248,7 @@ Item {
                 height: Theme.unreadDot
                 radius: width / 2
                 y: Math.round((Theme.textBaseLine - height) / 2)
-                color: Theme.accent
+                color: row.lit ? Theme.accentOn : Theme.accent
             }
 
             Text {
@@ -261,7 +267,7 @@ Item {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textBase
                 font.weight: row.lineWeight
-                color: Theme.text
+                color: row.ink
                 elide: Text.ElideRight
             }
 
@@ -278,7 +284,7 @@ Item {
                 radius: Math.min(Theme.radiusBadge, height / 2)
                 color: Theme.none
                 border.width: Theme.borderWidth
-                border.color: row.filled ? Theme.borderStrong : Theme.border
+                border.color: row.lit ? Theme.accentOn : row.filled ? Theme.borderStrong : Theme.border
 
                 Text {
                     id: countLabel
@@ -321,7 +327,7 @@ Item {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textSm
                 font.weight: Theme.weightMedium
-                color: row.filled ? Theme.text : Theme.negative
+                color: row.filled ? row.ink : Theme.negative
             }
 
             Text {
@@ -342,7 +348,7 @@ Item {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textMd
                 font.weight: row.lineWeight
-                color: Theme.text
+                color: row.ink
                 elide: Text.ElideRight
             }
 
@@ -379,7 +385,7 @@ Item {
                     objectName: "importanceMark"
                     glyph: row.importance ? "importance" : ""
                     size: Theme.iconRow
-                    color: Theme.negative
+                    color: row.lit ? Theme.accentOn : Theme.negative
                 }
                 Icon {
                     objectName: "invitationMark"
@@ -397,7 +403,7 @@ Item {
                     objectName: "flagMark"
                     glyph: row.flagged ? "flag" : ""
                     size: Theme.iconRow
-                    color: Theme.warning
+                    color: row.lit ? Theme.accentOn : Theme.warning
                 }
             }
 
@@ -411,6 +417,7 @@ Item {
                 sourceComponent: ActionsRow {
                     objectName: "rowActions"
                     actions: row.quickActions()
+                    onAccent: row.lit
                     onChosen: (command) => row.actionChosen(command)
                 }
             }
@@ -430,7 +437,7 @@ Item {
                 font.pixelSize: Theme.textSm
                 font.weight: Theme.weightMedium
                 // On a selected row only the words say it, as with a draft.
-                color: row.overdue && !row.filled ? Theme.negative : Theme.textSoft
+                color: row.lit ? Theme.accentOn : row.overdue && !row.filled ? Theme.negative : Theme.textSoft
             }
 
             ActionsRowCategory {
@@ -443,6 +450,8 @@ Item {
                 name: row.category
                 colour: row.categoryColour
                 others: row.categoryOthers
+                onAccent: row.lit
+                filled: row.filled
             }
 
             Text {
@@ -471,6 +480,7 @@ Item {
         FocusRing {
             shown: row.focusShown && !row.moreCurrent
             inside: true
+            onAccent: row.lit
             targetRadius: Theme.radiusControl
         }
 
@@ -500,7 +510,7 @@ Item {
                 if (onBadge(eventPoint.position))
                     row.expandRequested()
                 else
-                    row.pressed()
+                    row.pressed(eventPoint.scenePosition)
             }
         }
 
@@ -585,7 +595,7 @@ Item {
     Accessible.checked: selecting && checked
     Accessible.focusable: true
     Accessible.focused: here
-    Accessible.onPressAction: pressed()
+    Accessible.onPressAction: pressed(mapToItem(null, 0, 0))
     Accessible.onToggleAction: {
         if (selecting)
             toggleRequested()

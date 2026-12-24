@@ -138,11 +138,11 @@ TestCase {
 
     function test_variants_data() {
         return [
-            { tag: "dark primary", theme: "dark", variant: Button.Primary, fill: "accent",
+            { tag: "dark primary", theme: "dark", variant: Button.Primary, fill: "accentFill",
               text: "accentOn", border: 0 },
             { tag: "dark secondary", theme: "dark", variant: Button.Secondary, fill: "none",
               text: "text", border: 1 },
-            { tag: "light primary", theme: "light", variant: Button.Primary, fill: "accent",
+            { tag: "light primary", theme: "light", variant: Button.Primary, fill: "accentFill",
               text: "accentOn", border: 0 },
             { tag: "light secondary", theme: "light", variant: Button.Secondary, fill: "none",
               text: "text", border: 1 }
@@ -163,18 +163,18 @@ TestCase {
         compare(overlay(button).color.a, 0, "no overlay at rest")
     }
 
-    // DESIGN §2.1: a primary button under the pointer changes its fill to `accentHover`, and
-    // pressed gets `accentOn` at `pressOpacity` over it; a secondary one gets the overlays.
+    // DESIGN §2.1: a primary button under the pointer changes its fill to
+    // `accentFillHover`, and pressed to `accentFillPress`; a secondary one gets the overlays.
     function test_hover_and_press_data() {
         return [
-            { tag: "primary, dark", dark: true, variant: Button.Primary, hoverFill: "accentHover",
-              hover: "none", press: "accentPressOverlay", rest: "accent" },
-            { tag: "primary, light", dark: false, variant: Button.Primary, hoverFill: "accentHover",
-              hover: "none", press: "accentPressOverlay", rest: "accent" },
+            { tag: "primary, dark", dark: true, variant: Button.Primary, hoverFill: "accentFillHover",
+              pressFill: "accentFillPress", hover: "none", press: "none", rest: "accentFill" },
+            { tag: "primary, light", dark: false, variant: Button.Primary, hoverFill: "accentFillHover",
+              pressFill: "accentFillPress", hover: "none", press: "none", rest: "accentFill" },
             { tag: "secondary, dark", dark: true, variant: Button.Secondary, hoverFill: "none",
-              hover: "hover", press: "press", rest: "none" },
+              pressFill: "none", hover: "hover", press: "press", rest: "none" },
             { tag: "secondary, light", dark: false, variant: Button.Secondary, hoverFill: "none",
-              hover: "hover", press: "press", rest: "none" }
+              pressFill: "none", hover: "hover", press: "press", rest: "none" }
         ]
     }
 
@@ -191,7 +191,7 @@ TestCase {
 
         mousePress(button)
         verify(button.down)
-        verify(Qt.colorEqual(button.fill, Theme[data.hoverFill]), "pressed keeps the hover fill")
+        verify(Qt.colorEqual(button.fill, Theme[data.pressFill]))
         verify(Qt.colorEqual(button.stateOverlay, Theme[data.press]))
         mouseRelease(button)
         verify(!button.down)
@@ -200,6 +200,16 @@ TestCase {
         tryVerify(() => !button.hovered)
         compare(button.stateOverlay.a, 0)
         verify(Qt.colorEqual(button.fill, Theme[data.rest]))
+    }
+
+    // On a chosen row the primary button is the other way round (DESIGN §2.1).
+    function test_a_primary_button_on_a_chosen_row() {
+        const button = makeButton({ variant: Button.Primary, onSelection: true })
+        verify(Qt.colorEqual(button.fill, Theme.accentOn))
+        verify(Qt.colorEqual(button.contentItem.color, Theme.accentFill))
+        button.onSelection = false
+        verify(Qt.colorEqual(button.fill, Theme.accentFill))
+        verify(Qt.colorEqual(button.contentItem.color, Theme.accentOn))
     }
 
     function test_a_click_emits_clicked_once() {
@@ -293,7 +303,7 @@ TestCase {
         }
         button.enabled = true
         verify(Qt.colorEqual(button.contentItem.color, primary ? Theme.accentOn : Theme.text))
-        tryVerify(() => Qt.colorEqual(button.background.color, primary ? Theme.accent : Theme.none))
+        tryVerify(() => Qt.colorEqual(button.background.color, primary ? Theme.accentFill : Theme.none))
     }
 
     Component {
@@ -420,14 +430,14 @@ TestCase {
         verify(!button.hovered)
         compare(button.stateOverlay.a, 0, "no hover overlay while disabled")
         compare(overlay(button).color.a, 0)
-        verify(!Qt.colorEqual(button.fill, Theme.accentHover), "no hover fill while disabled")
+        verify(!Qt.colorEqual(button.fill, Theme.accentFillHover), "no hover fill while disabled")
 
         // Enabled again under the pointer, it reacts to it again.
         button.enabled = true
         mouseMove(button, button.width / 2 + 1, button.height / 2)
         tryVerify(() => button.hovered)
         if (data.variant === Button.Primary)
-            verify(Qt.colorEqual(button.fill, Theme.accentHover))
+            verify(Qt.colorEqual(button.fill, Theme.accentFillHover))
         else
             verify(button.stateOverlay.a > 0)
     }

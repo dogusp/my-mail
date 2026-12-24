@@ -7,7 +7,11 @@
 //!   leads to. The types of `crates/dav` say so.
 //! - The two have a task each, but sign in one after the other, and a password one server refused is not shown to it a second
 //!   time: servers close an account after a few.
+//! - **A password is bound to its server** by the type of `beside/key.rs`, and the mail's to the mail server it is for: when the
+//!   account gets another one, what was agreed for the old password says nothing about the new one.
 //! - The secret is written first, then the server. A secret for a server the account doesn't have is of no use to anybody.
+
+mod key;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,8 +19,8 @@ use std::time::Duration;
 
 use my_mail_auth::{AccountSecret, CredentialStoreError};
 use my_mail_dav::{DavError, Found, Kind, Limits, NotFound, OtherHost, Service, Unconfirmed};
-use my_mail_discover::{Provider, Ready};
-use my_mail_model::{AccountId, DavOrigin, DavServer, DavServers, MailServers};
+use my_mail_discover::{Domain, Provider, Ready};
+use my_mail_model::{AccountId, DavOrigin, DavServer, DavServers, MailServers, Origin};
 use my_mail_net::{Credential, Host};
 use my_mail_store::StoreError;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -30,6 +34,7 @@ use super::super::tokens::{Davs, Shared};
 use super::super::view::LocalProblem;
 use super::{CommitError, Input, Manager, adding::tidy, opened, settle_change};
 use crate::Event;
+use key::{Key, Shown};
 
 /// The two of one account.
 #[derive(Default)]
@@ -51,6 +56,17 @@ struct Place {
     /// The further server that does.
     other: Option<OtherHost>,
     task: Option<AbortHandle>,
+    /// What "Try again" does where that is not `attempt` once more.
+    again: Option<Again>,
+}
+
+/// What failed before anything was tried at a server.
+#[derive(Clone)]
+enum Again {
+    /// This could not begin: whose mail it is could not be read.
+    Begin(Attempt),
+    /// The account is to have none, and that could not be written.
+    Leave,
 }
 
 impl Drop for Place {
@@ -86,8 +102,8 @@ impl Turn {
 struct Attempt {
     from: Start,
     user: String,
-    /// A password of its own; `None` for the mail's.
-    own: Option<SecretString>,
+    /// What signs in, bound to its server. `None` until the user types it.
+    key: Option<Key>,
     /// Whether the user is there, who may be asked to open the keyring.
     asks: bool,
 }
@@ -263,17 +279,58 @@ fn refusal(service: &Service, user: &str) -> String {
 
 impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     /// Looks for both, right after the account was added.
-    pub(super) fn look_beside(&mut self, id: AccountId) {
-        for kind in BOTH {
-            let attempt = Attempt {
-                from: Start::Address,
-                user: String::new(),
-                own: None,
-                asks: false,
-            };
-            self.attempt(id, kind, attempt);
-        }
+    pub(super) async fn look_beside(&mut self, id: AccountId) {
+        self.begin_beside(id, &BOTH, Attempt::by_address(false))
+            .await;
         self.tell_beside(id);
+    }
+
+    /// The mail of this account is at another server now. What was found, asked or typed beside the old one is over; what the
+    /// account has is read again.
+    pub(super) async fn mailbox_changed(&mut self, id: AccountId) {
+        if self.beside.remove(&id).is_some() {
+            self.know_places(id).await;
+            self.tell_beside(id);
+        }
+    }
+
+    /// Starts `attempt` for `kinds` with the mail's password as it is now. Where that can't be, they say why, and "Try again"
+    /// begins once more.
+    async fn begin_beside(&mut self, id: AccountId, kinds: &[BesideKind], attempt: Attempt) {
+        let (state, again) = match self.records.mail_servers(id).await {
+            Ok(Some(servers)) => {
+                let key = Key::mails(servers.incoming());
+                for kind in kinds {
+                    let attempt = Attempt {
+                        key: Some(key.clone()),
+                        ..attempt.clone()
+                    };
+                    self.attempt(id, *kind, attempt);
+                }
+                return;
+            }
+            // An account behind an API of its provider has its calendars there.
+            Ok(None) => (BesideState::Nothing, None),
+            Err(error) => {
+                let again = Attempt {
+                    asks: true,
+                    ..attempt
+                };
+                let problem = BesideState::Failed(storage(&error));
+                (problem, Some(Again::Begin(again)))
+            }
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        let places = self.beside.entry(id).or_default();
+        for kind in kinds {
+            let place = places.of(*kind);
+            place.stop();
+            place.generation = generation;
+            place.state = state.clone();
+            place.attempt = None;
+            place.again.clone_from(&again);
+        }
     }
 
     pub(super) async fn beside(&mut self, command: BesideCommand) {
@@ -298,14 +355,23 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             // The user is there, and the password may be another by now.
             places.turn.refused().clear();
         }
+        let leaves = match (&command, kind) {
+            (BesideCommand::Leave { .. }, _) => true,
+            (BesideCommand::TryAgain { .. }, Some(kind)) => {
+                let place = places.of(kind);
+                matches!(place.state, BesideState::Failed(_))
+                    && matches!(place.again, Some(Again::Leave))
+            }
+            _ => false,
+        };
         match (command, kind) {
             // Told when it is done.
-            (BesideCommand::Leave { .. }, Some(kind)) => {
+            (_, Some(kind)) if leaves => {
                 self.leave_beside(id, kind);
                 return;
             }
-            (BesideCommand::Look { .. }, _) => self.look_again(id),
-            (command, Some(kind)) => self.press_beside(id, kind, command),
+            (BesideCommand::Look { .. }, _) => self.look_again(id).await,
+            (command, Some(kind)) => self.press_beside(id, kind, command).await,
             _ => {}
         }
         self.tell_beside(id);
@@ -332,7 +398,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                         place.attempt = Some(Attempt {
                             from: Start::Server(Box::new(service), server.origin()),
                             user: server.login().to_owned(),
-                            own: None,
+                            key: None,
                             asks: true,
                         });
                     }
@@ -345,31 +411,53 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         }
     }
 
-    fn look_again(&mut self, id: AccountId) {
+    async fn look_again(&mut self, id: AccountId) {
         for kind in BOTH {
             let Some(places) = self.beside.get_mut(&id) else {
                 return;
             };
             // What is here stays, and what is on its way or waits for an answer goes on.
-            if matches!(
+            let is_open = matches!(
                 places.of(kind).state,
                 BesideState::Unknown
                     | BesideState::Nothing
                     | BesideState::NeedsPassword { .. }
                     | BesideState::Failed(_)
-            ) {
-                let attempt = Attempt {
-                    from: Start::Address,
-                    user: String::new(),
-                    own: None,
-                    asks: true,
-                };
-                self.attempt(id, kind, attempt);
+            );
+            if is_open {
+                self.begin_beside(id, &[kind], Attempt::by_address(true))
+                    .await;
             }
         }
     }
 
-    fn press_beside(&mut self, id: AccountId, kind: BesideKind, command: BesideCommand) {
+    async fn press_beside(&mut self, id: AccountId, kind: BesideKind, command: BesideCommand) {
+        let command = match command {
+            BesideCommand::Enter {
+                address,
+                user,
+                password,
+                ..
+            } => {
+                let attempt = Attempt {
+                    from: Start::Typed(address),
+                    user: user.trim().to_owned(),
+                    key: own(password).map(Key::typed),
+                    asks: true,
+                };
+                if attempt.key.is_some() {
+                    self.attempt(id, kind, attempt);
+                } else {
+                    self.begin_beside(id, &[kind], attempt).await;
+                }
+                return;
+            }
+            BesideCommand::TryAgain { .. } => {
+                self.try_again(id, kind).await;
+                return;
+            }
+            command => command,
+        };
         let Some(places) = self.beside.get_mut(&id) else {
             return;
         };
@@ -400,25 +488,18 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     ..before
                 }
             }
-            BesideCommand::Enter {
-                address,
-                user,
-                password,
-                ..
-            } => Attempt {
-                from: Start::Typed(address),
-                user: user.trim().to_owned(),
-                own: own(password),
-                asks: true,
-            },
             BesideCommand::SignIn { user, password, .. } => {
                 let (Some(before), Some(password)) = (before, own(Some(password))) else {
                     return;
                 };
                 // Whose server it is has to be settled first.
-                if !matches!(before.from, Start::Server(..)) || place.other.is_some() {
+                let Start::Server(service, _) = &before.from else {
+                    return;
+                };
+                if place.other.is_some() {
                     return;
                 }
+                let key = Some(Key::for_server(service, password));
                 let user = match user.trim() {
                     "" => before.user,
                     user => user.to_owned(),
@@ -426,22 +507,45 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 Attempt {
                     from: before.from,
                     user,
-                    own: Some(password),
+                    key,
                     asks: true,
                 }
             }
-            BesideCommand::TryAgain { .. } => match (&place.state, before) {
-                (BesideState::Failed(_), Some(before)) => Attempt {
-                    asks: true,
-                    ..before
-                },
-                _ => return,
-            },
-            BesideCommand::Leave { .. }
+            BesideCommand::TryAgain { .. }
+            | BesideCommand::Enter { .. }
+            | BesideCommand::Leave { .. }
             | BesideCommand::Show { .. }
             | BesideCommand::Look { .. } => return,
         };
         self.attempt(id, kind, attempt);
+    }
+
+    /// Once more what did not work. Whatever that was, something happens.
+    async fn try_again(&mut self, id: AccountId, kind: BesideKind) {
+        let Some(places) = self.beside.get_mut(&id) else {
+            return;
+        };
+        let place = places.of(kind);
+        if !matches!(place.state, BesideState::Failed(_)) {
+            return;
+        }
+        match (place.again.clone(), place.attempt.clone()) {
+            (Some(Again::Begin(attempt)), _) => self.begin_beside(id, &[kind], attempt).await,
+            // It went the way of `Leave` already.
+            (Some(Again::Leave), _) => {}
+            (None, Some(before)) => {
+                let attempt = Attempt {
+                    asks: true,
+                    ..before
+                };
+                self.attempt(id, kind, attempt);
+            }
+            // What the account has could not be read.
+            (None, None) => {
+                place.state = BesideState::Unknown;
+                self.know_places(id).await;
+            }
+        }
     }
 
     /// Starts an attempt in place of the one before.
@@ -459,6 +563,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         place.generation = generation;
         place.named = None;
         place.other = None;
+        place.again = None;
         place.state = match &attempt.from {
             Start::Address | Start::Typed(_) => BesideState::Looking,
             Start::Server(service, _) => BesideState::Checking {
@@ -539,7 +644,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     (End::Refused, Some(server)) => {
                         // It was wrong, so it isn't kept.
                         if let Some(attempt) = &mut place.attempt {
-                            attempt.own = None;
+                            attempt.key = None;
                         }
                         BesideState::NeedsPassword { server, user }
                     }
@@ -553,6 +658,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Step::Written(Ok(false)) => {
                 place.state = BesideState::Unknown;
                 place.attempt = None;
+                place.again = None;
             }
             Step::Written(Ok(true)) => {
                 let service = match place.attempt.as_ref().map(|attempt| &attempt.from) {
@@ -579,11 +685,14 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             return;
         };
         // From here on nothing is typed any more, and "Try again" reads the keyring.
-        let own = places.of(kind).attempt.as_mut();
-        let Some((own, at)) = own.and_then(|attempt| Some((attempt.own.take()?, attempt.at()?)))
+        let done = places.of(kind).attempt.as_mut();
+        let Some((key, at)) = done.and_then(|attempt| Some((attempt.key.take()?, attempt.at()?)))
         else {
             return;
         };
+        if !key.is_own() {
+            return;
+        }
         let other = match kind {
             BesideKind::Calendars => BesideKind::Contacts,
             BesideKind::Contacts => BesideKind::Calendars,
@@ -594,7 +703,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         }
         if let Some(attempt) = place.attempt.clone().filter(|has| has.at() == Some(at)) {
             let attempt = Attempt {
-                own: Some(own),
+                key: Some(key),
                 ..attempt
             };
             self.attempt(id, other, attempt);
@@ -613,6 +722,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         place.generation = generation;
         place.named = None;
         place.other = None;
+        place.again = Some(Again::Leave);
         self.write_beside(id, kind, generation, None);
     }
 
@@ -652,6 +762,16 @@ impl Places {
 }
 
 impl Attempt {
+    /// Looks where the address leads.
+    const fn by_address(asks: bool) -> Self {
+        Self {
+            from: Start::Address,
+            user: String::new(),
+            key: None,
+            asks,
+        }
+    }
+
     /// The server and the user it is for, whatever is asked there.
     fn at(&self) -> Option<(Host, u16, String)> {
         let Start::Server(service, _) = &self.from else {
@@ -675,6 +795,28 @@ const fn origin_of(origin: my_mail_dav::Origin) -> DavOrigin {
         my_mail_dav::Origin::MailServer => DavOrigin::MailServer,
         my_mail_dav::Origin::Dns => DavOrigin::Dns,
         my_mail_dav::Origin::Website => DavOrigin::Website,
+    }
+}
+
+/// Whether a mail server is a program on this computer.
+fn is_here(host: &Host) -> bool {
+    host.as_str() == "localhost" || host.address().is_some_and(|ip| ip.is_loopback())
+}
+
+/// Whether the mail server belongs to whom the service belongs to: the same registered name, or the other name of its provider.
+pub(in crate::accounts) fn is_the_mails(
+    service: &Service,
+    mail: &str,
+    provider: Option<Provider>,
+) -> bool {
+    let Some(at) = place(service).and_then(|(host, _)| Domain::new(host.as_str())) else {
+        return false;
+    };
+    let at = at.registrable();
+    match provider {
+        Some(Provider::ICloud) if at == "icloud.com" => true,
+        Some(Provider::Gmx) if matches!(at, "gmx.de" | "gmx.net") => true,
+        _ => Domain::new(mail).is_some_and(|mail| mail.registrable() == at),
     }
 }
 
@@ -710,15 +852,26 @@ impl<R: Records, V: Vault> Trying<'_, R, V> {
             attempt.user = self.usual_user(origin, &servers);
         }
         if origin == DavOrigin::Known {
-            attempt.own = attempt.own.take().map(|password| tidy(&ready, password));
+            let key = attempt.key.take();
+            attempt.key = key.map(|key| key.written(|password| tidy(&ready, password)));
         }
         attempt.from = Start::Server(Box::new(service.clone()), origin);
+        // Its name is known to the user or to my-mail, or it is the mail server's own: the types of `crates/dav` see to it.
+        if let Some(key) = &mut attempt.key {
+            key.settle(&service);
+        }
+        let shown = attempt.key.as_ref();
+        let shown = shown.and_then(|key| key.show(&service, servers.incoming()));
+        let own = match shown.ok_or(End::Refused)? {
+            Shown::Own(password) => Some(password.clone()),
+            Shown::Mails => None,
+        };
         checking(name(&service));
 
         // One after the other: a password that is wrong would be shown twice.
         let _turn = self.turn.now.lock().await;
         let refusal = refusal(&service, &attempt.user);
-        let (password, of_mail) = if let Some(own) = &attempt.own {
+        let (password, of_mail) = if let Some(own) = &own {
             (own.clone(), None)
         } else {
             if self.turn.refused().contains(&refusal) {
@@ -743,11 +896,11 @@ impl<R: Records, V: Vault> Trying<'_, R, V> {
         match looked.await {
             Ok(()) => Ok(End::Works(Box::new(Now {
                 server,
-                own: attempt.own.clone(),
+                own,
                 of_mail,
             }))),
             Err(DavError::SignInRefused) => {
-                if attempt.own.is_none() {
+                if own.is_none() {
                     self.turn.refused().insert(refusal);
                 }
                 Err(End::Refused)
@@ -778,18 +931,24 @@ impl<R: Records, V: Vault> Trying<'_, R, V> {
             }
             Start::Address => {
                 let domain = self.address.rsplit('@').next().unwrap_or_default();
-                // A mail program on this computer is no server of calendars.
-                let is_program = |host: &Host| {
-                    host.as_str() == "localhost"
-                        || host.address().is_some_and(|ip| ip.is_loopback())
-                };
-                let mail = mail_host.as_ref().filter(|host| !is_program(host));
-                let mail = mail.map(|host| (host, only_public));
+                // A mail program on this computer has none, and its password is nobody else's.
+                if mail_host.as_ref().is_some_and(is_here) {
+                    return Err(End::Nothing);
+                }
+                let mail = mail_host.as_ref().map(|host| (host, only_public));
                 davs.finder.find(kind, domain, mail).await
             }
         };
         match found {
             Ok(Found::Confirm(named)) => Err(End::Named(Box::new(named))),
+            // The address alone names the provider here. Whoever typed a mail server of somebody else has a password for that one.
+            Ok(Found::Ready(service))
+                if matches!(from, Start::Address)
+                    && servers.origin() == Origin::Typed
+                    && !is_the_mails(&service, servers.incoming().host(), ready.provider()) =>
+            {
+                Err(End::Nothing)
+            }
             Ok(Found::Ready(service)) => {
                 let is_mails = place(&service).map(|(host, _)| host) == mail_host;
                 let origin = match from {

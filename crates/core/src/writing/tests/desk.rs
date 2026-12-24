@@ -53,6 +53,8 @@ struct Letter {
     draft: Option<DraftId>,
     /// The user threw it away and did not take that back.
     is_discarded: bool,
+    /// Undo was pressed after that, and nothing is heard of it yet. Both are right until then: a draft again, or thrown away.
+    is_wanted_back: bool,
     /// What may go along although it came in the moment in which the window went.
     late: BTreeSet<String>,
     sendings: Vec<Sending>,
@@ -420,6 +422,7 @@ impl<W: World> Desk<W> {
                 self.seen
                     .extend(files.flat_map(|text| letters_of(&text, "theirs")));
                 self.letters[letter].is_discarded = false;
+                self.letters[letter].is_wanted_back = false;
                 if is_beside && self.aside.is_some() {
                     // The user looks at two, and closes the third as it is.
                     let compose = content.compose;
@@ -450,6 +453,9 @@ impl<W: World> Desk<W> {
             }
             WritingEvent::NotOpened { compose, problem } => {
                 // One that was taken back stays a draft: the user is told that it did not open.
+                if let Some((_, letter)) = self.coming.iter().find(|(id, _)| *id == compose) {
+                    self.letters[*letter].is_wanted_back = false;
+                }
                 self.coming.retain(|(id, _)| *id != compose);
                 assert!(!problem.details.contains("UNIQUE"), "{problem:?}");
             }
@@ -527,12 +533,31 @@ impl<W: World> Desk<W> {
                 self.of_others += 1;
             }
             WritingEvent::Notice(
-                Notice::OtherKept { subject, .. } | Notice::CopyKept { subject, .. },
+                Notice::OtherKept {
+                    subject, was_sent, ..
+                }
+                | Notice::CopyKept {
+                    subject, was_sent, ..
+                },
             ) => {
                 self.of_others += 1;
-                // Whoever sends the one that is here after that knows of the other, which may be sent, too.
                 for letter in &mut self.letters {
-                    letter.are_two |= letter.words.first() == Some(&subject);
+                    // The other one is a draft there. Whoever sends the one that is here after that knows of it, and that it may be sent,
+                    // too, at any time.
+                    letter.are_two |= !was_sent && letter.words.first() == Some(&subject);
+                }
+                for open in [&mut self.window, &mut self.aside].into_iter().flatten() {
+                    let letter = &self.letters[open.letter];
+                    if was_sent
+                        && letter.words.first() == Some(&subject)
+                        && open.is_sending.is_some()
+                    {
+                        // It was sent there, and does not go from here before Send is pressed once more.
+                        open.may_stay = true;
+                        open.is_stopped = true;
+                        open.is_closing = false;
+                        open.pressed = None;
+                    }
                 }
             }
             WritingEvent::Notice(Notice::Failed { draft, .. }) if self.is_full => {
@@ -863,6 +888,21 @@ impl<W: World> Desk<W> {
                     self.send(WritingCommand::Discard { compose });
                 }
             }
+            Step::UndoUnheard(is_killed) => {
+                self.bench.hold_opening();
+                Box::pin(self.step(Step::UndoDiscard)).await;
+                self.bench.opening_is_held().await;
+                if is_killed {
+                    self.kill().await;
+                } else {
+                    self.quit().await;
+                }
+                let is_draft = |letter: &Letter| !letter.is_discarded;
+                assert!(
+                    self.letters.last().is_some_and(is_draft),
+                    "it was taken back"
+                );
+            }
             Step::UndoDiscard => {
                 let Some(letter) = self.last().filter(|_| self.window.is_none()) else {
                     return;
@@ -873,6 +913,7 @@ impl<W: World> Desk<W> {
                     let compose = self.bench.next_compose();
                     self.coming.push((compose, letter));
                     self.was_cut_off = true;
+                    self.letters[letter].is_wanted_back = true;
                     let draft = self.letters[letter].draft.unwrap();
                     self.send(WritingCommand::UndoDiscard {
                         draft,
@@ -1203,6 +1244,8 @@ impl<W: World> Desk<W> {
         self.ended_at = Some(tokio::time::Instant::now());
         self.bench.stop().await;
         self.hear_the_end();
+        let rows = self.bench.store.drafts().await.unwrap();
+        self.taken_back_unheard(&rows);
         self.ended_at = None;
         // Only now is all heard that was said before the end, such as why it is not sent.
         for open in [self.window.take(), self.aside.take()]
@@ -1219,6 +1262,16 @@ impl<W: World> Desk<W> {
         self.started = my_mail_model::Timestamp::now();
         self.bench.start();
         self.shown.clear();
+    }
+
+    /// my-mail ended before it said what became of Undo: what is stored tells it, and nothing but Undo makes a draft of what was thrown
+    /// away.
+    fn taken_back_unheard(&mut self, rows: &[my_mail_store::DraftRow]) {
+        for letter in &mut self.letters {
+            let row = rows.iter().find(|row| Some(row.id) == letter.draft);
+            let is_draft = row.is_some_and(|row| !row.dropped);
+            letter.is_discarded &= !(std::mem::take(&mut letter.is_wanted_back) && is_draft);
+        }
     }
 
     /// What was said before my-mail ended. What it asks for is not answered any more.
@@ -1239,6 +1292,7 @@ impl<W: World> Desk<W> {
         self.was_cut_off = true;
         self.is_mute = false;
         let rows = self.bench.store.drafts().await.unwrap();
+        self.taken_back_unheard(&rows);
         // That another device's version became a draft of its own was written down, and may not have been said.
         let mails = self.world.mails();
         for letter in &mut self.letters {

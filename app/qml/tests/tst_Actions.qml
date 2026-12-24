@@ -610,7 +610,8 @@ TestCase {
         compare(flow.children.filter(child => child.objectName === "categoryChip").length, 3)
         for (const child of flow.children)
             verify(child.width <= flow.width)
-        mouseClick(findChild(flow, "chipRemove"))
+        compare(findChild(flow, "chipRemove").background.width, Theme.controlXs)
+        mouseClick(findChild(flow, "chipRemove"), 12, 1)
         compare(flow.removed, ["Travel"])
     }
 

@@ -215,6 +215,7 @@ impl qobject::Toasts {
             Some(Offer::OpenDrafts(drafts, at)) => {
                 super::compose::run(|desk| desk.open_again(drafts, at));
             }
+            Some(Offer::SaveSignatures) => hub::save_signatures_again(),
             Some(Offer::Outbox(draft)) => hub::open_outbox(Some(draft)),
             None => {}
         }

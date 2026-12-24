@@ -11,6 +11,8 @@ Item {
     id: root
 
     required property var outbox
+    // In the list's place: what the arrow back says; empty where the list stands beside it.
+    property string backText
 
     signal leaveRequested()
 
@@ -25,6 +27,12 @@ Item {
             root.leaveRequested()
     }
 
+    Rectangle {
+        objectName: "outboxGround"
+        anchors.fill: parent
+        color: Theme.pane
+    }
+
     Toolbar {
         id: toolbar
 
@@ -34,6 +42,18 @@ Item {
         name: "Message"
         visible: root.outbox.currentRow >= 0
 
+        IconButton {
+            objectName: "outboxBack"
+            visible: root.backText.length > 0
+            iconName: "chevron-left"
+            text: root.backText
+            shortcut: "Esc"
+            onClicked: root.leaveRequested()
+        }
+        ToolbarPlace {
+            text: root.backText.length > 0 ? "Outbox" : ""
+            room: toolbar.width
+        }
         ToolbarButton {
             id: edit
 
@@ -200,7 +220,7 @@ Item {
                 width: parent.width
                 height: words.height + 2 * Theme.space14
                 radius: Theme.radiusCard
-                color: Theme.pane
+                color: Theme.window
                 border.width: Theme.borderWidth
                 border.color: Theme.border
 
@@ -272,8 +292,8 @@ Item {
 
                                 objectName: "outboxAction" + index
                                 size: Button.Small
-                                // What the core would do first, unless there is only a wait to cut short.
-                                variant: index === 0 && root.outbox.kind !== "files" ? Button.Primary : Button.Secondary
+                                // What the core advises, if it advises anything.
+                                variant: index === 0 && root.outbox.hasPrimary ? Button.Primary : Button.Secondary
                                 text: modelData
                                 onClicked: root.outbox.act(root.outbox.actions[index])
                             }

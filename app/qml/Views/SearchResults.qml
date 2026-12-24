@@ -27,6 +27,8 @@ FocusScope {
     signal boxRequested()
     // The keyboard wants to go to the message.
     signal messageRequested()
+    // A click opened the message of a row, here in the window.
+    signal rowClicked(point at)
     // The menu of the chosen message, at a point of `item`.
     signal menuRequested(Item item, var at, bool byKeyboard)
     // The search was closed: the folder is back, and the keyboard with it.
@@ -262,9 +264,10 @@ FocusScope {
                 windowActive: pane.windowActive
                 listFocused: listControl.activeFocus
                 focusShown: listControl.visualFocus && index === listControl.focusRow
-                onPressed: {
+                onPressed: (at) => {
                     listControl.forceActiveFocus(Qt.MouseFocusReason)
                     listControl.focusReason = Qt.MouseFocusReason
+                    pane.rowClicked(at)
                     pane.search.clickRow(index)
                 }
                 onMenuRequested: (at) => {

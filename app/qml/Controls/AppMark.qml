@@ -9,7 +9,7 @@ Rectangle {
     implicitWidth: Theme.appMarkSize
     implicitHeight: Theme.appMarkSize
     radius: Theme.radiusTile
-    color: Theme.accent
+    color: Theme.accentFill
     Accessible.ignored: true
 
     Icon {
@@ -23,7 +23,7 @@ Rectangle {
         objectName: "markLines"
         glyph: "app-mark-lines"
         size: mark.width
-        color: Theme.accent
+        color: Theme.accentFill
     }
 
     Icon {

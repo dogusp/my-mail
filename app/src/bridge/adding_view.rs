@@ -232,6 +232,7 @@ impl AddingView {
         self.around.forget_refusal();
         self.around.from_form = false;
         self.address_problem.clear();
+        self.card.wrong_field = "";
         self.wants_fields = self.kind == "other";
         self.purpose = Purpose::Add(address.to_owned());
         self.account = None;
@@ -400,6 +401,8 @@ impl AddingView {
         if self.card.state != "by-hand" {
             return Vec::new();
         }
+        // What was wrong is looked at anew, so that the same mistake is said again.
+        self.mark(FieldProblems::default(), FieldProblems::default());
         vec![adding(AddingCommand::UseServers(Box::new(typed)))]
     }
 
@@ -407,6 +410,8 @@ impl AddingView {
         if self.card.state != "paste-client" {
             return Vec::new();
         }
+        self.card.wrong_field = "";
+        self.card.field_problem.clear();
         vec![adding(AddingCommand::PasteClient {
             id: id.trim().to_owned(),
             secret,
@@ -577,6 +582,7 @@ impl AddingView {
             AddingState::AlreadyAdded { existing } => self.account = Some(existing.id),
             _ => {}
         }
+        self.around.is_here = self.account.is_some();
         let Some(card) = cards::card(state, &self.around, clock) else {
             return;
         };

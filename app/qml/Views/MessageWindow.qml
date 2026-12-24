@@ -128,6 +128,8 @@ Window {
             reading: window.reading
             commands: window.commands
             htmlView: window.htmlView
+            // Its lower corners are the window's, inside the frame.
+            cornerRadius: window.rounded ? Theme.radiusCard - window.frameWidth : 0
             actions: window.tools?.actions ?? null
             replySlot: window.replying && window.partsOf ? inlineReply : null
             onMoreRequested: (button, byKeyboard) => (overlay.item as ActionsHost)?.openMoreMenu(button, byKeyboard)
@@ -166,9 +168,6 @@ Window {
             WindowButtons {
                 id: buttons
 
-                anchors.right: parent.right
-                anchors.rightMargin: Theme.space6
-                anchors.verticalCenter: parent.verticalCenter
                 hostWindow: window
                 closeText: "Close"
             }

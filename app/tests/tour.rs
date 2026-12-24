@@ -86,10 +86,10 @@ fn signs_in_reads_a_message_and_closes() {
     };
     let log = stage.log();
     log.expect("screen shown screen=\"first-start\"");
-    stage.sees("Add a Microsoft account");
+    stage.sees("Microsoft");
     stage.picture("1-first-start");
 
-    stage.press("Add a Microsoft account");
+    stage.press("Microsoft");
     stage.log().expect_each(&[
         "accounts shown count=1",
         "screen shown screen=\"accounts\"",

@@ -691,6 +691,35 @@ async fn a_program_on_this_computer_is_trusted_by_its_fingerprint() {
     assert_eq!(kept.outgoing().pinned(), Some(fingerprint.as_bytes()));
 }
 
+#[tokio::test]
+async fn a_certificate_is_not_asked_about_again_for_a_mistyped_password() {
+    let own = Authority::new("A program here").server(&["127.0.0.1"]);
+    let mut world = World::with(|imap, smtp| {
+        imap.tls = Tls::First(own.clone());
+        smtp.tls = Tls::Later(own);
+    })
+    .await;
+    let mut mistyped = servers("127.0.0.1");
+    mistyped.password = typed("not this");
+    by_hand(&mut world, ANN, mistyped).await;
+    let failure = world.failed().await;
+    assert!(matches!(
+        failure.incoming.unwrap().problem,
+        Problem::LocalProgram { .. }
+    ));
+    world.press(AddingCommand::TrustProgram);
+    let failure = world.failed().await;
+    assert_eq!(failure.incoming.unwrap().problem, Problem::WrongPassword);
+
+    // The same servers with the right password: no question in between.
+    world.press(AddingCommand::EnterServers);
+    assert!(matches!(world.state().await, AddingState::ByHand { .. }));
+    world.press(AddingCommand::UseServers(Box::new(servers("127.0.0.1"))));
+    let (account, _) = world.added().await;
+    let kept = world.bench.records.store.mail_servers(account.id).await;
+    assert!(kept.unwrap().unwrap().incoming().pinned().is_some());
+}
+
 /// Checks the servers a person types.
 pub(super) async fn by_hand(world: &mut World, address: &str, servers: TypedServers) {
     world.start(address);

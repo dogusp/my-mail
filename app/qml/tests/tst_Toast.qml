@@ -543,7 +543,7 @@ TestCase {
         for (const height of [420, 300, 120]) {
             window.height = height
             tryVerify(() => h.toast.parent.height === height)
-            wait(50)
+            verify(waitForPolish(testCase.Window.window))
             verify(h.toast.y >= 0 && h.toast.y + h.toast.height <= height, height + ": " + h.toast.y)
         }
     }

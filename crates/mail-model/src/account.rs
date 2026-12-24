@@ -86,6 +86,12 @@ impl AccountKind {
     pub const fn is_microsoft(self) -> bool {
         matches!(self, Self::WorkOrSchool | Self::Personal)
     }
+
+    /// Whether my-mail can have the server answer while the user is away: at Microsoft so far.
+    #[must_use]
+    pub const fn has_automatic_replies(self) -> bool {
+        self.is_microsoft()
+    }
 }
 
 /// Who an account is at Microsoft: the directory and the user in it, the `tid` and `oid` claims
@@ -442,9 +448,11 @@ mod tests {
         ] {
             let address: EmailAddress = address.parse().unwrap();
             assert_eq!(AccountKind::of(&identity, &address), kind, "{address}");
-            assert!(!kind.is_microsoft());
+            assert!(!kind.is_microsoft() && !kind.has_automatic_replies());
         }
-        assert!(K::Personal.is_microsoft() && K::WorkOrSchool.is_microsoft());
+        for kind in [K::Personal, K::WorkOrSchool] {
+            assert!(kind.is_microsoft() && kind.has_automatic_replies());
+        }
         assert_eq!(K::Gmail.word(), K::Personal.word());
         assert_eq!(K::GoogleWorkspace.word(), K::WorkOrSchool.word());
         assert_eq!(K::MailServer.word(), None);

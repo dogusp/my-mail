@@ -26,6 +26,8 @@ TestCase {
             property alias accounts: accounts
             property alias toasts: toasts
             property alias signIn: signIn
+            property alias adding: adding
+            property alias accountPage: accountPage
             property alias host: host
 
             width: testCase.width
@@ -46,6 +48,12 @@ TestCase {
             Core.SignIn {
                 id: signIn
             }
+            Core.AddAccount {
+                id: adding
+            }
+            Core.AccountPage {
+                id: accountPage
+            }
 
             Button {
                 id: opener
@@ -62,6 +70,8 @@ TestCase {
                 settings: settings
                 accounts: accounts
                 signIn: signIn
+                adding: adding
+                accountPage: accountPage
             }
 
             ToastHost {
@@ -341,7 +351,7 @@ TestCase {
         const dialog = h.dialog.signInDialog
         dialog.openFromKeyboard()
         verify(dialog.visible && !dialog.opened, "it still fades in")
-        const first = dialog.card.firstActionOf(h.signIn.state)
+        const first = dialog.card.firstAction()
         verify(first.activeFocus)
         keyClick(Qt.Key_Tab)
         verify(!first.activeFocus)
@@ -384,7 +394,7 @@ TestCase {
     function test_back_to_the_start_closes_the_card() {
         const h = make()
         const page = openFromKeyboard(h)
-        h.dialog.signInDialog.open()
+        h.dialog.signInDialog.show(false, "Sign in again", true)
         tryVerify(() => h.dialog.signInDialog.opened)
         h.signIn.finished("")
         tryVerify(() => !h.dialog.signInDialog.visible)
@@ -549,7 +559,7 @@ TestCase {
         compare(down.enabled, data.down)
         verify(remove.destructive)
         compare(remove.text, "Remove from my-mail")
-        compare(page.menu.count, 5, "four items and a separator")
+        compare(page.menu.count, 7, "five items and two separators")
     }
 
     function test_move_from_the_menu() {
@@ -607,7 +617,7 @@ TestCase {
         wait(100)
         list.activeFocusChanged.disconnect(count)
         compare(taken, 0, "the list behind had the keyboard")
-        verify(h.dialog.signInDialog.contentItem.activeFocus)
+        verify(h.dialog.signInDialog.card.activeFocus)
     }
 
     function test_remove_and_undo_with_the_toast() {
@@ -854,23 +864,91 @@ TestCase {
     function test_add_an_account_opens_the_card_over_settings() {
         const h = make()
         const page = openFromKeyboard(h)
-        compare(h.signIn.state, "first-start")
-        // The dialog never shows first start's words: the sign-in has started when it opens.
-        let stateWhenOpening = ""
-        h.dialog.signInDialog.aboutToShow.connect(() => { stateWhenOpening = h.signIn.state })
+        // The account before was the first start's, where no dialog was closed after it.
+        h.signIn.state = "signed-in"
         mouseClick(page.addButton)
-        compare(stateWhenOpening, "waiting")
         tryVerify(() => h.dialog.signInDialog.opened)
-        compare(h.signIn.calls, ["start"])
+        // The address comes first, without the welcome of the first start.
+        compare(h.adding.calls, ["open"])
+        compare(h.signIn.calls, ["cancel"])
+        compare(h.signIn.state, "first-start")
+        verify(!findChild(h.dialog.signInDialog.contentItem, "welcome").visible)
         compare(h.accounts.calls, [])
         compare(h.dialog.signInDialog.title, "Add an account")
         verify(!h.dialog.signInDialog.card.framed)
         compare(h.dialog.signInDialog.width, Theme.signInCardWidth)
+        const field = findChild(h.dialog.signInDialog.card, "addressField")
+        tryVerify(() => field.input.activeFocus, 1000, "the address has the focus")
+        // An address at Microsoft: its sign-in, and Esc back to the address.
+        h.signIn.state = "waiting"
         tryVerify(() => findChild(h.dialog.signInDialog.card, "secondaryAction").activeFocus,
                   1000, "Cancel has the focus")
         keyClick(Qt.Key_Escape)
+        h.signIn.finished("")
+        verify(h.dialog.signInDialog.visible, "the address is there again")
+        tryVerify(() => field.input.activeFocus)
+        // A card of another provider: Esc is Back there, and closes the first card.
+        h.adding.put("looking")
+        tryVerify(() => findChild(h.dialog.signInDialog.card, "button-cancel").activeFocus)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => field.input.activeFocus)
+        verify(h.dialog.signInDialog.visible)
+        keyClick(Qt.Key_Escape)
         tryVerify(() => !h.dialog.signInDialog.visible)
         verify(h.dialog.visible, "Settings is still open")
+        // Its Cancel closes at once.
+        mouseClick(page.addButton)
+        tryVerify(() => h.dialog.signInDialog.opened)
+        h.adding.finished("")
+        tryVerify(() => !h.dialog.signInDialog.visible)
+    }
+
+    // The menu's "Account settings…" leads to the account's own page, and back to the list.
+    function test_an_accounts_own_page() {
+        const h = make()
+        const page = openFromKeyboard(h)
+        page.openMenu(1, null, true)
+        tryVerify(() => page.menu.opened)
+        const line = findChild(page.menu.contentItem, "menuSettings")
+        compare(line.text, "Account settings…")
+        line.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(h.dialog, "subPage", "account")
+        compare(h.accountPage.calls, ["open a2"])
+        tryVerify(() => h.dialog.page.backButton.activeFocus)
+        // The card for what is changed opens over it, under the row's name.
+        const change = findChild(h.dialog.page, "change-servers")
+        change.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => h.accountPage.calls.length === 2)
+        h.adding.put("by hand")
+        h.dialog.showCard()
+        tryVerify(() => h.dialog.signInDialog.opened)
+        compare(h.dialog.signInDialog.title, "Servers and password")
+        h.adding.finished("a2")
+        tryVerify(() => !h.dialog.signInDialog.visible)
+        h.dialog.page.backButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(h.dialog, "subPage", "")
+        tryVerify(() => h.dialog.accountsPage && h.dialog.accountsPage.listControl.activeFocus)
+        compare(h.accountPage.shown, false)
+        // Removed meanwhile: the list is shown again.
+        h.dialog.openAccount("a2", true)
+        compare(h.dialog.subPage, "account")
+        h.accountPage.shown = false
+        compare(h.dialog.subPage, "")
+    }
+
+    // An account with a password asks for one, not for a sign-in.
+    function test_the_word_of_an_account_with_a_password() {
+        const h = make()
+        h.adding.withPassword = ["a3"]
+        const page = openFromKeyboard(h)
+        compare(rowAt(page, 2).signInButton.text, "Enter password")
+        compare(rowAt(page, 0).signInWord, "Sign in again")
+        page.openMenu(2, null, true)
+        tryVerify(() => page.menu.opened)
+        compare(findChild(page.menu.contentItem, "menuSignInAgain").text, "Enter password")
     }
 
     // The card remembers where its focus was ("Go to it" in state 5); opened again on a state
@@ -884,9 +962,11 @@ TestCase {
         h.signIn.state = "already-here"
         tryVerify(() => findChild(h.dialog.signInDialog.card, "primaryAction").activeFocus,
                   1000, "Go to it has the focus")
+        // Back to the address, and out.
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => findChild(h.dialog.signInDialog.card, "addressField").input.activeFocus)
         keyClick(Qt.Key_Escape)
         tryVerify(() => !h.dialog.signInDialog.visible)
-        h.signIn.state = "first-start"
         const hidden = []
         const record = () => {
             const item = h.host.Window.window.activeFocusItem
@@ -900,8 +980,8 @@ TestCase {
         record()
         h.host.Window.window.activeFocusItemChanged.disconnect(record)
         compare(hidden, [])
-        verify(findChild(h.dialog.signInDialog.card, "secondaryAction").activeFocus,
-               "Cancel has the focus")
+        verify(findChild(h.dialog.signInDialog.card, "addressField").input.activeFocus,
+               "the address has the focus")
     }
 
     function test_a_click_on_a_row_selects_it() {
@@ -937,6 +1017,8 @@ TestCase {
         keyClick(Qt.Key_Space)
         tryVerify(() => page.menu.opened)
         verify(findChild(page.menu.contentItem, "menuSignInAgain").activeFocus)
+        keyClick(Qt.Key_Down)
+        verify(findChild(page.menu.contentItem, "menuSettings").activeFocus)
         keyClick(Qt.Key_Down)
         verify(findChild(page.menu.contentItem, "menuMoveDown").activeFocus,
                "Down skips the disabled Move up")

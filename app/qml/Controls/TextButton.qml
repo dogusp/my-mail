@@ -4,7 +4,7 @@ import MyMail
 
 // A text button (DESIGN §3.3 `tx`): 32 tall, no fill or outline, 14/500 text in `accent`. Under
 // the pointer it gets the `hover` overlay and its text turns `accentHover`. `tone` gives the
-// muted (Back) or soft (Details) look, `strong` the 600 weight of a toast's action, and
+// muted (Back) or soft (Details) look or stands on a chosen row (`accentOn`), `strong` the 600 weight of a toast's action, and
 // `iconName` a leading glyph (a 14 px chevron for Back, 12 px for Details). A click acts without
 // taking the focus (DESIGN §4.3).
 T.Button {
@@ -13,7 +13,8 @@ T.Button {
     enum Tone {
         Accent,
         Muted,
-        Soft
+        Soft,
+        AccentOn
     }
 
     property int tone: TextButton.Accent
@@ -30,6 +31,7 @@ T.Button {
     readonly property color toneColor: !enabled ? Theme.faint
                                      : tone === TextButton.Muted ? Theme.muted
                                      : tone === TextButton.Soft ? Theme.textSoft
+                                     : tone === TextButton.AccentOn ? Theme.accentOn
                                      : hovered || down ? Theme.accentHover
                                      : Theme.accent
 

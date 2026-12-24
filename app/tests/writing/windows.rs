@@ -105,3 +105,39 @@ fn a_half_typed_recipient_is_kept_when_the_window_closes() {
     assert_eq!(sends(&desk), 0);
     end(app);
 }
+
+/// Nobody waits for a field: the letters typed as soon as the window has the keyboard are all there.
+#[test]
+fn what_is_typed_into_a_new_window_at_once_is_in_it() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    for (at, name) in ["sam", "alex", "kim"].into_iter().enumerate() {
+        app.press(&[keysym::CONTROL, key(b'n')]);
+        go_to_new_window(&mut app);
+        // The keyboard has left the main window; whether a field has it is not asked.
+        app.expect("main window active active=false");
+        app.type_text(name);
+        app.press(&[keysym::SHIFT, key(b'2')]);
+        app.type_text("example.com");
+        app.press(&[keysym::RETURN]);
+        tab_to(&mut app, "subjectInput");
+        app.type_text("plan");
+        app.press(&[keysym::CONTROL, key(b's')]);
+        desk.wait_until("the draft has its reader", |desk| {
+            let mailbox = desk.graph.mailbox();
+            let wanted = format!("{name}@example.com");
+            mailbox
+                .messages
+                .values()
+                .filter(|one| one.folder == "f-drafts")
+                .count()
+                == at + 1
+                && format!("{:?}", mailbox.messages).contains(&wanted)
+        });
+        app.press(&[keysym::CONTROL, key(b'w')]);
+        app.expect("writing windows shown windows=0");
+        go_back(&mut app);
+    }
+    end(app);
+}

@@ -2,15 +2,14 @@
 
 use std::sync::atomic::Ordering;
 
-use super::desk::{App, Desk, keysym, open_accounts};
-use super::{end, go_back, key, server, start, tab_to, write};
+use super::desk::{App, Desk, choose_microsoft, keysym, open_accounts};
+use super::{end, go_back, key, next_pane, server, start, tab_to, write};
 
 /// A signature with this name and text, from Settings → Writing with the keyboard on `button`.
 pub(super) fn add_signature(app: &mut App, button: &str, name: &str, text: &str) {
     tab_to(app, button);
     app.press(&[keysym::SPACE]);
     app.focus("signatureNameField");
-    std::thread::sleep(std::time::Duration::from_millis(500));
     app.type_text(name);
     tab_to(app, "signatureEditor");
     app.type_text(text);
@@ -35,6 +34,85 @@ fn text_of(desk: &Desk, folder: &str, subject: &str) -> String {
     own.remove(0).1
 }
 
+/// The database is busy when a signature is made: what is typed meanwhile is the new one's all the same.
+#[test]
+fn a_name_and_a_text_typed_at_once_are_the_new_signature_s() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    app.press(&[keysym::CONTROL, key(b',')]);
+    app.focus("settingsNavigation");
+    app.press(&[keysym::HOME]);
+    for _ in 0..3 {
+        app.press(&[keysym::DOWN]);
+    }
+    tab_to(&mut app, "addFirstSignature");
+    let lock = app.lock_the_store(&desk);
+    app.press(&[keysym::SPACE]);
+    app.type_text("lon");
+    drop(lock);
+    app.type_text("g");
+    tab_to(&mut app, "signatureEditor");
+    app.type_text("regards");
+    tab_to(&mut app, "newChoice0");
+    app.press(&[keysym::SPACE]);
+    app.press(&[keysym::HOME]);
+    app.press(&[keysym::RETURN]);
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    write(&mut app, "plan", "hello");
+    app.press(&[keysym::CONTROL, key(b's')]);
+    desk.wait_until("the draft has the signature", |desk| {
+        let drafts = server(desk, "f-drafts");
+        drafts.len() == 1 && drafts[0].1.contains("regards")
+    });
+    end(app);
+    let kept = desk.signatures();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, "long");
+    assert!(kept[0].1.contains("regards"));
+}
+
+#[test]
+fn a_new_signature_that_cannot_be_written_down_loses_nothing() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    app.expected_warnings
+        .push("a signature could not be written");
+    app.press(&[keysym::CONTROL, key(b',')]);
+    app.focus("settingsNavigation");
+    app.press(&[keysym::HOME]);
+    for _ in 0..3 {
+        app.press(&[keysym::DOWN]);
+    }
+    tab_to(&mut app, "addFirstSignature");
+    let lock = app.lock_the_store(&desk);
+    app.press(&[keysym::SPACE]);
+    app.focus("signatureNameField");
+    app.type_text("long");
+    tab_to(&mut app, "signatureEditor");
+    app.type_text("regards");
+    app.expect("toast shown");
+    drop(lock);
+    // The page is left, and what was typed with it. "Try again" is the toast's button.
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    let mut panes = (0..8).map(|_| next_pane(&mut app));
+    assert!(panes.any(|place| place.contains("item=toastAction ")));
+    app.press(&[keysym::RETURN]);
+    write(&mut app, "plan", "hello");
+    app.press(&[keysym::CONTROL, key(b's')]);
+    desk.wait_until("the draft is saved", |desk| {
+        server(desk, "f-drafts").len() == 1
+    });
+    end(app);
+    let kept = desk.signatures();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, "long");
+    assert!(kept[0].1.contains("regards"));
+}
+
 #[test]
 fn a_mail_gets_the_signature_of_its_account_and_kind() {
     let Some((desk, mut app)) = start() else {
@@ -44,6 +122,7 @@ fn a_mail_gets_the_signature_of_its_account_and_kind() {
     desk.person.store(1, Ordering::SeqCst);
     tab_to(&mut app, "addAccount");
     app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect("accounts shown count=2");
     app.expect("sign-in finished with_account=true");
     desk.wait_until("the second account is saved", |desk| {

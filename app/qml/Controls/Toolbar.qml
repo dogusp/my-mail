@@ -64,7 +64,8 @@ FocusScope {
             readonly property Binding policy: Binding {
                 target: part.modelData
                 property: "focusPolicy"
-                value: part.modelData === bar.stop ? Qt.TabFocus : Qt.NoFocus
+                // One that is hidden with the keyboard on it keeps it until that has gone on.
+                value: part.modelData === bar.stop || part.modelData.activeFocus ? Qt.TabFocus : Qt.NoFocus
             }
             readonly property Connections watch: Connections {
                 target: part.modelData

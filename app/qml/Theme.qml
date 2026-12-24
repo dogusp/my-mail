@@ -22,35 +22,42 @@ QtObject {
 
     // --- Colours by role (§2.1) ----------------------------------------------------------------
 
-    // Surfaces. A raised surface is never darker than what is under it.
-    readonly property color window: dark ? "#14171c" : "#e1e4ea"
-    readonly property color pane: dark ? "#1a1e24" : "#e9ecf0"
-    readonly property color raised: dark ? "#232830" : "#e9ecf0"
+    // Surfaces: what is read stands on `pane`, what surrounds it on `window`. A card or field is
+    // filled with the other of the two, so it always differs from what is round it.
+    readonly property color window: dark ? "#323232" : "#ececec"
+    readonly property color pane: dark ? "#1e1e1e" : "#ffffff"
+    readonly property color raised: dark ? "#383838" : "#fafafa"
 
     // Lines. Higher contrast draws every border strong.
-    readonly property color borderStrong: dark ? "#4a5361" : "#a3adba"
-    readonly property color border: highContrast ? borderStrong : (dark ? "#2c323b" : "#c5ccd6")
+    readonly property color borderStrong: dark ? "#656565" : "#b2b2b2"
+    readonly property color border: highContrast ? borderStrong : (dark ? "#464646" : "#d5d5d5")
 
     // Text. `faint` is for disabled text and icons only: it never carries information.
-    readonly property color text: dark ? "#e6e9ef" : "#232831"
-    readonly property color textSoft: dark ? "#c9cfd8" : "#3a414c"
-    readonly property color muted: highContrast ? textSoft : (dark ? "#9aa3b2" : "#565d6a")
-    readonly property color faint: dark ? "#6b7381" : "#7d8592"
+    readonly property color text: dark ? "#e0e0e0" : "#242424"
+    readonly property color textSoft: dark ? "#d0d0d0" : "#3b3b3b"
+    readonly property color muted: highContrast ? textSoft : (dark ? "#b4b4b4" : "#636363")
+    readonly property color faint: dark ? "#8a8a8a" : "#8a8a8a"
 
-    // The accent and what is drawn on it, worked out by the core from the one chosen (§2.3).
+    // The accent, worked out by the core from the one chosen (§2.3). `accent` is for text, lines and
+    // marks; words on a fill stand on `accentFill`, and only marks stand on `controlOn`.
     readonly property color accent: Session.accent
-    readonly property color accentOn: Session.accentOn
     readonly property color accentHover: Session.accentHover
+    readonly property color accentFill: Session.accentFill
+    readonly property color accentFillHover: Session.accentFillHover
+    readonly property color accentFillPress: Session.accentFillPress
+    readonly property color accentOn: Session.accentOn
+    readonly property color controlOn: Session.controlOn
     // The envelope of the app mark: halfway between its tile and its letter, whatever the accent (§2.11).
-    readonly property color appMarkEnvelope: Qt.rgba((accent.r + accentOn.r) / 2, (accent.g + accentOn.g) / 2,
-                                                     (accent.b + accentOn.b) / 2, 1)
+    readonly property color appMarkEnvelope: Qt.rgba((accentFill.r + accentOn.r) / 2,
+                                                     (accentFill.g + accentOn.g) / 2,
+                                                     (accentFill.b + accentOn.b) / 2, 1)
     readonly property color link: accent
 
-    // Selection, and the neutral fills that sit at the same level. A disabled primary button is
+    // The quiet selection (what is chosen in a list of content is `accentFill`), and the neutral fills that sit at the same level. A disabled primary button is
     // filled with `selectionInactive` (§2.1, disabled controls).
     readonly property color selection: Session.selection
-    readonly property color selectionInactive: dark ? "#262e3a" : "#d6dce4"
-    readonly property color avatar: dark ? "#262e3a" : "#d9dfe7"
+    readonly property color selectionInactive: dark ? "#464646" : "#dcdcdc"
+    readonly property color avatar: dark ? "#3c3c3c" : "#e0e0e0"
     // What a message with colours of its own is shown on, in both themes.
     readonly property color paper: "#ffffff"
     readonly property color paperText: "#232831"
@@ -58,14 +65,16 @@ QtObject {
     // The words that were searched for, on it.
     readonly property color paperSelection: Session.paperSelection
 
-    // State overlays, drawn over whatever is underneath (§2.12 opacities). A primary button
-    // under the pointer is filled with `accentHover` instead; pressed, it gets `accentOn` at the
-    // press opacity over that fill (§2.1).
+    // State overlays, drawn over whatever is underneath (§2.12 opacities). A primary button has
+    // fills of its own instead (§2.1).
     readonly property real hoverOpacity: dark ? 0.07 : 0.06
     readonly property real pressOpacity: dark ? 0.11 : 0.10
     readonly property color hover: Qt.rgba(text.r, text.g, text.b, hoverOpacity)
     readonly property color press: Qt.rgba(text.r, text.g, text.b, pressOpacity)
-    readonly property color accentPressOverlay: Qt.rgba(accentOn.r, accentOn.g, accentOn.b, pressOpacity)
+    // The circle of a window button, and the one round a chip's ×.
+    readonly property color titleButton: Qt.rgba(text.r, text.g, text.b, 0.09)
+    readonly property color titleButtonHover: Qt.rgba(text.r, text.g, text.b, 0.16)
+    readonly property color titleButtonPress: Qt.rgba(text.r, text.g, text.b, 0.20)
 
     readonly property color focusRing: accent
 
@@ -73,16 +82,16 @@ QtObject {
     readonly property color none: "transparent"
 
     // States. `warning` is text only in the account warning line (§2.1).
-    readonly property color positive: dark ? "#36c888" : "#146c43"
-    readonly property color warning: dark ? "#feca6e" : "#84550b"
-    readonly property color negative: dark ? "#f15e5f" : "#a11620"
+    readonly property color positive: dark ? "#55d976" : "#207a37"
+    readonly property color warning: dark ? "#ffde33" : "#685200"
+    readonly property color negative: dark ? "#ff7577" : "#7d1b1e"
     // A destructive menu item under the pointer.
-    readonly property color negativeHover: dark ? "#f47b7c" : "#a11620"
+    readonly property color negativeHover: dark ? "#ff9ea0" : "#7d1b1e"
 
     // Behind a modal dialog, in two layers: the window's own ground first, then `scrim`.
     readonly property real scrimTintOpacity: 0.45
     readonly property color scrimTint: Qt.rgba(window.r, window.g, window.b, scrimTintOpacity)
-    readonly property color scrim: dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(35 / 255, 40 / 255, 49 / 255, 0.20)
+    readonly property color scrim: dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(36 / 255, 36 / 255, 36 / 255, 0.20)
 
     // --- Elevation (§2.9) ----------------------------------------------------------------------
 
@@ -194,16 +203,17 @@ QtObject {
     readonly property int radiusSmall: 4
     readonly property int radiusControl: 6
     readonly property int radiusCard: 8
+    readonly property int radiusFloating: 10
     readonly property int radiusLarge: 12
     readonly property int radiusPill: 13
     readonly property int radiusBadge: 8
-    readonly property int radiusRemove: 10
+    readonly property int radiusRemove: 8
     readonly property int radiusProgress: 2
     readonly property int radiusTile: 14
 
     // --- Sizes (§2.7) --------------------------------------------------------------------------
 
-    readonly property int controlXs: scaled(20)
+    readonly property int controlXs: scaled(16)
     readonly property int controlSm: scaled(26)
     readonly property int controlMd: scaled(30)
     readonly property int control: scaled(32)
@@ -255,6 +265,10 @@ QtObject {
     // Cards, dialogs and menus.
     readonly property int signInCardWidth: 540
     readonly property int signInCardMinHeight: 480
+    // A kind of account on the first card, the circle of a numbered step, and "Why isn't it one click?".
+    readonly property int kindHeight: scaled(48)
+    readonly property int stepMark: scaled(22)
+    readonly property int whyWidth: 326
     readonly property int settingsWidth: 880
     readonly property int settingsHeight: 600
     readonly property int dialogMargin: 24
@@ -287,6 +301,9 @@ QtObject {
     readonly property int listPaneMax: 560
     readonly property int readingPaneMin: 420
     readonly property int folderPaneAutoHide: 1044
+    // Narrower than this a window shows one pane at a time (§3.44).
+    readonly property int onePaneBelow: 740
+    readonly property int searchWidthNarrow: 300
     readonly property int windowWidth: 1280
     readonly property int windowHeight: 800
     readonly property int windowMinWidth: 800
@@ -350,6 +367,12 @@ QtObject {
     readonly property int searchWidth: 460
     readonly property int searchMinWidth: 240
     readonly property int windowButtonsZone: 236
+    // The round window buttons, and the main menu beside them (§2.16).
+    readonly property int titleCircle: 24
+    readonly property int titleCircleGap: 3
+    readonly property int titleCircleInset: 10
+    readonly property int headerButtonsGap: 10
+    readonly property int mainMenuWidth: 276
     readonly property int paletteWidth: 560
     readonly property int paletteTop: 72
     readonly property int paletteRows: 8
@@ -444,6 +467,37 @@ QtObject {
     readonly property color inkBlue: "#1d6fd0"
     readonly property color inkPurple: "#7764d8"
     readonly property color inkMagenta: "#b34cb3"
+    // The shade each is shown in while writing; what is saved, copied and sent stays the colour above.
+    readonly property color inkBrownShown: dark ? "#b7936f" : "#92602e"
+    readonly property color inkGreyShown: dark ? "#939aa5" : "#646a75"
+    readonly property color inkRedShown: dark ? "#e07d88" : "#c7162b"
+    readonly property color inkOrangeShown: dark ? "#d88468" : "#bc4119"
+    readonly property color inkYellowShown: dark ? "#bc943b" : "#8d6100"
+    readonly property color inkGreenShown: dark ? "#72a67e" : "#2c793e"
+    readonly property color inkTealShown: dark ? "#68a4a2" : "#2b7573"
+    readonly property color inkBlueShown: dark ? "#659ddf" : "#1c69c6"
+    readonly property color inkPurpleShown: dark ? "#9c8ee3" : "#6c5bc5"
+    readonly property color inkMagentaShown: dark ? "#c980c9" : "#a345a3"
+
+    // The ten colours of text, in the order of the menu, as they are sent.
+    function inks(): list<color> {
+        return [inkBrown, inkGrey, inkRed, inkOrange, inkYellow,
+                inkGreen, inkTeal, inkBlue, inkPurple, inkMagenta]
+    }
+
+    // The shades of the ten, in the same order.
+    function inksShown(): list<color> {
+        return [inkBrownShown, inkGreyShown, inkRedShown,
+                inkOrangeShown, inkYellowShown, inkGreenShown,
+                inkTealShown, inkBlueShown, inkPurpleShown,
+                inkMagentaShown]
+    }
+
+    // How a colour of text is shown while writing: one that is not ours, of a mail begun elsewhere, as it is.
+    function inkShown(sent: color): color {
+        const at = inks().findIndex(ink => Qt.colorEqual(ink, sent))
+        return at < 0 ? sent : inksShown()[at]
+    }
 
     // Times, in milliseconds.
     readonly property int tooltipDelay: 600
@@ -475,19 +529,19 @@ QtObject {
     readonly property color categoryCranberry: dark ? "#df74a6" : "#d23b82"
     readonly property color categorySteel: dark ? "#8598b1" : "#708198"
     readonly property color categoryGrey: dark ? "#969696" : "#808080"
-    readonly property color categoryBlack: dark ? "#727272" : "#4e4e4e"
-    readonly property color categoryDarkRed: dark ? "#d3363a" : "#922528"
-    readonly property color categoryDarkOrange: dark ? "#b15b15" : "#773d0e"
-    readonly property color categoryDarkBrown: dark ? "#946940" : "#66482c"
-    readonly property color categoryDarkYellow: dark ? "#877200" : "#5a4c00"
-    readonly property color categoryDarkGreen: dark ? "#318336" : "#215925"
-    readonly property color categoryDarkTeal: dark ? "#147f77" : "#0e5751"
-    readonly property color categoryDarkOlive: dark ? "#6c7825" : "#4a5219"
-    readonly property color categoryDarkBlue: dark ? "#2a72ca" : "#1d4d89"
-    readonly property color categoryDarkPurple: dark ? "#8759d2" : "#5c3d8f"
-    readonly property color categoryDarkCranberry: dark ? "#ca397d" : "#8b2756"
-    readonly property color categoryDarkSteel: dark ? "#637387" : "#454f5d"
-    readonly property color categoryDarkGrey: dark ? "#727272" : "#4d4d4d"
+    readonly property color categoryBlack: dark ? "#828282" : "#4e4e4e"
+    readonly property color categoryDarkRed: dark ? "#da5458" : "#922528"
+    readonly property color categoryDarkOrange: dark ? "#ba6f31" : "#773d0e"
+    readonly property color categoryDarkBrown: dark ? "#a07a55" : "#66482c"
+    readonly property color categoryDarkYellow: dark ? "#94821c" : "#5a4c00"
+    readonly property color categoryDarkGreen: dark ? "#48914c" : "#215925"
+    readonly property color categoryDarkTeal: dark ? "#339089" : "#0e5751"
+    readonly property color categoryDarkOlive: dark ? "#7c873d" : "#4a5219"
+    readonly property color categoryDarkBlue: dark ? "#4483d0" : "#1d4d89"
+    readonly property color categoryDarkPurple: dark ? "#956dd7" : "#5c3d8f"
+    readonly property color categoryDarkCranberry: dark ? "#d1558f" : "#8b2756"
+    readonly property color categoryDarkSteel: dark ? "#768495" : "#454f5d"
+    readonly property color categoryDarkGrey: dark ? "#828282" : "#4d4d4d"
 
     // Popups and dialogs.
     readonly property int pickerWidth: 340
@@ -518,7 +572,7 @@ QtObject {
     readonly property int categoryDotRow: 8
     readonly property int categoryDotButton: 14
     readonly property int categoryDotGap: 5
-    readonly property int iconRemove: 9
+    readonly property int iconRemove: 8
     readonly property int rowAction: scaled(28)
     readonly property int weekdayHeight: scaled(24)
     readonly property int timeFieldWidth: scaled(62)
@@ -564,19 +618,19 @@ QtObject {
     readonly property int previewBarSecond: 25
     readonly property int previewBarThird: 36
     // The two themes' own colours in the pictures of them, whichever is on.
-    readonly property color previewDarkWindow: "#14171c"
-    readonly property color previewDarkAccent: "#62a9ef"
-    readonly property color previewDarkText: "#9aa3b2"
-    readonly property color previewDarkLine: "#4a5361"
-    readonly property color previewLightWindow: "#e1e4ea"
-    readonly property color previewLightAccent: "#005db9"
-    readonly property color previewLightText: "#565d6a"
-    readonly property color previewLightLine: "#a3adba"
+    readonly property color previewDarkWindow: "#323232"
+    readonly property color previewDarkAccent: "#47b0ff"
+    readonly property color previewDarkText: "#b4b4b4"
+    readonly property color previewDarkLine: "#656565"
+    readonly property color previewLightWindow: "#ececec"
+    readonly property color previewLightAccent: "#0062b8"
+    readonly property color previewLightText: "#636363"
+    readonly property color previewLightLine: "#b2b2b2"
     // The desktop's accent, as a wheel of four.
-    readonly property color wheelFirst: "#e95420"
-    readonly property color wheelSecond: "#0073e5"
-    readonly property color wheelThird: "#4b8501"
-    readonly property color wheelFourth: "#b34cb3"
+    readonly property color wheelFirst: "#ff9230"
+    readonly property color wheelSecond: "#0091ff"
+    readonly property color wheelThird: "#30d158"
+    readonly property color wheelFourth: "#db34f2"
     readonly property int menuRowTall: scaled(44)
     readonly property int replyLabelWidth: scaled(40)
     readonly property int replyDateWidth: scaled(190)

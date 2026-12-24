@@ -13,12 +13,14 @@ use std::collections::HashMap;
 use my_mail_core::commands::{CommandId, FolderFacts, Situation, takes_drop};
 use my_mail_core::palette::{Places, Recents, SettingPlace};
 use my_mail_core::{
-    AccountId, ActionEvent, Category, Event, FlagChange, FolderId, FolderRole, HistoryStep,
-    ListScope, MailAction, MailEvent, MessageId, ReadingTarget, Selection, SelectionFacts,
+    AccountId, AccountSummary, ActionEvent, Category, Event, FlagChange, FolderId, FolderRole,
+    HistoryStep, ListScope, MailAction, MailEvent, MessageId, ReadingTarget, Selection,
+    SelectionFacts,
 };
 
 use super::folders_view::Key;
 use super::mail_data::MailData;
+use super::reading_room::Place;
 
 /// What is selected in the list, as the list tells it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -73,14 +75,21 @@ pub(crate) struct Acting {
     pub(crate) agenda: bool,
     /// The window of a single message is in front: its message is acted on.
     pub(crate) in_window: bool,
-    /// The outbox does. Its messages have actions of their own.
-    pub(crate) outbox: bool,
+    /// What stands beside the folders when the agenda does not. The messages of the outbox have actions of
+    /// their own, and over the results the list's tabs are not on screen.
+    pub(crate) place: Place,
     /// What is read.
     pub(crate) reading: Option<ReadingTarget>,
+    /// It has a message that nobody was told of yet that it was seen, and that will count as read then.
+    pub(crate) unseen: bool,
+    /// What the user kept unread before it counted as read. It stays so until it is opened again.
+    kept_unread: Vec<ReadingTarget>,
     /// The newest message of what was shown last, and what that was.
     pub(crate) newest: Option<(ReadingTarget, MessageId)>,
-    /// The results of a search do: the list's tabs are not on screen.
-    pub(crate) searching: bool,
+    /// There is no reading pane beside the list: a message is opened in the list's place.
+    pub(crate) in_place: bool,
+    /// The window has room for one pane only.
+    pub(crate) one_pane: bool,
     /// The message shown is an invitation that can be answered.
     pub(crate) invitation: bool,
     /// Another time can be proposed for it.
@@ -165,12 +174,13 @@ impl Acting {
             return u64::MAX;
         }
         let same = choice.selection == self.choice.selection;
-        // What was heard last about it stays, so that mail that came in since is not touched.
+        // What was heard last about it stays, so that mail that came in since is not touched. An answer that is
+        // on its way is still about it.
         if !same {
             self.facts.clone_from(&choice.known);
+            self.request += 1;
         }
         self.choice = choice;
-        self.request += 1;
         self.request
     }
 
@@ -225,6 +235,14 @@ impl Acting {
         Some(selection)
     }
 
+    /// Something was done to the selection: what the core says about it from before that is not heard any
+    /// more. The question to ask it once that is done.
+    pub(crate) fn ask_again(&mut self) -> Option<(u64, Selection)> {
+        let selection = self.selection()?;
+        self.request += 1;
+        Some((self.request, selection))
+    }
+
     /// The same value with something else selected, for a moment.
     pub(crate) fn about<R>(&mut self, choice: &Choice, ask: impl FnOnce(&Self) -> R) -> R {
         let facts = std::mem::replace(&mut self.facts, choice.known.clone());
@@ -238,6 +256,9 @@ impl Acting {
     /// The user did this: what is known about the selection follows at once, so that the same key
     /// pressed again does the opposite.
     pub(crate) fn did(&mut self, action: &MailAction) {
+        if *action == MailAction::Read(false) && self.reads_soon() {
+            self.kept_unread.extend(self.reading.clone());
+        }
         let facts = &mut self.facts;
         match action {
             MailAction::Read(read) => facts.unread = if *read { 0 } else { facts.messages },
@@ -258,6 +279,39 @@ impl Acting {
             }
             _ => {}
         }
+    }
+
+    /// Whether what is read still counts as unread, and will not for long.
+    fn reads_soon(&self) -> bool {
+        self.unseen
+            && !self.choice.selecting
+            && self.facts.unread > 0
+            && self
+                .reading
+                .as_ref()
+                .is_some_and(|read| !self.kept_unread.contains(read))
+    }
+
+    /// This is opened, perhaps again: it may count as read from now on.
+    pub(crate) fn opens(&mut self, target: &ReadingTarget) {
+        self.kept_unread.retain(|kept| kept != target);
+    }
+
+    /// A message was seen where `target` is read. False when the user kept it unread; else it is read, and
+    /// what is known about the selection follows at once, before the core has written it.
+    pub(crate) fn seen(&mut self, target: Option<&ReadingTarget>, message: MessageId) -> bool {
+        let own = ReadingTarget::Message(message);
+        if self
+            .kept_unread
+            .iter()
+            .any(|kept| Some(kept) == target || *kept == own)
+        {
+            return false;
+        }
+        if target.is_some() && self.reading.as_ref() == target && !self.choice.selecting {
+            self.facts.unread = self.facts.unread.saturating_sub(1);
+        }
+        true
     }
 
     pub(crate) fn categories(&self, account: AccountId) -> &[Category] {
@@ -316,11 +370,13 @@ impl Acting {
             list: self.list.scope,
             list_unread: self.list.unread,
             can_undo: self.history.is_some() || self.toast_undo,
+            signed_out: self.all_accounts(|account| self.data.needs_sign_in(account.id)),
+            no_replies: self.all_accounts(|account| !account.kind.has_automatic_replies()),
+            no_reading_pane: self.agenda || self.one_pane,
             ..Situation::default()
         };
-        // A search stands over the outbox too, and what is read then is a result.
-        let away = !self.in_window && (self.agenda || self.outbox && !self.searching);
-        now.tabs = self.list.tabs && !away && !self.searching && !self.in_window;
+        let away = !self.in_window && (self.agenda || self.place == Place::Outbox);
+        now.tabs = self.list.tabs && !away && self.place == Place::List && !self.in_window;
         if away || self.choice.selection.is_none() {
             return now;
         }
@@ -336,9 +392,21 @@ impl Acting {
         now.selected_in_trash = place.is_some_and(|id| self.in_trash(id));
         now.invitation = self.invitation;
         now.takes_proposals = self.takes_proposals;
-        now.one_to_answer = self.to_answer().is_some();
+        // Without the reading pane a conversation is read when it is answered, and its newest message is
+        // known then.
+        let unread = self.in_place
+            && !self.choice.selecting
+            && matches!(self.reading, Some(ReadingTarget::Conversation(_)));
+        now.one_to_answer = unread || self.to_answer().is_some();
+        now.read_soon = self.reads_soon();
         now.pictures_allowed = !self.allowed_senders.is_empty();
         now
+    }
+
+    /// Whether there are accounts, and `is` holds for each.
+    fn all_accounts(&self, is: impl Fn(&AccountSummary) -> bool) -> bool {
+        let accounts = self.data.accounts();
+        !accounts.is_empty() && accounts.iter().all(is)
     }
 
     /// The message a reply is to: the one that is read, or the newest of the conversation.
@@ -447,13 +515,17 @@ impl Acting {
 #[cfg(test)]
 pub(crate) mod tests {
     use my_mail_core::{
-        AccountCategories, AccountKind, AccountSummary, CategoryColour, CategoryName,
-        FavouriteFolder, FolderName, FolderRow, ListId, MessageId, UndoHistory,
+        AccountCategories, AccountKind, AccountSummary, Activity, CategoryColour, CategoryName,
+        ConversationKey, FavouriteFolder, FolderName, FolderRow, ListId, MessageId, UndoHistory,
     };
 
     use my_mail_core::writing::DraftId;
 
-    use super::super::mail_data::tests::{account, favourites, folder, folder_id, tree};
+    use my_mail_core::commands::availability;
+
+    use super::super::mail_data::tests::{
+        account, activity, favourites, folder, folder_id, sync, tree,
+    };
     use super::*;
 
     pub(crate) fn message(id: i64) -> MessageId {
@@ -583,8 +655,50 @@ pub(crate) mod tests {
         assert_eq!(up_to, Some(message(90)));
         // The list says the same selection again: what was heard stays.
         let same = acting.choice().clone();
-        acting.choose(same);
+        assert_eq!(acting.choose(same), request);
         assert_eq!(acting.facts().messages, 5);
+    }
+
+    #[test]
+    fn without_the_reading_pane_a_conversation_is_answered_unread() {
+        let (mut acting, work, _) = acting();
+        choose(&mut acting, work.id, 1, 1);
+        acting.facts.messages = 3;
+        let key = ConversationKey {
+            folder: folder_id(1),
+            conversation: "c1".parse().unwrap(),
+        };
+        acting.reading = Some(ReadingTarget::Conversation(key));
+        assert!(!acting.situation().one_to_answer, "it is still being read");
+        acting.in_place = true;
+        assert!(acting.situation().one_to_answer);
+        assert_eq!(
+            acting.to_answer(),
+            None,
+            "which one is known when it is read"
+        );
+        acting.choice.selecting = true;
+        assert!(!acting.situation().one_to_answer, "several are selected");
+    }
+
+    #[test]
+    fn what_no_account_has_is_known() {
+        let (mut acting, work, home) = acting();
+        assert!(!acting.situation().signed_out && !acting.situation().no_replies);
+        acting.apply(&sync(&work, activity(Activity::NeedsSignIn)));
+        assert!(
+            !acting.situation().signed_out,
+            "the other one can be reached"
+        );
+        acting.apply(&sync(&home, activity(Activity::NeedsSignIn)));
+        assert!(acting.situation().signed_out);
+        assert!(!Acting::default().situation().signed_out, "there is none");
+        assert!(!acting.situation().no_reading_pane);
+        acting.agenda = true;
+        assert!(acting.situation().no_reading_pane);
+        acting.agenda = false;
+        acting.one_pane = true;
+        assert!(acting.situation().no_reading_pane);
     }
 
     #[test]
@@ -633,9 +747,9 @@ pub(crate) mod tests {
         assert!(now.folder.is_some(), "the folder is still open");
         acting.agenda = false;
         // Under the results of a search there are none either, but what is read is acted on.
-        acting.searching = true;
+        acting.place = Place::Results;
         assert!(!acting.situation().tabs);
-        acting.searching = false;
+        acting.place = Place::List;
         acting.choose(Choice::default());
         assert_eq!(acting.situation().selection.messages, 0);
         assert!(acting.situation().tabs);
@@ -693,6 +807,73 @@ pub(crate) mod tests {
                 false, // Travel: another account's
             ]
         );
+    }
+
+    #[test]
+    fn an_answer_from_before_the_last_action_is_not_heard() {
+        let (mut acting, work, _) = acting();
+        assert_eq!(acting.ask_again(), None, "nothing is selected");
+        choose(&mut acting, work.id, 1, 1);
+        let before = acting.request;
+        let said = |unread| SelectionFacts {
+            unread,
+            ..acting.facts().clone()
+        };
+        let (read, unread) = (said(0), said(1));
+        acting.did(&MailAction::Read(false));
+        let (request, selection) = acting.ask_again().unwrap();
+        assert_eq!(Some(selection), acting.selection());
+        assert!(!acting.apply(&answer(before, read)));
+        assert_eq!(acting.facts().unread, 1);
+        assert!(availability(CommandId::MarkRead, &acting.situation()).is_ok());
+        assert!(acting.apply(&answer(request, unread)));
+    }
+
+    #[test]
+    fn a_message_that_was_seen_is_read_at_once() {
+        let (mut acting, work, _) = acting();
+        choose(&mut acting, work.id, 1, 1);
+        acting.facts.unread = 1;
+        let read = ReadingTarget::Message(message(1));
+        acting.reading = Some(read.clone());
+        // Something else that is left just now says nothing of it.
+        assert!(acting.seen(Some(&ReadingTarget::Message(message(2))), message(2)));
+        assert!(acting.seen(None, message(2)));
+        assert_eq!(acting.facts().unread, 1);
+        assert!(acting.seen(Some(&read), message(1)));
+        assert_eq!(acting.facts().unread, 0);
+        assert!(availability(CommandId::MarkUnread, &acting.situation()).is_ok());
+        assert!(acting.seen(Some(&read), message(1)));
+        assert_eq!(acting.facts().unread, 0);
+        // Several are selected: how many of them are unread is another matter.
+        acting.facts.unread = 1;
+        acting.choice.selecting = true;
+        assert!(acting.seen(Some(&read), message(1)));
+        assert_eq!(acting.facts().unread, 1);
+    }
+
+    #[test]
+    fn a_message_is_kept_unread_before_it_counts_as_read() {
+        let (mut acting, work, _) = acting();
+        choose(&mut acting, work.id, 1, 1);
+        acting.facts.unread = 1;
+        let read = ReadingTarget::Message(message(1));
+        acting.reading = Some(read.clone());
+        let ready =
+            |acting: &Acting| availability(CommandId::MarkUnread, &acting.situation()).is_ok();
+        assert!(!ready(&acting), "nothing will mark it");
+        acting.unseen = true;
+        assert!(ready(&acting));
+        acting.did(&MailAction::Read(false));
+        assert!(!ready(&acting), "it is kept");
+        assert!(!acting.seen(Some(&read), message(1)));
+        assert!(!acting.seen(None, message(1)), "nor when it was left");
+        assert_eq!(acting.facts().unread, 1);
+        // Opened again it counts as read, as any other.
+        acting.opens(&read);
+        assert!(ready(&acting));
+        assert!(acting.seen(Some(&read), message(1)));
+        assert_eq!(acting.facts().unread, 0);
     }
 
     #[test]

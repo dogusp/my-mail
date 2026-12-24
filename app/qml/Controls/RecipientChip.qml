@@ -21,13 +21,14 @@ T.Control {
     implicitWidth: Math.min(maximumWidth, implicitContentWidth + leftPadding + rightPadding)
     implicitHeight: Theme.controlSm
     leftPadding: Theme.space10
-    rightPadding: Theme.space2 + Theme.borderWidth
+    // The circle is as far from the end as from the top.
+    rightPadding: Math.round((height - Theme.controlXs) / 2) - remove.reach
     focusPolicy: Qt.ClickFocus
     hoverEnabled: true
 
     contentItem: Item {
         implicitWidth: warningIcon.width + (warningIcon.visible ? Theme.space4 : 0)
-                       + Math.ceil(nameText.implicitWidth) + Theme.space2 + remove.width
+                       + Math.ceil(nameText.implicitWidth) + Theme.space6 - remove.reach + remove.width
 
         MouseArea {
             anchors.fill: parent
@@ -53,7 +54,7 @@ T.Control {
             anchors.left: warningIcon.right
             anchors.leftMargin: warningIcon.visible ? Theme.space4 : 0
             anchors.right: remove.left
-            anchors.rightMargin: Theme.space2
+            anchors.rightMargin: Theme.space6 - remove.reach
             anchors.verticalCenter: parent.verticalCenter
             horizontalAlignment: Text.AlignLeft
             textStyle: Label.Md
@@ -62,27 +63,15 @@ T.Control {
             Accessible.ignored: true
         }
 
-        IconButton {
+        RemoveButton {
             id: remove
 
             objectName: "chipRemove"
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            implicitWidth: Theme.controlXs
-            implicitHeight: Theme.controlXs
             focusPolicy: Qt.NoFocus
-            iconName: "window-close"
-            iconSize: Theme.iconDismiss
             text: "Remove " + nameText.text
             onClicked: chip.removeRequested()
-
-            // The target is 24, the drawn button 20.
-            containmentMask: Item {
-                x: -Theme.space2
-                y: -Theme.space2
-                width: remove.width + 2 * Theme.space2
-                height: remove.height + 2 * Theme.space2
-            }
         }
     }
 

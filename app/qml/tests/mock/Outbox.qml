@@ -15,6 +15,7 @@ ListModel {
     property string recipients
     property string problemTitle
     property string problemText
+    property bool hasPrimary: false
     property real progress: -1
     property list<string> actions: []
     property list<string> actionTexts: []
@@ -33,6 +34,11 @@ ListModel {
     function open() {
         record("open")
         shown = true
+    }
+
+    function openRow(row: int) {
+        record("openRow " + row)
+        selectRow(row)
     }
 
     function selectRow(row: int) {
@@ -62,6 +68,7 @@ ListModel {
         const [title, text, offered] = states[kind]
         problemTitle = title
         problemText = text
+        hasPrimary = kind !== "files" && Object.keys(offered).length > 0
         actions = Object.keys(offered)
         actionTexts = Object.values(offered)
     }

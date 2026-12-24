@@ -20,6 +20,7 @@ fn one(raw: i64) -> Selection {
     Selection {
         target: Some(ReadingTarget::Message(id(raw))),
         ahead: Vec::new(),
+        fetching: None,
     }
 }
 
@@ -30,6 +31,7 @@ fn talk() -> Selection {
             conversation: "talk".parse::<ConversationId>().expect("an id"),
         })),
         ahead: Vec::new(),
+        fetching: None,
     }
 }
 
@@ -308,6 +310,75 @@ fn a_message_is_opened_shown_and_closed() {
     assert_eq!(run.view.face().state, "none");
 }
 
+/// A result that only the server has.
+fn on_its_way(raw: i64, body: BodyState) -> Selection {
+    Selection {
+        fetching: Some(Fetching {
+            message: Box::new(read(raw)),
+            body,
+        }),
+        ..Selection::default()
+    }
+}
+
+#[test]
+fn a_message_that_is_not_here_yet_shows_what_is_known_and_can_be_asked_for_again() {
+    let mut run = Run::reading(read(1));
+    run.view.select(on_its_way(5, BodyState::Loading));
+    assert_eq!(
+        run.settle(),
+        [
+            Effect::Send(Command::Reading(ReadingCommand::Close { pane: PaneId(1) })),
+            Effect::Reveal
+        ]
+    );
+    let face = run.view.face();
+    assert_eq!(
+        (face.state, face.subject.as_str(), face.only_on_server),
+        ("message", "Q1 planning", true)
+    );
+    assert_eq!((run.held.len(), run.held[0].body_state), (1, "loading"));
+    assert!(run.held[0].open);
+    assert_eq!(run.view.to_answer(), None, "it can't be answered");
+
+    // It couldn't be had: the same row says why, and asks again, not of the core's reading.
+    for (body, state) in [
+        (BodyState::Offline, "offline"),
+        (BodyState::Error(problem(ProblemReason::NoAnswer)), "error"),
+        (BodyState::Gone, "gone"),
+    ] {
+        run.view.select(on_its_way(5, body));
+        assert_eq!(run.settle(), Vec::new());
+        assert_eq!(run.edits.len(), 1, "one row changes");
+        assert_eq!(run.held[0].body_state, state);
+        run.view.try_again(0);
+        assert_eq!(run.settle(), [Effect::FetchAgain]);
+    }
+
+    // Another one, then what is on this computer, and then one that isn't again.
+    run.view.select(on_its_way(6, BodyState::Loading));
+    assert_eq!(run.settle(), [Effect::Reveal]);
+    run.view.select(one(6));
+    let pane = run.pane();
+    let target = ReadingTarget::Message(id(6));
+    assert_eq!(run.commands(), [ReadingCommand::Open { pane, target }]);
+    assert_eq!(run.held[0].body_state, "loading", "until the core answers");
+    assert!(run.view.face().only_on_server, "nor can it be acted on");
+    run.shown(vec![read(6)]);
+    assert!(!run.view.face().only_on_server);
+    run.view.try_again(0);
+    let message = id(6);
+    assert_eq!(run.commands(), [ReadingCommand::TryAgain { pane, message }]);
+    run.view.select(on_its_way(5, BodyState::Offline));
+    assert_eq!(run.commands(), [ReadingCommand::Close { pane }]);
+    // Nothing is chosen any more.
+    run.view.select(Selection::default());
+    assert_eq!(run.settle(), Vec::new(), "the core never heard of it");
+    assert_eq!((run.held.len(), run.view.face().state), (0, "none"));
+    run.view.select(Selection::default());
+    assert_eq!(run.settle(), Vec::new());
+}
+
 #[test]
 fn another_message_is_another_row_and_late_answers_are_dropped() {
     let mut run = Run::reading(read(1));
@@ -399,14 +470,44 @@ fn a_message_that_was_seen_is_marked_even_when_it_was_left() {
     run.view.select(one(2));
     run.settle();
     let effects = run.tell(ReadingEvent::Seen { pane, message });
-    assert_eq!(effects, [Effect::Seen(message)]);
+    assert_eq!(effects, [Effect::Seen(None, message)]);
+    assert!(run.view.unseen(), "that was the one before");
+    let (pane, message) = (run.pane(), id(2));
+    let effects = run.tell(ReadingEvent::Seen { pane, message });
+    let read = ReadingTarget::Message(message);
+    assert_eq!(effects, [Effect::Seen(Some(read), message)]);
+    assert!(!run.view.unseen());
+    // What a window of its own shows is that window's to tell.
+    let pane = PaneId(pane.0 + 1);
+    assert_eq!(run.tell(ReadingEvent::Seen { pane, message }), []);
+}
+
+#[test]
+fn a_window_tells_of_its_own_message_alone() {
+    let mut view = ReadingView::of_window(PaneId(70), id(1));
+    view.take_effects();
+    assert!(view.unseen());
+    let message = id(1);
+    view.apply(ReadingEvent::Seen {
+        pane: PaneId(1),
+        message,
+    });
+    assert_eq!(view.take_effects(), []);
+    view.apply(ReadingEvent::Seen {
+        pane: PaneId(70),
+        message,
+    });
+    let read = ReadingTarget::Message(message);
+    assert_eq!(view.take_effects(), [Effect::Seen(Some(read), message)]);
+    assert!(!view.unseen());
 }
 
 #[test]
 fn what_is_gone_leaves_nothing() {
     let mut run = Run::reading(read(1));
     let pane = run.pane();
-    run.tell(ReadingEvent::Gone { pane });
+    let effects = run.tell(ReadingEvent::Gone { pane });
+    assert_eq!(effects, [Effect::Gone]);
     assert_eq!(run.held, Vec::new());
     assert_eq!(run.view.face().state, "none");
     // The account left while its message was loading: nothing it still says is shown.

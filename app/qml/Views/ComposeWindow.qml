@@ -110,9 +110,6 @@ Window {
             WindowButtons {
                 id: buttons
 
-                anchors.right: parent.right
-                anchors.rightMargin: Theme.space6
-                anchors.verticalCenter: parent.verticalCenter
                 hostWindow: window
                 closeText: "Close and keep the draft"
             }

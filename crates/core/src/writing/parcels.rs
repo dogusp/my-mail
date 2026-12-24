@@ -33,12 +33,12 @@ use tokio::time::Instant;
 
 use super::courier::{Courier, Errand, Way};
 use super::fetching::Sources;
-use super::hub::{DISCARDED, Hub, Report, SAVED, SENT};
+use super::hub::{DISCARDED, Hub, Mail, Report, SAVED, SENT};
 use super::record::{Fields, graph_id, read_outbox, reason_of, reason_word, write_outbox};
 use super::seal::{NotSealed, Then, seal_and_keep};
 use super::server_draft::{
-    self, CheckEnd, Cleared, Discarded, End, Found, Leave, Left, Other, PastChange, Remedy,
-    TextEnd, Thrown, Trouble, later, new_key, outcome, throw_away,
+    self, CheckEnd, Cleared, Discarded, End, Found, Leave, Left, Other, Remedy, TextEnd, Thrown,
+    Trouble, later, new_key, outcome, throw_away,
 };
 use super::view::{
     Closed, ComposeId, FileFault, FileProgress, Notice, OutboxMessage, OutboxState, OutboxTask,
@@ -145,6 +145,8 @@ pub(super) struct Parcel<M> {
     /// that is that it was taken out again.
     unwritten: Option<Instant>,
     told: Option<Notice>,
+    /// The window it was written in last.
+    pub(super) written_in: Option<ComposeId>,
 }
 
 /// The note for a message whose files could not be left out ([`Hub::withhold`]): after a restart it is still known
@@ -195,6 +197,7 @@ impl<M> Parcel<M> {
             missing_since: None,
             unwritten: None,
             told: None,
+            written_in: None,
             way,
             row,
         };
@@ -1372,25 +1375,14 @@ impl<M: Mailbox> Hub<M> {
             return self.finish_discard(id, gone, now).await;
         }
         let account = parcel.row.account;
-        let subject = parcel.fields.subject.clone();
-        let is_past = parcel.fields.is_past;
         parcel.told_left = Some(left.clone());
         match left {
-            Left::Other(other) if !is_told && is_past => self.past_changed(
-                subject,
-                PastChange {
-                    was_sent: other.id.is_none(),
-                    changed_at: other.changed_at,
-                },
-            ),
             Left::SentBefore(next) => self.sent_before(id, next, is_told).await,
             Left::Other(other) if !is_told => {
-                self.emit(WritingEvent::Notice(Notice::OtherKept {
-                    draft: id,
-                    subject,
-                    was_sent: other.id.is_none(),
-                    changed_at: other.changed_at,
-                }));
+                // Nothing took its place.
+                let was_sent = other.id.is_none();
+                self.other_kept(id, was_sent, other.changed_at, Mail::None)
+                    .await;
             }
             Left::Sent if !is_told => {
                 self.wrote(account, SENT);
@@ -1429,17 +1421,15 @@ impl<M: Mailbox> Hub<M> {
                 .parcels
                 .get(&next)
                 .map(|one| one.fields.subject.clone());
-            self.emit(WritingEvent::Notice(Notice::ChangedElsewhere {
+            let notice = Notice::ChangedElsewhere {
                 draft: next,
                 subject: subject.unwrap_or_default(),
                 still_draft: false,
                 changed_at: None,
-            }));
-            self.sending_twice_is_told(next);
-            self.send_no_more(next).await;
+            };
+            self.tell_of_another(notice, Mail::Draft(next)).await;
         } else if !is_known && !is_told {
-            self.other_kept(id, true, None);
-            self.sending_twice_is_told(next);
+            self.other_kept(id, true, None, Mail::Draft(next)).await;
         }
     }
 
@@ -1464,10 +1454,6 @@ impl<M: Mailbox> Hub<M> {
                     return;
                 }
                 self.parted(id, other).await;
-                if is_out {
-                    // The same, and the window still waits for something.
-                    self.send_no_more(id).await;
-                }
             }
             Ok(TextEnd::WasSent { is_ours }) => self.sent_already(id, is_ours, now).await,
             Ok(TextEnd::WasDeleted) => self.failed(id, FailureReason::DeletedElsewhere).await,
@@ -1562,12 +1548,8 @@ impl<M: Mailbox> Hub<M> {
             still_draft: other.id.is_some(),
             changed_at: other.changed_at,
         };
-        let was_sent = other.id.is_none();
         parcel.other = Some(other).filter(|other| other.id.is_some());
-        self.emit(WritingEvent::Notice(notice));
-        if was_sent {
-            self.sending_twice_is_told(id);
-        }
+        self.tell_of_another(notice, Mail::Draft(id)).await;
         if is_restless {
             // Each time leaves a draft behind; that must not go on for ever.
             self.failed(id, FailureReason::TriedTooOften).await;
@@ -1636,7 +1618,7 @@ impl<M: Mailbox> Hub<M> {
 
     /// The other version is deleted, or it could not be, or it is another one by now: then the user is asked
     /// again.
-    pub(super) fn other_dropped(
+    pub(super) async fn other_dropped(
         &mut self,
         id: DraftId,
         other: Other,
@@ -1647,14 +1629,14 @@ impl<M: Mailbox> Hub<M> {
                 self.wrote(other.account, DISCARDED);
                 self.answer(id, OutboxTask::DropOtherVersion, Ok(()));
             }
-            Ok(Thrown::Sent) => self.other_kept(id, true, None),
+            Ok(Thrown::Sent) => self.other_kept(id, true, None, Mail::Draft(id)).await,
             Ok(Thrown::Changed {
                 at: changed_at,
                 files,
             }) => {
                 let Some(parcel) = self.parcels.get_mut(&id) else {
                     // The draft was thrown away meanwhile, and there is nothing to choose any more.
-                    return self.other_kept(id, false, changed_at);
+                    return self.other_kept(id, false, changed_at, Mail::None).await;
                 };
                 let notice = Notice::ChangedElsewhere {
                     draft: id,
@@ -1679,15 +1661,32 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    fn other_kept(&self, id: DraftId, was_sent: bool, changed_at: Option<Timestamp>) {
-        let parcel = self.parcels.get(&id);
-        let subject = parcel.map(|parcel| parcel.fields.subject.clone());
-        self.emit(WritingEvent::Notice(Notice::OtherKept {
-            draft: id,
-            subject: subject.unwrap_or_default(),
-            was_sent,
-            changed_at,
-        }));
+    /// What another device made of `id`, or of its other version, stays there. `mail` is what is written here beside it.
+    async fn other_kept(
+        &mut self,
+        id: DraftId,
+        was_sent: bool,
+        changed_at: Option<Timestamp>,
+        mail: Mail,
+    ) {
+        let fields = self.parcels.get(&id).map(|parcel| &parcel.fields);
+        let subject = fields.map(|fields| fields.subject.clone());
+        let subject = subject.unwrap_or_default();
+        let notice = if fields.is_some_and(|fields| fields.is_past) {
+            Notice::CopyKept {
+                subject,
+                was_sent,
+                changed_at,
+            }
+        } else {
+            Notice::OtherKept {
+                draft: id,
+                subject,
+                was_sent,
+                changed_at,
+            }
+        };
+        self.tell_of_another(notice, mail).await;
     }
 
     async fn file_ended(&mut self, id: DraftId, end: End<M>, was_stopped: bool, now: Instant) {
@@ -1770,7 +1769,7 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Whether a message is in the outbox and nothing was asked for yet that sends it.
-    fn is_waiting(&self, id: DraftId) -> bool {
+    pub(super) fn is_waiting(&self, id: DraftId) -> bool {
         let item = self.parcels.get(&id).and_then(|parcel| parcel.item);
         matches!(
             item.map(|item| item.state()),

@@ -22,6 +22,8 @@ use serde_json::json;
 use zbus::OwnedObjectPath;
 use zbus::proxy::CacheProperties;
 
+const F10: u32 = 0xffc7;
+
 /// AT-SPI's numbers for states, as bits of the first word.
 const CHECKED: u32 = 1 << 4;
 const EXPANDABLE: u32 = 1 << 9;
@@ -221,7 +223,7 @@ fn everything_that_can_be_used_has_a_name() {
         }
     };
     check("main screen", reader.with(&desk, "Folders"));
-    let popups: [(&str, &[u32], &str); 6] = [
+    let popups: [(&str, &[u32], &str); 7] = [
         ("menu of a message", &[keysym::MENU], "Reply all"),
         (
             "folder picker",
@@ -238,6 +240,7 @@ fn everything_that_can_be_used_has_a_name() {
             &[keysym::CONTROL, key(b'k')],
             "Type a command or a folder…",
         ),
+        ("main menu", &[F10], "Automatic replies…"),
         (
             "shortcuts",
             &[keysym::SHIFT, key(b'/')],
@@ -377,7 +380,7 @@ fn settings_keeps_the_keyboard() {
     first_sign_in(&desk, &mut app);
     // What opens it, how far down its page is, what has the keyboard inside, and what ends it.
     let ways: [(&str, usize, &str, &[u32]); 3] = [
-        ("addAccount", 0, "item=secondaryAction ", &[keysym::ESCAPE]),
+        ("addAccount", 0, "item=fieldInput ", &[keysym::ESCAPE]),
         ("markRead", 2, "kind=MenuItem", &[keysym::ESCAPE]),
         (
             "markRead",

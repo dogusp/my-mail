@@ -4,7 +4,7 @@
 
 use my_mail_core::commands::{
     AccountRow, CommandId, FavouriteRow, MenuLine, PaneLine, PaneRow, Situation, command, label,
-    message_menu, more_menu, pane_menu, selected, several_actions,
+    main_menu, message_menu, more_menu, pane_menu, selected, several_actions,
 };
 use my_mail_core::{
     AccountId, ActionCommand, CategoryName, FolderId, FolderProblem, FolderRole, Question,
@@ -57,7 +57,7 @@ impl From<MenuLine> for Entry {
             keys: line.keys,
             icon: line.icon,
             destructive: line.destructive,
-            available: true,
+            available: line.available,
             on: false,
         }
     }
@@ -344,6 +344,12 @@ pub(crate) fn message_entries(acting: &Acting) -> Vec<Entry> {
     lines.into_iter().map(Entry::from).collect()
 }
 
+/// The main menu: what cannot be done now rests.
+pub(crate) fn main_entries(acting: &Acting) -> Vec<Entry> {
+    let lines = main_menu(&acting.situation(), |id| acting.offered(id));
+    lines.into_iter().map(Entry::from).collect()
+}
+
 /// The toolbar's More menu.
 pub(crate) fn more_entries(acting: &Acting) -> Vec<Entry> {
     let lines = more_menu(&acting.situation(), |id| acting.offered(id));
@@ -453,11 +459,11 @@ pub(crate) fn drop_text(row: i32, acting: &Acting) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use my_mail_core::writing::DraftId;
-    use my_mail_core::{Day, FlagDates, ListScope, QuestionId, Selection, Timestamp};
+    use my_mail_core::{Activity, Day, FlagDates, ListScope, QuestionId, Selection, Timestamp};
 
     use super::super::acting::PaneRow as PaneRowOf;
     use super::super::acting::tests::{acting, choose};
-    use super::super::mail_data::tests::folder_id;
+    use super::super::mail_data::tests::{activity, folder_id, sync};
     use super::super::when::tests::{NOW, calendar};
     use super::*;
 
@@ -530,6 +536,32 @@ mod tests {
         assert_eq!(face.several_text, "");
         assert_eq!(face.drag_text, "(No subject)");
         assert!(commands(&message_entries(&acting)).contains(&"archive"));
+    }
+
+    #[test]
+    fn the_main_menu_rests_where_every_account_is_signed_out() {
+        let (mut acting, work, home) = acting();
+        let lines = |acting: &Acting| {
+            let entries = main_entries(acting);
+            let line = |entry: &Entry| (entry.command, entry.icon, entry.available);
+            entries.iter().map(line).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(&acting),
+            [
+                ("sync-now", "retry", true),
+                ("command-palette", "command", true),
+                ("automatic-replies", "away", true),
+                ("open-settings", "settings", true),
+                ("shortcuts", "keyboard", true),
+                ("about", "info", true),
+            ]
+        );
+        for account in [&work, &home] {
+            acting.apply(&sync(account, activity(Activity::NeedsSignIn)));
+        }
+        assert_eq!(lines(&acting)[0], ("sync-now", "retry", false));
+        assert_eq!(lines(&acting).len(), 6);
     }
 
     #[test]

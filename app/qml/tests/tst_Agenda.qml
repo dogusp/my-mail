@@ -225,8 +225,58 @@ TestCase {
             verify(button.activeFocus)
             keyClick(Qt.Key_Return)
             tryCompare(host.agenda, "calls", ["tryAgain"])
+        } else {
+            // The keyboard is seen, and a screen reader hears what stands there.
+            const words = part(host.list, "agendaWords")
+            verify(words.visible && words.activeFocus)
+            verify(part(words, "focusRing").visible)
+            compare(words.Accessible.name, data.tag === "none"
+                ? "No calendar. None of your accounts has one that my-mail can read." : "Loading your agenda…")
         }
         compare(page.glyph, data.tag === "offline" ? "empty-offline" : "empty-agenda")
+    }
+
+    // The keyboard goes along when the agenda loads and when nothing is left in it, with its ring or without.
+    function test_the_keyboard_is_never_on_what_is_hidden_data() {
+        return [
+            { tag: "keyboard", reason: Qt.TabFocusReason, ring: true },
+            { tag: "pointer", reason: Qt.OtherFocusReason, ring: false }
+        ]
+    }
+
+    function test_the_keyboard_is_never_on_what_is_hidden(data) {
+        const host = make()
+        const list = part(host.list, "agendaControl")
+        const words = part(host.list, "agendaWords")
+        host.agenda.page("loading")
+        host.list.focusList(data.reason)
+        verify(words.activeFocus)
+        host.agenda.fill()
+        tryVerify(() => list.activeFocus)
+        compare(list.visualFocus, data.ring)
+        host.agenda.page("none")
+        tryVerify(() => words.activeFocus)
+        compare(words.visualFocus, data.ring)
+        host.agenda.page("failed")
+        tryVerify(() => part(host.list, "emptyPictureAction").activeFocus)
+        // Not when it was somewhere else.
+        host.pane.focusPane(Qt.TabFocusReason)
+        host.agenda.fill()
+        wait(0)
+        verify(host.pane.activeFocus && !list.activeFocus)
+    }
+
+    function test_the_details_of_nothing_have_the_keyboard_in_sight() {
+        const host = make()
+        host.pane.focusPane(Qt.TabFocusReason)
+        const words = part(host.pane, "agendaMeetingWords")
+        verify(words.visible && words.activeFocus && part(words, "focusRing").visible)
+        compare(words.Accessible.name, "Select a meeting to see its details")
+        host.details.fill()
+        tryVerify(() => part(host.pane, "detailsJoin").activeFocus || part(host.pane, "agendaScroller").activeFocus)
+        host.details.state = "gone"
+        tryVerify(() => words.activeFocus)
+        compare(words.Accessible.name, "This meeting isn't in your calendar any more.")
     }
 
     // The core tells the time only while the agenda is seen.

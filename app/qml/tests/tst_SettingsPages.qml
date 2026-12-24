@@ -115,9 +115,9 @@ TestCase {
     function test_the_accents() {
         const h = make("Appearance")
         const accents = find(h, "accents")
-        compare(accents.labels.length, 11)
+        compare(accents.labels, ["System", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"])
         const dots = findAll(accents, "accentDot")
-        verify(Qt.colorEqual(dots[1].color, "#e95420"))
+        verify(Qt.colorEqual(dots[1].color, "#0088ff"))
         verify(Qt.colorEqual(dots[0].color, Theme.none), "the desktop's is a wheel")
         compare(findAll(accents, "accentRing").filter(ring => ring.visible).length, 1)
         tabTo(accents)

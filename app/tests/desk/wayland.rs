@@ -4,8 +4,8 @@
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::keysym;
 
@@ -68,6 +68,8 @@ pub(crate) fn prepare(config: &Path, data: &Path) {
 
 pub(crate) struct Keyboard {
     socket: UnixStream,
+    /// The app's log, which says when its main window has the keyboard.
+    log: PathBuf,
     /// The app's window that is typed in, by the order they opened, and the others, as in `XKeys`.
     window: usize,
     before: Vec<usize>,
@@ -93,13 +95,14 @@ fn word(bytes: &[u8], place: usize) -> u32 {
 }
 
 impl Keyboard {
-    pub(crate) fn connect(socket: &Path) -> Self {
+    pub(crate) fn connect(socket: &Path, log: PathBuf) -> Self {
         let socket = UnixStream::connect(socket).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let mut keyboard = Self {
             socket,
+            log,
             window: 0,
             before: Vec::new(),
             opened: 1,
@@ -171,8 +174,9 @@ impl Keyboard {
         self.before.push(self.window);
         self.window = self.opened;
         self.opened += 1;
-        // It is shown in its own time.
+        // It is shown in its own time, and keys pressed before would go to the main window.
         std::thread::sleep(Duration::from_millis(500));
+        self.main_window_is("active=false");
         self.activate();
     }
 
@@ -182,6 +186,29 @@ impl Keyboard {
             .insert(0, std::mem::replace(&mut self.window, window));
         std::thread::sleep(Duration::from_millis(500));
         self.activate();
+        if self.window == 0 {
+            self.main_window_is("active=true");
+        }
+    }
+
+    /// Waits until the app last said so of its main window.
+    fn main_window_is(&self, state: &str) {
+        const SAID: &str = "main window active ";
+        let deadline = Instant::now() + super::PATIENCE;
+        loop {
+            let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+            // Of this start: there may have been others.
+            let now = log.rsplit("window created").next().unwrap_or_default();
+            let last = now.lines().rfind(|line| line.contains(SAID));
+            if last.is_none_or(|line| line.contains(state)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the main window never was {state}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub(crate) fn switch_to(&mut self, place: usize) {
@@ -256,6 +283,8 @@ fn code(keysym: u32) -> u32 {
         keysym::END => 107,
         keysym::DOWN => 108,
         keysym::PAGE_DOWN => 109,
+        // Insert.
+        0xff63 => 110,
         keysym::DELETE => 111,
         keysym::MENU => 127,
         _ => panic!("no key for {keysym:#x}"),

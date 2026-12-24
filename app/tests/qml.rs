@@ -92,7 +92,10 @@ fn test_import_tree() -> PathBuf {
 
 /// The core's objects besides `Session` that Main.qml takes as `MyMail` singletons; the tests
 /// register their stand-ins (`qml/tests/mock/singletons/`) under the same names.
-const STAND_IN_SINGLETONS: [&str; 37] = [
+const STAND_IN_SINGLETONS: [&str; 40] = [
+    "AddAccount",
+    "AccountPage",
+    "FolderRoles",
     "MessageSource",
     "Preferences",
     "PictureSenders",
@@ -441,12 +444,18 @@ fn qml_type(cpp: &str) -> &'static str {
         "QList_f64" | "list<real>" => "list<real>",
         "QList_bool" | "list<bool>" => "list<bool>",
         "QColor" | "color" => "color",
+        "QList_QColor" | "list<color>" => "list<color>",
         "QUrl" | "url" => "url",
         "QPointF" | "point" => "point",
         "QQuickTextDocument" | "TextDocument" => "TextDocument",
         // JavaScript's ArrayBuffer; an array or an object; a model inside an object, and an item or a
         // profile handed on.
-        "QByteArray" | "QVariant" | "QAbstractListModel" | "QObject" | "var" => "var",
+        "QByteArray"
+        | "QVariant"
+        | "QMap_QString_QVariant"
+        | "QAbstractListModel"
+        | "QObject"
+        | "var" => "var",
         other => panic!("no QML type known for {other}; add it here"),
     }
 }
@@ -598,7 +607,28 @@ fn the_stand_ins_match_the_real_objects() {
         .expect("the built module has plugin.qmltypes");
     // What each stand-in adds for the tests, and what its base type brings (a ListModel has
     // `count`).
-    let cases: [(&str, &[&str], &[Member]); 9] = [
+    let cases: [(&str, &[&str], &[Member]); 12] = [
+        (
+            "AddAccount",
+            &[
+                "calls",
+                "emptyFields",
+                "emptyForm",
+                "sentence",
+                "parts",
+                "blank",
+                "withPassword",
+                "record",
+                "show",
+                "put",
+                "cards",
+                "step",
+                "servers",
+            ],
+            &[],
+        ),
+        ("AccountPage", &["calls", "record"], &[]),
+        ("FolderRoles", &["calls", "record"], &[]),
         (
             "Editor",
             &[
@@ -1281,6 +1311,80 @@ fn qml_sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Words stand on `accentFill`, never on `accent`, which is made to be read, not written on (DESIGN
+/// §2.2): only things without words are filled with `accent`. A new one is added with its reason.
+const ACCENT_FILLED: &[(&str, &str)] = &[
+    ("qml/Controls/ProgressBar.qml", "how far it is"),
+    (
+        "qml/Controls/SelectionFill.qml",
+        "the bar; `selectionShape` covers the rest",
+    ),
+    ("qml/Controls/TabGroup.qml", "the line under a tab"),
+    (
+        "qml/Views/AgendaRow.qml",
+        "the line of the present time, and its time as a word",
+    ),
+    ("qml/Views/FolderRow.qml", "the unread count, a word"),
+    ("qml/Views/MessageRow.qml", "the unread dot"),
+    ("qml/Views/SearchRow.qml", "the unread dot"),
+    ("qml/Views/ConversationListMore.qml", "words"),
+    ("qml/Controls/DatePicker.qml", "today's number, a word"),
+    (
+        "qml/Views/AccountsPage.qml",
+        "the line where a dragged account lands",
+    ),
+    (
+        "qml/Views/SettingsDialog.qml",
+        "the bar of the section one is in",
+    ),
+    (
+        "qml/Views/SettingsLicences.qml",
+        "the bar of the chosen component",
+    ),
+    (
+        "qml/Views/SettingsReplies.qml",
+        "the bar of the chosen time zone",
+    ),
+];
+
+/// The lines of QML, with those that begin with `?` or `:` put at the end of the one before.
+fn joined(source: &str) -> String {
+    let mut out = String::new();
+    for line in source.lines() {
+        let line = line.trim_start();
+        out.push(if line.starts_with(['?', ':']) {
+            ' '
+        } else {
+            '\n'
+        });
+        out.push_str(line);
+    }
+    out
+}
+
+#[test]
+fn no_words_stand_on_the_accent() {
+    let filled: BTreeSet<String> = qml_sources()
+        .into_iter()
+        .filter(|(path, source)| {
+            !path.contains("/tests/")
+                // A choice between colours may go on in the next lines.
+                && joined(source).lines().any(|line| {
+                    line.trim_start().starts_with("color:")
+                        && line.split("Theme.accent").skip(1).any(|rest| {
+                            !rest.starts_with(|next: char| next.is_ascii_alphanumeric())
+                        })
+                })
+        })
+        .map(|(path, _)| path)
+        .collect();
+    let known: BTreeSet<String> = ACCENT_FILLED
+        .iter()
+        .map(|(path, _)| (*path).to_owned())
+        .collect();
+    assert_eq!(filled, known);
+}
+
 /// Links leave the application only through Rust, which can check them first: QML never opens
 /// a URL itself.
 #[test]
@@ -1926,10 +2030,6 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
         "§2.1: no fill; the one name for transparent, so no colour is written inline",
     ),
     (
-        "accentPressOverlay",
-        "§2.1: a pressed primary button gets accentOn at pressOpacity over accentHover",
-    ),
-    (
         "shadowBlurMax",
         "§2.9: MultiEffect's blurMax 64, shadowBlur = blur / 64",
     ),
@@ -1973,7 +2073,7 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
     ("menuGap", "§3.10 the row's menu: gap 1"),
     (
         "appMarkEnvelope",
-        "§2.11: halfway between accent and accentOn",
+        "§2.11: halfway between accentFill and accentOn",
     ),
     (
         "monoWrapLine",
@@ -1984,17 +2084,18 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
 /// How many values each §2 subsection's tables define. The parser fails on anything it does not
 /// understand; this catches a table it never reached. A table that grows changes its count here.
 const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
-    ("2.1", 58),
+    ("2.1", 72),
     ("2.4", 26),
     ("2.5", 17),
-    ("2.6", 9),
+    ("2.6", 10),
     ("2.7", 112),
     ("2.8", 5),
     ("2.9", 16),
-    ("2.12", 110),
+    ("2.12", 130),
     ("2.13", 83),
     ("2.14", 14),
     ("2.15", 54),
+    ("2.16", 10),
 ];
 
 #[test]
@@ -2220,7 +2321,7 @@ fn written_ratio(text: &str) -> (f64, usize) {
 /// Reads one contrast cell for the given grounds. Forms: `–` or empty (not stated), `7.2`,
 /// `4.7 / 5.0` (one per ground), a failing pair `**4.3 ✗** → ` followed by its replacement in
 /// backticks, and a parenthesis with `measured`, `6.1 over ` and a ground (the column's overlay
-/// on another ground), or `hover on ` a fill and `press` (a primary button's states on `accent`).
+/// on another ground), or `hover on ` and `press on ` a fill (a primary button's states on `accentFill`).
 fn contrast_cell(cell: &str, grounds: &[Ground]) -> Vec<(Ground, f64, usize, Option<String>)> {
     let cell = cell.trim();
     if cell.is_empty() || cell == "–" {
@@ -2278,58 +2379,40 @@ fn contrast_cell(cell: &str, grounds: &[Ground]) -> Vec<(Ground, f64, usize, Opt
 }
 
 /// The parenthesis of a contrast cell: `measured`, a ground the column's overlay is also stated
-/// over (``6.1 over `pane` ``), and a primary button's states (`hover on <fill> 9.8, press 7.9`).
+/// over (``6.1 over `pane` ``), and a primary button's states (`hover on <fill> 5.5`, `press on <fill> 7.5`).
 fn contrast_notes(
     note: &str,
     grounds: &[Ground],
     cell: &str,
 ) -> Vec<(Ground, f64, usize, Option<String>)> {
     let mut stated = Vec::new();
-    let mut hover_fill: Option<String> = None;
     for part in note.split(", ") {
         let part = part.trim();
         if part == "measured" {
             continue;
         }
-        // A primary button's states (§2.1): `hover on \`accentHover\` 9.8` is the fill under the
-        // pointer, and `press 7.9` is `accentOn` at the press opacity over that fill.
-        if let Some(rest) = part.strip_prefix("hover on ") {
+        // A primary button's states (§2.1), each a fill of its own: `hover on \`accentFillHover\` 5.5`,
+        // `press on \`accentFillPress\` 7.5`.
+        if let Some(rest) = ["hover on ", "press on "]
+            .iter()
+            .find_map(|state| part.strip_prefix(state))
+        {
             let [ground] = grounds else {
                 panic!("states on one ground: {cell}")
             };
             assert_eq!(
                 ground,
-                &Ground::plain("accent"),
-                "states are stated on accent: {cell}"
+                &Ground::plain("accentFill"),
+                "states are stated on accentFill: {cell}"
             );
             let (fill, value) = rest
                 .rsplit_once(' ')
-                .unwrap_or_else(|| panic!("`hover on <fill> <ratio>`: {cell}"));
+                .unwrap_or_else(|| panic!("`<state> on <fill> <ratio>`: {cell}"));
             let [fill] = &token_names(fill)[..] else {
-                panic!("one hover fill: {cell}")
+                panic!("one fill: {cell}")
             };
             let (ratio, decimals) = written_ratio(value);
-            hover_fill = Some(fill.clone());
             stated.push((Ground::plain(fill), ratio, decimals, None));
-            continue;
-        }
-        if let Some(value) = part.strip_prefix("press ") {
-            let [ground] = grounds else {
-                panic!("states on one ground: {cell}")
-            };
-            assert_eq!(
-                ground,
-                &Ground::plain("accent"),
-                "states are stated on accent: {cell}"
-            );
-            let (ratio, decimals) = written_ratio(value);
-            let ground = Ground {
-                overlay: Some("accentPressOverlay".to_owned()),
-                base: hover_fill
-                    .clone()
-                    .unwrap_or_else(|| panic!("press follows the hover fill: {cell}")),
-            };
-            stated.push((ground, ratio, decimals, None));
             continue;
         }
         if let Some((value, base)) = part.split_once(" over ") {
@@ -2446,7 +2529,7 @@ fn stated_ratios(design: &str) -> Vec<StatedRatio> {
 
 /// How many ratios DESIGN.md §2.2 states for each theme: the parser must have reached every
 /// table. A row or column that is added changes its count here.
-const STATED_RATIO_COUNTS: &[(&str, usize)] = &[("dark", 51), ("light", 50)];
+const STATED_RATIO_COUNTS: &[(&str, usize)] = &[("dark", 77), ("light", 75)];
 
 /// Every text and background pair DESIGN.md §2.2 lists, in both themes, measured on Theme's own
 /// colours (blue, the default accent): each pair meets its minimum, a pair marked ✗ still fails
@@ -2512,6 +2595,44 @@ fn theme_contrast() {
         "DESIGN.md §2.2 and Theme disagree:\n{}",
         problems.join("\n")
     );
+}
+
+/// What §2.2 says in words under its tables: the signs of the window buttons on their circles, in every
+/// state, and the mark on a switch or box that is on. All of them are UI parts (3:1).
+#[test]
+fn the_marks_of_controls_stand_out() {
+    // Dark and light, as §2.2 writes them.
+    let stated = [
+        ("text", "titleButton", 7.6, 11.1),
+        ("text", "titleButtonHover", 6.3, 9.7),
+        ("text", "titleButtonPress", 5.7, 8.9),
+        ("muted", "titleButton", 4.9, 4.3),
+    ];
+    let dumps = theme_dumps();
+    for (theme, light) in [("dark", false), ("light", true)] {
+        let dump = &dumps[&format!("{theme}-comfortable")];
+        for (sign, circle, in_dark, in_light) in stated {
+            let ground = Ground {
+                overlay: Some(circle.to_owned()),
+                base: "window".to_owned(),
+            };
+            let measured = contrast(dumped_colour(dump, sign), ground.colour(dump));
+            let ratio = if light { in_light } else { in_dark };
+            assert!(
+                (measured - ratio).abs() < 0.05 + 1e-9,
+                "{theme}: {sign} on {ground} measures {measured:.3}:1, §2.2 says {ratio}:1"
+            );
+            assert!(measured >= 3.0);
+        }
+        let on = dumped_colour(dump, "controlOn");
+        for beside in ["accentOn", "window"] {
+            let measured = contrast(on, dumped_colour(dump, beside));
+            assert!(
+                measured >= 3.0,
+                "{theme}: controlOn beside {beside}: {measured:.2}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2589,24 +2710,16 @@ fn contrast_cells_are_read_as_written() {
             (hover("window"), 6.1, 1, None)
         ]
     );
-    let accent = Ground::plain("accent");
+    let fill = Ground::plain("accentFill");
     assert_eq!(
         contrast_cell(
-            "6.4 (hover on `accentHover` 8.9, press 6.9, measured)",
-            std::slice::from_ref(&accent)
+            "6.3 (hover on `accentFillHover` 5.5, press on `accentFillPress` 7.5, measured)",
+            std::slice::from_ref(&fill)
         ),
         [
-            (accent, 6.4, 1, None),
-            (Ground::plain("accentHover"), 8.9, 1, None),
-            (
-                Ground {
-                    overlay: Some("accentPressOverlay".to_owned()),
-                    base: "accentHover".to_owned(),
-                },
-                6.9,
-                1,
-                None
-            ),
+            (fill, 6.3, 1, None),
+            (Ground::plain("accentFillHover"), 5.5, 1, None),
+            (Ground::plain("accentFillPress"), 7.5, 1, None),
         ]
     );
     assert_eq!(contrast_minimum("`text`", "text"), Some(4.5));
@@ -2614,7 +2727,7 @@ fn contrast_cells_are_read_as_written() {
     assert_eq!(contrast_minimum("`focusRing`", "focusRing"), Some(3.0));
     assert_eq!(contrast_minimum("`faint` (disabled)", "faint"), None);
     assert_eq!(
-        contrast_minimum("`accentOn` on `accent`", "accentOn"),
+        contrast_minimum("`accentOn` on `accentFill`", "accentOn"),
         Some(4.5)
     );
 }

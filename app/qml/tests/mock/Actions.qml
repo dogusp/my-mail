@@ -74,6 +74,17 @@ QtObject {
         asking = true
     }
 
+    function mainEntries(): var {
+        const line = (group, command, text, keys, icon, available) =>
+            Object.assign(entry(group, command, text, keys), { icon: icon, available: available })
+        return [line(0, "sync-now", "Sync now", "F9", "retry", place !== "signed-out"),
+                line(0, "command-palette", "Command palette…", "Ctrl+K", "command", true),
+                line(1, "automatic-replies", "Automatic replies…", "", "away", true),
+                line(2, "open-settings", "Settings", "Ctrl+,", "settings", true),
+                line(2, "shortcuts", "Keyboard shortcuts", "?", "keyboard", true),
+                line(3, "about", "About my-mail", "", "info", true)]
+    }
+
     function messageEntries(): var {
         if (place === "deleted")
             return [entry(0, "move-to-inbox", "Move to Inbox", ""), entry(0, "move", "Move to…", "Ctrl+Shift+V"),

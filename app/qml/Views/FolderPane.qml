@@ -6,7 +6,7 @@ import QtQuick.Templates as T
 import MyMail
 
 // The folder pane (DESIGN §3.1): New mail, the favourites and accounts as one tree, the next meeting, and
-// the Mail, Calendar and Settings buttons. The tree is the core's `Folders` model (ARCHITECTURE
+// the Mail and Calendar buttons. The tree is the core's `Folders` model (ARCHITECTURE
 // §9.3), already in order and without what is collapsed; this view reports what was opened.
 //
 // Keys (§4.1): the tree is one Tab stop. Up/Down, Home/End move without opening; Enter or Space
@@ -247,6 +247,7 @@ FocusScope {
                     }
                     onToggled: pane.toggle(index)
                     onMenuRequested: (point) => pane.openMenu(index, point, false)
+                    signInWord: needsSignIn ? AddAccount.signInWord(pane.folders.accountOf(index)) : ""
                     onSignInRequested: pane.signInAgain(index)
                 }
 
@@ -380,15 +381,6 @@ FocusScope {
 
             Item {
                 Layout.fillWidth: true
-            }
-
-            IconButton {
-                objectName: "openSettings"
-                iconName: "settings"
-                text: "Settings"
-                shortcut: pane.commands.keysOf("open-settings")
-                enabled: pane.can("open-settings")
-                onClicked: pane.commands.run("open-settings")
             }
         }
     }

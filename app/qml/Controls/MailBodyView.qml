@@ -17,7 +17,7 @@ FocusScope {
     // On top of the text size of the whole application.
     property real zoom: 1
     // What it stands on; `paper` has its own.
-    property color ground: Theme.window
+    property color ground: Theme.pane
     property real maximumHeight: Math.max(minimumRoom, Window.height)
     // The search whose words are marked, `Search` or null: `marksOf` says where they are, and has another
     // answer when `marking` changes.

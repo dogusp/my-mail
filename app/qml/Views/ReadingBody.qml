@@ -20,6 +20,8 @@ Item {
     required property string errorDetails
     required property var reading
     property var search: null
+    // What the message stands on: the pane, or its card in a conversation.
+    property color ground: Theme.pane
     // Draws an HTML message (ARCHITECTURE §9.5).
     required property Component htmlView
     // An HTML message has its view (ReadingHtml).
@@ -68,7 +70,7 @@ Item {
         objectName: "bodyCover"
         anchors.fill: parent
         visible: body.bodyState === "html" && body.wantsPlaceholder
-        color: Theme.window
+        color: body.ground
     }
 
     Loader {
@@ -98,6 +100,7 @@ Item {
         ReadingHtml {
             page: body.page
             paper: body.paper
+            ground: body.ground
             zoom: body.reading.zoom
             htmlView: body.htmlView
             live: body.live
@@ -196,6 +199,7 @@ Item {
 
             CopyBox {
                 objectName: "bodyDetails"
+                color: Qt.colorEqual(body.ground, Theme.window) ? Theme.pane : Theme.window
                 visible: body.detailsOpen && body.errorDetails.length > 0
                 width: body.width
                 wrapping: true

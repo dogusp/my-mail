@@ -142,7 +142,7 @@ fn a_signature_and_a_draft_that_cannot_be_kept_are_heard() {
 
     // Neither here nor with Microsoft: closing asks, and Keep writing has the keyboard.
     desk.network(false);
-    let lock = desk.lock_the_store();
+    let lock = app.lock_the_store(&desk);
     app.type_text("more");
     app.press(&[keysym::CONTROL, key(b'w')]);
     std::thread::sleep(NOT_KEPT);
@@ -256,7 +256,7 @@ fn a_message_that_cannot_be_deleted_is_not_said_to_be() {
     send(&mut app);
     open_outbox(&mut app);
     settle(&mut app);
-    let lock = desk.lock_the_store();
+    let lock = app.lock_the_store(&desk);
     app.press(&[keysym::DELETE]);
     std::thread::sleep(NOT_KEPT);
     eyes.hears(

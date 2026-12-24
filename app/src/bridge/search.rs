@@ -357,9 +357,11 @@ impl qobject::Search {
     fn with(mut self: Pin<&mut Self>, call: impl FnOnce(&mut SearchView, &Calendar)) {
         let calendar = Calendar::system(Timestamp::now());
         let mut rust = self.as_mut().rust_mut();
+        let room = hub::room();
         if !rust.view.active() {
-            rust.view.set_over_agenda(hub::agenda_shown());
+            rust.view.set_over_agenda(room.agenda());
         }
+        rust.view.set_room(room);
         call(&mut rust.view, &calendar);
         self.show(&calendar);
     }
@@ -382,7 +384,11 @@ impl qobject::Search {
                     send(Command::Search(command));
                 }
                 Effect::Read(selection) => {
-                    tracing::debug!(there = selection.target.is_some(), "result read");
+                    tracing::debug!(
+                        there = selection.target.is_some(),
+                        fetching = selection.fetching.is_some(),
+                        "result read"
+                    );
                     hub::read_instead(selection);
                 }
                 Effect::Act(message, known) => hub::act_on_result(message, *known),
@@ -565,6 +571,11 @@ impl qobject::Search {
         self.with(|view, _| view.step(step));
     }
 
+    /// The result that couldn't be had from the server is asked for again.
+    pub(crate) fn fetch_again(self: Pin<&mut Self>) {
+        self.with(|view, _| view.fetch_again());
+    }
+
     /// The folder pane opened a list: that is what is shown now.
     pub(crate) fn list_opened(self: Pin<&mut Self>, scope: ListScope) {
         self.with(|view, _| {
@@ -609,8 +620,13 @@ impl qobject::Search {
     }
 
     fn click_row(mut self: Pin<&mut Self>, row: i32) {
-        self.as_mut().select_row(row);
-        self.open_draft(row);
+        let at = usize::try_from(row).ok();
+        if let Some(row) = at {
+            self.as_mut().with(|view, _| view.open(row));
+        }
+        if !self.open_draft(row) && at.is_some_and(|row| self.view.is_message(row)) {
+            hub::open_in_place();
+        }
     }
 
     fn open_menu(self: Pin<&mut Self>, row: i32) {

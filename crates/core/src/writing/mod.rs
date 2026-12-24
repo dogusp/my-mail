@@ -58,8 +58,8 @@ pub use my_mail_model::DraftId;
 pub use view::{
     AccountSignatures, Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress,
     FileRow, MailTask, Notice, OutboxMessage, OutboxState, OutboxTask, PictureFrom, Question,
-    SaveState, SendBlocker, ShownSignature, SignatureRow, Signatures, Start, Suggestion,
-    WritingCommand, WritingEvent,
+    SaveState, SendBlocker, ShownSignature, SignatureChange, SignatureRow, Signatures, Start,
+    Suggestion, WritingCommand, WritingEvent,
 };
 
 use crate::Settings;
@@ -112,6 +112,9 @@ pub struct WritingConfig {
     /// The same for a mail that is about to be sealed.
     #[cfg(test)]
     pub(crate) seal_gate: std::sync::Arc<tests::WriteGate>,
+    /// The same for a draft of this computer that is about to be opened.
+    #[cfg(test)]
+    pub(crate) open_gate: std::sync::Arc<tests::WriteGate>,
 }
 
 impl Default for WritingConfig {
@@ -141,6 +144,8 @@ impl Default for WritingConfig {
             copy_gate: std::sync::Arc::default(),
             #[cfg(test)]
             seal_gate: std::sync::Arc::default(),
+            #[cfg(test)]
+            open_gate: std::sync::Arc::default(),
         }
     }
 }

@@ -91,7 +91,7 @@ TestCase {
     }
 
     function press(item: var) {
-        wait(30)
+        verify(waitForPolish(testCase.Window.window))
         mouseClick(item)
     }
 

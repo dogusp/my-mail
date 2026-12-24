@@ -13,7 +13,7 @@ use my_mail_model::{
     AccountId, AppRegistration, Capabilities, ClaimedAddress, Classification, DeltaCursor,
     DisplayName, Encryption, FlagStatus, FolderId, FolderName, FolderRole, IdentityKey, Importance,
     MailServer, Mailbox as Person, MessageId, NewAccount, ObjectId, Preview, RemoteFolder,
-    RemoteMessage, Subject, Timestamp,
+    RemoteMessage, SUMMARY_RECIPIENTS, Subject, Timestamp,
 };
 use my_mail_net::TlsClient;
 use my_mail_provider::imap::AnyCredentials;
@@ -29,7 +29,7 @@ use crate::Events;
 use crate::accounts::tests::imap_server::{self, Trick};
 use crate::accounts::tokens::Reached;
 use crate::mail::At;
-use crate::reading::ProblemReason;
+use crate::reading::{ProblemReason, ReadMessage};
 use crate::test_server::own_server;
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -492,6 +492,44 @@ fn cut(results: &SearchResults) -> Option<Vec<AccountId>> {
 
 fn is_done(results: &SearchResults) -> bool {
     matches!(results.server, ServerSearch::Done { .. })
+}
+
+#[test]
+fn a_message_of_the_server_can_be_shown_before_it_is_here() {
+    let own = "Alex@Example.com";
+    let mut message = mail("old", 5, "Old order");
+    let from = Person {
+        name: DisplayName::new("billing@example.org"),
+        address: ClaimedAddress::new("mara@example.com"),
+    };
+    message.from = Some(from);
+    message.to = vec![message.from.clone().unwrap(); SUMMARY_RECIPIENTS + 2];
+    let account = AccountId::random();
+    let mut found = ServerMessage {
+        account,
+        message,
+        folder: Some((FolderName::new("Drafts"), FolderRole::Drafts)),
+        snippet: None,
+    };
+    let read = ReadMessage::on_server(&found, own).unwrap();
+    assert_eq!(
+        (read.message.account, &read.message.subject),
+        (account, &found.message.subject)
+    );
+    assert_eq!(read.message.server_id, found.message.server_id);
+    assert_eq!(read.to.len(), SUMMARY_RECIPIENTS + 2);
+    assert_eq!(read.message.to.len(), SUMMARY_RECIPIENTS);
+    assert_eq!(read.message.to_count as usize, SUMMARY_RECIPIENTS + 2);
+    assert_eq!(
+        (read.folder_role, read.own),
+        (FolderRole::Drafts, vec!["alex@example.com".to_owned()])
+    );
+    // What its sender claims to be is said here too, and nothing is offered that needs the message.
+    assert_eq!(read.name_claims.as_deref(), Some("billing@example.org"));
+    assert!(read.open && !read.pictures_allowed && !read.can_always_show_pictures);
+    found.folder = None;
+    let read = ReadMessage::on_server(&found, own).unwrap();
+    assert_eq!(read.folder_role, FolderRole::Regular);
 }
 
 #[tokio::test]

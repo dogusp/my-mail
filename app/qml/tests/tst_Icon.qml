@@ -123,7 +123,7 @@ TestCase {
 
     function test_every_shipped_icon_is_known() {
         const icon = makeIcon()
-        compare(icon.shipped.length, 74)
+        compare(icon.shipped.length, 80)
         for (const name of icon.shipped) {
             icon.glyph = name
             verify(icon.known, name)
@@ -183,9 +183,9 @@ TestCase {
     function test_the_default_colour_follows_the_theme() {
         const icon = makeIcon({ glyph: "mail" })
         Session.dark = true
-        verify(Qt.colorEqual(icon.color, "#9aa3b2"))
+        verify(Qt.colorEqual(icon.color, "#b4b4b4"))
         Session.dark = false
-        verify(Qt.colorEqual(icon.color, "#565d6a"))
+        verify(Qt.colorEqual(icon.color, "#636363"))
     }
 
     function test_the_tint_is_drawn_and_the_black_source_is_not() {
@@ -206,32 +206,28 @@ TestCase {
 
     function test_the_app_mark_follows_the_accent_data() {
         return [
-            { tag: "Orange, dark", dark: true, accent: "#ef845e" },
-            { tag: "Orange, light", dark: false, accent: "#a53c17" },
-            { tag: "Blue, dark", dark: true, accent: "#62a9ef" },
-            { tag: "Blue, light", dark: false, accent: "#005db9" },
-            { tag: "Purple, dark", dark: true, accent: "#aa9ee6" },
-            { tag: "Purple, light", dark: false, accent: "#6051af" },
-            { tag: "Red, dark", dark: true, accent: "#e98798" },
-            { tag: "Red, light", dark: false, accent: "#b12a41" },
-            { tag: "Magenta, dark", dark: true, accent: "#d08fd0" },
-            { tag: "Magenta, light", dark: false, accent: "#8f3d8f" },
-            { tag: "Sage, dark", dark: true, accent: "#9daba0" },
-            { tag: "Sage, light", dark: false, accent: "#516254" },
-            { tag: "Olive, dark", dark: true, accent: "#8eb25f" },
-            { tag: "Olive, light", dark: false, accent: "#3c6a01" },
-            { tag: "Warty Brown, dark", dark: true, accent: "#c6ac8e" },
-            { tag: "Warty Brown, light", dark: false, accent: "#715b42" },
-            { tag: "Prussian Green, dark", dark: true, accent: "#7bb0ae" },
-            { tag: "Prussian Green, light", dark: false, accent: "#266866" },
-            { tag: "Yellow, dark", dark: true, accent: "#d6a640" },
-            { tag: "Yellow, light", dark: false, accent: "#805700" },
+            { tag: "Blue, dark", dark: true, fill: "#0161ae" },
+            { tag: "Blue, light", dark: false, fill: "#036ac9" },
+            { tag: "Purple, dark", dark: true, fill: "#a600ba" },
+            { tag: "Purple, light", dark: false, fill: "#b605cb" },
+            { tag: "Pink, dark", dark: true, fill: "#c1013d" },
+            { tag: "Pink, light", dark: false, fill: "#d4023e" },
+            { tag: "Red, dark", dark: true, fill: "#c3021e" },
+            { tag: "Red, light", dark: false, fill: "#d60520" },
+            { tag: "Orange, dark", dark: true, fill: "#934d02" },
+            { tag: "Orange, light", dark: false, fill: "#a45504" },
+            { tag: "Yellow, dark", dark: true, fill: "#715e01" },
+            { tag: "Yellow, light", dark: false, fill: "#836703" },
+            { tag: "Green, dark", dark: true, fill: "#016f26" },
+            { tag: "Green, light", dark: false, fill: "#027b2d" },
+            { tag: "Graphite, dark", dark: true, fill: "#5f5f64" },
+            { tag: "Graphite, light", dark: false, fill: "#6a6a6f" },
         ]
     }
 
     function test_the_app_mark_follows_the_accent(data) {
         Session.dark = data.dark
-        Session.accent = data.accent
+        Session.accentFill = data.fill
         const mark = createTemporaryObject(markComponent, testCase)
         verify(mark)
         compare(mark.width, Theme.appMarkSize)
@@ -253,9 +249,9 @@ TestCase {
         const tile = at(16, 64)
         const letter = at(64, 62)
         const envelope = at(64, 90)
-        verify(Qt.colorEqual(tile, Theme.accent), "tile " + tile)
+        verify(Qt.colorEqual(tile, data.fill), "tile " + tile)
         verify(Qt.colorEqual(letter, Theme.accentOn), "letter " + letter)
-        verify(Qt.colorEqual(at(64, 40), Theme.accent), "line " + at(64, 40))
+        verify(Qt.colorEqual(at(64, 40), data.fill), "line " + at(64, 40))
         verify(contrast(envelope, tile) >= 1.9, "envelope on its tile " + contrast(envelope, tile))
         verify(contrast(envelope, letter) >= 1.9, "envelope before the letter " + contrast(envelope, letter))
     }

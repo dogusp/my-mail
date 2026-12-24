@@ -319,6 +319,8 @@ TestCase {
         host.search.calls = []
         mouseClick(subject)
         compare(host.search.calls, ["selectRow 1", "openDraft 1"])
+        compare(here.color, Theme.accentOn)
+        result.windowActive = false
         compare(here.color, Theme.textSoft)
         // Enter writes on it, and the reading pane is not asked for.
         host.search.calls = []
@@ -457,6 +459,8 @@ TestCase {
         mouseClick(chip)
         verify(chip.active)
         compare(part(chip, "chipGlyph").glyph, "window-close")
+        compare(part(chip, "chipMark").width, Theme.controlXs)
+        compare(part(chip, "chipMark").radius, Theme.radiusRemove)
         verify(chip.Accessible.checked)
         mouseClick(chip)
         verify(!chip.active)

@@ -22,10 +22,14 @@ Item {
     // The heading of the group it starts; empty for none.
     property string heading
 
-    readonly property color secondary: selected ? Theme.textSoft : Theme.muted
+    // Everything on `accentFill` is `accentOn` (DESIGN §2.1, "Two selections").
+    readonly property bool lit: selected && windowActive
+    readonly property color ink: lit ? Theme.accentOn : Theme.text
+    readonly property color secondary: lit ? Theme.accentOn : selected ? Theme.textSoft : Theme.muted
     readonly property bool failed: kind === "failed" || kind === "sign-in"
 
     signal pressed()
+    signal clicked(point at)
     signal editRequested()
 
     implicitHeight: body.y + body.height
@@ -58,6 +62,7 @@ Item {
         SelectionFill {
             anchors.fill: parent
             visible: row.selected
+            content: true
             windowActive: row.windowActive
         }
 
@@ -74,7 +79,7 @@ Item {
             size: Theme.avatarSm
             textSize: Theme.textSm
             initials: row.initials
-            textColor: Theme.muted
+            textColor: row.lit ? Theme.text : row.selected ? Theme.textSoft : Theme.muted
         }
 
         Column {
@@ -95,6 +100,7 @@ Item {
                     width: parent.width - time.width - Theme.space6
                     horizontalAlignment: Text.AlignLeft
                     textStyle: Label.Base
+                    color: row.ink
                     text: "To: " + row.person
                     elide: Text.ElideRight
                 }
@@ -115,6 +121,7 @@ Item {
                 width: parent.width
                 horizontalAlignment: Text.AlignLeft
                 textStyle: Label.Md
+                color: row.ink
                 text: row.subject
                 elide: Text.ElideRight
             }
@@ -139,7 +146,7 @@ Item {
                     width: parent.width - Theme.iconRow - parent.spacing
                     textStyle: Label.Sm
                     // On the selection's fill the tones do not reach 4.5:1; the icon still tells.
-                    color: row.selected ? Theme.textSoft : row.failed ? Theme.negative
+                    color: row.selected ? row.secondary : row.failed ? Theme.negative
                          : row.kind === "unsure" ? Theme.warning : Theme.muted
                     text: row.stateText
                     elide: Text.ElideRight
@@ -150,6 +157,7 @@ Item {
         FocusRing {
             shown: row.focusShown
             inside: true
+            onAccent: row.lit
             targetRadius: Theme.radiusControl
         }
 
@@ -160,6 +168,7 @@ Item {
         MouseArea {
             anchors.fill: parent
             onPressed: row.pressed()
+            onClicked: (mouse) => row.clicked(mapToItem(null, mouse.x, mouse.y))
             onDoubleClicked: row.editRequested()
         }
     }
@@ -170,5 +179,8 @@ Item {
     Accessible.selected: selected
     Accessible.focusable: true
     Accessible.focused: focusShown
-    Accessible.onPressAction: pressed()
+    Accessible.onPressAction: {
+        pressed()
+        clicked(mapToItem(null, 0, 0))
+    }
 }

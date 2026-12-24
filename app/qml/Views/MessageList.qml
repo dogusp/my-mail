@@ -37,11 +37,15 @@ FocusScope {
 
     // Asks for the sign-in card in a dialog; the sign-in itself has been started.
     signal signInRequested()
+    // The servers of the account; the card opens by itself.
+    signal serversRequested(string accountId)
     // "Show me how" for links to addresses.
     signal mailLinkHelpRequested()
 
     // Enter: the keyboard goes to the selected message.
     signal readRequested()
+    // A click opened the message of a row, here in the window.
+    signal rowClicked(point at)
     // Space and Shift+Space read on in it, without leaving the list.
     signal pageRequested(int pages)
     // The menu of the selected messages: at a point of `item`, or under it.
@@ -240,7 +244,7 @@ FocusScope {
                 objectName: "signInText"
                 anchors.left: signInIcon.right
                 anchors.leftMargin: Theme.space10
-                anchors.right: signInButton.left
+                anchors.right: signInButton.visible ? signInButton.left : parent.right
                 anchors.rightMargin: Theme.space10
                 anchors.verticalCenter: parent.verticalCenter
                 textStyle: Label.Md
@@ -257,8 +261,15 @@ FocusScope {
                 anchors.rightMargin: Theme.space4
                 anchors.verticalCenter: parent.verticalCenter
                 size: Button.Compact
-                text: "Sign in"
+                readonly property bool forServers: pane.messages.serversAccount.length > 0
+                visible: forServers || pane.messages.signInAccount.length > 0
+                text: forServers ? "Server settings"
+                    : AddAccount.signInWord(pane.messages.signInAccount) === "Enter password" ? "Enter password" : "Sign in"
                 onClicked: {
+                    if (forServers) {
+                        pane.serversRequested(pane.messages.serversAccount)
+                        return
+                    }
                     pane.signIn.signInAgain(pane.messages.signInAccount)
                     pane.signInRequested()
                 }
@@ -575,14 +586,16 @@ FocusScope {
                         }
                         onDragMoved: (at) => pane.dragMoved(at)
                         onDragEnded: pane.dragEnded()
-                        onPressed: {
+                        onPressed: (at) => {
                             pane.takeKeys()
                             // While selecting, a click is one more; otherwise it opens the message, or
                             // the draft that can only be written on.
-                            if (pane.actions.selecting)
+                            if (pane.actions.selecting) {
                                 pane.actions.toggleRow(index)
-                            else
-                                pane.messages.clickRow(index)
+                                return
+                            }
+                            pane.rowClicked(at)
+                            pane.messages.clickRow(index)
                         }
                         onOpenRequested: {
                             // A draft is written on; anything else opens in its own window.

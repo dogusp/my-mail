@@ -128,6 +128,20 @@ public:
         typed.reset();
     }
 
+    // Shows links, shades and the mark as they are now. The text stays as it is: Qt makes this a revision and a
+    // change of the whole text, which it is not.
+    void repaint()
+    {
+        const int before = text->revision();
+        shownRevision = revision();
+        rehighlight();
+        shownRevision.reset();
+        repaints += text->revision() - before;
+    }
+
+    // Another number after every change of the text, and only then.
+    int revision() const { return shownRevision.value_or(text->revision() - repaints); }
+
     // The format typing at `position` gives.
     QTextCharFormat typingFormat(int position) const
     {
@@ -226,6 +240,8 @@ public:
     double quoteIndent = 0;
     QColor linkColour;
     QColor markColour;
+    // A colour of text as it is sent, and the shade it is shown in on this theme.
+    QHash<QRgb, QColor> shades;
     int markStart = 0;
     int markLength = 0;
     QHash<QString, QImage> pictures;
@@ -238,8 +254,17 @@ protected:
         const QTextBlock block = currentBlock();
         for (auto it = block.begin(); !it.atEnd(); ++it) {
             const QTextFragment fragment = it.fragment();
-            if (!fragment.charFormat().isAnchor())
+            if (!fragment.charFormat().isAnchor()) {
+                if (!fragment.charFormat().hasProperty(QTextFormat::ForegroundBrush))
+                    continue;
+                const auto shade = shades.constFind(fragment.charFormat().foreground().color().rgb());
+                if (shade == shades.cend())
+                    continue;
+                QTextCharFormat shown;
+                shown.setForeground(*shade);
+                setFormat(fragment.position() - block.position(), fragment.length(), shown);
                 continue;
+            }
             QTextCharFormat format;
             format.setForeground(linkColour);
             format.setFontUnderline(true);
@@ -256,6 +281,10 @@ protected:
     }
 
 private:
+    // Only `repaint` may.
+    using QSyntaxHighlighter::rehighlight;
+    using QSyntaxHighlighter::rehighlightBlock;
+
     static constexpr int ListIndent = 22;
 
     // A paragraph reads in the direction of its own words, and says so to whoever gets the mail. Both
@@ -277,6 +306,8 @@ private:
 
     void noteChange(int position, int removed, int added)
     {
+        if (shownRevision)
+            return;
         // The marked words move with the text; words that change are marked no more.
         if (position + removed <= markStart)
             markStart += added - removed;
@@ -291,6 +322,8 @@ private:
 
     void finishChange()
     {
+        if (shownRevision)
+            return;
         const std::optional<Typed> change = std::exchange(typed, std::nullopt);
         if (busy || !change)
             return;
@@ -340,6 +373,9 @@ private:
     };
     std::optional<Typed> typed;
     bool busy = false;
+    // The text's revisions that were repaints, and its own one while it is repainted.
+    int repaints = 0;
+    std::optional<int> shownRevision;
 };
 
 QTextList* listBefore(const QTextBlock& block, bool numbered)
@@ -387,14 +423,18 @@ void changePicture(QQuickTextDocument* document, int at, const Apply& apply)
 
 } // namespace
 
-void setEditorLook(QQuickTextDocument* document, const QColor& linkColour, const QColor& markColour)
+void setEditorLook(QQuickTextDocument* document, const QColor& linkColour, const QColor& markColour,
+                   const QList<QColor>& inks, const QList<QColor>& shown)
 {
     Editor* editor = Editor::of(document);
     if (!editor)
         return;
     editor->linkColour = linkColour;
     editor->markColour = markColour;
-    editor->rehighlight();
+    editor->shades.clear();
+    for (qsizetype at = 0; at < std::min(inks.size(), shown.size()); ++at)
+        editor->shades.insert(inks.at(at).rgb(), shown.at(at));
+    editor->repaint();
 }
 
 void markText(QQuickTextDocument* document, const QString& words)
@@ -406,7 +446,7 @@ void markText(QQuickTextDocument* document, const QString& words)
                                               : editor->text->find(words, 0, QTextDocument::FindWholeWords);
     editor->markStart = found.isNull() ? 0 : found.selectionStart();
     editor->markLength = found.isNull() ? 0 : found.selectionEnd() - found.selectionStart();
-    editor->rehighlight();
+    editor->repaint();
 }
 
 void loadText(QQuickTextDocument* document, const QString& html, double lineHeight, double quoteIndent)
@@ -424,8 +464,8 @@ void loadText(QQuickTextDocument* document, const QString& html, double lineHeig
 
 int textRevision(QQuickTextDocument* document)
 {
-    const QTextDocument* text = document ? document->textDocument() : nullptr;
-    return text ? text->revision() : 0;
+    const Editor* editor = Editor::of(document);
+    return editor ? editor->revision() : 0;
 }
 
 QString textHtml(QQuickTextDocument* document, int start, int end)

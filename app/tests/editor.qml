@@ -88,6 +88,128 @@ Window {
         equal("none", Editor.colour(area.textDocument, 0, 7), "")
     }
 
+    // The theme and the accent change under a text, and a word of it is marked: it is the same text, with the same
+    // steps back and forth, and nobody is told of an edit.
+    function repaints() {
+        const looks = {
+            "the theme": () => Editor.look(area.textDocument, "#7ab8ff", Theme.warning, [Theme.inkGrey], ["#939aa5"]),
+            "the accent": () => Editor.look(area.textDocument, "#c7162b", Theme.warning, [], []),
+            "a mark": () => Editor.mark(area.textDocument, "two"),
+            "no mark": () => Editor.mark(area.textDocument, ""),
+            "our own look": () => area.takeLook()
+        }
+        for (const [name, repaint] of Object.entries(looks)) {
+            load("<p>one two <a href=\"https://example.com/\">three</a></p>")
+            const loaded = Editor.revision(area.textDocument)
+            const before = edits
+            repaint()
+            test.wait(20)
+            equal(name + " is no edit", edits, before)
+            equal(name + " is no revision", Editor.revision(area.textDocument), loaded)
+            check(name + " can not be undone", !area.canUndo && !area.canRedo)
+
+            // Between the steps of somebody who writes.
+            area.cursorPosition = area.length
+            type("ab")
+            area.undo()
+            const undone = words()
+            const html = area.html()
+            const told = edits
+            const revision = Editor.revision(area.textDocument)
+            check(name + ": a redo is there", area.canRedo)
+            repaint()
+            equal(name + " tells nothing while it is written", edits, told)
+            equal(name + " leaves the revision", Editor.revision(area.textDocument), revision)
+            equal(name + " leaves the words", words(), undone)
+            equal(name + " leaves the formats", area.html(), html)
+            check(name + " leaves the redo", area.canRedo)
+            area.redo()
+            equal(name + ": and it works", words(), "one two threeab")
+            check(name + ": an edit after it is told", edits > told)
+
+            // Bold was chosen for what comes next: that is not what stands behind the cursor.
+            load("<p>one two</p>")
+            area.cursorPosition = 3
+            area.toggle("bold")
+            repaint()
+            equal(name + " makes nothing bold", states(4, 7), "")
+            type("x")
+            equal(name + " leaves what was chosen", states(3, 4), "bold")
+        }
+
+        // A marked word stays marked through another theme.
+        load("<p>one two</p>")
+        Editor.mark(area.textDocument, "two")
+        area.takeLook()
+        area.cursorPosition = 0
+        type("x")
+        test.wait(50)
+        check("the mark is still there", pixelsOf(Theme.warning) > 5)
+        Editor.mark(area.textDocument, "")
+        test.wait(50)
+        equal("and goes when it is taken away", pixelsOf(Theme.warning), 0)
+    }
+
+    function pixelsOf(colour: color): int {
+        const image = test.grabImage(area)
+        let found = 0
+        for (let y = 0; y < Math.min(area.height, 60); ++y)
+            for (let x = 0; x < 200; ++x)
+                if (Qt.colorEqual(image.pixel(x, y), colour))
+                    ++found
+        return found
+    }
+
+    // DESIGN §2.12: a colour of text is shown in a shade that reads on this theme; the text keeps the one
+    // that is sent, whatever is done to it. The bars of "▮" are filled, so their colour is on the screen.
+    function shades() {
+        const dark = { sent: Theme.inkGrey, shown: "#939aa5" }
+        const inTheme = Theme.inkShown(Theme.inkGrey)
+        check("the theme shows another shade", !Qt.colorEqual(inTheme, Theme.inkGrey))
+        load("<p>\u25ae\u25ae\u25ae two</p>")
+        area.select(0, 3)
+        area.setColour(Theme.inkGrey)
+        area.deselect()
+        area.cursorPosition = area.length
+        test.wait(50)
+        check("shown in its shade", pixelsOf(inTheme) > 20)
+        equal("and never in the other", pixelsOf(Theme.inkGrey), 0)
+        const kept = () => Editor.colour(area.textDocument, 0, 3)
+        const sent = Theme.inkGrey.toString()
+        equal("the text has the one that is sent", kept(), sent)
+        check("it is saved so", area.html().includes(sent) && !area.html().includes(inTheme.toString()))
+        const revision = Editor.revision(area.textDocument)
+        // The theme turns dark while it is written.
+        Editor.look(area.textDocument, Theme.link, Theme.warning, [dark.sent], [dark.shown])
+        test.wait(50)
+        check("shown in the other theme's shade", pixelsOf(dark.shown) > 20)
+        equal("the text is the same", kept(), sent)
+        equal("which is no edit", Editor.revision(area.textDocument), revision)
+        // Copy, paste, cut and undo.
+        const paste = () => {
+            area.pasteFrom(false, false)
+            check("no shade is pasted", !area.html().includes(dark.shown) && !area.html().includes(inTheme.toString()))
+        }
+        Editor.copy(area.textDocument, 0, 3)
+        area.cursorPosition = area.length
+        paste()
+        area.undo()
+        equal("after undo", kept(), sent)
+        area.remove(0, 3)
+        area.undo()
+        equal("taken out and put back", kept(), sent)
+        const html = area.html()
+        load(html)
+        equal("loaded again", kept(), sent)
+        test.wait(50)
+        check("and shown so again", pixelsOf(dark.shown) > 20)
+        // A colour that is none of the ten is shown as it is.
+        load("<p><span style=\"color:#123456\">\u25ae\u25ae\u25ae</span></p>")
+        test.wait(50)
+        check("somebody else's colour stays", pixelsOf("#123456") > 20)
+        area.takeLook()
+    }
+
     function typing() {
         load("<p>one</p>")
         area.cursorPosition = 3
@@ -339,6 +461,12 @@ Window {
         id: keys
     }
 
+    TestCase {
+        id: test
+
+        when: false
+    }
+
     TextEdit {
         id: plain
 
@@ -393,6 +521,8 @@ Window {
         ran = true
         area.forceActiveFocus()
         formats()
+        shades()
+        repaints()
         typing()
         paragraphs()
         lines()

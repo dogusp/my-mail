@@ -59,6 +59,7 @@ impl Bench {
             network: network.subscribe(),
             metered: metered.subscribe(),
             waited_for: waited_for.subscribe(),
+            locks: Locks::default(),
             settings: settings.subscribe(),
             free_space,
             pace: Pace {

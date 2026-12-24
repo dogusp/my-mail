@@ -5,8 +5,8 @@ import QtQuick.Layouts
 import QtQuick.Templates as T
 import MyMail
 
-// The sign-in card of DESIGN §3.3: first start, the sign-in states and the card for an
-// organisation that must approve the app first. It draws `signIn.state` and reports the user's
+// Microsoft's sign-in (DESIGN §3.3): the sign-in states and the card for an organisation that must approve
+// the app first. Before and after it `AddingCard` is shown (see AccountCard). It draws `signIn.state` and reports the user's
 // choices to `signIn` (the core's `SignIn` object, ARCHITECTURE §9.2); it keeps no state of its
 // own except whether Details is open and which field shows its problem.
 //
@@ -24,16 +24,12 @@ FocusScope {
     readonly property bool consent: signInState === "needs-consent"
     readonly property bool stateShown: !firstStart && !consent
 
-    // The status circle of each state (§3.3): its glyph and the colour of the glyph.
+    // The status circle of each state (§3.3): its glyph.
     readonly property var glyphs: ({
         "browser-failed": "warning", "blocked": "warning", "keyring-locked": "lock",
         "no-keyring": "lock", "failed": "error", "cancelled": "info", "already-here": "info",
         "offline": "offline", "signed-in": "check", "wrong-account": "warning",
         "account-gone": "info", "keyring-refused": "error", "storage-failed": "error"
-    })
-    readonly property var glyphColours: ({
-        "warning": Theme.warning, "lock": Theme.warning, "error": Theme.negative,
-        "info": Theme.muted, "offline": Theme.muted, "check": Theme.positive
     })
     readonly property var titles: ({
         "waiting": "Finish signing in in your browser",
@@ -50,8 +46,7 @@ FocusScope {
         "wrong-account": "That was a different account",
         "account-gone": "This account was removed",
         "keyring-refused": "Couldn't save your sign-in",
-        "storage-failed": "Couldn't save the account",
-        "first-start": "Your mail, on your own computer"
+        "storage-failed": "Couldn't save the account"
     })
     readonly property var paragraphs: ({
         "waiting": "Microsoft's sign-in page is open in your browser. When it says you can close it, come back here; my-mail waits as long as you need.",
@@ -165,11 +160,10 @@ FocusScope {
     // The state's first action gets the focus: its primary button, else its first button, else
     // Back. It is shown with the ring when the focus was shown before (it came from the keyboard).
     function firstActionOf(state: string): Item {
-        return state === "first-start" ? addButton
-             : state === "needs-consent" ? copyMessageButton
+        return state === "needs-consent" ? copyMessageButton
              : primaryTextOf(state).length > 0 ? primaryButton
              : secondaryTextOf(state).length > 0 ? secondaryButton
-             : state !== "signed-in" ? back.button
+             : state !== "signed-in" && state !== "first-start" ? back.button
              : null
     }
 
@@ -202,119 +196,13 @@ FocusScope {
         id: frame
 
         anchors.fill: parent
-        implicitHeight: card.firstStart ? firstStartContent.implicitHeight + 2 * Theme.space40
-                      : card.consent ? consentContent.implicitHeight + 2 * Theme.space28
+        implicitHeight: card.consent ? consentContent.implicitHeight + 2 * Theme.space28
                       : Math.max(Theme.signInCardMinHeight,
                                  stateContent.implicitHeight + 2 * Theme.space32)
         radius: Theme.radiusLarge
         color: card.framed ? Theme.pane : Theme.none
         border.width: card.framed ? Theme.borderWidth : 0
         border.color: Theme.border
-
-        // --- First start ---------------------------------------------------------------------
-
-        ColumnLayout {
-            id: firstStartContent
-
-            objectName: "firstStart"
-            visible: card.firstStart
-            anchors.fill: parent
-            anchors.margins: Theme.space40
-            spacing: Theme.space16
-
-            AppMark {}
-
-            Label {
-                Layout.fillWidth: true
-                Layout.topMargin: Theme.space8
-                textStyle: Label.Display
-                text: card.titles["first-start"]
-                wrapMode: Text.Wrap
-                Accessible.role: Accessible.Heading
-            }
-
-            Label {
-                Layout.fillWidth: true
-                textStyle: Label.Lg
-                tone: Label.Soft
-                text: "my-mail talks to your mail provider directly. There is no account with us and nothing is tracked."
-                wrapMode: Text.Wrap
-            }
-
-            Button {
-                id: addButton
-
-                objectName: "addMicrosoftAccount"
-                Layout.fillWidth: true
-                Layout.topMargin: Theme.space8
-                variant: Button.Primary
-                size: Button.Large
-                text: "Add a Microsoft account"
-                Accessible.description: providers.text
-                onClicked: card.signIn.start()
-            }
-
-            Label {
-                id: providers
-
-                Layout.fillWidth: true
-                Layout.topMargin: -Theme.space6
-                textStyle: Label.Note
-                tone: Label.Muted
-                text: "Work, school or personal: Microsoft 365, Outlook.com, Hotmail, Live"
-                wrapMode: Text.Wrap
-            }
-
-            Rectangle {
-                objectName: "privacyNote"
-                Layout.fillWidth: true
-                implicitHeight: privacyRow.implicitHeight + 2 * Theme.space12
-                radius: Theme.radiusCard
-                color: Theme.window
-
-                RowLayout {
-                    id: privacyRow
-
-                    anchors.fill: parent
-                    anchors.margins: Theme.space12
-                    spacing: Theme.space10
-
-                    Icon {
-                        Layout.alignment: Qt.AlignTop
-                        glyph: "lock"
-                        size: Theme.iconLg
-                        color: Theme.positive
-                    }
-
-                    Label {
-                        Layout.fillWidth: true
-                        textStyle: Label.Note
-                        tone: Label.Soft
-                        text: "Your browser opens Microsoft's sign-in page. my-mail never sees your password; it keeps the sign-in in your system's keyring."
-                        wrapMode: Text.Wrap
-                    }
-                }
-            }
-
-            Item {
-                Layout.fillHeight: true
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: Theme.borderWidth
-                color: Theme.border
-            }
-
-            Label {
-                Layout.fillWidth: true
-                Layout.topMargin: Theme.space14 - Theme.space16
-                textStyle: Label.Note
-                tone: Label.Muted
-                text: "Gmail, IMAP and other accounts come in a later version."
-                wrapMode: Text.Wrap
-            }
-        }
 
         // --- The organisation must approve the app -------------------------------------------
 
@@ -330,12 +218,12 @@ FocusScope {
             anchors.rightMargin: Theme.space32
             spacing: Theme.space12
 
-            BackButton {
+            CardBack {
                 buttonName: "consentBack"
                 onClicked: card.signIn.cancel()
             }
 
-            TitleRow {
+            CardTitle {
                 glyph: "warning"
                 title: card.titles["needs-consent"]
             }
@@ -367,7 +255,7 @@ FocusScope {
                     anchors.rightMargin: Theme.roomyBoxPaddingHorizontal
 
                     // The words are SignIn's (what Copy message copies), the id in `mono`.
-                    SelectableNote {
+                    CardMessage {
                         objectName: "consentLead"
                         width: parent.width
                         text: card.signIn.consentLead
@@ -376,19 +264,19 @@ FocusScope {
                     Row {
                         width: parent.width
 
-                        SelectableNote {
+                        CardMessage {
                             objectName: "consentIdLabel"
                             text: card.signIn.consentIdLabel
                         }
 
-                        SelectableNote {
+                        CardMessage {
                             objectName: "consentClientId"
                             mono: true
                             text: card.signIn.clientId
                         }
                     }
 
-                    SelectableNote {
+                    CardMessage {
                         objectName: "consentClose"
                         width: parent.width
                         text: card.signIn.consentClose
@@ -499,14 +387,14 @@ FocusScope {
             anchors.rightMargin: Theme.space36
             spacing: Theme.space14
 
-            BackButton {
+            CardBack {
                 id: back
 
                 visible: card.signInState !== "signed-in"
                 onClicked: card.signIn.cancel()
             }
 
-            TitleRow {
+            CardTitle {
                 objectName: "stateTitle"
                 glyph: card.glyphs[card.signInState] ?? ""
                 title: card.title
@@ -803,94 +691,5 @@ FocusScope {
                 }
             }
         }
-    }
-
-    // Back (§3.3): a muted text button pulled 8 px left and 12 px up (4 px less below), so its
-    // chevron lines up with the content edge (as drawn).
-    component BackButton: Item {
-        id: backItem
-
-        // The button's name for tests; each Back has its own.
-        property string buttonName: "back"
-        readonly property alias button: backButton
-
-        signal clicked()
-
-        implicitWidth: backButton.implicitWidth - Theme.textButtonPadding
-        implicitHeight: backButton.implicitHeight - Theme.space12 - Theme.space4
-
-        TextButton {
-            id: backButton
-
-            objectName: backItem.buttonName
-            x: -Theme.textButtonPadding
-            y: -Theme.space12
-            tone: TextButton.Muted
-            iconName: "chevron-left"
-            iconSize: Theme.iconBack
-            text: "Back"
-            onClicked: backItem.clicked()
-        }
-
-        function focusBack(reason: int) {
-            backButton.forceActiveFocus(reason)
-        }
-    }
-
-    // The title with its status circle (§3.3): a 36 px circle with an 18 px glyph, 12 px gap,
-    // then the title in `title` (20/600).
-    component TitleRow: RowLayout {
-        id: titleRow
-
-        property string glyph
-        property string title
-
-        Layout.fillWidth: true
-        spacing: Theme.space12
-
-        Rectangle {
-            objectName: "statusCircle"
-            Layout.alignment: Qt.AlignTop
-            visible: titleRow.glyph.length > 0
-            implicitWidth: Theme.avatarMd
-            implicitHeight: Theme.avatarMd
-            radius: width / 2
-            color: Theme.avatar
-
-            Icon {
-                anchors.centerIn: parent
-                glyph: titleRow.glyph
-                size: Theme.iconLg
-                color: card.glyphColours[titleRow.glyph] ?? Theme.muted
-            }
-        }
-
-        Label {
-            objectName: "titleText"
-            Layout.fillWidth: true
-            Layout.alignment: Qt.AlignVCenter
-            textStyle: Label.Title
-            text: titleRow.title
-            wrapMode: Text.Wrap
-            Accessible.role: Accessible.Heading
-        }
-    }
-
-    // The consent message's words: 13/1.5 `textSoft`, selectable so they can be copied by hand.
-    component SelectableNote: TextEdit {
-        property bool mono: false
-
-        readOnly: true
-        selectByMouse: true
-        textFormat: Text.PlainText
-        wrapMode: TextEdit.Wrap
-        font.family: mono ? Theme.monoFontFamily : Theme.fontFamily
-        font.pixelSize: Theme.note
-        color: Theme.textSoft
-        selectionColor: Theme.selection
-        selectedTextColor: Theme.text
-        activeFocusOnPress: false
-        Accessible.role: Accessible.StaticText
-        Accessible.name: text
     }
 }

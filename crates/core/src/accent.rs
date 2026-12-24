@@ -1,4 +1,4 @@
-//! The accent colour: the ten that can be chosen, and how a colour becomes what the interface draws
+//! The accent colour: the eight that can be chosen, and how a colour becomes what the interface draws
 //! with (`docs/DESIGN.md` §2.3), so that text on it and in it can always be read.
 
 use std::fmt;
@@ -39,25 +39,130 @@ impl Rgb {
         )
     }
 
+    /// Red, green and blue as amounts of light, 0 to 1.
+    fn linear(self) -> [f64; 3] {
+        [self.0, self.1, self.2].map(|channel| linear(f64::from(channel) / 255.0))
+    }
+
     /// WCAG's relative luminance.
     fn luminance(self) -> f64 {
-        let linear = |channel: u8| {
-            let value = f64::from(channel) / 255.0;
-            if value <= 0.040_45 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(self.0) + 0.7152 * linear(self.1) + 0.0722 * linear(self.2)
+        luminance(self.linear())
     }
 
     /// WCAG's contrast ratio of two colours, 1 to 21.
     #[must_use]
     pub fn contrast(self, other: Self) -> f64 {
-        let (a, b) = (self.luminance(), other.luminance());
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        ratio(self.luminance(), other.luminance())
     }
+
+    /// `self`, darker by steps until it `reads`: its hue stays, and so does as much of its chroma as
+    /// a screen can show. Itself when it reads already, black when nothing darker does.
+    fn deepen(self, reads: impl Fn(Self) -> bool) -> Self {
+        const STEP: f64 = 0.002;
+        if reads(self) {
+            return self;
+        }
+        let full = Oklch::of(self);
+        let steps = |from: f64| {
+            (0_u32..)
+                .map(move |step| from - STEP * f64::from(step))
+                .take_while(|left| *left > 0.0)
+        };
+        steps(full.lightness)
+            .skip(1)
+            .filter_map(|lightness| {
+                steps(full.chroma).chain([0.0]).find_map(|chroma| {
+                    Oklch {
+                        lightness,
+                        chroma,
+                        ..full
+                    }
+                    .to_rgb()
+                })
+            })
+            .find(|darker| reads(*darker))
+            .unwrap_or(Self::BLACK)
+    }
+}
+
+/// The amount of light of a channel's value, both 0 to 1.
+fn linear(value: f64) -> f64 {
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG's relative luminance of amounts of light.
+fn luminance([red, green, blue]: [f64; 3]) -> f64 {
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
+/// WCAG's contrast ratio of two luminances.
+fn ratio(a: f64, b: f64) -> f64 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// A colour in OKLCH (Björn Ottosson's Oklab in polar form), where changing the lightness alone
+/// looks like changing the lightness alone.
+#[derive(Debug, Clone, Copy)]
+struct Oklch {
+    lightness: f64,
+    chroma: f64,
+    /// In radians.
+    hue: f64,
+}
+
+impl Oklch {
+    fn of(colour: Rgb) -> Self {
+        let [red, green, blue] = colour.linear();
+        let long =
+            (0.412_221_470_8 * red + 0.536_332_536_3 * green + 0.051_445_992_9 * blue).cbrt();
+        let medium =
+            (0.211_903_498_2 * red + 0.680_699_545_1 * green + 0.107_396_956_6 * blue).cbrt();
+        let short =
+            (0.088_302_461_9 * red + 0.281_718_837_6 * green + 0.629_978_700_5 * blue).cbrt();
+        let lightness = 0.210_454_255_3 * long + 0.793_617_785_0 * medium - 0.004_072_046_8 * short;
+        let a = 1.977_998_495_1 * long - 2.428_592_205_0 * medium + 0.450_593_709_9 * short;
+        let b = 0.025_904_037_1 * long + 0.782_771_766_2 * medium - 0.808_675_766_0 * short;
+        Self {
+            lightness,
+            chroma: a.hypot(b),
+            hue: b.atan2(a),
+        }
+    }
+
+    /// The same colour in sRGB, or `None` when sRGB doesn't have it.
+    fn to_rgb(self) -> Option<Rgb> {
+        let (sin, cos) = self.hue.sin_cos();
+        let (a, b) = (self.chroma * cos, self.chroma * sin);
+        let long = (self.lightness + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
+        let medium = (self.lightness - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
+        let short = (self.lightness - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
+        let channel = |light: f64| {
+            (-Self::ROUNDING..=1.0 + Self::ROUNDING)
+                .contains(&light)
+                .then(|| {
+                    to_channel(
+                        255.0
+                            * if light <= 0.003_130_8 {
+                                12.92 * light
+                            } else {
+                                1.055 * light.powf(1.0 / 2.4) - 0.055
+                            },
+                    )
+                })
+        };
+        Some(Rgb(
+            channel(4.076_741_662_1 * long - 3.307_711_591_3 * medium + 0.230_969_929_2 * short)?,
+            channel(-1.268_438_004_6 * long + 2.609_757_401_1 * medium - 0.341_319_396_5 * short)?,
+            channel(-0.004_196_086_3 * long - 0.703_418_614_7 * medium + 1.707_614_701_0 * short)?,
+        ))
+    }
+
+    /// The matrices have ten digits, so a grey comes out of them this far from grey.
+    const ROUNDING: f64 = 1e-6;
 }
 
 #[allow(
@@ -69,51 +174,57 @@ fn to_channel(value: f64) -> u8 {
     value.round_ties_even().clamp(0.0, 255.0) as u8
 }
 
-/// Ubuntu's accent colours.
+/// The accent colours that can be chosen: those of macOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[allow(missing_docs, reason = "the names say it")]
 pub enum AccentColour {
-    Orange,
     #[default]
     Blue,
     Purple,
+    Pink,
     Red,
-    Magenta,
-    Sage,
-    Olive,
-    WartyBrown,
-    PrussianGreen,
+    Orange,
     Yellow,
+    Green,
+    Graphite,
 }
 
 impl AccentColour {
     /// Every colour, in the order the settings show them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 8] = [
         Self::Blue,
-        Self::Orange,
         Self::Purple,
+        Self::Pink,
         Self::Red,
-        Self::Magenta,
-        Self::Sage,
-        Self::Olive,
-        Self::WartyBrown,
-        Self::PrussianGreen,
+        Self::Orange,
         Self::Yellow,
+        Self::Green,
+        Self::Graphite,
     ];
 
     /// The word the settings file has for it.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Orange => "orange",
             Self::Blue => "blue",
             Self::Purple => "purple",
+            Self::Pink => "pink",
             Self::Red => "red",
-            Self::Magenta => "magenta",
-            Self::Sage => "sage",
-            Self::Olive => "olive",
-            Self::WartyBrown => "warty_brown",
-            Self::PrussianGreen => "prussian_green",
+            Self::Orange => "orange",
             Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Graphite => "graphite",
+        }
+    }
+
+    /// The colour a settings file means by `word`. The five of Ubuntu's colours that were offered
+    /// until 2026-12-23 and are gone are the nearest of today's.
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "magenta" => Some(Self::Purple),
+            "olive" | "prussian_green" => Some(Self::Green),
+            "sage" => Some(Self::Graphite),
+            "warty_brown" => Some(Self::Orange),
+            _ => Self::ALL.into_iter().find(|colour| colour.as_str() == word),
         }
     }
 
@@ -121,33 +232,49 @@ impl AccentColour {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Orange => "Orange",
             Self::Blue => "Blue",
             Self::Purple => "Purple",
+            Self::Pink => "Pink",
             Self::Red => "Red",
-            Self::Magenta => "Magenta",
-            Self::Sage => "Sage",
-            Self::Olive => "Olive",
-            Self::WartyBrown => "Warty Brown",
-            Self::PrussianGreen => "Prussian Green",
+            Self::Orange => "Orange",
             Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Graphite => "Graphite",
         }
     }
 
-    /// The colour itself, as its swatch shows it.
+    /// The colour itself, in the dark and in the light theme.
     #[must_use]
-    pub const fn base(self) -> Rgb {
-        match self {
-            Self::Orange => Rgb(0xe9, 0x54, 0x20),
-            Self::Blue => Rgb(0x00, 0x73, 0xe5),
-            Self::Purple => Rgb(0x77, 0x64, 0xd8),
-            Self::Red => Rgb(0xda, 0x34, 0x50),
-            Self::Magenta => Rgb(0xb3, 0x4c, 0xb3),
-            Self::Sage => Rgb(0x65, 0x7b, 0x69),
-            Self::Olive => Rgb(0x4b, 0x85, 0x01),
-            Self::WartyBrown => Rgb(0xb3, 0x91, 0x69),
-            Self::PrussianGreen => Rgb(0x30, 0x82, 0x80),
-            Self::Yellow => Rgb(0xc8, 0x88, 0x00),
+    pub const fn base(self) -> AccentBase {
+        let (dark, light) = match self {
+            Self::Blue => (Rgb(0x00, 0x91, 0xff), Rgb(0x00, 0x88, 0xff)),
+            Self::Purple => (Rgb(0xdb, 0x34, 0xf2), Rgb(0xcb, 0x30, 0xe0)),
+            Self::Pink => (Rgb(0xff, 0x37, 0x5f), Rgb(0xff, 0x2d, 0x55)),
+            Self::Red => (Rgb(0xff, 0x42, 0x45), Rgb(0xff, 0x38, 0x3c)),
+            Self::Orange => (Rgb(0xff, 0x92, 0x30), Rgb(0xff, 0x8d, 0x28)),
+            Self::Yellow => (Rgb(0xff, 0xd6, 0x00), Rgb(0xff, 0xcc, 0x00)),
+            Self::Green => (Rgb(0x30, 0xd1, 0x58), Rgb(0x34, 0xc7, 0x59)),
+            Self::Graphite => (Rgb(0x8e, 0x8e, 0x93), Rgb(0x8e, 0x8e, 0x93)),
+        };
+        AccentBase { dark, light }
+    }
+}
+
+/// A colour before it is made readable, in each theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AccentBase {
+    /// In the dark theme.
+    pub dark: Rgb,
+    /// In the light theme.
+    pub light: Rgb,
+}
+
+impl From<Rgb> for AccentBase {
+    /// The desktop's colour is the same in both themes.
+    fn from(colour: Rgb) -> Self {
+        Self {
+            dark: colour,
+            light: colour,
         }
     }
 }
@@ -155,13 +282,21 @@ impl AccentColour {
 /// What the interface draws with an accent colour in one theme (`docs/DESIGN.md` §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AccentTokens {
-    /// Buttons, links, marks and the focus ring.
+    /// Links, marks, lines and the focus ring. Never a fill with words on it.
     pub accent: Rgb,
-    /// Text and icons on `accent`.
-    pub accent_on: Rgb,
     /// `accent` under the pointer.
     pub accent_hover: Rgb,
-    /// What is selected.
+    /// The fill of primary buttons and of the chosen row, with `accent_on` on it.
+    pub accent_fill: Rgb,
+    /// A primary button under the pointer.
+    pub accent_fill_hover: Rgb,
+    /// A primary button while pressed.
+    pub accent_fill_press: Rgb,
+    /// Text and icons on `accent_fill`, and the mark on `control_on`.
+    pub accent_on: Rgb,
+    /// A switch, a check box or a round choice that is on. Only a mark stands on it, never words.
+    pub control_on: Rgb,
+    /// The quiet selection.
     pub selection: Rgb,
     /// The light theme's `selection`, for what is marked on white paper in either theme.
     pub paper_selection: Rgb,
@@ -174,86 +309,113 @@ impl Default for AccentTokens {
     }
 }
 
-/// The neutral colours of one theme that an accent is read on (`docs/DESIGN.md` §2.1).
+/// The neutral colours of one theme that an accent is read on (`docs/DESIGN.md` §2.1), and how its
+/// fill has to stand out from white words.
 struct Ground {
     window: Rgb,
     pane: Rgb,
     raised: Rgb,
     avatar: Rgb,
     text: Rgb,
-    /// How much of `text` lies over what the pointer is on.
-    hover: f64,
-    accent_on: Rgb,
+    /// White on `accent_fill`: the contrast of macOS's own selection.
+    fill: f64,
 }
 
 const DARK: Ground = Ground {
-    window: Rgb(0x14, 0x17, 0x1c),
-    pane: Rgb(0x1a, 0x1e, 0x24),
-    raised: Rgb(0x23, 0x28, 0x30),
-    avatar: Rgb(0x26, 0x2e, 0x3a),
-    text: Rgb(0xe6, 0xe9, 0xef),
-    hover: 0.07,
-    accent_on: Rgb(0x0d, 0x0f, 0x12),
+    window: Rgb(0x32, 0x32, 0x32),
+    pane: Rgb(0x1e, 0x1e, 0x1e),
+    raised: Rgb(0x38, 0x38, 0x38),
+    avatar: Rgb(0x3c, 0x3c, 0x3c),
+    text: Rgb(0xe0, 0xe0, 0xe0),
+    fill: 6.27,
 };
 
 const LIGHT: Ground = Ground {
-    window: Rgb(0xe1, 0xe4, 0xea),
-    pane: Rgb(0xe9, 0xec, 0xf0),
-    raised: Rgb(0xe9, 0xec, 0xf0),
-    avatar: Rgb(0xd9, 0xdf, 0xe7),
-    text: Rgb(0x23, 0x28, 0x31),
-    hover: 0.06,
-    accent_on: Rgb(0xff, 0xff, 0xff),
+    window: Rgb(0xec, 0xec, 0xec),
+    pane: Rgb(0xff, 0xff, 0xff),
+    raised: Rgb(0xfa, 0xfa, 0xfa),
+    avatar: Rgb(0xe0, 0xe0, 0xe0),
+    text: Rgb(0x24, 0x24, 0x24),
+    fill: 5.37,
 };
+
+impl Ground {
+    /// The luminance of `under` with the pointer over it: `text` at 18 of 255, the dark theme's
+    /// `hover`. The light theme's own is a little weaker. It is not rounded to a channel's steps.
+    fn under_pointer(&self, under: Rgb) -> f64 {
+        const HOVER: f64 = 18.0 / 255.0;
+        let one = |under: u8, text: u8| {
+            let (under, text) = (f64::from(under), f64::from(text));
+            linear((under + (text - under) * HOVER) / 255.0)
+        };
+        luminance([
+            one(under.0, self.text.0),
+            one(under.1, self.text.1),
+            one(under.2, self.text.2),
+        ])
+    }
+
+    /// Whether `accent` can be read everywhere it stands.
+    fn reads(&self, accent: Rgb) -> bool {
+        [self.window, self.pane]
+            .iter()
+            .all(|under| accent.contrast(*under) >= 4.8)
+            && [self.raised, self.avatar]
+                .iter()
+                .all(|under| accent.contrast(*under) >= 4.5)
+            && [self.window, self.pane]
+                .iter()
+                .all(|under| ratio(accent.luminance(), self.under_pointer(*under)) >= 4.5)
+    }
+}
+
+/// `base` with the least of `away` in it, in hundredths, that `reads`; `away` when nothing before does.
+fn mixed_until(base: Rgb, away: Rgb, reads: impl Fn(Rgb) -> bool) -> Rgb {
+    (0..100_u32)
+        .map(|percent| base.mix(away, f64::from(percent) / 100.0))
+        .find(|colour| reads(*colour))
+        .unwrap_or(away)
+}
 
 impl AccentTokens {
     /// The tokens for `base` in the dark or the light theme.
     #[must_use]
-    pub fn of(base: Rgb, dark: bool) -> Self {
-        let (ground, away) = if dark {
-            (&DARK, Rgb::WHITE)
+    pub fn of(base: impl Into<AccentBase>, dark: bool) -> Self {
+        let both = base.into();
+        let (ground, base) = if dark {
+            (&DARK, both.dark)
         } else {
-            (&LIGHT, Rgb::BLACK)
+            (&LIGHT, both.light)
         };
-        let under_pointer = |under: Rgb| under.mix(ground.text, ground.hover);
-        let read_on = [
-            ground.raised,
-            ground.avatar,
-            under_pointer(ground.window),
-            under_pointer(ground.pane),
-        ];
-        let accent_of = |strong: Rgb| {
-            if dark {
-                strong.mix(Rgb::WHITE, 0.25)
-            } else {
-                strong
-            }
-        };
-        let reads = |strong: Rgb| {
-            let accent = accent_of(strong);
-            [ground.window, ground.pane]
-                .iter()
-                .all(|under| strong.contrast(*under) >= 4.8)
-                && read_on.iter().all(|under| accent.contrast(*under) >= 4.5)
-        };
-        let strong = (0..100_u32)
-            .map(|percent| base.mix(away, f64::from(percent) / 100.0))
-            .find(|strong| reads(*strong))
-            // White on dark and black on light always read.
-            .unwrap_or(away);
-        let accent = accent_of(strong);
-        let selection = ground.pane.mix(strong, if dark { 0.30 } else { 0.18 });
+        let white_on = |colour: Rgb| Rgb::WHITE.contrast(colour);
+        // White on dark and black on light always read.
+        let away = if dark { Rgb::WHITE } else { Rgb::BLACK };
+        let accent = mixed_until(base, away, |colour| ground.reads(colour));
+        let accent_fill = base.deepen(|colour| white_on(colour) >= ground.fill);
+        let selection = ground.pane.mix(accent, if dark { 0.30 } else { 0.18 });
         Self {
             accent,
-            accent_on: ground.accent_on,
-            accent_hover: if dark {
-                accent.mix(Rgb::WHITE, 0.25)
+            accent_hover: accent.mix(away, if dark { 0.25 } else { 0.22 }),
+            accent_fill,
+            accent_fill_hover: accent_fill.mix(Rgb::WHITE, 0.07),
+            accent_fill_press: accent_fill.mix(Rgb::BLACK, 0.11),
+            accent_on: Rgb::WHITE,
+            control_on: if dark {
+                // A desktop's colour can be darker than the window it stands on.
+                mixed_until(base, Rgb::WHITE, |colour| {
+                    colour.contrast(ground.window) >= 3.5
+                })
+                .deepen(|colour| white_on(colour) >= 3.0)
             } else {
-                accent.mix(Rgb::BLACK, 0.22)
+                accent_fill
             },
-            selection,
+            selection: if dark {
+                selection.deepen(|colour| ground.text.contrast(colour) >= 7.0)
+            } else {
+                selection
+            },
             paper_selection: if dark {
-                Self::of(base, false).selection
+                Self::of(both, false).selection
             } else {
                 selection
             },
@@ -267,93 +429,164 @@ mod tests {
 
     use super::*;
 
-    /// The table of `docs/DESIGN.md` §2.3: `accent`, `accent_hover` and `selection`, dark and light.
+    /// The tables of `docs/DESIGN.md` §2.3: base, `accent`, `accent_hover`, `accent_fill`,
+    /// `control_on` and `selection`, dark and light.
     #[test]
-    fn the_ten_are_as_designed() {
+    fn the_eight_are_as_designed() {
         let table = [
             (
                 AccentColour::Blue,
-                ["#62a9ef", "#89bef3", "#203f5f"],
-                ["#005db9", "#004990", "#bfd2e6"],
-            ),
-            (
-                AccentColour::Orange,
-                ["#ef845e", "#f3a386", "#583026"],
-                ["#a53c17", "#812f12", "#ddccc9"],
+                [
+                    "#0091ff", "#47b0ff", "#75c4ff", "#0161ae", "#0091ff", "#2a4a62",
+                ],
+                [
+                    "#0088ff", "#0062b8", "#004c90", "#036ac9", "#036ac9", "#d1e3f2",
+                ],
             ),
             (
                 AccentColour::Purple,
-                ["#aa9ee6", "#bfb6ec", "#3c3a5c"],
-                ["#6051af", "#4b3f88", "#d0d0e4"],
+                [
+                    "#db34f2", "#e981f7", "#eea0f9", "#a600ba", "#db34f2", "#5b3c5f",
+                ],
+                [
+                    "#cb30e0", "#a226b3", "#7e1e8c", "#b605cb", "#b605cb", "#eed8f1",
+                ],
+            ),
+            (
+                AccentColour::Pink,
+                [
+                    "#ff375f", "#ff839c", "#ffa2b5", "#c1013d", "#ff375f", "#623c44",
+                ],
+                [
+                    "#ff2d55", "#bd213f", "#931a31", "#d4023e", "#d4023e", "#f3d7dc",
+                ],
             ),
             (
                 AccentColour::Red,
-                ["#e98798", "#eea5b2", "#56323c"],
-                ["#b12a41", "#8a2133", "#dfc9d0"],
+                [
+                    "#ff4245", "#ff8486", "#ffa3a4", "#c3021e", "#ff4245", "#623d3d",
+                ],
+                [
+                    "#ff383c", "#ba292c", "#912022", "#d60520", "#d60520", "#f3d8d9",
+                ],
             ),
             (
-                AccentColour::Magenta,
-                ["#d08fd0", "#dcabdc", "#4c3553"],
-                ["#8f3d8f", "#703070", "#d9ccdf"],
-            ),
-            (
-                AccentColour::Sage,
-                ["#9daba0", "#b6c0b8", "#374040"],
-                ["#516254", "#3f4c42", "#ced3d4"],
-            ),
-            (
-                AccentColour::Olive,
-                ["#8eb25f", "#aac587", "#314326"],
-                ["#3c6a01", "#2f5301", "#cad5c5"],
-            ),
-            (
-                AccentColour::WartyBrown,
-                ["#c6ac8e", "#d4c1aa", "#484039"],
-                ["#715b42", "#584733", "#d3d2d1"],
-            ),
-            (
-                AccentColour::PrussianGreen,
-                ["#7bb0ae", "#9cc4c2", "#2a4245"],
-                ["#266866", "#1e5150", "#c6d4d7"],
+                AccentColour::Orange,
+                [
+                    "#ff9230", "#ff9230", "#ffad64", "#934d02", "#e17906", "#614022",
+                ],
+                [
+                    "#ff8d28", "#915017", "#713e12", "#a45504", "#a45504", "#ebe0d5",
+                ],
             ),
             (
                 AccentColour::Yellow,
-                ["#d6a640", "#e0bc70", "#4e3e19"],
-                ["#805700", "#644400", "#d6d1c5"],
+                [
+                    "#ffd600", "#ffd600", "#ffe040", "#715e01", "#af9308", "#534703",
+                ],
+                [
+                    "#ffcc00", "#755e00", "#5b4900", "#836703", "#836703", "#e6e2d1",
+                ],
+            ),
+            (
+                AccentColour::Green,
+                [
+                    "#30d158", "#30d158", "#64dc82", "#016f26", "#04ac3f", "#1f512c",
+                ],
+                [
+                    "#34c759", "#1d6f32", "#175727", "#027b2d", "#027b2d", "#d6e5da",
+                ],
+            ),
+            (
+                AccentColour::Graphite,
+                [
+                    "#8e8e93", "#a9a9ad", "#bebec2", "#5f5f64", "#8e8e93", "#474748",
+                ],
+                [
+                    "#8e8e93", "#626265", "#4c4c4f", "#6a6a6f", "#6a6a6f", "#e3e3e3",
+                ],
             ),
         ];
         assert_eq!(table.map(|(colour, ..)| colour), AccentColour::ALL);
         for (colour, dark, light) in table {
             for (expected, is_dark) in [(dark, true), (light, false)] {
-                let tokens = AccentTokens::of(colour.base(), is_dark);
-                let seen = [tokens.accent, tokens.accent_hover, tokens.selection];
+                let base = colour.base();
+                let tokens = AccentTokens::of(base, is_dark);
+                let seen = [
+                    if is_dark { base.dark } else { base.light },
+                    tokens.accent,
+                    tokens.accent_hover,
+                    tokens.accent_fill,
+                    tokens.control_on,
+                    tokens.selection,
+                ];
                 assert_eq!(seen.map(|one| one.to_string()), expected, "{colour:?}");
-                assert_eq!(tokens.paper_selection.to_string(), light[2], "{colour:?}");
+                assert_eq!(tokens.paper_selection.to_string(), light[5], "{colour:?}");
+                assert_eq!(tokens.accent_on, Rgb::WHITE);
+            }
+        }
+    }
+
+    /// The last column of the same tables: `accent` on its worst ground, white on its worst button.
+    #[test]
+    fn the_lowest_contrasts_are_as_designed() {
+        let table = [
+            (AccentColour::Blue, ("4.5", "5.5"), ("4.6", "4.8")),
+            (AccentColour::Purple, ("4.6", "5.8"), ("4.6", "5.1")),
+            (AccentColour::Pink, ("4.6", "5.9"), ("4.6", "5.1")),
+            (AccentColour::Red, ("4.5", "5.9"), ("4.6", "5.1")),
+            (AccentColour::Orange, ("4.8", "5.5"), ("4.7", "4.7")),
+            (AccentColour::Yellow, ("7.6", "5.4"), ("4.7", "4.6")),
+            (AccentColour::Green, ("5.3", "5.5"), ("4.7", "4.8")),
+            (AccentColour::Graphite, ("4.6", "5.4"), ("4.6", "4.6")),
+        ];
+        for (colour, dark, light) in table {
+            for (expected, is_dark) in [(dark, true), (light, false)] {
+                let tokens = AccentTokens::of(colour.base(), is_dark);
+                let lowest = |ratios: Vec<f64>| ratios.into_iter().fold(f64::INFINITY, f64::min);
+                let accent = lowest(
+                    accent_grounds(is_dark)
+                        .map(|under| tokens.accent.contrast(under))
+                        .to_vec(),
+                );
+                let white = lowest(
+                    fills(&tokens)
+                        .map(|fill| Rgb::WHITE.contrast(fill))
+                        .to_vec(),
+                );
+                assert_eq!(
+                    (format!("{accent:.1}"), format!("{white:.1}")),
+                    (expected.0.to_owned(), expected.1.to_owned()),
+                    "{colour:?}, dark: {is_dark}"
+                );
             }
         }
     }
 
     #[test]
-    fn blue_gives_the_drawn_colours() {
-        let text = |tokens: AccentTokens| {
-            [
-                tokens.accent,
-                tokens.accent_on,
-                tokens.accent_hover,
-                tokens.selection,
-            ]
-            .map(|colour| colour.to_string())
+    fn a_primary_button_has_three_fills() {
+        let fills = |dark| {
+            let tokens = AccentTokens::of(AccentColour::default().base(), dark);
+            fills(&tokens).map(|colour| colour.to_string())
         };
-        let blue = AccentColour::default().base();
+        assert_eq!(fills(true), ["#0161ae", "#136cb4", "#01569b"]);
+        assert_eq!(fills(false), ["#036ac9", "#1574cd", "#035eb3"]);
         assert_eq!(
-            text(AccentTokens::of(blue, true)),
-            ["#62a9ef", "#0d0f12", "#89bef3", "#203f5f"]
+            AccentTokens::default(),
+            AccentTokens::of(AccentColour::Blue.base(), false)
         );
-        assert_eq!(
-            text(AccentTokens::of(blue, false)),
-            ["#005db9", "#ffffff", "#004990", "#bfd2e6"]
-        );
-        assert_eq!(AccentTokens::default(), AccentTokens::of(blue, false));
+    }
+
+    #[test]
+    fn deepening_keeps_what_reads_and_ends_in_black() {
+        let grey = Rgb(0x80, 0x80, 0x80);
+        assert_eq!(grey.deepen(|_| true), grey);
+        assert_eq!(grey.deepen(|_| false), Rgb::BLACK);
+        assert_eq!(Rgb::BLACK.deepen(|_| false), Rgb::BLACK);
+        // A grey stays one.
+        let darker = grey.deepen(|colour| Rgb::WHITE.contrast(colour) >= 7.0);
+        assert!(darker.0 == darker.1 && darker.1 == darker.2, "{darker}");
+        assert!(Rgb::WHITE.contrast(darker) < 7.1);
     }
 
     #[test]
@@ -375,47 +608,111 @@ mod tests {
         let words: HashSet<_> = AccentColour::ALL.iter().map(|c| c.as_str()).collect();
         let names: HashSet<_> = AccentColour::ALL.iter().map(|c| c.name()).collect();
         let bases: HashSet<_> = AccentColour::ALL.iter().map(|c| c.base()).collect();
-        assert_eq!((words.len(), names.len(), bases.len()), (10, 10, 10));
+        assert_eq!((words.len(), names.len(), bases.len()), (8, 8, 8));
+        for colour in AccentColour::ALL {
+            assert_eq!(AccentColour::from_word(colour.as_str()), Some(colour));
+        }
     }
 
-    /// What `docs/DESIGN.md` §2.2 asks of the accent, for any colour a desktop may have.
-    fn check(base: Rgb, dark: bool) {
-        let ground = if dark { &DARK } else { &LIGHT };
-        let tokens = AccentTokens::of(base, dark);
-        let over = |under: Rgb| under.mix(ground.text, ground.hover);
-        for under in [
+    #[test]
+    fn a_colour_that_is_gone_is_the_nearest() {
+        for (word, colour) in [
+            ("magenta", Some(AccentColour::Purple)),
+            ("olive", Some(AccentColour::Green)),
+            ("prussian_green", Some(AccentColour::Green)),
+            ("sage", Some(AccentColour::Graphite)),
+            ("warty_brown", Some(AccentColour::Orange)),
+            ("Magenta", None),
+            ("", None),
+        ] {
+            assert_eq!(AccentColour::from_word(word), colour, "{word}");
+        }
+    }
+
+    fn ground(dark: bool) -> &'static Ground {
+        if dark { &DARK } else { &LIGHT }
+    }
+
+    /// Everything `accent` stands on as text; the pointer's overlay as Qt draws it.
+    fn accent_grounds(dark: bool) -> [Rgb; 6] {
+        let ground = ground(dark);
+        let hover = if dark { 18.0 } else { 15.0 } / 255.0;
+        let over = |under: Rgb| under.mix(ground.text, hover);
+        [
             ground.window,
             ground.pane,
             ground.raised,
             ground.avatar,
             over(ground.window),
             over(ground.pane),
-            tokens.accent_on,
-        ] {
+        ]
+    }
+
+    fn fills(tokens: &AccentTokens) -> [Rgb; 3] {
+        [
+            tokens.accent_fill,
+            tokens.accent_fill_hover,
+            tokens.accent_fill_press,
+        ]
+    }
+
+    /// What `docs/DESIGN.md` §2.2 and §2.3 ask of the accent, for any colour a desktop may have.
+    fn check(base: AccentBase, dark: bool) {
+        let ground = ground(dark);
+        let tokens = AccentTokens::of(base, dark);
+        for (index, under) in accent_grounds(dark).into_iter().enumerate() {
+            let least = if index < 2 { 4.8 } else { 4.5 };
             let ratio = tokens.accent.contrast(under);
-            assert!(ratio >= 4.5, "{base} on {under}: {ratio}");
+            assert!(ratio >= least, "{base:?} on {under}: {ratio}");
         }
-        for (text, under) in [
-            (tokens.accent_on, tokens.accent_hover),
-            (ground.text, tokens.selection),
+        for fill in fills(&tokens) {
+            let ratio = tokens.accent_on.contrast(fill);
+            assert!(ratio >= 4.5, "{base:?}: white on {fill}: {ratio}");
+        }
+        let text = ground.text.contrast(tokens.selection);
+        assert!(
+            text >= 7.0,
+            "{base:?}: text on {}: {text}",
+            tokens.selection
+        );
+        for (beside, what) in [
+            (tokens.accent_on, "its mark"),
+            (ground.window, "the window"),
         ] {
-            let ratio = text.contrast(under);
-            assert!(ratio >= 4.5, "{base}: {text} on {under}: {ratio}");
+            let ratio = tokens.control_on.contrast(beside);
+            assert!(
+                ratio >= 3.0,
+                "{base:?}: {} and {what}: {ratio}",
+                tokens.control_on
+            );
         }
     }
 
     #[test]
-    fn the_ten_can_be_read() {
+    fn the_eight_can_be_read() {
         for colour in AccentColour::ALL {
             check(colour.base(), true);
             check(colour.base(), false);
         }
     }
 
+    #[test]
+    fn the_ends_of_every_channel_can_be_read() {
+        let ends = [0, 255];
+        for red in ends {
+            for green in ends {
+                for blue in ends {
+                    check(Rgb(red, green, blue).into(), true);
+                    check(Rgb(red, green, blue).into(), false);
+                }
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn any_colour_of_a_desktop_can_be_read(red: u8, green: u8, blue: u8, dark: bool) {
-            check(Rgb(red, green, blue), dark);
+            check(Rgb(red, green, blue).into(), dark);
         }
     }
 }

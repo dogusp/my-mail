@@ -7,7 +7,8 @@ mod common;
 use common::{at, berlin, calendar, times};
 use my_mail_ical::{
     Address, Answer, Attendee, Calendar, CalendarTime, Event, Ignored, InMail, InstanceId, Message,
-    Method, Organizer, Parties, Rule, SentBy, Series, ShowAs, Status, Trigger, Update, Verdict,
+    Method, Organizer, Parties, Rule, SentBy, Series, ShowAs, Status, Trigger, Unlike, Update,
+    Verdict,
 };
 
 const MARA: &str = "mara@example.com";
@@ -1280,4 +1281,135 @@ fn what_takes_place_again_is_asked_again() {
     assert_eq!(event.status(), Status::Confirmed);
     assert_eq!(answer_of(event, JONAS), Answer::NeedsAction);
     assert!(update.asks);
+}
+
+/// What Mara's message about `changed` says differently from what Jonas has.
+fn unlike(changed: impl FnOnce(&mut Series), held: &Series) -> Unlike {
+    let mut hers = meeting();
+    changed(&mut hers);
+    message(&hers.to_request(at(NOW))).unlike(held, &berlin())
+}
+
+#[test]
+fn the_same_numbers_over_something_else_are_no_known_meeting() {
+    let held = at_jonas();
+    let none = Unlike::default();
+    assert!(!unlike(|_| {}, &held).is_any());
+    let of = |change: fn(&mut Event)| unlike(|hers| change(hers.master_mut().unwrap()), &held);
+    let other_hour = of(|event| {
+        event.set_time(&local("20261215T150000"), &local("20261215T160000"));
+    });
+    assert_eq!(other_hour, Unlike { time: true, ..none });
+    let longer = of(|event| {
+        event.set_time(&local("20261215T130000"), &local("20261215T170000"));
+    });
+    assert_eq!(longer, Unlike { time: true, ..none });
+    let title = of(|event| event.set_summary("Payment"));
+    assert_eq!(
+        title,
+        Unlike {
+            summary: true,
+            ..none
+        }
+    );
+    assert_eq!(of(|event| event.set_summary(" Review ")), none);
+    let place = of(|event| event.set_location("Room 9"));
+    assert_eq!(
+        place,
+        Unlike {
+            place: true,
+            ..none
+        }
+    );
+    let off = of(|event| event.set_status(Status::Cancelled));
+    assert_eq!(
+        off,
+        Unlike {
+            status: true,
+            ..none
+        }
+    );
+    let repetition = Unlike {
+        repetition: true,
+        ..none
+    };
+    let rule = of(|event| event.set_rule(Some(&Rule::parse("FREQ=WEEKLY;COUNT=5").unwrap())));
+    assert_eq!(rule, repetition);
+    assert_eq!(of(|event| event.set_rule(None)), repetition);
+    // The same moment now, and an hour off in summer.
+    let lagos = |text: &str| CalendarTime::parse(text, Some("Africa/Lagos")).unwrap();
+    let mut hers = meeting();
+    let event = hers.master_mut().unwrap();
+    event.set_time(&lagos("20261215T130000"), &lagos("20261215T140000"));
+    let clock = message(&hers.to_request(at(NOW))).unlike(&held, &berlin());
+    assert_eq!(clock, repetition);
+}
+
+#[test]
+fn single_days_are_held_against_themselves() {
+    let zone = berlin();
+    let moved = |hour: &str| {
+        let mut hers = meeting();
+        let day = hers.change(occurrence("22"), &zone).unwrap();
+        let time = |hour: &str| local(&format!("20261222T{hour}0000"));
+        day.set_time(&time(hour), &time("20"));
+        hers
+    };
+    let mut held = moved("18");
+    let same = message(&held.to_request(at(NOW)));
+    assert!(!same.unlike(&held, &zone).is_any());
+    let other = message(&moved("17").to_request(at(NOW)));
+    let time = Unlike {
+        time: true,
+        ..Unlike::default()
+    };
+    assert_eq!(other.unlike(&held, &zone), time);
+    // A day that is gone in the calendar is one it doesn't have; that it was called off is then no news.
+    assert!(held.leave_out(occurrence("22"), &zone));
+    assert!(other.unlike(&held, &zone).is_missing);
+    let off = moved("17").to_cancellation(Some(occurrence("22")), &[], "", at(NOW), &zone);
+    assert!(!message(&off.unwrap()).unlike(&held, &zone).is_any());
+    // The invitation to the whole series, read once more after that, is still the one the calendar has.
+    let first = message(&meeting().to_request(at(NOW)));
+    assert!(!first.unlike(&held, &zone).is_any());
+    // But not one that leaves out a day the calendar has.
+    let mut fewer = meeting();
+    assert!(fewer.leave_out(occurrence("29"), &zone));
+    assert!(
+        message(&fewer.to_request(at(NOW)))
+            .unlike(&held, &zone)
+            .repetition
+    );
+}
+
+#[test]
+fn a_cancellation_need_not_say_what_it_calls_off() {
+    let mut held = at_jonas();
+    held.master_mut().unwrap().set_status(Status::Cancelled);
+    let off = |hers: &Series| {
+        let off = hers.to_cancellation(None, &[], "", at(NOW), &berlin());
+        message(&off.unwrap()).unlike(&held, &berlin())
+    };
+    let mut hers = meeting();
+    hers.master_mut().unwrap().set_rule(None);
+    assert!(!off(&hers).is_any());
+    // What it does say is held against the calendar.
+    let weekly = Rule::parse("FREQ=WEEKLY;COUNT=5").unwrap();
+    hers.master_mut().unwrap().set_rule(Some(&weekly));
+    assert!(off(&hers).repetition);
+}
+
+#[test]
+fn who_sent_a_message_about_a_meeting_is_told_by_the_calendar() {
+    let held = at_jonas().into();
+    let request = message(&meeting().to_request(at(NOW)));
+    let me = [mailbox(JONAS)];
+    for (from, by) in [(MARA, SentBy::Themselves), (SAM, SentBy::SomebodyElse)] {
+        let parties = Parties {
+            me: &me,
+            from: &mailbox(from),
+            zone: &berlin(),
+        };
+        assert_eq!(request.sent_by(&held, &parties), by);
+    }
 }

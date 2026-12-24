@@ -17,6 +17,7 @@
 mod desk;
 mod pictures;
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk::{App, Desk, Visit, fake, first_sign_in, keysym, open_accounts};
@@ -347,13 +348,12 @@ fn files_are_opened_and_saved_and_an_invitation_answered() {
         std::fs::read(&saved).is_ok_and(|content| content == b"The plan")
     });
     // Nothing is chosen: nothing happens.
+    let choosers = || desk.choosers.load(Ordering::SeqCst);
+    let before = choosers();
     app.press(&[keysym::SPACE]);
     // The program can only be saved.
     let program = desk.folder.join("home/install.sh");
-    desk.wait_until("the chooser was closed", |desk| {
-        desk.choices.lock().unwrap().is_empty()
-    });
-    std::thread::sleep(Duration::from_millis(300));
+    desk.wait_until("the chooser was closed", |_| choosers() > before);
     desk.choices.lock().unwrap().push(program.clone());
     tab_on(&mut app, &["attachmentAction"]);
     app.press(&[keysym::SPACE]);
@@ -516,13 +516,10 @@ fn a_hundred_messages_are_passed_over_quickly() {
     desk.wait_until("the last one is asked for", |desk| {
         desk.graph.mailbox().asked(&id) > 0
     });
+    // Whatever still comes for the rows passed over changes nothing.
     std::thread::sleep(Duration::from_secs(1));
-    let shown = app.drain();
-    let shown = shown
-        .iter()
-        .rfind(|line| line.contains("message shown"))
-        .expect("a message is shown");
-    assert!(shown.contains("body=\"text\""), "{shown}");
+    app.drain();
+    app.expect_state("message shown", "body=\"text\"");
     let asked = desk.graph.mailbox().asked("/messages/f-inbox-");
     println!("290 rows passed over: {asked} requests for bodies");
     app.quit();

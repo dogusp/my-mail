@@ -13,7 +13,7 @@ use jiff::tz::TimeZone;
 use my_mail_compose::MessageIdHeader;
 use my_mail_ical::{
     Address, Answer as Said, CalendarTime, Event, Ignored, InMail, Known, Message, Method, Parties,
-    SentBy, Series, Status, Update, Verdict,
+    SentBy, Series, Status, Unlike, Update, Verdict,
 };
 use my_mail_model::{ClaimedAddress, DisplayName, FolderRole, Mailbox as Person, Subject};
 use my_mail_provider::sender_check::SenderCheck;
@@ -259,13 +259,18 @@ impl<'a> Judging<'a> {
     }
 
     fn verdict(&self) -> Option<Verdict> {
-        let parties = Parties {
+        let known = self.held.known();
+        self.message
+            .judge(self.parties(), |_| known.cloned())
+            .next()
+    }
+
+    fn parties(&self) -> Parties<'_> {
+        Parties {
             me: &self.reading.me,
             from: &self.from,
             zone: &self.reading.zone,
-        };
-        let known = self.held.known();
-        self.message.judge(parties, |_| known.cloned()).next()
+        }
     }
 
     fn card(self) -> Option<Meeting> {
@@ -281,7 +286,7 @@ impl<'a> Judging<'a> {
             | Verdict::AskedAgain(_) => None,
             Verdict::Ignore(why) => match why {
                 Ignored::Older => Some(self.bare(State::OutOfDate)),
-                Ignored::Known => Some(self.known()),
+                Ignored::Known => self.known(),
                 Ignored::Own if matches!(self.held, Held::NotThere) => {
                     Some(self.bare(State::NotInCalendar))
                 }
@@ -327,23 +332,18 @@ impl<'a> Judging<'a> {
             State::Open
         };
         let mut card = self.bare(state);
-        card.instead_of = self.other_time_there(card.time);
         let is_there = !update.is_new;
+        let unlike = self.show_differences(&mut card);
         // Anybody can invite, so it is no matter who passed on a first invitation. To call a meeting off is its holder's.
         let is_from_another = (is_there || is_cancelled) && update.sent_by == SentBy::SomebodyElse;
         if self.doubt(&mut card, is_from_another) {
             return card;
         }
         if is_there {
-            card.answer = self.my_answer(&update.series);
-            if self.sender == SenderCheck::Unknown && (is_cancelled || card.instead_of.is_some()) {
-                add_note(
-                    &mut card,
-                    InvitationNote::SenderUncertain {
-                        organiser: self.organiser(),
-                    },
-                );
-            }
+            card.answer = self.answer_to_this(&update.series);
+        }
+        if is_cancelled || unlike.is_any() {
+            self.say_who_says_so(&mut card);
         }
         if !is_cancelled {
             self.ask(&mut card);
@@ -351,25 +351,72 @@ impl<'a> Judging<'a> {
         card
     }
 
-    /// The same as the calendar has.
-    fn known(&self) -> Meeting {
-        let is_cancelled = self.is_cancellation();
+    /// The version the calendar has already, going by its numbers. These are a stranger's words too: only what reads the same is
+    /// the same, and anything else is a change like any other.
+    fn known(&self) -> Option<Meeting> {
+        let is_cancelled = match self.message.method {
+            Method::Cancel => true,
+            Method::Request | Method::Publish | Method::Add => self.is_cancellation(),
+            // A guest's answer that was taken already: the mail says all of it.
+            _ => return None,
+        };
         let mut card = self.bare(if is_cancelled {
             State::Cancelled
         } else {
             State::Open
         });
-        if self.doubt(&mut card, false) {
-            return card;
+        let unlike = self.show_differences(&mut card);
+        let known = self.held.known()?;
+        let is_from_another =
+            unlike.is_any() && self.message.sent_by(known, &self.parties()) == SentBy::SomebodyElse;
+        if self.doubt(&mut card, is_from_another) {
+            return Some(card);
         }
-        card.answer = self
-            .held
-            .known()
-            .and_then(|known| self.my_answer(&known.series));
+        card.answer = self.answer_to_this(&known.series);
+        if unlike.is_any() {
+            self.say_who_says_so(&mut card);
+        }
         if !is_cancelled {
             self.ask(&mut card);
         }
-        card
+        Some(card)
+    }
+
+    /// Puts what the calendar has beside what the mail says differently.
+    fn show_differences(&self, card: &mut Meeting) -> Unlike {
+        let Some(known) = self.held.known() else {
+            return Unlike::default();
+        };
+        card.instead_of = self.other_time_there(card.time);
+        let unlike = self.message.unlike(&known.series, &self.reading.zone);
+        let Some(there) = self.about_in(&known.series) else {
+            return unlike;
+        };
+        let one_line = |text: &str| Subject::new(text);
+        let (title, location) = (one_line(&there.summary()), one_line(&there.location()));
+        let title = (unlike.summary && title != one_line(&self.event.summary())).then_some(title);
+        let location = (unlike.place && location.as_str() != card.location)
+            .then(|| location.as_str().to_owned());
+        if title.is_some() || location.is_some() || unlike.repetition {
+            let note = InvitationNote::InCalendar {
+                title,
+                location,
+                repeats_otherwise: unlike.repetition,
+            };
+            add_note(card, note);
+        }
+        unlike
+    }
+
+    /// A change or a cancellation is the word of whoever wrote the mail, unless its sender is proven.
+    fn say_who_says_so(&self, card: &mut Meeting) {
+        if self.sender == SenderCheck::Unknown {
+            let note = InvitationNote::SenderUncertain {
+                organiser: self.organiser(),
+                is_there: self.is_there(),
+            };
+            add_note(card, note);
+        }
     }
 
     /// Something else in the calendar has the same name and is held by somebody else.
@@ -405,7 +452,9 @@ impl<'a> Judging<'a> {
                 let mut card = self.bare(State::Cancelled);
                 let organiser = self.event.organizer();
                 let is_theirs = organiser.is_some_and(|one| one.address.is_same(&self.from));
-                self.doubt(&mut card, !is_theirs);
+                if !self.doubt(&mut card, !is_theirs) {
+                    self.say_who_says_so(&mut card);
+                }
                 Some(card)
             }
             Method::Counter => {
@@ -540,11 +589,13 @@ impl<'a> Judging<'a> {
         }
     }
 
-    /// What the user answered, by their own calendar. A mail that says it proves nothing.
-    fn my_answer(&self, series: &Series) -> Option<Answer> {
-        let which = self.event.occurrence();
-        let id = which.and_then(|which| series.id_of(&which.original, &self.reading.zone));
-        let event = series.about(id, &self.reading.zone)?;
+    /// What the user answered, by their own calendar `series`, if that has what the card shows: an answer is one to a time and
+    /// a meeting. A mail that says it proves nothing.
+    fn answer_to_this(&self, series: &Series) -> Option<Answer> {
+        if self.message.unlike(series, &self.reading.zone).is_any() {
+            return None;
+        }
+        let event = self.about_in(series)?;
         let people = event.attendees();
         let mine = people.iter().find(|one| self.reading.is_me(&one.address))?;
         match mine.answer {
@@ -555,12 +606,34 @@ impl<'a> Judging<'a> {
         }
     }
 
+    /// What `series` of the calendar has of what the card shows.
+    fn about_in(&self, series: &Series) -> Option<Event> {
+        let which = match self.event.occurrence() {
+            Some(which) => Some(which.original),
+            // One more date is named by when it is.
+            None if self.message.method == Method::Add => Some(self.event.start()?),
+            None => None,
+        };
+        let id = match which {
+            Some(which) => {
+                // The names of the zones a file describes itself mean something in that file only.
+                let which = match which {
+                    CalendarTime::Zoned(..) => CalendarTime::from_moment(
+                        self.series.zones().moment(&which, &self.reading.zone)?,
+                    ),
+                    _ => which,
+                };
+                Some(series.id_of(&which, &self.reading.zone)?)
+            }
+            None => None,
+        };
+        series.about(id, &self.reading.zone)
+    }
+
     /// The time the calendar has, when `said` is another.
     fn other_time_there(&self, said: Option<Time>) -> Option<Time> {
         let series = &self.held.known()?.series;
-        let which = self.event.occurrence();
-        let id = which.and_then(|which| series.id_of(&which.original, &self.reading.zone));
-        let there = series.about(id, &self.reading.zone)?;
+        let there = self.about_in(series)?;
         self.time_of(series, &there)
             .filter(|there| said.is_some_and(|said| said != *there))
     }

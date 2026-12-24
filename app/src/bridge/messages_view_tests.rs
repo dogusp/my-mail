@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use my_mail_core::{
     AccountKind, AccountSummary, Activity, ConversationId, ConversationSummary, ConversationWindow,
-    Window, WindowProblem,
+    ProblemKind, Window, WindowProblem,
 };
 use my_mail_model::ServerId;
 use proptest::prelude::*;
@@ -1325,6 +1325,28 @@ fn nothing_opens_by_itself_after_a_draft_of_this_computer() {
     assert!(run.view.reading().target.is_some());
 }
 
+/// It was marked as read just before it was archived, and both come with the same rows.
+#[test]
+fn archiving_what_changed_a_moment_ago_goes_on_to_the_next() {
+    for (after, then) in [
+        (AfterRemoving::Next, Some(8)),
+        (AfterRemoving::Previous, Some(10)),
+        (AfterRemoving::Nothing, None),
+    ] {
+        let mut run = Run::open(many(10));
+        run.with(|view, _| view.select(1));
+        let event = run.world.told(changed(&[9])).unwrap();
+        run.event(&event);
+        run.with(|view, _| view.taken_out(after));
+        run.world.mail.retain(|mail| mail.id != 9);
+        let event = run.world.told(removed(&[9])).unwrap();
+        run.event(&event);
+        run.answer_all();
+        assert_eq!(run.current(), then, "{after:?}");
+        assert_eq!(run.view.reading().target.is_some(), then.is_some());
+    }
+}
+
 #[test]
 fn drafts_of_this_computer_are_counted_apart() {
     let mut run = with_drafts(&[8, 5]);
@@ -1609,6 +1631,42 @@ fn an_account_that_needs_sign_in_is_named_over_its_rows() {
     run.event(&sync(&account, activity(Activity::UpToDate)));
     assert_eq!(run.view.face().sign_in_text, "");
     run.event(&favourites(Vec::new()));
+}
+
+#[test]
+fn a_server_that_leads_into_this_network_is_told_over_the_rows() {
+    let mut run = Run::open(many(5));
+    let told = || {
+        activity(Activity::Problem {
+            kind: ProblemKind::PrivateServer,
+            details: String::new(),
+            retry_at: None,
+        })
+    };
+    let rest = "into the network you are in. my-mail tries again by itself. No password was sent.";
+    for (server, begin, can_change) in [
+        ("mail.example.org", "mail.example.org now leads", true),
+        // It is on the internet: somebody else answers here, and there is nothing to allow.
+        ("imap.fastmail.com", "Fastmail's server leads", false),
+    ] {
+        let account = AccountSummary {
+            server: Some(server.to_owned()),
+            ..run.world.account.clone()
+        };
+        run.event(&Event::Accounts(vec![account.clone()]));
+        run.event(&sync(&account, told()));
+        let face = run.view.face();
+        assert_eq!(face.sign_in_text, format!("{begin} {rest}"));
+        assert_eq!(face.sign_in_account, "");
+        let id = if can_change {
+            account.id.to_string()
+        } else {
+            String::new()
+        };
+        assert_eq!(face.servers_account, id);
+        run.event(&sync(&account, activity(Activity::UpToDate)));
+        assert_eq!(run.view.face().sign_in_text, "");
+    }
 }
 
 #[test]

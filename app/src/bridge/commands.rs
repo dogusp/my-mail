@@ -151,6 +151,10 @@ fn qt_index(index: usize) -> i32 {
 
 /// Does a command, about `folder` when it is not about the open one.
 pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
+    if folder.is_none() && hub::opens_first(id) {
+        tracing::debug!(command = id.id(), "a command that waits for its message");
+        return;
+    }
     let Some(does) = acting::with(|acting| does(id, folder, acting)) else {
         tracing::debug!(command = id.id(), "a command that cannot run now");
         return;
@@ -198,6 +202,10 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
         Does::BlockPictures => {
             hub::reading_in_front(super::reading::qobject::Reading::block_all_pictures);
         }
+        Does::ReadingPane => {
+            let shown = hub::settings().reading_pane_shown;
+            hub::change_setting(SettingChange::ReadingPaneShown(!shown));
+        }
         Does::Theme(theme) => hub::change_setting(SettingChange::Theme(theme)),
         Does::Write(account) => run(|desk| desk.write(account)),
         Does::Respond(message, kind) => {
@@ -236,6 +244,9 @@ pub(crate) fn act_on(choice: Option<Choice>, action: MailAction) {
     }
     if messages {
         send(act(ActionCommand::Act { selection, action }));
+        if selected && !takes_out {
+            hub::ask_about_selection();
+        }
     }
     if takes_out && let Some(message) = hub::front() {
         // Its window goes with it.
@@ -252,12 +263,6 @@ fn asks_first(action: &MailAction) -> bool {
 }
 
 impl qobject::Commands {
-    /// Whether the agenda is on screen, in the list's place.
-    pub(crate) fn set_agenda(self: Pin<&mut Self>, agenda: bool) {
-        acting::with(|acting| acting.agenda = agenda);
-        hub::acting_changed();
-    }
-
     /// What can run now is told where it changed.
     pub(crate) fn refresh(mut self: Pin<&mut Self>) {
         let root = QModelIndex::default();

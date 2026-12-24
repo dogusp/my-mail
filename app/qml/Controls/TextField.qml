@@ -6,6 +6,9 @@ import MyMail
 // around it while it has the focus), radius 6, padding 0 10, 14 `text` or, with `mono`,
 // 13 `mono`. `label` is shown above it (12 `muted`, 4 px gap) and is its accessible name;
 // `problem` is shown under it in 12 `negative` and marks the field invalid. Plain text only.
+//
+// With `secret` it is a password field (§2.16): dots, and an eye at its end that shows the password until it
+// is pressed again or the window loses the keyboard.
 FocusScope {
     id: field
 
@@ -13,11 +16,26 @@ FocusScope {
     property string placeholder
     property string problem
     property bool mono: false
+    property bool secret: false
+    readonly property bool revealed: secret && eye.checked
     property alias text: input.text
     readonly property alias input: input
     readonly property bool invalid: problem.length > 0
 
     signal accepted()
+
+    // Nobody who comes back to the window finds a password standing there.
+    readonly property bool windowActive: Window.active
+    onWindowActiveChanged: if (!windowActive) conceal()
+    onSecretChanged: conceal()
+    // Every new password starts hidden: after another card, for another account, and after one that was wrong.
+    onVisibleChanged: conceal()
+    onLabelChanged: conceal()
+    onProblemChanged: if (problem.length > 0) conceal()
+
+    function conceal() {
+        eye.checked = false
+    }
 
     implicitWidth: Theme.signInCardWidth / 2
     implicitHeight: column.implicitHeight
@@ -48,7 +66,7 @@ FocusScope {
             implicitHeight: Theme.controlLg
             focus: true
             leftPadding: Theme.space10
-            rightPadding: Theme.space10
+            rightPadding: field.secret ? eye.width + Theme.space4 : Theme.space10
             topPadding: 0
             bottomPadding: 0
             verticalAlignment: TextInput.AlignVCenter
@@ -61,6 +79,9 @@ FocusScope {
             selectedTextColor: Theme.text
             placeholderText: field.placeholder
             placeholderTextColor: enabled ? Theme.muted : Theme.faint
+            echoMode: field.secret && !field.revealed ? TextInput.Password : TextInput.Normal
+            inputMethodHints: field.secret ? Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
+                                           : Qt.ImhNone
             onAccepted: field.accepted()
 
             background: Rectangle {
@@ -77,15 +98,51 @@ FocusScope {
                 }
             }
 
+            // The template draws no placeholder of its own.
+            Text {
+                objectName: "fieldPlaceholder"
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: input.leftPadding
+                anchors.rightMargin: input.rightPadding
+                anchors.verticalCenter: parent.verticalCenter
+                visible: input.length === 0 && input.preeditText.length === 0
+                text: input.placeholderText
+                textFormat: Text.PlainText
+                font: input.font
+                color: input.placeholderTextColor
+                elide: Text.ElideRight
+                Accessible.ignored: true
+            }
+
             FieldMenu {
                 id: fieldMenu
 
                 target: input
             }
 
+            IconButton {
+                id: eye
+
+                objectName: "showPassword"
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.space2
+                anchors.verticalCenter: parent.verticalCenter
+                visible: field.secret
+                checkable: true
+                iconName: "eye"
+                idleColor: checked ? Theme.accent : Theme.muted
+                activeColor: checked ? Theme.accent : Theme.text
+                text: "Show the password"
+                Accessible.role: Accessible.CheckBox
+                Accessible.checkable: true
+                Accessible.checked: checked
+            }
+
             Accessible.role: Accessible.EditableText
             Accessible.name: field.label
             Accessible.description: field.problem
+            Accessible.passwordEdit: field.secret
         }
 
         Label {

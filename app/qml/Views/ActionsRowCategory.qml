@@ -9,6 +9,9 @@ Row {
     property string name
     property string colour
     property int others: 0
+    // The row is a chosen one: in the window in front it is filled with `accentFill`.
+    property bool filled: false
+    property bool onAccent: false
     // The most its words take from the preview.
     property real maximumWidth: Theme.listPaneMin / 3
 
@@ -21,6 +24,7 @@ Row {
         anchors.verticalCenter: parent.verticalCenter
         size: Theme.categoryDotRow
         colour: mark.colour
+        onAccent: mark.onAccent
     }
 
     AnyScriptLabel {
@@ -29,7 +33,7 @@ Row {
         width: Math.min(implicitWidth, mark.maximumWidth)
         textStyle: Label.Sm
         weight: Theme.weightMedium
-        tone: Label.Soft
+        tone: mark.onAccent ? Label.AccentOn : Label.Soft
         text: mark.name
         elide: Text.ElideRight
         horizontalAlignment: Text.AlignLeft
@@ -40,7 +44,7 @@ Row {
         anchors.verticalCenter: parent.verticalCenter
         visible: mark.others > 0
         textStyle: Label.Sm
-        tone: Label.Muted
+        tone: mark.onAccent ? Label.AccentOn : mark.filled ? Label.Soft : Label.Muted
         text: "+" + mark.others
     }
 

@@ -14,6 +14,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use super::{FreeSpace, NEARLY_FULL, Pace};
 use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
+use crate::reading::Locks;
 use crate::reading::ahead::{self, Ahead};
 
 /// How many messages are looked up at a time.
@@ -29,6 +30,7 @@ pub(super) struct Worker<M> {
     pub(super) network: watch::Receiver<Connectivity>,
     pub(super) metered: watch::Receiver<bool>,
     pub(super) waited_for: watch::Receiver<bool>,
+    pub(super) locks: Locks,
     pub(super) directory: PathBuf,
     pub(super) free_space: FreeSpace,
     pub(super) pace: Pace,
@@ -79,9 +81,15 @@ impl<M: Mailbox> Worker<M> {
                     let Ok(client) = self.clients.mailbox(self.account, &self.mailbox) else {
                         return Ok(false);
                     };
-                    let done =
-                        ahead::fetch(&self.store, &client, &self.mailbox, self.account, &what)
-                            .await;
+                    let done = ahead::fetch(
+                        &self.store,
+                        &client,
+                        &self.mailbox,
+                        self.account,
+                        &self.locks,
+                        &what,
+                    )
+                    .await;
                     match done {
                         Ahead::Done => {
                             let _ = self.fetched.send(());

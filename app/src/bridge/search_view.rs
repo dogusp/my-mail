@@ -11,19 +11,20 @@ use std::rc::Rc;
 
 use my_mail_core::writing::DraftId;
 use my_mail_core::{
-    AccountId, Choices, ChoicesOf, DateOrder, DateRange, Day, Event, FilterValue, FlagStatus,
-    FolderRole, FoundPerson, Importance, ListScope, MAX_AHEAD, MAX_ROWS, Mailbox, MessageId,
-    Problem, ProblemReason, ReadingTarget, ResultKey, ResultRow, SearchCommand, SearchEvent,
-    SearchField, SearchFilter, SearchId, SearchMarks, SearchOrder, SearchRequest, SearchResults,
-    SelectionFacts, ServerMessage, ServerSearch, Snippet, clear_filter, filters_set, mail_from,
-    searches_for_anything, set_filter, utf16_marks,
+    AccountId, Activity, BodyState, Choices, ChoicesOf, DateOrder, DateRange, Day, Event,
+    FilterValue, FlagStatus, FolderRole, FoundPerson, Importance, ListScope, MAX_AHEAD, MAX_ROWS,
+    MailEvent, Mailbox, MessageId, Problem, ProblemReason, ReadMessage, ReadingTarget, ResultKey,
+    ResultRow, SearchCommand, SearchEvent, SearchField, SearchFilter, SearchId, SearchMarks,
+    SearchOrder, SearchRequest, SearchResults, SelectionFacts, ServerMessage, ServerSearch,
+    Snippet, clear_filter, filters_set, mail_from, searches_for_anything, set_filter, utf16_marks,
 };
 
 use super::list_rows::{Edit, End, Planned, Row, Rows};
 use super::mail_data::MailData;
 use super::message_text::{self, Shown};
 use super::messages_view::{RowFacts, facts_of};
-use super::reading_view::{Notice, Selection};
+use super::reading_room::Room;
+use super::reading_view::{Fetching, Notice, Selection};
 use super::when::Calendar;
 
 /// How many rows are read beyond each end of what is on screen.
@@ -217,6 +218,11 @@ pub(crate) struct SearchView {
     /// The search that was on its way when a row was chosen among the results before it: its first result
     /// is meant.
     first_of: Option<SearchId>,
+    /// The search that was on its way when a row was opened among the results before it: the message stays when
+    /// they are replaced.
+    opened_during: Option<SearchId>,
+    /// The chosen message that only the server has, until it is here.
+    fetching: Option<Fetching>,
     /// The message that is read.
     reading: Option<MessageId>,
     /// The chosen draft that only this computer has.
@@ -235,6 +241,8 @@ pub(crate) struct SearchView {
     behind: Option<ListScope>,
     /// The agenda was there when the search began.
     over_agenda: bool,
+    /// Where a result is read.
+    room: Room,
     day: Option<i64>,
     effects: Vec<Effect>,
 }
@@ -251,6 +259,8 @@ impl SearchView {
             running: false,
             open: None,
             first_of: None,
+            opened_during: None,
+            fetching: None,
             coming: None,
             rows: Planned::default(),
             asked: (0, 0),
@@ -269,6 +279,7 @@ impl SearchView {
             marking: 0,
             behind: None,
             over_agenda: false,
+            room: Room::default(),
             day: Some(calendar.day().0),
             effects: vec![Effect::Send(SearchCommand::QueryRecents)],
         }
@@ -332,6 +343,7 @@ impl SearchView {
         // The choices stay until others are asked for: their menu is still closing, and the keyboard goes back
         // from it to the filter.
         self.first_of = None;
+        self.opened_during = None;
         if !searches_for_anything(&self.text, self.date_order) {
             self.leave();
             return;
@@ -380,6 +392,7 @@ impl SearchView {
         self.chosen = None;
         self.choosing = false;
         self.reading = None;
+        self.fetching = None;
         self.draft = None;
         self.acted = None;
         self.menu_for = None;
@@ -391,8 +404,20 @@ impl SearchView {
         self.draft = None;
         self.menu_for = None;
         let acted = self.acted.take();
-        if acted.is_some() && acted != self.reading {
+        if self.fetching.take().is_some() {
+            self.effects.push(Effect::Read(Selection::default()));
+        } else if acted.is_some() && (acted != self.reading || !self.room.reads()) {
             self.reading = None;
+            self.effects.push(Effect::Read(Selection::default()));
+        }
+    }
+
+    /// Other results are there now. Without the reading pane they have the place of the one that was opened.
+    fn leave_opened(&mut self) {
+        let shown =
+            !self.room.beside() && (self.reading.take().is_some() | self.fetching.take().is_some());
+        if shown {
+            self.acted = None;
             self.effects.push(Effect::Read(Selection::default()));
         }
     }
@@ -408,6 +433,9 @@ impl SearchView {
 
     pub(crate) fn apply(&mut self, event: &Event, calendar: &Calendar) {
         if self.data.apply(event) {
+            if let Event::Mail(MailEvent::Sync(sync)) = event {
+                self.synced(sync.account, &sync.status.activity);
+            }
             if matches!(event, Event::Accounts(accounts) if accounts.is_empty()) {
                 self.close();
             }
@@ -435,13 +463,12 @@ impl SearchView {
                 problem,
             } if self.is_current(*search) && self.chosen.as_ref() == Some(result) => {
                 self.menu_for = None;
-                let text = self.not_opened(result, problem.reason);
-                self.effects.push(Effect::Tell(Notice {
-                    text,
-                    offer: None,
-                    error: true,
-                    undoable: false,
-                }));
+                self.not_fetched(problem);
+                // Where a message is read, the message itself says so.
+                if self.fetching.is_none() || !self.room.reads() {
+                    let text = self.not_opened(result, problem.reason);
+                    self.effects.push(Effect::Tell(Notice::error(text)));
+                }
             }
             SearchEvent::Choices { search, choices } if self.is_current(*search) => {
                 self.chosen_from(choices);
@@ -535,10 +562,30 @@ impl SearchView {
             let items = self.items(results, first, rows, calendar);
             self.rows.replace(items, total(results));
             self.rows.take_signals();
-            // The message that is read stays until another is chosen.
-            self.choosing = self.first_of.take().is_some() && total(results) > 0;
-            self.current = self.choosing.then_some(0);
-            self.let_go();
+            let opened = self.opened_during.take().is_some() && self.room.opened();
+            let first = self.first_of.take().is_some();
+            if opened && !first {
+                // Somebody reads it: it stays, whether it is among them or not.
+                let rows = self.rows.rows();
+                let place = self
+                    .chosen
+                    .as_ref()
+                    .and_then(|key| rows.find(&Id::Message(key.clone())));
+                self.current = place.map(|place| rows.before() + place);
+                self.choosing = false;
+            } else {
+                // Its first message has the place of the one that was opened; people are not opened.
+                let row = if opened { results.people.len() } else { 0 };
+                self.choosing = first && row < total(results);
+                self.current = self.choosing.then_some(row);
+                if opened && self.choosing {
+                    self.fetching = None;
+                } else {
+                    // The message that is read stays until another is chosen.
+                    self.leave_opened();
+                }
+                self.let_go();
+            }
             self.effects.push(Effect::Reveal(None));
         } else {
             if let Some(open) = &mut self.open {
@@ -645,8 +692,11 @@ impl SearchView {
         self.rows.take_signals();
         self.held = (0, 0);
         self.current = None;
-        self.let_go();
         self.choosing = false;
+        if self.opened_during.take().is_none() || !self.room.opened() {
+            self.leave_opened();
+            self.let_go();
+        }
         self.announce();
     }
 
@@ -892,6 +942,7 @@ impl SearchView {
                 // It may have been thrown away and brought back since.
                 self.act_on_chosen();
             }
+            self.fetch_again();
             return;
         }
         self.chosen = None;
@@ -899,11 +950,22 @@ impl SearchView {
         self.open_when_known();
     }
 
+    /// A row was clicked, or Enter pressed on it: it is chosen, and its message stands where one is read. While the
+    /// results of the next search are on their way the first row stands for their first; any other was meant
+    /// itself.
+    pub(crate) fn open(&mut self, row: usize) {
+        self.select(row);
+        self.opened_during = self.first_of;
+        let first = self.open.as_ref().and_then(|open| open.results.as_ref());
+        if first.is_none_or(|results| row != results.people.len()) {
+            self.first_of = None;
+        }
+    }
+
     /// The menu of a message: it is chosen, and the menu comes when commands are about it. A message that only
     /// the server has is fetched first.
     pub(crate) fn open_menu(&mut self, row: usize) {
-        let is_message = |item: &Item| !item.person();
-        if !self.rows.rows().get(row).is_some_and(is_message) {
+        if !self.is_message(row) {
             return;
         }
         self.select(row);
@@ -936,6 +998,11 @@ impl SearchView {
         let id = message.id;
         self.acted = Some(id);
         self.effects.push(Effect::Act(id, Box::new(known)));
+    }
+
+    /// Whether a row is a message, not somebody.
+    pub(crate) fn is_message(&self, row: usize) -> bool {
+        self.rows.rows().get(row).is_some_and(|item| !item.person())
     }
 
     /// The draft of a result that only this computer has.
@@ -971,6 +1038,10 @@ impl SearchView {
             self.let_go();
             return;
         };
+        let on_server = match &row.source {
+            Source::Message(ResultRow::OnServer(found)) => Some(found.clone()),
+            _ => None,
+        };
         self.choosing = false;
         let is_here = row.draft_here().is_some();
         self.draft = match &key {
@@ -980,6 +1051,7 @@ impl SearchView {
         if is_here {
             // There is nothing of it to read: it is only written on, or thrown away.
             self.reading = None;
+            self.fetching = None;
             self.chosen = Some(key);
             self.effects.push(Effect::Read(Selection::default()));
             self.act_on_chosen();
@@ -987,11 +1059,14 @@ impl SearchView {
         }
         // A key pressed right after is about this one, not about what is still read.
         self.act_on_chosen();
-        if matches!(key, ResultKey::OnServer { .. }) {
+        if let Some(found) = on_server {
             // It takes a moment. What was read before must not look like the chosen one meanwhile.
             self.reading = None;
             self.acted = None;
-            self.effects.push(Effect::Read(Selection::default()));
+            self.fetching = self.to_fetch(&found);
+            self.show_fetching();
+        } else {
+            self.fetching = None;
         }
         self.chosen = Some(key.clone());
         let search = self.id();
@@ -1001,10 +1076,64 @@ impl SearchView {
         });
     }
 
+    /// What is shown of a message while it is fetched.
+    fn to_fetch(&self, found: &ServerMessage) -> Option<Fetching> {
+        let own = &self.data.account(found.account)?.address;
+        Some(Fetching {
+            message: Box::new(ReadMessage::on_server(found, own)?),
+            body: BodyState::Loading,
+        })
+    }
+
+    fn show_fetching(&mut self) {
+        self.effects.push(Effect::Read(Selection {
+            fetching: self.fetching.clone(),
+            ..Selection::default()
+        }));
+    }
+
+    /// The server didn't give the chosen message: it says why in the place of its text.
+    fn not_fetched(&mut self, problem: &Problem) {
+        let Some(fetching) = &mut self.fetching else {
+            return;
+        };
+        fetching.body = match problem.reason {
+            ProblemReason::Offline => BodyState::Offline,
+            ProblemReason::NotFound => BodyState::Gone,
+            _ => BodyState::Error(problem.clone()),
+        };
+        self.show_fetching();
+    }
+
+    /// "Try again", or the row once more: asks the server again for the message it didn't give.
+    pub(crate) fn fetch_again(&mut self) {
+        let (Some(result), Some(fetching)) = (self.chosen.clone(), &mut self.fetching) else {
+            return;
+        };
+        if !self.running || fetching.body == BodyState::Loading {
+            return;
+        }
+        fetching.body = BodyState::Loading;
+        self.show_fetching();
+        let search = self.id();
+        self.send(SearchCommand::Open { search, result });
+    }
+
+    /// An account has a connection again: what waited for that is fetched.
+    fn synced(&mut self, account: AccountId, activity: &Activity) {
+        let waits = self.fetching.as_ref().is_some_and(|fetching| {
+            fetching.message.message.account == account && fetching.body == BodyState::Offline
+        });
+        if waits && !matches!(activity, Activity::Offline { .. }) {
+            self.fetch_again();
+        }
+    }
+
     fn opened(&mut self, result: &ResultKey, message: MessageId) {
         if self.chosen.as_ref() != Some(result) {
             return;
         }
+        self.fetching = None;
         self.reading = Some(message);
         let rows = self.rows.rows();
         let after = self.current.map_or(rows.len(), |current| current + 1);
@@ -1016,6 +1145,7 @@ impl SearchView {
         self.effects.push(Effect::Read(Selection {
             target: Some(ReadingTarget::Message(message)),
             ahead,
+            fetching: None,
         }));
         if self.menu_for.take().is_some()
             && let Some(row) = self.current
@@ -1286,6 +1416,10 @@ impl SearchView {
     /// The list that Esc goes back to.
     pub(crate) fn set_behind(&mut self, scope: ListScope) {
         self.behind = Some(scope);
+    }
+
+    pub(crate) fn set_room(&mut self, room: Room) {
+        self.room = room;
     }
 
     pub(crate) fn set_over_agenda(&mut self, over: bool) {

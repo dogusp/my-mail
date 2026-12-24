@@ -668,6 +668,8 @@ pub(crate) struct AtServer {
     pub(crate) place: String,
     /// "iCloud needs a new password".
     pub(crate) needs: String,
+    /// It is known to put a copy of everything it sends into Sent, so a mail that is not there was probably not sent.
+    pub(crate) keeps_copy: bool,
 }
 
 /// [`outbox_state`] for an account at a mail server (DESIGN §3.35).
@@ -698,17 +700,31 @@ pub(crate) fn explained_at(
     calendar: &Calendar,
 ) -> Explained {
     let mut card = explained(state, account, calendar);
-    let Some(AtServer { place, needs }) = server else {
+    let Some(AtServer {
+        place,
+        needs,
+        keeps_copy,
+    }) = server
+    else {
         return card;
     };
     let broke = format!("The connection to {place} broke at the last moment. my-mail");
     match told_apart(state) {
         OutboxState::Unsure => {
             "We don't know if this was sent".clone_into(&mut card.title);
-            card.text = format!(
-                "{broke} did not find it in Sent, but this server may not keep a copy. Sending again could deliver it \
-                 twice."
-            );
+            card.text = if *keeps_copy {
+                format!(
+                    "{broke} did not find it in Sent, where {place} keeps a copy, so it was probably not sent. Sending \
+                     again could still deliver it twice."
+                )
+            } else {
+                format!(
+                    "{broke} did not find it in Sent, but this server may not keep a copy. Sending again could deliver \
+                     it twice."
+                )
+            };
+            // Looking may prove nothing: no way stands out.
+            card.has_primary = *keeps_copy;
             for (action, words) in &mut card.actions {
                 if *action == "look" {
                     *words = "Look in Sent again";
@@ -745,6 +761,8 @@ pub(crate) struct Explained {
     pub(crate) text: String,
     pub(crate) progress: f64,
     pub(crate) actions: Vec<(&'static str, &'static str)>,
+    /// The first of them is what my-mail advises.
+    pub(crate) has_primary: bool,
 }
 
 pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar) -> Explained {
@@ -753,6 +771,7 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
         text: text.to_owned(),
         progress: -1.0,
         actions: actions.to_vec(),
+        has_primary: !actions.is_empty(),
     };
     match told_apart(state) {
         OutboxState::Unsure => say(
@@ -803,6 +822,8 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
         ),
         OutboxState::Files { sent, total } => Explained {
             progress: part(*sent, *total),
+            // There is only a wait to cut short.
+            has_primary: false,
             ..say(
                 "Waiting for its files",
                 &format!(

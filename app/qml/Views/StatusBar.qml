@@ -1,8 +1,8 @@
 import QtQuick
 import MyMail
 
-// The status bar (DESIGN §3.1): the sync dot and what it means, the folder's counts, and a hint on
-// the right, on the window's own surface (its lower corners are round, so nothing is filled here).
+// The status bar (DESIGN §3.1): the sync dot and what it means, the folder's counts, and on the
+// right the way back from a search, on the window's own surface (its lower corners are round, so nothing is filled here).
 // No spinner ever. The core decides the state, the words and what is said aloud.
 Item {
     id: bar
@@ -78,7 +78,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             visible: bar.status.signInAccount.length > 0
             small: true
-            text: "Sign in"
+            text: AddAccount.signInWord(bar.status.signInAccount) === "Enter password" ? "Enter password" : "Sign in"
             onClicked: {
                 bar.signIn.signInAgain(bar.status.signInAccount)
                 bar.signInRequested()

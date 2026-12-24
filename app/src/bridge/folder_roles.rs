@@ -106,7 +106,9 @@ pub struct FolderRolesRust {
 }
 
 impl cxx_qt::Initialize for qobject::FolderRoles {
-    fn initialize(self: Pin<&mut Self>) {
+    fn initialize(mut self: Pin<&mut Self>) {
+        // Empty, not undefined, before there is a question.
+        self.as_mut().rust_mut().rows = Rows::default().to_qt();
         let thread = self.qt_thread();
         hub::attach_folder_roles(thread.clone());
         let Some(context) = context::get() else {

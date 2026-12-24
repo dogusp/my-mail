@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Templates as T
 import MyMail
 
 // Everything the actions open over the main window (DESIGN §3.4, §3.12–§3.14), in one place: the menus,
@@ -29,7 +30,7 @@ Item {
     // Several windows have one of these: the one in front answers the commands.
     property bool listening: true
     // One of the panels has the keys: the window's own shortcuts wait.
-    readonly property bool capturing: messageMenu.engaged || folderMenu.engaged || moreMenu.engaged
+    readonly property bool capturing: messageMenu.engaged || folderMenu.engaged || moreMenu.engaged || programMenu.engaged
         || folders.engaged || categories.engaged || management.engaged || times.engaged || proposal.engaged || panel.engaged
         || sheet.engaged || source.engaged || question.engaged
     // A command that came from the pointer moves the focus without showing it.
@@ -43,6 +44,22 @@ Item {
     // The toolbar's More menu.
     function openMoreMenu(button: Item, byKeyboard: bool) {
         moreMenu.show(actions.moreEntries(), button, null, byKeyboard, true)
+    }
+
+    // The main menu under its button, their right edges in line; asked for again, it closes.
+    readonly property bool mainMenuOpen: programMenu.engaged
+    readonly property alias mainMenu: programMenu
+
+    function toggleMainMenu(button: Item, byKeyboard: bool) {
+        if (programMenu.engaged) {
+            programMenu.close()
+            return
+        }
+        // Where the search covers the header the button is not there: the menu opens under the header then.
+        const item = button.visible ? button : button.parent
+        const at = button.visible ? Qt.point(item.width, item.height + Theme.space4)
+                                  : Qt.point(item.width - Theme.space6, item.height)
+        programMenu.show(actions.mainEntries(), item, at, byKeyboard, true)
     }
 
     // A folder's menu; `row` is its row in `Folders`.
@@ -131,6 +148,19 @@ Item {
 
         objectName: "moreMenu"
         name: "More actions"
+        onChosen: (command) => host.runFrom(command, openedFromKeyboard)
+    }
+
+    ActionsMenu {
+        id: programMenu
+
+        objectName: "mainMenu"
+        name: "Main menu"
+        pictures: true
+        leastWidth: Theme.mainMenuWidth
+        closeKey: Qt.Key_F10
+        // A press on its button is the button's: that closes it, instead of opening it once more.
+        closePolicy: keeper.leaving ? T.Popup.NoAutoClose : T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutsideParent
         onChosen: (command) => host.runFrom(command, openedFromKeyboard)
     }
 

@@ -42,7 +42,19 @@ FocusScope {
         if (shown && joinButton.visible)
             joinButton.forceActiveFocus(reason)
         else
-            scroller.forceActiveFocus(reason)
+            (shown ? scroller : restingPlace).forceActiveFocus(reason)
+    }
+
+    // What had the keyboard is not shown any more: another meeting was chosen, or it is gone.
+    // Qt leaves it on what is hidden.
+    readonly property Item focusItem: Window.activeFocusItem
+    readonly property bool focusHidden: visible && activeFocus && (focusItem === pane || !(focusItem?.visible ?? true))
+    onFocusHiddenChanged: if (focusHidden) Qt.callLater(pane.passKeysOn)
+
+    function passKeysOn() {
+        // Meanwhile it may have gone elsewhere, or the pane is being put away: its functions are gone then.
+        if (pane.focusHidden)
+            pane.focusPane(Qt.OtherFocusReason)
     }
 
     // The focus goes back to the list.
@@ -55,10 +67,21 @@ FocusScope {
 
     Rectangle {
         anchors.fill: parent
-        color: Theme.window
+        color: Theme.pane
+    }
+
+    RestingPlace {
+        id: restingPlace
+
+        objectName: "agendaMeetingWords"
+        anchors.fill: parent
+        visible: !pane.shown
+        words: nothing.text
     }
 
     Label {
+        id: nothing
+
         objectName: "agendaNoEvent"
         visible: !pane.shown
         width: Math.max(0, parent.width - 2 * Theme.space40)

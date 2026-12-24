@@ -20,6 +20,7 @@ FocusScope {
 
     required property var accounts
     required property var signIn
+    property var adding: AddAccount
     readonly property alias list: rows
     readonly property alias listControl: accountListControl
     readonly property alias menu: accountMenu
@@ -38,6 +39,8 @@ FocusScope {
 
     // Asks for the sign-in card in a dialog: for a new account, or again for an existing one.
     signal signInRequested(bool newAccount)
+    // The account's own page.
+    signal pageRequested(string accountId, bool fromKeyboard)
 
     implicitWidth: Theme.settingsWidth - Theme.settingsNavWidth
     implicitHeight: content.implicitHeight
@@ -107,7 +110,6 @@ FocusScope {
 
     function addAccount() {
         leaveRemoval()
-        accountsPage.signIn.start()
         accountsPage.signInRequested(true)
     }
 
@@ -218,6 +220,7 @@ FocusScope {
 
                 delegate: AccountRow {
                     width: rows.width
+                    signInWord: accountsPage.adding.signInWord(accountId)
                     listFocused: accountListControl.activeFocus
                     focusShown: accountListControl.visualFocus
                     onPressed: {
@@ -358,9 +361,17 @@ FocusScope {
 
         MenuItem {
             objectName: "menuSignInAgain"
-            text: "Sign in again"
+            text: accountsPage.adding.signInWord(accountsPage.menuAccountId)
             onTriggered: accountsPage.signInAgain(accountsPage.menuAccountId)
         }
+
+        MenuItem {
+            objectName: "menuSettings"
+            text: "Account settings…"
+            onTriggered: accountsPage.pageRequested(accountsPage.menuAccountId, accountsPage.menuFromKeyboard)
+        }
+
+        MenuSeparator {}
 
         MenuItem {
             objectName: "menuMoveUp"

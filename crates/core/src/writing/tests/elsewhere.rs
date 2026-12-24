@@ -7,7 +7,9 @@ use std::time::Duration;
 use my_mail_sync::Connectivity;
 
 use super::super::*;
+use super::reviewed::{body, past_the_store};
 use super::support::{Act, Attached, Bench, Change, Fault, Gate, Mail};
+use super::windows::parted;
 
 /// Sends with the time to undo, and waits until the server has all of it.
 async fn held(bench: &mut Bench) -> DraftId {
@@ -998,5 +1000,124 @@ async fn a_newer_version_takes_the_place_of_the_older() {
         });
         bench.closed(compose).await;
         assert_eq!(bench.store.drafts().await.unwrap().len(), 1);
+    }
+}
+
+// ----- Every way in which it becomes known -----
+
+/// What was pressed does not send it, neither before the user heard of it nor just after that; pressed once more, it goes.
+async fn goes_by_another_press_alone(bench: &mut Bench, compose: ComposeId) {
+    let first = answer_to_send(bench).await;
+    assert_eq!(first, Err(SendBlocker::SentElsewhere));
+    bench.write(compose, "mine, longer still");
+    bench.send(WritingCommand::Send {
+        compose,
+        anyway: true,
+    });
+    let second = answer_to_send(bench).await;
+    assert_eq!(second, Err(SendBlocker::SentElsewhere), "it crossed");
+    assert_eq!(bench.graph.count("/send"), 0);
+    tokio::time::sleep(bench.config.time_to_see).await;
+    let draft = bench.sends(compose).await;
+    bench.notice(|told| *told == Notice::Sent { draft }).await;
+    assert_eq!(bench.graph.count("/send"), 1);
+}
+
+const fn is_kept_and_sent(notice: &Notice) -> bool {
+    matches!(
+        notice,
+        Notice::OtherKept { was_sent: true, .. } | Notice::CopyKept { was_sent: true, .. }
+    )
+}
+
+/// "Keep this one", and the other version was sent meanwhile: Send waits in the window, or the mail is in the outbox.
+#[tokio::test]
+async fn the_other_version_that_was_sent_when_it_is_deleted_stops_send() {
+    for is_in_outbox in [false, true] {
+        let mut bench = patient().await;
+        let undo = if is_in_outbox {
+            UndoWindow::Seconds5
+        } else {
+            UndoWindow::Off
+        };
+        bench
+            .settings
+            .send_modify(|settings| settings.undo_send = undo);
+        let (compose, draft) = parted(&mut bench).await;
+        let mails = bench.graph.drafts();
+        let theirs = mails.iter().find(|mail| mail.html.contains("theirs"));
+        bench
+            .graph
+            .act(&theirs.unwrap().id, Act::Sent, "theirs0002");
+        if is_in_outbox {
+            assert_eq!(bench.sends(compose).await, draft);
+        } else {
+            send_waits(&mut bench, compose).await;
+        }
+        bench.send(WritingCommand::DropOtherVersion { draft });
+        bench.notice(is_kept_and_sent).await;
+        if is_in_outbox {
+            is_already_sent(&mut bench, draft).await;
+            assert_eq!(bench.graph.count("/send"), 0);
+        } else {
+            goes_by_another_press_alone(&mut bench, compose).await;
+        }
+        bench.stop().await;
+    }
+}
+
+/// The copy past the store was sent, which the next saving there finds out while Send waits for that.
+#[tokio::test]
+async fn a_copy_past_the_store_that_was_sent_stops_send_in_its_window() {
+    let (mut bench, compose, id) = past_the_store().await;
+    bench.graph.act(&id, Act::Sent, "theirs0001");
+    let gate = bench.tokens().hold_next();
+    bench.send(body(compose, "first and last"));
+    gate.reached().await;
+    bench.send(WritingCommand::Send {
+        compose,
+        anyway: true,
+    });
+    bench.rename("drafts", "elsewhere", "fields");
+    // The hub has heard Send once it answers what was asked after it.
+    bench.send(WritingCommand::QueryOutbox);
+    bench
+        .find(|event| matches!(event, WritingEvent::Outbox(_)).then_some(()))
+        .await;
+    gate.open();
+    bench.notice(is_kept_and_sent).await;
+    goes_by_another_press_alone(&mut bench, compose).await;
+    bench.stop().await;
+}
+
+/// The same found out when the copy is thrown away, for the mail is stored again and is in the outbox by then: written down as one to throw
+/// away, or known in memory alone.
+#[tokio::test]
+async fn a_copy_past_the_store_that_was_sent_stops_the_mail_in_the_outbox() {
+    for is_noted in [true, false] {
+        let (mut bench, compose, id) = past_the_store().await;
+        bench
+            .settings
+            .send_modify(|settings| settings.undo_send = UndoWindow::Seconds5);
+        bench.graph.act(&id, Act::Sent, "theirs0001");
+        bench.rename("drafts", "elsewhere", "fields");
+        if !is_noted {
+            bench.execute(
+                "CREATE TRIGGER no_drop BEFORE UPDATE OF dropped ON drafts BEGIN SELECT RAISE(FAIL, 'full'); END;",
+            );
+        }
+        bench.network.send_replace(Connectivity::Offline);
+        bench.send(WritingCommand::Send {
+            compose,
+            anyway: true,
+        });
+        bench.send(body(compose, "first and last"));
+        let Closed::Sending(draft) = bench.closed(compose).await else {
+            panic!("it is in the outbox: {is_noted}");
+        };
+        bench.network.send_replace(Connectivity::Online);
+        is_already_sent(&mut bench, draft).await;
+        assert_eq!(bench.graph.count("/send"), 0, "{is_noted}");
+        bench.stop().await;
     }
 }

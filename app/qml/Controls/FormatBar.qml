@@ -156,7 +156,7 @@ Toolbar {
                 height: Theme.formatSwatchHeight
                 radius: Theme.formatSwatchRadius
                 color: !colourButton.enabled ? Theme.faint
-                     : own.length === 0 ? Theme.text : own === "mixed" ? Theme.muted : own
+                     : own.length === 0 ? Theme.text : own === "mixed" ? Theme.muted : Theme.inkShown(own)
             }
         }
     }

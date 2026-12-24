@@ -73,20 +73,32 @@ pub(super) struct Job {
     pub(super) remote: RemoteContent,
 }
 
-/// One body is fetched once, also when it is asked for twice at a time.
+/// A body and each of its pictures are fetched once, also when they are asked for twice at a time: by the user
+/// and by what keeps mail on this computer. Each has its own lock, so that a picture waits for nothing but itself.
 #[derive(Clone, Default)]
-pub(super) struct Locks(Arc<Mutex<HashMap<MessageId, Weak<tokio::sync::Mutex<()>>>>>);
+pub(crate) struct Locks(Arc<Mutex<HashMap<Locked, Weak<tokio::sync::Mutex<()>>>>>);
+
+/// A message's body, or a part of it.
+type Locked = (MessageId, Option<ServerId>);
 
 impl Locks {
-    fn of(&self, id: MessageId) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn body(&self, id: MessageId) -> Arc<tokio::sync::Mutex<()>> {
+        self.of((id, None))
+    }
+
+    pub(super) fn part(&self, id: MessageId, part: &ServerId) -> Arc<tokio::sync::Mutex<()>> {
+        self.of((id, Some(part.clone())))
+    }
+
+    fn of(&self, what: Locked) -> Arc<tokio::sync::Mutex<()>> {
         // Nothing panics while it is held.
         let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+        if let Some(lock) = locks.get(&what).and_then(Weak::upgrade) {
             return lock;
         }
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        locks.insert(id, Arc::downgrade(&lock));
+        locks.insert(what, Arc::downgrade(&lock));
         lock
     }
 }
@@ -243,7 +255,7 @@ impl<M: Mailbox> Reader<M> {
     /// Fetches the body and the list of its attachments, and keeps them.
     async fn fetch(&self, message: &MessageToRead) -> Result<Fetched, Failure> {
         let id = message.message.id;
-        let lock = self.locks.of(id);
+        let lock = self.locks.body(id);
         let _one_at_a_time = lock.lock().await;
         // Whoever had the lock may have fetched it.
         if let Some((body, true)) = self.store.body(id).await? {
@@ -427,13 +439,26 @@ impl<M: Mailbox> Reader<M> {
         let mut left_out = false;
         let mut fetching = stream::iter(missing)
             .map(|(content_id, record)| async move {
-                let bytes = self.fetch_part(message, &record).await?;
-                let kept = Arc::new(bytes.clone());
-                Some((content_id, record, kept, read(bytes).await?))
+                let alone = self.locks.part(id, &record.server_id).lock_owned().await;
+                // Whoever had the lock may have fetched it. That a kept one could not be read is said already.
+                let kept = self.store.part(id, record.server_id.clone()).await;
+                let (bytes, fetched) = match kept.ok().flatten() {
+                    Some(bytes) => (bytes, false),
+                    None => (self.fetch_part(message, &record).await?, true),
+                };
+                let to_keep = Arc::new(bytes.clone());
+                let picture = read(bytes).await?;
+                Some((
+                    content_id,
+                    record,
+                    to_keep,
+                    picture,
+                    fetched.then_some(alone),
+                ))
             })
             .buffer_unordered(PICTURES_AT_A_TIME);
         while let Some(got) = fetching.next().await {
-            let Some((content_id, record, bytes, picture)) = got else {
+            let Some((content_id, record, bytes, picture, fetched)) = got else {
                 continue;
             };
             if bytes.len() > room || !fits(&picture, &mut space) {
@@ -442,6 +467,8 @@ impl<M: Mailbox> Reader<M> {
             }
             room -= bytes.len();
             parts.insert(content_id, picture);
+            // It is let go when the picture is kept.
+            let Some(_alone) = fetched else { continue };
             if let Err(error) = self.store.keep_part(id, record.server_id, bytes).await {
                 tracing::warn!(%error, "a picture could not be kept");
             }

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use wiremock::ResponseTemplate;
 use x11rb::protocol::xproto::{KEY_PRESS_EVENT as PRESS, KEY_RELEASE_EVENT as RELEASE};
 
-use desk::{App, Desk, first_sign_in, keysym, shown};
+use desk::{App, Desk, choose_microsoft, first_sign_in, keysym, shown};
 
 const LINK: &str =
     "mailto:sam@example.com?subject=Plan%20for%20Friday&body=Hello&attach=/etc/passwd";
@@ -217,7 +217,7 @@ fn a_mail_link_without_an_account_waits_for_one() {
     };
     let mut app = desk.app_with(&[LINK]);
     app.expect("reminders shown main_window=true replies=false link_waits=true");
-    app.press(&[keysym::RETURN]);
+    choose_microsoft(&mut app);
     app.expect_all(&[&shown("waiting"), "link_ready=false"]);
     app.expect_each(&[
         "accounts shown count=1",
@@ -265,7 +265,7 @@ fn the_window_says_whose_it_is_and_brings_its_icon() {
     };
     let mut app = desk.app();
     app.expect("screen shown screen=\"first-start\"");
-    app.focus("addMicrosoftAccount");
+    app.focus("fieldInput");
     // On Wayland the desktop is told by the protocol alone, which nothing here can read back.
     let Some(desk::Keys::X11(keys)) = app.keys.as_ref() else {
         app.quit();

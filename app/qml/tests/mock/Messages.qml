@@ -28,6 +28,7 @@ ListModel {
     property bool canGroup: true
     property string signInText
     property string signInAccount
+    property string serversAccount
 
     property var calls: []
     // How far around the shown rows it reads, and whether reading waits for `answer()`.

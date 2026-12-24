@@ -332,7 +332,7 @@ async fn ours_is_there(bench: &Bench) {
 }
 
 /// A draft that another device changed too, as the notice says.
-async fn parted(bench: &mut Bench) -> (ComposeId, DraftId) {
+pub(super) async fn parted(bench: &mut Bench) -> (ComposeId, DraftId) {
     let compose = bench.written("mine").await;
     bench.saved(compose).await;
     bench.graph.elsewhere(|mails| {

@@ -175,6 +175,34 @@ fn a_message_is_marked_and_unmarked() {
     end(app);
 }
 
+/// Whoever is faster than the reading: a message that is still shown as unread, or was read just now, stays
+/// unread with the key.
+#[test]
+fn a_message_is_kept_unread_right_after_it_is_opened() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    for row in 1..ALL {
+        app.press(&[keysym::DOWN]);
+        app.press(&[keysym::CONTROL, key(b'u')]);
+        app.expect_all(&["message selected", &format!("row={row}")]);
+    }
+    // The last of them stays open for a while.
+    app.expect("body=\"text\"");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let unread = || {
+        let mailbox = desk.graph.mailbox();
+        let inbox = mailbox.messages.values();
+        inbox
+            .filter(|one| one.folder == "f-inbox" && !one.read)
+            .count()
+    };
+    desk.wait_until("all but the first are unread", |_| unread() == ALL - 1);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(unread(), ALL - 1);
+    end(app);
+}
+
 #[test]
 fn deleting_for_good_asks_first() {
     let Some((desk, mut app)) = start() else {
@@ -401,8 +429,9 @@ fn an_account_is_read_and_favourites_and_flags_have_their_order() {
         }
     };
     third(&app);
+    app.drain();
     app.press(&[keysym::ALT, keysym::DOWN]);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.expect("folders shown");
     third(&app);
     app.press(&[keysym::RETURN]);
     app.expect("state=\"empty\"");

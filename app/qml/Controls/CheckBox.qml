@@ -12,6 +12,7 @@ T.AbstractButton {
     property bool showText: false
     property int targetSize: Theme.control
     property bool onSelection: false
+    property bool reversed: false
 
     signal toggleRequested()
 
@@ -29,6 +30,7 @@ T.AbstractButton {
             value: control.value
             enabled: control.enabled
             onSelection: control.onSelection
+            reversed: control.reversed
         }
 
         Text {

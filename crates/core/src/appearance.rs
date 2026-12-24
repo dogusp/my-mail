@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::accent::{AccentColour, AccentTokens, Rgb};
+use crate::accent::{AccentBase, AccentColour, AccentTokens, Rgb};
 use crate::event::EventSink;
 use crate::facts::SystemFacts;
 use crate::settings::{AccentPreference, MotionPreference};
@@ -82,9 +82,9 @@ impl Appearance {
             },
             accent: AccentTokens::of(
                 match look.accent {
-                    AccentPreference::System => {
-                        system.accent.unwrap_or(AccentColour::default().base())
-                    }
+                    AccentPreference::System => system
+                        .accent
+                        .map_or(AccentColour::default().base(), AccentBase::from),
                     AccentPreference::Colour(colour) => colour.base(),
                 },
                 dark,
@@ -356,12 +356,12 @@ mod tests {
         assert!(resolved.reduce_motion);
         let look = Look {
             theme: ThemePreference::Dark,
-            accent: AccentPreference::Colour(AccentColour::Olive),
+            accent: AccentPreference::Colour(AccentColour::Green),
             motion: MotionPreference::Full,
         };
         let resolved = Appearance::resolve(look, desktop);
-        let olive = AccentTokens::of(AccentColour::Olive.base(), true);
-        assert_eq!(resolved.accent, olive);
+        let green = AccentTokens::of(AccentColour::Green.base(), true);
+        assert_eq!(resolved.accent, green);
         assert!(!resolved.reduce_motion);
         let look = Look {
             motion: MotionPreference::Reduced,

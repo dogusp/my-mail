@@ -1318,6 +1318,7 @@ fn quick() -> WritingConfig {
         outbox_gate: Arc::default(),
         copy_gate: Arc::default(),
         seal_gate: Arc::default(),
+        open_gate: Arc::default(),
     }
 }
 
@@ -1767,6 +1768,17 @@ impl Bench {
     pub(super) async fn sealing_is_held(&self) {
         let held = tokio::time::timeout(PATIENCE, self.config.seal_gate.reached.notified());
         held.await.expect("it is sealed");
+    }
+
+    /// The next draft of this computer that is opened waits until [`Self::opening_goes_on`].
+    pub(super) fn hold_opening(&self) {
+        self.config.open_gate.hold(1);
+    }
+
+    /// Waits until one is held there.
+    pub(super) async fn opening_is_held(&self) {
+        let held = tokio::time::timeout(PATIENCE, self.config.open_gate.reached.notified());
+        held.await.expect("it is opened");
     }
 
     /// How many more sealings would be held.

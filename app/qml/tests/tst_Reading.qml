@@ -40,6 +40,7 @@ TestCase {
             property bool paper
             property var search
             property real zoom
+            property color ground
             property real pageHeight: testCase.pageHeights[page] ?? 120
             property bool starved: page.startsWith("starved")
             property bool inUse: false
@@ -353,6 +354,19 @@ TestCase {
         }
     }
 
+    // A search result that is still fetched: its page is there, and nothing can be done with it yet.
+    function test_nothing_is_done_with_what_only_the_server_has() {
+        const host = make("plain")
+        host.commands.available = laterCommands
+        const buttons = ["reply", "delete", "moreActions"].map(name => find(host, name))
+        verify(buttons.every(button => button.enabled))
+        host.reading.onlyOnServer = true
+        verify(buttons.every(button => !button.enabled))
+        verify(find(host, "senderRow").visible)
+        host.reading.onlyOnServer = false
+        verify(buttons.every(button => button.enabled))
+    }
+
     function test_toolbar_keys() {
         const host = make("plain")
         host.commands.available = ["reply", "forward", "delete"]
@@ -468,6 +482,34 @@ TestCase {
             verify(at.x >= 0 && at.x + item.width <= bar.width, name)
             verify(at.y >= 0 && at.y + item.height <= bar.height, name)
         }
+    }
+
+    // DESIGN §2.1, "Which ground": what is read stands on `pane`, a card in it on `window`.
+    function test_the_grounds_data() {
+        return [{ tag: "light", dark: false }, { tag: "dark", dark: true }]
+    }
+
+    function test_the_grounds(data) {
+        Session.dark = data.dark
+        const host = make("invitation")
+        verify(Qt.colorEqual(find(host, "readingGround").color, Theme.pane))
+        verify(Qt.colorEqual(find(host, "invitationCard").color, Theme.window))
+        // A page without colours of its own takes the pane's.
+        host.reading.setProperty(0, "bodyState", "html")
+        host.reading.setProperty(0, "page", "one")
+        tryVerify(() => find(host, "htmlLoader")?.item)
+        verify(Qt.colorEqual(find(host, "htmlLoader").item.ground, Theme.pane))
+    }
+
+    function test_the_grounds_of_a_conversation(data) {
+        const host = make("conversation")
+        const messages = all(host, "readingMessage")
+        for (const message of messages)
+            verify(Qt.colorEqual(find(message, "messageCard").color, Theme.window))
+        host.reading.setProperty(0, "bodyState", "html")
+        host.reading.setProperty(0, "page", "one")
+        tryVerify(() => find(messages[0], "htmlLoader")?.item)
+        verify(Qt.colorEqual(find(messages[0], "htmlLoader").item.ground, Theme.window))
     }
 
     // --- The invitation ------------------------------------------------------------------------------

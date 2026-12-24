@@ -49,11 +49,12 @@ pub(crate) async fn fetch<M: Mailbox>(
     client: &Client<M>,
     mailbox: &M,
     account: AccountId,
+    locks: &Locks,
     what: &ToFetch,
 ) -> Ahead {
     let made = match what {
-        ToFetch::Body(id) => text(store, client, mailbox, account, *id).await,
-        ToFetch::Files(id, files) => all_files(store, client, *id, files).await,
+        ToFetch::Body(id) => text(store, client, mailbox, account, locks, *id).await,
+        ToFetch::Files(id, files) => all_files(store, client, locks, *id, files).await,
     };
     made.unwrap_or_else(|error| {
         if !matches!(error, StoreError::Closed) {
@@ -68,6 +69,7 @@ async fn text<M: Mailbox>(
     client: &Client<M>,
     mailbox: &M,
     account: AccountId,
+    locks: &Locks,
     id: MessageId,
 ) -> Result<Ahead, StoreError> {
     let Some(message) = store.message_to_read(id).await? else {
@@ -80,7 +82,7 @@ async fn text<M: Mailbox>(
         store: store.clone(),
         client: client.clone(),
         mailbox: mailbox.clone(),
-        locks: Locks::default(),
+        locks: locks.clone(),
         hub: None,
         number: 0,
         // Nobody is waiting for the page.
@@ -103,6 +105,7 @@ async fn text<M: Mailbox>(
 async fn all_files<M: Mailbox>(
     store: &Store,
     client: &Client<M>,
+    locks: &Locks,
     id: MessageId,
     files: &[ServerId],
 ) -> Result<Ahead, StoreError> {
@@ -113,6 +116,12 @@ async fn all_files<M: Mailbox>(
         let Some(record) = body.attachments.iter().find(|own| own.server_id == *file) else {
             continue;
         };
+        // One that the text shows is perhaps on its way for whoever reads it.
+        let lock = locks.part(id, file);
+        let _one_at_a_time = lock.lock().await;
+        if store.part(id, file.clone()).await?.is_some() {
+            continue;
+        }
         let mut bytes = Vec::new();
         let limit = most_bytes(record.size);
         let got = client

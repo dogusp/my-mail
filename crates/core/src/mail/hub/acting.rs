@@ -116,6 +116,9 @@ impl<M: Mailbox> Hub<M> {
                 folders,
             } => {
                 let result = self.name_folders(account, folders).await;
+                if let Err(problem) = &result {
+                    tracing::debug!(?problem, "the folders were not named");
+                }
                 self.did(ActionEvent::FoldersNamed { request, result });
             }
             ActionCommand::Act { selection, action } => {

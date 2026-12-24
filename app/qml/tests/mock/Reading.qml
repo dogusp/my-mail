@@ -16,6 +16,7 @@ ListModel {
     property string subject
     property bool unread: false
     property bool flagged: false
+    property bool onlyOnServer: false
     property real zoom: 1.0
     property list<string> allowedSenders: []
 

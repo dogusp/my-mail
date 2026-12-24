@@ -12,6 +12,8 @@ T.MenuItem {
     id: control
 
     property string shortcut
+    // The picture before the words (the main menu's entries have one), 16 px `muted`.
+    property string iconName
     // Words at the far edge that say more ("Wed 08:00" beside "Tomorrow"): 12 `muted`.
     property string note
     property bool destructive: false
@@ -50,7 +52,8 @@ T.MenuItem {
             id: label
 
             anchors.left: parent.left
-            anchors.leftMargin: control.markable ? Theme.icon + Theme.space8 : 0
+            anchors.leftMargin: control.iconName.length > 0 ? Theme.icon + Theme.space10
+                              : control.markable ? Theme.icon + Theme.space8 : 0
             anchors.right: noteText.visible ? noteText.left : keys.visible ? keys.left : parent.right
             anchors.rightMargin: noteText.visible || keys.visible ? control.spacing : 0
             anchors.verticalCenter: parent.verticalCenter
@@ -82,6 +85,14 @@ T.MenuItem {
             textFormat: Text.PlainText
             font.family: Theme.fontFamily
             font.pixelSize: Theme.textSm
+            color: control.enabled ? Theme.muted : Theme.faint
+        }
+
+        Icon {
+            objectName: "itemIcon"
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            glyph: control.iconName
             color: control.enabled ? Theme.muted : Theme.faint
         }
 

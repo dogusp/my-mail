@@ -252,6 +252,7 @@ struct Bench {
     network: watch::Sender<Connectivity>,
     settings: watch::Sender<Settings>,
     desk: Desk,
+    locks: Locks,
     inputs: mpsc::UnboundedSender<Input>,
     events: Events,
     hub: JoinHandle<()>,
@@ -307,9 +308,17 @@ impl Bench {
         let network = watch::Sender::new(Connectivity::Unknown);
         let desk = Desk::default();
         let settings = watch::Sender::new(Settings::default());
+        let locks = Locks::default();
         let follow = (&mailboxes, &network, &settings);
         let clients = Clients::new(graph(&server), store.clone());
-        let (inputs, events, hub) = start(&config, &store, &clients, follow, desk.clone());
+        let (inputs, events, hub) = start(
+            &config,
+            &store,
+            &clients,
+            follow,
+            desk.clone(),
+            locks.clone(),
+        );
         Self {
             fake,
             server,
@@ -319,6 +328,7 @@ impl Bench {
             network,
             settings,
             desk,
+            locks,
             inputs,
             events,
             hub,
@@ -344,6 +354,7 @@ impl Bench {
             &self.clients,
             (&self.mailboxes, &self.network, &self.settings),
             self.desk.clone(),
+            self.locks.clone(),
         );
         (self.inputs, self.events, self.hub) = (inputs, events, hub);
     }
@@ -524,6 +535,7 @@ fn start(
         &watch::Sender<Settings>,
     ),
     desktop: Desk,
+    locks: Locks,
 ) -> Running {
     let (tx, rx) = mpsc::unbounded_channel();
     let opened = super::open(Parts {
@@ -535,6 +547,7 @@ fn start(
         settings: settings.subscribe(),
         desktop,
         waited_for: watch::Sender::default(),
+        locks,
         events: EventSink::new(tx),
     });
     (opened.inputs, Events::new(rx), tokio::spawn(opened.run))
@@ -941,6 +954,28 @@ async fn the_next_messages_are_fetched_ahead_and_at_most_a_few() {
     bench.html(ids[0]).await;
 }
 
+/// Going down the list: the message that is opened was on its way already, and then the ones after it are
+/// asked for.
+#[tokio::test]
+async fn what_is_opened_while_it_is_fetched_ahead_is_fetched_once() {
+    let mut bench = Bench::new().await;
+    let page = ResponseTemplate::new(200).set_body_json(html_body("first"));
+    let slow = page.set_delay(Duration::from_millis(400));
+    bench.fake.serve("GET", "/messages/m", slow);
+    bench.fake.html("n", "second");
+    let id = bench.message("m", |_| {}).await;
+    let next = bench.message("n", |_| {}).await;
+    bench.send(ReadingCommand::FetchAhead { messages: vec![id] });
+    bench.until_asked("GET /messages/m").await;
+    bench.open(id);
+    bench.send(ReadingCommand::FetchAhead {
+        messages: vec![next],
+    });
+    assert!(bench.html(id).await.message.body().contains("first"));
+    bench.until_asked("GET /messages/n").await;
+    assert_eq!(bench.fake.asked("GET /messages/m"), 1);
+}
+
 // ----- Conversations, being seen -----
 
 #[tokio::test]
@@ -1316,6 +1351,101 @@ async fn pictures_beyond_the_messages_room_stay_files() {
     bench.open(id);
     let shown = bench.html(id).await;
     assert_eq!((shown.parts.len(), shown.parts_left_out), (2, true));
+}
+
+#[tokio::test]
+async fn what_is_opened_while_it_is_kept_is_fetched_once() {
+    let mut bench = Bench::new().await;
+    let slow = |answer: ResponseTemplate| answer.set_delay(Duration::from_millis(300));
+    let page = html_body("text<img src='cid:logo@x'>");
+    let page = ResponseTemplate::new(200).set_body_json(page);
+    bench.fake.serve("GET", "/messages/m", slow(page));
+    bench.fake.files("m", &json!([inline("a1", "logo@x")]));
+    let picture = "/messages/m/attachments/a1/$value";
+    bench.fake.serve("GET", picture, slow(bytes_answer(PNG)));
+    let id = bench.message("m", |_| {}).await;
+    let (store, clients, locks) = (
+        bench.store.clone(),
+        bench.clients.clone(),
+        bench.locks.clone(),
+    );
+    let (account, tokens) = (bench.account(), bench.tokens());
+    let keeping = tokio::spawn(async move {
+        let client = clients.mailbox(account, &tokens).unwrap();
+        let what = my_mail_store::ToFetch::Body(id);
+        Box::pin(ahead::fetch(
+            &store, &client, &tokens, account, &locks, &what,
+        ))
+        .await
+    });
+    // Its picture is on the way when the user opens the message.
+    bench.until_asked(&format!("GET {picture}")).await;
+    bench.open(id);
+    assert!(bench.html(id).await.parts.contains_key("logo@x"));
+    assert_eq!(keeping.await.unwrap(), ahead::Ahead::Done);
+    assert_eq!(bench.fake.asked("GET /messages/m"), 1);
+    assert_eq!(bench.fake.asked(&format!("GET {picture}")), 1);
+}
+
+#[tokio::test]
+async fn a_picture_the_reader_waits_for_is_not_fetched_with_the_files() {
+    let mut bench = Bench::new().await;
+    bench.fake.html("m", "text<img src='cid:logo@x'>");
+    bench.fake.files("m", &json!([inline("a1", "logo@x")]));
+    let picture = "/messages/m/attachments/a1/$value";
+    let slow = bytes_answer(PNG).set_delay(Duration::from_millis(300));
+    bench.fake.serve("GET", picture, slow);
+    let id = bench.message("m", |_| {}).await;
+    bench.open(id);
+    // The text is kept already: what is left to keep are its files.
+    bench.until_asked(&format!("GET {picture}")).await;
+    let (account, tokens) = (bench.account(), bench.tokens());
+    let client = bench.clients.mailbox(account, &tokens).unwrap();
+    let what = my_mail_store::ToFetch::Files(id, vec!["a1".parse().unwrap()]);
+    let (store, locks) = (&bench.store, &bench.locks);
+    let kept = Box::pin(ahead::fetch(store, &client, &tokens, account, locks, &what));
+    let kept = kept.await;
+    assert_eq!(kept, ahead::Ahead::Done);
+    assert!(bench.html(id).await.parts.contains_key("logo@x"));
+    assert_eq!(bench.fake.asked(&format!("GET {picture}")), 1);
+}
+
+#[tokio::test]
+async fn a_large_file_on_its_way_does_not_hold_the_pictures() {
+    let mut bench = Bench::new().await;
+    bench.fake.html("m", "text<img src='cid:logo@x'>");
+    // Senders give files a Content-ID too, though the text shows them nowhere.
+    let files = json!([inline("a1", "logo@x"), inline("a2", "film@x")]);
+    bench.fake.files("m", &files);
+    let (picture, film) = (
+        "/messages/m/attachments/a1/$value",
+        "/messages/m/attachments/a2/$value",
+    );
+    bench.fake.serve("GET", picture, ResponseTemplate::new(500));
+    // Longer than this test waits for anything.
+    let endless = bytes_answer(b"film").set_delay(PATIENCE * 10);
+    bench.fake.serve("GET", film, endless);
+    let id = bench.message("m", |_| {}).await;
+    bench.open(id);
+    assert!(bench.html(id).await.parts.is_empty());
+    let (account, tokens) = (bench.account(), bench.tokens());
+    let client = bench.clients.mailbox(account, &tokens).unwrap();
+    let (store, locks) = (bench.store.clone(), bench.locks.clone());
+    let keeping = tokio::spawn(async move {
+        let what = my_mail_store::ToFetch::Files(id, vec!["a2".parse().unwrap()]);
+        Box::pin(ahead::fetch(
+            &store, &client, &tokens, account, &locks, &what,
+        ))
+        .await
+    });
+    bench.until_asked(&format!("GET {film}")).await;
+    // The picture can be had now.
+    bench.fake.serve("GET", picture, bytes_answer(PNG));
+    bench.restart().await;
+    bench.open(id);
+    assert!(bench.html(id).await.parts.contains_key("logo@x"));
+    assert!(!keeping.is_finished());
+    keeping.abort();
 }
 
 #[tokio::test]
@@ -2318,6 +2448,7 @@ async fn an_answer_that_was_on_the_wire_in_a_crash_is_asked_for_first() {
         &bench.clients,
         (&bench.mailboxes, &bench.network, &bench.settings),
         bench.desk.clone(),
+        bench.locks.clone(),
     );
     (bench.inputs, bench.events, bench.hub) = (inputs, events, hub);
     assert_eq!(bench.find(is_sent).await, InvitationAnswer::Accepted);

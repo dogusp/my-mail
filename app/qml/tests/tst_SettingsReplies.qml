@@ -87,7 +87,7 @@ TestCase {
 
     // After the page has laid itself out: a click goes where the control is.
     function press(item: var) {
-        wait(50)
+        verify(waitForPolish(testCase.Window.window))
         mouseClick(item)
     }
 
@@ -403,7 +403,7 @@ TestCase {
         h.replies.selectText(1)
         h.replies.canDiscard = true
         const page = h.dialog.page
-        wait(50)
+        verify(waitForPolish(testCase.Window.window))
         for (const name of ["fromDay", "fromTime", "untilTime", "zoneButton", "replyAudience", "copyOtherText", "replyEditor",
                             "replySave", "replyFoot"]) {
             const control = find(h, name)

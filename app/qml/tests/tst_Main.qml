@@ -42,6 +42,11 @@ TestCase {
         Compose.empty = true
         SignIn.state = "first-start"
         SignIn.calls = []
+        AddAccount.open()
+        AddAccount.calls = []
+        FolderRoles.shown = false
+        FolderRoles.calls = []
+        AccountPage.shown = false
         Toasts.showing = false
         Accounts.fill()
         Settings.section = 0
@@ -161,16 +166,80 @@ TestCase {
         compare(maximise.Accessible.name, "Maximise")
         compare(close.Accessible.name, "Close")
         for (const button of [minimise, maximise, close]) {
-            compare(button.width, Theme.control)
-            compare(button.iconSize, Theme.iconSm)
+            const circle = findChild(button, "circle")
+            compare([circle.width, circle.height, circle.radius], [24, 24, 12])
+            compare(findChild(button, "icon").size, Theme.iconSm)
+            compare(circle.mapToItem(null, 0, 0).y, Theme.borderWidth + 10, "in the middle of the 44")
         }
-        compare(maximise.mapToItem(null, 0, 0).x - minimise.mapToItem(null, minimise.width, 0).x,
-                Theme.space2)
-        compare(close.mapToItem(null, 0, 0).x - maximise.mapToItem(null, maximise.width, 0).x,
-                Theme.space2)
-        compare(close.mapToItem(null, 0, 0).x + close.width,
-                window.width - Theme.borderWidth - Theme.space6)
-        compare(find("windowButtonsZone").width, Theme.windowButtonsZone)
+        const [first, second, third] = [minimise, maximise, close].map(button =>
+            findChild(button, "circle").mapToItem(null, 0, 0).x)
+        compare([second - first, third - second], [27, 27], "3 apart")
+        compare(third + 24, window.width - Theme.borderWidth - 10)
+    }
+
+    // What can be pressed is more than the circles, and ends where the window is resized.
+    function test_the_whole_height_presses_a_window_button() {
+        const close = find("closeButton")
+        const maximise = find("maximiseButton")
+        const box = item => item.mapToItem(null, 0, 0, item.width, item.height)
+        compare(box(close).x, box(maximise).x + box(maximise).width, "no gap between them")
+        compare(box(close).y, Theme.resizeBand)
+        compare(box(close).x + box(close).width, window.width - Theme.resizeBand)
+        compare(box(close).y + box(close).height, Theme.borderWidth + Theme.headerHeight)
+        // Right under the band, between two circles.
+        mouseClick(window.contentItem, box(maximise).x + 1, Theme.resizeBand)
+        tryCompare(window, "visibility", Window.Maximized)
+        // To the corner itself.
+        tryVerify(() => box(close).y === 0)
+        compare(box(close).x + box(close).width, window.width)
+        compare(find("maximiseButton").text, "Restore")
+        mouseClick(window.contentItem, window.width - 1, 0)
+        tryCompare(window, "visible", false)
+    }
+
+    function test_the_band_of_a_floating_window_goes_before_its_buttons() {
+        const at = Qt.point(window.width - 2, 2)
+        const under = grips().filter(grip => at.x >= grip.x && at.x < grip.x + grip.width
+                                             && at.y >= grip.y && at.y < grip.y + grip.height)
+        verify(under.length > 0)
+        mouseClick(window.contentItem, at.x, at.y)
+        mouseClick(window.contentItem, window.width - Theme.space28, 2)
+        wait(30)
+        verify(window.visible, "it is resized there, not closed")
+        compare(window.visibility, Window.Windowed)
+    }
+
+    function test_how_a_window_button_looks_data() {
+        return [{ tag: "dark", dark: true }, { tag: "light", dark: false }]
+    }
+
+    function test_how_a_window_button_looks(data) {
+        Session.dark = data.dark
+        const close = find("closeButton")
+        const circle = findChild(close, "circle")
+        const icon = findChild(close, "icon")
+        mouseMove(window.contentItem, 40, 300)
+        const is = (colour, token) => tryVerify(() => Qt.colorEqual(circle.color, Theme[token]), 1000, token)
+        is(circle, "titleButton")
+        verify(Qt.colorEqual(icon.color, Theme.text))
+        compare(circle.border.width, 0)
+        mouseMove(close, close.width / 2, close.height / 2)
+        is(circle, "titleButtonHover")
+        tryVerify(() => findChild(circle, "toolTip").visible)
+        compare(findChild(circle, "toolTip").text, "Close")
+        mousePress(close)
+        is(circle, "titleButtonPress")
+        mouseMove(window.contentItem, 40, 300)
+        mouseRelease(window.contentItem, 40, 300)
+        is(circle, "titleButton")
+        verify(window.visible)
+        Session.highContrast = true
+        compare(circle.border.width, 1)
+        verify(Qt.colorEqual(circle.border.color, Theme.borderStrong))
+        close.windowActive = false
+        verify(Qt.colorEqual(icon.color, Theme.muted), "another window is in front")
+        close.forceActiveFocus(Qt.TabFocusReason)
+        verify(findChild(circle, "focusRing").visible)
     }
 
     function test_everything_uses_the_bundled_font() {
@@ -193,12 +262,12 @@ TestCase {
     function test_the_core_picks_the_theme() {
         Session.dark = true
         verify(Theme.dark)
-        verify(Qt.colorEqual(find("frame").color, "#14171c"))
-        verify(Qt.colorEqual(find("headerTitle").color, "#9aa3b2"))
+        verify(Qt.colorEqual(find("frame").color, "#323232"))
+        verify(Qt.colorEqual(find("headerTitle").color, "#b4b4b4"))
         Session.dark = false
         verify(!Theme.dark)
-        verify(Qt.colorEqual(find("frame").color, "#e1e4ea"))
-        verify(Qt.colorEqual(find("headerTitle").color, "#565d6a"))
+        verify(Qt.colorEqual(find("frame").color, "#ececec"))
+        verify(Qt.colorEqual(find("headerTitle").color, "#636363"))
     }
 
     function test_higher_contrast_reaches_the_window() {
@@ -317,7 +386,8 @@ TestCase {
     }
 
     function test_the_signatures_of_a_writing_window_open_in_the_settings() {
-        ignoreWarning("This plugin does not support raise()")
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
         Session.screen = "accounts"
         tryVerify(() => window.mainScreen)
         Compose.append({ draftId: "4" })
@@ -607,14 +677,16 @@ TestCase {
         verify(page.visible)
         const card = window.signInCard
         compare(card.framed, true)
+        verify(findChild(card, "welcome").visible)
         compare(card.width, Theme.signInCardWidth)
         compare(card.x, Math.round((page.width - card.width) / 2))
         verify(page.y >= Theme.headerHeight, "under the header")
-        tryVerify(() => findChild(card, "addMicrosoftAccount").activeFocus, 1000,
-                  "Add a Microsoft account has the focus")
+        tryVerify(() => findChild(card, "addressField").input.activeFocus, 1000, "the address has the focus")
         verify(!window.settingsDialog.visible)
+        for (const letter of "alex")
+            keyClick(letter)
         keyClick(Qt.Key_Return)
-        tryCompare(SignIn, "calls", ["start"])
+        tryCompare(AddAccount, "calls", ["start alex"])
         // Settings has no place on first start.
         keyClick(Qt.Key_Comma, Qt.ControlModifier)
         verify(!window.settingsDialog.visible)
@@ -695,12 +767,62 @@ TestCase {
         keyClick(Qt.Key_Return)
         const signInDialog = window.settingsDialog.signInDialog
         tryVerify(() => signInDialog.opened)
-        compare(SignIn.calls, ["start"])
+        compare(AddAccount.calls, ["open"])
         SignIn.finished("a3")
         tryVerify(() => !signInDialog.visible)
         tryCompare(page.list, "currentIndex", 2)
         tryVerify(() => page.listControl.activeFocus)
         verify(page.listControl.visualFocus, "opened from the keyboard: the ring shows")
+    }
+
+    // The same for an account of another provider, added from Settings and from the folder pane; and a card that
+    // the core opens for an account that is here.
+    function test_another_providers_account_is_shown() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        window.mainScreen.signInRequested(true)
+        tryVerify(() => window.signInDialog.opened)
+        AddAccount.finished("a3")
+        tryVerify(() => !window.signInDialog.visible)
+        compare(Folders.calls, ["showAccount a3"])
+        AddAccount.put("new password")
+        AddAccount.opened()
+        tryVerify(() => window.signInDialog.opened)
+        compare(window.signInDialog.title, "Sign in again")
+        verify(!window.signInDialog.newAccount)
+        AddAccount.finished("a3")
+        tryVerify(() => !window.signInDialog.visible)
+        compare(Folders.calls, ["showAccount a3"], "it was there before")
+        window.mainScreen.serversRequested("a1")
+        tryVerify(() => window.signInDialog.opened)
+        compare(window.signInDialog.title, "Servers and password")
+        AddAccount.finished("a1")
+        tryVerify(() => !window.signInDialog.visible)
+        compare(window.cardTitle, "Sign in again")
+        window.openSettings()
+        tryVerify(() => window.settingsDialog.opened)
+        AddAccount.put("by hand")
+        AddAccount.opened()
+        tryVerify(() => window.settingsDialog.signInDialog.opened)
+        verify(!window.signInDialog.visible, "over the settings, not under them")
+        AddAccount.finished("a2")
+        tryCompare(window.settingsDialog.accountsPage.list, "currentIndex", 1)
+    }
+
+    // The server doesn't say which folder is for what: that is asked once the account is there.
+    function test_which_folder_is_which_over_the_main_screen() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        // The filters had the keyboard while the first mail was on its way.
+        const chips = findChild(window.mainScreen, "filterChips")
+        chips.forceActiveFocus(Qt.TabFocusReason)
+        FolderRoles.open("a1")
+        tryVerify(() => window.folderRolesDialog.opened)
+        verify(!window.mainScreenListens)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !window.folderRolesDialog.visible)
+        verify(window.mainScreenListens)
+        tryVerify(() => findChild(window.mainScreen, "messageList").activeFocus, 1000, "the list has it now")
     }
 
     // The search ended under Settings, with the results that had the keyboard: it goes to the list, right
@@ -811,6 +933,8 @@ TestCase {
                 Commands.fill()
                 Toasts.act()
             } else {
+                // Not from the address: there Ctrl+Z takes back what was typed.
+                findChild(window.signInCard, "kind-microsoft").forceActiveFocus(Qt.TabFocusReason)
                 keyClick(Qt.Key_Z, Qt.ControlModifier)
             }
             tryVerify(() => !toast.visible)
@@ -921,7 +1045,7 @@ TestCase {
     // Every section has its objects (DESIGN §3.9).
     function test_every_section_of_the_settings_opens() {
         // Once for each time that the window is asked to come to the front.
-        for (let time = 0; time <= Settings.sections.length; ++time)
+        for (let time = 0; Qt.platform.pluginName === "offscreen" && time <= Settings.sections.length; ++time)
             ignoreWarning("This plugin does not support raise()")
         Session.screen = "accounts"
         tryVerify(() => window.mainScreen)
@@ -949,7 +1073,8 @@ TestCase {
     }
 
     function test_the_help_for_mail_links() {
-        ignoreWarning("This plugin does not support raise()")
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
         Session.screen = "accounts"
         tryVerify(() => window.mainScreen)
         window.mainScreen.mailLinkHelpRequested()

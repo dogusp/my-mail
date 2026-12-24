@@ -20,6 +20,8 @@ pub mod qobject {
         #[qproperty(i32, folder_pane_width, READ, NOTIFY)]
         #[qproperty(i32, list_pane_width, READ, NOTIFY)]
         #[qproperty(bool, folder_pane_shown, READ, NOTIFY)]
+        #[qproperty(bool, reading_pane_shown, READ, NOTIFY)]
+        #[qproperty(bool, message_opened, READ, NOTIFY)]
         #[qproperty(bool, previews, READ, NOTIFY)]
         type MainView = super::MainViewRust;
 
@@ -35,6 +37,19 @@ pub mod qobject {
         #[qinvokable]
         fn set_folder_pane_shown(self: Pin<&mut MainView>, shown: bool);
 
+        /// Shows or hides the reading pane, in a window wide enough for it.
+        #[qinvokable]
+        fn set_reading_pane_shown(self: Pin<&mut MainView>, shown: bool);
+
+        /// The window has room for one pane only, or for more again; the keyboard is on the message, or is
+        /// not.
+        #[qinvokable]
+        fn set_one_pane(self: Pin<&mut MainView>, one_pane: bool, on_message: bool);
+
+        /// Back from the message that stands in the list's place.
+        #[qinvokable]
+        fn back_to_list(self: Pin<&mut MainView>);
+
         /// Shows or hides the first words of each message.
         #[qinvokable]
         fn set_previews(self: Pin<&mut MainView>, shown: bool);
@@ -49,25 +64,30 @@ pub mod qobject {
 }
 
 /// The Rust side of `MainView`.
+#[allow(clippy::struct_excessive_bools)] // one flag per property
 pub struct MainViewRust {
     folder_pane_width: i32,
     list_pane_width: i32,
     folder_pane_shown: bool,
+    reading_pane_shown: bool,
+    message_opened: bool,
     previews: bool,
 }
 
 impl Default for MainViewRust {
     fn default() -> Self {
-        Self::of(&hub::settings())
+        Self::of(&hub::settings(), hub::room().opened())
     }
 }
 
 impl MainViewRust {
-    fn of(settings: &Settings) -> Self {
+    fn of(settings: &Settings, message_opened: bool) -> Self {
         Self {
             folder_pane_width: shown_width(settings.folder_pane_width),
             list_pane_width: shown_width(settings.list_pane_width),
             folder_pane_shown: settings.folder_pane_shown,
+            reading_pane_shown: settings.reading_pane_shown,
+            message_opened,
             previews: settings.previews,
         }
     }
@@ -107,7 +127,7 @@ impl cxx_qt::Initialize for qobject::MainView {
 impl qobject::MainView {
     /// Shows the settings as they are now.
     pub(crate) fn refresh(mut self: Pin<&mut Self>) {
-        let next = MainViewRust::of(&hub::settings());
+        let next = MainViewRust::of(&hub::settings(), hub::room().opened());
         if self.folder_pane_width != next.folder_pane_width {
             self.as_mut().rust_mut().folder_pane_width = next.folder_pane_width;
             self.as_mut().folder_pane_width_changed();
@@ -119,6 +139,14 @@ impl qobject::MainView {
         if self.folder_pane_shown != next.folder_pane_shown {
             self.as_mut().rust_mut().folder_pane_shown = next.folder_pane_shown;
             self.as_mut().folder_pane_shown_changed();
+        }
+        if self.reading_pane_shown != next.reading_pane_shown {
+            self.as_mut().rust_mut().reading_pane_shown = next.reading_pane_shown;
+            self.as_mut().reading_pane_shown_changed();
+        }
+        if self.message_opened != next.message_opened {
+            self.as_mut().rust_mut().message_opened = next.message_opened;
+            self.as_mut().message_opened_changed();
         }
         if self.previews != next.previews {
             self.as_mut().rust_mut().previews = next.previews;
@@ -141,6 +169,20 @@ impl qobject::MainView {
 
     fn set_folder_pane_shown(self: Pin<&mut Self>, shown: bool) {
         self.change(SettingChange::FolderPaneShown(shown));
+    }
+
+    fn set_reading_pane_shown(self: Pin<&mut Self>, shown: bool) {
+        self.change(SettingChange::ReadingPaneShown(shown));
+    }
+
+    fn set_one_pane(self: Pin<&mut Self>, one_pane: bool, on_message: bool) {
+        hub::set_one_pane(one_pane, on_message);
+        self.refresh();
+    }
+
+    fn back_to_list(self: Pin<&mut Self>) {
+        hub::back_to_list();
+        self.refresh();
     }
 
     fn set_previews(self: Pin<&mut Self>, shown: bool) {

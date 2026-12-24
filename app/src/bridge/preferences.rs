@@ -38,7 +38,7 @@ pub mod qobject {
         #[qml_element]
         #[qml_singleton]
         #[qproperty(QStringList, accent_names, READ, CONSTANT)]
-        #[qproperty(QStringList, accent_colours, READ, CONSTANT)]
+        #[qproperty(QStringList, accent_colours, READ, NOTIFY)]
         #[qproperty(i32, theme, READ, NOTIFY)]
         #[qproperty(QString, theme_note, READ, NOTIFY)]
         #[qproperty(i32, accent, READ, NOTIFY)]
@@ -179,7 +179,7 @@ impl Default for PreferencesRust {
         let face = view.face(&hub::settings());
         Self {
             accent_names: choices::accent_names().to_qt(),
-            accent_colours: choices::accent_colours().to_qt(),
+            accent_colours: face.accent_colours.to_qt(),
             theme: face.theme.to_qt(),
             theme_note: face.theme_note.to_qt(),
             accent: face.accent.to_qt(),
@@ -271,6 +271,7 @@ impl qobject::Preferences {
             theme_note => theme_note_changed,
             accent => accent_changed,
             accent_note => accent_note_changed,
+            accent_colours => accent_colours_changed,
             density => density_changed,
             text_size => text_size_changed,
             text_size_text => text_size_text_changed,

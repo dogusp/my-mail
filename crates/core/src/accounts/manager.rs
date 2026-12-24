@@ -31,7 +31,7 @@
 //! the portal it is not, and the failure says so.
 
 pub(super) mod adding;
-mod beside;
+pub(super) mod beside;
 mod google;
 mod permission;
 
@@ -1487,7 +1487,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 self.install(account.id, signed_in).await;
                 self.publish();
                 if is_at_server {
-                    self.look_beside(account.id);
+                    self.look_beside(account.id).await;
                 }
                 Some(
                     self.visible(account.id)
@@ -1511,6 +1511,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             } => {
                 self.install(id, signed_in).await;
                 self.publish();
+                self.mailbox_changed(id).await;
                 Some(self.ending(id, |account| Ending::ServersChanged {
                     account,
                     is_other_mailbox,

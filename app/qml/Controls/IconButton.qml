@@ -17,6 +17,8 @@ T.Button {
     // that is set) keeps its own.
     property color idleColor: Theme.muted
     property color activeColor: Theme.text
+    // A circle that is there at rest too, `titleButton`: the × of a chip.
+    property bool round: false
     // The keyboard shortcut for this action, e.g. "Ctrl+B"; empty when it has none.
     property string shortcut
 
@@ -51,8 +53,10 @@ T.Button {
     background: Rectangle {
         implicitWidth: Theme.control
         implicitHeight: Theme.control
-        radius: Theme.radiusControl
+        radius: control.round ? height / 2 : Theme.radiusControl
         color: !control.enabled ? Theme.none
+             : control.round ? (control.down ? Theme.titleButtonPress
+                                : control.hovered ? Theme.titleButtonHover : Theme.titleButton)
              : control.down ? Theme.press : control.hovered ? Theme.hover : Theme.none
         border.width: 0
 
@@ -62,7 +66,7 @@ T.Button {
 
         FocusRing {
             shown: control.visualFocus
-            targetRadius: Theme.radiusControl
+            targetRadius: parent.radius
         }
     }
 

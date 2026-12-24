@@ -10,7 +10,7 @@ ListModel {
     property list<string> available: []
     property var calls: []
     // The commands whose effect is in the window.
-    readonly property var windowCommands: ["toggle-folders", "next-pane", "previous-pane", "open-settings",
+    readonly property var windowCommands: ["toggle-folders", "main-menu", "automatic-replies", "about", "next-pane", "previous-pane", "open-settings",
                                            "show-mail", "show-calendar", "search"]
 
     signal requested(string commandId)
@@ -31,7 +31,7 @@ ListModel {
 
     function fill() {
         clear()
-        const all = [["toggle-folders", "Ctrl+B"], ["next-pane", "F6"], ["previous-pane", "Shift+F6"],
+        const all = [["toggle-folders", "Ctrl+B"], ["toggle-reading-pane", "Ctrl+Shift+B"], ["main-menu", "F10"], ["next-pane", "F6"], ["previous-pane", "Shift+F6"],
                      ["sync-now", "F9"], ["sync-now", "F5"], ["next-tab", "Ctrl+Tab"],
                      ["previous-tab", "Ctrl+Shift+Tab"], ["go-to-inbox", "Ctrl+Shift+I"],
                      ["next-message", "Ctrl+."], ["previous-message", "Ctrl+Shift+."],

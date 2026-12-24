@@ -22,12 +22,27 @@ FocusScope {
 
     // Gives the list the keyboard focus, or what stands in its place.
     function focusList(reason: int) {
-        if (listControl.visible)
-            listControl.forceActiveFocus(reason)
-        else if (page.button.visible)
-            page.button.forceActiveFocus(reason)
-        else
-            pane.forceActiveFocus(reason)
+        const target = listControl.visible ? listControl : page.button.visible ? page.button : restingPlace
+        byKeyboard = [Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason].includes(reason)
+        target.forceActiveFocus(reason)
+    }
+
+    // What had the keyboard is not shown any more (the agenda has loaded, or its last meeting is gone): it goes on
+    // to what is there now, with the ring if it had that. Qt leaves it on what is hidden.
+    readonly property Item focusItem: Window.activeFocusItem
+    readonly property bool focusHidden: visible && activeFocus && (focusItem === pane || !(focusItem?.visible ?? true))
+    property bool byKeyboard: false
+
+    onFocusItemChanged: {
+        if (focusItem === listControl || focusItem === restingPlace || focusItem === page.button)
+            byKeyboard = (focusItem as T.Control).visualFocus
+    }
+    onFocusHiddenChanged: if (focusHidden) Qt.callLater(pane.passKeysOn)
+
+    function passKeysOn() {
+        // Meanwhile it may have gone elsewhere, or the pane is being put away: its functions are gone then.
+        if (pane.focusHidden)
+            pane.focusList(pane.byKeyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
     }
 
     // The core tells the time only while somebody sees it.
@@ -90,6 +105,16 @@ FocusScope {
         note: pane.agenda.pageNote
         action: pane.agenda.pageAction
         onActed: pane.agenda.tryAgain()
+    }
+
+    RestingPlace {
+        id: restingPlace
+
+        objectName: "agendaWords"
+        anchors.fill: page
+        visible: page.visible && !page.button.visible
+        focusPolicy: Qt.TabFocus
+        words: [page.title, page.note].filter(part => part.length > 0).join(". ")
     }
 
     // The longest time of this clock, so that every row has the same column.
@@ -188,6 +213,7 @@ FocusScope {
                 onPressed: {
                     listControl.forceActiveFocus(Qt.MouseFocusReason)
                     listControl.focusReason = Qt.MouseFocusReason
+                    pane.byKeyboard = false
                     pane.act(index)
                 }
                 onJoinRequested: pane.agenda.join(index)
@@ -220,6 +246,7 @@ FocusScope {
                 return
             event.accepted = true
             listControl.focusReason = Qt.TabFocusReason
+            pane.byKeyboard = true
         }
 
         Accessible.role: Accessible.List

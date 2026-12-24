@@ -231,7 +231,7 @@ fn long_subjects_are_cut_at_a_word() {
 #[test]
 fn marks_are_in_order_and_apart() {
     assert_eq!(in_order(&[(6, 2), (0, 3), (2, 2), (8, 1)]), [0..4, 6..9]);
-    assert_eq!(in_order(&[]), []);
+    assert_eq!(in_order(&[]), Vec::<std::ops::Range<usize>>::new());
 }
 
 #[test]

@@ -3,7 +3,7 @@ import QtQuick.Effects
 import MyMail
 
 // The ground of everything that floats above the window (DESIGN §2.9): a 1 px `borderStrong`
-// outline and a shadow. Menus, popups, tooltips and toasts are `raised` with `shadowPopup`;
+// outline and a shadow. Menus, popups, tooltips and toasts are `raised` with `radiusFloating` and `shadowPopup`;
 // dialogs are `pane` with `radiusLarge` and `shadowDialog`.
 Item {
     id: surface
@@ -46,7 +46,7 @@ Item {
         id: shape
 
         anchors.fill: parent
-        radius: surface.dialog ? Theme.radiusLarge : Theme.radiusCard
+        radius: surface.dialog ? Theme.radiusLarge : Theme.radiusFloating
         color: surface.dialog ? Theme.pane : Theme.raised
         border.width: Theme.borderWidth
         border.color: Theme.borderStrong

@@ -7,7 +7,8 @@ import MyMail
 // is still on its way goes as well.
 //
 // Beside them small views end while my-mail still looks whether they are drawn. Qt's render thread jumps
-// to an address that is gone when such a look ends with its view (QTBUG-152921).
+// to an address that is gone when such a look ends with its view (QTBUG-152921), or it deletes the look
+// while the main thread sends its signal, and the main thread crashes.
 //
 // "BEAT" says that the interface still runs. "DONE" comes when `enough` pages were shown, "FAILED" when no
 // more come.

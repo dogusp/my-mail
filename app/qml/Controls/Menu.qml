@@ -11,6 +11,8 @@ T.Menu {
 
     // What it is a menu of, for screen readers.
     required property string name
+    // The key that opened it closes it again, besides Esc (`F10` of the main menu).
+    property int closeKey: 0
 
     implicitWidth: Math.max(Theme.menuWidth, implicitBackgroundWidth + leftInset + rightInset,
                             implicitContentWidth + leftPadding + rightPadding)
@@ -136,6 +138,8 @@ T.Menu {
             goTo(currentIndex, 1)
         else if (key === Qt.Key_Backtab)
             goTo(currentIndex < 0 ? count : currentIndex, -1)
+        else if (closeKey !== 0 && key === closeKey && plain)
+            close()
         else
             return false
         return true

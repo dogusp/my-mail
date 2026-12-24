@@ -58,7 +58,7 @@ pub use event::{Attachment, Class, Event, Occurrence, Repeats, ShowAs, Status};
 pub use free_busy::{Busy, FreeBusy, free_busy, free_busy_request};
 pub use itip::{
     Claim, Delegate, Differences, FromAttendee, Ignored, InMail, Known, Message, Method, Parties,
-    SentBy, Update, Verdict,
+    SentBy, Unlike, Update, Verdict,
 };
 pub use links::MeetingLink;
 pub use my_mail_model::{MeetingService, iana_zone, meeting_service, windows_zone};

@@ -81,7 +81,8 @@ impl Stage {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the application starts");
-        let mut log = Log::follow(child.stderr.take().unwrap(), folder.join("app.log"));
+        let mut log =
+            Log::follow(child.stderr.take().unwrap(), folder.join("app.log")).of(child.id());
         log.patience = PATIENCE;
         let hands = Hands::on(child.id());
         let mut stage = Self {

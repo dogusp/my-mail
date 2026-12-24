@@ -583,6 +583,60 @@ async fn a_signature_that_is_chosen_while_it_is_put_in_the_outbox_goes_along() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_a_signature_that_fails_says_which_one_it_was() {
+    let mut bench = Bench::new().await;
+    let add = |name: &str| WritingCommand::AddSignature {
+        name: name.to_owned(),
+    };
+    bench.send(add("Work"));
+    let signature = bench
+        .find(|event| match event {
+            WritingEvent::Signatures(all) => all.all.first().map(|one| one.id),
+            _ => None,
+        })
+        .await;
+    bench.rename("signatures", "name", "gone");
+    let rename = WritingCommand::RenameSignature {
+        signature,
+        name: "Desk".to_owned(),
+    };
+    let change = |html: String| WritingCommand::ChangeSignature { signature, html };
+    for (command, wanted) in [
+        (add("Home"), SignatureChange::Added("Home".to_owned())),
+        (rename, SignatureChange::Renamed(signature)),
+        (
+            change("<p>x</p>".to_owned()),
+            SignatureChange::Changed(signature),
+        ),
+    ] {
+        bench.send(command);
+        let failed = bench
+            .find(|event| match event {
+                WritingEvent::SignaturesFailed { change, .. } => Some(change.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(failed, wanted);
+    }
+    // The same can be asked for again.
+    bench.rename("signatures", "gone", "name");
+    bench.send(add("Home"));
+    let names = bench
+        .find(|event| match event {
+            WritingEvent::Signatures(all) if all.all.len() == 2 => Some(
+                all.all
+                    .iter()
+                    .map(|one| one.name.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .await;
+    assert_eq!(names, ["Work", "Home"]);
+    bench.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quote_that_is_taken_out_while_it_is_put_in_the_outbox_does_not_go() {
     let mut bench = Bench::new().await;
     let message = bench.received("got", "<p>Old words</p>", &[], |_| {}).await;

@@ -4,7 +4,9 @@ use my_mail_core::{
 };
 use my_mail_model::{Folder, Preview, RemoteMessage};
 
-use super::super::mail_data::tests::{account, folder, folder_id, tree};
+use super::super::mail_data::tests::{
+    account, activity as activity_of, folder, folder_id, sync as sync_of, tree,
+};
 use super::super::message_text::tests::{message, who};
 use super::super::when::tests::{NOW, american, calendar};
 use super::*;
@@ -1174,6 +1176,7 @@ fn a_chosen_message_is_read_and_a_person_is_not() {
     let read = Selection {
         target: Some(ReadingTarget::Message(ids[0])),
         ahead: ids[1..=MAX_AHEAD].to_vec(),
+        fetching: None,
     };
     assert_eq!(run.effects(), [Effect::Read(read)]);
     // The answer about one that is not chosen any more says nothing.
@@ -1243,17 +1246,20 @@ fn a_message_of_the_server_is_fetched_and_keeps_its_place() {
     run.with(|view, _| view.select(2));
     let search = run.id();
     let result = run.on_server(2).key();
-    assert_eq!(
-        run.effects(),
-        [
-            // What was read before is not taken for this one.
-            Effect::Read(Selection::default()),
-            Effect::Send(SearchCommand::Open {
-                search,
-                result: result.clone()
-            })
-        ]
-    );
+    let effects = run.effects();
+    let open = SearchCommand::Open {
+        search,
+        result: result.clone(),
+    };
+    let [Effect::Read(selection), Effect::Send(asked)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*asked, open);
+    // What was read before is not taken for this one: its own header is shown, and that its text comes.
+    let fetching = selection.fetching.as_ref().unwrap();
+    assert_eq!(selection.target, None);
+    assert_eq!(fetching.message.message.subject, run.summary(2).subject);
+    assert_eq!(fetching.body, BodyState::Loading);
     let message = run.summary(2).id;
     run.search(SearchEvent::Opened {
         search,
@@ -1276,48 +1282,268 @@ fn a_message_of_the_server_is_fetched_and_keeps_its_place() {
     assert_eq!(run.view.current(), Some(1));
 }
 
+/// A search that found one message, on the server only, which is chosen.
+fn one_on_the_server(run: &mut Run) -> ResultKey {
+    run.type_text("budget");
+    let mut results = run.results(0);
+    results.on_server = 1;
+    run.search(SearchEvent::Results(results));
+    run.rows(0, 0..1, 0);
+    run.effects();
+    run.with(|view, _| view.open(0));
+    run.on_server(0).key()
+}
+
+fn not_opened(run: &mut Run, result: &ResultKey, reason: ProblemReason) {
+    let failed = SearchEvent::OpenFailed {
+        search: run.id(),
+        result: result.clone(),
+        problem: problem(reason),
+    };
+    run.search(failed);
+}
+
+/// What stands in place of the text of the message that is fetched, if one is.
+fn fetching(run: &mut Run) -> Option<BodyState> {
+    let selection = asked_to_read(run)?;
+    assert_eq!(selection.target, None);
+    let fetching = selection.fetching?;
+    assert_eq!(fetching.message.message.subject, run.summary(0).subject);
+    Some(fetching.body)
+}
+
+const REASONS: [(ProblemReason, &str); 5] = [
+    (
+        ProblemReason::Offline,
+        "You're offline, and this message is only on the server.",
+    ),
+    (
+        ProblemReason::NotFound,
+        "This message isn't there any more.",
+    ),
+    (
+        ProblemReason::SignInAgain,
+        "Work needs you to sign in again.",
+    ),
+    (
+        ProblemReason::NoAnswer,
+        "Couldn't get this message: Microsoft didn't answer.",
+    ),
+    (ProblemReason::Storage, "Couldn't open this message."),
+];
+
 #[test]
 fn what_cannot_be_opened_says_why() {
-    let mut run = Run::new();
-    for (reason, words) in [
-        (
-            ProblemReason::Offline,
-            "You're offline, and this message is only on the server.",
-        ),
-        (
-            ProblemReason::NotFound,
-            "This message isn't there any more.",
-        ),
-        (
-            ProblemReason::SignInAgain,
-            "Work needs you to sign in again.",
-        ),
-        (
-            ProblemReason::NoAnswer,
-            "Couldn't get this message: Microsoft didn't answer.",
-        ),
-        (ProblemReason::Storage, "Couldn't open this message."),
-    ] {
-        run.with(|view, _| view.close());
-        run.type_text("budget");
-        let mut results = run.results(0);
-        results.on_server = 1;
-        run.search(SearchEvent::Results(results));
-        run.rows(0, 0..1, 0);
-        run.with(|view, _| view.select(0));
+    let chosen = Room::new(false);
+    for (reason, words) in REASONS {
+        let mut run = Run::new();
+        // It is only chosen: no message is read anywhere that could say it.
+        run.view.set_room(chosen.clone());
+        let result = one_on_the_server(&mut run);
         run.effects();
-        let failed = SearchEvent::OpenFailed {
-            search: run.id(),
-            result: run.on_server(0).key(),
-            problem: problem(reason),
-        };
-        run.search(failed);
+        not_opened(&mut run, &result, reason);
         let effects = run.effects();
-        let [Effect::Tell(notice)] = effects.as_slice() else {
+        let [Effect::Read(_), Effect::Tell(notice)] = effects.as_slice() else {
             panic!("{effects:?}");
         };
         assert_eq!((notice.text.as_str(), notice.error), (words, true));
     }
+}
+
+#[test]
+fn a_message_that_cannot_be_fetched_says_why_in_its_place() {
+    let mut opened = Room::new(false);
+    opened.set_results(true);
+    opened.open();
+    for room in [Room::new(true), opened] {
+        for (reason, _) in REASONS {
+            let mut run = Run::new();
+            run.view.set_room(room.clone());
+            let result = one_on_the_server(&mut run);
+            assert_eq!(fetching(&mut run), Some(BodyState::Loading));
+            not_opened(&mut run, &result, reason);
+            let effects = run.effects();
+            let [Effect::Read(selection)] = effects.as_slice() else {
+                panic!("nothing but the page says it: {effects:?}");
+            };
+            let body = &selection.fetching.as_ref().unwrap().body;
+            assert_eq!(
+                *body,
+                match reason {
+                    ProblemReason::Offline => BodyState::Offline,
+                    ProblemReason::NotFound => BodyState::Gone,
+                    _ => BodyState::Error(problem(reason)),
+                }
+            );
+
+            // "Try again", or the row once more: it loads again, and is asked for once.
+            for again in [SearchView::fetch_again, |view: &mut SearchView| {
+                view.open(0);
+            }] {
+                run.with(|view, _| again(view));
+                let effects = run.effects();
+                let search = run.id();
+                let open = SearchCommand::Open {
+                    search,
+                    result: result.clone(),
+                };
+                assert_eq!(sent(&effects), [&open]);
+                run.with(|view, _| again(view));
+                assert_eq!(run.effects(), [] as [Effect; 0], "it is on its way");
+                not_opened(&mut run, &result, reason);
+                run.effects();
+            }
+
+            // It is there now.
+            run.with(|view, _| view.fetch_again());
+            run.effects();
+            let message = run.summary(0).id;
+            run.search(SearchEvent::Opened {
+                search: run.id(),
+                result: result.clone(),
+                message,
+            });
+            let read = asked_to_read(&mut run).unwrap();
+            assert_eq!(
+                (read.target, read.fetching),
+                (Some(ReadingTarget::Message(message)), None)
+            );
+            run.with(|view, _| view.fetch_again());
+            assert_eq!(run.effects(), [] as [Effect; 0]);
+        }
+    }
+}
+
+#[test]
+fn a_message_that_waits_for_a_connection_is_fetched_when_there_is_one() {
+    let mut run = Run::new();
+    let result = one_on_the_server(&mut run);
+    not_opened(&mut run, &result, ProblemReason::Offline);
+    run.effects();
+    let sync = |run: &mut Run, account: AccountSummary, activity: Activity| {
+        let status = activity_of(activity);
+        run.tell(&sync_of(&account, status));
+        sent(&run.effects()).len()
+    };
+    let (work, home) = (run.work.clone(), run.home.clone());
+    assert_eq!(
+        sync(&mut run, work.clone(), Activity::Offline { retry_at: None }),
+        0
+    );
+    assert_eq!(
+        sync(&mut run, home, Activity::UpToDate),
+        0,
+        "another account"
+    );
+    assert_eq!(sync(&mut run, work.clone(), Activity::UpToDate), 1);
+    assert_eq!(
+        sync(&mut run, work.clone(), Activity::UpToDate),
+        0,
+        "it is on its way"
+    );
+    // Another reason doesn't go away with that.
+    not_opened(&mut run, &result, ProblemReason::NoAnswer);
+    run.effects();
+    assert_eq!(sync(&mut run, work.clone(), Activity::UpToDate), 0);
+}
+
+#[test]
+fn what_could_not_be_fetched_leaves_with_its_results() {
+    let mut opened = Room::new(false);
+    opened.set_results(true);
+    opened.open();
+    for room in [Room::new(true), opened] {
+        let mut run = Run::new();
+        run.view.set_room(room);
+        let result = one_on_the_server(&mut run);
+        not_opened(&mut run, &result, ProblemReason::Offline);
+        run.effects();
+        run.finds("offer", 2);
+        run.type_text("offers");
+        let results = run.results(2);
+        run.search(SearchEvent::Results(results));
+        run.rows(0, 0..2, u32::MAX);
+        assert!(run.view.fetching.is_none());
+        run.with(|view, _| view.fetch_again());
+        assert!(
+            sent(&run.effects())
+                .iter()
+                .all(|command| !matches!(command, SearchCommand::Open { .. }))
+        );
+    }
+}
+
+/// Without the reading pane, or beside it: a message is opened while the results of the next search are still on
+/// their way.
+fn opened_too_early(room: &Room, row: usize) -> Run {
+    let mut run = Run::new();
+    run.view.set_room(room.clone());
+    run.finds("budge", 5);
+    run.type_text("budget");
+    run.with(|view, _| view.open(row));
+    let mut opened = room.clone();
+    opened.open();
+    run.view.set_room(opened);
+    let (search, id) = (run.id(), u32::try_from(row).unwrap());
+    let (result, message) = (run.found(id).key(), run.summary(id).id);
+    run.search(SearchEvent::Opened {
+        search,
+        result,
+        message,
+    });
+    run.effects();
+    run
+}
+
+#[test]
+fn late_results_leave_what_was_opened_meanwhile_open() {
+    let mut hidden = Room::new(false);
+    hidden.set_results(true);
+    for (row, at) in [(0, Some(0)), (3, Some(3)), (4, None)] {
+        // Four of the five are found again.
+        let mut run = opened_too_early(&hidden, row);
+        let results = run.results(4);
+        run.search(SearchEvent::Results(results));
+        run.rows(0, 0..4, u32::MAX);
+        assert_eq!(asked_to_read(&mut run), None, "it isn't closed");
+        assert_eq!(run.view.current(), at, "row {row}");
+    }
+
+    // The first row stood for the first result, whichever that is now.
+    let mut run = opened_too_early(&hidden, 0);
+    let mut results = run.results(2);
+    results.people = vec![person("Mara Lindqvist", "mara@example.com")];
+    run.search(SearchEvent::Results(results));
+    let rows = vec![run.found(7), run.found(8)];
+    let search = run.id();
+    run.search(SearchEvent::Rows {
+        search,
+        revision: 0,
+        first: 0,
+        rows,
+    });
+    assert_eq!(run.view.current(), Some(1), "a message, not somebody");
+    let (search, result) = (run.id(), run.found(7).key());
+    let effects = run.effects();
+    assert_eq!(sent(&effects), [&SearchCommand::Open { search, result }]);
+    assert!(!effects.contains(&Effect::Read(Selection::default())));
+
+    // There is none, or the search failed: there is nothing to go to.
+    let mut run = opened_too_early(&hidden, 0);
+    let results = run.results(0);
+    run.search(SearchEvent::Results(results));
+    assert_eq!(asked_to_read(&mut run), Some(Selection::default()));
+    let mut run = opened_too_early(&hidden, 2);
+    let search = run.id();
+    run.search(SearchEvent::Failed {
+        search,
+        problem: problem(ProblemReason::Storage),
+    });
+    assert_eq!(asked_to_read(&mut run), None);
+    // Back to the list, and then another search: that has the place again.
+    run.view.set_room(hidden.clone());
+    run.finds("offer", 2);
+    assert_eq!(run.view.current(), None);
 }
 
 #[test]
@@ -1687,4 +1913,59 @@ fn the_way_back_is_named() {
     }
     run.view.set_over_agenda(true);
     assert_eq!(way(&run), "Esc goes back to Agenda");
+}
+
+/// Two results of `text`, of which the first is read.
+fn reading_the_first(run: &mut Run, room: &Room) {
+    run.view.set_room(room.clone());
+    run.finds("budget", 2);
+    run.with(|view, _| view.select(0));
+    let (search, result) = (run.id(), run.found(0).key());
+    let message = run.summary(0).id;
+    run.search(SearchEvent::Opened {
+        search,
+        result,
+        message,
+    });
+    run.effects();
+}
+
+/// What the view asks to be read, `None` when what is read stays.
+fn asked_to_read(run: &mut Run) -> Option<Selection> {
+    run.effects().into_iter().find_map(|effect| match effect {
+        Effect::Read(selection) => Some(selection),
+        _ => None,
+    })
+}
+
+#[test]
+fn other_results_take_the_place_of_the_one_that_covers_them() {
+    let mut over = Room::new(false);
+    over.set_results(true);
+    over.open();
+    let mut chosen = Room::new(false);
+    chosen.set_results(true);
+    for (room, stays) in [(Room::new(true), true), (over, false), (chosen, false)] {
+        let expected = (!stays).then(Selection::default);
+        let mut run = Run::new();
+        reading_the_first(&mut run, &room);
+        run.type_text("offer");
+        assert_eq!(asked_to_read(&mut run), None, "nothing is known yet");
+        let results = run.results(2);
+        run.search(SearchEvent::Results(results));
+        run.rows(0, 0..2, u32::MAX);
+        assert_eq!(asked_to_read(&mut run), expected, "{room:?}");
+
+        // A search that fails leaves no results, and says so in their place.
+        let mut run = Run::new();
+        reading_the_first(&mut run, &room);
+        run.type_text("offer");
+        run.effects();
+        let search = run.id();
+        run.search(SearchEvent::Failed {
+            search,
+            problem: problem(ProblemReason::Storage),
+        });
+        assert_eq!(asked_to_read(&mut run), expected, "{room:?}");
+    }
 }

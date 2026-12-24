@@ -32,6 +32,10 @@ pub mod qobject {
         /// Qt's list of integers.
         type QList_i32 = cxx_qt_lib::QList<i32>;
 
+        include!("cxx-qt-lib/core/qlist/qlist_QColor.h");
+        /// Qt's list of colours.
+        type QList_QColor = cxx_qt_lib::QList<cxx_qt_lib::QColor>;
+
         include!(<QtQuick/QQuickTextDocument>);
         /// The document behind a QML `TextEdit`.
         type QQuickTextDocument;
@@ -51,6 +55,8 @@ pub mod qobject {
             document: *mut QQuickTextDocument,
             link_colour: &QColor,
             mark_colour: &QColor,
+            inks: &QList_QColor,
+            shown: &QList_QColor,
         );
 
         /// See `app/shims/editor.h`.
@@ -358,7 +364,8 @@ pub mod qobject {
         #[qinvokable]
         fn can_paste(self: &Editor, plain: bool) -> bool;
 
-        /// How the text looks, which is no part of it: the colour of its links and of the line under marked words.
+        /// How the text looks, which is no part of it: the colour of its links, of the line under marked words, and
+        /// the shade each colour of text (`inks`) is `shown` in, which the text itself does not carry.
         ///
         /// # Safety
         ///
@@ -369,6 +376,8 @@ pub mod qobject {
             document: *mut QQuickTextDocument,
             link_colour: &QColor,
             mark_colour: &QColor,
+            inks: &QList_QColor,
+            shown: &QList_QColor,
         );
 
         /// Marks the first place where `words` stand as whole words, and nothing else; empty for none.
@@ -745,9 +754,11 @@ impl qobject::Editor {
         document: *mut qobject::QQuickTextDocument,
         link_colour: &QColor,
         mark_colour: &QColor,
+        inks: &qobject::QList_QColor,
+        shown: &qobject::QList_QColor,
     ) {
         // SAFETY: as above.
-        unsafe { qobject::set_editor_look(document, link_colour, mark_colour) }
+        unsafe { qobject::set_editor_look(document, link_colour, mark_colour, inks, shown) }
     }
 
     unsafe fn mark(&self, document: *mut qobject::QQuickTextDocument, words: &QString) {

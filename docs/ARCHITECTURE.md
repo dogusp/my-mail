@@ -862,6 +862,10 @@ server did it or not.
   only Discard goes on without. When the account is removed meanwhile, the mail is not sent from another one by itself: Send has to be pressed again.
   **Every Send is answered**, by `Closed`, `Blocked` or `Asked`: also when it stops for something that is found out only after it, as that another device sent the draft
   (`SendBlocker::SentElsewhere`) or that the account is gone (`Hub::stop_send`).
+  **That another device sent it is told in one way only** (`Hub::tell_of_another`), wherever it is found out: while the draft is saved, when its other version is deleted,
+  with a copy that was left in another account or saved with Microsoft alone. What is said there also stops a Send that waits, takes a mail that still waits in the outbox out of the
+  queue ("Already sent from another device"), and answers a press on Send within a second of it with `Blocked`, for nobody could have read it by then. A notice that goes past this
+  fails every test (`Hub::emit`). A copy saved with Microsoft alone names the draft that took its place (`left_for`), which waits until it is known what became of the copy.
 - *Quitting while a file is copied* waits for it as long as for a message (2.5 s). One that is not whole by then stays in its draft as a file to attach
   again. Was Send pressed, the mail waits in the outbox under "Needs you" and names the file; without Send it is a draft. The same when it turns out only while quitting that another device sent it: "Already sent from another device". A text too long to be sent (over 8 MiB, up to 24) is written down all the same.
 - *Pictures of the text* that the user deleted stay with the draft (undoing brings them back) and are taken out when it is
@@ -936,7 +940,7 @@ server did it or not.
   is prepared once.
 - **Settings** (2026-12-22, `crates/core/src/settings`) are one JSON file a person can read,
   `$XDG_CONFIG_HOME/my-mail/settings.json`: `folder_pane_width` and `list_pane_width` (left out: the
-  design's), `folder_pane_shown`, `density` (`comfortable`, `compact`), `previews`, `conversations`.
+  design's), `folder_pane_shown`, `reading_pane_shown`, `density` (`comfortable`, `compact`), `previews`, `conversations`.
   It is read before the first frame, forgivingly: a value that is missing or makes no sense is the
   default, and an unknown one is kept when the file is written, so an older my-mail does not lose a
   newer one's. A change is written half a second later (dragging a pane writes once) and at the
@@ -1767,7 +1771,7 @@ for every later one.
 | `startWith(clientId, tenant)` | invokable | Sign in with the organisation's own registration. Both values are checked again in Rust; unchecked values start nothing. |
 | `clientIdProblem(text) → QString` | invokable | "" when `text` (trimmed) is a GUID, else "This doesn't look like an ID: it has the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (the core's `check_registration`). |
 | `tenantProblem(text) → QString` | invokable | "" for a GUID or a domain name, else the same sentence. |
-| `cancel()` | invokable | Back and Cancel: `CancelSignIn` (stops the loopback listener, drops a sign-in held for a locked keyring, disarms the offline retry); the core answers `first-start`. Closing the sign-in dialog calls it; the core ignores it when nothing waits. |
+| `cancel()` | invokable | Back and Cancel: `CancelSignIn` (stops the loopback listener, drops a sign-in held for a locked keyring, disarms the offline retry); the core answers `first-start`. Closing the sign-in dialog calls it; the core ignores it when nothing waits. After `signed-in` the first card is there before the call returns, which the dialog uses before it opens for the next account. |
 | `openAgain()` | invokable | `OpenSignInPage`: opens `authorizeUrl` in the browser again (through the portal); states 1, 2. |
 | `tryAgain()` | invokable | Starts again the way the last sign-in was started (`StartSignIn` with ours or the organisation's registration, or `SignInAgain` for its account), wherever it was started; ours when none was. States 4, 6, 7, 8, 10, 11, 13, 14 and the consent card. |
 | `goToAccount()` | invokable | State 5: `finished` with the account that is already here. |
@@ -1832,11 +1836,41 @@ the core's log, not in the toast.
 The reading pane says its questions, failures and an answer's Undo here too (`hub::tell`, §9.8); its action sends the command that came with it
 or copies a text, and without the action nothing happens.
 
-Settings → Accounts starts sign-ins on `SignIn`, not here: Add an account calls `SignIn.start()`
-and a row's Sign in again `SignIn.signInAgain(accountId)`, and only then opens the sign-in dialog,
-so the dialog opens on state 1. It never shows the first-start card (its title, privacy note and
-"Gmail, IMAP…" footer belong to the window's first start, DESIGN §3.3); an organisation's own
-registration is reached from the consent card, as on first start.
+Settings → Accounts opens the card for an account over itself: "Add an account" calls `AddAccount.open()` and shows
+the address, a row's "Sign in again" or "Enter password" calls `SignIn.signInAgain(accountId)` first, so the dialog
+opens on what was started. The dialog never shows first start's welcome.
+
+**`AddAccount`** (QObject; 2026-12-24, DESIGN §3.32 to §3.35). One card at a time: the address, every provider but
+Microsoft, a new password, changed servers. `adding_view.rs` decides which card comes, `adding_card.rs` holds the words;
+`AddingCard` draws the parts. `AccountCard` shows `SignIn`'s card instead while `SignIn.state` is not `first-start`.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state` | `QString` | The card: `address`, `looking`, `how-gmail`, `password`, `own-client`, `paste-client`, `client-ready`, `browser`, `browser-failed`, `confirm`, `not-found`, `inside-network`, `by-hand`, `checking`, `trust-program`, `already-here`, `new-password`, `added`, … It changes last, after the parts. |
+| `sign`, `title`, `text`, `note`, `busyText`, `copyText`, `details` | `QString` | The parts; an empty one is not drawn. `sign`: `warning`, `lock`, `negative`, `info`, `offline`, `ok`. Paragraphs of `text` are lines. |
+| `words` | list | `text` once more, word by word, where names in it stand out: `{text, strong, after}`, `after` being what follows without a space. Else empty. |
+| `account` | `var` | `{name, line, initials}` of the account that is here already. |
+| `steps` | list | `{text, more, opens, words: [{text, strong}]}`; `openStep(index)` opens its page. |
+| `lines` | list | `{label, before, strong, state, word}`: a server, a thing checked, a line of a table. |
+| `choices`, `choice` | list, `int` | `{title, text}`; `choose(index)`. In `not-found` each has the button of the same number. |
+| `buttons`, `links`, `hasPrimary` | lists, `bool` | `{action, text}`; the first button is the primary one where `hasPrimary`. |
+| `fieldLabel`, `fieldHint`, `fieldProblem` | `QString` | The password field, there when it has a label. |
+| `form` | `var` | `{incoming, outgoing, same, passwordHint}`, each server with its values and a problem for each field. Never a password. |
+| `wrongField` | `QString` | What gets the focus: `address`, `password`, `client-id`, `client-secret`, `incoming.host`, … It is emptied while the core looks, so the same mistake twice is told twice. |
+| `address`, `addressLabel`, `addressProblem`, `kinds`, `canGoBack` | | The first card, and whether there is one before this. |
+| `open()`, `start(address)`, `chooseKind(kind, address)`, `press(action, password)`, `useServers(incoming, outgoing, same)`, `useClient(id, secret)`, `useFile(url)`, `back()`, `cancel()`, `copy()`, `copyDetails()` | invokables | A password goes through once, into `TypedPassword`, and is kept nowhere in the interface but in its field. |
+| `changeServersOf(accountId)` | invokable | "Server settings" over the list; `opened` follows. |
+| `signInWord(accountId)` | invokable | "Enter password" or "Sign in again". |
+| `finished(accountId)` | signal | It is over; empty: without an account. |
+| `opened()` | signal | The core shows a card for an account that is here: the window opens the dialog, over Settings if that is open. |
+| `announcement(text)` | signal | Words for screen readers. |
+
+**`AccountPage`** (QObject): a mail account's own page. `shown`, `title`, `line`, `works` (`{text, works}`), `rows`
+(`{action, title, line}`; without an action the row only tells), `problem`, `details`; `open(accountId)`,
+`press(action)`, `close()`. It closes itself when the account goes.
+
+**`FolderRoles`** (QObject): "Which folder is which?". `shown`, `busy`, `canConfirm`, `problem`, `rows` (`{label,
+choices, choice, problem}`); `open(accountId)`, `choose(row, choice)`, `confirm()`, `close()`, which answers nothing.
 
 The view keeps the time (it pauses on hover, focus and an inactive window, and restarts from the
 full `toastDuration`/`toastInfoDuration` × `textScale`) and reports `expire()`; the core decides
@@ -2037,7 +2071,7 @@ first row of its section, so each window is read with one row before it.
 | `reversed` | `bool` property | Not the sort's first direction (oldest first, Z to A). |
 | `orderText`, `reversedText` | `QString` properties | The two directions in words: "Newest first" and "Oldest first", "Soonest first" and "Latest first" (Flagged, Snoozed), "A to Z" and "Z to A". |
 | `conversations`, `canGroup` | `bool` properties | The setting, and whether this list can be grouped (`ListView::groups_conversations`; never in a Snoozed folder, where each message comes back by itself). |
-| `signInText`, `signInAccount` | `QString` properties | The bar over the list, empty for none, and the account it signs in. |
+| `signInText`, `signInAccount`, `serversAccount` | `QString` properties | The bar over the list, empty for none; the account its button signs in, or the one whose servers it opens (a server that leads into this network, DESIGN §3.34). With neither there is no button. |
 | `showRows(first, last)` | invokable | The rows on screen. |
 | `selectRow(row)` | invokable | Selects it. |
 | `clickRow(row)` | invokable | Selects it, and opens a draft that only this computer has in the writing window. |
@@ -2081,7 +2115,7 @@ read completely; until then its list is whole.
 | `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. While the agenda is shown: "Today · 5 meetings, next in 12 min". |
 | `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. |
 | `outboxText` | `QString` property | "2 messages waiting to send · 2 need you", empty for none: a link to the outbox (§9.7). |
-| `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown, else "Press ? for keyboard shortcuts". |
+| `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown, else empty. |
 | `signInAccount` | `QString` property | The account the "Sign in" link signs in; empty for no link. |
 | `announcement(text)` | signal | A state worth saying aloud, at most once in 10 s for the same one. |
 
@@ -2100,7 +2134,7 @@ disabled.
 | `available` | `QStringList` property | The commands that exist. |
 | `keysOf(commandId)` | invokable, `QString` | Its first key, for tooltips and screen readers; empty for none. |
 | `run(commandId)` | invokable | Does it, from a key, a button or later the palette. |
-| `requested(commandId)` | signal | The effect is the window's: `toggle-folders`, `next-pane`, `previous-pane`, `open-settings`, `add-account`, `show-mail`, `show-calendar`, `search`, and what opens a panel of `ActionsHost`: `move`, `go-to-folder`, `categories`, `manage-categories`, `flag-date`, `snooze`, `snooze-date`, `command-palette`, `shortcuts`. |
+| `requested(commandId)` | signal | The effect is the window's: `toggle-folders`, `next-pane`, `previous-pane`, `main-menu`, `open-settings`, `automatic-replies`, `about`, `add-account`, `show-mail`, `show-calendar`, `search`, and what opens a panel of `ActionsHost`: `move`, `go-to-folder`, `categories`, `manage-categories`, `flag-date`, `snooze`, `snooze-date`, `command-palette`, `shortcuts`. |
 
 **`MainView`** (QObject): how the window is laid out, kept between runs with the settings.
 
@@ -2108,8 +2142,12 @@ disabled.
 | --- | --- | --- |
 | `folderPaneWidth`, `listPaneWidth` | `int` properties | The widths the user chose, 0 for the design's own; the view fits them to the window. A width counts at once; while more changes are on their way to the core, its older answers are passed over. |
 | `folderPaneShown` | `bool` property | Shown in a window wide enough for it. |
+| `readingPaneShown` | `bool` property | The reading pane is not hidden; where there is room for one pane only it is not there all the same. |
+| `messageOpened` | `bool` property | Without the pane beside the list, a message stands in the list's place: one was opened with a click or `Enter` (`Messages.clickRow`, `Search.clickRow`, `Outbox.openRow`), answered, or named by a notification. Until then what the list has selected is only chosen: it is not read, and does not count as read. |
 | `previews` | `bool` property | Rows show previews. |
-| `setFolderPaneWidth(width)`, `setListPaneWidth(width)`, `setFolderPaneShown(shown)`, `setPreviews(shown)` | invokables | |
+| `setFolderPaneWidth(width)`, `setListPaneWidth(width)`, `setFolderPaneShown(shown)`, `setReadingPaneShown(shown)`, `setPreviews(shown)` | invokables | |
+| `setOnePane(onePane, onMessage)` | invokable | The window has room for one pane only, or for more again. The message stays when the keyboard is on it. |
+| `backToList()` | invokable | From the message in the list's place. |
 | `setCompact(compact)` | invokable | The density setting, read back through `Session.compactDensity` as every token's. |
 
 Signing in again from the pane, the bar or the status bar calls `SignIn.signInAgain(account)` first and
@@ -2162,7 +2200,7 @@ core).
 
 **The settings** (§6), behind `MainView` and `Session.compactDensity`: `Core::settings()` gives a
 `Settings` before the first frame; `Command::ChangeSetting(SettingChange)` changes one value
-(`FolderPaneWidth`, `ListPaneWidth`, `FolderPaneShown`, `Density`, `Previews`, `Conversations`) and
+(`FolderPaneWidth`, `ListPaneWidth`, `FolderPaneShown`, `ReadingPaneShown`, `Density`, `Previews`, `Conversations`) and
 is answered with `Event::Settings(Settings)` when something changed; `Command::QuerySettings` asks
 for them again. A width of `None` is the design's.
 
@@ -2229,6 +2267,7 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `missingText` | `QString` property | Offline: how many of the folded ones are not on this computer, else empty. |
 | `subject` | `QString` property | |
 | `unread`, `flagged` | `bool` properties | Of what is selected: which of Mark as read or unread, and Flag or Clear flag, the buttons offer. |
+| `onlyOnServer` | `bool` property | A search result that is still fetched, or could not be: the page is shown, and the buttons are off. |
 | `zoom` | `real` property | The body's size, 1.0 for none. |
 | `allowedSenders` | `QStringList` property | The names of the senders shown here whose pictures always load: "Block pictures from …" in the More menu. |
 | `readAloud` | `bool` property | A screen reader runs: the pane has the text it reads (§7.2). |
@@ -2438,11 +2477,12 @@ other words that find it ("trash" for Delete).
 - `availability(id, &Situation)` is `Ok`, or an `Unavailable` whose `Display` is the reason as drawn ("Select a message
   first"). Menus leave such commands out; the palette shows them last, grey, with the reason. `Situation` is plain
   data the bridge fills from the events above: the selection's facts, the folder in focus or open, the list,
-  whether it has tabs, whether there is something to undo.
+  whether it has tabs, whether there is something to undo, whether every account waits for a sign-in.
 - `label(id, &Situation)` is its name now: "Archive 12 messages", "Clear flag", "Empty Junk Email…".
 - `message_menu`, `more_menu`, `several_actions` and `folder_menu` are the lines of DESIGN §3.12, in groups, each with
   text, keys, icon and whether it is `destructive`. Their `offered` says which commands the interface has, so
-  nothing dead is listed.
+  nothing dead is listed. `main_menu` is the window's own menu (DESIGN §3.1): there an entry that can't be used now
+  stays, and rests (`available`).
 - `shortcuts()` is the shortcut list (DESIGN §3.14), `message_window_shortcuts()` that of the window of a single message, and
   `find_shortcuts(groups, text)` searches either. `in_message_window(id)` says which commands that window has; `Palette::in_message_window()`
   is the palette there.
@@ -2485,7 +2525,7 @@ it is what commands act on until the search is over.
 | `editRow`, `editText`, `editProblem` | `int` and `QString` properties | The row of `Folders` whose name is typed (-1: none), what stands there first, why the last one was refused. |
 | `notes`, `removeCategory(name)` | an object, invokable | Over the message that is read: `junk`, `flag` ("Flagged · due Friday 18 December"), `snooze` ("Back in Inbox tomorrow at 08:00") and `categories` (`name`, `colour`). |
 | `dragText` | `QString` property | The label of a drag no folder takes. |
-| `messageEntries()`, `moreEntries()`, `folderEntries(row)`, `quickActions(row)` | invokables, arrays | Lines: `group`, `command`, `text`, `keys`, `icon`, `destructive`, `available`, `on`. Row -1 is the space under the folders. |
+| `messageEntries()`, `mainEntries()`, `moreEntries()`, `folderEntries(row)`, `quickActions(row)` | invokables, arrays | Lines: `group`, `command`, `text`, `keys`, `icon`, `destructive`, `available`, `on`. Row -1 is the space under the folders. |
 | `runOnRow(command, row)`, `runOnFolder(command, row)` | invokables | To this row, whatever is selected. |
 | `setSelecting(on)`, `toggleRow(row)`, `extendTo(row)`, `selectAll()`, `clearSelection()` | invokables | |
 | `answer(yes)` | invokable | |
@@ -2665,9 +2705,11 @@ opening a draft are commands (§9.3).
 | `shown`, `open()` | `bool` property, invokable | The outbox stands in the list's place; its row in the folder pane and the status bar open it. Opening a folder, or the last message going out, ends it. |
 | `countText` | `QString` property | "4 messages". |
 | `currentRow`, `selectRow(row)` | `int` property, invokable | -1 for none. The members below are of the current row. |
+| `openRow(row)` | invokable | Selects it and, without the reading pane, opens it in the list's place (§9.3, `MainView.messageOpened`). |
 | `kind`, `subject`, `sender`, `address`, `initials`, `recipients`, `bodyText` | `QString` properties | `recipients`: "to Sam Lee · Today 09:51". `bodyText` is the plain text it is sent with. |
 | `problemTitle`, `problemText`, `progress` | `QString`, `QString`, `real` properties | The card; `progress` is -1 for none. |
 | `actions`, `actionTexts` | `QStringList` properties | What can be done about it (`look`, `again`, `sent`, `edit`, `sign-in`, `without-file`), the best first, and the buttons' words. |
+| `hasPrimary` | `bool` property | The first of them is advised and stands out; not where looking in Sent may prove nothing (DESIGN §3.35), or where there is only a wait to cut short. |
 | `act(action)` | invokable | One of these, `edit` (it is a draft again and opens) or `delete` (with Undo). |
 | `announcement(text)` | signal | For screen readers. |
 
@@ -2675,7 +2717,7 @@ opening a draft are commands (§9.3).
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
-| `signatureNames`, `current`, `select(index)` | `QStringList` property, `int` property, invokable | |
+| `signatureNames`, `current`, `select(index)` | `QStringList` property, `int` property, invokable | A new signature and a new name are here at once, before the core has written them: what is typed meanwhile goes to the new one, and the core's answer replaces nothing. A change that could not be written down (`SignaturesFailed`, which says which one it was) stays on the page with everything typed, and the toast's "Try again" sends it as it is by then. |
 | `open()` | invokable | An editor was made: the pictures of the signatures are sent again. |
 | `add()`, `rename(name)`, `removeCurrent()` | invokables | An empty name is not taken. Removing shows Undo. |
 | `html`, `contentReplaced()`, `setHtml(text)` | `QString` property, signal, invokable | The current signature, as `bodyHtml` above. |
@@ -2714,7 +2756,7 @@ sending: the core changes `message` each second without a new `serial`, and take
 `TextEdit.RichText` (`tests/qml.rs` allows that one line in that one file). `Editor` changes the document
 (`app/shims/editor.cpp`), because QML reaches neither a cursor's formats, lists and pictures nor the
 clipboard's HTML. What is an edit goes by `Editor.revision`: Qt's `textChanged` comes also when a text is only laid
-out or highlighted, and an untouched mail would count as written. HTML gets into a document in two ways only: `Editor.load`, with what the core made
+out or highlighted, and an untouched mail would count as written. Qt counts a new highlighting (another theme or accent, a marked word) as a revision too; `Editor::repaint` alone does it, and takes it out of the count. HTML gets into a document in two ways only: `Editor.load`, with what the core made
 (`bodyHtml`…), and `Editor.paste`, where the clipboard goes through `Fragment::from_paste` first; keys and
 the middle click are taken before Qt's own pasting sees them. What our editor copied keeps its pictures, but
 only those the text already has, since any program can write our clipboard format. Nothing in a document can
@@ -2853,6 +2895,13 @@ selected" come from §9.4.
   - What the card says besides is in `Invitation::notes` (DESIGN §3.1). When the sender did not pass the check, or speaks for somebody else's
     meeting, the card offers nothing and does not repeat the claim: it is `Open` and not `Cancelled`. As long as nobody looked into a calendar
     (`Held::NotAsked`, until the calendars' store is there), it says nothing about one.
+  - **The numbers of a version prove nothing.** Whoever has seen an invitation can send its `UID`, `SEQUENCE` and `DTSTAMP` once more over another
+    time. So a mail is the version the calendar has only when it reads the same (`Message::unlike`: moment, repetition and clock, place, title,
+    whether it takes place; another organiser is another meeting). Anything else is shown as a change: the calendar's time in `instead_of`, its
+    title and place in the note `InCalendar`, no "You accepted", and an answer is made of what the card shows. Days that other mails took out of a
+    series or added to it since are no difference.
+  - A change or a cancellation whose sender is not proven has the note `SenderUncertain`, also where nobody looked into a calendar (`is_there`
+    says so, and then the words about the calendar are left out).
   - Several different invitations in one mail have no card: `SeveralInvitations` says how many, and all of them are among the files.
   - **An answer is made of a press and of nothing else** (`reply.rs`), only for a card that offers one, and goes to the organiser the invitation
     names. It is not sent yet: it needs the outbox's place for mails about meetings. Until then these cards have no buttons.
@@ -3121,8 +3170,12 @@ filters are read from it and written into it.
   there, and `active` waits for the first ones too, so nothing flickers while one types. Answers with an older `SearchId` are dropped.
 - **A filter without a value** ("from:") searches for nothing yet: `searches_for_anything` says so, and the folder is shown.
 - **What is read** while results are shown is the chosen result, and actions are for it; the list keeps its own selection, which is read
-  again when the search ends (`hub::read_instead`, `give_reading_back`). A result only the server has empties the pane until it is fetched:
-  what was read before must not be taken for it.
+  again when the search ends (`hub::read_instead`, `give_reading_back`). A result only the server has shows
+  what its search told until it is fetched (`Selection::fetching`, `ReadMessage::on_server`): what was read before must not be taken for it.
+  The core's reading knows nothing of it, so "Try again" goes to the search (`Effect::FetchAgain`), and so does the account's connection when
+  that comes back.
+- **Results that come late** leave a message open that was opened while they were on their way (`opened_during`): the first row then stood for the
+  first result, any other row for itself.
 - **Commands are about the chosen result from the moment it is chosen** (`Effect::Act`, `hub::act_on_result`), before the core has answered
   `Open`: a key pressed right after an arrow must not reach the message before it. Its row says what is known until
   `DescribeSelection` is answered. A draft that only this computer has is never opened for reading, but chosen the same way, so
