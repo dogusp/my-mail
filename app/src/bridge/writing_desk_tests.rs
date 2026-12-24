@@ -1640,6 +1640,22 @@ fn open_draft(bench: &mut Bench) -> ComposeId {
 }
 
 #[test]
+fn a_mail_that_was_sent_elsewhere_stays_with_no_more_than_the_toast() {
+    let mut bench = Bench::new();
+    let id = open_draft(&mut bench);
+    bench.desk.send_mail(id, false);
+    bench.hear(changed_elsewhere(false));
+    bench.told();
+    bench.hear(WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::SentElsewhere,
+    });
+    let face = bench.face(id);
+    assert!(!face.held);
+    assert_eq!((face.ask_kind, face.problem_text.as_str()), ("", ""));
+}
+
+#[test]
 fn a_mail_that_is_sent_goes_on_when_another_version_is_a_draft_too() {
     let mut bench = Bench::new();
     let id = open_draft(&mut bench);

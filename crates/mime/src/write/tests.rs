@@ -321,6 +321,7 @@ fn a_picked_message_stays_and_an_own_one_loses_its_bcc() {
     let gone = FileContent::File {
         path: "/nowhere/at/all".into(),
         size: 1,
+        sha256: None,
     };
     assert!(matches!(gone.has_bcc(), Err(WriteError::File(_))));
 }
@@ -338,10 +339,25 @@ fn files_are_read_while_writing() {
     attached.content = Attached::File(FileContent::File {
         path: path.clone(),
         size: 200_000,
+        sha256: None,
     });
     message.files = vec![attached];
     let mime = read(&write(&message));
     assert_eq!(mime.part(&"2".parse().unwrap()).unwrap().decode(), bytes);
+
+    // With what was noted of it, other bytes are noticed, too.
+    let whole = message.clone();
+    message.files[0].content = Attached::File(FileContent::File {
+        path: path.clone(),
+        size: 200_000,
+        sha256: Some(Sha256::digest(&bytes).into()),
+    });
+    assert_eq!(write(&message), write(&whole));
+    let mut other = bytes.clone();
+    other[199_999] ^= 1;
+    std::fs::write(&path, &other).unwrap();
+    let written = message.write(&WriteOptions::default(), &mut Vec::new());
+    assert!(matches!(written, Err(WriteError::FileChanged)));
     assert!(!format!("{message:?}").contains("a.bin"));
 
     std::fs::write(&path, b"changed").unwrap();
@@ -350,11 +366,13 @@ fn files_are_read_while_writing() {
     message.files[0].content = Attached::File(FileContent::File {
         path: folder.path().to_owned(),
         size: 1,
+        sha256: None,
     });
     assert!(matches!(write(&message), Err(WriteError::File(_))));
     message.files[0].content = Attached::File(FileContent::File {
         path: folder.path().join("none"),
         size: 1,
+        sha256: None,
     });
     assert!(matches!(write(&message), Err(WriteError::File(_))));
 }

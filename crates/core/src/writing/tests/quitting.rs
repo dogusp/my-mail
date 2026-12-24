@@ -58,7 +58,8 @@ async fn a_file_cut_off_by_quitting_is_shown_and_holds_the_mail() {
             bench.saved(compose).await;
             compose
         };
-        bench.attach(compose, "a.bin", &vec![1_u8; 100 * 1024 * 1024]);
+        bench.config.copy_gate.hold(1);
+        bench.attach(compose, "a.bin", b"some bytes");
         bench.stop().await;
         let rows = bench.store.drafts().await.unwrap();
         assert_eq!((rows.len(), rows[0].files.len()), (1, 1));
@@ -247,34 +248,26 @@ fn texts_of(bench: &Bench) -> Vec<String> {
 /// The place of a file is written down before it is copied: a crash does not lose it unseen either.
 #[tokio::test]
 async fn a_file_that_is_being_copied_is_missed_after_a_crash() {
-    for _ in 0..20 {
-        let mut bench = Bench::new().await;
-        let compose = bench.written("mine").await;
-        let draft = bench.saved(compose).await.draft.unwrap();
-        bench.attach(compose, "a.bin", &vec![1_u8; 100 * 1024 * 1024]);
-        let file = async |bench: &Bench| {
-            let row = bench.store.draft(draft).await.unwrap().unwrap();
-            row.files.into_iter().next()
-        };
-        bench
-            .until("its place is there", async || file(&bench).await.is_some())
-            .await;
-        bench.kill().await;
-        // The copy is in a thread of its own and may have come to its end; the draft does not have it.
-        if file(&bench).await.unwrap().stored.is_some() {
-            // On a busy machine it was whole, and written down as such, before the end came.
-            continue;
-        }
-        bench.start();
-        let (compose, _) = bench.open(Start::Draft(draft)).await;
-        let state = bench.state(compose, |_| true).await;
-        assert_eq!(
-            state.files[0].progress,
-            FileProgress::Failed(FileFault::CutOff)
-        );
-        return;
-    }
-    panic!("the copy was always faster");
+    let mut bench = Bench::new().await;
+    let compose = bench.written("mine").await;
+    let draft = bench.saved(compose).await.draft.unwrap();
+    bench.config.copy_gate.hold(1);
+    bench.attach(compose, "a.bin", b"some bytes");
+    let file = async |bench: &Bench| {
+        let row = bench.store.draft(draft).await.unwrap().unwrap();
+        row.files.into_iter().next()
+    };
+    bench
+        .until("its place is there", async || file(&bench).await.is_some())
+        .await;
+    bench.kill().await;
+    bench.start();
+    let (compose, _) = bench.open(Start::Draft(draft)).await;
+    let state = bench.state(compose, |_| true).await;
+    assert_eq!(
+        state.files[0].progress,
+        FileProgress::Failed(FileFault::CutOff)
+    );
 }
 
 /// A disk that refuses the file says so while the user can choose another way, not when my-mail is closed.

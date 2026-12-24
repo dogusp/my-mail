@@ -10,6 +10,7 @@ use my_mail_model::{DraftId, MessageId};
 use my_mail_sync::Connectivity;
 
 use super::super::*;
+use super::office::Office;
 use super::stories::{End, Step};
 use super::support::{Act, Bench, Mail};
 use super::world::{Moment, World, Wrong};
@@ -143,6 +144,8 @@ pub(super) struct Desk<W: World> {
     received: Option<MessageId>,
     /// The outbox as it is shown.
     shown: BTreeMap<DraftId, OutboxState>,
+    /// When my-mail started last.
+    started: my_mail_model::Timestamp,
     /// Those of which it was said that they may have gone: my-mail may have ended after it had written down that
     /// one is being sent and before it asked for that.
     unsure: BTreeSet<DraftId>,
@@ -270,6 +273,7 @@ impl<W: World> Desk<W> {
             answers: None,
             received: None,
             shown: BTreeMap::new(),
+            started: my_mail_model::Timestamp::now(),
             unsure: BTreeSet::new(),
             was_refused: false,
             was_away: false,
@@ -1216,6 +1220,7 @@ impl<W: World> Desk<W> {
         }
         self.coming.clear();
         self.was_cut_off = true;
+        self.started = my_mail_model::Timestamp::now();
         self.bench.start();
         self.shown.clear();
     }
@@ -1234,7 +1239,7 @@ impl<W: World> Desk<W> {
     async fn kill(&mut self) {
         self.bench.kill().await;
         self.hear_the_end();
-        self.coming.clear();
+        let asked: Vec<usize> = self.coming.drain(..).map(|(_, letter)| letter).collect();
         self.was_cut_off = true;
         self.is_mute = false;
         let rows = self.bench.store.drafts().await.unwrap();
@@ -1252,8 +1257,10 @@ impl<W: World> Desk<W> {
             });
         }
         // A button of the outbox may not have been heard any more.
-        for letter in &mut self.letters {
+        for (number, letter) in self.letters.iter_mut().enumerate() {
             let row = rows.iter().find(|row| Some(row.id) == letter.draft);
+            letter.is_taken_back &=
+                !(asked.contains(&number) && row.is_some_and(|row| row.outbox.is_some()));
             if let Some(row) = row.filter(|row| !row.dropped)
                 && letter.deleted.take().is_some()
             {
@@ -1296,6 +1303,7 @@ impl<W: World> Desk<W> {
                 letter.is_deleted = false;
             }
         }
+        self.started = my_mail_model::Timestamp::now();
         self.bench.start();
         self.shown.clear();
     }
@@ -1647,5 +1655,142 @@ impl<W: World> Desk<W> {
                 "{what} is lost"
             );
         }
+    }
+}
+
+/// Without a connection: what the hub makes for the outgoing server, and that it does nothing else.
+impl Desk<Office<false>> {
+    /// Everything that can be done here is done.
+    pub(super) async fn rest_here(&mut self) {
+        self.log.push("rest here".to_owned());
+        self.is_mute = false;
+        for _ in 0..2 {
+            self.give();
+            self.turn();
+        }
+        self.hear(Duration::from_millis(100)).await;
+        let end = tokio::time::Instant::now() + REST;
+        loop {
+            for _ in 0..2 {
+                self.turn();
+                if self.window.as_ref().is_some_and(|open| !open.is_closing) {
+                    self.pressed();
+                }
+                if let Some(open) = self.window.as_mut().filter(|open| !open.is_closing) {
+                    open.is_closing = true;
+                    let compose = open.compose;
+                    self.send(WritingCommand::Close {
+                        compose,
+                        lose: false,
+                    });
+                }
+            }
+            self.hear(Duration::from_millis(30)).await;
+            let rows = self.bench.store.drafts().await.unwrap();
+            let is_at_rest = |row: &my_mail_store::DraftRow| {
+                let is_made = row.outbox.as_ref().is_none_or(|item| {
+                    // A start ends the time to undo of all that waited then, and has no need to write that down.
+                    let is_over = item.state.starts_with("held") && item.queued_at < self.started;
+                    item.state.starts_with("failed")
+                        || (is_over || item.state.starts_with("queued"))
+                            && !row.parcels.is_empty()
+                            && row.parcels.iter().all(|one| one.made_of == item.agreed)
+                });
+                !row.dropped && is_made
+            };
+            if self.window.is_none()
+                && self.aside.is_none()
+                && self.coming.is_empty()
+                && rows.iter().all(is_at_rest)
+            {
+                self.hear(Duration::from_millis(30)).await;
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "it does not come to rest: {rows:#?}"
+            );
+        }
+    }
+
+    /// What is sealed is what was agreed to; nothing is lost, nothing went, and nothing is left over.
+    pub(super) async fn verify_here(&mut self) {
+        let folder = self.bench.data().join("drafts");
+        // What nobody needs any more is swept at a start.
+        self.bench.stop().await;
+        self.bench
+            .store
+            .tidy_drafts(my_mail_model::Timestamp::from_unix_millis(0))
+            .await
+            .unwrap();
+        let rows = self.bench.store.drafts().await.unwrap();
+        for letter in &self.letters {
+            let row = rows.iter().find(|row| Some(row.id) == letter.draft);
+            if letter.words.is_empty() || letter.is_discarded {
+                assert!(
+                    !letter.is_discarded || row.is_none(),
+                    "{letter:?} was thrown away"
+                );
+                continue;
+            }
+            let row = row.unwrap_or_else(|| panic!("{letter:?} is lost"));
+            let (_, body) = self.bench.store.whole_draft(row.id).await.unwrap().unwrap();
+            let words = letters_of(&body, "mine");
+            assert!(
+                letter.words.iter().all(|word| words.contains(word)),
+                "{letter:?} lost a word: {words:?}"
+            );
+            let waits = letter.sendings.last().filter(|_| !letter.is_taken_back);
+            assert_eq!(
+                row.outbox.is_some(),
+                waits.is_some(),
+                "{letter:?}: {row:#?}"
+            );
+            let (Some(sending), Some(item)) = (waits, &row.outbox) else {
+                assert!(row.parcels.is_empty(), "a draft has no parcel");
+                continue;
+            };
+            if item.state.starts_with("failed") {
+                assert!(self.was_cut_off, "{letter:?}: {row:#?}");
+                continue;
+            }
+            assert_eq!(row.parcels.len(), 1);
+            let parcel = &row.parcels[0];
+            assert!(parcel.is_certainly_here());
+            let mut mail =
+                super::office::read(&std::fs::read(folder.join(&parcel.bytes.file)).unwrap());
+            mail.owner = if parcel.made_of.account == self.first {
+                1
+            } else {
+                2
+            };
+            let what = self.differs(letter, sending, &mail, |_| false);
+            assert!(what.is_none(), "{}", what.unwrap_or_default());
+            let envelope: BTreeSet<_> = parcel
+                .recipients
+                .iter()
+                .map(my_mail_model::EmailAddress::as_str)
+                .collect();
+            assert_eq!(envelope, mail.to.iter().map(String::as_str).collect());
+        }
+
+        // Neither server heard anything of it.
+        for owner in [1, 2] {
+            assert_eq!(self.world.post(owner).taken().len(), 0);
+        }
+        assert!(self.world.drafts().is_empty() && self.world.record().went.is_empty());
+        let files = rows.iter().flat_map(|row| &row.files);
+        let files = files.filter_map(|file| file.stored.clone());
+        let parcels = rows.iter().flat_map(|row| &row.parcels);
+        let wanted: BTreeSet<_> = files
+            .chain(parcels.map(|one| one.bytes.file.clone()))
+            .collect();
+        let there: BTreeSet<_> = std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .map(|one| one.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(there, wanted, "each file on the disk belongs to a mail");
+        self.bench.start();
     }
 }

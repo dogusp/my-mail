@@ -24,7 +24,7 @@ use proptest::test_runner::Config;
 
 use super::desk::Desk;
 use super::office::Office;
-use super::stories::{Step, cases, story};
+use super::stories::{Step, cases, cases_here, story, story_here};
 use super::support::Graph;
 use super::world::World;
 
@@ -35,6 +35,17 @@ async fn run<W: World>(steps: Vec<Step>) {
     }
     desk.rest().await;
     desk.verify().await;
+    desk.leave().await;
+}
+
+async fn run_here(steps: Vec<Step>) {
+    let mut desk = Desk::<Office<false>>::new().await;
+    desk.step(Step::Offline).await;
+    for step in steps {
+        desk.step(step).await;
+    }
+    desk.rest_here().await;
+    desk.verify_here().await;
     desk.leave().await;
 }
 
@@ -59,10 +70,17 @@ async fn what_went_wrong_once_does_not_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the hub sends and saves only at Microsoft; steps 4 to 8 of the plan for parcels bring the rest"]
+#[ignore = "the hub sends and saves only at Microsoft; steps 5 to 8 of the plan for parcels bring the rest"]
 async fn at_mail_servers_what_went_wrong_once_does_not_again() {
     for steps in cases() {
         run::<Office<false>>(steps).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_connection_what_went_wrong_once_does_not_again() {
+    for steps in cases_here() {
+        run_here(steps).await;
     }
 }
 
@@ -81,8 +99,19 @@ proptest! {
             .block_on(run::<Graph>(steps));
     }
 
+    /// Nothing leaves without a connection, and everything is made for it: what is sealed is what the user agreed to.
     #[test]
-    #[ignore = "the hub sends and saves only at Microsoft; steps 4 to 8 of the plan for parcels bring the rest"]
+    fn without_a_connection_what_is_agreed_to_is_sealed(steps in story_here()) {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_here(steps));
+    }
+
+    #[test]
+    #[ignore = "the hub sends and saves only at Microsoft; steps 5 to 8 of the plan for parcels bring the rest"]
     fn at_mail_servers_nothing_is_lost_or_sent_twice(steps in story()) {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

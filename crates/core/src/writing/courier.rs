@@ -130,6 +130,7 @@ mod tests {
             server_id: on_server.then(|| "a1".parse().unwrap()),
             asked: false,
             stored: is_here.then(|| "copy".to_owned()),
+            sha256: None,
             origin: None,
             dropped,
         }

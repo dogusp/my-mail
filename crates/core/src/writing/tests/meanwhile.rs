@@ -173,7 +173,8 @@ async fn quitting_while_send_waits_for_a_copy_keeps_the_message_in_sight() {
     bench.start();
     let compose = bench.written("mine").await;
     bench.saved(compose).await;
-    bench.attach(compose, "a.bin", &vec![1_u8; 100 * 1024 * 1024]);
+    bench.config.copy_gate.hold(1);
+    bench.attach(compose, "a.bin", b"some bytes");
     bench.send(WritingCommand::Send {
         compose,
         anyway: true,
@@ -559,6 +560,48 @@ async fn account_removed_for_good_with_a_mail_open() {
     bench.notice(|n| matches!(n, Notice::Sent { .. })).await;
     let sent = bench.graph.sent();
     assert_eq!((sent.len(), sent[0].files.len()), (1, 1));
+}
+
+/// The same, and the file was changed on the disk: it has to be attached again, and nothing goes without a word.
+#[tokio::test]
+async fn account_removed_for_good_and_its_file_is_another() {
+    let mut bench = Bench::new().await;
+    let first = bench.account();
+    let second = bench.second_account().await;
+    let compose = bench.written("mine").await;
+    bench.attach(compose, "a.txt", b"notes");
+    bench
+        .until("its file is here", async || {
+            let rows = bench.store.drafts().await.unwrap();
+            let mut files = rows.iter().flat_map(|row| &row.files);
+            files.any(|file| file.stored.is_some())
+        })
+        .await;
+    let row = &bench.store.drafts().await.unwrap()[0];
+    let stored = row.files[0].stored.clone().unwrap();
+    std::fs::write(bench.data().join("drafts").join(stored), b"other").unwrap();
+    bench.store.remove_account(first).await.unwrap();
+    bench
+        .mailboxes
+        .send_modify(|all| all.retain(|(id, _)| *id == second));
+    bench.write(compose, "mine, longer");
+    bench.send(WritingCommand::SetAccount {
+        compose,
+        account: second,
+    });
+    bench.send(WritingCommand::Send {
+        compose,
+        anyway: true,
+    });
+    let blocker = bench
+        .find(|event| match event {
+            WritingEvent::Blocked { blocker, .. } => Some(blocker.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(matches!(blocker, SendBlocker::File { .. }), "{blocker:?}");
+    assert_eq!(bench.graph.count("/send"), 0);
+    bench.stop().await;
 }
 
 /// Send waits for a copy; the user goes on typing meanwhile.
@@ -948,7 +991,8 @@ async fn send_says_what_is_missing_before_it_waits() {
     let mut bench = Bench::new().await;
     let compose = bench.open_new().await;
     bench.write(compose, "mine");
-    bench.attach(compose, "a.bin", &vec![1_u8; 100 * 1024 * 1024]);
+    bench.config.copy_gate.hold(1);
+    bench.attach(compose, "a.bin", b"some bytes");
     let said = |event: &WritingEvent| match event {
         WritingEvent::Blocked { blocker, .. } => Some(format!("{blocker:?}")),
         WritingEvent::Asked { question, .. } => Some(format!("{question:?}")),
@@ -1275,47 +1319,43 @@ async fn what_another_device_did_is_told_although_the_next_request_fails() {
 /// window is left to say so, and a plain draft at the next start would say nothing.
 #[tokio::test]
 async fn sent_elsewhere_is_said_at_the_next_start_when_it_is_found_while_quitting() {
-    for _ in 0..20 {
-        let mut bench = Bench::new().await;
-        let compose = bench.written("mine").await;
-        bench.saved(compose).await;
-        bench.graph.elsewhere(|mails| {
-            for mail in mails.values_mut() {
-                mail.is_draft = false;
-            }
-        });
-        // The look at the server's copy has begun when Send is pressed, which waits for the file.
-        bench.graph.slow("GET /messages", Duration::from_millis(30));
-        let asked = bench.graph.asked().len();
-        bench.write(compose, "mine and more");
-        bench
-            .until("it is looked at", async || {
-                bench.graph.asked().len() > asked
-            })
-            .await;
-        bench.attach(compose, "a.bin", &vec![1_u8; 100 * 1024 * 1024]);
-        bench.send(WritingCommand::Send {
-            compose,
-            anyway: true,
-        });
-        bench.stop().await;
-        let mut is_found_in_time = false;
-        while let Some(event) = bench.events.try_recv() {
-            is_found_in_time |= matches!(
-                event,
-                Event::Writing(WritingEvent::Notice(Notice::ChangedElsewhere { .. }))
-            );
+    let mut bench = Bench::new().await;
+    bench.stop().await;
+    bench.config.quit_patience = Duration::from_secs(60);
+    bench.start();
+    let compose = bench.written("mine").await;
+    bench.saved(compose).await;
+    bench.graph.elsewhere(|mails| {
+        for mail in mails.values_mut() {
+            mail.is_draft = false;
         }
-        if !is_found_in_time {
-            // The copy was faster: then the message was in the outbox already.
-            continue;
-        }
-        bench.start();
-        let message = bench.outbox(|_| true).await;
-        assert_eq!(message.state, OutboxState::AlreadySent);
-        assert!(bench.graph.sent().is_empty(), "nothing went from here");
-        bench.stop().await;
-        return;
-    }
-    panic!("the copy was always faster");
+    });
+    // The look at the server's copy has begun when Send is pressed, which waits for the file.
+    let look = bench.tokens().hold_next();
+    bench.write(compose, "mine and more");
+    look.reached().await;
+    let copying = Arc::clone(&bench.config.copy_gate);
+    copying.hold(1);
+    bench.attach(compose, "a.bin", b"some bytes");
+    bench.send(WritingCommand::Send {
+        compose,
+        anyway: true,
+    });
+    let (reply, done) = tokio::sync::oneshot::channel();
+    bench.inputs.send(Input::Shutdown(reply)).unwrap();
+    // The hub hears of the end first, and the file is whole only when it is known what became of the copy.
+    look.open();
+    bench
+        .notice(|told| matches!(told, Notice::ChangedElsewhere { .. }))
+        .await;
+    copying.open();
+    tokio::time::timeout(PATIENCE, done)
+        .await
+        .expect("nothing is waited for once it is known")
+        .unwrap();
+    bench.start();
+    let message = bench.outbox(|_| true).await;
+    assert_eq!(message.state, OutboxState::AlreadySent);
+    assert!(bench.graph.sent().is_empty(), "nothing went from here");
+    bench.stop().await;
 }

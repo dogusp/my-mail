@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::contents::{is_directory, private_directory};
 use crate::files::DataDirectory;
 use crate::paths::Beside;
@@ -36,6 +38,7 @@ pub struct Copied {
     path: PathBuf,
     name: String,
     size: u64,
+    sha256: Option<[u8; 32]>,
     kept: bool,
 }
 
@@ -44,6 +47,24 @@ impl Copied {
     #[must_use]
     pub const fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The sum of its bytes, when they were seen on their way into it or summed since. It is kept with the file, so that other bytes
+    /// in its place are noticed.
+    #[must_use]
+    pub const fn sha256(&self) -> Option<[u8; 32]> {
+        self.sha256
+    }
+
+    /// Whether it has the bytes that `noted` is the sum of. Without one that cannot be told, and is taken to be so.
+    #[must_use]
+    pub fn is_what_was_noted(&self, noted: Option<[u8; 32]>) -> bool {
+        noted.is_none() || noted == self.sha256
+    }
+
+    /// Its name in the folder.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// The name a row calls it by. A row that is written now keeps it.
@@ -113,9 +134,10 @@ impl DraftFiles {
         limit: u64,
         go_on: &dyn Fn() -> bool,
     ) -> Result<Copied, CopyError> {
-        let (copied, mut file) = self.begin()?;
+        let (mut copied, mut file) = self.begin()?;
         let failed = |error| CopyError::Store(self.failed(&copied.path, error));
         let mut size = 0_u64;
+        let mut sum = Sha256::new();
         let mut piece = vec![0; CHUNK];
         loop {
             if !go_on() {
@@ -131,8 +153,10 @@ impl DraftFiles {
             if size > limit {
                 return Err(CopyError::TooLarge { limit });
             }
+            sum.update(&piece[..read]);
             file.write_all(&piece[..read]).map_err(failed)?;
         }
+        copied.sha256 = Some(sum.finalize().into());
         Ok(self.seal(copied, &file)?)
     }
 
@@ -146,6 +170,7 @@ impl DraftFiles {
             path,
             name,
             size: 0,
+            sha256: None,
             kept: false,
         };
         Ok((copied, file))
@@ -163,11 +188,35 @@ impl DraftFiles {
         Ok(copied)
     }
 
+    /// Reads a copy that is whole once more, and takes its sum.
+    pub(crate) fn sum(&self, mut copied: Copied) -> Result<Copied, StoreError> {
+        let failed = |error| self.failed(&copied.path, error);
+        let mut file = self.open(&copied.name)?;
+        let mut sum = Sha256::new();
+        let mut piece = vec![0; CHUNK];
+        loop {
+            match file.read(&mut piece) {
+                Ok(0) => break,
+                Ok(read) => sum.update(&piece[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        copied.sha256 = Some(sum.finalize().into());
+        Ok(copied)
+    }
+
     /// Opens the copy named `name`.
     pub(crate) fn open(&self, name: &str) -> Result<File, StoreError> {
         let path = self.path_of(name)?;
         self.is_there()?;
         system::open(&path).map_err(|error| self.failed(&path, error))
+    }
+
+    /// Where the copy named `name` is, for whoever reads it in its own time: it is there, and no link.
+    pub(crate) fn place_of(&self, name: &str) -> Result<PathBuf, StoreError> {
+        self.open(name)?;
+        self.path_of(name)
     }
 
     /// Removes these copies. One that is not there is removed already; one that stays is found by
@@ -253,7 +302,7 @@ fn unique() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_files::{assert_private, link_folder};
+    use crate::test_files::{assert_private, link_file, link_folder};
 
     fn files() -> (tempfile::TempDir, DraftFiles) {
         let root = tempfile::tempdir().unwrap();
@@ -311,6 +360,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_copy_that_is_there_has_a_place() {
+        let (root, files) = files();
+        let mut kept = files.copy(&mut &b"plan"[..], 4, &|| true).unwrap();
+        let name = kept.keep().to_owned();
+        assert_eq!(fs::read(files.place_of(&name).unwrap()).unwrap(), b"plan");
+        assert!(matches!(
+            files.place_of("../other"),
+            Err(StoreError::InvalidRow { .. })
+        ));
+        let own = root.path().join("own");
+        fs::write(&own, "the user's").unwrap();
+        let link = "file-20261222-1";
+        link_file(&own, &files.directory.join(link)).unwrap();
+        assert!(files.place_of(link).is_err());
+        fs::remove_file(files.place_of(&name).unwrap()).unwrap();
+        assert!(matches!(
+            files.place_of(&name),
+            Err(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
     fn nothing_behind_a_linked_directory_is_touched() {
         let (root, files) = files();
         let elsewhere = root.path().join("elsewhere");
@@ -321,6 +392,7 @@ mod tests {
         let refused = |error: StoreError| matches!(error, StoreError::SymbolicLink { .. });
         assert!(refused(files.sweep(&HashSet::new()).unwrap_err()));
         assert!(refused(files.open(name).unwrap_err()));
+        assert!(refused(files.place_of(name).unwrap_err()));
         assert!(refused(files.begin().unwrap_err()));
         files.remove(&[name.to_owned()]);
         assert!(elsewhere.join(name).exists());

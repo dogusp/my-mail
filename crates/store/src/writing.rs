@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use my_mail_model::{
     AccountId, ClaimedAddress, DisplayName, DraftId, MessageId, SafeFileName, ServerId, Timestamp,
@@ -24,6 +24,7 @@ use rusqlite::{Connection, Row, TransactionBehavior, params};
 use crate::accounts::durably;
 use crate::db::Db;
 use crate::draft_files::{Copied, CopyError, DraftFiles};
+use crate::parcels::{self, Ending, ParcelRow, Protection};
 use crate::{Store, StoreError, Touched, draft_rows, messages};
 
 /// A draft to be kept.
@@ -102,6 +103,8 @@ pub struct DraftRow {
     pub files: Vec<DraftFile>,
     /// Where it is on its way out, when it is to be sent.
     pub outbox: Option<OutboxRow>,
+    /// What it was sealed as, in the order they go. Read together with `outbox`.
+    pub parcels: Vec<ParcelRow>,
 }
 
 impl fmt::Debug for DraftRow {
@@ -114,6 +117,7 @@ impl fmt::Debug for DraftRow {
             .field("saved_revision", &self.saved_revision)
             .field("files", &self.files)
             .field("outbox", &self.outbox)
+            .field("parcels", &self.parcels)
             .field("dropped", &self.dropped)
             .finish_non_exhaustive()
     }
@@ -145,6 +149,8 @@ pub struct DraftFile {
     pub content_id: Option<String>,
     /// The copy on this computer ([`Store::open_draft_file`]).
     pub stored: Option<String>,
+    /// The sum of the copy's bytes when it was made ([`Copied::sha256`]); `None` for one that is older than these sums.
+    pub sha256: Option<[u8; 32]>,
     /// The attachment on the server.
     pub server_id: Option<ServerId>,
     /// Whether the server was sent it: without an id it may be there all the same.
@@ -216,6 +222,8 @@ pub struct Agreed {
     pub account: AccountId,
     /// The numbers of the files that go along ([`DraftFile::id`]), in their order.
     pub files: Vec<i64>,
+    /// How it is protected on its way.
+    pub protection: Protection,
 }
 
 impl DraftRow {
@@ -227,6 +235,7 @@ impl DraftRow {
             version: self.version,
             account: self.account,
             files: files.map(|file| file.id).collect(),
+            protection: Protection::None,
         }
     }
 }
@@ -313,7 +322,7 @@ fn in_drafts(
 }
 
 /// Runs `write` in a transaction that is on the disk when it returns.
-fn lasting<T>(
+pub(crate) fn lasting<T>(
     connection: &mut Connection,
     path: &Path,
     write: impl FnOnce(Db<'_>) -> Result<T, StoreError>,
@@ -407,6 +416,7 @@ impl RawDraft {
             left_for: self.left_for.and_then(DraftId::from_raw),
             files: files_of(db, self.id)?,
             outbox: outbox_of(db, self.id)?,
+            parcels: parcels::of_draft(db, self.id)?,
         })
     }
 }
@@ -414,14 +424,15 @@ impl RawDraft {
 fn outbox_of(db: Db<'_>, draft: i64) -> Result<Option<OutboxRow>, StoreError> {
     let row = db.first(
         "SELECT state, attempts, counted, uploads, queued_at, unanswered, agreed_version, \
-         agreed_account, agreed_files FROM outbox WHERE draft_id = ?1",
+         agreed_account, agreed_files, agreed_protection FROM outbox WHERE draft_id = ?1",
         [draft],
         |row| {
             let state = row.get(0)?;
             let (attempts, counted) = (number(row.get(1)?), number(row.get(2)?));
             let (uploads_pending, unanswered) = (row.get(3)?, row.get(5)?);
             let queued_at = Timestamp::from_unix_millis(row.get(4)?);
-            let agreed: (i64, String, String) = (row.get(6)?, row.get(7)?, row.get(8)?);
+            let agreed: (i64, String, String, String) =
+                (row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?);
             let rest = move |agreed| OutboxRow {
                 state,
                 attempts,
@@ -434,25 +445,50 @@ fn outbox_of(db: Db<'_>, draft: i64) -> Result<Option<OutboxRow>, StoreError> {
             Ok((rest, agreed))
         },
     )?;
-    row.map(|(row, (version, account, files))| {
-        let invalid = |column| db.invalid("outbox", column);
-        let files = files.split_terminator(',').map(str::parse);
-        Ok(row(Agreed {
-            version,
-            account: account.parse().map_err(|_| invalid("agreed_account"))?,
-            files: files
-                .collect::<Result<_, _>>()
-                .map_err(|_| invalid("agreed_files"))?,
-        }))
+    row.map(|(row, (version, account, files, protection))| {
+        let agreed = agreed_of(db, "outbox", version, &account, &files, &protection)?;
+        Ok(row(agreed))
     })
     .transpose()
+}
+
+/// What was agreed to, by the texts of `table`.
+pub(crate) fn agreed_of(
+    db: Db<'_>,
+    table: &'static str,
+    version: i64,
+    account: &str,
+    files: &str,
+    protection: &str,
+) -> Result<Agreed, StoreError> {
+    let invalid = |column| db.invalid(table, column);
+    let files = files.split_terminator(',').map(str::parse);
+    Ok(Agreed {
+        version,
+        account: account.parse().map_err(|_| invalid("agreed_account"))?,
+        files: files
+            .collect::<Result<_, _>>()
+            .map_err(|_| invalid("agreed_files"))?,
+        protection: Protection::of(protection).ok_or_else(|| invalid("agreed_protection"))?,
+    })
+}
+
+/// The numbers of files as they are written down in what was agreed to.
+pub(crate) fn listed(files: &[i64]) -> String {
+    let files: Vec<_> = files.iter().map(i64::to_string).collect();
+    files.join(",")
+}
+
+/// [`DraftRow::as_it_is`] of a draft, by its number.
+pub(crate) fn as_it_is(db: Db<'_>, id: DraftId) -> Result<Option<Agreed>, StoreError> {
+    Ok(draft(db, id)?.map(|row| row.as_it_is()))
 }
 
 fn files_of(db: Db<'_>, draft: i64) -> Result<Vec<DraftFile>, StoreError> {
     type Ids = [Option<String>; 4];
     let rows: Vec<(DraftFile, Ids)> = db.all(
         "SELECT id, name, media_type, size, content_id, stored, asked, dropped, server_id, \
-         origin_message, origin_attachment, origin_account FROM draft_files WHERE draft_id = ?1 ORDER BY id",
+         origin_message, origin_attachment, origin_account, sha256 FROM draft_files WHERE draft_id = ?1 ORDER BY id",
         [draft],
         |row| {
             let file = DraftFile {
@@ -462,6 +498,7 @@ fn files_of(db: Db<'_>, draft: i64) -> Result<Vec<DraftFile>, StoreError> {
                 size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
                 content_id: row.get(4)?,
                 stored: row.get(5)?,
+                sha256: row.get(12)?,
                 asked: row.get(6)?,
                 dropped: row.get(7)?,
                 server_id: None,
@@ -505,16 +542,16 @@ fn draft(db: Db<'_>, id: DraftId) -> Result<Option<DraftRow>, StoreError> {
     .transpose()
 }
 
-fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(), StoreError> {
-    let files: Vec<_> = row.agreed.files.iter().map(i64::to_string).collect();
+pub(crate) fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(), StoreError> {
     db.run(
         "INSERT INTO outbox (draft_id, state, attempts, counted, uploads, queued_at, unanswered, \
-         agreed_version, agreed_account, agreed_files) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (draft_id) DO UPDATE SET \
+         agreed_version, agreed_account, agreed_files, agreed_protection) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT (draft_id) DO UPDATE SET \
          state = excluded.state, attempts = excluded.attempts, counted = excluded.counted, \
          uploads = excluded.uploads, queued_at = excluded.queued_at, \
          unanswered = excluded.unanswered, agreed_version = excluded.agreed_version, \
-         agreed_account = excluded.agreed_account, agreed_files = excluded.agreed_files",
+         agreed_account = excluded.agreed_account, agreed_files = excluded.agreed_files, \
+         agreed_protection = excluded.agreed_protection",
         params![
             id.raw(),
             row.state,
@@ -525,7 +562,8 @@ fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(), StoreErr
             row.unanswered,
             row.agreed.version,
             row.agreed.account.to_string(),
-            files.join(",")
+            listed(&row.agreed.files),
+            row.agreed.protection.word()
         ],
     )?;
     Ok(())
@@ -566,6 +604,7 @@ pub(crate) fn renamed(db: Db<'_>, account: &str, old: &str, new: &str) -> Result
         "UPDATE draft_answers SET server_id = ?3 WHERE account_id = ?1 AND server_id = ?2",
         [account, old, new],
     )?;
+    parcels::renamed(db, account, old, new)?;
     // Where the draft itself still says it (core, `writing/record.rs`).
     db.run(
         "UPDATE drafts SET fields = json_set(fields, '$.answers.server_id', ?3) WHERE json_valid(fields) \
@@ -625,7 +664,8 @@ fn end_draft_file(db: Db<'_>, file: i64, for_good: bool) -> Result<Vec<String>, 
     if deleted == 0 {
         db.run(
             "UPDATE draft_files SET dropped = 1, \
-             stored = CASE WHEN server_id IS NULL THEN stored END WHERE id = ?1",
+             stored = CASE WHEN server_id IS NULL THEN stored END, \
+             sha256 = CASE WHEN server_id IS NULL THEN sha256 END WHERE id = ?1",
             [file],
         )?;
         if !copies(db, "id = ?1", file)?.is_empty() {
@@ -652,6 +692,13 @@ pub(crate) fn drafts_not_on_server(db: Db<'_>, account: &str) -> Result<Vec<Draf
     ids.into_iter()
         .map(|id| DraftId::from_raw(id).ok_or_else(|| db.invalid(DRAFTS, "id")))
         .collect()
+}
+
+/// Deletes a draft with the rows of its files. The copies nobody needs any more.
+fn delete_with_files(db: Db<'_>, id: DraftId) -> Result<Vec<String>, StoreError> {
+    let gone = copies(db, "draft_id = ?1", id.raw())?;
+    db.run("DELETE FROM drafts WHERE id = ?1", [id.raw()])?;
+    unused(db, gone)
 }
 
 /// Those of the copies `gone` that no other file has: one that may still arrive in a draft that was left behind
@@ -744,7 +791,7 @@ fn drop_draft(db: Db<'_>, id: DraftId, dropped: bool) -> Result<Touched, StoreEr
 }
 
 impl Store {
-    fn draft_files(&self) -> DraftFiles {
+    pub(crate) fn draft_files(&self) -> DraftFiles {
         DraftFiles::new(self.data())
     }
 
@@ -1079,8 +1126,8 @@ impl Store {
                     if file.server_id.is_some() || file.asked {
                         db.run(
                             "INSERT INTO draft_files (draft_id, name, media_type, size, \
-                             content_id, server_id, asked, stored) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                             content_id, server_id, asked, stored, sha256) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             params![
                                 left,
                                 file.name.as_str(),
@@ -1090,7 +1137,8 @@ impl Store {
                                 file.server_id.as_ref().map(ServerId::as_str),
                                 file.asked,
                                 // Only its content tells whether one that arrives is this one.
-                                file.stored.as_ref().filter(|_| file.server_id.is_none())
+                                file.stored.as_ref().filter(|_| file.server_id.is_none()),
+                                file.sha256.filter(|_| file.server_id.is_none())
                             ],
                         )?;
                     }
@@ -1140,9 +1188,10 @@ impl Store {
                     }
                     touched.account(&account);
                 }
-                let gone = copies(db, "draft_id = ?1", id.raw())?;
-                db.run("DELETE FROM drafts WHERE id = ?1", [id.raw()])?;
-                Ok((unused(db, gone)?, touched))
+                let sealed = parcels::end(db, id, Ending::Discarded)?;
+                let mut gone = delete_with_files(db, id)?;
+                gone.extend(sealed);
+                Ok((gone, touched))
             })?;
             files.remove(&gone);
             Ok(touched)
@@ -1150,18 +1199,20 @@ impl Store {
         .await
     }
 
-    /// Deletes a draft with its files and its place in the outbox.
+    /// Deletes a draft with its files and its place in the outbox: it was sent. Its parcels are done with, and kept for a day.
     ///
     /// # Errors
     ///
-    /// The write errors of [`Store::add_account`].
+    /// [`StoreError::MayBeOut`] when one of its parcels is not settled, or its copy in Sent is still under way, and the write errors of
+    /// [`Store::add_account`].
     pub async fn delete_draft(&self, id: DraftId) -> Result<(), StoreError> {
         let files = self.draft_files();
         self.call(move |connection, path| {
             let gone = lasting(connection, path, |db| {
-                let gone = copies(db, "draft_id = ?1", id.raw())?;
-                db.run("DELETE FROM drafts WHERE id = ?1", [id.raw()])?;
-                unused(db, gone)
+                let sealed = parcels::end(db, id, Ending::Done)?;
+                let mut gone = delete_with_files(db, id)?;
+                gone.extend(sealed);
+                Ok(gone)
             })?;
             files.remove(&gone);
             Ok(())
@@ -1217,7 +1268,7 @@ impl Store {
     }
 
     /// Tidies up at the start: drafts the server has as they are and that nobody changed since `before`
-    /// go, and so do copies of files no draft has.
+    /// go, and so do parcels that are done with since a day, and copies of files that nothing names.
     ///
     /// # Errors
     ///
@@ -1233,11 +1284,13 @@ impl Store {
                        OR dropped = 1)",
                     [before.unix_millis()],
                 )?;
-                db.all(
+                let mut known = db.all(
                     "SELECT stored FROM draft_files WHERE stored IS NOT NULL",
                     [],
                     |row| row.get::<_, String>(0),
-                )
+                )?;
+                known.extend(parcels::tidy(db)?);
+                Ok(known)
             })?;
             files.sweep(&known.into_iter().collect::<HashSet<_>>())
         })
@@ -1283,6 +1336,25 @@ impl Store {
         self.draft_files().seal(copy, file)
     }
 
+    /// The same for a file that goes with a draft: its sum is taken from the disk, to be kept with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::begin_draft_copy`].
+    pub fn seal_draft_file(&self, copy: Copied, file: &File) -> Result<Copied, StoreError> {
+        let files = self.draft_files();
+        files.sum(files.seal(copy, file)?)
+    }
+
+    /// Opens a copy that has no row yet, to see that it is what was written. Blocks shortly.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when it is not there.
+    pub fn open_draft_copy(&self, copy: &Copied) -> Result<File, StoreError> {
+        self.draft_files().open(copy.name())
+    }
+
     /// Opens the copy a [`DraftFile::stored`] names. Blocks shortly.
     ///
     /// # Errors
@@ -1290,6 +1362,15 @@ impl Store {
     /// [`StoreError::Io`] when it is not there.
     pub fn open_draft_file(&self, stored: &str) -> Result<File, StoreError> {
         self.draft_files().open(stored)
+    }
+
+    /// Where the copy a [`DraftFile::stored`] names is, for reading it while a message is written. Blocks shortly.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidRow`] when no copy has such a name, [`StoreError::Io`] when it is not there.
+    pub fn draft_file_place(&self, stored: &str) -> Result<PathBuf, StoreError> {
+        self.draft_files().place_of(stored)
     }
 
     /// Adds a file to a draft; its number, or `None` when the draft is gone.
@@ -1328,6 +1409,7 @@ impl Store {
     ) -> Result<Option<i64>, StoreError> {
         self.call(move |connection, path| {
             let mut copy = file.copy.take();
+            let sha256 = copy.as_ref().and_then(Copied::sha256);
             let stored = copy.as_mut().map(|copy| copy.keep().to_owned());
             let added = lasting(connection, path, |db| {
                 if !db.exists("SELECT 1 FROM drafts WHERE id = ?1", [id.raw()])? {
@@ -1346,8 +1428,8 @@ impl Store {
                 let origin = file.origin.as_ref();
                 db.first(
                     "INSERT INTO draft_files (draft_id, name, media_type, size, content_id, \
-                     stored, server_id, origin_message, origin_attachment, origin_account, id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
+                     stored, server_id, origin_message, origin_attachment, origin_account, id, sha256) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) RETURNING id",
                     params![
                         id.raw(),
                         file.name.as_str(),
@@ -1360,6 +1442,7 @@ impl Store {
                         origin.map(|origin| origin.attachment.as_str()),
                         origin.map(|origin| origin.account.to_string()),
                         place,
+                        sha256,
                     ],
                     |row| row.get(0),
                 )
@@ -1383,12 +1466,13 @@ impl Store {
     pub async fn fill_draft_file(&self, file: i64, mut copy: Copied) -> Result<bool, StoreError> {
         self.call(move |connection, path| {
             let size = i64::try_from(copy.size()).unwrap_or(i64::MAX);
+            let sha256 = copy.sha256();
             let name = copy.keep().to_owned();
             let filled = lasting(connection, path, |db| {
                 Ok(db.run(
-                    "UPDATE draft_files SET stored = ?2, size = ?3 \
+                    "UPDATE draft_files SET stored = ?2, size = ?3, sha256 = ?4 \
                      WHERE id = ?1 AND stored IS NULL",
-                    params![file, name, size],
+                    params![file, name, size, sha256],
                 )? > 0)
             });
             if !matches!(filled, Ok(true)) {
@@ -1534,17 +1618,21 @@ impl Store {
         .await
     }
 
-    /// Takes a draft out of the outbox: it is a draft again.
+    /// Takes a draft out of the outbox: it is a draft again, and what it was sealed as is gone with it, both or neither.
     ///
     /// # Errors
     ///
-    /// The write errors of [`Store::add_account`].
+    /// [`StoreError::MayBeOut`] when one of its parcels was sent or may have been, and the write errors of [`Store::add_account`].
     pub async fn leave_outbox(&self, id: DraftId) -> Result<(), StoreError> {
+        let files = self.draft_files();
         self.call(move |connection, path| {
-            lasting(connection, path, |db| {
+            let gone = lasting(connection, path, |db| {
+                let gone = parcels::end(db, id, Ending::Draft)?;
                 db.run("DELETE FROM outbox WHERE draft_id = ?1", [id.raw()])?;
-                Ok(())
-            })
+                Ok(gone)
+            })?;
+            files.remove(&gone);
+            Ok(())
         })
         .await
     }

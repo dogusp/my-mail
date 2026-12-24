@@ -146,6 +146,12 @@ impl PostError {
         matches!(self, Self::Credential(error) if error.problem() == CredentialProblem::KeyringLocked)
     }
 
+    /// Whether it did not go because the caller could not write down that it goes: the server had nothing against it.
+    #[must_use]
+    pub const fn is_not_marked(&self) -> bool {
+        matches!(self, Self::NotSent(NotSent::NotMarked(_)))
+    }
+
     /// Those the user has to be told of: refused for good, or for now when that is all there is. Not those of whom the server only said
     /// that the account may not send any more.
     #[must_use]

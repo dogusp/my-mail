@@ -6,12 +6,13 @@
 
 use my_mail_compose::{
     AnswerKind, Attachment, AttachmentId, Draft, DraftSignature, EmbeddedPicture, Fragment,
-    Original, OriginalBody, OwnAddresses, PictureSource, Quote, Recipient, Sender, SentAt,
-    SignatureId,
+    MessageIdHeader, Original, OriginalBody, OwnAddresses, PictureSource, Quote, Recipient, Sender,
+    SentAt, SignatureId,
 };
 use my_mail_graph::{BodyContent, DraftKey, GraphClient, GraphError, MessageBody, MessageRecord};
 use my_mail_model::{
-    AccountId, ClaimedAddress, DisplayName, Mailbox as Person, SafeFileName, ServerId, Timestamp,
+    AccountId, ClaimedAddress, DisplayName, InternetId, Mailbox as Person, SafeFileName, ServerId,
+    Timestamp,
 };
 use my_mail_provider::{Body, Client};
 use my_mail_store::{
@@ -21,7 +22,8 @@ use my_mail_store::{
 
 use super::courier::Way;
 use super::record::{
-    Answered, Fields, Revived, graph_id, importance_number, revive, revive_text, seen, written,
+    Answered, Fields, Revived, Thread, graph_id, importance_number, revive, revive_text, seen,
+    written,
 };
 use super::server_draft::{Now, Trouble, compare, is_in_bin, new_key};
 use crate::mail::Mailbox;
@@ -40,6 +42,8 @@ pub(super) struct Fresh {
     pub(super) bytes: Option<Vec<u8>>,
     /// The copy it had in a stored draft that is gone, which stays on the disk until the next start.
     pub(super) stored: Option<String>,
+    /// What was noted of that copy ([`my_mail_store::DraftFile::sha256`]).
+    pub(super) sha256: Option<[u8; 32]>,
 }
 
 impl Fresh {
@@ -59,7 +63,14 @@ impl Fresh {
                 Some(store.copy_for_draft(&mut bytes.as_slice(), u64::MAX, &|| true)?)
             }
             (None, Some(stored)) => match store.open_draft_file(stored) {
-                Ok(mut source) => Some(store.copy_for_draft(&mut source, u64::MAX, &|| true)?),
+                Ok(mut source) => {
+                    let copy = store.copy_for_draft(&mut source, u64::MAX, &|| true)?;
+                    let is_it = copy.is_what_was_noted(self.sha256);
+                    if !is_it {
+                        tracing::error!("a file of a draft that is gone has changed on the disk");
+                    }
+                    is_it.then_some(copy)
+                }
                 Err(error) => {
                     // It keeps its place, where it is shown as one to attach again.
                     tracing::error!(%error, "a file of a draft that is gone is gone, too");
@@ -154,6 +165,7 @@ fn embedded(pictures: Vec<EmbeddedPicture>, fresh: &mut Vec<Fresh>) {
             origin: None,
             bytes: Some(picture.bytes),
             stored: None,
+            sha256: None,
         });
     }
 }
@@ -174,7 +186,7 @@ fn next_id(fresh: &[Fresh]) -> i64 {
 }
 
 /// The minutes the user's clock was ahead of UTC at `time`.
-fn offset_minutes(time: Timestamp) -> i32 {
+pub(super) fn offset_minutes(time: Timestamp) -> i32 {
     jiff::Timestamp::from_millisecond(time.unix_millis())
         .map(|time| jiff::tz::TimeZone::system().to_offset(time).seconds() / 60)
         .unwrap_or_default()
@@ -240,6 +252,10 @@ struct Text {
     kind: BodyKind,
     content: String,
     reply_to: Vec<Person>,
+    /// Its `Message-ID`, as far as somebody knows it.
+    internet_id: Option<InternetId>,
+    /// What came before it in the conversation, the oldest first.
+    references: Vec<InternetId>,
     parts: Vec<Part>,
 }
 
@@ -250,10 +266,17 @@ impl Text {
         if !body.is_whole {
             return Err(Trouble::Partial);
         }
+        let names = body.names.unwrap_or_default();
         Ok(Self {
             kind: body.kind,
             content: body.content,
             reply_to: body.reply_to,
+            internet_id: names.internet_id,
+            // Without `References` the one it answers stands for them (RFC 5322, 3.6.4), if it is one.
+            references: match (names.references.is_empty(), names.in_reply_to.len()) {
+                (true, 1) => names.in_reply_to,
+                _ => names.references,
+            },
             parts: Vec::new(),
         })
     }
@@ -263,6 +286,8 @@ impl Text {
             kind: body.kind,
             content: body.content,
             reply_to: body.reply_to,
+            internet_id: None,
+            references: Vec::new(),
             parts: body
                 .attachments
                 .into_iter()
@@ -361,12 +386,34 @@ pub(super) async fn answer<M: Mailbox>(
     aliases: Vec<String>,
     signature: DraftSignature,
 ) -> Result<Opening, Trouble> {
-    let text = text_of(&store, client.as_ref(), &message, kind).await?;
+    let mut text = text_of(&store, client.as_ref(), &message, kind).await?;
+    if text.internet_id.is_none() {
+        text.internet_id = name_of(&store, &message).await;
+    }
     tokio::task::spawn_blocking(move || {
         build_answer(message, text, kind, &from, &aliases, signature)
     })
     .await
     .map_err(|_| stopped())
+}
+
+/// The `Message-ID` that is known of a message without its header: a text that is kept has none. It is enough for the answer
+/// to be shown with what it answers.
+async fn name_of(store: &Store, message: &MessageToRead) -> Option<InternetId> {
+    let id = &message.message.server_id;
+    let known = store.internet_ids(message.message.account, vec![id.clone()]);
+    match known.await {
+        Ok(mut known) => known.remove(id),
+        Err(error) => {
+            tracing::warn!(%error, "an answer does not name what it answers");
+            None
+        }
+    }
+}
+
+/// An id as it stands in a header; `None` for one that cannot, as a stranger's can have any letters.
+fn in_header(id: &InternetId) -> Option<MessageIdHeader> {
+    format!("<{}>", id.as_str()).parse().ok()
 }
 
 fn build_answer(
@@ -388,8 +435,8 @@ fn build_answer(
         list_post: None,
         subject: summary.subject.clone(),
         sent: Some(SentAt::new(sent_at, offset_minutes(sent_at))),
-        message_id: None,
-        references: Vec::new(),
+        message_id: text.internet_id.as_ref().and_then(in_header),
+        references: text.references.iter().filter_map(in_header).collect(),
         body: match text.kind {
             BodyKind::Html => OriginalBody::Html(&text.content),
             BodyKind::Text => OriginalBody::Text(&text.content),
@@ -430,6 +477,7 @@ fn build_answer(
                 }),
                 bytes: None,
                 stored: None,
+                sha256: None,
             });
         }
     }
@@ -441,6 +489,8 @@ fn build_answer(
     } else {
         Vec::new()
     };
+    let answering = draft.answering.as_ref();
+    let thread = answering.map(|answering| Thread::from(&answering.headers));
     let author = summary.from.as_ref().or(summary.sender.as_ref());
     Opening {
         extra: Extra {
@@ -449,6 +499,7 @@ fn build_answer(
                 account: summary.account.to_string(),
                 message: summary.id.raw(),
                 server_id: summary.server_id.to_string(),
+                thread: thread.unwrap_or_default(),
             }),
             sender_only,
             quote_from: author.map(|who| who.label().to_owned()).unwrap_or_default(),
@@ -667,6 +718,7 @@ pub(super) async fn keep(store: &Store, fetched: Fetched) -> Result<Opening, Tro
                 }),
                 bytes: None,
                 stored: None,
+                sha256: None,
             });
         }
         embedded(read.embedded, &mut opening.fresh);

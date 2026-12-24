@@ -63,6 +63,7 @@ fn main() {
         content: Attached::File(FileContent::File {
             path,
             size: SIZE as u64,
+            sha256: None,
         }),
     }];
     let mail = folder.path().join("large.eml");

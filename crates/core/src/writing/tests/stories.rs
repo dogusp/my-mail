@@ -394,6 +394,48 @@ pub(super) fn story() -> impl Strategy<Value = Vec<Step>> {
     })
 }
 
+/// A story in which my-mail reaches nobody: the steps that need no server.
+pub(super) fn story_here() -> impl Strategy<Value = Vec<Step>> {
+    let n = any::<u8>;
+    let step = prop_oneof![
+        8 => Just(vec![Step::Type]),
+        2 => Just(vec![Step::Give]),
+        2 => Just(vec![Step::Address]),
+        3 => Just(vec![Step::Attach]),
+        1 => n().prop_map(|which| vec![Step::RemoveFile(which)]),
+        6 => Just(vec![Step::Send]),
+        4 => Just(vec![Step::Type, Step::Attach, Step::Send, Step::Run(60)]),
+        2 => Just(vec![Step::Close]),
+        2 => Just(vec![Step::Discard]),
+        2 => Just(vec![Step::UndoDiscard]),
+        3 => n().prop_map(|how| vec![Step::Open(how)]),
+        3 => Just(vec![Step::TakeBack]),
+        2 => Just(vec![Step::SendWithoutFiles]),
+        2 => Just(vec![Step::DeleteUnsent]),
+        2 => Just(vec![Step::SetAccount]),
+        1 => Just(vec![Step::Mute]),
+        2 => Just(vec![Step::Turn]),
+        2 => any::<bool>().prop_map(|is_long| vec![Step::UndoTime(is_long)]),
+        2 => Just(vec![Step::Quit]),
+        3 => Just(vec![Step::Kill]),
+        1 => (end(), any::<bool>()).prop_map(|(end, room)| vec![Step::WithoutFilesFull(end, room)]),
+        9 => (0_u8..60).prop_map(|millis| vec![Step::Run(millis)]),
+    ];
+    proptest::collection::vec(step, 1..24).prop_map(|steps| steps.into_iter().flatten().collect())
+}
+
+/// What went wrong once without a connection.
+pub(super) fn cases_here() -> Vec<Vec<Step>> {
+    use Step::{Attach, Kill, Quit, Run, Send, TakeBack, Type, UndoTime};
+    vec![
+        // It ends while Send can still be undone, and at the next start nothing has to be written down.
+        vec![UndoTime(true), Type, Attach, Send, Run(60), Kill],
+        vec![UndoTime(true), Type, Attach, Send, Quit],
+        // It ends before it hears that the mail is taken back.
+        vec![Type, Attach, Send, Run(60), TakeBack, Kill],
+    ]
+}
+
 /// What went wrong once, as the steps that showed it.
 #[allow(clippy::too_many_lines, reason = "one case after the other")]
 pub(super) fn cases() -> Vec<Vec<Step>> {

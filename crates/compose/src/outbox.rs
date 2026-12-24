@@ -9,7 +9,9 @@
 //! For the promise to hold, the engine
 //! 1. writes the item down after [`begin`](OutboxItem::begin) and **before** it makes the request,
 //! 2. reports an answer with the [`AttemptId`] it was for, however late it comes,
-//! 3. passes every item through [`restored`](OutboxItem::restored) when the program starts.
+//! 3. passes every item through [`restored`](OutboxItem::restored) when the program starts, or through
+//!    [`restored_unsent`](OutboxItem::restored_unsent) when it has written proof that the last attempt did not reach the
+//!    point from which nobody knows.
 //!
 //! ```text
 //!          hold over                begin                accepted
@@ -26,7 +28,8 @@ use std::time::Duration;
 
 use my_mail_model::Timestamp;
 
-/// How often a message is tried without asking the user. Waiting for a connection does not count.
+/// How often a message is tried without asking the user. Waiting for a connection does not count, nor does a server that ended
+/// the conversation before it had the message.
 pub const MAX_ATTEMPTS: u32 = 8;
 
 /// How long "Undo" is offered after "Send" (DESIGN §3.8).
@@ -97,6 +100,9 @@ pub enum Wait {
     SignIn,
     /// The time the server asked for, or the pause before another attempt.
     Until(Timestamp),
+    /// The same pause after the server was reached and ended the conversation before it had the message. That was no answer
+    /// to the message, so it does not count as a try, however often it happens; the user sees that it waits, and for what.
+    Reached(Timestamp),
 }
 
 /// Why a message was not sent and will not be without the user.
@@ -116,6 +122,9 @@ pub enum FailureReason {
     /// The address in From is not one the account may use.
     #[error("the account may not send from this address")]
     FromRefused,
+    /// An address has letters outside ASCII before the `@`, and the account's server cannot send to such ones.
+    #[error("the server cannot send to an international address")]
+    InternationalAddress,
     /// A file could not be read or uploaded.
     #[error("a file could not be uploaded")]
     AttachmentFailed,
@@ -168,6 +177,9 @@ pub enum Outcome {
     /// It certainly did not reach the server or was turned away for now (no connection, "try again
     /// later"): worth another attempt after the wait.
     NotAccepted(Wait),
+    /// It was not made, for a reason on this side: my-mail is ending, or the disk had no room for the note that has to come before
+    /// it. Another goes after the wait, and it does not count as a try.
+    NotMade(Wait),
     /// The server refused it for good.
     Refused(FailureReason),
     /// The connection ended after the request went out, or the answer makes no sense.
@@ -251,7 +263,8 @@ impl OutboxItem {
     #[must_use]
     pub fn restored(record: Record) -> Self {
         let state = match record.state {
-            State::Held { .. } | State::Queued(Wait::Connection | Wait::SignIn) => {
+            State::Held { .. }
+            | State::Queued(Wait::Connection | Wait::SignIn | Wait::Reached(_)) => {
                 State::Queued(Wait::Nothing)
             }
             State::Sending(attempt) => State::Unknown(attempt),
@@ -269,6 +282,24 @@ impl OutboxItem {
             unanswered: record.unanswered || begun > 0,
             uploads_pending: record.uploads_pending,
         }
+    }
+
+    /// The same for an item whose last attempt certainly did not hand the message over: whoever makes the attempts writes down
+    /// the moment from which nobody knows, and there is no such note. So one that was being sent goes by itself again.
+    ///
+    /// Only the last attempt is meant. One that is [`Unknown`](State::Unknown) stays so, and so does the doubt about an earlier
+    /// one ([`was_unanswered`](Self::was_unanswered)).
+    #[must_use]
+    pub fn restored_unsent(record: Record) -> Self {
+        let State::Sending(attempt) = record.state else {
+            return Self::restored(record);
+        };
+        Self::restored(Record {
+            state: State::Queued(Wait::Nothing),
+            // It was begun, whatever the count says: its number is not given again.
+            attempts: record.attempts.max(attempt.raw()),
+            ..record
+        })
     }
 
     /// The item for writing down.
@@ -308,7 +339,7 @@ impl OutboxItem {
         !self.uploads_pending
             && match self.state {
                 State::Queued(Wait::Nothing) => true,
-                State::Queued(Wait::Until(time)) => time <= now,
+                State::Queued(Wait::Until(time) | Wait::Reached(time)) => time <= now,
                 _ => false,
             }
     }
@@ -432,6 +463,10 @@ impl OutboxItem {
                 self.retry(wait);
                 Ok(())
             }
+            Outcome::NotMade(wait) if is_current => {
+                self.state = State::Queued(wait);
+                Ok(())
+            }
             Outcome::Refused(reason) if is_current => {
                 self.state = State::Failed(reason);
                 Ok(())
@@ -442,7 +477,7 @@ impl OutboxItem {
 
     /// Puts it back in the queue, or gives up when it was tried often enough.
     fn retry(&mut self, wait: Wait) {
-        if !matches!(wait, Wait::Connection | Wait::SignIn) {
+        if !matches!(wait, Wait::Connection | Wait::SignIn | Wait::Reached(_)) {
             self.counted = self.counted.saturating_add(1);
         }
         self.state = if self.counted >= MAX_ATTEMPTS {
@@ -721,6 +756,88 @@ mod tests {
         assert_eq!(restored(odd), odd);
     }
 
+    #[test]
+    fn a_server_that_ends_the_conversation_costs_no_try() {
+        let mut item = queued();
+        let later = Timestamp::from_unix_millis(1_000_001);
+        for _ in 0..3 * MAX_ATTEMPTS {
+            let attempt = item.begin(later).unwrap();
+            item.finish(attempt, Outcome::NotAccepted(Wait::Reached(later)))
+                .unwrap();
+            assert_eq!(item.state(), State::Queued(Wait::Reached(later)));
+            assert!(!item.is_ready(NOW) && item.is_ready(later) && item.can_take_back());
+        }
+        assert_eq!(item.record().counted, 0);
+        // The pause is ours, not the server's: the next start does not keep it.
+        assert!(OutboxItem::restored(item.record()).is_ready(NOW));
+        // A connection that comes back ends it.
+        item.wait_for(Wait::Nothing).unwrap();
+        assert!(item.is_ready(NOW));
+        // Neither does one that was not made.
+        let attempt = item.begin(later).unwrap();
+        item.finish(attempt, Outcome::NotMade(Wait::Until(later)))
+            .unwrap();
+        assert_eq!(item.state(), State::Queued(Wait::Until(later)));
+        assert!(
+            item.finish(attempt, Outcome::NotMade(Wait::Nothing))
+                .is_err()
+        );
+        assert_eq!(item.record().counted, 0);
+    }
+
+    #[test]
+    fn an_attempt_that_certainly_did_not_leave_goes_by_itself_after_a_restart() {
+        let (item, first) = sending();
+        let mut unsent = OutboxItem::restored_unsent(item.record());
+        assert_eq!(unsent.state(), State::Queued(Wait::Nothing));
+        assert!(!unsent.was_unanswered());
+        let second = unsent.begin(NOW).unwrap();
+        assert!(
+            second > first,
+            "a late answer to the first is not the second's"
+        );
+        // A record whose count is behind its state.
+        let odd = Record {
+            attempts: 0,
+            ..item.record()
+        };
+        assert_eq!(OutboxItem::restored_unsent(odd).record().attempts, 1);
+    }
+
+    #[test]
+    fn a_doubt_outlives_an_attempt_that_did_not_leave() {
+        let (mut item, first) = sending();
+        item.finish(first, Outcome::NoAnswer).unwrap();
+        // Nothing was tried after it: that is still the question.
+        assert_eq!(
+            OutboxItem::restored_unsent(item.record()).state(),
+            State::Unknown(first)
+        );
+        item.send_again().unwrap();
+        item.begin(NOW).unwrap();
+        let unsent = OutboxItem::restored_unsent(item.record());
+        assert!(unsent.is_ready(NOW), "the user said so");
+        assert!(unsent.was_unanswered());
+        // Everything else is as after any other end.
+        for state in [
+            State::Held { until: NOW },
+            State::Queued(Wait::SignIn),
+            State::Queued(Wait::Until(NOW)),
+            State::Failed(FailureReason::Refused),
+            State::Sent,
+            State::TakenBack,
+        ] {
+            let record = Record {
+                state,
+                ..item.record()
+            };
+            assert_eq!(
+                OutboxItem::restored_unsent(record),
+                OutboxItem::restored(record)
+            );
+        }
+    }
+
     /// What can happen to a message, in any order.
     #[derive(Debug, Clone, Copy)]
     enum Happens {
@@ -728,9 +845,10 @@ mod tests {
         TakeBack,
         Uploads(bool),
         Wait(bool),
-        /// The engine begins if it may; the request reaches the server or not.
+        /// The engine begins if it may; the request reaches the server or not. What was not `marked` cannot have.
         Begin {
             arrives: bool,
+            is_marked: bool,
         },
         /// The answer to attempt `n` (counted from the last) comes, or is lost.
         Answer {
@@ -741,6 +859,8 @@ mod tests {
         Fail,
         SendAgain,
         Restart,
+        /// By an engine that marks the moment from which nobody knows.
+        RestartMarked,
     }
 
     fn happens() -> impl Strategy<Value = Happens> {
@@ -749,12 +869,16 @@ mod tests {
             Just(Happens::TakeBack),
             any::<bool>().prop_map(Happens::Uploads),
             any::<bool>().prop_map(Happens::Wait),
-            any::<bool>().prop_map(|arrives| Happens::Begin { arrives }),
+            (any::<bool>(), any::<bool>()).prop_map(|(arrives, is_marked)| Happens::Begin {
+                arrives: arrives && is_marked,
+                is_marked,
+            }),
             (0_usize..3, any::<bool>()).prop_map(|(back, lost)| Happens::Answer { back, lost }),
             Just(Happens::Look),
             Just(Happens::Fail),
             Just(Happens::SendAgain),
             Just(Happens::Restart),
+            Just(Happens::RestartMarked),
         ]
     }
 
@@ -771,6 +895,7 @@ mod tests {
             let mut item = OutboxItem::new(NOW, undo, false);
             // Whether each attempt reached the server.
             let mut arrived: Vec<bool> = Vec::new();
+            let mut is_last_marked = false;
             let mut risks_taken = 0;
             for event in events {
                 let before = item;
@@ -787,8 +912,9 @@ mod tests {
                         let wait = if wait { Wait::Connection } else { Wait::Nothing };
                         let _ = item.wait_for(wait);
                     }
-                    Happens::Begin { arrives } => {
+                    Happens::Begin { arrives, is_marked } => {
                         if let Ok(attempt) = item.begin(NOW) {
+                            is_last_marked = is_marked;
                             arrived.push(arrives);
                             prop_assert_eq!(attempt.raw() as usize, arrived.len());
                             prop_assert!(!before.uploads_pending());
@@ -800,6 +926,9 @@ mod tests {
                         let outcome = match (lost, arrived[index]) {
                             (true, _) => Outcome::NoAnswer,
                             (false, true) => Outcome::Accepted,
+                            (false, false) if index % 2 == 0 => {
+                                Outcome::NotAccepted(Wait::Reached(NOW))
+                            }
                             (false, false) => Outcome::NotAccepted(Wait::Nothing),
                         };
                         let _ = item.finish(attempt, outcome);
@@ -820,6 +949,13 @@ mod tests {
                         }
                     }
                     Happens::Restart => item = OutboxItem::restored(item.record()),
+                    Happens::RestartMarked => {
+                        item = if is_last_marked {
+                            OutboxItem::restored(item.record())
+                        } else {
+                            OutboxItem::restored_unsent(item.record())
+                        };
+                    }
                 }
                 let copies = arrived.iter().filter(|arrived| **arrived).count();
                 prop_assert!(copies <= 1 + risks_taken, "{} copies", copies);

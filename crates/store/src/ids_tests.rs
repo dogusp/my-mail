@@ -121,25 +121,28 @@ impl Bench {
 }
 
 /// The columns that hold a message's id at the server.
-const RENAMED: [(&str, &str); 9] = [
+const RENAMED: [(&str, &str); 11] = [
     ("draft_answers", "server_id"),
+    ("draft_copies", "server_id"),
     ("draft_files", "origin_message"),
     ("drafts", "server_id"),
     ("mailbox_missing", "server_id"),
     ("message_deletions", "server_id"),
     ("messages", "server_id"),
     ("missing_messages", "server_id"),
+    ("parcels", "copy_id"),
     ("snoozes", "server_id"),
     ("step_changes", "server_id"),
 ];
 
 /// Those that hold the id of something else.
-const OTHERS: [(&str, &str); 14] = [
+const OTHERS: [(&str, &str); 15] = [
     // An adapter's note of where a message was when its move began: it is about that place, so it stays as it was written.
     ("message_shadows", "begun"),
     ("agenda_events", "series_id"),
     // Of a folder.
     ("folder_changes", "server_parent"),
+    ("parcels", "sent_folder"),
     // Of an event.
     ("meeting_answers", "event_id"),
     // Of an attachment, which goes with its message's.
@@ -159,7 +162,7 @@ const OTHERS: [(&str, &str); 14] = [
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 126] = [
+const NO_IDS: [&str; 148] = [
     "account_addresses.address_key",
     "account_capabilities.sending",
     "account_capabilities.sent_copy",
@@ -172,6 +175,7 @@ const NO_IDS: [&str; 126] = [
     "account_dav_servers.origin",
     "account_dav_servers.service",
     "account_permissions.permission",
+    "account_sending.copies_by_hand",
     "account_servers.incoming_encryption",
     "account_servers.incoming_host",
     "account_servers.incoming_login",
@@ -215,12 +219,17 @@ const NO_IDS: [&str; 126] = [
     "contents.hash",
     "draft_answers.internet_id",
     "draft_answers.refs",
+    "draft_copies.internet_id",
+    "draft_copies.state",
     "draft_files.content_id",
     "draft_files.media_type",
     "draft_files.name",
     "draft_files.origin_account",
+    "draft_files.sha256",
     "draft_files.stored",
     "drafts.body",
+    "drafts.meeting",
+    "drafts.purpose",
     "drafts.seen",
     "drafts.server_key",
     "drafts.written",
@@ -269,7 +278,24 @@ const NO_IDS: [&str; 126] = [
     "messages.subject_key",
     "outbox.agreed_account",
     "outbox.agreed_files",
+    "outbox.agreed_protection",
     "outbox.state",
+    "parcel_ids.first_id",
+    "parcel_ids.internet_id",
+    "parcels.copy",
+    "parcels.copy_file",
+    "parcels.copy_sha256",
+    "parcels.file",
+    "parcels.files",
+    "parcels.internet_id",
+    "parcels.protection",
+    "parcels.recipients",
+    "parcels.refused",
+    // Of Gmail and Microsoft, whose ids do not change.
+    "parcels.remote",
+    "parcels.sender",
+    "parcels.sha256",
+    "parcels.state",
     "picture_senders.address_key",
     "picture_senders.name",
     "recent_searches.text",
@@ -337,7 +363,13 @@ fn a_new_id_is_written_everywhere_and_nobody_elses_is_touched() {
          INSERT INTO draft_files (draft_id, name, media_type, size, origin_account, origin_message, origin_attachment) \
             VALUES (1, 'a', '', 1, '{{account}}', 'old', 'x'), (1, 'b', '', 1, '{other}', 'old', 'x');
          INSERT INTO draft_answers VALUES (3, '{{account}}', {number}, 'old', NULL, ''), \
-            (4, '{other}', 77, 'old', NULL, '');"
+            (4, '{other}', 77, 'old', NULL, '');
+         INSERT INTO parcels (position, version, account_id, files, protection, internet_id, written_at, \
+            utc_offset_minutes, sender, recipients, file, size, sha256, is_8bit, is_international, copy_id, done_at) \
+            SELECT 0, 1, id, '', 'none', id || '@example.com', 5, 0, 'me@example.com', '[]', id, 9, zeroblob(32), 0, 0, \
+            'old', 7 FROM accounts;
+         INSERT INTO draft_copies (draft_id, account_id, server_id, internet_id, size, revision, is_readable, state, asked_at) \
+            SELECT 1, id, 'old', 'three@example.com', 9, 1, 1, 'there', 5 FROM accounts;"
     ).replace("{{}}", "{}"));
     // The deletion is of a folder nobody shows the message in, so it only waits.
     let touched = bench.rename("old", "new");

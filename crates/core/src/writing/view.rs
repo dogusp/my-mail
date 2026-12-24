@@ -892,6 +892,9 @@ pub enum SendBlocker {
     TooLong,
     /// It cannot be written down on this computer, and nothing is sent that is not.
     NotKept(Problem),
+    /// Another device sent this draft, which became known only after Send was pressed: nobody gets it twice unasked. What is written here is
+    /// a draft of its own now, as [`Notice::ChangedElsewhere`] has said before this, and goes when Send is pressed again.
+    SentElsewhere,
 }
 
 /// What is asked before a mail is sent.

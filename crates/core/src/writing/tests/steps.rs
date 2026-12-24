@@ -46,6 +46,27 @@ async fn sends_whatever_was_refused(bench: &mut Bench, compose: ComposeId) -> Dr
         other => panic!("{other:?}"),
     };
     assert!(bench.graph.sent().is_empty(), "nothing goes without it");
+    // A file that this computer cannot read (another program holds it, on Windows) is a fault of another kind.
+    let fault = |state: &DraftState| {
+        let mut files = state.files.iter().filter(|one| one.id == file);
+        files.find_map(|one| match one.progress {
+            FileProgress::Failed(fault) => Some(fault),
+            _ => None,
+        })
+    };
+    let told = bench.heard.iter().rev().find_map(|event| match event {
+        WritingEvent::State(state) if state.compose == compose => fault(state),
+        _ => None,
+    });
+    let fault = match told {
+        Some(told) => told,
+        None => fault(&bench.state(compose, |state| fault(state).is_some()).await).unwrap(),
+    };
+    assert_eq!(
+        fault,
+        FileFault::Refused,
+        "not the server's refusal: file {file}"
+    );
     let rows = bench.store.drafts().await.unwrap();
     let kept = rows[0].files.iter().find(|one| one.id == file).unwrap();
     let mut bytes = Vec::new();

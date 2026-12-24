@@ -111,13 +111,14 @@ mod tests {
 
     /// Every table. One that is new belongs here and in ARCHITECTURE §9.2, once it is decided whether
     /// the question before an account is removed has to count it.
-    const TABLES: [(&str, Fate); 57] = [
+    const TABLES: [(&str, Fate); 61] = [
         ("account_addresses", Elsewhere),
         ("account_capabilities", Elsewhere),
         ("account_dav_hosts", Taste),
         ("account_dav_servers", Taste),
         ("account_permissions", Elsewhere),
         ("account_servers", Taste),
+        ("account_sending", Elsewhere),
         ("accounts", Elsewhere),
         ("action_steps", Counted),
         ("agenda_events", Elsewhere),
@@ -130,6 +131,7 @@ mod tests {
         ("confirmed_folders", Taste),
         ("contents", Elsewhere),
         ("draft_answers", Counted),
+        ("draft_copies", Elsewhere),
         ("draft_files", Counted),
         ("drafts", Counted),
         ("drafts_to_list", Elsewhere),
@@ -153,6 +155,8 @@ mod tests {
         ("messages", Elsewhere),
         ("missing_messages", Elsewhere),
         ("outbox", Counted),
+        ("parcel_ids", Taste),
+        ("parcels", Counted),
         ("picture_senders", Taste),
         ("read_marks", Counted),
         ("recent_folders", Taste),

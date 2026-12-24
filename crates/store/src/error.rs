@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use my_mail_model::{AccountId, FolderId, SortBy};
+use my_mail_model::{AccountId, DraftId, FolderId, SortBy};
 use rusqlite::{ErrorCode, ffi};
 
 /// The underlying error of a file-system or database failure.
@@ -193,6 +193,13 @@ pub enum StoreError {
         id: AccountId,
     },
 
+    /// A parcel of this mail was sent, or may have been, so its trace is not given up. Nothing was changed.
+    #[error("the mail may be out")]
+    MayBeOut {
+        /// The mail.
+        draft: DraftId,
+    },
+
     /// A new order of the accounts does not name every account exactly once; the accounts
     /// changed since the list was read. Nothing was changed.
     #[error("the new order does not match the accounts")]
@@ -264,6 +271,7 @@ impl StoreError {
             | Self::MailboxNotDone { .. }
             | Self::TrustedTooMuch { .. }
             | Self::InboxStaysInbox { .. }
+            | Self::MayBeOut { .. }
             | Self::OrderMismatch
             | Self::FolderNotFound { .. }
             | Self::WindowTooLarge { .. }
@@ -297,6 +305,7 @@ impl StoreError {
             | Self::MailboxNotDone { .. }
             | Self::TrustedTooMuch { .. }
             | Self::InboxStaysInbox { .. }
+            | Self::MayBeOut { .. }
             | Self::OrderMismatch
             | Self::FolderNotFound { .. }
             | Self::WindowTooLarge { .. }

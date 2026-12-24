@@ -13,7 +13,7 @@ use crate::providers::tests::{mailbox, some_servers};
 use crate::testing::path;
 
 /// The tables of an account that stay.
-const STAYS: [&str; 22] = [
+const STAYS: [&str; 24] = [
     "account_addresses",
     "account_capabilities",
     "account_dav_hosts",
@@ -32,6 +32,8 @@ const STAYS: [&str; 22] = [
     "entries_to_remove",
     "offline_months",
     "outbox",
+    "parcel_ids",
+    "parcels",
     "picture_senders",
     "recent_searches",
     "signature_choices",

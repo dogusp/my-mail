@@ -21,13 +21,16 @@ mod proof;
 mod quitting;
 mod reviewed;
 mod right_before;
+mod sealed;
+mod sealing;
 mod sending;
 mod sources;
 mod steps;
 mod stories;
 mod support;
+mod upgraded;
 mod windows;
 mod wire;
 mod world;
 
-pub(super) use support::OutboxGate;
+pub(super) use support::WriteGate;

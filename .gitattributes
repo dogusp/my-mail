@@ -8,3 +8,5 @@
 *.ttf binary
 *.otf binary
 *.deb binary
+# Files of other programs, byte for byte as they wrote them.
+crates/ical/tests/corpus/** -text

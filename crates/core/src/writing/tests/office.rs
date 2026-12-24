@@ -178,7 +178,7 @@ fn bare(id: &str) -> String {
 }
 
 /// A message as its bytes say it. Its id, and where it is, the caller knows.
-fn read(raw: &[u8]) -> Mail {
+pub(super) fn read(raw: &[u8]) -> Mail {
     let mime = Mime::read(raw.to_vec()).unwrap();
     let view = mime.message();
     let addresses = |all: my_mail_mime::Addresses| -> Vec<String> {

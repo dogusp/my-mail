@@ -1,4 +1,7 @@
+use std::io::Write as _;
+
 use my_mail_model::{DeltaCursor, FolderRole, NewAccount, RemoteMessage};
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 use super::*;
@@ -77,6 +80,7 @@ fn queued(state: &str) -> OutboxRow {
             version: 3,
             account: AccountId::from_bytes([7; 16]).unwrap(),
             files: vec![4, 5],
+            protection: Protection::Signed,
         },
     }
 }
@@ -656,6 +660,43 @@ async fn only_what_the_server_has_whole_is_tidied_away() {
         .collect();
     assert_eq!(left, kept);
     assert_eq!(copies_on_disk(&store), 1);
+}
+
+/// What was noted of a file's bytes stays with it wherever it goes, and goes with its copy.
+#[tokio::test]
+async fn a_file_keeps_the_sum_of_its_bytes() {
+    let sum = |bytes: &[u8]| Some(<[u8; 32]>::from(Sha256::digest(bytes)));
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "sums")).await.unwrap();
+    let files = async |id| store.draft(id).await.unwrap().unwrap().files;
+
+    // One that is copied, and one that comes from the network.
+    let copy = store
+        .copy_for_draft(&mut &b"a file"[..], 100, &|| true)
+        .unwrap();
+    assert_eq!(copy.sha256(), sum(b"a file"));
+    assert!(copy.is_what_was_noted(None) && copy.is_what_was_noted(sum(b"a file")));
+    assert!(!copy.is_what_was_noted(sum(b"a fire")));
+    let mut here = file("a.txt");
+    here.copy = Some(copy);
+    store.add_draft_file(id, here).await.unwrap();
+    let far = store.add_draft_file(id, file("b.txt")).await.unwrap();
+    assert_eq!(files(id).await[1].sha256, None);
+    let (copy, mut to) = store.begin_draft_copy().unwrap();
+    to.write_all(b"from far").unwrap();
+    let copy = store.seal_draft_file(copy, &to).unwrap();
+    assert!(store.fill_draft_file(far.unwrap(), copy).await.unwrap());
+    let sums: Vec<_> = files(id).await.iter().map(|file| file.sha256).collect();
+    assert_eq!(sums, [sum(b"a file"), sum(b"from far")]);
+
+    // One the server was asked to take, and may have: it is known there by its content only.
+    store.draft_asked(id).await.unwrap();
+    store.draft_file_asked(far.unwrap()).await.unwrap();
+    let to = self::account(&store, 2).await;
+    let left = store.move_draft(id, to, "new".to_owned()).await;
+    let left = left.unwrap().expect("something is left behind");
+    assert_eq!(files(left).await[0].sha256, sum(b"from far"));
 }
 
 /// A draft gives way to a newer one of the server's only as long as it is the one that was compared.

@@ -18,6 +18,8 @@
 //! for a message that was sent or deleted on another device while it waited.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_compose::{Evidence, FailureReason, OutboxItem, Outcome, State, UndoWindow, Wait};
@@ -30,8 +32,10 @@ use tokio::task::{AbortHandle, Id};
 use tokio::time::Instant;
 
 use super::courier::{Courier, Errand, Way};
+use super::fetching::Sources;
 use super::hub::{DISCARDED, Hub, Report, SAVED, SENT};
 use super::record::{Fields, graph_id, read_outbox, reason_of, reason_word, write_outbox};
+use super::seal::{NotSealed, Then, seal_and_keep};
 use super::server_draft::{
     self, CheckEnd, Cleared, Discarded, End, Found, Leave, Left, Other, PastChange, Remedy,
     TextEnd, Thrown, Trouble, later, new_key, outcome, throw_away,
@@ -74,6 +78,8 @@ enum What {
     Send(my_mail_compose::AttemptId),
     Look,
     Discard,
+    /// The message is made, whole, for the outgoing server.
+    Seal,
 }
 
 struct Job {
@@ -113,6 +119,9 @@ pub(super) struct Parcel<M> {
     trouble: Option<Problem>,
     pause: Pause,
     tries: usize,
+    /// When it is sealed again after the disk refused that, and how often it did.
+    seal_again: Option<(Instant, Timestamp)>,
+    seal_tries: usize,
     /// Somebody looked whether it was sent.
     looked: bool,
     /// What the user wants left behind: a copy that may be out, or one that was deleted (whoever opens
@@ -173,6 +182,8 @@ impl<M> Parcel<M> {
             trouble: None,
             pause: Pause::Nothing,
             tries: 0,
+            seal_again: None,
+            seal_tries: 0,
             looked: false,
             leave: Leave::default(),
             cleared: None,
@@ -188,7 +199,7 @@ impl<M> Parcel<M> {
             row,
         };
         if let Some(outbox) = parcel.row.outbox.clone() {
-            let item = read_outbox(&outbox);
+            let item = read_outbox(&outbox, &parcel.row.parcels);
             // The wait was for sending it; throwing it away does not wait for that.
             if let State::Queued(Wait::Until(at)) = item.state()
                 && !parcel.row.dropped
@@ -273,6 +284,8 @@ impl<M> Parcel<M> {
         }
         self.tries = 0;
         self.trouble = None;
+        self.seal_again = None;
+        self.seal_tries = 0;
     }
 
     /// There is something new to save: what the server refused before may do now.
@@ -301,6 +314,35 @@ impl<M> Parcel<M> {
             self.lift();
             self.tries = 0;
         }
+    }
+
+    /// Whether it is the bytes it was sealed as that go, and they are what is agreed to. At the server's own draft there
+    /// is nothing to seal.
+    fn is_made(&self) -> bool {
+        let parcels = &self.row.parcels;
+        self.way == Way::ServerDraft
+            || !parcels.is_empty()
+                && parcels
+                    .iter()
+                    .all(|one| Some(&one.made_of) == self.agreed.as_ref())
+    }
+
+    /// Something else is agreed to, or nothing: what is being sealed is not wanted any more.
+    fn end_seal(&mut self) {
+        if let Some(job) = self.job.take_if(|job| job.what == What::Seal) {
+            job.work.abort();
+        }
+        self.seal_again = None;
+        self.seal_tries = 0;
+    }
+
+    /// It is a draft again, and not on its way.
+    fn is_out(&mut self) {
+        self.end_seal();
+        (self.item, self.agreed) = (None, None);
+        (self.hold, self.told, self.unwritten) = (None, None, None);
+        // The store has them no more, nor their files.
+        self.row.parcels.clear();
     }
 
     fn lift(&mut self) {
@@ -355,7 +397,7 @@ impl<M> Parcel<M> {
         if let Some(fault) = self.faults.get(&file) {
             return FileProgress::Failed(*fault);
         }
-        if row.server_id.is_some() {
+        if self.way.is_there(row) {
             return FileProgress::Ready;
         }
         match &self.file {
@@ -467,10 +509,24 @@ impl<M> Parcel<M> {
         left_out
     }
 
+    /// Whether the draft is what was agreed to, however it is to be protected.
+    fn is_as_agreed(&self) -> bool {
+        self.agreed.as_ref().is_some_and(|agreed| {
+            let there = Agreed {
+                protection: agreed.protection,
+                ..self.row.as_it_is()
+            };
+            there == *agreed
+        })
+    }
+
     /// What is agreed to when it goes without `files`.
     fn agreed_without(&self, files: &[i64]) -> Agreed {
         let mut agreed = self.row.as_it_is();
         agreed.files.retain(|file| !files.contains(file));
+        if let Some(before) = &self.agreed {
+            agreed.protection = before.protection;
+        }
         agreed
     }
 
@@ -570,7 +626,8 @@ impl<M> Parcel<M> {
             Pause::Connection(at) | Pause::Until(at, _) => Some(at),
             Pause::Nothing | Pause::SignIn => None,
         };
-        [tick, pause, self.discard_at, self.unwritten]
+        let seal = self.seal_again.map(|(at, _)| at);
+        [tick, pause, seal, self.discard_at, self.unwritten]
             .into_iter()
             .flatten()
             .filter(|at| *at > now)
@@ -582,6 +639,13 @@ impl<M> Parcel<M> {
         let wait = after.unwrap_or(pauses[self.tries.min(pauses.len() - 1)]);
         self.tries = self.tries.saturating_add(1);
         self.pause = Pause::Until(now + wait, later(Timestamp::now(), Some(wait)));
+    }
+
+    /// Seals it again after the next of `pauses`.
+    fn seal_later(&mut self, now: Instant, pauses: &[Duration; 4]) {
+        let wait = pauses[self.seal_tries.min(pauses.len() - 1)];
+        self.seal_tries = self.seal_tries.saturating_add(1);
+        self.seal_again = Some((now + wait, later(Timestamp::now(), Some(wait))));
     }
 
     fn notice(&self, offline: bool, now: Instant) -> Option<Notice> {
@@ -632,6 +696,7 @@ impl<M> Parcel<M> {
                     let (sent, total) = self.uploaded();
                     OutboxState::Files { sent, total }
                 }
+                _ if let Some((_, at)) = self.seal_again => OutboxState::Later { at },
                 _ if matches!(item.state(), State::Held { .. }) => OutboxState::Held,
                 Pause::Until(_, at) => OutboxState::Later { at },
                 Pause::Nothing => OutboxState::Waiting,
@@ -683,8 +748,10 @@ impl<M: Mailbox> Hub<M> {
             parcel.unwritten = Some(now + STORE_AGAIN);
             write = true;
         }
+        let is_made = parcel.is_made();
         if let Some(item) = &mut parcel.item {
-            if parcel.hold.is_some_and(|at| at <= now) {
+            // What is not made yet when the time is over can be taken back until it is.
+            if parcel.hold.is_some_and(|at| at <= now) && is_made {
                 parcel.hold = None;
                 write |= item.end_hold().is_ok();
             }
@@ -734,12 +801,16 @@ impl<M: Mailbox> Hub<M> {
         };
         let is_paused = offline || parcel.pause != Pause::Nothing;
         if parcel.row.dropped {
+            let is_due = !parcel.waits_for_start && parcel.discard_at.is_none_or(|at| at <= now);
+            // No server knows of it, so none is asked. What the store refused is tried again after a pause.
+            let is_only_here = parcel.way == Way::Parcel && parcel.row.server.is_none();
             if parcel.file.is_some() {
                 parcel.stop_file();
-            } else if !is_paused
-                && !parcel.waits_for_start
-                && parcel.discard_at.is_none_or(|at| at <= now)
-            {
+            } else if is_only_here && !parcel.row.asked {
+                if is_due && !matches!(parcel.pause, Pause::Until(..)) {
+                    self.finish_discard(id, None, now).await;
+                }
+            } else if !is_paused && is_due {
                 self.begin(id, What::Discard);
             }
             return;
@@ -757,6 +828,9 @@ impl<M: Mailbox> Hub<M> {
                 return;
             }
             Some(State::Held { .. } | State::Queued(_)) | None => {}
+        }
+        if parcel.way == Way::Parcel && parcel.item.is_some() {
+            return self.begin_next_of_parcel(id, now, is_paused);
         }
         if is_paused {
             return;
@@ -800,6 +874,42 @@ impl<M: Mailbox> Hub<M> {
                 parcel.unwritten = unwritten;
                 parcel.put_off(now, Some(STORE_AGAIN), &pauses);
             }
+        }
+    }
+
+    /// What is next for a mail in the outbox that leaves through an outgoing server. Its draft is saved nowhere meanwhile: another device
+    /// could send that. Everything up to the sealed message is done here, without a connection too, unless a file has to be fetched.
+    fn begin_next_of_parcel(&mut self, id: DraftId, now: Instant, is_paused: bool) {
+        let Some(parcel) = self.parcels.get(&id) else {
+            return;
+        };
+        if parcel.unwritten.is_some() {
+            // What is agreed to may be something else than what is stored.
+            return;
+        }
+        if parcel.file.is_some() {
+            return;
+        }
+        if let Some(file) = parcel.next_file() {
+            if file.dropped || !is_paused {
+                self.begin_file(id);
+            }
+            return;
+        }
+        if parcel.waits_for_files() {
+            return;
+        }
+        if !parcel.is_made() {
+            if parcel.seal_again.is_none_or(|(at, _)| at <= now) {
+                self.begin(id, What::Seal);
+            }
+            return;
+        }
+        let is_ready = parcel
+            .item
+            .is_some_and(|item| item.is_ready(Timestamp::now()));
+        if is_ready && !is_paused {
+            self.begin(id, What::Check);
         }
     }
 
@@ -934,20 +1044,51 @@ impl<M: Mailbox> Hub<M> {
             Ok(other) => return Some(Err(ProviderError::Unsupported(other.server_name()))),
             Err(error) => return Some(Err(error)),
         };
-        let sources = self
-            .accounts
-            .iter()
-            .filter_map(|own| Some((own.id, self.client(own.id)?.ok()?)))
-            .collect();
         Some(Ok(Courier::ServerDraft(server_draft::Courier {
             store: self.store.clone(),
             client,
-            sources,
+            sources: self.sources(),
             draft: id,
             account,
             patience: self.config.send_patience,
             look_holds: self.config.look_holds,
         })))
+    }
+
+    /// Every mailbox a file may come from.
+    fn sources(&self) -> Sources<M> {
+        let clients = self
+            .accounts
+            .iter()
+            .filter_map(|own| Some((own.id, self.client(own.id)?.ok()?)));
+        Sources {
+            store: self.store.clone(),
+            clients: clients.collect(),
+        }
+    }
+
+    fn begin_seal(&mut self, id: DraftId) {
+        let Some(parcel) = self.parcels.get(&id) else {
+            return;
+        };
+        let Some(from) = self.own(parcel.row.account).map(|own| own.sender.clone()) else {
+            return;
+        };
+        let store = self.store.clone();
+        #[cfg(test)]
+        let gate = Arc::clone(&self.config.seal_gate);
+        let work = self.tasks.spawn(async move {
+            #[cfg(test)]
+            gate.pass().await;
+            Report::Ended(id, End::Sealed(seal_and_keep(&store, id, from).await))
+        });
+        if let Some(parcel) = self.parcels.get_mut(&id) {
+            parcel.seal_again = None;
+            parcel.job = Some(Job {
+                what: What::Seal,
+                work,
+            });
+        }
     }
 
     fn begin(&mut self, id: DraftId, what: What) {
@@ -956,6 +1097,10 @@ impl<M: Mailbox> Hub<M> {
 
     /// Only [`What::Send`] needs `cleared`.
     fn begin_with(&mut self, id: DraftId, what: What, cleared: Option<Box<Cleared<M>>>) {
+        if what == What::Seal {
+            // That asks no server.
+            return self.begin_seal(id);
+        }
         let courier = match self.courier(id) {
             Some(Ok(courier)) => courier,
             Some(Err(error)) => {
@@ -981,7 +1126,7 @@ impl<M: Mailbox> Hub<M> {
             (What::Text, _) => Errand::Text(leave),
             (What::Send(attempt), Some(cleared)) => Errand::Send(cleared, attempt),
             // Nothing is sent that was not compared.
-            (What::Check | What::Send(_), _) => Errand::Check,
+            (What::Check | What::Send(_) | What::Seal, _) => Errand::Check,
             (What::Discard, _) => Errand::Discard { is_last },
             (What::Look, _) => Errand::Look,
         };
@@ -1008,6 +1153,13 @@ impl<M: Mailbox> Hub<M> {
     }
 
     fn begin_file(&mut self, id: DraftId) {
+        if self
+            .parcels
+            .get(&id)
+            .is_some_and(|one| one.way == Way::Parcel)
+        {
+            return self.begin_fetch(id);
+        }
         let Some(Ok(courier)) = self.courier(id) else {
             // The text's saving says so.
             return;
@@ -1032,6 +1184,40 @@ impl<M: Mailbox> Hub<M> {
             };
             let end = courier.file(row, file, upload, progress, cancelled).await;
             Report::Ended(id, end)
+        });
+        parcel.file = Some(FileJob {
+            file: number,
+            sent: 0,
+            work,
+            cancel: Some(cancel),
+        });
+    }
+
+    /// The same for a mail that leaves from here: the file has to be here, and that is all.
+    fn begin_fetch(&mut self, id: DraftId) {
+        let sources = self.sources();
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        let Some(file) = parcel.next_file().cloned() else {
+            return;
+        };
+        let number = file.id;
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let work = self.tasks.spawn(async move {
+            let result = tokio::select! {
+                result = sources.settle(id, file) => result,
+                // It is known by then that nobody wants it, and what came of it is not asked.
+                _ = cancelled => Ok(()),
+            };
+            Report::Ended(
+                id,
+                End::File {
+                    file: number,
+                    upload: None,
+                    result,
+                },
+            )
         });
         parcel.file = Some(FileJob {
             file: number,
@@ -1070,6 +1256,11 @@ impl<M: Mailbox> Hub<M> {
                     let _ = item.finish(attempt, Outcome::NoAnswer);
                 }
                 let _ = self.write_item(id).await;
+            }
+            // It does not wait for a server, so not for its pauses either.
+            Some(What::Seal) => {
+                parcel.job = None;
+                parcel.seal_later(now, &pauses);
             }
             Some(_) => {
                 parcel.job = None;
@@ -1131,6 +1322,7 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             End::Looked(result) => self.look_ended(id, result, now).await,
+            End::Sealed(result) => self.seal_ended(id, result, now).await,
             End::Discarded(Ok(discarded)) => self.discarded(id, discarded, now).await,
             End::Discarded(Err(Trouble::NotMadeYet)) => {
                 let pauses = self.config.pauses;
@@ -1307,6 +1499,32 @@ impl<M: Mailbox> Hub<M> {
                 self.failed(id, FailureReason::NotAsAgreed).await;
             }
             Err(trouble) => self.troubled(id, &trouble, now).await,
+        }
+    }
+
+    /// The mail is sealed, or not. Nothing was said to a server yet, and nothing here is a try to send it.
+    async fn seal_ended(&mut self, id: DraftId, result: Result<(), NotSealed>, now: Instant) {
+        self.reload(id).await;
+        let pauses = self.config.pauses;
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        let Err(problem) = result else {
+            parcel.seal_tries = 0;
+            return;
+        };
+        tracing::warn!(error = %problem, "a mail is not sealed");
+        match problem.then() {
+            Then::Failed(reason) => self.failed(id, reason).await,
+            Then::LeaveOut(files) => self.leave_behind_unused(id, files).await,
+            // Nothing is under way that would change either: what is there is not what the user wanted to go.
+            Then::LookAgain if !parcel.is_as_agreed() => {
+                tracing::error!("a message is not what was agreed to, and is not sent");
+                self.failed(id, FailureReason::NotAsAgreed).await;
+            }
+            Then::LookAgain | Then::Later => {
+                parcel.seal_later(now, &pauses);
+            }
         }
     }
 
@@ -1699,6 +1917,7 @@ impl<M: Mailbox> Hub<M> {
             .as_mut()
             .is_some_and(|item| item.fail(reason).is_ok());
         if is_refused {
+            parcel.end_seal();
             parcel.hold = None;
             parcel.pause = Pause::Nothing;
             parcel.unwritten = Some(Instant::now() + STORE_AGAIN);
@@ -1856,6 +2075,7 @@ impl<M: Mailbox> Hub<M> {
         self.lists_changed(touched);
         self.take_on(id).await;
         if let Some(parcel) = self.parcels.get_mut(&id) {
+            parcel.end_seal();
             parcel.discard_at = Some(at);
             parcel.go_on();
         }
@@ -1964,9 +2184,7 @@ impl<M: Mailbox> Hub<M> {
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
-        (parcel.item, parcel.agreed) = (None, None);
-        (parcel.hold, parcel.told) = (None, None);
-        parcel.unwritten = None;
+        parcel.is_out();
         if let Err(error) = result {
             tracing::error!(%error, "a mail could not be taken out of the outbox again");
             parcel.unwritten = Some(Instant::now() + STORE_AGAIN);
@@ -1983,17 +2201,18 @@ impl<M: Mailbox> Hub<M> {
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
-        let (Some(mut item), Some(agreed)) = (parcel.item, parcel.agreed.clone()) else {
+        let (Some(mut item), Some(mut agreed)) = (parcel.item, parcel.agreed.clone()) else {
             return;
         };
+        agreed.files.retain(|file| !files.contains(file));
         // The time to undo begins when they are gone.
         item.set_uploads_pending(true);
-        let row = write_outbox(&item, parcel.queued_at, agreed);
+        let row = write_outbox(&item, parcel.queued_at, agreed.clone());
         if let Err(error) = self.store.write_outbox_without(id, row, files).await {
             tracing::error!(%error, "the unused pictures could not be taken out of a message");
             return self.failed(id, FailureReason::NotAsAgreed).await;
         }
-        (parcel.item, parcel.hold) = (Some(item), None);
+        (parcel.item, parcel.agreed, parcel.hold) = (Some(item), Some(agreed), None);
         self.reload(id).await;
     }
 
@@ -2051,10 +2270,7 @@ impl<M: Mailbox> Hub<M> {
             self.reload(id).await;
         }
         if let Some(parcel) = self.parcels.get_mut(&id) {
-            parcel.item = None;
-            parcel.hold = None;
-            parcel.told = None;
-            parcel.unwritten = None;
+            parcel.is_out();
         }
         self.open_draft(compose, id);
     }
@@ -2098,8 +2314,10 @@ impl<M: Mailbox> Hub<M> {
         if parcel.row.dropped || item.send_again().is_err() || !parcel.end_look() {
             return Err(Problem::not_found());
         }
-        // What the server has is compared once more before anything is sent.
-        if let Err(error) = self.store.renew_draft(id).await {
+        // What the server has is compared once more before anything is sent. What was sealed here goes as it is.
+        if parcel.way == Way::ServerDraft
+            && let Err(error) = self.store.renew_draft(id).await
+        {
             parcel.looked = false;
             return Err(Problem::from_store(&error));
         }
@@ -2168,6 +2386,7 @@ impl<M: Mailbox> Hub<M> {
         if !parcel.may_leave_out() {
             return self.emit(too_late);
         }
+        parcel.end_seal();
         let is_failed = matches!(item.state(), State::Failed(_));
         let files = parcel.left_out(named);
         let agreed = parcel.agreed_without(&files);

@@ -765,8 +765,8 @@ rules are `crates/compose` (§8.1), the requests `crates/graph`; this puts them 
 promises that hold whatever fails and whenever my-mail ends:
 
 The hub never asks which provider an account is at, only which **way** a mail leaves it (`courier.rs`, `Way`): the server has the
-draft and sends it (`server_draft.rs`, Microsoft), or the message is made here and handed over whole (mail servers; not built yet, so nothing
-goes out from such an account). The way says when a file is where it has to be: with the server, or on this computer. What follows is about the first.
+draft and sends it (`server_draft.rs`, Microsoft), or the message is made here and handed over whole (mail servers; the handing over is not built yet, so
+nothing goes out from such an account). The way says when a file is where it has to be: with the server, or on this computer. What follows is about the first.
 
 - **What was written is never lost.** The text is on this computer before anything else is done with it: a
   mail is written down 2 s after the last change, at the latest every 10 s while the user goes on
@@ -787,6 +787,27 @@ goes out from such an account). The way says when a file is where it has to be: 
   A draft that is still there does not prove that the request is not under way, so it is not taken as
   leave to try again (§8.1 allows that when it is proven; Graph proves it never). A state in the database that cannot be read
   counts as "may have been sent".
+
+*Sending through a mail server.* The hub has the message made (a **parcel**) as soon as the mail is in the outbox and its window is gone, with or without a connection. What
+follows then, the attempt, is not built yet, so nothing goes out that way.
+
+- A parcel says what it was made of, and is the mail's only while that is what is agreed to. After any other agreement it is made anew; Undo and "Take back" delete it with its bytes.
+- The time to undo does not end before the parcel is there. What the disk refuses is tried again; what only the user can mend (a file that is cut short, a recipient that is none) is said at once.
+- No copy of the draft is saved at the server while the mail waits: another device could send it.
+- A file that only another message has is fetched first (`fetching.rs`). A draft no server knows of is thrown away without asking one.
+- After a restart a mail that was being sent is taken for one that may be out, unless it has parcels and none of them was marked: the mark is written right before the end of the message leaves.
+
+- `seal.rs` makes the message, whole, from exactly what the user agreed to: once without a word of Bcc, and, when there is Bcc, once more with it for Sent.
+  Each sealing has a `Message-ID` nobody can guess; the Date is the moment of Send. The bytes are flushed, read again from the disk, checked as a server will
+  check them, and known by their SHA-256. An attached file goes only while its copy has the bytes it was attached with (`draft_files.sha256`, taken while it is
+  copied, or read again from the disk when it came from a server); with others, as many or not, it is said as of a file that cannot be read. It can be dropped at any time and leaves no file then. What stands against it says what is done (`NotSealed::then`).
+- `carrier.rs` hands the bytes over once. It reads them whole and compares them before the server hears of them; the mark is written right before the message ends.
+  `Verdict` is what the end means for the outbox. A server that ends the conversation before it has the message is tried again after 5 s, 15 s, 1 min, 5 min, 15 min and
+  then every hour, and that is no try (`Wait::Reached`); neither is what this side stopped (`Outcome::NotMade`).
+- An answer names what it answers itself (`record::Thread`): from the original's header, or, when only its text is kept, by its own `Message-ID`.
+
+`tests/sealed.rs` holds both against a store and an outgoing server that does something wrong at each step; `tests/sealing.rs` holds what the hub does with the first. `tests/upgraded.rs`
+opens the outbox of an earlier version and proves that what waited there goes once.
 
 `tests/steps.rs` ends the hub, and fails a request, at each request of a sending in turn, whether the
 server did it or not.
@@ -839,6 +860,8 @@ server did it or not.
   locking the editor would make the user wait for a disk. What is missing, or to be asked, is said when Send is pressed, not after the wait.
   Close after Send does not take the sending back; Discard does. An editor that gives no text for 5 s (`text_patience`) keeps its window, with a message;
   only Discard goes on without. When the account is removed meanwhile, the mail is not sent from another one by itself: Send has to be pressed again.
+  **Every Send is answered**, by `Closed`, `Blocked` or `Asked`: also when it stops for something that is found out only after it, as that another device sent the draft
+  (`SendBlocker::SentElsewhere`) or that the account is gone (`Hub::stop_send`).
 - *Quitting while a file is copied* waits for it as long as for a message (2.5 s). One that is not whole by then stays in its draft as a file to attach
   again. Was Send pressed, the mail waits in the outbox under "Needs you" and names the file; without Send it is a draft. The same when it turns out only while quitting that another device sent it: "Already sent from another device". A text too long to be sent (over 8 MiB, up to 24) is written down all the same.
 - *Pictures of the text* that the user deleted stay with the draft (undoing brings them back) and are taken out when it is
@@ -1617,10 +1640,12 @@ when the user decides so, knowing that it may arrive twice. The sync engine must
 1. write the item down after `begin` and before it makes the request,
 2. report every answer with its attempt, however late,
 3. pass every stored item through `OutboxItem::restored` when the program starts: one that was being sent
-   becomes unknown, one that was held goes out.
+   becomes unknown, one that was held goes out. Who marks the moment from which nobody knows (the end of a message over
+   SMTP), and finds no mark, uses `restored_unsent`: that attempt did not leave, and the message goes by itself.
 
 A message whose file cannot be uploaded fails before any attempt (`OutboxItem::fail`). Eight attempts
-without a word to the user, then it is failed; being offline or signed out costs none. A
+without a word to the user, then it is failed; being offline or signed out costs none, nor does a server that ends the
+conversation before it has the message (`Wait::Reached`), nor an attempt that was not made (`Outcome::NotMade`). A
 property test plays random orders of events (lost and late answers, restarts, undo) against a server
 that counts copies.
 
@@ -1868,7 +1893,10 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `automatic_replies` | `changes`, when there is `unsaved` | What the user wrote and has not saved, or what could not be saved. `known` is the server's; `turned_off` only serves the Undo of "Turn off", which the user did on purpose. |
 | `drafts`, `draft_files`, `draft_answers` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
 | `drafts_to_list` | no | Which drafts' rows in Drafts are to be written again; the drafts themselves are counted above. |
-| `outbox` | `unsent` | Mail that would never be sent. |
+| `outbox`, `parcels` | `unsent` | Mail that would never be sent, and what it was sealed as; one that may have been sent is counted too. |
+| `parcel_ids` | no | Which mail of ours an answer from somebody in Bcc belongs to. The answers go with the account. |
+| `draft_copies` | no | Which versions of a draft are on the server. |
+| `account_sending` | no | What was learned about the outgoing server. It is asked again. |
 | `snoozes` | `snoozed` | Only my-mail knows when a message comes back. Counted when the server has it in the Snoozed folder, and not when it waits to be deleted for good; before that the snooze is a step, and when that is lost the message is where it was. |
 | `snoozed_folders` | no | Which folder is the Snoozed one; found again by its name. |
 | `accounts`, `account_addresses` | no | From the sign-in. The name, colour, place and "Focused/Other" (`sorts_focused`) of an account are how it is shown. The keyring's token is replaced by signing in. |

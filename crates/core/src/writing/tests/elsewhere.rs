@@ -1,12 +1,13 @@
 //! The same draft on two devices: what goes out is what the user sees here, once, and only when nobody
 //! deleted or sent it meanwhile.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_sync::Connectivity;
 
 use super::super::*;
-use super::support::{Act, Attached, Bench, Change, Fault, Mail};
+use super::support::{Act, Attached, Bench, Change, Fault, Gate, Mail};
 
 /// Sends with the time to undo, and waits until the server has all of it.
 async fn held(bench: &mut Bench) -> DraftId {
@@ -359,26 +360,47 @@ async fn a_message_sent_elsewhere_meanwhile_does_not_go_again() {
     assert_eq!(copies_out(&bench), 1);
 }
 
-/// Send is pressed while the saving finds out that another device has sent it.
-#[tokio::test]
-async fn sent_elsewhere_while_it_is_saved_and_sent_here_it_waits_for_the_user() {
-    let mut bench = Bench::new().await;
+/// A draft another device has sent, and here it is being saved: that is found out once the gate is open.
+async fn found_when_opened(bench: &mut Bench) -> (ComposeId, Arc<Gate>) {
     let compose = bench.written("mine").await;
     bench.saved(compose).await;
     bench
         .graph
         .elsewhere(|mails| mails.values_mut().for_each(sent_elsewhere));
-    let before = bench.graph.asked().len();
-    bench
-        .graph
-        .slow("GET /messages/", Duration::from_millis(500));
+    let gate = bench.tokens().hold_next();
     bench.write(compose, "mine, longer");
+    gate.reached().await;
+    (compose, gate)
+}
+
+const fn is_told(notice: &Notice) -> bool {
+    matches!(
+        notice,
+        Notice::ChangedElsewhere {
+            still_draft: false,
+            ..
+        }
+    )
+}
+
+/// What the next answer to Send is.
+async fn answer_to_send(bench: &mut Bench) -> Result<Closed, SendBlocker> {
     bench
-        .until("it is being saved", async || {
-            bench.graph.asked().len() > before
+        .find(|event| match event {
+            WritingEvent::Closed { how, .. } => Some(Ok(*how)),
+            WritingEvent::Blocked { blocker, .. } => Some(Err(blocker.clone())),
+            _ => None,
         })
-        .await;
+        .await
+}
+
+/// Send is pressed and the mail is in the outbox before the saving finds out that another device has sent it.
+#[tokio::test]
+async fn sent_elsewhere_while_it_is_saved_and_sent_here_it_waits_for_the_user() {
+    let mut bench = Bench::new().await;
+    let (compose, gate) = found_when_opened(&mut bench).await;
     let draft = bench.sends(compose).await;
+    gate.open();
     is_already_sent(&mut bench, draft).await;
     assert_eq!((copies_out(&bench), bench.graph.count("/send")), (1, 0));
     bench.send(WritingCommand::WasSent { draft });
@@ -388,6 +410,88 @@ async fn sent_elsewhere_while_it_is_saved_and_sent_here_it_waits_for_the_user() 
         })
         .await;
     assert_eq!(copies_out(&bench), 1);
+}
+
+/// A bench whose editor may take as long as a slow computer does.
+async fn patient() -> Bench {
+    let mut bench = Bench::new().await;
+    bench.stop().await;
+    bench.config.text_patience = Duration::from_mins(3);
+    bench.start();
+    bench
+}
+
+/// The user types on and presses Send at once, which waits for the text. It is heard once that is asked for.
+async fn send_waits(bench: &mut Bench, compose: ComposeId) {
+    bench.send(WritingCommand::Edited { compose });
+    bench.send(WritingCommand::Send {
+        compose,
+        anyway: false,
+    });
+    bench
+        .find(|event| matches!(event, WritingEvent::ContentWanted { .. }).then_some(()))
+        .await;
+}
+
+/// It is found out after Send was heard and before the mail is in the outbox: the window stays and the user hears that Send went no
+/// further, and why. Pressed again, it goes.
+#[tokio::test]
+async fn found_to_be_sent_elsewhere_right_after_send_the_user_is_asked_to_press_again() {
+    let mut bench = patient().await;
+    let (compose, gate) = found_when_opened(&mut bench).await;
+    send_waits(&mut bench, compose).await;
+    gate.open();
+    bench.notice(is_told).await;
+    let answer = answer_to_send(&mut bench).await;
+    assert_eq!(answer, Err(SendBlocker::SentElsewhere));
+    bench.write(compose, "mine, longer still");
+    bench.saved(compose).await;
+    assert_eq!((copies_out(&bench), bench.graph.count("/send")), (1, 0));
+    let draft = bench.sends(compose).await;
+    bench.notice(|told| *told == Notice::Sent { draft }).await;
+    assert_eq!((copies_out(&bench), bench.graph.count("/send")), (2, 1));
+}
+
+/// Send is pressed after the user was told: it is a mail of its own by then, and goes.
+#[tokio::test]
+async fn sent_here_after_the_user_was_told_of_the_other_it_goes() {
+    for is_saved in [false, true] {
+        let mut bench = Bench::new().await;
+        let (compose, gate) = found_when_opened(&mut bench).await;
+        gate.open();
+        bench.notice(is_told).await;
+        if is_saved {
+            bench.saved(compose).await;
+        }
+        let draft = bench.sends(compose).await;
+        bench.notice(|told| *told == Notice::Sent { draft }).await;
+        assert_eq!(copies_out(&bench), 2, "saved: {is_saved}");
+    }
+}
+
+/// The account goes while Send waits: whether there is another one or not, the user hears that nothing was sent.
+#[tokio::test]
+async fn an_account_that_goes_while_send_waits_says_so() {
+    for has_other in [true, false] {
+        let mut bench = patient().await;
+        if has_other {
+            bench.second_account().await;
+        }
+        let compose = bench.written("mine").await;
+        bench.saved(compose).await;
+        send_waits(&mut bench, compose).await;
+        bench.mailboxes.send_modify(|all| {
+            all.remove(0);
+        });
+        let answer = answer_to_send(&mut bench).await;
+        let gone = SendBlocker::NotKept(Problem::no_account());
+        assert_eq!(answer, Err(gone), "another account: {has_other}");
+        bench.write(compose, "mine, longer");
+        if !has_other {
+            assert_eq!(bench.closed(compose).await, Closed::NoAccount);
+        }
+        assert_eq!(bench.graph.count("/send"), 0);
+    }
 }
 
 /// The draft was made, but the answer was lost; it is deleted before it is found again.

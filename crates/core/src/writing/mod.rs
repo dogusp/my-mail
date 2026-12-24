@@ -7,8 +7,11 @@
 //! - **the parcels** (`parcels`), its other half: what is stored on its way to the server, the
 //!   outbox, Undo, and what waits for what;
 //! - **the courier** (`courier`): the way a mail goes, by what its account's server can do, and one step on it
-//!   for one draft, from the store and back into it. There is one way for now: the server has the draft and
-//!   sends it (`server_draft`);
+//!   for one draft, from the store and back into it. Either the server has the draft and sends it (`server_draft`),
+//!   or the message is sealed here and its bytes are handed over;
+//! - **sealing** (`seal`): a mail for an outgoing server is made here, whole, before it goes, and with every file
+//!   it goes with here (`fetching`);
+//! - **the carrier** (`carrier`): hands the sealed bytes to that server, and says what is known then;
 //! - **opening** (`open`): answers, drafts of the server's and of this computer;
 //! - **people** (`people`): whom to write to;
 //! - **signatures** (`signatures`): the user's, with their pictures;
@@ -19,12 +22,22 @@
 //! on this computer before anything else happens to it), and **a message is never sent twice by
 //! itself** (an attempt is written down before it is made, and one without an answer is only looked for).
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "step 5 of the plan for parcels hands over what is sealed"
+    )
+)]
+mod carrier;
 mod courier;
+mod fetching;
 mod hub;
 mod open;
 mod parcels;
 mod people;
 mod record;
+mod seal;
 mod server_draft;
 mod signatures;
 mod view;
@@ -90,7 +103,13 @@ pub struct WritingConfig {
     pub quit_patience: Duration,
     /// Where a test holds a mail that is about to be written in the outbox, as a slow disk does.
     #[cfg(test)]
-    pub(crate) outbox_gate: std::sync::Arc<tests::OutboxGate>,
+    pub(crate) outbox_gate: std::sync::Arc<tests::WriteGate>,
+    /// The same for a file that is about to be copied into a mail.
+    #[cfg(test)]
+    pub(crate) copy_gate: std::sync::Arc<tests::WriteGate>,
+    /// The same for a mail that is about to be sealed.
+    #[cfg(test)]
+    pub(crate) seal_gate: std::sync::Arc<tests::WriteGate>,
 }
 
 impl Default for WritingConfig {
@@ -115,6 +134,10 @@ impl Default for WritingConfig {
             quit_patience: Duration::from_millis(2_500),
             #[cfg(test)]
             outbox_gate: std::sync::Arc::default(),
+            #[cfg(test)]
+            copy_gate: std::sync::Arc::default(),
+            #[cfg(test)]
+            seal_gate: std::sync::Arc::default(),
         }
     }
 }

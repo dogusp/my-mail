@@ -406,6 +406,22 @@ async fn a_picture_this_computer_has_no_room_for_is_a_picture_all_the_same() {
     });
     let why = not_done(&mut bench, compose, MailTask::PictureAsFile).await;
     assert_eq!(why, ProblemReason::NotFound);
+    // Other bytes in its place are not what the user pasted.
+    let row = &bench.store.drafts().await.unwrap()[0];
+    let place = bench
+        .data()
+        .join("drafts")
+        .join(row.files[0].stored.as_ref().unwrap());
+    let mut other = PNG.to_vec();
+    *other.last_mut().unwrap() ^= 1;
+    std::fs::write(&place, other).unwrap();
+    bench.send(WritingCommand::PictureAsFile {
+        compose,
+        content_id: content_id.clone(),
+    });
+    let why = not_done(&mut bench, compose, MailTask::PictureAsFile).await;
+    assert_eq!(why, ProblemReason::Unexpected);
+    std::fs::write(&place, PNG).unwrap();
     bench.send(WritingCommand::PictureAsFile {
         compose,
         content_id,

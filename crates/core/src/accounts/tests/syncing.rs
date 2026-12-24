@@ -642,11 +642,21 @@ async fn servers_that_can_not_be_changed_stay() {
     old.inbox(|inbox| inbox.add(&mail(3)));
     until_inbox_has(&world, account, 3).await;
 
+    // Every connection there will be has signed in: the one that listens for news, and the one that looked at the other folders.
+    // One on its way has its password already, and would sign in after the refusal.
+    hub.stop().await;
+    let listened = old.count("IDLE");
+    let mut hub = Hub::over(&world);
+    hub.up_to_date(account).await;
+    let began = Instant::now();
+    while old.count("IDLE") == listened {
+        assert!(began.elapsed() < PATIENCE, "nobody listens");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     // A password that was refused isn't tried again because of a change that didn't work out.
     world.bench.shared.tokens(account).unwrap().refused(None);
     assert!(world.bench.list().await[0].needs_sign_in);
-    // What was begun before is over: the connection that listens for news is there.
-    world.bench.quiet().await;
     let sign_ins = old.state().sign_ins;
     world
         .bench

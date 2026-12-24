@@ -2327,6 +2327,7 @@ name = "my-mail-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "futures-util",
  "jiff",
  "my-mail-auth",
@@ -2636,6 +2637,7 @@ dependencies = [
  "my-mail-model",
  "percent-encoding",
  "proptest",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
 ]

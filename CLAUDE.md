@@ -253,3 +253,5 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   `docs/DESIGN.md` §3.45: mail, settings and sign-ins stay on the computer unless the user answers "Yes" to the one question.
 - **Three sentences approved by the owner without a drawing** (2026-12-24), in `docs/DESIGN.md`: both names when a domain says that
   its incoming and outgoing mail are at different domains (§3.34), and the two of the Windows Setup for a wrong folder (§3.45).
+- **Two more sentences approved by the owner without a drawing** (2026-12-24), in `docs/DESIGN.md`: my-mail's copy of an attached file
+  is damaged or gone (§6), and removing my-mail from Windows also deletes the keys for encrypted mail (§3.45, only when there are any).

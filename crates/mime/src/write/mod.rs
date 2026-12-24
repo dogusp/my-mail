@@ -20,6 +20,7 @@ use my_mail_compose::{
     Attachment, Body, Draft, MessageIdHeader, PictureSource, Recipient, ThreadHeaders,
 };
 use my_mail_model::{Importance, SafeFileName, Subject, Timestamp};
+use sha2::{Digest as _, Sha256};
 
 use self::encode::{TextEncoding, write_base64};
 use self::field::{Value, Word, write_field};
@@ -51,7 +52,7 @@ pub enum WriteError {
     /// A file that goes with it could not be read.
     #[error("a file of the message could not be read")]
     File(#[source] io::Error),
-    /// A file has another size than when it was added.
+    /// A file has another size than when it was added, or other bytes.
     #[error("a file of the message has changed")]
     FileChanged,
     /// The text shows pictures nobody has: parts of the original that were not fetched.
@@ -201,6 +202,8 @@ pub enum FileContent {
         path: PathBuf,
         /// Its size when it was added. A file that has another one by now is not sent.
         size: u64,
+        /// The sum of its bytes when it was added, if that was noted. A file that has another one by now is not sent.
+        sha256: Option<[u8; 32]>,
     },
 }
 
@@ -242,8 +245,17 @@ impl FileContent {
     ) -> Result<R, WriteError> {
         let (length, result) = match self {
             Self::Bytes(bytes) => counted(bytes.as_slice(), read)?,
-            Self::File { path, .. } => {
-                counted(Source(File::open(path).map_err(WriteError::File)?), read)?
+            Self::File { path, sha256, .. } => {
+                let mut source = Summed {
+                    source: Source(File::open(path).map_err(WriteError::File)?),
+                    sum: sha256.map(|_| Sha256::new()),
+                };
+                let (length, result) = counted(&mut source, read)?;
+                let sum = source.sum.map(|sum| <[u8; 32]>::from(sum.finalize()));
+                if sum != *sha256 {
+                    return Err(WriteError::FileChanged);
+                }
+                (length, result)
             }
         };
         if length != self.size() {
@@ -272,6 +284,22 @@ impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.source.read(buffer)?;
         self.count += count as u64;
+        Ok(count)
+    }
+}
+
+/// Takes the sum of what is read, when somebody wants it.
+struct Summed<R> {
+    source: R,
+    sum: Option<Sha256>,
+}
+
+impl<R: Read> Read for Summed<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.source.read(buffer)?;
+        if let Some(sum) = &mut self.sum {
+            sum.update(&buffer[..count]);
+        }
         Ok(count)
     }
 }

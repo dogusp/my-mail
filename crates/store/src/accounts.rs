@@ -19,7 +19,8 @@ use my_mail_model::{
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use tracing::warn;
 
-use crate::{StoreError, dav_servers, entries, providers, roles};
+use crate::db::Db;
+use crate::{StoreError, dav_servers, entries, parcels, providers, roles};
 
 const TABLE: &str = "accounts";
 
@@ -591,6 +592,7 @@ fn delete(connection: &mut Connection, path: &Path, id: AccountId) -> Result<Acc
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let transaction = write_transaction(connection, path)?;
     let removed = require(&transaction, path, id)?;
+    parcels::remove_all(Db::new(&transaction, path), &id.to_string())?;
     transaction
         .prepare_cached("DELETE FROM accounts WHERE id = ?1")
         .map_err(sqlite)?

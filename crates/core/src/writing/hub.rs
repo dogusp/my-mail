@@ -301,6 +301,7 @@ impl Window {
                 origin: None,
                 bytes: Some(picture.bytes),
                 stored: None,
+                sha256: None,
             };
             self.draft.attachments.push(fresh.attachment());
             self.fresh.push(fresh);
@@ -906,13 +907,11 @@ impl<M: Mailbox> Hub<M> {
             }
             if let Some(other) = self.accounts.first().map(|own| own.id) {
                 // Send was pressed for the account that is gone: the user sees the other one first.
-                if let Some(window) = self.windows.get_mut(&compose)
-                    && matches!(window.after, Some(After::Send { .. }))
-                {
-                    window.after = None;
-                }
+                self.stop_send(compose, SendBlocker::NotKept(Problem::no_account()));
                 self.set_account(compose, other).await;
             } else {
+                // The account can be back before the window goes, and then it stays.
+                self.stop_send(compose, SendBlocker::NotKept(Problem::no_account()));
                 self.wants(compose, After::NoAccount);
             }
         }
@@ -1919,6 +1918,7 @@ impl<M: Mailbox> Hub<M> {
                 origin: known.and_then(|file| file.origin.clone()),
                 bytes: None,
                 stored: known.and_then(|file| file.stored.clone()),
+                sha256: known.and_then(|file| file.sha256),
             });
         }
         window.draft.attachments = attachments;
@@ -2069,7 +2069,11 @@ impl<M: Mailbox> Hub<M> {
         });
         if row.is_some() {
             let store = self.store.clone();
+            #[cfg(test)]
+            let gate = Arc::clone(&self.config.copy_gate);
             self.tasks.spawn(async move {
+                #[cfg(test)]
+                gate.pass().await;
                 let taken = blocking(move || copy_in(&store, from, in_text, &go_on)).await;
                 let failed = FileProgress::Failed(FileFault::Unreadable);
                 Report::Copied(compose, id, taken.unwrap_or(Err(failed)))
@@ -2311,6 +2315,10 @@ impl<M: Mailbox> Hub<M> {
                         _ => stopped_problem(),
                     }
                 })?;
+                if !copy.is_what_was_noted(file.sha256) {
+                    tracing::error!("a picture changed on the disk, and is not made a file");
+                    return Err(stopped_problem());
+                }
                 Some(copy)
             }
         };
@@ -2677,6 +2685,16 @@ impl<M: Mailbox> Hub<M> {
         window.is_checked = false;
     }
 
+    /// Send was pressed in this window, and does not go on: the user hears why, and presses it again.
+    fn stop_send(&mut self, compose: ComposeId, blocker: SendBlocker) {
+        if let Some(window) = self.windows.get_mut(&compose)
+            && matches!(window.after, Some(After::Send { .. }))
+        {
+            window.after = None;
+            self.emit(WritingEvent::Blocked { compose, blocker });
+        }
+    }
+
     /// The window in which Send was pressed for this draft, while it waits for something.
     pub(super) fn sending_window(&self, draft: DraftId) -> Option<ComposeId> {
         let waiting = self.windows.iter().find(|(_, window)| {
@@ -2695,8 +2713,8 @@ impl<M: Mailbox> Hub<M> {
         if self.stop_at.is_some() && self.hold_send(compose).await.is_some() {
             self.failed(draft, my_mail_compose::FailureReason::SentElsewhere)
                 .await;
-        } else if let Some(window) = self.windows.get_mut(&compose) {
-            window.after = None;
+        } else {
+            self.stop_send(compose, SendBlocker::SentElsewhere);
         }
     }
 

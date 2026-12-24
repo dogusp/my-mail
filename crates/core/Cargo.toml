@@ -20,6 +20,8 @@ my-mail-compose.workspace = true
 my-mail-discover.workspace = true
 # The mailbox at a mail server: its connections and what they sign in with.
 my-mail-imap.workspace = true
+# A mail as it leaves: written whole on this computer.
+my-mail-mime.workspace = true
 # Which certificate the user trusts.
 my-mail-net.workspace = true
 # The plain types: accounts, identities, addresses.
@@ -102,12 +104,13 @@ my-mail-gmail = { workspace = true, features = ["test-endpoints"] }
 my-mail-google = { workspace = true, features = ["test-endpoints"] }
 my-mail-pictures = { workspace = true, features = ["test-endpoints"] }
 my-mail-imap = { workspace = true, features = ["test-endpoints"] }
-# The post office of the writing tests: an outgoing server in front of a mailbox, and messages read by their bytes.
-my-mail-mime.workspace = true
+# The post office of the writing tests: an outgoing server in front of a mailbox.
 my-mail-smtp = { workspace = true, features = ["test-endpoints"] }
 # The same for the tests' Microsoft Graph.
 my-mail-graph = { workspace = true, features = ["test-endpoints"] }
 proptest.workspace = true
+# A database of an earlier version is kept packed. The crates that read archives bring it in already.
+flate2 = "1.1.11"
 # The tests break the database behind the store's back.
 rusqlite.workspace = true
 # The tests' browser: it follows Microsoft's redirect to the loopback listener.

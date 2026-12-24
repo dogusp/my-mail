@@ -685,10 +685,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     UPDATE sync_passes SET last = last + 1 WHERE EXISTS (SELECT 1 FROM mailbox_sync);
     UPDATE mailbox_sync SET cursor_kind = NULL, cursor = NULL, pass_open = 1,
         pass = (SELECT last FROM sync_passes);",
+    // 27: mail that goes out through a server of its own, sealed, and what became of it; and what a draft is for (`parcels.rs`).
+    crate::parcels::SCHEMA,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 26;
+pub const SCHEMA_VERSION: u32 = 27;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -951,6 +953,7 @@ pub(crate) mod tests {
                 "account_dav_hosts",
                 "account_dav_servers",
                 "account_permissions",
+                "account_sending",
                 "account_servers",
                 "accounts",
                 "action_steps",
@@ -964,6 +967,7 @@ pub(crate) mod tests {
                 "confirmed_folders",
                 "contents",
                 "draft_answers",
+                "draft_copies",
                 "draft_files",
                 "drafts",
                 "drafts_to_list",
@@ -988,6 +992,8 @@ pub(crate) mod tests {
                 "messages",
                 "missing_messages",
                 "outbox",
+                "parcel_ids",
+                "parcels",
                 "picture_senders",
                 "read_marks",
                 "recent_folders",
@@ -1054,7 +1060,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 26] = [
+    pub(crate) const ROWS: [&str; 27] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1171,6 +1177,14 @@ pub(crate) mod tests {
              UPDATE folder_numberings SET counts_up = 0;",
             "UPDATE messages SET places = 3;
              UPDATE message_shadows SET places = 1;",
+            "INSERT INTO parcels (draft_id, position, version, account_id, files, protection, internet_id, written_at, \
+                utc_offset_minutes, sender, recipients, file, size, sha256, is_8bit, is_international) \
+                SELECT 4, 0, 2, id, '', 'none', 'one@example.com', 5, 120, 'me@example.com', '[]', 'file-1-1', 9, \
+                zeroblob(32), 0, 0 FROM accounts;
+             INSERT INTO parcel_ids SELECT 'two@example.com', id, 'one@example.com', 5 FROM accounts;
+             INSERT INTO account_sending SELECT id, NULL, 1, 0, 5, 0, NULL FROM accounts;
+             INSERT INTO draft_copies SELECT 1, 4, id, 'd', 'three@example.com', 9, 1, 1, 'there', 5 FROM accounts;
+             UPDATE drafts SET purpose = 'meeting', meeting = '{}';",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
@@ -1347,7 +1361,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 60);
+        assert_eq!(tables.len(), 64);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

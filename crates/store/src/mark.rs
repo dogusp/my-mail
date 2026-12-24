@@ -110,18 +110,21 @@ mod tests {
     use super::*;
     use crate::Store;
 
-    /// Every file with its time and content.
-    fn all(folder: &Path) -> BTreeMap<String, (SystemTime, Vec<u8>)> {
+    /// Every file with its time and content. The shared memory has no time: who has the database open writes there without a call,
+    /// and the system sets the time when it likes.
+    ///
+    /// The file itself is asked for its time. Windows keeps another in the folder, and brings that up to date only when somebody
+    /// opens or closes the file, if only to read it.
+    fn all(folder: &Path) -> BTreeMap<String, (Option<SystemTime>, Vec<u8>)> {
         let mut found = BTreeMap::new();
         for entry in fs::read_dir(folder).unwrap() {
-            let entry = entry.unwrap();
-            if entry.metadata().unwrap().is_file() {
-                let name = entry.file_name().into_string().unwrap();
-                let content = fs::read(entry.path()).unwrap();
-                found.insert(
-                    name,
-                    (entry.metadata().unwrap().modified().unwrap(), content),
-                );
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                let content = fs::read(&path).unwrap();
+                let time = fs::metadata(&path).unwrap().modified().unwrap();
+                let time = (name != Beside::Shared.name()).then_some(time);
+                found.insert(name, (time, content));
             }
         }
         found
@@ -131,7 +134,14 @@ mod tests {
     fn asked(folder: &Path) -> bool {
         let before = all(folder);
         let ours = has_our_database(folder).unwrap();
-        assert!(all(folder) == before, "something in the folder was changed");
+        let after = all(folder);
+        let names = |all: &BTreeMap<String, _>| all.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(names(&after), names(&before), "a file came or went");
+        for (name, (time, content)) in after {
+            let (time_before, content_before) = &before[&name];
+            assert!(content == *content_before, "{name} was changed");
+            assert_eq!(time, *time_before, "{name} was written");
+        }
         ours
     }
 

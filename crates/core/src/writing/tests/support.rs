@@ -921,6 +921,11 @@ impl Graph {
             .count()
     }
 
+    /// What comes to it from now on gets numbers after `last`, and not those of messages that are [`Self::put`] there.
+    pub(super) fn count_on_from(&self, last: u64) {
+        self.served.lock().unwrap().last = last;
+    }
+
     /// Changes something as another device would.
     pub(super) fn elsewhere(&self, change: impl FnOnce(&mut BTreeMap<String, Mail>)) {
         self.served.lock().unwrap().elsewhere(change);
@@ -1003,17 +1008,17 @@ struct MailServerAt {
 /// How many tokens there were: each request says when it got its own.
 static TOKENS: AtomicUsize = AtomicUsize::new(1);
 
-/// Holds mails that are about to be written in the outbox, for as long as a test wants: what it says meanwhile is said
-/// during that write however busy the computer is.
+/// Holds mails that are about to be written in the outbox, or files that are about to be copied into a mail, for as long
+/// as a test wants: what it says meanwhile is said during that, however busy the computer is.
 #[derive(Debug, Default)]
-pub(crate) struct OutboxGate {
+pub(crate) struct WriteGate {
     left: AtomicUsize,
     reached: Notify,
     opened: Notify,
 }
 
-impl OutboxGate {
-    fn hold(&self, times: usize) {
+impl WriteGate {
+    pub(super) fn hold(&self, times: usize) {
         self.left.store(times, Ordering::SeqCst);
     }
 
@@ -1309,6 +1314,8 @@ fn quick() -> WritingConfig {
         undo_second: Duration::from_secs(1),
         quit_patience: Duration::from_secs(2),
         outbox_gate: Arc::default(),
+        copy_gate: Arc::default(),
+        seal_gate: Arc::default(),
     }
 }
 
@@ -1322,6 +1329,22 @@ impl Drop for Bench {
 impl Bench {
     /// A bench without the time to undo a sending.
     pub(super) async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::at(dir, Connectivity::Online).await
+    }
+
+    /// A bench over the `database` of an earlier version and the `files` of its drafts, by their names, without a connection at first.
+    pub(super) async fn over(database: &[u8], files: &[(String, &[u8])]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data/drafts")).unwrap();
+        std::fs::write(dir.path().join("data/mail.db"), database).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.path().join("data/drafts").join(name), bytes).unwrap();
+        }
+        Self::at(dir, Connectivity::Offline).await
+    }
+
+    async fn at(dir: tempfile::TempDir, network: Connectivity) -> Self {
         let graph = Graph::default();
         let server = own_server().await;
         *graph.address.lock().unwrap() = server.uri();
@@ -1329,11 +1352,13 @@ impl Bench {
             .respond_with(graph.clone())
             .mount(&server)
             .await;
-        let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data")).await.unwrap();
-        let first = add_account(&store, 1).await;
+        let first = match store.accounts().await.unwrap().first() {
+            Some(known) => known.id,
+            None => add_account(&store, 1).await,
+        };
         let mailboxes = watch::Sender::new(vec![(first, Tokens::default())]);
-        let network = watch::Sender::new(Connectivity::Online);
+        let network = watch::Sender::new(network);
         let settings = watch::Sender::new(Settings {
             undo_send: UndoWindow::Off,
             ..Settings::default()
@@ -1729,6 +1754,22 @@ impl Bench {
     /// Lets the mail that is held be written. What was sent to the hub before is heard before its window goes.
     pub(super) fn outbox_goes_on(&self) {
         self.config.outbox_gate.open();
+    }
+
+    /// The next `times` that a mail is about to be sealed, it waits for good, or until it is ended.
+    pub(super) fn hold_sealing(&self, times: usize) {
+        self.config.seal_gate.hold(times);
+    }
+
+    /// Waits until the sealing of a mail is held.
+    pub(super) async fn sealing_is_held(&self) {
+        let held = tokio::time::timeout(PATIENCE, self.config.seal_gate.reached.notified());
+        held.await.expect("it is sealed");
+    }
+
+    /// How many more sealings would be held.
+    pub(super) fn sealings_left(&self) -> usize {
+        self.config.seal_gate.left.load(Ordering::SeqCst)
     }
 
     /// How many more would be held.

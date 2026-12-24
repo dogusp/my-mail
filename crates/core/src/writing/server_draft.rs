@@ -26,7 +26,7 @@
 //! compares all of it (text, people, files, and the folder it is in) right before that. One that was
 //! deleted or sent on another device is not sent: the user is asked.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -40,14 +40,16 @@ use my_mail_graph::{
     NewAttachment, SavedDraft, SendState, WellKnownFolder,
 };
 use my_mail_model::{AccountId, DraftId, FolderRole, ServerId, Timestamp};
-use my_mail_provider::{self as provider, Client, ProviderError};
+use my_mail_provider::ProviderError;
 use my_mail_store::{DraftFile, DraftRow, ServerCopy, Store, StoreError, Touched};
 
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 
+use super::fetching::Sources;
 use super::record::{AnswerWord, Fields, graph_id, read_outbox, seen, words_sent, words_there};
+use super::seal::NotSealed;
 use super::view::FileFault;
 use crate::mail::Mailbox;
 use crate::reading::Problem;
@@ -305,6 +307,8 @@ pub(super) enum End<M> {
         contents: Contents,
     },
     Looked(Result<Found, Trouble>),
+    /// It is whole, in a file of its own, and stored so.
+    Sealed(Result<(), NotSealed>),
     /// With what became of it on the server that the user has to hear, and what of the mail lists changed.
     Discarded(Result<Discarded, Trouble>),
 }
@@ -462,7 +466,7 @@ pub(super) struct Courier<M> {
     pub(super) store: Store,
     pub(super) client: GraphClient<M>,
     /// The clients of every account, for files that come from another account's message.
-    pub(super) sources: BTreeMap<AccountId, Client<M>>,
+    pub(super) sources: Sources<M>,
     pub(super) draft: DraftId,
     pub(super) account: AccountId,
     /// How long is looked for a message that is nowhere before it counts as deleted: one that is being
@@ -1260,7 +1264,7 @@ impl<M: Mailbox> Courier<M> {
             return self.attached(file.id, &found, of).await;
         }
         if file.stored.is_none() {
-            file = self.fetch(file).await?;
+            file = self.sources.fetch(self.draft, file).await?;
         }
         let store = self.store.clone();
         let stored = file.stored.clone().unwrap_or_default();
@@ -1321,58 +1325,6 @@ impl<M: Mailbox> Courier<M> {
                 _ => error.into(),
             }),
         }
-    }
-
-    /// Brings a file here that only another message has.
-    async fn fetch(&self, file: DraftFile) -> Result<DraftFile, Trouble> {
-        if file.origin.is_none() {
-            return Err(Trouble::File(FileFault::CutOff));
-        }
-        let ids = file.origin.as_ref().and_then(|origin| {
-            Some((
-                self.sources.get(&origin.account)?,
-                &origin.message,
-                &origin.attachment,
-            ))
-        });
-        let Some((source, message, attachment)) = ids else {
-            return Err(Trouble::File(FileFault::Gone));
-        };
-        let store = self.store.clone();
-        let stopped = || Trouble::File(FileFault::Unreadable);
-        let (copy, to) = tokio::task::spawn_blocking(move || store.begin_draft_copy())
-            .await
-            .map_err(|_| stopped())??;
-        let mut to = tokio::fs::File::from_std(to);
-        source
-            .download(
-                message,
-                Some(attachment),
-                &mut to,
-                MAX_ATTACHMENT_BYTES,
-                |_| {},
-            )
-            .await
-            .map_err(|error| match error {
-                provider::DownloadError::Provider(error)
-                    if error.kind() == provider::ErrorKind::NotFound =>
-                {
-                    Trouble::File(FileFault::Gone)
-                }
-                provider::DownloadError::Provider(error) => error.into(),
-                provider::DownloadError::TooLarge { .. } => Trouble::File(FileFault::TooLarge),
-                provider::DownloadError::Write(_) => Trouble::File(FileFault::DiskFull),
-            })?;
-        let (store, to) = (self.store.clone(), to.into_std().await);
-        let copy = tokio::task::spawn_blocking(move || store.seal_draft_copy(copy, &to))
-            .await
-            .map_err(|_| stopped())??;
-        self.store.fill_draft_file(file.id, copy).await?;
-        let row = self.store.draft(self.draft).await?;
-        row.into_iter()
-            .flat_map(|row| row.files)
-            .find(|now| now.id == file.id && now.stored.is_some())
-            .ok_or_else(stopped)
     }
 
     /// Sends the draft. The attempt is written down already.
@@ -1614,7 +1566,10 @@ impl<M: Mailbox> Courier<M> {
     /// What the user has to hear of `row`, which is thrown away and is no draft in Drafts any more. One that
     /// waited in the outbox may have been sent, and nobody who throws it away expects that.
     async fn left_of(&self, row: &DraftRow, id: &MessageId, now: &Now) -> Result<Left, Trouble> {
-        let state = row.outbox.as_ref().map(|item| read_outbox(item).state());
+        let state = row
+            .outbox
+            .as_ref()
+            .map(|item| read_outbox(item, &row.parcels).state());
         let is_known = matches!(
             state,
             Some(State::Sent | State::Failed(FailureReason::SentElsewhere))

@@ -255,7 +255,9 @@ async fn a_sending_that_goes_wrong_is_out_or_not_as_was_asked() {
         assert_eq!(hand.went(), usize::from(now), "{how:?}");
         hand.office.heal();
         if later {
-            hand.until(|hand| hand.went() == 1).await;
+            // The office has the mail first, and notes a moment later that nobody heard of it.
+            hand.until(|hand| hand.went() == 1 && hand.office.record().unanswered == 1)
+                .await;
         }
         let record = hand.office.record();
         assert_eq!(record.unanswered, usize::from(!is_refused), "{how:?}");
@@ -585,16 +587,18 @@ async fn what_must_never_be_taken_is_told() {
     assert!(is_seen(&hand.office, false));
 }
 
-/// Each thing that is written down about a parcel can be refused alone. The table is the one of the plan
-/// (`migration-25-parcels.md`), as far as it is asked for here; the test takes the store's own once there is one.
+/// Each thing that is written down about a parcel can be refused alone.
 #[tokio::test]
 async fn the_disk_refuses_one_thing_at_a_time() {
-    let bench = Bench::new().await;
-    bench.execute(
-        "CREATE TABLE parcels (id INTEGER PRIMARY KEY, state TEXT NOT NULL, marked_at INTEGER, \
-         may_be_out INTEGER NOT NULL DEFAULT 0, copy TEXT NOT NULL DEFAULT 'none', file TEXT NOT NULL);",
-    );
-    let begin = "INSERT INTO parcels (id, state, file) VALUES (1, 'waiting', 'a')";
+    let mut bench = Bench::new().await;
+    bench.network.send_replace(Connectivity::Offline);
+    let compose = bench.written("Hello").await;
+    bench.sends(compose).await;
+    bench.stop().await;
+    let begin = "INSERT INTO parcels (id, draft_id, position, version, account_id, files, protection, internet_id, \
+        written_at, utc_offset_minutes, sender, recipients, file, size, sha256, is_8bit, is_international) \
+        SELECT 1, draft_id, 0, 1, (SELECT id FROM accounts), '', 'none', 'a@example.org', 1, 0, 'ann@example.org', \
+        '[]', 'a', 8, zeroblob(32), 0, 0 FROM outbox";
     // What each does, in the order a mail goes through, and what is there before.
     let steps = [
         (Refusal::Seal, "DELETE FROM parcels", begin),

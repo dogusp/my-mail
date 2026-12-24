@@ -50,6 +50,7 @@ mod messages;
 mod migration_tests;
 mod missing;
 mod pane;
+mod parcels;
 mod paths;
 mod providers;
 mod replies;
@@ -100,6 +101,10 @@ pub use mark::{has_our_database, mark_our_database};
 pub use messages::{MessageChange, MessagePage, MessagesApplied};
 pub use missing::MissingMessage;
 pub use pane::{Collapsed, PaneRow};
+pub use parcels::{
+    CopyState, NewBytes, NewParcel, ParcelBytes, ParcelEnd, ParcelRow, ParcelState, Protection,
+    SentCopy, SentEnd,
+};
 pub use paths::{
     BESIDE_THE_DATABASE, DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, default_data_directory,
 };

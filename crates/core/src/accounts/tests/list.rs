@@ -547,6 +547,7 @@ async fn what_a_removal_would_lose_is_told_before_it() {
             version: 1,
             account: accounts[0].id,
             files: Vec::new(),
+            protection: my_mail_store::Protection::None,
         },
     };
     store.write_outbox(draft.await.unwrap(), row).await.unwrap();

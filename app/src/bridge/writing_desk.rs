@@ -1204,7 +1204,10 @@ impl Desk {
             }
             WritingEvent::Blocked { compose, blocker } => {
                 self.stays(*compose);
-                self.blocked(*compose, blocker);
+                // The toast that came before says that one already.
+                if *blocker != SendBlocker::SentElsewhere {
+                    self.blocked(*compose, blocker);
+                }
             }
             WritingEvent::Asked { compose, question } => {
                 self.stays(*compose);

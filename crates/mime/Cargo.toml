@@ -16,6 +16,8 @@ my-mail-compose.workspace = true
 base64.workspace = true
 # The random part of message ids and boundaries, from the kernel.
 getrandom.workspace = true
+# Whether a file that is sent is still the one that was attached.
+sha2.workspace = true
 # The form of an internationalised domain that every server takes. In the tree already.
 idna = "1.1.0"
 # One form for the letters of a file name, which macOS writes in two characters. In the tree already.

@@ -151,10 +151,12 @@ async fn read_file(path: &Path) -> Result<GoogleClient, ClientProblem> {
         tracing::debug!(kind = ?error.kind(), "the client's file cannot be read");
         ClientProblem::Unreadable
     };
-    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
-    if !file.metadata().await.map_err(unreadable)?.is_file() {
+    // Before it is opened: Windows opens no folder, and opening a pipe would wait for its other end.
+    let found = tokio::fs::metadata(path).await.map_err(unreadable)?;
+    if !found.is_file() {
         return Err(ClientProblem::NotAClient);
     }
+    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
     let mut bytes = Vec::new();
     // One more than allowed, so that a larger one is seen to be larger.
     let mut start = file.take(LARGEST_FILE + 1);

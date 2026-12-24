@@ -533,6 +533,7 @@ fn readable_text_does_not_go_out_as_encrypted() {
     let in_a_file = FileContent::File {
         path,
         size: text.len() as u64,
+        sha256: None,
     };
     let key = ARMOUR.replace("MESSAGE", "PUBLIC KEY BLOCK");
     let message = outgoing();

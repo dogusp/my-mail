@@ -9,12 +9,13 @@
 
 use my_mail_compose::{
     AnswerKind, Answering, Attachment, AttachmentId, AttemptId, DraftSignature, EmbeddedPicture,
-    FailureReason, Fragment, OutboxItem, PictureSource, Recipient, RecipientEntry, RecipientList,
-    Record, SavedBody, Sender, SignatureId, State, ThreadHeaders, Wait, parse_address_list,
+    FailureReason, Fragment, MessageIdHeader, OutboxItem, PictureSource, Recipient, RecipientEntry,
+    RecipientList, Record, SavedBody, Sender, SignatureId, State, ThreadHeaders, Wait,
+    parse_address_list,
 };
 use my_mail_graph::{BodyContent, Importance as GraphImportance, Mailbox as GraphMailbox};
 use my_mail_model::{Account, Importance, MessageId, ServerId, Subject, Timestamp};
-use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow};
+use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow, ParcelRow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -63,6 +64,45 @@ pub(super) struct Answered {
     pub(super) message: i64,
     /// The server's id, from which it makes the answer; so replies stay in their conversation.
     pub(super) server_id: String,
+    /// The same for a mail that is made here: what it says of its conversation itself.
+    #[serde(default)]
+    pub(super) thread: Thread,
+}
+
+/// `In-Reply-To` and `References` of an answer, as they are written in its header.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub(super) struct Thread {
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+}
+
+impl std::fmt::Debug for Thread {
+    /// How many: ids name servers and sometimes people.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Thread({} references)", self.references.len())
+    }
+}
+
+impl From<&ThreadHeaders> for Thread {
+    fn from(headers: &ThreadHeaders) -> Self {
+        let text = |id: &MessageIdHeader| id.as_str().to_owned();
+        Self {
+            in_reply_to: headers.in_reply_to.as_ref().map(text),
+            references: headers.references.iter().map(text).collect(),
+        }
+    }
+}
+
+impl From<&Thread> for ThreadHeaders {
+    /// What is no id is left out.
+    fn from(thread: &Thread) -> Self {
+        let id = |text: &String| text.parse().ok();
+        Self {
+            in_reply_to: thread.in_reply_to.as_ref().and_then(id),
+            references: thread.references.iter().filter_map(id).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -267,8 +307,7 @@ fn revive_saved(
         Some(Answering {
             kind: answers.kind.into(),
             message: MessageId::from_raw(answers.message)?,
-            // The server makes them when it makes the answer.
-            headers: ThreadHeaders::default(),
+            headers: ThreadHeaders::from(&answers.thread),
         })
     });
     Revived {
@@ -443,11 +482,12 @@ pub(super) fn graph_id(id: &ServerId) -> Option<my_mail_graph::MessageId> {
 }
 
 /// The words for why a message was not sent.
-const REASONS: [(FailureReason, &str); 10] = [
+const REASONS: [(FailureReason, &str); 11] = [
     (FailureReason::RecipientRefused, "recipient"),
     (FailureReason::TooLarge, "too_large"),
     (FailureReason::SendingNotAllowed, "not_allowed"),
     (FailureReason::FromRefused, "from"),
+    (FailureReason::InternationalAddress, "international"),
     (FailureReason::AttachmentFailed, "attachment"),
     (FailureReason::Refused, "refused"),
     (FailureReason::TriedTooOften, "too_often"),
@@ -483,6 +523,7 @@ pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp, agreed: Agre
         State::Queued(Wait::Connection) => "queued:connection".to_owned(),
         State::Queued(Wait::SignIn) => "queued:sign_in".to_owned(),
         State::Queued(Wait::Until(time)) => format!("queued:{}", time.unix_millis()),
+        State::Queued(Wait::Reached(time)) => format!("queued:reached:{}", time.unix_millis()),
         State::Sending(attempt) => format!("sending:{}", attempt.raw()),
         State::Unknown(attempt) => format!("unknown:{}", attempt.raw()),
         State::Failed(reason) => format!("failed:{}", reason_word(reason)),
@@ -500,19 +541,25 @@ pub(super) fn write_outbox(item: &OutboxItem, queued_at: Timestamp, agreed: Agre
     }
 }
 
-/// A message as it was written down before my-mail ended, by whatever way it did.
-pub(super) fn read_outbox(row: &OutboxRow) -> OutboxItem {
+/// A message as it was written down before my-mail ended, by whatever way it did. Of one that was sealed as `parcels` the mark says whether
+/// the last attempt can have sent it; of any other one that was being sent nobody knows.
+pub(super) fn read_outbox(row: &OutboxRow, parcels: &[ParcelRow]) -> OutboxItem {
     let state = state(&row.state).unwrap_or_else(|| {
         tracing::error!("where a message of the outbox is cannot be read; it may have been sent");
         State::Unknown(AttemptId::from_raw(row.attempts.max(1)))
     });
-    OutboxItem::restored(Record {
+    let record = Record {
         state,
         attempts: row.attempts,
         counted: row.counted,
         unanswered: row.unanswered,
         uploads_pending: row.uploads_pending,
-    })
+    };
+    if !parcels.is_empty() && parcels.iter().all(|one| one.marked_at.is_none()) {
+        OutboxItem::restored_unsent(record)
+    } else {
+        OutboxItem::restored(record)
+    }
 }
 
 fn state(text: &str) -> Option<State> {
@@ -524,7 +571,10 @@ fn state(text: &str) -> Option<State> {
         ("queued", "") => State::Queued(Wait::Nothing),
         ("queued", "connection") => State::Queued(Wait::Connection),
         ("queued", "sign_in") => State::Queued(Wait::SignIn),
-        ("queued", _) => State::Queued(Wait::Until(time()?)),
+        ("queued", rest) => State::Queued(match rest.strip_prefix("reached:") {
+            Some(time) => Wait::Reached(Timestamp::from_unix_millis(time.parse().ok()?)),
+            None => Wait::Until(time()?),
+        }),
         ("sending", _) => State::Sending(attempt()?),
         ("unknown", _) => State::Unknown(attempt()?),
         ("failed", word) => State::Failed(reason_of(word)?),
@@ -562,6 +612,7 @@ mod tests {
             version: 1,
             account: my_mail_model::AccountId::from_bytes([1; 16]).unwrap(),
             files: Vec::new(),
+            protection: my_mail_store::Protection::None,
         }
     }
 
@@ -574,6 +625,7 @@ mod tests {
             State::Queued(Wait::Connection),
             State::Queued(Wait::SignIn),
             State::Queued(Wait::Until(at(5))),
+            State::Queued(Wait::Reached(at(6))),
             State::Sending(one),
             State::Unknown(one),
             State::Sent,
@@ -602,8 +654,13 @@ mod tests {
                 state: state_was,
                 ..item.record()
             });
-            assert_eq!(read_outbox(&row(&text, 1)).state(), expected.state());
+            assert_eq!(read_outbox(&row(&text, 1), &[]).state(), expected.state());
         }
+        assert_eq!(
+            state("queued:reached:6"),
+            Some(State::Queued(Wait::Reached(at(6)))),
+            "a start forgets the pause, so the text is read by itself"
+        );
         let held = OutboxItem::new(at(0), UndoWindow::Seconds5, false);
         assert_eq!(
             state(&write_outbox(&held, at(1), agreed()).state),
@@ -619,10 +676,12 @@ mod tests {
             "",
             "flying",
             "queued:soon",
+            "queued:reached:",
+            "queued:reached:soon",
             "failed:x",
             "sent:1",
         ] {
-            let item = read_outbox(&row(text, 2));
+            let item = read_outbox(&row(text, 2), &[]);
             assert!(matches!(item.state(), State::Unknown(_)), "{text}");
             assert!(!item.is_ready(at(i64::MAX)), "{text}");
         }

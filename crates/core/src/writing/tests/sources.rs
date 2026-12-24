@@ -12,8 +12,9 @@ use my_mail_provider::imap::{AnyCredentials, ImapMailbox};
 use my_mail_store::{DraftFile, NewDraft, NewDraftFile, Origin};
 
 use super::super::courier::{Courier, Errand};
+use super::super::fetching::Sources;
 use super::super::open::{self, PictureAt};
-use super::super::server_draft::{self, End, Leave, Trouble};
+use super::super::server_draft::{self, End, Leave, TextEnd, Trouble};
 use super::super::*;
 use super::post_office::imap::{Fake, PASSWORD, PLAIN, Parts, Passwords};
 use super::support::{Bench, PNG, Tokens};
@@ -50,8 +51,10 @@ async fn message_with(account: AccountId, content: &[u8]) -> (Fake, Client<Token
     (fake, mailbox.into(), origin)
 }
 
-/// A draft at Microsoft with a file that only `origin` has.
-async fn draft_with(bench: &Bench, origin: Origin) -> (DraftId, DraftFile) {
+/// A draft at Microsoft with a file that only `origin` has. The hub is ended first: one that is slow to begin would find the draft in
+/// the store and save it, too, and then there would be two at the server.
+async fn draft_with(bench: &mut Bench, origin: Origin) -> (DraftId, DraftFile) {
+    bench.kill().await;
     let draft = bench
         .store
         .add_draft(NewDraft {
@@ -85,7 +88,10 @@ fn courier(
     Courier::ServerDraft(server_draft::Courier {
         store: bench.store.clone(),
         client: bench.graph_client(),
-        sources,
+        sources: Sources {
+            store: bench.store.clone(),
+            clients: sources,
+        },
         draft,
         account: bench.account(),
         patience: Duration::from_millis(100),
@@ -101,7 +107,7 @@ async fn bring(
 ) -> Result<(), Trouble> {
     let row = async || bench.store.draft(draft).await.unwrap().unwrap();
     let saved = courier(bench, draft, sources.clone()).run(Errand::Text(Leave::ALL), row().await);
-    assert!(matches!(saved.await, End::Text(Ok(_))));
+    assert!(matches!(saved.await, End::Text(Ok(TextEnd::Saved))));
     let courier = courier(bench, draft, sources.clone());
     let end = courier.file(row().await, file, None, |_| {}, std::future::pending());
     match end.await {
@@ -112,25 +118,28 @@ async fn bring(
 
 #[tokio::test]
 async fn a_file_from_a_mail_server_goes_along_from_microsoft() {
-    let bench = Bench::new().await;
+    let mut bench = Bench::new().await;
     let other = bench.second_account().await;
     let (_fake, client, origin) = message_with(other, PNG).await;
-    let file = draft_with(&bench, origin).await;
+    let file = draft_with(&mut bench, origin).await;
     let sources = BTreeMap::from([(other, client)]);
     bring(&bench, file, &sources).await.unwrap();
-    let there = &bench.graph.drafts()[0].files;
-    assert_eq!(there.len(), 1);
-    assert_eq!(there[0].bytes, PNG);
+    let drafts = bench.graph.drafts();
+    let [draft] = drafts.as_slice() else {
+        panic!("one draft, not {drafts:?}");
+    };
+    assert_eq!(draft.files.len(), 1);
+    assert_eq!(draft.files[0].bytes, PNG);
 }
 
 /// What the user hears: attach it again.
 #[tokio::test]
 async fn a_file_whose_message_is_gone_there_is_gone() {
-    let bench = Bench::new().await;
+    let mut bench = Bench::new().await;
     let other = bench.second_account().await;
     let (fake, client, origin) = message_with(other, PNG).await;
     fake.inbox(|inbox| inbox.mails.clear());
-    let file = draft_with(&bench, origin).await;
+    let file = draft_with(&mut bench, origin).await;
     let sources = BTreeMap::from([(other, client)]);
     let end = bring(&bench, file, &sources).await;
     assert!(
