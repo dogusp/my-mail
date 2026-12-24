@@ -1,55 +1,29 @@
-//! One my-mail at a time, over whole cores on a private bus: a second start hands over to the running
+//! One my-mail at a time, over whole cores in a place of their own: a second start hands over to the running
 //! one, a start after it is a new one.
 
 // A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::io::{BufRead as _, BufReader};
-use std::process::{Child, Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
 use my_mail_core::{
-    AppCommand, AppConfig, AppEvent, Bus, Command, Core, CoreConfig, CoreError, Event, Events,
+    AppCommand, AppConfig, AppEvent, Command, Core, CoreConfig, CoreError, Event, Events,
 };
 
-/// A bus of its own, stopped when dropped.
-struct PrivateBus {
-    daemon: Child,
-    bus: Bus,
-}
+#[cfg_attr(any(windows, target_os = "macos"), path = "place/folder.rs")]
+#[cfg_attr(not(any(windows, target_os = "macos")), path = "place/bus.rs")]
+mod place;
 
-impl PrivateBus {
-    fn start() -> Self {
-        // `--session` listens on an address of its own, and activates nothing that is asked here.
-        let mut daemon = Process::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("dbus-daemon runs (package dbus-daemon)");
-        let mut line = String::new();
-        BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let bus = Bus::Address(line.trim().to_owned());
-        Self { daemon, bus }
-    }
-}
-
-impl Drop for PrivateBus {
-    fn drop(&mut self) {
-        let _ = self.daemon.kill();
-        let _ = self.daemon.wait();
-    }
-}
+use place::Place;
 
 fn start(
-    bus: &PrivateBus,
+    bus: &Place,
     state: &std::path::Path,
     link: Option<&str>,
     token: Option<&str>,
 ) -> Result<(Core, Events), CoreError> {
     let application = AppConfig::default()
-        .with_instance(bus.bus.clone())
+        .with_instance(bus.bus())
         .with_state_directory(state)
         .started_with(link.map(str::to_owned), token.map(str::to_owned));
     Core::start(CoreConfig {
@@ -72,7 +46,7 @@ fn next(events: &mut Events) -> AppEvent {
 
 #[test]
 fn a_second_start_hands_over_and_a_later_one_is_new() {
-    let bus = PrivateBus::start();
+    let bus = Place::new();
     let state = tempfile::tempdir().unwrap();
     let (core, mut events) = start(&bus, state.path(), None, None).unwrap();
     core.commands()
@@ -106,11 +80,13 @@ fn a_second_start_hands_over_and_a_later_one_is_new() {
     core.shutdown().unwrap();
 }
 
+// The same of a pipe and a socket is tested beside them.
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn an_owner_of_the_name_that_does_not_serve_is_an_error() {
-    let bus = PrivateBus::start();
+    let bus = Place::new();
     let state = tempfile::tempdir().unwrap();
-    let Bus::Address(address) = &bus.bus else {
+    let my_mail_core::Bus::Address(address) = bus.bus() else {
         panic!("a private bus has an address");
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -128,9 +104,8 @@ fn an_owner_of_the_name_that_does_not_serve_is_an_error() {
 #[test]
 fn without_a_bus_every_start_is_its_own() {
     let state = tempfile::tempdir().unwrap();
-    let nowhere = Bus::Address("unix:path=/nonexistent/bus".to_owned());
     let application = AppConfig::default()
-        .with_instance(nowhere)
+        .with_instance(Place::nowhere())
         .with_state_directory(state.path());
     let config = CoreConfig {
         application,

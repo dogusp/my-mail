@@ -23,10 +23,6 @@ pub(crate) use shell::{open_file, open_uri};
 pub(crate) enum BrowserError {
     /// No session bus, or no portal on it, or the bus failed. The D-Bus error itself is not
     /// kept: nothing shows it, and its text can name the bus's address.
-    #[cfg_attr(
-        any(windows, target_os = "macos"),
-        expect(dead_code, reason = "there is no bus to reach")
-    )]
     Unreachable,
     /// The portal answered that it did not open the page: 1 when the user dismissed the desktop's
     /// question, 2 for any other reason.

@@ -270,7 +270,22 @@ impl World {
         for part in found.chunks(size.min(1000)) {
             self.db(|db| ids::match_renumbered(db, id, &numbering, part, &mut Touched::default()));
             for one in part {
-                self.not_found_yet.remove(&self.was[one.server_id.as_str()]);
+                let name = self.was[one.server_id.as_str()].clone();
+                self.not_found_yet.remove(&name);
+                // One that was deleted for good while nobody knew where the server had it is not looked for in other folders: somebody can
+                // have put it back there. Its deletion keeps the id that is no more.
+                let left = self.db(|db| {
+                    db.all(
+                        "SELECT server_id FROM message_deletions WHERE was_in IS NULL",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                });
+                let current = one.server_id.as_str();
+                let had = left
+                    .into_iter()
+                    .filter(|id| id != current && self.was[id] == name);
+                self.old_ids.extend(had);
             }
             if size == 1 {
                 break;
@@ -1381,7 +1396,6 @@ impl World {
                 if !told.is_empty() {
                     self.expected.clear();
                     self.wanted.clear();
-                    self.promised.clear();
                 }
                 let now = self.now;
                 for failure in told {
@@ -1515,6 +1529,24 @@ fn a_mail_can_be_deleted_under_its_old_id_and_its_new_one() {
     world.settle();
     assert!(!world.mails.contains_key("m1"));
     assert_eq!(world.mails.len(), usize::from(MAILS) - 1);
+}
+
+/// The server failed to say whether it moved a mail, the user deletes it for good where it is shown, the folder it was in is numbered anew, and
+/// only a part of it is found again: whether somebody put the mail back there, nobody can say, so its deletion keeps the id that is no more.
+#[test]
+fn a_part_of_a_folder_found_again_leaves_such_a_deletion_alone() {
+    let mut world = World::new(Kind::NewIds);
+    for event in [
+        Event::Act(vec![3, 1], MailAction::Delete),
+        Event::Work(Fate::Failing),
+        Event::Act(vec![3], MailAction::Delete),
+        Event::Renumber(3),
+        Event::Act(vec![0], MailAction::Read(false)),
+        Event::Page(3, 1),
+    ] {
+        world.run(event);
+    }
+    world.settle();
 }
 
 #[test]

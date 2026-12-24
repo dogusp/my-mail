@@ -14,8 +14,12 @@ const MAX_PATH: usize = 1024;
 /// How the token of a folder with a lasting id of the server's begins.
 const LASTING: &str = "o-";
 
-/// Where a message is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where a message is, or was.
+///
+/// **It is not comparable, on purpose.** A number means something only in one numbering of its folder. When the server numbered the
+/// folder anew, two that differ can be one message, and two that agree can be two: [`Self::is`] says so. Who takes "another
+/// number" for "another message" removes the only copy there is.
+#[derive(Debug, Clone)]
 pub(super) struct MessageAt {
     pub(super) folder: ServerId,
     pub(super) validity: UidValidity,
@@ -33,6 +37,37 @@ impl MessageAt {
             validity,
             uid,
         })
+    }
+
+    /// Whether both are one message; `None` when nobody can tell by the numbers.
+    pub(super) fn is(&self, other: &Self) -> Option<bool> {
+        if self.folder != other.folder {
+            return Some(false);
+        }
+        (self.validity == other.validity).then(|| self.uid == other.uid)
+    }
+
+    /// Its id.
+    pub(super) fn id(&self) -> ServerId {
+        message_id(&self.folder, self.validity, self.uid)
+    }
+}
+
+/// From which number on something came into a folder. It is only given to whoever says which numbering is meant.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Mark {
+    validity: UidValidity,
+    first: Uid,
+}
+
+impl Mark {
+    pub(super) const fn new(validity: UidValidity, first: Uid) -> Self {
+        Self { validity, first }
+    }
+
+    /// The number, if the folder is still numbered as it was then.
+    pub(super) fn in_numbering(self, validity: UidValidity) -> Option<Uid> {
+        (self.validity == validity).then_some(self.first)
     }
 }
 
@@ -103,6 +138,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_number_says_nothing_about_another_numbering() {
+        let at = |id: &str| MessageAt::read(&id.parse().unwrap()).unwrap();
+        let one = at("f-1.7.3");
+        assert_eq!(one.is(&at("f-1.7.3")), Some(true));
+        assert_eq!(one.is(&at("f-1.7.4")), Some(false));
+        assert_eq!(one.is(&at("f-2.7.3")), Some(false));
+        for number in ["3", "4"] {
+            assert_eq!(one.is(&at(&format!("f-1.8.{number}"))), None);
+        }
+        let mark = Mark::new(one.validity, one.uid);
+        assert_eq!(mark.in_numbering(one.validity), Some(one.uid));
+        assert_eq!(mark.in_numbering(at("f-1.8.3").validity), None);
+    }
+
+    #[test]
     fn ids_come_back() {
         for token in ["f-00ff", "o-F.dotted.id"] {
             let folder: ServerId = token.parse().unwrap();
@@ -112,10 +162,13 @@ mod tests {
                 uid: Uid::new(4_294_967_295).unwrap(),
             };
             let id = message_id(&folder, at.validity, at.uid);
-            assert_eq!(MessageAt::read(&id), Some(at));
+            assert_eq!(at.id(), id);
+            let read = MessageAt::read(&id).unwrap();
+            assert_eq!(read.is(&at), Some(true));
+            assert_eq!((read.folder, read.uid), (at.folder, at.uid));
         }
         for none in ["AAMk", "f-1.7", "f-1.0.3", "f-1.7.0", "f-1.7.x", ".7.3"] {
-            assert_eq!(MessageAt::read(&none.parse().unwrap()), None, "{none}");
+            assert!(MessageAt::read(&none.parse().unwrap()).is_none(), "{none}");
         }
     }
 

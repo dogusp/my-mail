@@ -17,31 +17,36 @@ impl From<OpenError> for BrowserError {
     }
 }
 
-/// Opens `url` in the user's browser. There is no bus here, and the browser is a window of its own.
+/// Opens `url` in the user's browser. The browser is a window of its own.
 pub(crate) async fn open_uri(
-    _bus: &Bus,
+    bus: &Bus,
     url: &str,
     _window: &ParentWindow,
 ) -> Result<(), BrowserError> {
     let url = url.to_owned();
-    ask(move || opener::open_link(&url)).await
+    ask(bus, move || opener::open_link(&url)).await
 }
 
 /// Opens the file at `path` with the user's application for it. `file` is the same one, held open, so that it is not
 /// taken away meanwhile.
 pub(crate) async fn open_file(
-    _bus: &Bus,
+    bus: &Bus,
     path: &Path,
     _file: &File,
     _window: &ParentWindow,
 ) -> Result<(), BrowserError> {
     let path = path.to_owned();
-    ask(move || opener::open_file(&path)).await
+    ask(bus, move || opener::open_file(&path)).await
 }
 
+/// A bus of another address is a test's, which has no shell: nothing may open on the screen of whoever runs it.
 async fn ask(
+    bus: &Bus,
     open: impl FnOnce() -> Result<(), OpenError> + Send + 'static,
 ) -> Result<(), BrowserError> {
+    if matches!(bus, Bus::Address(_)) {
+        return Err(BrowserError::Unreachable);
+    }
     let asked = tokio::task::spawn_blocking(open).await;
     // The thread is gone only when the core is.
     Ok(asked.map_err(|_| BrowserError::NoAnswer)??)

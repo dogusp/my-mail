@@ -105,5 +105,7 @@ pub(crate) fn open(parts: Parts) -> Opened {
     }
 }
 
+// The desktop of these tests is a server on D-Bus. Nothing in the hub is of one system.
 #[cfg(test)]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod tests;

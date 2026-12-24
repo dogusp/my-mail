@@ -5,12 +5,12 @@
 //! was sent**, also a forged one. It does not show **which one is our copy**: for that there must be exactly one, and its size has to fit.
 //! Only such a one is named, so that nobody binds, changes or removes a stranger's.
 
-use my_mail_imap::{FolderRef, MessageRecord, Uid, UidValidity};
+use my_mail_imap::{MessageRecord, Uid, UidValidity};
 use my_mail_model::{InternetId, ServerId, Timestamp};
 
 use super::act::named;
-use super::ids::message_id;
-use super::keep::NEWEST;
+use super::ids::{Mark, message_id};
+use super::keep::newest_in;
 use super::{ImapMailbox, map, validity_of};
 use crate::error::ProviderError;
 
@@ -47,7 +47,8 @@ pub struct SentMessage<'a> {
 pub enum SentLook {
     /// None is there, which proves nothing: it may come later, or the server keeps no copies.
     Nothing,
-    /// It was sent, and this is the one copy.
+    /// It was sent, and this is the one copy. That its id is another than that of a copy we put there does not make them two: the folder
+    /// may have been numbered anew. Of two that are there one is removed with [`ImapMailbox::remove_old`] only.
     Copy(ServerId),
     /// It was sent, and nobody can say which is its copy: there are several, or the size does not fit.
     Somewhere,
@@ -86,16 +87,12 @@ impl ImapMailbox {
         let validity = validity_of(&mut connection, &place.name).await?;
         let known = sent
             .since
-            .filter(|since| UidValidity::new(since.validity) == Some(validity))
-            .and_then(|since| since.next.and_then(Uid::new));
-        let since = if known.is_some() {
-            known
-        } else {
-            let at = FolderRef {
-                name: &place.name,
-                validity,
-            };
-            connection.newest_uids(at, NEWEST).await?.iter().min()
+            .and_then(|since| UidValidity::new(since.validity).zip(since.next.and_then(Uid::new)))
+            .map(|(validity, next)| Mark::new(validity, next))
+            .filter(|mark| mark.in_numbering(validity).is_some());
+        let since = match known {
+            Some(mark) => Some(mark),
+            None => newest_in(&mut connection, &place.name, validity).await?,
         };
         let (validity, records, others) =
             named(&mut connection, &place.name, sent.internet_id, since).await?;

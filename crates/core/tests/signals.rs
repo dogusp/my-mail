@@ -7,6 +7,8 @@
 //! set. The child sends signals to itself with the system's `kill` command and reports on
 //! standard output what it saw; the parent checks the child's exit status and report.
 
+// Windows has no signals.
+#![cfg(unix)]
 // A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 // The child reports to its parent on standard output.

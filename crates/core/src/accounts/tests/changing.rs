@@ -458,7 +458,11 @@ async fn what_was_cancelled_is_not_held_for_later() {
     cancel(&mut world).await;
     world.bench.vault.set_door(Door::Locked);
     drop(gate);
-    world.bench.quiet().await;
+    // However long it takes: the save has met the locked keyring, and what was written of the account is taken back.
+    until("the save has ended", async || {
+        world.bench.vault.windows() == 1 && world.bench.rows().await.is_empty()
+    })
+    .await;
     world.bench.vault.set_door(Door::Open);
     world.press(AddingCommand::Continue);
     world.bench.quiet().await;

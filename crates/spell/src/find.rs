@@ -1,47 +1,55 @@
-//! The dictionaries on this computer, and which of them are for this user.
+//! The Hunspell dictionaries on this computer.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-/// The most languages that are on at once. Each takes memory, and each more lets more mistakes
-/// through: a wrong word in one is often a right one in another.
-pub const MOST_LANGUAGES: usize = 4;
+use crate::dictionary::{Dictionary, DictionaryError};
+use crate::hunspell::Hunspell;
+use crate::source::{Found, Source, is_name};
 
-/// With no more languages than this installed, someone chose them: all are on.
-const ALL_WHEN_FEW: usize = 3;
-
-/// The longest name a dictionary can have (`ca_ES_valencia` has 14 bytes).
-const LONGEST_NAME: usize = 24;
-
-/// A dictionary on this computer.
+/// The two files of a dictionary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Found {
-    /// Its name, which is its language: `tr_TR`.
-    pub name: String,
-    /// Other names of the same files: British English is installed for `en_IE` too.
-    pub aliases: Vec<String>,
+pub(crate) struct Place {
     /// The file with its rules.
-    pub affixes: PathBuf,
+    pub(crate) affixes: PathBuf,
     /// The file with its words.
-    pub words: PathBuf,
+    pub(crate) words: PathBuf,
 }
 
-impl Found {
-    /// The language without its region: `tr`.
+/// The Hunspell dictionaries in some folders.
+#[derive(Debug)]
+pub struct HunspellFiles {
+    directories: Vec<PathBuf>,
+    places: HashMap<String, Place>,
+}
+
+impl HunspellFiles {
+    /// Those in `directories`; of two with one name the first is taken.
     #[must_use]
-    pub fn language(&self) -> &str {
-        language(&self.name)
-    }
-
-    fn is_for(&self, locale: &str) -> bool {
-        self.name == locale || self.aliases.iter().any(|alias| alias == locale)
+    pub fn new(directories: Vec<PathBuf>) -> Self {
+        Self {
+            directories,
+            places: HashMap::new(),
+        }
     }
 }
 
-pub(crate) fn language(name: &str) -> &str {
-    name.split(['_', '-']).next().unwrap_or(name)
+impl Source for HunspellFiles {
+    fn find(&mut self) -> Vec<Found> {
+        let (found, places): (Vec<_>, Vec<_>) = find(&self.directories).into_iter().unzip();
+        let names = found.iter().map(|one| one.name.clone());
+        self.places = names.zip(places).collect();
+        found
+    }
+
+    fn read(&self, name: &str) -> Result<Dictionary, DictionaryError> {
+        let place = self.places.get(name).ok_or(ErrorKind::NotFound);
+        let words = Hunspell::read(place.map_err(io::Error::from)?)?;
+        Ok(Dictionary::new(name, words))
+    }
 }
 
 /// Where dictionaries are installed, the user's own first: `$DICPATH` as Hunspell reads it, and
@@ -74,11 +82,9 @@ fn directories(variable: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     all
 }
 
-/// The dictionaries in `directories`, by name; of two with one name the first is taken. A folder
-/// that is not there has none, and links that lead nowhere are passed over: the Flatpak runtime has
+/// The dictionaries in `directories`, by name. A folder that is not there has none, and links that lead nowhere are passed over: the Flatpak runtime has
 /// one for every language that is not installed.
-#[must_use]
-pub fn find(directories: &[PathBuf]) -> Vec<Found> {
+fn find(directories: &[PathBuf]) -> Vec<(Found, Place)> {
     let mut names = BTreeMap::new();
     for directory in directories {
         let Ok(entries) = directory.read_dir() else {
@@ -98,10 +104,16 @@ pub fn find(directories: &[PathBuf]) -> Vec<Found> {
     }
 
     // One for each pair of files, under the files' own name where that is one of theirs.
-    let mut found: Vec<Found> = Vec::new();
-    for (name, (affixes, words)) in names {
-        if let Some(known) = found.iter_mut().find(|known| known.words == words) {
-            let own = words.file_stem().is_some_and(|stem| stem == name.as_str());
+    let mut found: Vec<(Found, Place)> = Vec::new();
+    for (name, place) in names {
+        if let Some((known, _)) = found
+            .iter_mut()
+            .find(|(_, other)| other.words == place.words)
+        {
+            let own = place
+                .words
+                .file_stem()
+                .is_some_and(|stem| stem == name.as_str());
             let alias = if own {
                 std::mem::replace(&mut known.name, name)
             } else {
@@ -109,37 +121,27 @@ pub fn find(directories: &[PathBuf]) -> Vec<Found> {
             };
             known.aliases.push(alias);
         } else {
-            found.push(Found {
-                name,
-                aliases: Vec::new(),
-                affixes,
-                words,
-            });
+            let aliases = Vec::new();
+            found.push((Found { name, aliases }, place));
         }
     }
-    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
     found
 }
 
-fn files(words: &Path) -> Option<(PathBuf, PathBuf)> {
+fn files(words: &Path) -> Option<Place> {
     let real = |path: &Path| path.canonicalize().ok().filter(|path| path.is_file());
-    Some((real(&words.with_extension("aff"))?, real(words)?))
-}
-
-/// Whether a file is named after a language: `tr_TR`, `de_DE_frami`, `eo`.
-fn is_name(name: &str) -> bool {
-    name.len() <= LONGEST_NAME
-        && (2..=3).contains(&language(name).len())
-        && language(name).bytes().all(|b| b.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    Some(Place {
+        affixes: real(&words.with_extension("aff"))?,
+        words: real(words)?,
+    })
 }
 
 /// The languages the desktop is set to, in its order: what it is shown in, then those of its
 /// formats. Someone who has an English desktop with Turkish dates writes both.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 #[must_use]
-pub fn desktop_languages() -> Vec<String> {
+pub(crate) fn desktop_languages() -> Vec<String> {
     locales(|name| env::var(name).ok())
 }
 
@@ -170,49 +172,6 @@ fn locales(variable: impl Fn(&str) -> Option<String>) -> Vec<String> {
     all
 }
 
-/// The dictionaries that are on until the user chooses: those of the desktop's languages and
-/// English, which mail is written in everywhere; all of them when only a few languages are
-/// installed. One region of each language, the desktop's own if there is one.
-#[must_use]
-pub fn automatic(found: &[Found], desktop: &[String]) -> Vec<String> {
-    let mut languages: Vec<&str> = Vec::new();
-    let installed: HashSet<&str> = found.iter().map(Found::language).collect();
-    let mut add = |wanted: &str| {
-        if let Some(language) = installed.get(wanted)
-            && !languages.contains(language)
-        {
-            languages.push(language);
-        }
-    };
-    for locale in desktop {
-        add(language(locale));
-    }
-    add("en");
-    if installed.len() <= ALL_WHEN_FEW {
-        for dictionary in found {
-            add(dictionary.language());
-        }
-    }
-    languages.truncate(MOST_LANGUAGES);
-
-    let region = |language: &str| {
-        let of_language = || found.iter().filter(|one| one.language() == language);
-        let of_desktop = desktop
-            .iter()
-            .find_map(|locale| of_language().find(|one| one.is_for(locale)));
-        let home = if language == "en" {
-            "en_US".to_owned()
-        } else {
-            format!("{language}_{}", language.to_ascii_uppercase())
-        };
-        of_desktop
-            .or_else(|| of_language().find(|one| one.is_for(&home)))
-            .or_else(|| of_language().next())
-            .map(|one| one.name.clone())
-    };
-    languages.into_iter().filter_map(region).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -236,8 +195,8 @@ mod tests {
         }
     }
 
-    fn names(found: &[Found]) -> Vec<&str> {
-        found.iter().map(|one| one.name.as_str()).collect()
+    fn names(found: &[(Found, Place)]) -> Vec<&str> {
+        found.iter().map(|(one, _)| one.name.as_str()).collect()
     }
 
     #[test]
@@ -263,10 +222,11 @@ mod tests {
         assert_eq!(names(&found), ["en_GB", "en_US", "tr_TR"]);
         assert!(
             found[2]
+                .1
                 .words
                 .starts_with(own.path().canonicalize().unwrap())
         );
-        assert_eq!(found[2].language(), "tr");
+        assert_eq!(found[2].0.language(), "tr");
         assert_eq!(find(&[]), []);
     }
 
@@ -281,45 +241,7 @@ mod tests {
         link(folder.path(), "fr_FR", "../locale/fr/hunspell/fr_FR");
         let found = find(&[folder.path().to_owned()]);
         assert_eq!(names(&found), ["en_GB"]);
-        assert_eq!(found[0].aliases, ["en_AG", "en_IE"]);
-    }
-
-    fn installed(names: &[&str]) -> Vec<Found> {
-        let one = |name: &&str| Found {
-            name: (*name).to_owned(),
-            aliases: if *name == "en_GB" {
-                vec!["en_IE".into()]
-            } else {
-                Vec::new()
-            },
-            affixes: PathBuf::new(),
-            words: PathBuf::new(),
-        };
-        names.iter().map(one).collect()
-    }
-
-    fn chosen(names: &[&str], desktop: &[&str]) -> Vec<String> {
-        let desktop: Vec<String> = desktop.iter().map(|name| (*name).to_owned()).collect();
-        automatic(&installed(names), &desktop)
-    }
-
-    #[test]
-    fn the_desktops_languages_are_on_and_english() {
-        let regions = ["en_AU", "en_GB", "en_US", "tr_TR"];
-        assert_eq!(chosen(&regions, &["tr_TR"]), ["tr_TR", "en_US"]);
-        assert_eq!(chosen(&regions, &["en_IE"]), ["en_GB", "tr_TR"]);
-        assert_eq!(chosen(&regions, &["en_NZ", "tr_TR"]), ["en_US", "tr_TR"]);
-        assert_eq!(chosen(&regions, &[]), ["en_US", "tr_TR"]);
-        assert_eq!(chosen(&["de_AT", "de_DE"], &["fr_FR"]), ["de_DE"]);
-        assert_eq!(chosen(&["pt_BR"], &[]), ["pt_BR"]);
-        assert_eq!(chosen(&[], &["tr_TR"]), [""; 0]);
-
-        // An office suite brought them all: only this user's.
-        let all = ["cs_CZ", "da_DK", "de_DE", "en_US", "fr_FR", "tr_TR"];
-        assert_eq!(chosen(&all, &["tr_TR"]), ["tr_TR", "en_US"]);
-        assert_eq!(chosen(&all, &["ja_JP"]), ["en_US"]);
-        let many = ["cs", "da", "de", "fr", "tr"];
-        assert_eq!(chosen(&all, &many), ["cs_CZ", "da_DK", "de_DE", "fr_FR"]);
+        assert_eq!(found[0].0.aliases, ["en_AG", "en_IE"]);
     }
 
     #[test]

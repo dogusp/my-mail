@@ -12,11 +12,12 @@ pub(super) struct Desk {
 }
 
 impl Desk {
-    /// With no `bus` nothing is ever shown; which one it is means nothing here. Of an earlier run's nothing is left.
+    /// With no `bus` nothing is ever shown, and nothing with a bus of another address: that is a test's, which has no
+    /// centre. Of an earlier run's nothing is left.
     #[allow(clippy::needless_pass_by_value)] // The same on every system.
     pub(super) fn new(bus: Option<Bus>, _run: i64) -> Self {
         Self {
-            allowed: bus.is_some(),
+            allowed: matches!(bus, Some(Bus::Session)),
             center: None,
         }
     }

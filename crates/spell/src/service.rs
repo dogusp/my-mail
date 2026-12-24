@@ -1,6 +1,5 @@
 //! The thread that checks, so that nobody waits for a dictionary.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -8,9 +7,8 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use crate::checker::Checker;
-use crate::dictionary::Dictionary;
-use crate::find::{Found, MOST_LANGUAGES, automatic, find};
 use crate::personal::{PersonalWords, WordsError};
+use crate::source::{Found, MOST_LANGUAGES, Source, automatic};
 
 /// Dictionaries nobody used for this long are let go; they are read again when needed.
 const KEPT: Duration = Duration::from_mins(10);
@@ -75,34 +73,38 @@ pub struct Speller {
 }
 
 impl Speller {
-    /// Starts it, with the dictionaries in `directories`; nothing is on before
+    /// Starts it, with the dictionaries of `source`; nothing is on before
     /// [`choose`](Self::choose). `events` is called on its thread.
     ///
     /// # Errors
     ///
     /// When the system gives no thread.
     pub fn start(
-        directories: Vec<PathBuf>,
+        source: impl Source + 'static,
         desktop: Vec<String>,
         words: PersonalWords,
         events: impl Fn(Event) + Send + 'static,
     ) -> io::Result<Self> {
         let words = Arc::new(words);
         let (requests, receiver) = channel();
-        let worker = Worker {
-            directories,
-            desktop,
-            words: Arc::clone(&words),
-            events: Box::new(events),
-            choice: None,
-            active: false,
-            found: Vec::new(),
-            languages: Languages::default(),
-            checker: None,
-        };
+        let known = Arc::clone(&words);
         thread::Builder::new()
             .name("spelling".to_owned())
-            .spawn(move || worker.run(&receiver))?;
+            .spawn(move || {
+                // Made here: what the system gives stays on the thread that asked for it.
+                let worker = Worker {
+                    source: Box::new(source),
+                    desktop,
+                    words: known,
+                    events: Box::new(events),
+                    choice: None,
+                    active: false,
+                    found: Vec::new(),
+                    languages: Languages::default(),
+                    checker: None,
+                };
+                worker.run(&receiver);
+            })?;
         Ok(Self {
             requests,
             words,
@@ -173,10 +175,10 @@ impl Speller {
 }
 
 struct Worker {
-    directories: Vec<PathBuf>,
+    source: Box<dyn Source>,
     desktop: Vec<String>,
     words: Arc<PersonalWords>,
-    events: Box<dyn Fn(Event) + Send>,
+    events: Box<dyn Fn(Event)>,
     choice: Option<Choice>,
     /// Whether the last choice checks anything.
     active: bool,
@@ -243,7 +245,7 @@ impl Worker {
 
     /// Finds the dictionaries and works out which are on.
     fn look(&mut self) {
-        self.found = find(&self.directories);
+        self.found = self.source.find();
         let is_there = |name: &String| self.found.iter().any(|one| one.name == *name);
         let on = match &self.choice {
             None => Vec::new(),
@@ -285,11 +287,8 @@ impl Worker {
             let mut dictionaries = Vec::new();
             let mut damaged = Vec::new();
             for name in &self.languages.on {
-                let Some(found) = self.found.iter().find(|one| one.name == *name) else {
-                    continue;
-                };
                 let started = Instant::now();
-                match Dictionary::read(found) {
+                match self.source.read(name) {
                     Ok(dictionary) => {
                         let took = started.elapsed();
                         tracing::debug!(name, ?took, "a dictionary was read");
@@ -318,6 +317,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::find::HunspellFiles;
 
     struct Running {
         speller: Speller,
@@ -328,7 +328,7 @@ mod tests {
         fn new(folder: &Path, words: PersonalWords) -> Self {
             let (sender, events) = mpsc::channel();
             let speller = Speller::start(
-                vec![folder.to_owned()],
+                HunspellFiles::new(vec![folder.to_owned()]),
                 vec!["tr_TR".into(), "en_US".into()],
                 words,
                 move |event| {

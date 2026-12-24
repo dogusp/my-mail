@@ -18,11 +18,11 @@ fn letter(date: &str, name: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn ours() -> Vec<u8> {
+pub(super) fn ours() -> Vec<u8> {
     letter(DATE, NAME, "At one?")
 }
 
-async fn look(
+pub(super) async fn look(
     mailbox: &ImapMailbox,
     folder: &ServerId,
     since: Option<FolderPosition>,

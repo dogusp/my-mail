@@ -7,19 +7,18 @@
 
 use core::pin::Pin;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QString, QStringList};
 use my_mail_core::SettingChange;
 use my_mail_spell::{
     Event, Mark, PersonalWords, Speller, Ticket, desktop_languages, mark_at, moved,
-    standard_directories, word_at, written,
+    of_this_computer, word_at, written,
 };
 
 use super::hub;
 use super::reading_view::Notice;
-use super::spelling_view::{Face, SpellingView, choice, waves};
+use super::spelling_view::{Face, Installer, SpellingView, choice, waves};
 use super::values::{Indexes, ToQt, show_face};
 use crate::context;
 
@@ -362,7 +361,7 @@ impl cxx_qt::Initialize for qobject::Spelling {
             }
         });
         let speller = Speller::start(
-            standard_directories(),
+            of_this_computer(),
             desktop_languages(),
             PersonalWords::new(file),
             move |event| {
@@ -388,8 +387,7 @@ impl qobject::Spelling {
     }
 
     fn show(mut self: Pin<&mut Self>) {
-        let in_flatpak = Path::new("/.flatpak-info").exists();
-        let next = self.view.face(&hub::settings(), in_flatpak);
+        let next = self.view.face(&hub::settings(), Installer::here());
         show_face!(self, next, {
             on => on_changed,
             languages => languages_changed,

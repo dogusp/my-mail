@@ -329,7 +329,6 @@ fn write_state(directory: &Path, content: &Content) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
 
@@ -363,8 +362,8 @@ mod tests {
         let (note, stopped) = open(&place);
         assert_eq!((stopped, note.last_problem()), (None, None));
         assert_eq!(note.first_used(), Some(moment(5_000)));
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&place), mode(&place.join(STATE))), (0o700, 0o600));
+        crate::test_files::assert_mode(&place, 0o700);
+        crate::test_files::assert_mode(&place.join(STATE), 0o600);
     }
 
     #[test]

@@ -1564,12 +1564,12 @@ async fn nothing_goes_while_it_is_not_known_which_orders_count() {
     let place = bench.data().join("withheld");
     let aside = bench.data().join("aside");
     std::fs::rename(&place, &aside).unwrap();
-    std::os::unix::fs::symlink(&aside, &place).unwrap();
+    crate::test_files::link_folder(&aside, &place).unwrap();
     bench.start();
     bench.network.send_replace(Connectivity::Online);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(bench.graph.sent().is_empty());
-    std::fs::remove_file(&place).unwrap();
+    crate::test_files::remove_folder_link(&place).unwrap();
     std::fs::rename(&aside, &place).unwrap();
     bench
         .notice(|notice| *notice == Notice::Sent { draft })

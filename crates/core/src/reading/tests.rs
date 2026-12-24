@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -27,6 +26,7 @@ use tokio::task::JoinHandle;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
 use super::*;
+use crate::test_files::{assert_no_program, is_read_only};
 use crate::{Events, MarkRead};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -187,8 +187,8 @@ impl Mailbox for Tokens {
     }
 }
 
-/// A file as an application gets it: its name, its bytes and its mode.
-type OpenedFile = (String, Vec<u8>, u32);
+/// A file as an application gets it: its name, its bytes, and whether it can only read them.
+type OpenedFile = (String, Vec<u8>, bool);
 
 /// What the desktop was asked to open.
 #[derive(Clone, Default)]
@@ -221,10 +221,10 @@ impl Desktop for Desk {
         _window: ParentWindow,
     ) -> Result<(), BrowserError> {
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        let read_only = is_read_only(&file.metadata().unwrap().permissions());
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).unwrap();
-        self.files.lock().unwrap().push((name, bytes, mode));
+        self.files.lock().unwrap().push((name, bytes, read_only));
         self.answer()
     }
 }
@@ -1493,9 +1493,9 @@ async fn an_attachment_opens_from_a_private_copy() {
     assert_eq!(bench.fake.asked("GET /messages/m/attachments/a/$value"), 1);
     let opened = bench.desk.files.lock().unwrap().clone();
     assert_eq!(opened.len(), 2);
-    let (name, bytes, mode) = &opened[0];
+    let (name, bytes, read_only) = &opened[0];
     assert!(!name.contains('/') && name.ends_with("plan.pdf"), "{name}");
-    assert_eq!((bytes.as_slice(), *mode), (&b"%PDF"[..], 0o400));
+    assert_eq!((bytes.as_slice(), *read_only), (&b"%PDF"[..], true));
     for (code, state) in [
         (1, FileState::Cancelled),
         (2, FileState::Failed(FileProblem::NoApplication)),
@@ -1532,8 +1532,7 @@ async fn programs_are_saved_and_never_opened() {
         to: to.clone(),
     });
     assert_eq!(bench.file().await, FileState::Saved(to.clone()));
-    let mode = std::fs::metadata(&to).unwrap().permissions().mode();
-    assert_eq!(mode & 0o111, 0, "it cannot run");
+    assert_no_program(&to);
 }
 
 #[tokio::test]

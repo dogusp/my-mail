@@ -62,6 +62,8 @@ mod settings;
 mod signals;
 mod status;
 mod storage;
+#[cfg(test)]
+mod test_files;
 pub mod times;
 mod words;
 pub mod writing;

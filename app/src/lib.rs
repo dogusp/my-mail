@@ -28,6 +28,7 @@ use my_mail_core::{AccountsConfig, AppConfig, Core, CoreConfig, CoreError};
 
 use crate::bridge::crash::ffi as crash;
 use crate::bridge::engine_policy::ffi as engine_policy;
+use crate::bridge::links::ffi as links;
 use crate::bridge::mail_engine::ffi as mail_engine;
 use crate::cli::{Invocation, Options};
 use crate::context::AppContext;
@@ -265,6 +266,7 @@ fn run_app(options: &Options) -> Result<(), RunError> {
     .map_err(|_| RunError::ContextInstalled)?;
 
     let qt_result = run_qt(|| {
+        links::hear_links();
         if let Some(teller) = teller {
             system_facts::follow(teller);
             core.wait_for_look();
@@ -422,10 +424,14 @@ pub mod test_support {
     use std::time::{Duration, Instant};
 
     use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QString, QUrl};
-    use my_mail_core::{Appearance, AppearanceSource, Core, CoreConfig};
+    use my_mail_core::{
+        AppCommand, AppEvent, Appearance, AppearanceSource, Command, Core, CoreConfig, Event,
+    };
 
     use crate::bridge::engine_policy::ffi as engine_policy;
+    use crate::bridge::links::ffi as links;
     use crate::bridge::mail_engine::ffi as mail_engine;
+    use crate::context::{self, AppContext};
 
     /// What a QML file run by [`run_secured_qml`] left behind.
     #[derive(Debug)]
@@ -475,7 +481,6 @@ pub mod test_support {
         use my_mail_sanitize::{Policy, RemoteContent, sanitize};
 
         use crate::bridge::mail_page::{Page, PublishedPage, SharedRoom, publish};
-        use crate::context::{self, AppContext};
 
         crate::core_dumps::turn_off().ok()?;
         let theme = if dark {
@@ -534,10 +539,21 @@ pub mod test_support {
         run
     }
 
-    /// The look of the first frame when the core learns it from Qt, as on the systems without portals, and the
-    /// look after the system's accent colour became `accent` (`0xAARRGGBB`).
+    /// What the core learned from Qt in [`follow_qt`].
+    #[derive(Debug)]
+    pub struct FromQt {
+        /// The look of the first frame.
+        pub first: Appearance,
+        /// The look after the accent colour changed.
+        pub second: Appearance,
+        /// Whom the link writes to.
+        pub to: Vec<String>,
+    }
+
+    /// Runs a core that learns from Qt what other systems say over D-Bus: how the system looks, before and after its
+    /// accent colour became `accent` (`0xAARRGGBB`), and that `link` was opened.
     #[must_use]
-    pub fn follow_qt(accent: u32) -> Option<(Appearance, Appearance)> {
+    pub fn follow_qt(accent: u32, link: &str) -> Option<FromQt> {
         const PATIENCE: Duration = Duration::from_secs(20);
         let (teller, facts) = my_mail_core::system_facts();
         let config = CoreConfig {
@@ -545,8 +561,16 @@ pub mod test_support {
             appearance_wait: PATIENCE,
             ..CoreConfig::default()
         };
-        let (mut core, _events) = Core::start(config).ok()?;
+        let (mut core, mut events) = Core::start(config).ok()?;
         let look = core.appearance();
+        context::install(AppContext {
+            commands: core.commands(),
+            dispatcher: std::sync::Arc::default(),
+            appearance: core.appearance(),
+            settings: core.settings(),
+            by_link: false,
+        })
+        .ok()?;
         let app = QGuiApplication::new();
         crate::system_facts::follow(teller);
         core.wait_for_look();
@@ -557,9 +581,25 @@ pub mod test_support {
             std::thread::sleep(Duration::from_millis(5));
         }
         let second = look.current();
+        links::hear_links();
+        links::send_link(&QString::from(link));
+        // There is no account to write with, so the link waits.
+        core.commands().send(Command::App(AppCommand::Ready)).ok()?;
+        let to = loop {
+            if let Event::App(AppEvent::LinkWaits { to }) = events.blocking_recv()? {
+                break to;
+            }
+        };
         drop(app);
         core.shutdown().ok()?;
-        Some((first, second))
+        Some(FromQt {
+            first,
+            second,
+            to: to
+                .iter()
+                .map(|one| one.address().as_str().to_owned())
+                .collect(),
+        })
     }
 
     /// Runs `qml` (the text of a QML file, given the address `url`) in an engine secured exactly

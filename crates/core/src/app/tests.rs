@@ -169,10 +169,11 @@ async fn after_a_crash_the_windows_come_back_once() {
     // The answer comes before the note is written; one more round and it is.
     bench.quiet().await;
     bench.crash().await;
-    std::fs::write(crash_file(dir.path()), "6 1766000000\n").unwrap();
+    let (number, name) = crash_names::KNOWN[1];
+    std::fs::write(crash_file(dir.path()), format!("{number} 1766000000\n")).unwrap();
     let mut bench = Bench::start(dir.path(), None, 1).await;
     let stopped = bench.ready().await.stopped.unwrap();
-    assert_eq!(stopped.signal, Some("SIGABRT"));
+    assert_eq!(stopped.signal, Some(name));
     assert_eq!(
         (stopped.drafts, stopped.messages),
         (vec![draft], vec![message])
@@ -184,7 +185,7 @@ async fn after_a_crash_the_windows_come_back_once() {
     match bench.event().await {
         AppEvent::Details(text) => {
             assert!(
-                text.contains("Accounts: 1 work\n") && text.contains("(SIGABRT)"),
+                text.contains("Accounts: 1 work\n") && text.contains(&format!("({name})")),
                 "{text}"
             );
         }
@@ -299,6 +300,28 @@ async fn a_trial_without_a_desktop_says_so() {
     assert!(matches!(bench.event().await, AppEvent::Write { .. }));
 }
 
+/// macOS gives a link to the running application, and one it was started for before the window is there.
+#[tokio::test]
+async fn a_link_from_the_system_is_one_of_another_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::start(dir.path(), None, 1).await;
+    let link = |to: &str| AppCommand::LinkArrived {
+        link: format!("mailto:{to}"),
+    };
+    bench.send(link("a@example.com"));
+    let started = bench.ready().await;
+    assert!(!started.only_writing, "the window was there already");
+    assert_eq!(to(&bench.event().await), ("a@example.com", None));
+    bench.send(link("b@example.com"));
+    assert_eq!(to(&bench.event().await), ("b@example.com", None));
+    bench.send(AppCommand::LinkArrived {
+        link: "https://example.com".to_owned(),
+    });
+    let bad = bench.event().await;
+    assert_eq!(bad, AppEvent::BadLink { activation: None });
+    bench.stop().await;
+}
+
 #[test]
 fn nothing_of_a_link_reaches_a_log() {
     let config = AppConfig::system().started_with(Some("mailto:secret@example.com".into()), None);
@@ -314,6 +337,12 @@ fn nothing_of_a_link_reaches_a_log() {
             }
         ),
         format!("{:?}", AppEvent::LinkWaits { to }),
+        format!(
+            "{:?}",
+            AppCommand::LinkArrived {
+                link: "mailto:secret@example.com".to_owned()
+            }
+        ),
     ];
     for text in texts {
         assert!(!text.contains("secret"), "{text}");

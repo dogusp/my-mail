@@ -1123,6 +1123,50 @@ mod tests {
         assert_eq!(list(&connection, path()).unwrap(), [first, second]);
     }
 
+    /// As two processes would. Nothing is flushed here: a disk with much to do can keep the lock for longer than SQLite waits for it.
+    #[test]
+    fn two_connections_add_at_the_same_time() {
+        let root = tempfile::tempdir().unwrap();
+        let connect = || {
+            let (connection, data) =
+                crate::database::open(root.path(), schema::MIGRATIONS).unwrap();
+            connection
+                .pragma_update(None, "synchronous", "OFF")
+                .unwrap();
+            (connection, data)
+        };
+        let both = [connect(), connect()];
+        let start = std::sync::Barrier::new(2);
+        let add_all = |connection: &mut Connection| {
+            start.wait();
+            let mut added = 0;
+            for object in 1..=100 {
+                let now = Timestamp::from_unix_millis(0);
+                match insert(connection, path(), new_account(object), now, false) {
+                    Ok(_) => added += 1,
+                    Err(StoreError::AlreadyAdded { .. }) => {}
+                    Err(other) => panic!("{other:?}"),
+                }
+            }
+            added
+        };
+        let added: u32 = std::thread::scope(|scope| {
+            both.map(|(mut connection, _data)| scope.spawn(move || add_all(&mut connection)))
+                .into_iter()
+                .map(|one| one.join().unwrap())
+                .sum()
+        });
+        // Both had all hundred: each came in once, with a place of its own.
+        assert_eq!(added, 100);
+        let (connection, _data) = connect();
+        let positions: Vec<u32> = list(&connection, path())
+            .unwrap()
+            .iter()
+            .map(|account| account.position)
+            .collect();
+        assert_eq!(positions, (0..100).collect::<Vec<_>>());
+    }
+
     #[test]
     fn writes_that_go_with_the_keyring_are_synced_in_full_and_others_are_not() {
         let mut connection = database();

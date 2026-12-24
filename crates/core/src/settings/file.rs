@@ -200,19 +200,14 @@ async fn write(mut file: SettingsFile, settings: Option<Settings>) -> SettingsFi
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
-
     use serde_json::json;
 
     use super::*;
     use crate::settings::{Density, SettingChange};
+    use crate::test_files::{assert_mode, link_file};
 
     fn compact() -> Settings {
         Settings::default().after(SettingChange::Density(Density::Compact))
-    }
-
-    fn mode(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
@@ -224,8 +219,8 @@ mod tests {
         assert!(!config.exists(), "reading makes nothing");
         file.save(&compact()).unwrap();
         assert_eq!(SettingsFile::open(&config).settings(), compact());
-        assert_eq!(mode(&config), 0o700);
-        assert_eq!(mode(&config.join(FILE)), 0o600);
+        assert_mode(&config, 0o700);
+        assert_mode(&config.join(FILE), 0o600);
         assert_eq!(
             fs::read_dir(&config).unwrap().count(),
             1,
@@ -296,7 +291,7 @@ mod tests {
         let kept = dir.path().join("dotfiles.json");
         fs::write(&kept, "{}").unwrap();
         let link = dir.path().join(FILE);
-        symlink(&kept, &link).unwrap();
+        link_file(&kept, &link).unwrap();
         SettingsFile::open(dir.path()).save(&compact()).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert!(fs::read_to_string(&kept).unwrap().contains("compact"));

@@ -70,6 +70,12 @@ pub enum AppCommand {
     /// The interface can take events. Once, before its first window is shown. Answered with
     /// [`AppEvent::Started`], then with the links that wait.
     Ready,
+    /// A link that the system gave the running application, as macOS does. It may come before
+    /// [`AppCommand::Ready`], and is answered as one that another start handed over.
+    LinkArrived {
+        /// Its address, whatever it is.
+        link: String,
+    },
     /// The drafts and messages that have a window now, all of them, whenever that changes. They
     /// come back after a crash.
     WindowsOpen {
@@ -118,6 +124,7 @@ impl fmt::Debug for AppCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Ready => "Ready",
+            Self::LinkArrived { .. } => "LinkArrived",
             Self::WindowsOpen { .. } => "WindowsOpen",
             Self::TryMailLink { .. } => "TryMailLink",
             Self::MailLinksAnswered => "MailLinksAnswered",

@@ -3,6 +3,8 @@
 //! `SettingChanged`, and the core reports the resolved appearance at start and every change as an
 //! event.
 
+// D-Bus is Linux' alone; what the other systems have instead is tested in the crate.
+#![cfg(not(any(windows, target_os = "macos")))]
 // A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 

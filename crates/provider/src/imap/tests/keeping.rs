@@ -7,9 +7,9 @@ use super::*;
 use crate::error::ErrorKind;
 
 /// With the number of what was added, in one step where a draft replaces another, and without either.
-const WAYS: [&str; 3] = [EVERYTHING, "IMAP4rev1 UIDPLUS REPLACE", BARE];
+pub(super) const WAYS: [&str; 3] = [EVERYTHING, "IMAP4rev1 UIDPLUS REPLACE", BARE];
 
-fn name(version: u32) -> InternetId {
+pub(super) fn name(version: u32) -> InternetId {
     InternetId::new(&format!("<{version}.5f1c0e9a77b24d31@example.org>")).unwrap()
 }
 
@@ -66,7 +66,7 @@ pub(super) async fn file(
 }
 
 /// What is in the archive, which stands for any folder, without what is marked as deleted.
-fn there(fake: &Fake) -> Vec<Vec<u8>> {
+pub(super) fn there(fake: &Fake) -> Vec<Vec<u8>> {
     fake.folder("Archive", |folder| {
         let mails = folder.mails.iter();
         mails

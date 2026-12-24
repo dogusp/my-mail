@@ -21,7 +21,15 @@ tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# The letters of each language, which the systems' spell checkers do not give. Unicode's own, of the same family as
+# `icu_normalizer`; Unicode-3.0.
+icu_locale = { version = "2.4.1", default-features = false, features = ["compiled_data"] }
+# The systems' spell checkers.
+my-mail-system.workspace = true
+
 [dev-dependencies]
+icu_locale = { version = "2.4.1", default-features = false, features = ["compiled_data"] }
 proptest.workspace = true
 
 [lints]

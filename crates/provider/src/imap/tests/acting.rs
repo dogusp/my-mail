@@ -19,7 +19,7 @@ const WAYS: [&str; 4] = [
     BARE,
 ];
 
-fn work(server_id: &ServerId, sends: Vec<Send>) -> MessageWork {
+pub(super) fn work(server_id: &ServerId, sends: Vec<Send>) -> MessageWork {
     MessageWork {
         message: MessageId::from_raw(1).unwrap(),
         server_id: server_id.clone(),
@@ -27,7 +27,7 @@ fn work(server_id: &ServerId, sends: Vec<Send>) -> MessageWork {
     }
 }
 
-fn to(folder: &ServerId) -> Send {
+pub(super) fn to(folder: &ServerId) -> Send {
     Send::Move {
         folder: FolderId::from_raw(1).unwrap(),
         server_id: folder.clone(),
@@ -53,12 +53,12 @@ fn names(names: &[&str]) -> Vec<CategoryName> {
         .collect()
 }
 
-fn id(folder: &ServerId, uid: u32) -> ServerId {
+pub(super) fn id(folder: &ServerId, uid: u32) -> ServerId {
     format!("{folder}.7.{uid}").parse().unwrap()
 }
 
 /// What the store knows of a message.
-fn who(number: u32) -> Identity {
+pub(super) fn who(number: u32) -> Identity {
     Identity {
         internet_id: InternetId::new(&format!("<m{number}@example.org>")).unwrap(),
         // 1 March 2026, 10:00, as the scripted server has it.
@@ -68,7 +68,7 @@ fn who(number: u32) -> Identity {
 }
 
 /// The numbers of the messages in a folder, but for those marked as deleted.
-fn there(fake: &Fake, folder: &str) -> Vec<u32> {
+pub(super) fn there(fake: &Fake, folder: &str) -> Vec<u32> {
     fake.folder(folder, |folder| {
         folder
             .mails
@@ -688,7 +688,11 @@ async fn a_full_mailbox_is_a_refusal_and_offline_is_none() {
     assert!(!matches!(error.kind(), ErrorKind::OutcomeUnknown));
 }
 
-fn deletion(server_id: ServerId, folder: &ServerId, bin: Option<&ServerId>) -> DeletionWork {
+pub(super) fn deletion(
+    server_id: ServerId,
+    folder: &ServerId,
+    bin: Option<&ServerId>,
+) -> DeletionWork {
     DeletionWork {
         server_id,
         folders: vec![SeenIn {

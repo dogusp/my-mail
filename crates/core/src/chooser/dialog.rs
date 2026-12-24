@@ -9,7 +9,11 @@ use crate::accounts::{Bus, ParentWindow};
 const PICTURES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// Lets the user choose, and waits for it as long as it takes. The dialog finds its window itself.
-pub(crate) async fn choose(_bus: &Bus, choice: &FileChoice, _window: &ParentWindow) -> Chosen {
+pub(crate) async fn choose(bus: &Bus, choice: &FileChoice, _window: &ParentWindow) -> Chosen {
+    // A bus of another address is a test's, which has no dialogs: nothing may open on the screen of whoever runs it.
+    if matches!(bus, Bus::Address(_)) {
+        return Chosen::Failed;
+    }
     let asked = match choice {
         FileChoice::SaveAs(name) => Choice::SaveAs(name.as_str()),
         FileChoice::SaveIn => Choice::Folder,

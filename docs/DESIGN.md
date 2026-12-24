@@ -976,6 +976,39 @@ this row (§3.39).
   time they propose, and "Said maybe and proposes this time instead of Thursday 17 December, 14:00–15:00" (or
   "Declined and proposes…"). The mail itself says no time anywhere.
 
+**Invitations my-mail judges by itself** (drawn 2026-12-24, waiting for approval, board Small3; accounts at a mail server and Gmail; at Microsoft
+Exchange judges). The same card. At most mail servers it can't be told for certain who sent a mail. That is the usual case, so it is said quietly
+(info icon, 13 `muted`) and one click is enough; the `warning` icon stands only where something doesn't fit. Every line has an icon of 14.
+
+| When | What the card says | Buttons |
+| --- | --- | --- |
+| A change with another time, sender not certain | "instead of Thursday 17 December, 14:00–15:00" · the availability · "my-mail can't tell whether this really came from Priya, so your calendar changes only when you answer." | the approved four |
+| A cancellation, sender not certain | "This meeting was cancelled" · "my-mail can't tell whether this really came from Priya, so it is still in your calendar." | Remove from calendar |
+| A change that leaves the time as it was, sender not certain | "Room 2 instead of Room 4" · "You accepted, and that stays" · "my-mail can't tell whether this really came from Priya, so your calendar still has Room 4." Afterwards "Your calendar is up to date" and "You accepted" with Change | **Update my calendar**: nobody gets a mail |
+| A change from somebody else than the organiser | `warning` "Priya Raman organises this meeting, but this mail came from sam.lee@example.net. Your calendar was not changed. If in doubt, ask Priya." · "In your calendar: Thursday 17 December, 14:00–15:00" | Show in calendar |
+| A cancellation from somebody else | the same, with "The meeting is still in your calendar." in place of the second sentence | Show in calendar |
+| The sender didn't pass the check | `warning` "This may not be from Priya: the sender of this mail didn't pass the check. The meeting is still in your calendar. If in doubt, ask Priya, by phone and not by answering." (without the second sentence when it isn't there; for a change "Your calendar was not changed.") | Show in calendar, when it is there |
+| Another meeting with the same `UID` is in the calendar | the availability · "Your calendar already has “Winter party” from sam.lee@example.net under the same number, so this one can't be added beside it. Your answer goes to Priya by mail." | Accept, Maybe, Decline, "Show the other one" |
+| It isn't clear yet whether it is in the calendar | "my-mail is still looking whether this is in your calendar. The buttons come right after." It is asked again by itself | – |
+| The organiser left no mail address | the availability · "The organiser left no mail address, so nobody can get an answer." | Add to calendar; none without a calendar |
+| The user isn't named in it (a list, forwarded) | the availability · "You aren't on the guest list. Your answer goes out as club@example.org." | the approved four |
+
+**A guest's answer to one's own meeting** has the card too, when it can't be told for certain who sent it: "Lena accepted" (check, `positive`), "Lena
+said maybe" (info) or "Lena declined" (×, `negative`), with the note in quotes ("Lena declined: “I'm travelling, please send me the notes.”"), and
+"my-mail can't tell for certain that this came from Lena, so you add it to the guest list yourself." · **Add to the guest list** (primary). It writes
+the answer and the note into the meeting, and the toast says "Lena is on your guest list as accepted" (Undo). Afterwards the line is "On your guest
+list", with "Show in calendar". From another address: `warning` "This is an answer for Lena Fischer, but it came from sam.lee@example.net. Your guest
+list was not changed. If in doubt, ask Lena." · Show in calendar. When the sender didn't pass the check, the sentence of the table, with "Your guest
+list was not changed."
+
+**After an answer**, in place of "You accepted" (or "You said maybe", "You declined"): "You accepted. Priya is told when you're back online."
+(Change); `warning` "You accepted, but Priya wasn't told: the mail couldn't be sent." (Send again); `warning` "Priya gets your answer, but your
+calendar didn't take it." (Try again); `warning` "The time changed before your answer went out, so it wasn't sent. Please answer again.", with the
+buttons.
+
+**Several invitations in one mail** have no card. A bar above the text (`selectionInactive`) says "3 invitations came in this mail. They are below, as
+files."
+
 **Remote pictures bar** (never in encrypted mail, §3.39) (`role=status`; `selectionInactive`, radius 6, padding 4 4 4 12, gap 10,
 13 `textSoft`). Shown only when the sanitiser blocked something: icon, "Pictures blocked to protect
 your privacy.", then "Show once" and "Always for Priya" (the sender's first name, or the address).
@@ -1021,6 +1054,7 @@ and any unread message are open (padding 14 16, 28 px avatar). Older ones are on
 | Body loading | The header shows at once from the cache. After 300 ms without the body, four static bars, 12 px high, 92, 85, 88 and 60 % wide. |
 | Body not cached and offline | "This message isn't on this computer yet. It will load when you're back online." (15, at most 480 wide) with "Try again". |
 | Body error | "Couldn't load this message.", the reason in plain words ("Microsoft didn't answer as expected. Trying again usually helps.") and "Try again". A "Details" disclosure holds the technical error and a "Copy details" button. |
+| The server gave only a part (drawn 2026-12-24, waiting for approval, board Small2) | A bar above the text (`selectionInactive`, `warning` icon): "The mail server sent only part of this message." with "Try again". After a try that brought no more: "The mail server sent only part of this message again. It may not have the rest." with "Try again". |
 | Message deleted elsewhere | "This message was moved or deleted in another app." The list updates. |
 
 #### Status bar (28, `window`, padding 0 12, gap 16, 12 `muted`, `border` above; drawn and approved on 2026-12-22)
@@ -1038,6 +1072,7 @@ Left: a 6 px status dot and text, then "Inbox · 214 messages, 7 unread". Right:
 | Account needs sign-in | `negative` | "Work needs you to sign in again" with a "Sign in" link; with a password "iCloud needs a new password" with "Enter it" |
 | Bringing mail in, or saving it | – | "Bringing in mail · 38%" (a second item; click opens the page, §3.43) |
 | The version is three months old | – | "my-mail is 3 months old", once a month (a link to About, §3.47) |
+| A change has waited for more than a day, though the account is up to date (drawn 2026-12-24, waiting for approval, board Small2) | as the state | "3 changes waiting" (a second item, beside "Synced 5 min ago"). Under the pointer or with the focus on it: "Rowing club: waiting since yesterday, 09:41. my-mail goes on trying." It goes once the server has taken them |
 | Outbox not empty | – | "1 message waiting to send" (a second item; click opens Outbox) |
 
 Too narrow for all of it, the hint goes first, then the counts are cut; what the state says stays.
@@ -1402,6 +1437,19 @@ is wrong or what it waits for and what can be done, the best first:
 - "Work needs you to sign in again": Sign in again.
 - "Waiting for the connection"; "Waiting for photos.zip" with a progress bar and Send without the file.
 
+**Four more ends** (drawn 2026-12-24, waiting for approval, board Small2), under "Needs you":
+
+| What happened | Words | Buttons |
+| --- | --- | --- |
+| The draft is gone from the server (mail servers only) | `warning` "This draft is no longer on the server" · "It may have been sent or deleted on another device. If it was sent, sending it here delivers it twice." | Send anyway, Open as a draft (both secondary, as nothing is certain) |
+| Some got it | `negative` "Paul didn't get it" ("2 people didn't get it") · "Sent to Priya and Lena. Paul (Bcc) did not get it: mail.example.org refused paul.novak@example.com." | Send to Paul again ("Send to them again"): it goes only to those who didn't get it |
+| An address the server can't take | `negative` "Couldn't send this message" · "mail.example.org can't send to jörg@example.net: it doesn't take the letter “ö” in an address. Nobody received the message." | Edit and send |
+| Refused after an earlier one that may be out | `warning` "Couldn't send it again" · "The first one may have been sent. my-mail did not find it in Sent, but this server may not keep a copy." (where it keeps copies, §3.35's words for that) | Look in Sent again, Send again, It was sent, remove it |
+
+Where the server's limit is known already, the same is said while writing, in a bar of the writing window: `warning` "mail.example.org can't send to
+jörg@example.net: it doesn't take the letter “ö” in an address." with "Remove the address", and a `warning` sign on the name. Send stops there: it
+sends nothing and moves the focus into the bar.
+
 `Enter`, a double click or Edit makes it a draft again; `Delete` deletes it (Undo).
 
 - **Permanent deletion** (`Shift+Delete`, or Delete inside Deleted Items) asks first, because it
@@ -1517,6 +1565,11 @@ right. This is the menu style for the whole app.
   back by themselves." When it is all there is: "Your mail stays on the server, but 1 snoozed message
   won't come back by itself." The buttons are **Remove anyway** (`negative`
   text) and **Cancel** (focused; `Esc` too). After "Remove anyway" the toast with Undo comes as always.
+  - **Events written but not saved or not sent** (2026-12-24; not drawn, written by the same rules, waiting for approval) are only on this computer
+    (§3.29), so Remove asks about them too. They stand after the unsent messages: "2 unsent messages, 1 draft of an event and 1 change that hasn't
+    reached the server would be lost. Everything else stays on the server." One is "1 draft of an event", more are "3 drafts of events", also when a
+    draft changes an event that exists; that event stays on the server. When it is all there is: "1 draft of an event would be lost. Everything else
+    stays on the server."
   - Until it is known what would be lost, the account stays in the list and nothing is shown: it takes a
     moment, offline too. `Delete` again, or held down, does nothing more. Going to another section, closing Settings
     or starting a sign-in withdraws the removal: no question appears later.
@@ -1738,6 +1791,21 @@ with. "Show their licences" has a list (250) with the text beside it; in a narro
   resting, with the time); couldn't turn on (the text is kept, Try again); nobody outside gets it; the end is before the start (the focus goes to the
   dates).
 
+**At every provider** (2026-12-24; not drawn, written by the same rules, waiting for approval). One sentence for all wherever it is true for all; the
+approved ones for Microsoft stay until then.
+
+| Where | Microsoft, today | From now on |
+| --- | --- | --- |
+| the foot, with "Off" chosen | "Changes here are the same in Outlook." | all: "Every app that uses this account shows the same." |
+| the foot, before they are turned on | "Each person gets it once, however often they write." | Microsoft: the same. Gmail: "Each person gets it once, and again if they still write after four days." |
+| the note under "My contacts" | "Only people in your Outlook contacts" | all: "Only people in this account's contacts" |
+| why something failed | "Microsoft is slow to answer", "Microsoft didn't answer as expected" | the provider's name: "Google is slow to answer", "Google didn't answer as expected"; without a name "The server …" |
+| the organisation doesn't allow it | "Your organisation decides that. You can set automatic replies in Outlook on the web." · Open Outlook on the web | Gmail: "Your organisation decides that. You can set automatic replies in Gmail on the web." · Open Gmail on the web |
+
+Gmail has one text for everybody, as a personal account has. Who gets it can be narrowed at Google only; my-mail keeps that and says so in one line
+under the text (12 `muted`): "At Google it is set that only your contacts get this.", "… only people in your organisation get this." or "… only your
+contacts in your organisation get this."
+
 ### 3.23 Reminders and links to mail addresses (M7, drawn and approved on 2026-12-22)
 
 Bars over the list, where "Sign in again" is (§3.1), in its style, with an `accent` icon and an outlined button. In a narrow list or with large
@@ -1816,6 +1884,11 @@ can't be undone.", then, 13/19 `textSoft`, only what is so:
 | new events go there | "New events go to Work · Calendar from then on." |
 | always, last, `muted` | "If you share it with others, they lose it too." |
 
+- **The number of events** (2026-12-24; not drawn, written by the same rules, waiting for approval; until then the approved sentence holds). It takes
+  the place of "Its events are deleted too.", and "This can't be undone." follows as before. A series counts as one event.
+  - *my-mail has the whole calendar*: "Its 214 events are deleted too."; one: "Its only event is deleted too."; none: "It has no events."
+  - *It has only a part*, as at Microsoft, where it keeps a span of time, or before the first reading is done: "Its events are deleted too, at least
+    214 of them.", with one "at least 1 of them". With none here the approved sentence stays: "It has no events" could be wrong.
 - **Buttons**: **Delete calendar** (`negative` words), then **Cancel**, which has the focus; `Esc` cancels. An empty calendar asks too, because
   nothing brings it back. *Heard as*: title, all sentences, "Cancel, button".
 - **Afterwards** "Deleted calendar", without Undo. Until the server has answered the row is `muted` with the sign of what waits. Refused: an error
@@ -2046,6 +2119,22 @@ soon as a meeting is saved, some never do, and a few don't say. my-mail asks suc
   itself; `Ctrl+Enter` is Continue once a card is chosen; `Esc` goes back. *Heard as*: title and sentence, then "Invite by mail from my-mail. 4 people
   get a mail from alex@example.net. Not chosen, 1 of 2."
 - **Below 740** it keeps 12 at each side; the cards stand below each other there as here.
+
+**The mails others get** (drawn 2026-12-24, waiting for approval, board Small3), where my-mail tells them and not the server. Plain text beside the
+invitation itself, always English, clear without my-mail and without its name, no signature. First who did what, then a note or message in quotes,
+then the title and the lines "When: Thursday 17 December 2026, 14:00–15:00 (Berlin time, UTC+1)" and "Where: Room 4" (not in answers).
+
+| Mail | Subject | Text |
+| --- | --- | --- |
+| An answer | "Accepted: Q1 planning", "Maybe: …", "Declined: …" | "Lena Fischer accepted.", "Lena Fischer said maybe.", "Lena Fischer declined." |
+| With another time | "Maybe: …" or "Declined: …" | "Lena Fischer said maybe and proposes another time:" ("declined and proposes…"), the time, then the title and "Now: " with the present one |
+| An invitation | "Invitation: Q1 planning" | "Alex Morgan invites you to a meeting." · the description as it was written · "You can answer in your mail program, or simply reply to this mail." |
+| A reminder to answer | "Reminder: Q1 planning" | "Alex Morgan is waiting for your answer." · as an invitation |
+| A change of the time | "Changed: Q1 planning" | "Alex Morgan changed this meeting. The time is new, so please answer again." · under "When" the line "Before: Thursday 17 December 2026, 14:00–15:00" · the last sentence of an invitation |
+| Another change | "Changed: Q1 planning" | "Alex Morgan changed this meeting. The time is the same, so you don't need to answer again." · "Before: Room 4" under what changed |
+| Called off | "Cancelled: Q1 planning" | "Alex Morgan cancelled this meeting."; one day of a series "Alex Morgan cancelled this meeting on one day. The other days stay." |
+| Somebody uninvited, to them alone | "No longer invited: Q1 planning" | "Alex Morgan took you off the guest list of this meeting. You don't need to come." |
+| "Keep the time", to the one who proposed | "Time stays: Q1 planning" | "Alex Morgan keeps the time of this meeting and doesn't take the one you proposed." |
 
 **Saved, but nobody knows whether the others were told** (`Told::Unknown`, CalDAV; 2026-12-23, not drawn, built from approved parts). The answer to
 the saving was lost, and what the server has doesn't show whether it wrote to people. The meeting is saved; my-mail sends nothing more by itself,
@@ -2348,6 +2437,10 @@ with Google** opens the browser card.
 | a part isn't turned on | "The Gmail API is still off" · "You are signed in, but Google doesn't let your client read mail yet. Open the page, press Enable, wait a minute and try again." · "Nothing is lost: the client and the sign-in are kept." | Open the page, Try again |
 | the other account | "That client belongs to another Google account" · "Your client was made by a different Google account, and Google lets only that one in. Sign in with it, or make a client for this one." | Make a client, Sign in again |
 | the organisation has to allow it | "Your organisation needs to allow my-mail first" · "Only an administrator can do this. Nothing is wrong with your account. Send this to your IT team:" · a message: "Hello, I would like to use my-mail, a free and open-source mail client, with my work account. Please mark this client as trusted under Security, API controls, App access control:", the client's id, "Thank you." | Copy message, Try again |
+| mail was left unticked (`warning`; drawn 2026-12-24, waiting for approval, board Small2, with the next three) | "Google didn't allow your mail" · "The box for mail was left unticked, and without it my-mail can't show this account. Sign in once more and leave that box ticked." · "The account wasn't added. Your Google client is still here." | Ask Google again, Cancel |
+| declined at Google (info) | "The sign-in was declined" · "Google says that somebody pressed Cancel or No on its page. If that was a mistake, sign in once more." · "The account wasn't added. Your Google client is still here." · "Use an app password instead" | Sign in with Google, Cancel |
+| a pasted id or secret that can't be one | on the card "Paste your Google client", under the field in `negative`: "This isn't a client ID. One ends in “.apps.googleusercontent.com”.", "This can't be a client secret: it has no spaces. Copy it once more." The other field stays as typed | Continue, Cancel |
+| a service account's key in place of the file (info) | "That file is a service account's key" · "It is made for programs that run without a person, and it can't open your mailbox. my-mail needs the file Google gives for “Desktop app”." · "my-mail kept nothing from it. Whoever has this file can use that service account: if you don't need it, delete the key at Google." | Choose another file…, Open Google's page |
 
 ### 3.34 Mail servers (drawn and approved on 2026-12-23, board Acc2Servers)
 
@@ -2420,6 +2513,31 @@ account's name (20/600), a line 13 `muted` ("club@example.org · Mail server · 
 - *Gmail*: "Sign-in" ("With an app password") Change…; "Labels in the folder list" ("14 labels, 12 shown") Choose…; without an own client a notice:
   "Your own Google client adds the calendar, contacts and automatic replies. Your mail here stays as it is." with "Set it up…". It opens the five
   steps; the account keeps its mail, labels and place, and if it doesn't work out the app password stays.
+
+**Calendar and contacts beside a mail server** (drawn 2026-12-24, waiting for approval, board Small2). After such an account was added, my-mail looks
+for both by itself, without the address and without a password. It asks only when a password would go somewhere new. One toast, once, when a server
+was found that needs a yes: "Rowing club may have a calendar and contacts" (Show). The cards have the size of §3.32's.
+
+| Card | Title and words | Buttons |
+| --- | --- | --- |
+| A server the domain names | "Are your calendar and contacts here?" · "example.org says that they are at **dav.example.net**. Go on only if you know that name: the password of your mail goes there." · a box with Calendar and Contacts, as in §3.34 · "Nothing was sent there yet. Your mail works either way." | Use dav.example.net, Don't use it, "Enter another server" |
+| It doesn't take the mail's password | "dav.example.net wants its own password" · "It didn't accept the password of your mail. Some providers want an app password for the calendar and contacts: look for that word in your account's security settings." · User name, "Password for dav.example.net" · with the lock "The password stays in your system's keyring and goes only to dav.example.net, always encrypted." | Connect, Not now, "Change the server" |
+| Typing a server | "Your calendar and contacts" · "The names stand in your provider's help, under CalDAV and CardDAV." · "Calendar server (CalDAV)", the check box "Contacts are on the same server" (without it the same fields for contacts), User name, Password (placeholder "The one of your mail": empty means that one) · "There is no choice without encryption: a password never travels in the open." | Connect, Cancel |
+| The server sends on to another | "The server names another one" · "dav.example.org sends my-mail on to **cal.example.com**. Go on only if you know that name: your password goes there too." · the box · "Nothing was sent to cal.example.com yet." | Use cal.example.com, Don't use it, "Enter another server" |
+
+If only one of the two was found, title, words and box name that one ("Is your calendar here?", "example.org says that it is at …"). A password
+entered for one is used for the other when both are on that server.
+
+On the account's page each has a row, **Calendar** and **Contacts**. What it says, and its button: "Looking at example.org…"; "None found at
+example.org" (Enter a server…); "Asking dav.example.net…"; "At dav.example.net, with a password of its own", or "with the password of your mail"
+(Change…); and with `warning` "example.org names a server for them. Is it yours?" ("for it" for the calendar; Look at it…), "dav.example.net wants its
+own password" (Enter password), "dav.example.net didn't answer. my-mail tries again by itself." (Try again); "You chose to have none here" (Enter a
+server…).
+
+**"Which folder is which?" wasn't answered** while adding (drawn 2026-12-24, waiting for approval, board Small2): a notice (info) at the top of the
+account's page, until the user has looked: **"Which folder is which?"** "The server doesn't say. my-mail guessed for sent mail, drafts, deleted mail
+and junk, and nobody has looked at it yet." · Look at them…, which opens the card of §3.34. The row Folders says meanwhile "Guessed: sent mail in
+Gesendet, deleted mail in Papierkorb".
 
 **A password that stopped working** is shown in four places: the `warning` icon and "Enter password" in the folder pane; the bar over the list,
 "iCloud needs a new password to keep up to date." with Enter password; one toast, "iCloud needs a new password"; the status bar. The card says why
@@ -2694,7 +2812,8 @@ nothing and moves the focus into the bar.
 | The draft can't be saved encrypted | "Your latest changes aren't saved: my-mail can't encrypt this draft now, and doesn't save it readable. They are only in this window, so keep it open." The save state says "Couldn't save"; it is tried again by itself | Try again |
 | A readable version is still at the server, after Encrypt was switched on | "An earlier version of this draft, not encrypted, is still in Drafts at Microsoft. my-mail removes it as soon as it can." | – |
 
-**The quote in an answer** to an encrypted message (2026-12-24; not drawn, written by the same rules), as a notice above it:
+**The quote in an answer** to an encrypted message (2026-12-24; the first case drawn 2026-12-24, waiting for approval, board Small2; the others not
+drawn, written by the same rules), as a notice above it:
 
 | Case | Words | Buttons |
 | --- | --- | --- |
@@ -2856,13 +2975,13 @@ compare the new key, my-mail asks before it encrypts to Mateo.", "Save as a file
 are still here. Other mail works as always, and nothing is sent readable in place of encrypted." · Try again, and "Details", closed at first, with the
 technical reason and Copy details. "Set up…" and what else needs that part rest until it works; Show and Remove stay.
 
-**Trusting a company's certificate** (2026-12-24; not drawn, written by the same rules). Where a signature says "Nobody known vouches for this
+**Trusting a company's certificate** (drawn 2026-12-24, waiting for approval, board Small2). Where a signature says "Nobody known vouches for this
 certificate.", its details have "Trust your company's certificate…", and "Add from a file…" on People's keys takes the same file. After the file was
-chosen my-mail asks, as this counts for many people at once: **"Trust Example Ltd's certificate?"** "my-mail then trusts every certificate Example
-Ltd has issued: who signed, and who can read what you encrypt. Do this only if your company gave you this file, and compare the groups with the ones
-it tells you." Then the groups as under Comparing. **Don't trust it** (primary, focused), Trust it. It then stands on People's keys as "Example Ltd ·
-Trusted by you on 24 December" with Remove, which can be undone. A file that is no such certificate: "This certificate can't vouch for others. Ask
-your company for the one that does."
+chosen my-mail asks, as this counts for many people at once: **"Trust Example Ltd's certificate?"** "my-mail then trusts every certificate Example Ltd
+has issued: who signed, and who can read what you encrypt. Do this only if your company gave you this file, and compare the groups with the ones it
+tells you." Then the sixteen groups of its SHA-256 fingerprint, in four lines of four, as for a key of version 6. **Don't trust it** (primary,
+focused), Trust it. It then stands on People's keys as "Example Ltd · Trusted by you on 24 December" with Remove, which can be undone. A file that is
+no such certificate: "This certificate can't vouch for others. Ask your company for the one that does."
 
 **Not in the first release**, and the page says so: smart cards and security keys; keys that live in GnuPG (bring them in from a file); Microsoft's
 own encryption, which opens in the browser; certificates from a company's directory. (The sentence on the page is not drawn.)
@@ -2886,6 +3005,29 @@ message. These run at Microsoft, also when your computer is off." and "Where do 
 **Where rules run** (a note, 368): "Microsoft 365, Outlook.com", "At Microsoft. Always, and for your phone too."; "Gmail, Google Workspace", "At
 Google. What Google can't do runs on this computer."; "Every other account", "On this computer, while my-mail is running. Mail that came meanwhile is
 sorted at the next start."; "Rules look at new mail in the Inbox. Junk is sorted out before, and stays so."
+
+**Rules at Google** (2026-12-24; not drawn, written by the same rules, waiting for approval). A filter there has no name, no switch and no order.
+- **The name** is kept on this computer beside the filter. Without one, the sentence takes its place ("From Green Line Travel · move to Travel",
+  14/500), and there is no second line.
+- **Switching off** deletes the filter at Google and keeps the rule here, off. Switching on makes it there again; if Google doesn't take it, the
+  switch goes back to off with "Google didn't take the rule Rowing." While a rule is off, a line stands under the list (12 `muted`): **"Rules that are
+  off are only on this computer. Switched on, they are made at Google again."**
+- **Under the list**, in place of "From top to bottom, …": "For each new message. These run at Google, also when your computer is off." If some can't
+  run there, their second line ends with "· on this computer", and under the list stands: "For each new message. Rules marked “on this computer” run
+  only while my-mail is running, the others always, at Google." If all of them are such: "For each new message, while my-mail is running on this
+  computer."
+- **"Where do rules run?"** has for Google one sentence more: "At Google. What Google can't do runs on this computer. Names, and rules that are off,
+  are only on this computer."
+- **The editor** says "Runs on this computer, while my-mail is running." in place of "Runs on this computer.", for every account. The notice names
+  what Google can't do; its button takes that line away (Remove this line):
+
+| In the rule | The notice, each followed by "So this one runs on this computer, while my-mail is running." |
+| --- | --- |
+| a second label | "Google can give only one label in a rule." (approved; Take one label away) |
+| words in the text | "Google can't look only in the text of a message." |
+| a category, the importance, a kind of mail | "Google's rules don't know categories." · "… don't know how important a message is." · "… don't know kinds of mail." |
+| only to me | "Google's rules can't tell whether a message is only to you." |
+| anything else | "Google's rules can't do this." |
 
 **The editor** (dialog, 580, radius 12, padding 20 22): "New rule for Work"; Name; "When a message fits" with "all of these" or "one of these", a line
 for each condition (what, how, which; ×) and "Add a condition", "Add an exception" ("Except when"); "Do this" with a line for each action and "Add an
@@ -2968,6 +3110,120 @@ Encrypted messages stay encrypted." **Save 9,874**.
 
 **In the way**: "Not enough room: 2.4 GB are needed in Documents, 1.1 GB are free." (Choose another folder…); "Work is full. 21,300 messages are in,
 26,910 wait." (Go on, Stop here); "old-calendar.pst has no mail in it."; "This file isn't a mail file my-mail knows: .pst, .mbox or .eml."
+
+**What was still missing** (drawn 2026-12-24, waiting for approval, board Small4). Until it is approved, the words above hold.
+
+- **Files and folders**: the first box has two buttons, under its words: **Choose files…** and **Choose a folder…**, as no system's window for
+  choosing offers both at once. Its words end with "A folder can be Thunderbird's profile, an unpacked Google Takeout, or one from Apple Mail."
+- **Calendars and contacts** (the owner decides: it changes the approved sentence "Calendar, contacts and tasks in this file are not brought in.").
+  The boxes are then "Bring in mail, calendars and contacts" ("From Outlook (.pst), Thunderbird and others (.mbox), single messages (.eml), calendars
+  (.ics) and contacts (.vcf). …") and "Save mail, calendars and contacts as files" ("A copy that other programs can read. Everything stays where it
+  is.", **Save…**).
+  - *What*: calendars ("1,204 events") and contacts stand below the folders with their own signs, and the sentence is **"Tasks, notes and the journal
+    in this file are not brought in."**
+  - *Where to*: "Mail into the folder “Imported from old-mail”", "Events into a new calendar of that name", "Contacts into a new group of that name",
+    and a notice (info): "Nobody gets an invitation." At Microsoft it goes on: "Microsoft would write to the guests, so meetings come in without them;
+    their names stand in the description." The button is **Bring in**.
+  - *Saving*: "Save as files", with calendars and contacts below the folders; "Each calendar becomes one .ics file, the contacts one .vcf file. How
+    mail is saved comes next."
+- **Under the numbers** of the first step: "Compare the numbers with your old program."
+- **On the second step**: "Messages that are in other folders of this account already come in again." For a .pst a notice: **"Close Outlook first"**
+  "It would go on changing this file. If you need it open, copy the file and choose the copy."
+- **When it takes days**, in place of the notice about hours, with the clock: **"This takes about 100 days"** "46 GB go to Google, and my-mail can
+  bring in about 450 MB a day there. Mail works as usual meanwhile. my-mail goes on by itself whenever it runs." with "Choose fewer folders", which
+  goes back a step. Counted in days from two days on; the row says "9,204 of 312,480 messages · about 97 days left". A dialog that needs more room is
+  up to 570 high.
+- **A password**: "old-mail.pst has a password", "Your company, or the program that made the file, gave you the password.", "Password of the file"
+  ("That isn't the password of this file."), "my-mail doesn't keep it. After a restart it asks for it again." **Continue**, Cancel.
+
+**Before old mail goes to Microsoft** (2026-12-24; not drawn, written by the same rules, waiting for approval). Microsoft takes old mail with its old
+date only by IMAP, and that can be switched off. So after **Bring in** and Microsoft's permission my-mail signs in there once before it sends the
+first message. If it is let in, nothing of this is seen. If not, the same dialog shows one of two cards, in the form of the app password card (§3.33)
+without its field. The file, the folders and the account stay chosen.
+- **Outlook.com**: "Outlook.com has to allow this first" · "Outlook.com takes old mail only by IMAP, and that is off until you switch it on. You do
+  this once, on Outlook.com's own page." · the steps below · "Nothing has been brought in yet." · **Try again** (primary), Cancel.
+  1. "Open Outlook.com's page “Forwarding and IMAP”" (**Open**; "Sign in as alex@example.com if it asks. You also find the page under Settings, Mail,
+     Forwarding and IMAP.")
+  2. "Under “POP and IMAP”, switch on “Let devices and apps use IMAP”" ("POP can stay off.")
+  3. "Press Save there, then come back and press Try again"
+  - *Still not let in*, a notice (info) above the buttons: "Outlook.com still doesn't let my-mail in" "Look whether the switch is on and saved. If it
+    is, try again later. If you can't find the switch, choose another account for the old mail." with "Choose another account", which goes back to the
+    second step.
+  - *In the result*, once everything is counted: "my-mail needs IMAP at Outlook.com only for bringing old mail in and taking it out again. If you
+    want neither any more and no other program uses it, you can switch it off."
+- **A company or school**: "Your organisation doesn't allow bringing in old mail" · "Microsoft takes old mail only by IMAP, and your mailbox doesn't
+  let my-mail in that way. Only an administrator can change this. Your mail in my-mail works as before." · "Nothing has been brought in yet." · "Send
+  this to your IT team:" · the message · **Copy message** (primary), Try again, Cancel; at the bottom "Choose another account".
+  - *The message*: "Hello, I would like to bring old mail into my mailbox alex@example.org with my-mail, a free and open-source mail client. It needs
+    IMAP for that. Could you switch it on for my mailbox? In the Exchange admin center: Recipients, Mailboxes, my mailbox, General, Manage email apps
+    settings, IMAP. If it is on there already, security defaults may be blocking it. my-mail signs in with Microsoft's own sign-in and doesn't see my
+    password. Thank you."
+- **No connection, or Microsoft is busy** is neither of the two: the import waits as in the table below, and nobody is sent to a settings page for it.
+- **It is switched off while an import runs**: what is in stays in, and the row waits. At Outlook.com it says `warning` "Outlook.com no longer lets
+  my-mail bring in mail" with "Show me how" (the card) and Stop here; at a company the row of the table below also gets "Details" (the card). In place
+  of "Nothing has been brought in yet." the card then says "9,204 of 48,210 messages are in. The rest waits."
+- **Heard as**: the title, the reason, then "Nothing has been brought in yet."; each step with its number. The focus stands on Open, at a company on
+  Copy message.
+- **Sources**, read on 2026-12-24: for Outlook.com Microsoft's help page ["POP, IMAP, and SMTP settings for
+  Outlook.com"](https://support.microsoft.com/en-us/office/pop-imap-and-smtp-settings-for-outlook-com-d088b986-291d-42b8-9564-9c414e2aa040); Open goes
+  to the address given there, `https://go.microsoft.com/fwlink/?linkid=875424`. For companies ["Managing email apps for user
+  mailboxes"](https://learn.microsoft.com/en-us/exchange/recipients-in-exchange-online/manage-user-mailboxes/managing-email-apps-for-user-mailboxes).
+- **To try with test accounts before this is built**: the names on both pages; how Microsoft answers when IMAP is off, as "authenticated but not
+  connected" can also mean "later". Until the two can be told apart, the title of either card is "Microsoft doesn't let my-mail bring in old mail
+  yet", and the text says "This is usually because IMAP is switched off."
+
+| Can't be opened | Words | Buttons |
+| --- | --- | --- |
+| packed (.zip, .tgz) | info "This file is packed. Unpack it, then choose the folder." | Choose a folder… |
+| Outlook's files can't be read here | `negative` "Outlook files can't be read on this computer. .mbox and .eml files can." | Details |
+| Outlook's working copy | info "This is Outlook's working copy of an account (.ost). Export it in Outlook as a .pst file first." | – |
+
+| It waits: the second line of its row | Buttons |
+| --- | --- |
+| "Waits for your permission: Microsoft asks for one more" | Allow… (the browser card of §3.3) |
+| `warning` "Your organisation doesn't allow bringing in old mail" | Stop here |
+| "Waits until you sign in again" | Sign in |
+| "Today's 450 MB at Google are used · goes on tomorrow at 09:40" | Pause |
+| "Microsoft is busy · goes on at 14:20" | Pause |
+| `warning` "Less than 2 GB are free on this computer · goes on when there is room" | Pause |
+| "Waits for the password of the file" | Enter password… |
+| "Comes after old-mail.pst" (another one runs) | Stop here |
+| "Everything is sent · counting at Microsoft whether all of it arrived" | – |
+
+Where there is only Pause, it goes on by itself. Two need a decision, as a notice with `warning`:
+- **"old-mail.pst has changed"** "Another program wrote into it, so my-mail can't go on where it was. It can look through the file again; what is in
+  already isn't brought in twice." · Look through it again, Stop here;
+- **"The folder “Imported from old-mail” is gone"** "It was deleted or renamed in another program. 18,204 messages were in it, 30,332 wait." · New
+  folder for the rest, Stop here. It is never made again unasked.
+
+**The result** can have further lines: "3,120 had more than one label. They are in the folder of the first one."; "2 are in twice, because Google
+showed the first ones too late."; `warning` "Google shows 9 messages fewer in Inbox than were sent. Keep your file until you have looked." The saved
+list is plain text; what isn't a loss stands at its end under "Not missing, only noticed".
+
+**Too slow, and not certain** (2026-12-24; not drawn, written by the same rules, waiting for approval), two more lines of the result:
+- **Too slow**, after five tries: "3 didn't come in. The connection was too slow for them.", with one "1 didn't come in. The connection was too slow
+  for it." Under it: "Bring the file in again on a faster connection. What is in already is left out." In the list: "Inbox · 3 March 2014 · the
+  connection was too slow for it".
+- **Not certain**, `warning`: "my-mail isn't sure whether 5 messages arrived." "Work has messages like them, but not exactly the same. They weren't
+  sent again, so that nothing is in twice. Keep your file until you have looked." With one: "my-mail isn't sure whether 1 message arrived." "Work has
+  a message like it, but not exactly the same. It wasn't sent again, so that nothing is in twice. Keep your file until you have looked." They are not
+  counted among those that are in. In the list, among what is missing and not under "Not missing, only noticed": "Inbox · 3 March 2014 · not certain
+  whether it arrived".
+
+**Removing it all again**: a finished or stopped import has "Details" in its row, which opens its result. For 30 days it says there "Until 23 January
+you can take out what came in." with "Remove them…". It asks, as nothing brings the messages back: "Remove what came in?" "48,210 messages from
+old-mail.mbox are deleted in Personal for good. Your file isn't changed." "What you moved to other folders stays." **Keep them** (primary, focused),
+Remove them (`negative` text). Where the server can't delete exactly these, "… go to Deleted Items in Personal." (the folder by its own name). Then
+the row says "Removing · 12,040 of 48,210" and "Removed on 24 December · 12 messages stay: you moved them, or my-mail wasn't certain of them" (Open
+the folder).
+
+**What stays because it isn't certain** (2026-12-24; not drawn, written by the same rules, waiting for approval). The question has one more sentence:
+"5 messages stay, as my-mail isn't sure that they came from this file.", with one "1 message stays, as my-mail isn't sure that it came from this
+file." Afterwards the row counts the two reasons apart: "Removed on 24 December · 12 messages stay: you moved 7, and my-mail isn't sure that 5 came
+from this file"; what is 0 is left out. "Open the folder" stays.
+
+**The account is removed while it runs**: the toast ends with "Bringing in old-mail.pst has stopped."; Undo brings both back. Where the question about
+lost changes comes first (§3.10), it has the line "Bringing in old-mail.pst stops. What is in stays, and the file isn't changed."
 
 **One message from a file**: a double click on an `.eml` opens it like any message in its own window, with all protection for untrusted mail; the
 toolbar has Reply, Forward and "Copy to a folder…", and a notice says "This message is a file: offer-2014.eml. It is in none of your accounts."
@@ -3516,7 +3772,7 @@ New strings in the drawings of 2026-12-22 (exact), and the few written to go wit
 | The status bar: trouble of other providers (2026-12-23, not drawn; the usual " · trying again in 5 min" follows) | "Club: my-mail needs one more permission", "Club: the Gmail API is off", "Club: no secure connection to the server"; a server inside the user's network as drawn above (§3.34) |
 | Said to screen readers when a list was filtered, sorted or switched | "12 conversations", "1 message", or the empty list's title |
 | The folder pane, not drawn | "Open", "Expand", "Collapse", "Add to Favourites", "Remove from Favourites" |
-| The reading pane (§3.1, M3) | "3 messages selected", "Couldn't load this message.", above a text the server doesn't give to its end (2026-12-24, not drawn) "[The mail server sent only part of this message. Open it again to try once more.]", "Microsoft didn't answer as expected. Trying again usually helps.", "Try again", "Copy details", "Downloading… 4.1 of 12 MB", "Couldn't download.", "3 KB · my-mail doesn't open programs", "Save all", "3 messages", "You accepted", "Change", "This meeting was cancelled", "Remove from calendar"; and, undrawn: "You said maybe", "You declined", "Getting this message…" (for screen readers), "Block pictures from Priya", "Copied" |
+| The reading pane (§3.1, M3) | "3 messages selected", "Couldn't load this message.", above a text the server doesn't give to its end, until §3.1's bar is approved and built, "[The mail server sent only part of this message. Open it again to try once more.]", "Microsoft didn't answer as expected. Trying again usually helps.", "Try again", "Copy details", "Downloading… 4.1 of 12 MB", "Couldn't download.", "3 KB · my-mail doesn't open programs", "Save all", "3 messages", "You accepted", "Change", "This meeting was cancelled", "Remove from calendar"; and, undrawn: "You said maybe", "You declined", "Getting this message…" (for screen readers), "Block pictures from Priya", "Copied" |
 | The reading pane: why something couldn't be done, at other providers (2026-12-23, not drawn) | "my-mail needs one more permission for this. Sign in again and allow what is asked.", "The Gmail API is off. Press Enable on its page at Google, wait a minute, then try again.", "Your mail server can't be reached safely from this network. my-mail tries again by itself; another network may help." (§3.34), "There is no secure connection to your mail server, so nothing was sent. Try again later, or in another network." |
 
 - **Numbers** are digits. Sizes are "212 KB", "18.4 MB".
@@ -3549,7 +3805,7 @@ Writing and sending (M5):
 | The writing window (§3.2) | "New message", "Close and keep the draft", "Send", "Attach", "Discard draft", "Open in its own window", "From", "Signature", "No signature", "Edit signatures…", "To", "Cc", "Bcc", "Subject", "14 more", "Show quoted text", "Hide quoted text" |
 | The text (§3.2) | "Bold", "Italic", "Underline", "Bulleted list", "Numbered list", "Quote", "Link", "Picture", "Text colour", "Automatic", "Clear formatting", "More formatting", "Text", "Address", "Insert link", "Edit", "Copy", "Remove link", "Fit to the text", "Small", "Original size", "Describe the picture…", "Send as an attachment", "Cut", "Copy", "Paste", "Paste without formatting", "Select all", "Add to dictionary", "Ignore", "Remove from dictionary" |
 | Not drawn, written by the same rules | "Change link", "Edit the link", "This isn't an address a link can have", "What the picture shows, for people who can't see it", "Done", "Select a message to see what it waits for", "Drop to attach 1 file", "None" (no signature) |
-| Settings → Writing (§3.9) | "Signatures", "Add a signature", "Name", "Delete this signature", "Which signature goes where", "New messages", "Replies and forwards", "Undo send", "How long a message waits after Send, so that it can be taken back.", "No signatures yet", "Your name and contact details, added below what you write.", "Spelling", "Words that my-mail doesn't know get a line under them while you write. Right-click one for suggestions. Nothing you write leaves this computer for it.", "Check spelling", "Languages", "The languages of my desktop", "None installed", "None of these", "A word is right when one of them knows it.", "There is no dictionary for Turkish on this computer. Your software centre has them, under “hunspell”.", "Flatpak installs those of the languages it is set to.", "The dictionary for Turkish is damaged, so it is not used.", "Couldn't keep your dictionary. The change lasts until my-mail is closed." |
+| Settings → Writing (§3.9) | "Signatures", "Add a signature", "Name", "Delete this signature", "Which signature goes where", "New messages", "Replies and forwards", "Undo send", "How long a message waits after Send, so that it can be taken back.", "No signatures yet", "Your name and contact details, added below what you write.", "Spelling", "Words that my-mail doesn't know get a line under them while you write. Right-click one for suggestions. Nothing you write leaves this computer for it.", "Check spelling", "Languages", "The languages of my desktop", "None installed", "None of these", "A word is right when one of them knows it.", "There is no dictionary for Turkish on this computer. Your software centre has them, under “hunspell”.", "Flatpak installs those of the languages it is set to.", "Windows brings one with each language you add in its settings.", "macOS has those of the languages in its settings, under Keyboard.", "The dictionary for Turkish is damaged, so it is not used.", "Couldn't keep your dictionary. The change lasts until my-mail is closed." |
 
 The agenda, search and notifications (D1, M6):
 
@@ -3593,12 +3849,19 @@ The screens of 2026-12-23. The drawn words are quoted in §3.27 to §3.48 and in
 | Not drawn: the calendar's toasts | "Saved “Lunch with Sam” for Fri 18 December, 12:30" (Undo), "Invitation sent", "Couldn't cancel “Design review”. It is still in the calendar.", "my-mail isn't sure the invitation “Offsite” was sent." (Show), "Copied to Work · Calendar" (Undo) |
 | Not drawn: who tells the others (§3.29, §3.35), labels from Google Takeout (§3.43), signatures for others and hidden recipients (§3.39) | quoted there, exact |
 | Not drawn: calendars | "Deleted calendar", "Delete “Team events”? Its events are deleted too. This can't be undone.", "No access to this calendar any more", "Open a shared calendar…" |
+| Not drawn: drafts of events, the number of events (2026-12-24; not drawn, written by the same rules, waiting for approval) | "1 draft of an event", "3 drafts of events"; "Its 214 events are deleted too.", "Its only event is deleted too.", "It has no events.", "Its events are deleted too, at least 214 of them." |
 | Not drawn, approved by the owner (2026-12-23): moving an event to another calendar (§3.29), what is added when a calendar is deleted and which can't be (§3.27) | quoted there, exact |
 | Not drawn: adding an account (§3.32–3.34) | "example.org is a Microsoft address. Its sign-in opens in your browser.", "This network asks for a sign-in of its own first. Open a web page, then try again.", "mail.example.org lets you read but not send: smtp.example.org didn't accept the password." (Change the outgoing password), "GMX doesn't allow mail apps yet, or the password is wrong." (Show me how, Try again), "Fastmail's Basic plan doesn't allow mail apps.", "Too many tries. example.net asks to wait; my-mail tries again at 10:15.", "The server's certificate changed. my-mail stopped before sending your password." (Details, Try again) |
 | Not drawn: labels (§3.36) | "New label", "Inside", "Delete the label Receipts? Its 48 messages stay in All Mail.", "Hidden in the folder list", palette: "Labels…", "Account settings…" |
 | Not drawn: contacts (§3.37, §3.38) | "Sort by first name", "Sort by last name", "Find duplicates…", "No duplicates found", "Deleted the group Board" (Undo), "Added 3 people to Platform team" (Undo), "No contact matches “lenna”", "Searching Example Ltd…", "Nobody at Example Ltd matches", "Couldn't add Mateo Ortiz: Work allows no more contacts.", "Copied to Personal · Contacts" (Undo), "Give the contact a name or an address.", "Changes discarded" (Undo), "3 contacts have no name; they show their address", "Outlook's contact lists can't be read by other apps." |
 | Not drawn: encryption (§3.39–3.41) | "Making your key…", "Unlocking…", "That isn't the passphrase of this key.", "Opened with an older key", "Signed at 09:41, when the certificate was still valid", "The certificate was withdrawn by Example Ltd on 2 December.", "Nobody known vouches for this certificate.", "Couldn't check whether the certificate was withdrawn: offline.", "Found a key for Paul Novak at example.com" (Use it), "No key found. Ask Paul for it.", "This file has no key in it.", "The backup couldn't be saved: the disk is full.", "Check your mail: keys.openpgp.org asks you to confirm alex@example.net.", "The message is damaged and can't be opened.", and the mail that asks for a key (§3.40) |
 | Not drawn: encryption, what was still missing (2026-12-24; §3.39–3.41 have the whole sentences) | "Signed, key not known", "Signature can't be checked", "Signed with a key that had ended", "Signed with a withdrawn key", "Signed, without the pictures", "Treat it like a message without a signature.", "Unlock your keyring to read this", "This message can't be opened now", "This message can't be opened", "Your key can't be unlocked", "Open it", "Encrypt with it anyway", "Remove a file", "Is this from Mateo?", "Leave out the quote", "Keep it", "Unlock your system's keyring to send this", "Encryption doesn't work on this computer", "Trust your company's certificate…", "Don't trust it", "Trust it", "Trusted by you on 24 December" |
+| Board Small2 (drawn 2026-12-24, waiting for approval, board Small2; whole sentences in §3.1, §3.8, §3.33, §3.35) | "Are your calendar and contacts here?", "Don't use it", "Enter another server", "dav.example.net wants its own password", "Connect", "Change the server", "Your calendar and contacts", "Contacts are on the same server", "The server names another one", "Enter a server…", "Look at it…", "Look at them…", "Google didn't allow your mail", "The sign-in was declined", "That file is a service account's key", "The mail server sent only part of this message.", "This draft is no longer on the server", "Send anyway", "Open as a draft", "Paul didn't get it", "Send to Paul again", "Couldn't send it again", "Remove the address" |
+| Board Small3 (drawn 2026-12-24, waiting for approval, board Small3; whole sentences in §3.1 and §3.29) | "Update my calendar", "Your calendar is up to date", "Show in calendar", "Show the other one", "Add to calendar", "Add to the guest list", "On your guest list", "Lena is on your guest list as accepted", "Send again", "3 invitations came in this mail. They are below, as files." |
+| Automatic replies and rules at every provider (2026-12-24; not drawn, written by the same rules, waiting for approval; §3.22, §3.42) | "Every app that uses this account shows the same.", "Each person gets it once, and again if they still write after four days.", "Only people in this account's contacts", "Google is slow to answer", "Google didn't answer as expected", "Open Gmail on the web", "At Google it is set that only your contacts get this.", "Rules that are off are only on this computer. Switched on, they are made at Google again.", "· on this computer", "Runs on this computer, while my-mail is running.", "Remove this line" |
+| Board Small4 (drawn 2026-12-24, waiting for approval, board Small4; whole sentences in §3.43) | "Choose a folder…", "Save…", "Compare the numbers with your old program.", "Close Outlook first", "This takes about 100 days", "Choose fewer folders", "old-mail.pst has a password", "This file is packed. Unpack it, then choose the folder.", "Allow…", "Enter password…", "Look through it again", "New folder for the rest", "Comes after old-mail.pst", "Not missing, only noticed", "Remove them…", "Remove what came in?", "Keep them" |
+| Old mail to Microsoft (2026-12-24; not drawn, written by the same rules, waiting for approval; whole sentences in §3.43) | "Outlook.com has to allow this first", "Open Outlook.com's page “Forwarding and IMAP”", "Nothing has been brought in yet.", "Outlook.com still doesn't let my-mail in", "Your organisation doesn't allow bringing in old mail", "Send this to your IT team:", "Copy message", "Try again", "Choose another account", "Show me how" |
+| Bringing in: too slow, not certain (2026-12-24; not drawn, written by the same rules, waiting for approval; whole sentences in §3.43) | "The connection was too slow for it.", "my-mail isn't sure whether 5 messages arrived.", "Keep your file until you have looked.", "5 messages stay, as my-mail isn't sure that they came from this file." |
 | Not drawn: rules, import and export (§3.42, §3.43) | "Rule saved", "This rule never fits: the sender is both wanted and excluded.", "Another rule, Build reports, already takes this mail.", "The folder Travel is new and is made when you save.", "Run now on the Inbox…", "Paused", "Waiting for a connection", "Stopped. 18,204 messages are in; they stay." (Remove them), "old-mail.pst was moved or deleted. Choose it again to go on.", "old-mail.pst is open in another program.", "Rules are off for Club until you sign in again." |
 | Not drawn: a signed `.eml` with hidden recipients (§3.2) | "It is signed, so they can't be taken out without breaking the signature.", "Leave them in", "Remove the file", "Send as it is" |
 
@@ -3846,3 +4109,21 @@ The whole product, on 2026-12-23, approved by the owner on the same day. Where a
 | No "Open anyway" for a message that would not show changes (2026-12-24) | Such messages are used to get at the text of others, and the button would be pressed. |
 | A draft that can't be encrypted isn't saved at all, and says so (2026-12-24) | Saving it readable would break what the switch promised. The words one could lose are named at once. |
 | Trusting a company's certificate asks, with "Don't trust it" as the first choice (2026-12-24) | It vouches for everybody the company names, and somebody who sends a false one could sign as anyone. |
+| A calendar server the domain names gets no password before a yes (2026-12-24) | The name could be forged, as for mail (§3.34). The mail is there already, so there is no hurry and no harm in "Don't use it". |
+| Sending to those who didn't get it goes to them alone (2026-12-24) | Everybody else has the message. A second one would confuse them. |
+| A waiting change is shown after a day even when all else is up to date (2026-12-24) | "Synced" alone would hide that something the user did isn't on the server. Earlier it would only disturb: most go by themselves. |
+| A certificate is compared with sixteen groups (2026-12-24) | They are its SHA-256 fingerprint, which companies and other programs show too. |
+| That a sender isn't certain is said quietly, and only what doesn't fit gets the `warning` sign (2026-12-24) | At most mail servers it is so for every invitation. A warning on each would soon be read by nobody, the real one included. |
+| A change without a new time has "Update my calendar" (2026-12-24) | Otherwise one would answer again to get the new room, and the organiser would get a mail that says nothing new. |
+| A guest's uncertain answer is added with one click, never by itself (2026-12-24) | Anybody can write in a guest's name. The one who knows whether Lena said yes is the organiser. |
+| Somebody uninvited is told so, not that the meeting was cancelled (2026-12-24) | It takes place. The subject would be wrong, though the calendar's own word for both is the same. |
+| The mails don't name my-mail (2026-12-24) | They are the user's. No advertising is a rule of the project. |
+| At Gmail the foot says that somebody can get the automatic reply again (2026-12-24) | Google sends it again after four days ([Gmail Help](https://support.google.com/mail/answer/25922), read on that day). "Once, however often they write" would be wrong there. |
+| A rule that is switched off at Google is deleted there and kept here, and the page says so (2026-12-24) | A filter has no switch. Without the line one would look for the rule on another computer in vain. |
+| A rule that runs on this computer is marked in the list, not only in the editor (2026-12-24) | At Google both kinds stand in one list, and only one of them works while the computer is off. |
+| The number of days stands before the start, in 600 (2026-12-24) | Somebody who learns of a hundred days on the third day feels deceived. Before the start, choosing fewer folders costs nothing. |
+| Removing what came in asks, with "Keep them" focused (2026-12-24) | It deletes thousands of messages at the server at once, and no Undo reaches that far. |
+| A target folder that disappeared is not made again unasked (2026-12-24) | Somebody deleted or renamed it. To make it again would undo what they wanted. |
+| Whether Microsoft takes old mail is tried before the first message, and the way to switch it on is shown step by step (2026-12-24; not drawn, written by the same rules, waiting for approval) | At Outlook.com IMAP is off until the user switches it on, and at a company only an administrator can. Found out halfway, it would leave half an import and no reason. |
+| The question before a calendar is deleted names the number of events, and "at least" where my-mail has only a part (2026-12-24; not drawn, written by the same rules, waiting for approval) | A number shows what is at stake better than "its events". A number that is too small, or "no events" where there are some, would make deleting look safer than it is. |
+| A message that may have arrived is named, neither sent again nor removed (2026-12-24; not drawn, written by the same rules, waiting for approval) | Only the same bytes prove that it is ours. Sent again it could be in twice; removed, it could be somebody else's message that is lost. |

@@ -2,6 +2,7 @@
 //! of the line under a word. Plain Rust, tested without Qt.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use my_mail_core::{SettingChange, Settings, SpellingLanguages};
 use my_mail_spell::{Choice, Languages, MOST_LANGUAGES};
@@ -31,6 +32,30 @@ pub(crate) struct SpellingView {
     rows: Vec<(String, String)>,
     /// The desktop's languages, as they are called, that have no dictionary.
     missing: Vec<String>,
+}
+
+/// Who brings dictionaries to this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Installer {
+    Packages,
+    Flatpak,
+    Windows,
+    MacOs,
+}
+
+impl Installer {
+    /// The one of this system.
+    pub(crate) fn here() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if Path::new("/.flatpak-info").exists() {
+            Self::Flatpak
+        } else {
+            Self::Packages
+        }
+    }
 }
 
 fn language(name: &str) -> &str {
@@ -127,12 +152,12 @@ impl SpellingView {
         row.map_or("", |(_, called)| called)
     }
 
-    pub(crate) fn face(&self, settings: &Settings, in_flatpak: bool) -> Face {
+    pub(crate) fn face(&self, settings: &Settings, installer: Installer) -> Face {
         if self.rows.is_empty() {
             return Face {
                 on: settings.spelling,
                 chosen_text: "None installed".to_owned(),
-                note: self.how_to_get(in_flatpak),
+                note: self.how_to_get(installer),
                 ..Face::default()
             };
         }
@@ -174,7 +199,7 @@ impl SpellingView {
             note: if self.missing.is_empty() {
                 "A word is right when one of them knows it.".to_owned()
             } else {
-                self.how_to_get(in_flatpak)
+                self.how_to_get(installer)
             },
             warning: match damaged.as_slice() {
                 [] => String::new(),
@@ -188,7 +213,7 @@ impl SpellingView {
     }
 
     /// The hint when a dictionary is missing: what, and where it comes from.
-    fn how_to_get(&self, in_flatpak: bool) -> String {
+    fn how_to_get(&self, installer: Installer) -> String {
         let what = match self.missing.as_slice() {
             [] => "There is no dictionary on this computer.".to_owned(),
             missing => format!(
@@ -196,10 +221,11 @@ impl SpellingView {
                 missing.join(" or ")
             ),
         };
-        let how = if in_flatpak {
-            "Flatpak installs those of the languages it is set to."
-        } else {
-            "Your software centre has them, under “hunspell”."
+        let how = match installer {
+            Installer::Packages => "Your software centre has them, under “hunspell”.",
+            Installer::Flatpak => "Flatpak installs those of the languages it is set to.",
+            Installer::Windows => "Windows brings one with each language you add in its settings.",
+            Installer::MacOs => "macOS has those of the languages in its settings, under Keyboard.",
         };
         format!("{what} {how}")
     }
@@ -285,7 +311,7 @@ mod tests {
             &["tr_TR"],
         );
         let settings = Settings::default();
-        let face = view.face(&settings, false);
+        let face = view.face(&settings, Installer::Packages);
         assert_eq!(
             face.languages,
             [DESKTOP, "English (GB)", "English (US)", "Turkish", "xx"]
@@ -303,7 +329,7 @@ mod tests {
             choice(&settings).languages,
             Some(names(&["tr_TR", "en_US", "en_GB"]))
         );
-        assert!(!view.face(&settings, false).marked.0[0]);
+        assert!(!view.face(&settings, Installer::Packages).marked.0[0]);
         assert_eq!(view.choose(0), Some(SettingChange::SpellingLanguages(None)));
         for nowhere in [-1, 5, i32::MAX] {
             assert_eq!(view.choose(nowhere), None);
@@ -314,13 +340,18 @@ mod tests {
     fn there_is_always_one_and_never_too_many() {
         let one = view(&["en_US", "tr_TR"], &["tr_TR"], &[]);
         assert_eq!(
-            one.face(&Settings::default(), false).can_choose.0,
+            one.face(&Settings::default(), Installer::Packages)
+                .can_choose
+                .0,
             [true, true, false]
         );
         assert_eq!(one.choose(2), None);
         let all = ["a1", "b1", "c1", "d1", "e1"];
         let full = view(&all, &all[..4], &[]);
-        let can: Vec<bool> = full.face(&Settings::default(), false).can_choose.0;
+        let can: Vec<bool> = full
+            .face(&Settings::default(), Installer::Packages)
+            .can_choose
+            .0;
         assert_eq!(can, [true, true, true, true, true, false]);
         assert_eq!(full.choose(5), None);
         // Both sides count the same.
@@ -331,7 +362,7 @@ mod tests {
     #[test]
     fn a_missing_dictionary_is_a_quiet_hint() {
         let settings = Settings::default();
-        let none = view(&[], &[], &["tr_TR", "tr", "C"]).face(&settings, false);
+        let none = view(&[], &[], &["tr_TR", "tr", "C"]).face(&settings, Installer::Packages);
         assert_eq!(none.chosen_text, "None installed");
         assert_eq!(none.languages, [""; 0]);
         assert_eq!(
@@ -339,13 +370,29 @@ mod tests {
             "There is no dictionary for Turkish on this computer. Your software centre has them, \
              under “hunspell”."
         );
-        let some = view(&["en_US"], &["en_US"], &["en_US", "tr_TR", "de_DE"]).face(&settings, true);
+        let some = view(&["en_US"], &["en_US"], &["en_US", "tr_TR", "de_DE"])
+            .face(&settings, Installer::Flatpak);
         assert_eq!(
             some.note,
             "There is no dictionary for Turkish or German on this computer. Flatpak installs those \
              of the languages it is set to."
         );
-        let nothing = view(&[], &[], &[]).face(&settings, false);
+        for (installer, how) in [
+            (
+                Installer::Windows,
+                "Windows brings one with each language you add in its settings.",
+            ),
+            (
+                Installer::MacOs,
+                "macOS has those of the languages in its settings, under Keyboard.",
+            ),
+        ] {
+            let missing = view(&[], &[], &["tr_TR"]);
+            let what = "There is no dictionary for Turkish on this computer.";
+            let expected = format!("{what} {how}");
+            assert_eq!(missing.face(&settings, installer).note, expected);
+        }
+        let nothing = view(&[], &[], &[]).face(&settings, Installer::Packages);
         assert!(
             nothing
                 .note
@@ -357,13 +404,13 @@ mod tests {
     fn a_damaged_dictionary_is_said() {
         let mut view = view(&["en_US", "tr_TR"], &["en_US", "tr_TR"], &[]);
         view.languages.damaged = names(&["tr_TR"]);
-        let face = view.face(&Settings::default(), false);
+        let face = view.face(&Settings::default(), Installer::Packages);
         assert_eq!(
             face.warning,
             "The dictionary for Turkish is damaged, so it is not used."
         );
         view.languages.damaged = names(&["en_US", "tr_TR"]);
-        let face = view.face(&Settings::default(), false);
+        let face = view.face(&Settings::default(), Installer::Packages);
         assert_eq!(
             face.warning,
             "The dictionaries for English and Turkish are damaged, so they are not used."
@@ -374,7 +421,7 @@ mod tests {
     fn switched_off_the_choice_stays() {
         let view = view(&["en_US", "tr_TR"], &["tr_TR"], &[]);
         let settings = Settings::default().after(SettingChange::Spelling(false));
-        let face = view.face(&settings, false);
+        let face = view.face(&settings, Installer::Packages);
         assert!(!face.on && !choice(&settings).on);
         assert_eq!(face.chosen_text, "Turkish");
     }
@@ -383,7 +430,7 @@ mod tests {
     fn a_chosen_language_that_was_uninstalled_is_not_shown_as_on() {
         let view = view(&["en_US"], &[], &[]);
         let gone = SettingChange::SpellingLanguages(SpellingLanguages::new(["tr_TR"]));
-        let face = view.face(&Settings::default().after(gone), false);
+        let face = view.face(&Settings::default().after(gone), Installer::Packages);
         assert_eq!(face.chosen_text, "None of these");
         assert_eq!(face.can_choose.0, [true, true]);
     }

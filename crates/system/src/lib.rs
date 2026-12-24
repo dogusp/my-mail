@@ -8,7 +8,8 @@
 //! | `opener` | in my-mail-core, by the portal | `ShellExecuteExW` | `NSWorkspace` |
 //! | `chooser` | in my-mail-core, by the portal | the system's dialogs | the system's panels |
 //! | `notifications` | in my-mail-core, by D-Bus | toasts | `UNUserNotificationCenter` |
-//! | `door` | in my-mail-core, by D-Bus | a named pipe | not needed: the system starts one |
+//! | `door` | in my-mail-core, by D-Bus | a named pipe | in my-mail-core, a socket |
+//! | `speller` | in my-mail-spell, Hunspell's files | `ISpellChecker` | `NSSpellChecker` |
 //!
 //! What Linux does over D-Bus is safe Rust and stays where it is used.
 
@@ -25,3 +26,5 @@ pub mod notifications;
 pub mod opener;
 #[cfg(windows)]
 mod rights;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod speller;

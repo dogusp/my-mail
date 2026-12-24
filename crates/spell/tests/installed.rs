@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use my_mail_spell::{Choice, Dictionary, Event, PersonalWords, Speller, find};
+use my_mail_spell::{
+    Choice, Dictionary, Event, HunspellFiles, PersonalWords, Source as _, Speller,
+};
 
 fn folders() -> Vec<PathBuf> {
     let paths = std::env::var_os("MY_MAIL_DICTIONARIES").expect("MY_MAIL_DICTIONARIES is set");
@@ -18,9 +20,9 @@ fn folders() -> Vec<PathBuf> {
 }
 
 fn dictionary(name: &str) -> Dictionary {
-    let found = find(&folders());
-    let one = found.iter().find(|one| one.name == name).expect(name);
-    Dictionary::read(one).unwrap()
+    let mut files = HunspellFiles::new(folders());
+    files.find();
+    files.read(name).expect(name)
 }
 
 #[test]
@@ -78,7 +80,7 @@ fn the_real_english_dictionary_works() {
 fn both() -> (Speller, mpsc::Receiver<Event>) {
     let (sender, events) = mpsc::channel();
     let speller = Speller::start(
-        folders(),
+        HunspellFiles::new(folders()),
         vec!["tr_TR".into()],
         PersonalWords::default(),
         move |event| {

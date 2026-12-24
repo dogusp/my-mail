@@ -7,6 +7,8 @@
 //! once its checks passed, so a child that ran nothing (a filter that matched no test) fails
 //! the parent.
 
+// Only Linux can lower a running process's limits from outside.
+#![cfg(target_os = "linux")]
 // A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 // The child tells its parent on standard output that its checks ran.

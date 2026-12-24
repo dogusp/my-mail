@@ -28,7 +28,8 @@ use my_mail_model::{
 };
 use my_mail_store::{Answer, DeletionResult, DeletionWork, MessageWork, SeenIn, Send, Sent};
 
-use super::ids::{MessageAt, message_id};
+use super::ids::{Mark, MessageAt, message_id};
+use super::keep::newest_in;
 use super::{ImapMailbox, Place, folders, ids, map, preview, validity_of};
 use crate::changes::{Deleted, MessagesSent, Told};
 use crate::error::{ErrorKind, ProviderError};
@@ -105,7 +106,7 @@ enum Hit {
 pub(super) struct Moving {
     target: ServerId,
     /// What arrives there from here on can be the message.
-    since: Option<Uid>,
+    since: Option<Mark>,
     /// The copy is there, and the original has to go.
     copied: Option<ServerId>,
 }
@@ -482,7 +483,7 @@ impl ImapMailbox {
         Ok(uids.difference(&doubts).difference(&found))
     }
 
-    fn remember(&self, going: &Going<'_>, uids: &UidSet, since: Option<Uid>) {
+    fn remember(&self, going: &Going<'_>, uids: &UidSet, since: Option<Mark>) {
         let mut known = self.known();
         if known.moving.len() + going.of.len() > MOST_MOVING {
             known.moving.clear();
@@ -503,7 +504,7 @@ impl ImapMailbox {
         connection: &mut Connection,
         going: &Going<'_>,
         moved: Moved,
-        since: Option<Uid>,
+        since: Option<Mark>,
         names: &HashMap<Uid, Identity>,
         progress: &mut Progress,
     ) {
@@ -718,8 +719,9 @@ impl ImapMailbox {
                 None => lost.push(one),
                 Some(record) => match self.finish_copy(connection, folder, &one, record).await? {
                     Copy::There(copy) => {
+                        // Numbered anew just now: the next question finds it by what it is.
                         let answer = self.answer_at(connection, &copy).await?;
-                        answers.insert(one.id, answer);
+                        answers.insert(one.id, answer.unwrap_or(Told::Nothing));
                     }
                     Copy::Unsure(told) => {
                         answers.insert(one.id, told);
@@ -762,9 +764,24 @@ impl ImapMailbox {
         let Some(moving) = self.known().moving.get(&asked.id).cloned() else {
             return Ok(Copy::None);
         };
-        let copy = match moving.copied {
-            // The server said so.
-            Some(copy) => Some(copy),
+        let seen = match &moving.copied {
+            Some(copy) => match self.answer_at(connection, copy).await {
+                Ok(seen) => seen.map(|told| (copy, told)),
+                // Its folder is not there any more.
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    Some((copy, Told::Is(Answer::Gone)))
+                }
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let copy = match seen {
+            // The server said so, and it is still there.
+            Some((copy, Told::Is(Answer::There(..)))) => Some(copy.clone()),
+            // Somebody took it away meanwhile: the original is the only one.
+            Some((_, Told::Is(Answer::Gone))) => None,
+            Some(_) => return Ok(Copy::Unsure(Told::Nothing)),
+            // Nothing was said, or it has another number by now: it is looked for by what it is.
             // It was not moved, and a move is all there is.
             None if connection.can(Feature::Move) => None,
             None => match self.place(&moving.target) {
@@ -811,8 +828,17 @@ impl ImapMailbox {
         let mut anywhere: Vec<(Asked, Identity, Hits)> = Vec::new();
         for one in lost {
             let moving = self.known().moving.get(&one.id).cloned();
-            if let Some(copy) = moving.as_ref().and_then(|moving| moving.copied.clone()) {
-                let answer = self.answer_at(connection, &copy).await?;
+            if moving.is_some() && one.was_renumbered && !connection.can(Feature::Move) {
+                // A move by a copy, whose original can still be there under another number.
+                let original = self.original_of(connection, &one).await?;
+                if let Some(told) = original {
+                    self.answered(answers, one.id, told);
+                    continue;
+                }
+            }
+            if let Some(copy) = moving.as_ref().and_then(|moving| moving.copied.clone())
+                && let Some(answer) = self.answer_at(connection, &copy).await?
+            {
                 self.answered(answers, one.id, answer);
                 continue;
             }
@@ -829,6 +855,7 @@ impl ImapMailbox {
                 match hits.settle() {
                     Hit::Found(new) => {
                         let answer = self.answer_at(connection, &new).await?;
+                        let answer = answer.unwrap_or(Told::Nothing);
                         self.answered(answers, one.id, answer);
                         continue;
                     }
@@ -881,6 +908,7 @@ impl ImapMailbox {
             let answer = match hits.settle() {
                 Hit::Found(id) => {
                     let answer = self.answer_at(connection, &id).await?;
+                    let answer = answer.unwrap_or(Told::Nothing);
                     if asked.marked.is_some() && matches!(answer, Told::Is(Answer::There(..))) {
                         self.clear_away(connection, &asked).await?;
                     }
@@ -893,6 +921,30 @@ impl ImapMailbox {
             self.answered(answers, asked.id, answer);
         }
         Ok(())
+    }
+
+    /// The original of a message that was being copied away, in its folder that was numbered anew; `None` when it is not there, or
+    /// not to be told from others. The move goes on with it, and finds the copy that was made.
+    async fn original_of(
+        &self,
+        connection: &mut Connection,
+        asked: &Asked,
+    ) -> Result<Option<Told>, ProviderError> {
+        let (Some(at), Some(who)) = (MessageAt::read(&asked.id), &asked.who) else {
+            return Ok(None);
+        };
+        let place = self.place(&at.folder)?;
+        let hits = found_in(find(connection, &at.folder, &place.name, who, None).await)?;
+        let id = match hits.settle() {
+            Hit::Found(id) => id,
+            Hit::Failed => return Ok(Some(Told::Nothing)),
+            Hit::Nothing | Hit::Doubt => return Ok(None),
+        };
+        let told = self.answer_at(connection, &id).await?;
+        if matches!(told, Some(Told::Is(Answer::There(..)))) {
+            self.known().asked.insert(id);
+        }
+        Ok(Some(told.unwrap_or(Told::Nothing)))
     }
 
     /// Finishes a move that ended between the mark and the removal: its original goes, where the server can remove one alone.
@@ -929,32 +981,37 @@ impl ImapMailbox {
         answers.insert(id, answer);
     }
 
-    /// The message with this id, as an answer.
+    /// The message with this id, as an answer; `None` when its folder was numbered anew, so that the id says nothing.
     async fn answer_at(
         &self,
         connection: &mut Connection,
         id: &ServerId,
-    ) -> Result<Told, ProviderError> {
+    ) -> Result<Option<Told>, ProviderError> {
         let Some(at) = MessageAt::read(id) else {
-            return Ok(Told::Is(Answer::Gone));
+            return Ok(Some(Told::Is(Answer::Gone)));
         };
         let place = self.place(&at.folder)?;
         let folder = FolderRef {
             name: &place.name,
             validity: at.validity,
         };
-        let (records, unreadable) = read(connection, folder, &UidSet::from(at.uid)).await?;
+        let (records, unreadable) = match read(connection, folder, &UidSet::from(at.uid)).await {
+            Ok(found) => found,
+            Err(ImapError::Renumbered { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let Some(record) = records.first().filter(|record| !record.flags.deleted) else {
-            return Ok(if unreadable.contains(at.uid) {
+            return Ok(Some(if unreadable.contains(at.uid) {
                 Told::Nothing
             } else {
                 Told::Is(Answer::Gone)
-            });
+            }));
         };
         let words = preview::of(connection, folder, &records).await?;
         let placed = map::placed(&at.folder, at.validity, record, words.get(&at.uid));
         let there = Whereabouts::Folder(at.folder);
-        Ok(Told::Is(Answer::There(Box::new(placed.message), there)))
+        let answer = Answer::There(Box::new(placed.message), there);
+        Ok(Some(Told::Is(answer)))
     }
 
     /// Deletes messages for good, those that are still where the user saw them.
@@ -1167,12 +1224,12 @@ pub(super) async fn read(
 }
 
 /// The messages of a folder with this `Message-ID`, of those from `since` on, but for those marked as deleted; and whether there are
-/// others nobody can read.
+/// others nobody can read. When the folder was numbered anew after `since`, all of its messages count.
 pub(super) async fn named(
     connection: &mut Connection,
     folder: &MailboxName,
     name: &InternetId,
-    since: Option<Uid>,
+    since: Option<Mark>,
 ) -> Result<(UidValidity, Vec<MessageRecord>, bool), ImapError> {
     let validity = validity_of(connection, folder).await?;
     let at = FolderRef {
@@ -1180,14 +1237,23 @@ pub(super) async fn named(
         validity,
     };
     let text = format!("<{}>", name.as_str());
-    let found = match connection.find_message(at, &text, since).await {
+    let first = since.and_then(|mark| mark.in_numbering(validity));
+    // The mark is of another numbering, so what came since can be anywhere. The search can be behind for the newest.
+    let looks_from = match since {
+        Some(_) if first.is_none() => {
+            let newest = newest_in(connection, folder, validity).await?;
+            newest.and_then(|mark| mark.in_numbering(validity))
+        }
+        _ => first,
+    };
+    let found = match connection.find_message(at, &text, looks_from).await {
         // Letters no search can carry.
         Err(ImapError::InvalidInput(_)) => UidSet::new(),
         found => found?,
     };
     let found: UidSet = found
         .iter()
-        .filter(|uid| since.is_none_or(|since| *uid >= since))
+        .filter(|uid| first.is_none_or(|first| *uid >= first))
         .collect();
     if found.is_empty() {
         return Ok((validity, Vec::new(), false));
@@ -1203,7 +1269,7 @@ async fn find(
     token: &ServerId,
     folder: &MailboxName,
     who: &Identity,
-    since: Option<Uid>,
+    since: Option<Mark>,
 ) -> Result<Hits, ImapError> {
     let (validity, records, unreadable) =
         named(connection, folder, &who.internet_id, since).await?;
@@ -1230,7 +1296,7 @@ async fn copy_of(
     token: &ServerId,
     folder: &MailboxName,
     record: &MessageRecord,
-    since: Option<Uid>,
+    since: Option<Mark>,
 ) -> Result<Hits, ImapError> {
     let Some(who) = Identity::of(record) else {
         return Ok(Hits::default());
@@ -1274,13 +1340,15 @@ async fn begin(
     folder: FolderRef<'_>,
     target: &MailboxName,
     uids: &UidSet,
-) -> Result<(Option<Uid>, HashMap<Uid, Identity>), ImapError> {
+) -> Result<(Option<Mark>, HashMap<Uid, Identity>), ImapError> {
     let open = connection.open_folder();
     // The counts of an open folder are not asked for.
     if open.is_none_or(|open| open.name != *folder.name) {
         connection.open(folder.name).await?;
     }
-    let since = connection.folder_status(target).await?.uid_next;
+    let status = connection.folder_status(target).await?;
+    let since = status.uid_validity.zip(status.uid_next);
+    let since = since.map(|(validity, next)| Mark::new(validity, next));
     if connection.can(Feature::UidPlus) {
         return Ok((since, HashMap::new()));
     }

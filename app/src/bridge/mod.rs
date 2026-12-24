@@ -47,6 +47,7 @@ pub(crate) mod folders;
 mod folders_view;
 mod hub;
 pub(crate) mod licences;
+pub(crate) mod links;
 mod list_rows;
 mod long_words;
 mod mail_body;

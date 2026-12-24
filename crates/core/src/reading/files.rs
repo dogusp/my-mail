@@ -430,6 +430,10 @@ impl Copies {
 fn remove(path: &Path) -> io::Result<()> {
     let removed = match fs::symlink_metadata(path) {
         Ok(found) if found.is_dir() => fs::remove_dir_all(path),
+        // Windows takes a link to a folder away as a folder.
+        Ok(found) if found.is_symlink() => {
+            fs::remove_file(path).or_else(|error| fs::remove_dir(path).map_err(|_| error))
+        }
         Ok(_) => fs::remove_file(path),
         Err(error) => Err(error),
     };
@@ -446,9 +450,8 @@ pub(super) async fn open_copy(path: PathBuf) -> Option<File> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
+    use crate::test_files::{assert_mode, link_folder};
 
     #[test]
     fn programs_are_known_by_name_and_by_content() {
@@ -596,11 +599,8 @@ mod tests {
         let one = copies.directory().await.unwrap();
         fs::write(one.join("a.txt"), "a").unwrap();
         let all = one.parent().unwrap();
-        assert_eq!(
-            fs::metadata(all).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        std::os::unix::fs::symlink(outside.path(), all.join("link")).unwrap();
+        assert_mode(all, 0o700);
+        link_folder(outside.path(), &all.join("link")).unwrap();
         copies.clean(Duration::from_secs(3600)).await;
         assert!(one.exists());
         copies.clean(Duration::ZERO).await;

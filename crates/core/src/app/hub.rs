@@ -133,6 +133,17 @@ impl Hub {
     fn command(&mut self, command: AppCommand) {
         match command {
             AppCommand::Ready => self.start(),
+            AppCommand::LinkArrived { link } => {
+                let arrived = Arrived {
+                    link: Some(link),
+                    activation: None,
+                };
+                if self.ready {
+                    self.arrived(arrived);
+                } else {
+                    self.early.push_back(arrived);
+                }
+            }
             AppCommand::WindowsOpen { drafts, messages } => self.note.windows(&drafts, &messages),
             AppCommand::TryMailLink { window } => {
                 self.open(TRIAL.to_owned(), window, AppEvent::TryMailLinkFailed);

@@ -181,13 +181,16 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # The tests are two jobs side by side, as one took longer than its limit: the crates with the longest tests in
+  # `test-core`, everything else in `test`. Both leave nothing out: `test` is the workspace without exactly what
+  # `test-core` names.
   test:
     name: Tests (Fedora 45, Qt 6.12)
     runs-on: ubuntu-24.04
-    # Without a cache: the build about 15 minutes, the tests about 30. A run that is cut off never
-    # says why a test failed that its unfinished test program had already seen, so there is room.
+    # A run that is cut off never says why a test failed that its unfinished test program had already seen, so there
+    # is room.
     timeout-minutes: 90
-    container:
+    container: &fedora-tests
       image: *fedora
       # The message view shows HTML only inside Chromium's sandbox, which needs unprivileged user
       # namespaces. Docker's seccomp profile forbids them, and so does Ubuntu's AppArmor setting,
@@ -213,7 +216,8 @@ jobs:
       - *install
       # Every desktop has a system bus; a container has none, and Chromium logs an error when it
       # cannot reach it (the tests fail on any error in the app's log).
-      - name: Start a system bus
+      - &system-bus
+        name: Start a system bus
         shell: bash
         run: |
           mkdir -p /run/dbus
@@ -225,19 +229,43 @@ jobs:
       - *cache
       - *own-cache
 
-      # Everything: the core, the bridge, the QML tests (qmltestrunner and qmllint, offscreen), the
-      # built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With
+      # Everything but the four crates of `test-core`: the bridge, the QML tests (qmltestrunner and qmllint, offscreen),
+      # the built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With
       # `CI` set (GitHub sets it) that test fails instead of skipping when there is no display.
       # `-noreset`: by default Xvfb resets whenever its last client leaves, and a test connecting
       # at that moment fails (the tests open and close connections all the time).
       - name: cargo test
-        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked --no-fail-fast
+        run: >-
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked --no-fail-fast
+          --exclude my-mail-core --exclude my-mail-store --exclude my-mail-sync --exclude my-mail-provider
 
       # The guard the packages run on the release binary must still know every test hook: each one has to
       # be found in the binary `cargo test` built (with `test-endpoints`). One that is not was renamed, and
       # the guard's list is stale.
       - name: The release-binary guard knows every test hook
         run: packaging/check-release-binary.sh --test-build target/debug/my-mail
+
+  test-core:
+    name: Tests of the core (Fedora 45)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: *fedora-tests
+    defaults: *as-ci
+    env: *ci-env
+    steps:
+      - *namespaces
+      - *install
+      - *system-bus
+      - *checkout
+      - *own-checkout
+      - *rust
+      - *cache
+      - *own-cache
+
+      - name: cargo test
+        run: >-
+          cargo test --locked --no-fail-fast
+          -p my-mail-core -p my-mail-store -p my-mail-sync -p my-mail-provider
 
   # Encrypted mail is computed with an OpenSSL of our own (packaging/openssl), not with the system's, which the
   # jobs above build against. Its tests run here on exactly the one that ships.

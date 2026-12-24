@@ -2,25 +2,27 @@
 //!
 //! - On Linux ([`dbus`]) the running one owns a name on the session bus.
 //! - On Windows (`pipe`) it has a named pipe that this user alone can open.
-//! - On macOS (`none`) the system itself starts one, and gives it the links as events.
+//! - On macOS (`socket`) it has a lock and a socket in the user's own folder.
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod dbus;
-#[cfg(target_os = "macos")]
-mod none;
 #[cfg(windows)]
 mod pipe;
-/// What is said through the pipe, tested everywhere.
-#[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Tested on every system that has such sockets.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod socket;
+/// What is said through the pipe and the socket, tested everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod words;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) use dbus::{Instance, claim};
-#[cfg(target_os = "macos")]
-pub(crate) use none::{Instance, claim};
 #[cfg(windows)]
 pub(crate) use pipe::{Instance, claim};
+#[cfg(target_os = "macos")]
+pub(crate) use socket::{Instance, claim};
 
 /// The longest activation token passed on.
 const LONGEST_TOKEN: usize = 1024;
@@ -35,14 +37,14 @@ pub(crate) struct Arrived {
 }
 
 /// What became of the claim.
-pub(crate) enum Claimed {
+pub(crate) enum Claimed<Held = Instance> {
     /// This is the one.
-    Ours(Instance),
+    Ours(Held),
     /// Another one runs and took over what this one was started with.
     HandedOver,
     /// Another one runs and does not answer.
     NotAnswering,
-    /// There is no bus: every start is its own.
+    /// There is no bus, or no place for it: every start is its own.
     NoBus,
 }
 

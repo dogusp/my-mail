@@ -7,6 +7,8 @@
 //!
 //! Needs the `dbus-daemon` and `gnome-keyring` packages.
 
+// D-Bus is Linux' alone; what the other systems have instead is tested in the crate.
+#![cfg(not(any(windows, target_os = "macos")))]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::collections::HashMap;

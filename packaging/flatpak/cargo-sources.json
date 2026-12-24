@@ -2134,6 +2134,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/icu_locale/icu_locale-2.4.1.crate",
+        "sha256": "0493e48731671e9a251b8d5555e337c451088dfb08e179543e45bd28d6983d4d",
+        "dest": "cargo/vendor/icu_locale-2.4.1"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"0493e48731671e9a251b8d5555e337c451088dfb08e179543e45bd28d6983d4d\", \"files\": {}}",
+        "dest": "cargo/vendor/icu_locale-2.4.1",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/icu_locale_core/icu_locale_core-2.4.0.crate",
         "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
         "dest": "cargo/vendor/icu_locale_core-2.4.0"
@@ -2142,6 +2155,45 @@
         "type": "inline",
         "contents": "{\"package\": \"25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0\", \"files\": {}}",
         "dest": "cargo/vendor/icu_locale_core-2.4.0",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/icu_locale_data/icu_locale_data-2.4.1.crate",
+        "sha256": "52956d2a1d20a9ce7777efbadbc199782dae77bac8638597fee58a4e50382f1d",
+        "dest": "cargo/vendor/icu_locale_data-2.4.1"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"52956d2a1d20a9ce7777efbadbc199782dae77bac8638597fee58a4e50382f1d\", \"files\": {}}",
+        "dest": "cargo/vendor/icu_locale_data-2.4.1",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/icu_locale_fallback/icu_locale_fallback-2.4.0.crate",
+        "sha256": "406e9ae5b95d8aa37db6293405931b766a6172d1848daee22d70eb44aa78a43c",
+        "dest": "cargo/vendor/icu_locale_fallback-2.4.0"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"406e9ae5b95d8aa37db6293405931b766a6172d1848daee22d70eb44aa78a43c\", \"files\": {}}",
+        "dest": "cargo/vendor/icu_locale_fallback-2.4.0",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/icu_locale_fallback_data/icu_locale_fallback_data-2.4.0.crate",
+        "sha256": "3632ebbd0c5c3637ba1a40bdf8288f2cb9d2268e73441a69d5fc73d7cfbaa87c",
+        "dest": "cargo/vendor/icu_locale_fallback_data-2.4.0"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"3632ebbd0c5c3637ba1a40bdf8288f2cb9d2268e73441a69d5fc73d7cfbaa87c\", \"files\": {}}",
+        "dest": "cargo/vendor/icu_locale_fallback_data-2.4.0",
         "dest-filename": ".cargo-checksum.json"
     },
     {

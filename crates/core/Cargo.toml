@@ -70,6 +70,10 @@ rustix = { workspace = true, features = ["event", "time"] }
 # no C library. `service`: `org.freedesktop.Application`, by which a second start of my-mail reaches the running one.
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The socket at which another start of my-mail reaches the running one.
+tokio = { workspace = true, features = ["net"] }
+
 [build-dependencies]
 # Reads what Cargo says of the packages in this build, for the list of licences.
 serde_json.workspace = true
