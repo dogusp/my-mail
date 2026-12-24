@@ -18,6 +18,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=packaging/version.sh
 source "$here/../version.sh"
+# shellcheck source=packaging/tell-errors.sh
+source "$here/../tell-errors.sh"
 tests=0
 if [[ ${1:-} == --test-build ]]; then tests=1; shift; fi
 out=${1:?usage: $0 [--test-build] <folder>}
@@ -39,7 +41,7 @@ bundle=$work/bundle
 mkdir -p "$bundle"
 
 echo "== licences"
-# First, as it takes a second and the rest half an hour.
+# This and a trial of the installer come first: they take a minute, and the rest half an hour.
 licences=$bundle/licences
 mkdir -p "$licences/qt"
 cp LICENSE "$licences/my-mail.txt"
@@ -51,6 +53,8 @@ for list in "$qt"/sbom/*.spdx; do
   [[ $list == *.source.spdx ]] || cp "$list" "$licences/qt/"
 done
 "$python" packaging/bundle/licences.py windows "$(windows "$licences/qt")" "$(windows "$licences/qt/texts")"
+
+"$here/installer.sh" try "$work/installer"
 
 echo "== my-mail.exe's icon and version"
 "$python" packaging/icons.py --check
@@ -103,19 +107,8 @@ for part in Qt6Core.dll Qt6WebEngineCore.dll QtWebEngineProcess.exe vcruntime140
 done
 ((missing == 0)) || { find "$bundle" -type f | sort; exit 1; }
 
-# What is ours, for the installer that comes after this one (my-mail.iss).
-(cd "$bundle" && { echo io.github.dogusp.my-mail; { find . -type f -printf '%P\n'; echo my-mail.files; } | LC_ALL=C sort | tr / '\134'; }) \
-  > "$work/my-mail.files"
-mv "$work/my-mail.files" "$bundle/"
-
 echo "== the installer"
-read -r sum address < <(grep -v '^#' "$here/inno.txt" | tr -d '\r')
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -fsSL "$address" > "$work/inno.exe"
-echo "$sum *$work/inno.exe" | sha256sum --check --quiet
-"$work/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /NOICONS "/DIR=$(windows "$work/inno")"
-"$work/inno/ISCC.exe" /Qp "/DVersion=$LABEL" "/DNumbers=$VERSION.0" "/DBundle=$(windows "$bundle")" \
-  "/O$(windows "$out")" "$(windows "$here/my-mail.iss")"
-(cd "$out" && sha256sum -- *-setup.exe > SHA256SUMS && cat SHA256SUMS)
+"$here/installer.sh" make "$work/installer" "$bundle" "$out"
 
 if ((tests)); then
   echo "== the tests for the installed one"

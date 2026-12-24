@@ -12,18 +12,26 @@
 //! 3. **Limits** on memory, processor time, processes and the size of files.
 //! 4. **The end of my-mail.** A thread waits for it, and for the channel's end, and ends the helper.
 //!
-//! Then it tries what must fail: a file, a connection, and more memory than it may have.
+//! Then it tries what must fail: a file, a connection, and more memory than it may have, in many small pieces and in one.
 //!
 //! # What macOS does not promise, unlike Linux
 //!
 //! - **Ending with my-mail** is the work of a thread inside the helper; the system does nothing by itself. A helper that was
 //!   taken over can stop that thread, and lives on if my-mail then ends without ending it: without files, network
 //!   and my-mail, but with its memory. As long as my-mail runs, it ends every helper from outside.
-//! - **Processor time.** The system gives one signal, which can be caught. my-mail counts from outside, once a second
-//!   (`child.rs`), as long as it runs.
+//! - **Processor time.** The system gives one signal, which can be caught. my-mail counts from outside, many times
+//!   a second (`child.rs`), as long as it runs.
 //! - **Memory.** Apple's manual doesn't name the limit (`RLIMIT_AS`), though the system keeps it. So it is tried at every
 //!   start, and where it doesn't hold, no helper starts. It counts what is reserved, not what is used, and is set above what
-//!   the program and the system's libraries have reserved by then.
+//!   the program and the system's libraries have reserved by then. By Apple's source (xnu 11417 and 12377, `vm_map.c`) it is
+//!   held against new memory (`vm_map_enter`), on every processor alike, but not against copies of memory that is there
+//!   (`vm_map_remap`), which code that has taken the helper over can write to. The limits on what is really used
+//!   (`task_set_phys_footprint_limit`, `memorystatus_control`) are for the administrator only. So my-mail looks at that
+//!   from outside, many times a second, and ends the helper (`child.rs`). What it can still not see: memory that such a
+//!   helper has filled and unmapped again while the kernel keeps it, in an entry (`mach_make_memory_entry_64`) or in a
+//!   message to itself. Nothing bounds how much that is but the time for the job and the processor time: it may be enough to
+//!   use up the memory of the Mac. A profile of our own could forbid the entries, but not the messages, without which nothing
+//!   asks the kernel for anything. It is gone when the helper is.
 //! - **Threads.** Nothing limits their number. Those of a helper that was taken over have its limits of memory and time
 //!   together, and no more rights than it.
 //! - **No short list of calls into the kernel**, and nothing against new executable memory. A forbidden call fails; it doesn't
@@ -69,6 +77,8 @@ const LAST_SECONDS: u64 = 2;
 const CRASHED: i32 = 128;
 /// The stack of the thread that waits for my-mail's end.
 const SMALL_STACK: usize = 64 * 1024;
+/// What a helper may have in its proof that many small pieces of memory are counted. Written to at every start, so not more.
+const PROOF: u64 = 4 << 20;
 /// More than any program can have reserved.
 const EVERYTHING: u64 = 1 << 48;
 
@@ -179,6 +189,7 @@ pub(crate) fn lock(hello: &Hello, input: &File) -> Result<Files, Refusal> {
     denied(File::open("/etc/passwd"), Errno::PERM)?;
 
     let limits = at(Step::Limits);
+    let unproven = |step| Refusal { step, code: 0 };
     limit(Resource::Nofile, 0).map_err(&limits)?;
     limit(Resource::Fsize, 0).map_err(&limits)?;
     limit(Resource::Nproc, 0).map_err(&limits)?;
@@ -191,21 +202,24 @@ pub(crate) fn lock(hello: &Hello, input: &File) -> Result<Files, Refusal> {
         },
     )
     .map_err(&limits)?;
-    let reserved = smallest(EVERYTHING, page() as u64, |size| {
-        rustix::process::setrlimit(
-            Resource::As,
-            Rlimit {
-                current: Some(size),
-                maximum: None,
-            },
-        )
-        .is_ok()
-    });
+    let reserve = |size| {
+        let limit = Rlimit {
+            current: Some(size),
+            maximum: None,
+        };
+        rustix::process::setrlimit(Resource::As, limit)
+    };
+    let reserved = smallest(EVERYTHING, page() as u64, |size| reserve(size).is_ok());
+    // Many small pieces, each written to, against a limit that is soon reached: it is the same limit that is raised then.
+    // Until it is, nothing may ask the allocator, in either thread: it may want more in one piece than there is.
+    reserve(reserved.saturating_add(PROOF)).map_err(&limits)?;
+    if raw::take_pieces(page(), 2 * PROOF) >= 2 * PROOF {
+        return Err(unproven(Step::Limits));
+    }
     limit(Resource::As, reserved.saturating_add(hello.memory)).map_err(&limits)?;
 
     // The numbers by theirs. The sandbox has nothing against a pipe.
     denied(io::pipe(), Errno::MFILE)?;
-    let unproven = |step| Refusal { step, code: 0 };
     if UdpSocket::bind("127.0.0.1:0").is_ok() {
         return Err(unproven(Step::Proof));
     }
@@ -329,11 +343,34 @@ mod tests {
         assert!(reopen(&file).is_err());
     }
 
+    /// Without a limit it gets all it asks for, and gives it back.
+    #[test]
+    fn pieces_are_taken_until_there_are_enough() {
+        let page = page();
+        assert_eq!(raw::take_pieces(page, 0), 0);
+        for _ in 0..100 {
+            assert_eq!(raw::take_pieces(page, 2 * PROOF), 2 * PROOF);
+        }
+    }
+
+    /// What is written to is counted, and not what is only reserved.
+    #[test]
+    fn memory_is_counted_when_it_is_used() {
+        const MUCH: usize = 256 << 20;
+        let used = || raw::used(std::process::id()).unwrap().memory;
+        let before = used();
+        let mut memory = vec![0_u8; MUCH];
+        assert!(used() < before + MUCH as u64 / 2);
+        memory.chunks_mut(4096).for_each(|page| page[0] = 1);
+        assert!(used() > before + MUCH as u64 / 2);
+        std::hint::black_box(memory);
+    }
+
     /// The time that a process used is counted in the right unit: about as much as the clock says.
     #[test]
     fn processor_time_is_counted_in_seconds() {
         use std::time::{Duration, Instant};
-        let all = || raw::processor_time(std::process::id()).unwrap();
+        let all = || raw::used(std::process::id()).unwrap().processor;
         let (before, since) = (all(), Instant::now());
         let used = || all().saturating_sub(before);
         while used() < Duration::from_millis(300) {

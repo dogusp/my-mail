@@ -60,8 +60,12 @@ pub enum Do {
     StartThread,
     /// Take so much memory and use it.
     Take(u64),
-    /// Take memory until there is none.
-    TakeForever,
+    /// Take memory until there is none, in pieces of so many bytes.
+    TakeForever(u64),
+    /// Have more and more memory in a way that the system's own limit doesn't count, and use it.
+    TakeUncounted,
+    /// Fill so much memory and leave it with the kernel, where it is in no process.
+    TakeUnseen(u64),
     /// Make room for a secret. Says 1 if it is kept out of the swap space.
     KeepSecret,
     /// Compute without an end.

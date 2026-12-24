@@ -21,6 +21,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=packaging/version.sh
 source "$here/../version.sh"
+# shellcheck source=packaging/tell-errors.sh
+source "$here/../tell-errors.sh"
 tests=0
 if [[ ${1:-} == --test-build ]]; then tests=1; shift; fi
 out=${1:?usage: $0 [--test-build] <folder>}

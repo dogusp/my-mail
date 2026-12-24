@@ -25,18 +25,13 @@ fn a_crash_says_how_and_the_helper_is_gone() {
             (Do::Exit(0), Died::Code(0)),
             (Do::Exit(77), Died::Code(77)),
             (Do::Fail, Died::Code(5)),
-            (Do::Hush, Died::Silent),
         ] {
             let mut helper = prisoner().await;
             let process = number(&mut helper).await;
             // While there is still content on its way to it, too.
             let got = all(&mut helper, &what, repeat(1).take(10_000_000)).await;
-            // One that closes everything on a Mac closes the queue of its own watch, too. Without the watch no helper goes on: it
-            // ends by itself, or is ended where macOS does not tell the watch.
-            let by_its_watch = cfg!(target_os = "macos") && what == Do::Hush;
             assert!(
-                matches!(&got.end, Err(Error::Died(died))
-                    if *died == how || by_its_watch && *died == Died::Code(0)),
+                matches!(&got.end, Err(Error::Died(died)) if *died == how),
                 "{what:?} ends with {:?}, not with {how:?}",
                 got.end
             );
@@ -47,6 +42,25 @@ fn a_crash_says_how_and_the_helper_is_gone() {
                 Err(Error::Gone)
             ));
         }
+    });
+}
+
+#[test]
+fn one_that_closes_the_channel_and_goes_on_is_ended() {
+    within(30, || async {
+        let mut helper = prisoner().await;
+        let process = number(&mut helper).await;
+        let got = all(&mut helper, &Do::Hush, repeat(1).take(10_000_000)).await;
+        // On a Mac it closes the queue of its own watch, too. Without the watch no helper goes on: it ends by itself, or is
+        // ended where macOS does not tell the watch.
+        let by_its_watch = |died| cfg!(target_os = "macos") && died == Died::Code(0);
+        assert!(
+            matches!(&got.end, Err(Error::Died(died)) if *died == Died::Silent || by_its_watch(*died)),
+            "{:?}",
+            got.end
+        );
+        gone(process).await;
+        assert!(!helper.is_running());
     });
 }
 
@@ -147,8 +161,13 @@ fn whoever_loses_interest_leaves_nothing_behind() {
         let process = number(&mut helper).await;
         drop(helper);
         gone(process).await;
+    });
+}
 
-        // A start is dropped: many of them, at different moments.
+/// A start is dropped: many of them, at different moments, also while the helper is locked in.
+#[test]
+fn a_start_nobody_waits_for_leaves_nothing_behind() {
+    within(30, || async {
         for wait in 0..40 {
             let start = Helper::start(Program::at(PRISONER), limits());
             let _ = tokio::time::timeout(Duration::from_micros(wait * 100), start).await;

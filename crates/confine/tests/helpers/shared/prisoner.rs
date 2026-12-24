@@ -136,17 +136,20 @@ impl Serve for Prisoner {
                 take(bytes);
                 Say::Allowed
             }
-            Do::TakeForever => {
-                const PIECE: u64 = 16 << 20;
-                let all: Vec<_> = (0..TOO_MUCH / PIECE).map(|_| take(PIECE)).collect();
+            Do::TakeForever(piece) => {
+                let all: Vec<_> = (0..TOO_MUCH / piece).map(|_| take(piece)).collect();
                 std::hint::black_box(all);
                 Say::Allowed
             }
+            Do::TakeUncounted => went(system::take_uncounted(TOO_MUCH)),
+            Do::TakeUnseen(bytes) => went(system::take_unseen(bytes)),
             Do::Spin => loop {
                 std::hint::spin_loop();
             },
+            // Giving the turn away would do too, but takes for ever where others are waiting for one. The system fetches and
+            // empties every page anew here: so large a piece goes back to it each time.
             Do::SpinInSystem => loop {
-                std::thread::yield_now();
+                take(64 << 20);
             },
             Do::Sleep => loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));

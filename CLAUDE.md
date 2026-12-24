@@ -255,3 +255,7 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   its incoming and outgoing mail are at different domains (§3.34), and the two of the Windows Setup for a wrong folder (§3.45).
 - **Two more sentences approved by the owner without a drawing** (2026-12-24), in `docs/DESIGN.md`: my-mail's copy of an attached file
   is damaged or gone (§6), and removing my-mail from Windows also deletes the keys for encrypted mail (§3.45, only when there are any).
+- **Five small parts approved by the owner without a drawing** (2026-12-24), worded in `docs/DESIGN.md`: the panels "Groups…" and
+  "Add people…" (from the approved category picker) and the contacts' sentences (§3.38), guests who may have got mail for later
+  meetings (§3.29), a calendar the organisation forbids (§3.30), the rules' conditions that no board shows (§3.42), and a text too
+  long to show in full (§6).

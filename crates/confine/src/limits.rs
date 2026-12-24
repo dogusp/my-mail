@@ -6,7 +6,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// All memory of the process, its program included, in bytes. What asks for more gets none, which ends most
-    /// programs. Below about 64 MiB no helper can work.
+    /// programs. On macOS my-mail also ends one that uses more all the same, as far as it can see that: code that has
+    /// taken a helper over can hide memory there (`sys/macos/mod.rs`). Below about 64 MiB no helper can work.
     pub memory: u64,
     /// The time from starting to being ready.
     pub start: Duration,

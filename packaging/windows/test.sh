@@ -8,6 +8,8 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=packaging/tell-errors.sh
+source "$here/../tell-errors.sh"
 [[ ${MY_MAIL_THROWAWAY_MACHINE:-} == yes ]] || { echo "error: see the top of $0" >&2; exit 2; }
 packages=$(cd "$1" && pwd)
 mkdir -p "$2"

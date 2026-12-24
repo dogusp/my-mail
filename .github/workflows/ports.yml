@@ -18,7 +18,7 @@ on:
         description: "all, or some of: windows-2025 macos-26 macos-15-intel"
         default: all
       parts:
-        description: "all, or some of: crates app helper packages (built, then installed)"
+        description: "all, or some of: crates app helper installer packages (built, then installed)"
         default: all
   push:
     branches: [main]
@@ -62,6 +62,7 @@ jobs:
       crates: ${{ steps.plan.outputs.crates }}
       app: ${{ steps.plan.outputs.app }}
       helper: ${{ steps.plan.outputs.helper }}
+      installer: ${{ steps.plan.outputs.installer }}
       packages: ${{ steps.plan.outputs.packages }}
       installed: ${{ steps.plan.outputs.installed }}
     steps:
@@ -104,22 +105,14 @@ jobs:
           done
           df -h
 
-      # Every crate but those of the two jobs below. A new one has to be added here.
-      - name: Every crate is in one group
-        run: |
-          here=$(sed -n '/ports.py crates /,/^$/p' .github/workflows/ports.yml | grep -oE 'my-mail[a-z-]*' | sort -u)
-          all=$(cargo metadata --locked --no-deps --format-version=1 |
-            "$PYTHON" -c 'import json, sys; print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"]))' |
-            tr -d '\r' | sort -u)
-          diff <(echo "$here") <(echo "$all")
-
+      # Every crate but those of the two jobs below. A new one has to be added here: CI's first job looks for that.
       - name: Text, messages and files
         if: ${{ !cancelled() }}
         timeout-minutes: 60
         run: >-
           "$PYTHON" .github/ports/ports.py crates 1-content
           my-mail-model my-mail-sanitize my-mail-mime my-mail-compose my-mail-ical my-mail-spell
-          my-mail-search my-mail-cms-envelope my-mail-pst
+          my-mail-search my-mail-cms-envelope my-mail-pst my-mail-meeting-mail
 
       - name: Helpers and import
         if: ${{ !cancelled() }}
@@ -141,6 +134,12 @@ jobs:
         run: >-
           "$PYTHON" .github/ports/ports.py crates 4-providers
           my-mail-web my-mail-auth my-mail-provider my-mail-graph my-mail-google my-mail-gmail my-mail-sync
+
+      - name: What belongs to one system
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: |
+          "$PYTHON" .github/ports/ports.py crates 6-system my-mail-system
 
       - name: Store and core
         if: ${{ !cancelled() }}
@@ -318,8 +317,10 @@ jobs:
           "$PYTHON" .github/ports/ports.py crates encryption --features my-mail-seal-helper/program \
             my-mail-openssl-cms my-mail-seal-helper
 
-      # The tests of the lock, crates/confine. Twice the Intel Mac was gone in the middle of them, and all its logs with it: a
-      # step for each kind still tells by its name how far it came, and what can use up a machine comes last.
+      # The tests of the lock, crates/confine. The Intel Mac is lost every time in the middle of them, and all its logs with
+      # it. So the name of the step in which that happens has to tell where: it is among those of how helpers end
+      # (tests/ends.rs), which therefore come last, first one by one and then together, as `cargo test` runs them. The last two are the likeliest:
+      # a helper killed in the middle of being locked in, and one that closes the queue its own watch waits on.
       - name: "Lock: build its tests"
         if: ${{ !cancelled() }}
         timeout-minutes: 20
@@ -331,12 +332,6 @@ jobs:
         run: >-
           "$PYTHON" .github/ports/ports.py run lock-jobs --
           cargo test --locked --no-fail-fast -p my-mail-confine --lib --test channel --test jobs --test silence
-      - name: "Lock: how helpers end"
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        run: >-
-          "$PYTHON" .github/ports/ports.py run lock-ends --
-          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --skip processor_time
       - name: "Lock: breaking out"
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -367,6 +362,98 @@ jobs:
         run: >-
           "$PYTHON" .github/ports/ports.py run lock-memory --
           cargo test --locked --no-fail-fast -p my-mail-confine --test 'breakout*' -- more_memory
+      - name: "Lock: ends, the others"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-others --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --skip processor_time --skip a_runtime_that_ends_takes_its_helpers_along --skip killed_from_outside_it_does_not_hold_anybody_up --skip whoever_loses_interest_leaves_nothing_behind --skip a_crash_says_how_and_the_helper_is_gone --skip it_does_not_outlive_us --skip taken_over_it_does_not_outlive_us_either --skip stopped_it_does_not_hold_anybody_up_either --skip a_start_nobody_waits_for_leaves_nothing_behind --skip one_that_closes_the_channel_and_goes_on_is_ended
+      - name: "Lock: ends, a runtime that ends"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-runtime --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact a_runtime_that_ends_takes_its_helpers_along
+      - name: "Lock: ends, killed from outside"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-killed --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact killed_from_outside_it_does_not_hold_anybody_up
+      - name: "Lock: ends, dropped at work"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-dropped --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact whoever_loses_interest_leaves_nothing_behind
+      - name: "Lock: ends, crashes"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-crashes --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact a_crash_says_how_and_the_helper_is_gone
+      - name: "Lock: ends, my-mail is gone"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-gone --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact it_does_not_outlive_us
+      - name: "Lock: ends, my-mail is gone, taken over"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-gone-taken-over --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact taken_over_it_does_not_outlive_us_either
+      - name: "Lock: ends, stopped"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-stopped --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact stopped_it_does_not_hold_anybody_up_either
+      - name: "Lock: ends, all of these at once"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-all --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --skip processor_time --skip a_start_nobody_waits_for_leaves_nothing_behind --skip one_that_closes_the_channel_and_goes_on_is_ended
+      - name: "Lock: ends, killed while it is locked in"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-starting --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact a_start_nobody_waits_for_leaves_nothing_behind
+      - name: "Lock: ends, closes the queue of its watch"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends-hush --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --exact one_that_closes_the_channel_and_goes_on_is_ended
+
+      - *summary
+      - *logs
+
+  # The quick question about the installer for Windows: whether it can be made, and works, with a stand-in for my-mail in it.
+  installer:
+    name: Installer with a stand-in (${{ matrix.system }})
+    needs: plan
+    if: needs.plan.outputs.installer != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.plan.outputs.installer) }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *prepare
+
+      - name: Make it, install it and remove it
+        timeout-minutes: 20
+        env:
+          MY_MAIL_THROWAWAY_MACHINE: "yes"
+        run: |
+          "$PYTHON" .github/ports/ports.py run installer -- "$(cygpath -m /usr/bin/bash.exe)" \
+            packaging/windows/installer.sh try target/installer
 
       - *summary
       - *logs

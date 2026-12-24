@@ -119,6 +119,16 @@ pub(crate) fn blind() -> u64 {
     0
 }
 
+/// The limit counts every kind of memory here.
+pub(crate) fn take_uncounted(_: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// The kernel keeps no memory that is in no process here.
+pub(crate) fn take_unseen(_: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn queue_signals() -> u64 {
     0
 }

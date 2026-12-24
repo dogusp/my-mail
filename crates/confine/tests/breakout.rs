@@ -350,7 +350,12 @@ fn it_takes_no_more_memory_than_it_may() {
             ask(&mut helper, &Do::Take(100 * MIB)).await.unwrap(),
             Say::Allowed
         );
-        for greedy in [Do::Take(300 * MIB), Do::Take(1 << 45), Do::TakeForever] {
+        for greedy in [
+            Do::Take(300 * MIB),
+            Do::Take(1 << 45),
+            Do::TakeForever(16 * MIB),
+            Do::TakeForever(4096),
+        ] {
             let mut helper = prisoner_with(small).await;
             let result = ask(&mut helper, &greedy).await;
             assert!(

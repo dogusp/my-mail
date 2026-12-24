@@ -9,6 +9,7 @@
     ports.py skip <name> <why>      notes that a part had nothing to work with, which is no failure of its own
     ports.py summary <title>        reads what the others wrote, and prints the faults grouped by cause, in Markdown
     ports.py plan <systems> <parts> which machines each job of the workflow gets, for $GITHUB_OUTPUT
+    ports.py groups <workflow>      whether every crate is in one of its groups; needs no Windows and no Mac
 
 Everything lands in target/ports: `<name>.log` and `<name>.json`. A part that failed ends with 1, which makes its job red;
 the workflow goes on with the next one.
@@ -33,7 +34,7 @@ QT_ARCHIVES = "https://download.qt.io/online/qtsdkrepository/"
 KNOWN = {}
 
 SYSTEMS = ["windows-2025", "macos-26", "macos-15-intel"]
-PARTS = ["crates", "app", "helper", "packages"]
+PARTS = ["crates", "app", "helper", "installer", "packages"]
 
 
 class Part:
@@ -226,8 +227,28 @@ def plan(systems, parts):
         machines["packages"] = [system for system in systems if system.startswith("windows")] + mac
     else:
         machines["installed"] = []
+    # A quick look at what makes the installer for Windows.
+    machines["installer"] = [system for system in machines["installer"] if system.startswith("windows")]
     for part, names in machines.items():
         print(f"{part}={json.dumps(names)}")
+    return 0
+
+
+def groups(workflow):
+    """Every crate is built and tested by one of the workflow's calls of `ports.py crates`."""
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"],
+        cwd=ROOT, check=True, stdout=subprocess.PIPE,
+    ).stdout
+    there = {package["name"] for package in json.loads(metadata)["packages"]}
+    # Each call goes on until an empty line or the next step.
+    calls = re.findall(r"ports\.py crates .*?(?=\n\s*\n|\n\s*- name:|\Z)", Path(workflow).read_text(encoding="utf-8"), re.DOTALL)
+    named = set(re.findall(r"\bmy-mail[a-z-]*", "\n".join(calls)))
+    faults = [f"{name} is in no group of {workflow}" for name in sorted(there - named)]
+    faults += [f"{name} is in {workflow} and is no crate" for name in sorted(named - there)]
+    if faults:
+        sys.exit("\n".join(faults))
+    print(f"{len(there)} crates, each in a group")
     return 0
 
 
@@ -434,7 +455,8 @@ def summary(title):
 if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
-    COMMANDS = {"crates": crates, "run": run, "shims": shims, "qt": qt, "skip": skip, "summary": summary, "plan": plan}
+    COMMANDS = {"crates": crates, "run": run, "shims": shims, "qt": qt, "skip": skip, "summary": summary, "plan": plan,
+                "groups": groups}
     if len(sys.argv) < 3 or sys.argv[1] not in COMMANDS:
         sys.exit(__doc__)
     sys.exit(COMMANDS[sys.argv[1]](*sys.argv[2:]))

@@ -55,6 +55,141 @@ pub(crate) fn reach(process: u64) -> io::Result<i64> {
     result(unsafe { libc::kill(process, libc::SIGKILL) }.into())
 }
 
+// In the system's C library, `<mach/mach_vm.h>` and `<mach/mach_init.h>`.
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_vm_remap(
+        into: u32,
+        place: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: i32,
+        from: u32,
+        source: u64,
+        copy: i32,
+        protection: *mut i32,
+        most_protection: *mut i32,
+        inheritance: u32,
+    ) -> i32;
+    fn mach_make_memory_entry_64(
+        of: u32,
+        size: *mut u64,
+        offset: u64,
+        permission: i32,
+        entry: *mut u32,
+        parent: u32,
+    ) -> i32;
+    fn mach_vm_map(
+        into: u32,
+        place: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: i32,
+        entry: u32,
+        offset: u64,
+        copy: i32,
+        protection: i32,
+        most_protection: i32,
+        inheritance: u32,
+    ) -> i32;
+    fn mach_vm_deallocate(from: u32, place: u64, size: u64) -> i32;
+}
+
+const ANYWHERE: i32 = 1;
+const COPIED_TO_CHILDREN: u32 = 1;
+
+fn kernel(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(result))
+    }
+}
+
+/// Memory that belongs to an entry of the kernel's (`<mach/memory_object_types.h>`) is mapped, filled and unmapped again. The
+/// entry keeps it until this process ends.
+pub(crate) fn take_unseen(bytes: u64) -> io::Result<()> {
+    const PIECE: u64 = 16 << 20;
+    const NAMED_CREATE: i32 = 0x0002_0000;
+    const READ_AND_WRITE: i32 = 3;
+    for _ in 0..bytes / PIECE {
+        let (mut size, mut entry, mut place) = (PIECE, 0, 0_u64);
+        // SAFETY: places for the size and for the entry's number.
+        kernel(unsafe {
+            mach_make_memory_entry_64(
+                mach_task_self_,
+                &raw mut size,
+                0,
+                NAMED_CREATE | READ_AND_WRITE,
+                &raw mut entry,
+                0,
+            )
+        })?;
+        // SAFETY: a place for the address, and an entry of this size.
+        kernel(unsafe {
+            mach_vm_map(
+                mach_task_self_,
+                &raw mut place,
+                PIECE,
+                0,
+                ANYWHERE,
+                entry,
+                0,
+                0,
+                READ_AND_WRITE,
+                READ_AND_WRITE,
+                COPIED_TO_CHILDREN,
+            )
+        })?;
+        let start = std::ptr::with_exposed_provenance_mut::<u8>(usize::try_from(place).unwrap());
+        for offset in (0..PIECE).step_by(4096) {
+            let at = usize::try_from(offset).unwrap();
+            // SAFETY: within what the system has just made, for us alone.
+            unsafe { start.add(at).write_volatile(1) };
+        }
+        // SAFETY: made above in this size, and not used any more.
+        kernel(unsafe { mach_vm_deallocate(mach_task_self_, place, PIECE) })?;
+    }
+    Ok(())
+}
+
+/// Copies of memory that is there already are not held against the limit. Each page becomes the helper's own as soon as it
+/// is written to.
+pub(crate) fn take_uncounted(bytes: u64) -> io::Result<()> {
+    const PIECE: usize = 16 << 20;
+    // The larger one of the two that Macs have.
+    const PAGE: usize = 16_384;
+    let mut source = vec![1_u8; PIECE + PAGE];
+    let start = source.as_mut_ptr().align_offset(PAGE);
+    let source = source[start..].as_ptr().expose_provenance() as u64;
+    for _ in 0..bytes / PIECE as u64 {
+        let (mut place, mut now, mut most) = (0_u64, 0, 0);
+        // SAFETY: places for the three answers, and a source of the size that is said, at the start of a page.
+        let result = unsafe {
+            mach_vm_remap(
+                mach_task_self_,
+                &raw mut place,
+                PIECE as u64,
+                0,
+                ANYWHERE,
+                mach_task_self_,
+                source,
+                1,
+                &raw mut now,
+                &raw mut most,
+                COPIED_TO_CHILDREN,
+            )
+        };
+        kernel(result)?;
+        let place = std::ptr::with_exposed_provenance_mut::<u8>(usize::try_from(place).unwrap());
+        for offset in (0..PIECE).step_by(4096) {
+            // SAFETY: within what the system has just made, for us alone.
+            unsafe { place.add(offset).write_volatile(2) };
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn new_code() -> io::Result<i64> {
     let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
     let kind = libc::MAP_PRIVATE | libc::MAP_ANON;

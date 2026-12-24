@@ -2370,6 +2370,13 @@ never in none.
 - **Keys**: `F6` reaches the toast, Show has the first place in it; in the window `Tab` reaches the notice before the rows. *Heard as*: the toast at
   once, as every error; the event in the grid with its state first: "Still being moved. Design review. …", "Wasn't moved. Design review. …".
 
+**Later meetings that are let go, when guests may already have got mail** (approved without a drawing, 2026-12-24). Said only
+when the store knows for certain that an invitation or a cancellation was handed out for this change.
+
+- "This one and all later ones", let go: "The 4 people may have got an invitation for the later meetings, and the old ones may
+  have been called off. Nothing has changed in your calendar." **Mail everyone**, **Got it**.
+- The same thing wished anew afterwards, before it goes: "The 4 people may get a second invitation." **Go on**, **Go back**.
+
 ### 3.30 The calendar's states (drawn and approved on 2026-12-23, board Cal4States)
 
 The grid is always there; blocks, notices and signs come over it.
@@ -2414,6 +2421,9 @@ it: "Wednesday 16 December, 4 events, 1 all day." While it moves: "Thursday 17 D
 Escape to put it back." A calendar is a check box, "Team events, Work, shown"; a day of the small month "Tuesday 15 December, today, week 51". In the
 form "Jonas Weber: busy 13:00 to 14:30." and for the chosen time "11:00 to 12:00: three free, one not known." Shapes and stripes are never read, only
 what they mean.
+
+**The organisation forbids it** (approved without a drawing, 2026-12-24): "Work doesn't let my-mail use its calendar: your
+organisation decides that." It covers reading and changing, and follows the status bar's sentence for mail.
 
 ### 3.31 Settings → Calendar (drawn and approved on 2026-12-23, board Cal4States)
 
@@ -2722,6 +2732,24 @@ group of 11, chip 1 of 2".
 **Duplicates** in one account are offered under More, "Find duplicates…", never made one by themselves. A dialog (560): "Are these the same person?",
 "1 of 3 · the same address, and names that match", the two as cards side by side, "Together: Sam Lee, one address, one number, the birthday. Nothing
 is dropped.", **Make them one**, "Leave them apart", Later. "No duplicates found" is a toast.
+
+**Small panels and sentences** (approved without a drawing, 2026-12-24). The panels "Groups…" and "Add people…" are built from
+the approved category picker (§3.13), nothing new in the look.
+
+| When | Words |
+| --- | --- |
+| A new group in "Groups…" | "New group", "Name of the group" |
+| The button of "Add people…" | "Add 1 person", "Add 3 people" |
+| More than three in a group have no address | "4 people have no email address, so mail to the group doesn't reach them." |
+| Before the last one leaves a group at Microsoft | "The group goes with the last person in it." |
+| A field that can't be changed | "Google sent only a part of this, so it can't be changed here." |
+| Changed elsewhere, found out while saving | "Changed somewhere else meanwhile: the mobile number is now +49 30 5550 0177." |
+| The company directory before a search | "Type a name and press Enter." |
+| The directory has more than it gives | "There are more. Type more of the name." |
+| The directory's permission was not given | "my-mail may not search Example Ltd yet." **Try again** |
+| Two cards become one, and one holds what my-mail doesn't know | "Some details that my-mail can't show are only on the card that goes. They are deleted with it." |
+| A change that failed is given up | "Discard this change", in More |
+| Undo came too late for a deletion | "Oskar Falk is already deleted at Google." |
 
 ### 3.39 Reading signed and encrypted mail (drawn and approved on 2026-12-23, board Sec1Reading)
 
@@ -3124,6 +3152,21 @@ notice "To keep them, save them in classic Outlook first: File, Manage Rules & A
 **Cancel** (focused) and "Change rules". Whether it really happens through Microsoft Graph is not documented and has to be tried; until then we warn.
 
 **With a screen reader**: "Travel, rule 1 of 5, from Green Line Travel, move to Travel, on"; "Travel is now second of 5".
+
+**Conditions the board doesn't show** (approved without a drawing, 2026-12-24). A rule made elsewhere can have them; the sentence
+names them so:
+
+| About | Words |
+| --- | --- |
+| Text | "sender has “…”", "recipients have “…”", "subject has “…”", "text has “…”", "subject or text has “…”", "headers have “…”" |
+| To whom | "to me", "with me in Cc", "to me or with me in Cc", "only to me", "not to me" |
+| Importance | "not important", "of normal importance", "important" |
+| Privacy | "not marked as private", "marked as personal", "marked as private", "marked as confidential" |
+| Kind | "requests for approval", "mail forwarded automatically", "automatic replies", "encrypted mail", "invitations", "answers to invitations", "mail that came back", "mail with restricted permission", "read receipts", "signed mail", "voicemail" |
+| Size | "between 10 and 500 KB", "larger than 500 KB", "smaller than 500 KB", "of any size" |
+| Other | "in category …", "with files", "flagged by the sender", "every message", ", except …", "then no other rule" |
+
+A rule that nobody can carry out: "Neither Google nor this computer can do this, so the rule can't be saved."
 
 ### 3.43 Settings → Import and export, and mail from files (drawn and approved on 2026-12-23, board Rul2Import)
 
@@ -4033,6 +4076,9 @@ The screens of 2026-12-23. The drawn words are quoted in §3.27 to §3.48 and in
 | Not drawn: a signed `.eml` with hidden recipients (§3.2) | "It is signed, so they can't be taken out without breaking the signature.", "Leave them in", "Remove the file", "Send as it is" |
 
 ---
+
+**Text that is too long** (approved without a drawing, 2026-12-24), in a quote, the copy of a draft, automatic replies and what is
+pasted: "This text is too long to show in full here, so a part of it is missing."
 
 ## 7. Decisions
 

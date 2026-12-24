@@ -16,6 +16,9 @@ use my_mail_confine::{Died, Error, Files, Helper, Limits, Program};
 /// The sandbox refuses.
 const FORBIDDEN: Say = Say::Denied(libc::EPERM);
 
+/// `KERN_NO_SPACE`.
+const NO_ROOM: i32 = 3;
+
 /// The sandbox refuses, or there is no number left for it: whichever the system looks at first.
 fn is_denied(answer: &Say) -> bool {
     matches!(answer, Say::Denied(libc::EPERM | libc::EMFILE))
@@ -157,7 +160,11 @@ fn it_takes_no_more_memory_than_it_may() {
         let mut helper = prisoner_with(small).await;
         let answer = ask(&mut helper, &Do::Take(100 * MIB)).await;
         assert_eq!(answer.unwrap(), Say::Allowed);
-        for greedy in [Do::Take(300 * MIB), Do::Take(1 << 45), Do::TakeForever] {
+        for greedy in [
+            Do::Take(300 * MIB),
+            Do::Take(1 << 45),
+            Do::TakeForever(16 * MIB),
+        ] {
             let mut helper = prisoner_with(small).await;
             let result = ask(&mut helper, &greedy).await;
             assert!(
@@ -165,12 +172,42 @@ fn it_takes_no_more_memory_than_it_may() {
                 "{greedy:?}: {result:?}"
             );
         }
+        // Small ones come from what the allocator had in reserve first, so either may be there first: the system's limit, or
+        // my-mail. Copies are ended by my-mail, unless the system counts them one day: then there is no room for them.
+        for greedy in [Do::TakeForever(4096), Do::TakeUncounted] {
+            let mut helper = prisoner_with(small).await;
+            let process = number(&mut helper).await;
+            let result = ask(&mut helper, &greedy).await;
+            let is_stopped = match &result {
+                Err(Error::Died(Died::Signal(libc::SIGABRT | libc::SIGKILL))) => true,
+                Ok(Say::Denied(NO_ROOM)) => greedy == Do::TakeUncounted,
+                _ => false,
+            };
+            assert!(is_stopped, "{greedy:?}: {result:?}");
+            drop(helper);
+            gone(process).await;
+        }
         // Nor does it end in the stack.
         let result = attempt(Do::Recurse).await;
         assert!(
             matches!(result, Err(Error::Died(Died::Signal(_)))),
             "{result:?}"
         );
+    });
+}
+
+/// What neither the system nor my-mail counts, as the lock's own text says. The day this fails, the text can promise more.
+#[test]
+fn memory_it_keeps_out_of_sight_goes_with_it() {
+    within(60, || async {
+        let mut helper = prisoner().await;
+        let process = number(&mut helper).await;
+        // Twice as much as it may have.
+        let most = 2 * limits().memory;
+        let result = ask(&mut helper, &Do::TakeUnseen(most)).await;
+        assert_eq!(result.unwrap(), Say::Allowed);
+        drop(helper);
+        gone(process).await;
     });
 }
 

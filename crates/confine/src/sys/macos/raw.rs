@@ -1,14 +1,16 @@
 //! The calls into macOS that have no safe function anywhere.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int};
+use std::ffi::{c_char, c_int, c_void};
 use std::fs::File;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent};
 use rustix::io::Errno;
+use rustix::mm::{MapFlags, ProtFlags};
 use rustix::process::Pid;
 
 /// `<sandbox.h>`: what is asked for is a profile by its name.
@@ -121,12 +123,12 @@ pub(super) fn tell_of_the_end(queue: &OwnedFd, parent: Pid, input: &File) -> Res
     unsafe { kevent(queue, &changes, &mut none, Some(Duration::ZERO)) }.map(drop)
 }
 
-/// Waits until one of the two has happened.
+/// Waits until one of the two has happened. It asks for no memory: it begins while the lock is tried (`lock`).
 pub(super) fn wait_for_the_end(queue: &OwnedFd) -> Result<(), Errno> {
     loop {
-        let mut told = Vec::with_capacity(2);
+        let mut room = [const { MaybeUninit::<Event>::uninit() }; 2];
         // SAFETY: nothing new is asked for, so no number is handed over.
-        unsafe { kevent(queue, &[], rustix::buffer::spare_capacity(&mut told), None) }?;
+        let (told, _) = unsafe { kevent(queue, &[], &mut room, None) }?;
         let is_the_end = |event: &Event| match event.filter() {
             EventFilter::Read(_) => event.flags().contains(EventFlags::EOF),
             _ => true,
@@ -137,8 +139,17 @@ pub(super) fn wait_for_the_end(queue: &OwnedFd) -> Result<(), Errno> {
     }
 }
 
-/// The processor time a process has used, the system's work for it included.
-pub(super) fn processor_time(process: u32) -> io::Result<Duration> {
+/// What a process has used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Used {
+    /// The system's work for it included.
+    pub processor: Duration,
+    /// In bytes: what is its own and was written to, also where the system has compressed it or put it into the swap space
+    /// (the "footprint"). Only what is mapped into it: `mod.rs`, "Memory".
+    pub memory: u64,
+}
+
+pub(super) fn used(process: u32) -> io::Result<Used> {
     let process = c_int::try_from(process).map_err(io::Error::other)?;
     // SAFETY: a structure of numbers, for which zeros are as good as any.
     let mut used: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
@@ -150,9 +161,45 @@ pub(super) fn processor_time(process: u32) -> io::Result<Duration> {
     }
     let ticks = u128::from(used.ri_user_time) + u128::from(used.ri_system_time);
     let nanoseconds = in_nanoseconds(ticks)?;
-    Ok(Duration::from_nanos(
-        u64::try_from(nanoseconds).unwrap_or(u64::MAX),
-    ))
+    Ok(Used {
+        processor: Duration::from_nanos(u64::try_from(nanoseconds).unwrap_or(u64::MAX)),
+        memory: used.ri_phys_footprint,
+    })
+}
+
+/// Takes new memory from the system in pieces of this size and writes into each, until there is no more or it was `most`.
+/// Gives it back and says how much it was. A piece has room for an address.
+///
+/// Nothing here asks the allocator: it has memory in reserve, which no limit counts any more, or needs more than is left, and
+/// then it ends the process.
+pub(super) fn take_pieces(piece: usize, most: u64) -> u64 {
+    // Each piece begins with the address of the one before.
+    let mut last = std::ptr::null_mut::<c_void>();
+    let mut taken = 0;
+    while taken < most {
+        // SAFETY: new memory at a place the system chooses.
+        let new = unsafe {
+            rustix::mm::mmap_anonymous(
+                std::ptr::null_mut(),
+                piece,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::PRIVATE,
+            )
+        };
+        let Ok(place) = new else { break };
+        // SAFETY: the beginning of what was just made, at a page's, which nobody else knows.
+        unsafe { place.cast::<*mut c_void>().write_volatile(last) };
+        last = place;
+        taken += piece as u64;
+    }
+    while !last.is_null() {
+        // SAFETY: made and written above.
+        let before = unsafe { last.cast::<*mut c_void>().read_volatile() };
+        // SAFETY: made above in this size, and not used any more.
+        let _ = unsafe { rustix::mm::munmap(last, piece) };
+        last = before;
+    }
+    taken
 }
 
 /// Processor time is counted in ticks of the clock, which are nanoseconds only on Intel's processors.
