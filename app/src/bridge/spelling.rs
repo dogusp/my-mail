@@ -21,12 +21,19 @@ use super::reading_view::Notice;
 use super::spelling_view::{Face, Installer, SpellingView, choice, waves};
 use super::values::{Indexes, ToQt, show_face};
 use crate::context;
+use crate::made::InData;
 
 /// The answers that are kept for whoever asked.
 const MOST_ANSWERS: usize = 64;
 
 /// The user's own words, in my-mail's data directory.
-const WORDS_FILE: &str = "spelling/words.txt";
+const WORDS_FILE: &str = "words.txt";
+
+/// Whether something in their folder is ours: the words, or the file they are written to before it takes the other's place
+/// ([`tempfile`](https://docs.rs/tempfile) names it).
+pub(crate) fn is_words(name: &str) -> bool {
+    name == WORDS_FILE || name.starts_with(".tmp")
+}
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -354,7 +361,7 @@ impl cxx_qt::Initialize for qobject::Spelling {
         hub::attach_spelling(thread.clone());
         // Without a context this is a test of the interface: it leaves the user's words alone.
         let file = context::get().and_then(|_| match my_mail_core::default_data_directory() {
-            Ok(directory) => Some(directory.join(WORDS_FILE)),
+            Ok(directory) => Some(InData::Spelling.below(&directory).join(WORDS_FILE)),
             Err(error) => {
                 tracing::warn!(%error, "added words last until my-mail is closed");
                 None

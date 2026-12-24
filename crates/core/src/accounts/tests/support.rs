@@ -36,6 +36,7 @@ use crate::accounts::{
 };
 use crate::event::{EventSink, Events};
 use crate::status::StatusCell;
+use crate::test_server::own_server;
 use crate::{Command, Event};
 use my_mail_sync::Connectivity;
 
@@ -135,7 +136,7 @@ pub(super) struct Platform {
 
 impl Platform {
     pub(super) async fn start() -> Self {
-        let server = MockServer::start().await;
+        let server = own_server().await;
         let script = Arc::new(Mutex::new(Script {
             person: Person::work(1),
             code_error: None,

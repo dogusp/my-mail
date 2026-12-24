@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use super::{NAME, Purpose};
+use super::{InData, NAME, Purpose};
 
 pub(super) fn folder(purpose: Purpose, variable: fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     let local = variable("LOCALAPPDATA")
@@ -11,6 +11,6 @@ pub(super) fn folder(purpose: Purpose, variable: fn(&str) -> Option<PathBuf>) ->
     let own = local.join(NAME);
     Some(match purpose {
         Purpose::Data | Purpose::Settings | Purpose::State => own,
-        Purpose::Cache => own.join("cache"),
+        Purpose::Cache => InData::Cache.below(&own),
     })
 }

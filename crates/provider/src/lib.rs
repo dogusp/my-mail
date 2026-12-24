@@ -30,7 +30,10 @@ pub use changes::{CategorySent, Deleted, FolderSent, MessagesSent, Told};
 pub use client::Client;
 pub use error::{ErrorKind, ProviderError};
 pub use paths::FolderPaths;
-pub use reading::{Body, DownloadError, DownloadProgress, Found, Names, Search, SearchOn};
+pub use reading::{
+    Body, CalendarText, DownloadError, DownloadProgress, Found, MailInvitation, Names, Search,
+    SearchOn,
+};
 pub use replies::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
 pub use sync::{
     FolderChanges, FolderRound, Heard, MessageNews, NewsError, NewsPage, PageOf, Placed,

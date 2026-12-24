@@ -6,6 +6,8 @@
 //! what is no address becomes an [invalid entry](crate::RecipientEntry::Invalid) with its text, and
 //! a quotation mark or bracket that is never closed does not hide what is after it.
 
+use std::borrow::Cow;
+
 use my_mail_model::{EmailAddress, is_default_ignorable};
 use percent_encoding::percent_decode_str;
 
@@ -549,7 +551,31 @@ fn entry(name: &str, address: &str, whole: &str) -> RecipientEntry {
         _ => address,
     };
     let address = address_of(address).unwrap_or(address);
-    RecipientEntry::new(name, address, whole)
+    RecipientEntry::new(name, &without_idle_backslashes(address), whole)
+}
+
+/// Takes out of the quotes of an address each backslash that says nothing: `"\a"@example.com` is
+/// `"a"@example.com` (RFC 5322, 3.2.4), and both have to be known as one.
+fn without_idle_backslashes(address: &str) -> Cow<'_, str> {
+    if !address.starts_with('"') || !address.contains('\\') {
+        return Cow::Borrowed(address);
+    }
+    let mut plain = String::with_capacity(address.len());
+    let mut letters = address.chars();
+    let mut quotes = 0;
+    while let Some(letter) = letters.next() {
+        if letter == '\\' && quotes == 1 {
+            let meant = letters.next();
+            if matches!(meant, None | Some('"' | '\\')) {
+                plain.push('\\');
+            }
+            plain.extend(meant);
+            continue;
+        }
+        quotes += usize::from(letter == '"');
+        plain.push(letter);
+    }
+    Cow::Owned(plain)
 }
 
 /// `text` when it is an address, without the quotes around it and the full stop after it that come
@@ -669,6 +695,43 @@ mod tests {
             ["a@example.com", "Mara <m@example.com>", "b@example.com"]
         );
         assert_eq!(read("jonas, <m@example.com>"), ["!jonas", "m@example.com"]);
+    }
+
+    /// Found by the fuzz target: in brackets and in parentheses a quoted address was read with more
+    /// backslashes than anywhere else.
+    #[test]
+    fn a_quoted_address_is_the_same_wherever_it_stands() {
+        for (address, meant) in [
+            (r#""\a"@example.com"#, r#""a"@example.com"#),
+            (r#""\\\aT@a"@example.com"#, r#""\\aT@a"@example.com"#),
+            (r#""a\"b\\"@example.com"#, r#""a\"b\\"@example.com"#),
+        ] {
+            for text in [
+                address.to_owned(),
+                format!("<{address}>"),
+                format!("({address})"),
+                format!("Mara <{address}>"),
+                format!("Mara ({address})"),
+            ] {
+                let list = parse_address_list(&text);
+                let [RecipientEntry::Valid(one)] = list.entries.as_slice() else {
+                    panic!("{text}: {:?}", read(&text));
+                };
+                assert_eq!(one.address().as_str(), meant, "{text}");
+                let again = parse_address_list(&one.to_string());
+                assert_eq!(again.entries, list.entries, "{text}");
+            }
+        }
+        // As it was found, with what stood behind it.
+        let text = "(\"\\\\\\aT@a\"@0)\u{fffd}\u{2}B{\0\0\0aa( am";
+        let first = parse_address_list(text).entries;
+        let written: Vec<String> = first
+            .iter()
+            .filter_map(RecipientEntry::recipient)
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(parse_address_list(&written.join("; ")).entries, first);
+        assert_eq!(first.len(), 1);
     }
 
     #[test]

@@ -3442,6 +3442,11 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on Windows ye
   disabled. Secondary text is not grey. Menus, dialogs and toasts have a 2 px frame and no shadow; the focus is a 2 px frame with a 2 px gap; on a
   selected row all text is HighlightText; avatars are outlines; a state is always said by a sign or a word too.
 - Windows' own store for sign-ins has no approved words yet; until then it is "your system's keyring", as on the first card. The same holds for the Mac.
+- **Removing my-mail** (words approved by the owner without a drawing, 2026-12-24), in Windows' own message boxes. While it runs: "my-mail is running.
+  Close it, then go on." Then one question, "No" chosen beforehand: "Remove your mail from this computer too?" / "This deletes the copy of your mail,
+  your settings and the saved sign-ins, also drafts and mail that have not reached the server yet. What is on the server stays there." / "With "No" it is
+  all there again when you install my-mail again." When something stays behind: "The saved sign-ins could not be removed. You find them in Windows'
+  Credential Manager.", "Some of your mail could not be removed. It is in …" with the folder. Nothing of the user's is removed without that "Yes".
 
 ### 3.46 macOS (drawn and approved on 2026-12-23, board Mac1Window)
 

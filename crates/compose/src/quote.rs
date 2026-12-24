@@ -12,6 +12,7 @@ use std::fmt;
 use my_mail_model::Mailbox;
 use my_mail_sanitize::{BODY_ELEMENT, CID_SCHEME, Limits, Policy, sanitize};
 
+use crate::body::{Body, SavedBody};
 use crate::document::{self, Block, Document, Inline, Paragraph, Source};
 use crate::fragment::{Converted, Fragment, collect_pictures};
 use crate::markup::{NodeId, ROOT, Tree};
@@ -23,6 +24,10 @@ use crate::sheet::{Rules, needed};
 use crate::style::{Declarations, Style};
 use crate::write_html::{self, Target};
 use crate::write_text;
+
+/// How often a quote is read again until nothing in it changes: what is taken out can leave another
+/// rule without use.
+const MOST_ROUNDS: usize = 4;
 
 /// The original in an answer.
 #[derive(Clone, PartialEq, Eq)]
@@ -61,6 +66,20 @@ impl Quote {
             )
         };
         let mut quote = Self::from_parts(html, &css, document::MAX_PREFORMATTED_LINES);
+        // A rule that shows something can match nothing, and only without it is it known that a
+        // picture is never seen. Such a picture would tell its sender who reads the answer, and the
+        // draft would be another one when it is opened again.
+        if css.contains("display") {
+            for _ in 0..MOST_ROUNDS {
+                let page = Body::new(&Fragment::default(), None, Some(&quote)).html;
+                match SavedBody::read(&page).quote {
+                    Some(again) if again.html != quote.html || again.css != quote.css => {
+                        quote = again;
+                    }
+                    _ => break,
+                }
+            }
+        }
         quote.is_cut |= is_cut;
         quote.embedded = embedded;
         quote

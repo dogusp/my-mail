@@ -10,7 +10,7 @@ use std::sync::Arc;
 use my_mail_graph::TimeSpan;
 use my_mail_model::{
     AccountId, ClaimedAddress, ConversationKey, Day, FolderRole, Mailbox, MessageId,
-    MessageSummary, SafeFileName, ServerId, Timestamp,
+    MessageSummary, SafeFileName, ServerId, Subject, Timestamp,
 };
 use my_mail_pictures::Picture;
 use my_mail_sanitize::{Link, RemoteContent, Sanitized};
@@ -362,6 +362,15 @@ pub enum ReadingEvent {
         /// The invitation.
         invitation: Box<Invitation>,
     },
+    /// A message has several different invitations, which have no card. They are among its files.
+    SeveralInvitations {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// How many.
+        count: usize,
+    },
     /// An answer reached the server.
     AnswerSent {
         /// The message with the invitation.
@@ -430,6 +439,7 @@ impl ReadingEvent {
             Self::MessageSaved { .. } => "Reading.MessageSaved",
             Self::Source { .. } => "Reading.Source",
             Self::Invitation { .. } => "Reading.Invitation",
+            Self::SeveralInvitations { .. } => "Reading.SeveralInvitations",
             Self::AnswerSent { .. } => "Reading.AnswerSent",
             Self::RemoveFromCalendarFailed { .. } => "Reading.RemoveFromCalendarFailed",
             Self::Calendar { .. } => "Reading.Calendar",
@@ -795,12 +805,71 @@ pub struct Invitation {
     pub answer: Option<InvitationAnswer>,
     /// The time the user proposed with it, from and to.
     pub proposed: Option<(Timestamp, Timestamp)>,
-    /// With [`InvitationState::Proposal`], the time the meeting had: `time` is the one proposed.
+    /// The time the calendar has where `time` is another: with [`InvitationState::Proposal`] the one proposed, otherwise that of a
+    /// change by mail that isn't in the calendar yet.
     pub instead_of: Option<InvitationTime>,
     /// How the answer on its way does.
     pub progress: AnswerProgress,
     /// What the calendar has at that time.
     pub availability: Availability,
+    /// What the card says besides, in this order; only of an invitation that my-mail judged itself.
+    pub notes: Vec<InvitationNote>,
+}
+
+/// Something the card of an invitation that came by mail says besides (DESIGN §3.1, "Invitations my-mail judges by itself").
+/// `Debug` shows no address and no word of it.
+///
+/// `is_there`: the meeting is in the user's calendar. Without it nothing may be said about the calendar.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvitationNote {
+    /// Nobody can tell whether the change or cancellation really came from the organiser, so the calendar has not changed.
+    SenderUncertain {
+        /// Whoever holds the meeting.
+        organiser: Option<Mailbox>,
+    },
+    /// The mail speaks for `person`, and came from somebody else.
+    FromSomebodyElse {
+        /// Whoever holds the meeting; with [`InvitationState::Proposal`] the guest.
+        person: Option<Mailbox>,
+        /// Who the mail is from.
+        from: Option<Mailbox>,
+        /// It says that the meeting is cancelled.
+        is_cancellation: bool,
+        /// See above.
+        is_there: bool,
+    },
+    /// Something speaks against the sender. The card has no buttons.
+    SenderFailed {
+        /// Who the mail speaks for, as above.
+        person: Option<Mailbox>,
+        /// See above.
+        is_there: bool,
+    },
+    /// The calendar has another meeting of the same number, so this one can only be answered by mail.
+    OtherMeetingThere {
+        /// The title of that meeting.
+        title: Subject,
+        /// Who holds it.
+        organiser: Option<Mailbox>,
+    },
+    /// The organiser left no mail address.
+    OrganiserUnreachable,
+    /// The user isn't on the guest list; the answer goes out as the account's address.
+    NotNamed,
+}
+
+impl fmt::Debug for InvitationNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SenderUncertain { .. } => "SenderUncertain",
+            Self::FromSomebodyElse { .. } => "FromSomebodyElse",
+            Self::SenderFailed { .. } => "SenderFailed",
+            Self::OtherMeetingThere { .. } => "OtherMeetingThere",
+            Self::OrganiserUnreachable => "OrganiserUnreachable",
+            Self::NotNamed => "NotNamed",
+        })
+    }
 }
 
 impl fmt::Debug for Invitation {
@@ -811,6 +880,7 @@ impl fmt::Debug for Invitation {
             .field("answer", &self.answer)
             .field("progress", &self.progress)
             .field("availability", &self.availability)
+            .field("notes", &self.notes)
             .finish_non_exhaustive()
     }
 }

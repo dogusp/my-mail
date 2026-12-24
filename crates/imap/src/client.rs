@@ -11,7 +11,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use my_mail_net::{Credential, TlsClient};
+use my_mail_net::{Credential, Host, TlsClient};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -232,6 +232,12 @@ impl<C: Credentials> ImapClient<C> {
                 signing_in: tokio::sync::Mutex::new(()),
             }),
         }
+    }
+
+    /// The server.
+    #[must_use]
+    pub fn host(&self) -> &Host {
+        &self.shared.server.host
     }
 
     /// How many connections the server was found to allow, to remember for the next start.

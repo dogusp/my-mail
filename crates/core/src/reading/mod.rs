@@ -42,9 +42,9 @@ pub use plain::MAX_LINKS;
 pub use source::MAX_SOURCE_BYTES;
 pub use view::{
     AnswerProgress, AttachedFile, Attachments, Availability, BodyState, BusyTime, FileId, FileKind,
-    FileProblem, FileState, Folded, HtmlBody, Invitation, InvitationState, InvitationTime,
-    MessageSource, PaneId, Problem, ProblemReason, Quote, ReadMessage, ReadingCommand,
-    ReadingEvent, ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
+    FileProblem, FileState, Folded, HtmlBody, Invitation, InvitationNote, InvitationState,
+    InvitationTime, MessageSource, PaneId, Problem, ProblemReason, Quote, ReadMessage,
+    ReadingCommand, ReadingEvent, ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
 };
 
 use crate::accounts::portal::{self, BrowserError};

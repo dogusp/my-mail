@@ -3266,6 +3266,38 @@ fn what_nobody_finds_does_not_stay_begun() {
     assert_eq!((bench.begun("b"), bench.work(NOW)), (None, None));
 }
 
+/// Two mail servers number their messages alike, so an id says nothing without its account.
+#[test]
+fn what_was_begun_is_known_in_its_account_alone() {
+    let mut bench = Bench::new();
+    let folder = bench.work;
+    bench.begin(folder);
+    let other = add_account(&mut bench.connection, 2).id;
+    let folders = add_folders(
+        &mut bench.connection,
+        other,
+        vec![placed("elsewhere", FolderRole::Inbox, "top")],
+    );
+    add_messages(
+        &mut bench.connection,
+        folders[0],
+        vec![remote_message("b", 50)],
+    );
+    let begun = |bench: &mut Bench, account| {
+        let ids = vec!["b".parse().unwrap()];
+        let mut all = bench.db(|db| begun::begun(db, account, ids));
+        all.remove(&"b".parse().unwrap())
+    };
+    let first = bench.account;
+    assert_eq!(begun(&mut bench, other), None);
+    assert_eq!(begun(&mut bench, first).as_deref(), Some(BEGUN));
+
+    let moves = [("b".parse().unwrap(), "another".to_owned())];
+    assert!(bench.db(|db| begun::begin(db, other, &moves)));
+    assert_eq!(begun(&mut bench, other).as_deref(), Some("another"));
+    assert_eq!(begun(&mut bench, first).as_deref(), Some(BEGUN));
+}
+
 /// All or nothing: what is not here can't be begun, as nobody could say later what became of it.
 #[test]
 fn a_message_that_is_gone_cannot_be_begun() {

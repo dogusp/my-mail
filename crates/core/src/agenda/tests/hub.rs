@@ -27,6 +27,7 @@ use crate::event::EventSink;
 use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
 use crate::reading::Desktop;
+use crate::test_server::own_server;
 use crate::{Event, Events, Settings};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -257,7 +258,7 @@ impl Bench {
         first: (u16, Value),
         connectivity: Connectivity,
     ) -> Self {
-        let server = MockServer::start().await;
+        let server = own_server().await;
         let answers: [Answers; 2] = [(); 2].map(|()| Arc::new(Mutex::new(vec![first.clone()])));
         Mock::given(method("GET"))
             .and(path("/v1.0/me/calendarView"))

@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use my_mail_model::Timestamp;
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub(crate) use note::Remembered;
 pub use note::{crash_file, default_state_directory};
 pub use view::{AppCommand, AppEvent, AppPage, Started, Stopped, TaughtKey};
 
@@ -99,6 +100,13 @@ impl AppConfig {
         self.instance = Some(bus);
         self
     }
+}
+
+/// Takes the lock a my-mail that runs holds in `directory`, which is there; `None` when one keeps it. One that is just ending
+/// is waited for.
+#[cfg(windows)]
+pub(crate) fn hold_the_lock(directory: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    note::lock(directory, note::PATIENCE)
 }
 
 /// What the hub is told.

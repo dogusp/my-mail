@@ -40,18 +40,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use my_mail_auth::CredentialStore;
-use my_mail_model::IdentityKey;
 use my_mail_store::Store;
-use serde_json::json;
 use url::Url;
-use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -60,42 +54,18 @@ use zbus::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Variant};
 
 #[path = "../../../crates/sync/tests/common/fake.rs"]
 pub(crate) mod fake;
+mod log;
+pub(crate) mod microsoft;
 pub(crate) mod pointer;
 mod wayland;
 
+pub(crate) use log::{Log, PATIENCE, shown};
+#[allow(unused_imports, reason = "each test file uses a different part")]
+pub(crate) use microsoft::{Answer, PEOPLE, follow, key, platform};
+
 pub(crate) const BINARY: &str = env!("CARGO_BIN_EXE_my-mail");
-/// Generous: a cold start of a debug build on a busy CI machine.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(40);
-pub(crate) const TENANT: &str = "aaaabbbb-0000-cccc-1111-dddd2222eeee";
 pub(crate) const KEYRING_PASSWORD: &str = "test-keyring-password";
 pub(crate) const LOGIN: &str = "/org/freedesktop/secrets/collection/login";
-
-/// The people the fake platform signs in, by [`Desk::person`].
-pub(crate) struct Person {
-    pub(crate) object: &'static str,
-    pub(crate) address: &'static str,
-    pub(crate) name: &'static str,
-}
-
-pub(crate) const PEOPLE: [Person; 2] = [
-    Person {
-        object: "11112222-bbbb-3333-cccc-4444dddd5555",
-        address: "person@example.com",
-        name: "Test Person",
-    },
-    Person {
-        object: "66667777-eeee-8888-ffff-9999aaaa0000",
-        address: "second@example.org",
-        name: "Second Person",
-    },
-];
-
-pub(crate) fn key(person: usize) -> IdentityKey {
-    IdentityKey {
-        tenant_id: TENANT.parse().unwrap(),
-        object_id: PEOPLE[person].object.parse().unwrap(),
-    }
-}
 
 pub(crate) const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -168,24 +138,6 @@ pub(crate) enum Visit {
     Stay,
     /// The browser cannot be opened (the portal answers with an error).
     Fail,
-}
-
-/// What the fake platform's token endpoint answers next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Answer {
-    /// Tokens for the person [`Desk::person`] names.
-    Tokens,
-    /// AADSTS65001: an administrator has to approve the app (Microsoft's recorded answer).
-    Consent,
-}
-
-/// Microsoft's recorded answer for AADSTS65001.
-pub(crate) fn consent_answer() -> String {
-    std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../crates/auth/tests/fixtures/error-65001.json"),
-    )
-    .expect("the recorded AADSTS65001 answer")
 }
 
 /// The fake `OpenURI` portal.
@@ -387,90 +339,6 @@ impl FakeNetwork {
     fn get_available(&self) -> bool {
         self.connectivity.load(Ordering::SeqCst) == FULL_NETWORK
     }
-}
-
-/// The browser follows the sign-in page's redirect back to my-mail with a code.
-pub(crate) async fn follow(authorize_url: &str) {
-    let url = Url::parse(authorize_url).unwrap();
-    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
-    let answer = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("code", "fake-code")
-        .append_pair("state", &query["state"])
-        .finish();
-    let back = Url::parse(&format!("{}/?{answer}", query["redirect_uri"])).unwrap();
-    my_mail_auth::guard::local_only(&back);
-    let _ = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap()
-        .get(back)
-        .send()
-        .await;
-}
-
-/// The fake identity platform: it signs in the person [`Desk::person`] names, or gives the next
-/// of `answers`.
-pub(crate) async fn platform(
-    server: &MockServer,
-    person: Arc<AtomicUsize>,
-    answers: Arc<Mutex<Vec<Answer>>>,
-) {
-    let serial = Arc::new(Mutex::new(0_u32));
-    Mock::given(matchers::method("POST"))
-        .and(matchers::path_regex(r"^/[^/]+/oauth2/v2\.0/token$"))
-        .respond_with(move |request: &Request| {
-            let answer = {
-                let mut answers = answers.lock().unwrap();
-                if answers.is_empty() {
-                    Answer::Tokens
-                } else {
-                    answers.remove(0)
-                }
-            };
-            if answer == Answer::Consent {
-                return ResponseTemplate::new(400)
-                    .insert_header("content-type", "application/json; charset=utf-8")
-                    .set_body_string(consent_answer());
-            }
-            let form: HashMap<String, String> = url::form_urlencoded::parse(&request.body)
-                .into_owned()
-                .collect();
-            let mut serial = serial.lock().unwrap();
-            *serial += 1;
-            let who = &PEOPLE[person.load(Ordering::SeqCst)];
-            let claims = json!({
-                "ver": "2.0",
-                "iss": format!("https://login.microsoftonline.com/{TENANT}/v2.0"),
-                "aud": form["client_id"],
-                "exp": 4_000_000_000_u64,
-                "iat": 1_765_000_000_u64,
-                "oid": who.object,
-                "tid": TENANT,
-                "preferred_username": who.address,
-                "name": who.name,
-            });
-            let id_token = format!(
-                "{}.{}.ZmFrZS1zaWduYXR1cmU",
-                URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"RS256","kid":"fake-key"}"#),
-                URL_SAFE_NO_PAD.encode(claims.to_string())
-            );
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "application/json; charset=utf-8")
-                .set_body_string(
-                    json!({
-                        "token_type": "Bearer",
-                        "scope": "openid profile email https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/User.Read",
-                        "expires_in": 3599,
-                        "access_token": format!("FAKE-ACCESS-TOKEN-{serial}"),
-                        "refresh_token": format!("FAKE-REFRESH-TOKEN-{serial}"),
-                        "id_token": id_token,
-                    })
-                    .to_string(),
-                )
-        })
-        .mount(server)
-        .await;
 }
 
 /// The X server a test types on.
@@ -1050,25 +918,11 @@ impl Desk {
     /// Reads the log of an application that was started.
     fn follow(&self, mut child: Child) -> App {
         let stderr = child.stderr.take().unwrap();
-        let log = self.folder.join("app.log");
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut file = File::options().create(true).append(true).open(log).unwrap();
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                let _ = writeln!(file, "{line}");
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
         let mut app = App {
             child,
-            lines,
-            seen: Vec::new(),
+            log: Log::follow(stderr, self.folder.join("app.log")),
             keys: None,
             display: self.display.as_ref().unwrap().name.clone(),
-            expected_warnings: Vec::new(),
         };
         app.expect("window created");
         app.keys = Some(if self.display.as_ref().unwrap().is_wayland {
@@ -1424,80 +1278,27 @@ pub(crate) fn find_window(
 /// The running application and its log.
 pub(crate) struct App {
     pub(crate) child: Child,
-    pub(crate) lines: Receiver<String>,
-    pub(crate) seen: Vec<String>,
+    pub(crate) log: Log,
     pub(crate) keys: Option<Keys>,
     pub(crate) display: String,
-    /// Warnings this test causes on purpose (a removal the keyring refused).
-    pub(crate) expected_warnings: Vec<&'static str>,
+}
+
+/// What it says is waited for on the app itself.
+impl std::ops::Deref for App {
+    type Target = Log;
+
+    fn deref(&self) -> &Log {
+        &self.log
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Log {
+        &mut self.log
+    }
 }
 
 impl App {
-    /// Waits for the next log line that contains every one of `needles`, after the lines already
-    /// matched.
-    pub(crate) fn expect_all(&mut self, needles: &[&str]) -> String {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    self.seen.push(line.clone());
-                    if needles.iter().all(|needle| line.contains(needle)) {
-                        return line;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                    "the app never logged {needles:?}; its log:\n{}",
-                    self.seen.join("\n")
-                ),
-            }
-        }
-    }
-
-    pub(crate) fn expect(&mut self, needle: &str) -> String {
-        self.expect_all(&[needle])
-    }
-
-    /// Waits until the last line with `about` also has `state`: for what is so already, or comes to be,
-    /// when another wait may have passed the line that said it.
-    pub(crate) fn expect_state(&mut self, about: &str, state: &str) {
-        let is = |lines: &[String]| {
-            let last = lines.iter().rfind(|line| line.contains(about));
-            last.is_some_and(|line| line.contains(state))
-        };
-        let deadline = Instant::now() + PATIENCE;
-        while !is(&self.seen) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => self.seen.push(line),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                    "{about:?} never came to be {state:?}; the app's log:\n{}",
-                    self.seen.join("\n")
-                ),
-            }
-        }
-    }
-
-    /// Waits until each of `needles` was logged, in any order, after the lines already matched:
-    /// for lines that different bridge objects write about the same event.
-    pub(crate) fn expect_each(&mut self, needles: &[&str]) {
-        let mut missing: Vec<&str> = needles.to_vec();
-        let deadline = Instant::now() + PATIENCE;
-        while !missing.is_empty() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    missing.retain(|needle| !line.contains(needle));
-                    self.seen.push(line);
-                }
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                    "the app never logged {missing:?}; its log:\n{}",
-                    self.seen.join("\n")
-                ),
-            }
-        }
-    }
-
     /// Types `text` (lower-case letters, digits, `-` and `.`: their keysyms are their ASCII
     /// codes).
     pub(crate) fn type_text(&self, text: &str) {
@@ -1512,24 +1313,8 @@ impl App {
         }
     }
 
-    /// Waits until the keyboard focus is on the item named `item` (the window reports each move,
-    /// `Session.focusMoved`).
-    pub(crate) fn focus(&mut self, item: &str) {
-        self.expect(&format!("focus moved item={item} "));
-    }
-
     pub(crate) fn press(&self, keys: &[u32]) {
         self.keys.as_ref().unwrap().chord(keys);
-    }
-
-    /// Lines logged so far without being waited for.
-    pub(crate) fn drain(&mut self) -> Vec<String> {
-        let mut new = Vec::new();
-        while let Ok(line) = self.lines.try_recv() {
-            self.seen.push(line.clone());
-            new.push(line);
-        }
-        new
     }
 
     /// Ends the app the way the session does, and checks it closed cleanly.
@@ -1546,53 +1331,6 @@ impl App {
         self.assert_no_problems();
         self.assert_log_keeps_secrets();
     }
-
-    /// Nothing secret or personal reached the log: no token, no authorisation code, no ID token
-    /// (a JWT's header starts `eyJ`), no person's name or address (`MY_MAIL_DEBUG` is on: debug
-    /// lines included).
-    pub(crate) fn assert_log_keeps_secrets(&mut self) {
-        self.drain();
-        let mut never = vec![
-            "FAKE-REFRESH-TOKEN",
-            "FAKE-ACCESS-TOKEN",
-            "fake-code",
-            "eyJ",
-        ];
-        for person in &PEOPLE {
-            never.extend([person.name, person.address]);
-        }
-        // What the fake mailbox's messages and folders hold.
-        never.extend(["Subject ", "Preview ", "Body of ", "Someone", "Sent Items"]);
-        let leaks: Vec<(&str, &String)> = self
-            .seen
-            .iter()
-            .flat_map(|line| {
-                never
-                    .iter()
-                    .filter(|secret| line.contains(*secret))
-                    .map(move |secret| (*secret, line))
-            })
-            .collect();
-        assert!(leaks.is_empty(), "the log leaks: {leaks:#?}");
-    }
-
-    /// No warning or error was logged, by the app or by Qt, but the test platform's own.
-    pub(crate) fn assert_no_problems(&mut self) {
-        self.drain();
-        let problems: Vec<&String> = self
-            .seen
-            .iter()
-            .filter(|line| {
-                (line.contains(" WARN ") || line.contains("ERROR") || line.contains("qml:"))
-                    && !line.contains("signing in against a test identity platform")
-                    && !self
-                        .expected_warnings
-                        .iter()
-                        .any(|expected| line.contains(expected))
-            })
-            .collect();
-        assert!(problems.is_empty(), "problems in the log: {problems:#?}");
-    }
 }
 
 impl Drop for App {
@@ -1601,11 +1339,6 @@ impl Drop for App {
             stop(&mut self.child);
         }
     }
-}
-
-/// The state line the bridge logs when the sign-in card shows `state`.
-pub(crate) fn shown(state: &str) -> String {
-    format!("sign-in shown state=\"{state}\"")
 }
 
 /// Signs in the first account from first start, with Return on "Add a Microsoft account": the main

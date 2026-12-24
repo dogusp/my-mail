@@ -1,0 +1,47 @@
+#!/bin/bash
+# The counterpart of build.sh for Windows: our own OpenSSL as two static libraries with Microsoft's compiler, in Git's bash.
+#
+#   packaging/openssl/build-windows.sh <archive> <folder>
+#
+# <archive> is what fetch.sh gave; <folder> must not exist and receives include/, lib/ and LICENSE.txt. Needs Visual Studio
+# with its C++ tools, and Perl (Strawberry Perl, not that of Git). NASM is used when it is there.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+archive=$(realpath "${1:?usage: $0 <archive> <folder>}")
+target=$(realpath -m "${2:?usage: $0 <archive> <folder>}")
+[[ ! -e $target ]] || { echo "error: $target exists already" >&2; exit 1; }
+read -r sum address < <(grep -v '^#' "$here/source.txt" | tr -d '\r')
+echo "$sum *$archive" | sha256sum --check --quiet
+
+# The same is left out as on the other systems.
+options=()
+eval "$(sed -n '/^options=(/,/^)/p' "$here/build.sh" | tr -d '\r')"
+command -v nasm > /dev/null || options+=(no-asm)
+mkdir -p "$target"
+work=$target.work
+mkdir "$work"
+tar -xzf "$archive" -C "$work"
+source=$work/$(basename "$address" .tar.gz)
+export PATH="/c/Strawberry/perl/bin:$PATH"
+studio=$("$(cygpath -u 'C:\Program Files (x86)')/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' \
+  -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
+# ONECORE is VC-WIN64A without the window system: a helper may not call into it, and the plain target links user32 to ask
+# whether it is a service and to show a message box (README.md).
+cat > "$work/build.cmd" <<COMMANDS
+call "$studio\\VC\\Auxiliary\\Build\\vcvars64.bat" || exit /b 1
+cd /d "$(cygpath -w "$source")" || exit /b 1
+perl Configure VC-WIN64A-ONECORE ${options[*]} --prefix=C:\\nonexistent --openssldir=C:\\nonexistent\\ssl || exit /b 1
+nmake /nologo build_libs || exit /b 1
+COMMANDS
+# Otherwise Git's bash takes `/d` for a folder.
+MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$work/build.cmd")"
+mkdir -p "$target/lib"
+cp -r "$source/include" "$source/LICENSE.txt" "$target/"
+cp "$source/"{libcrypto,libssl}.lib "$target/lib/"
+version=$(basename "$address" .tar.gz)
+grep -qaF "OpenSSL ${version#openssl-} " "$target/lib/libcrypto.lib" || {
+  echo "error: this is not OpenSSL ${version#openssl-}" >&2
+  exit 1
+}
+echo "OpenSSL ${version#openssl-} is in $target"

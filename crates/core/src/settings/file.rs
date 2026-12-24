@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use my_mail_system::folders;
+use my_mail_system::ours::Kind;
 use my_mail_system::private::{self, Readers};
 use my_mail_system::replace;
 use serde_json::{Map, Value};
@@ -22,8 +23,17 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::values::Settings;
 
-/// The name of the file in it.
-const FILE: &str = "settings.json";
+my_mail_system::ours! {
+    /// What is in it.
+    pub(crate) enum InSettings {
+        /// The settings.
+        File = "settings.json", Kind::File;
+        /// Them while they are written.
+        New = "settings.json.new", Kind::File;
+        /// What was there and could not be read.
+        Old = "settings.json.old", Kind::File;
+    }
+}
 
 /// More than any settings file holds: a file beyond this is not one.
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -59,7 +69,7 @@ pub(super) struct SettingsFile {
 impl SettingsFile {
     /// Reads the file in `directory`. No file, or one that cannot be read, is an empty one.
     pub(super) fn open(directory: &Path) -> Self {
-        Self::at(directory.join(FILE))
+        Self::at(InSettings::File.below(directory))
     }
 
     fn at(path: PathBuf) -> Self {
@@ -217,7 +227,7 @@ mod tests {
     #[test]
     fn a_file_left_over_that_a_scanner_holds_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
-        let new = dir.path().join(FILE).with_extension("json.new");
+        let new = InSettings::New.below(dir.path());
         let held = crate::test_files::held_for_a_moment(&new);
         SettingsFile::open(dir.path()).save(&compact()).unwrap();
         held.join().unwrap();
@@ -234,7 +244,7 @@ mod tests {
         file.save(&compact()).unwrap();
         assert_eq!(SettingsFile::open(&config).settings(), compact());
         assert_mode(&config, 0o700);
-        assert_mode(&config.join(FILE), 0o600);
+        assert_mode(&InSettings::File.below(&config), 0o600);
         assert_eq!(
             fs::read_dir(&config).unwrap().count(),
             1,
@@ -245,7 +255,7 @@ mod tests {
     #[test]
     fn what_another_version_wrote_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
+        let path = InSettings::File.below(dir.path());
         fs::write(&path, r#"{"later": {"a": 1}, "previews": false}"#).unwrap();
         let mut file = SettingsFile::open(dir.path());
         assert!(!file.settings().previews);
@@ -262,13 +272,13 @@ mod tests {
         let long = " ".repeat(1024 * 1024 + 1);
         for text in ["{\"previews\": fal", "[1]", "", "\u{0}\u{1}", &long] {
             let dir = tempfile::tempdir().unwrap();
-            fs::write(dir.path().join(FILE), text).unwrap();
+            fs::write(InSettings::File.below(dir.path()), text).unwrap();
             let mut file = SettingsFile::open(dir.path());
             assert_eq!(file.settings(), Settings::default());
             file.save(&compact()).unwrap();
             file.save(&compact()).unwrap();
             assert_eq!(SettingsFile::open(dir.path()).settings(), compact());
-            let old = fs::read_to_string(dir.path().join("settings.json.old")).unwrap();
+            let old = fs::read_to_string(InSettings::Old.below(dir.path())).unwrap();
             assert_eq!(old, text);
         }
     }
@@ -276,7 +286,7 @@ mod tests {
     #[test]
     fn what_cannot_be_read_is_moved_aside_and_not_written_over() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
+        let path = InSettings::File.below(dir.path());
         // Not a file at all: like one without read permission, but also for root.
         fs::create_dir(&path).unwrap();
         fs::write(path.join("inside"), "kept").unwrap();
@@ -291,7 +301,7 @@ mod tests {
     #[test]
     fn a_damaged_file_that_was_deleted_meanwhile_does_not_stop_saving() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
+        let path = InSettings::File.below(dir.path());
         fs::write(&path, "{").unwrap();
         let mut file = SettingsFile::open(dir.path());
         fs::remove_file(&path).unwrap();
@@ -304,7 +314,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let kept = dir.path().join("dotfiles.json");
         fs::write(&kept, "{}").unwrap();
-        let link = dir.path().join(FILE);
+        let link = InSettings::File.below(dir.path());
         link_file(&kept, &link).unwrap();
         SettingsFile::open(dir.path()).save(&compact()).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -338,9 +348,9 @@ mod tests {
             let settings = Settings::default().after(change);
             inputs.send(Input::Save(settings)).unwrap();
         }
-        assert!(!dir.path().join(FILE).exists());
+        assert!(!InSettings::File.below(dir.path()).exists());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while !dir.path().join(FILE).exists() {
+        while !InSettings::File.below(dir.path()).exists() {
             assert!(tokio::time::Instant::now() < deadline, "never written");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -365,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn after_a_write_that_failed_the_file_is_read_again() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE);
+        let path = InSettings::File.below(dir.path());
         fs::write(&path, r#"{"later": 1, "previews": false}"#).unwrap();
         let mut file = read_again(path.clone()).await;
         assert!(!file.settings().previews && !file.spoiled);

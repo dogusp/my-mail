@@ -11,6 +11,7 @@ use std::str::FromStr;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub(crate) use file::InSettings;
 pub use file::default_settings_directory;
 pub use spelling::SpellingLanguages;
 pub use values::{

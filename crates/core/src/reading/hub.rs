@@ -989,6 +989,11 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 );
                 self.tell_card(message);
             }
+            Told::Several(count) => self.emit(ReadingEvent::SeveralInvitations {
+                pane,
+                message,
+                count,
+            }),
             Told::End(end) => {
                 entry.reading = None;
                 if let End::Failed(problem) = end {

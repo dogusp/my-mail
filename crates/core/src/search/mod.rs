@@ -140,4 +140,4 @@ pub(crate) fn answer_without_mail(command: &SearchCommand, events: &EventSink) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

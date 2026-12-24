@@ -41,6 +41,7 @@ A new version is changed in three places: `source.txt`, `packaging/sources.txt` 
 GPL-3.0 section 6) and the Flatpak's manifest. `packaging/tests/openssl.sh` says when they differ. `check-release-binary.sh`
 refuses a `my-mail-seal` without this version and any other program with OpenSSL in it.
 
-**Windows and macOS** are not written: they need the same archive with their own compiler and have not been tried. On
-Windows the target has to be `VC-WIN64A-ONECORE`: it is `VC-WIN64A` without the window system, which a helper is not
-allowed to use.
+**Windows and macOS** use the same archive. For macOS it is `build.sh` twice, once for each processor
+(`OPENSSL_TARGET=darwin64-arm64` and `darwin64-x86_64`); for Windows `build-windows.sh`, with Microsoft's compiler. There
+the target is `VC-WIN64A-ONECORE`: it is `VC-WIN64A` without the window system, which a helper is not allowed to use. In both
+packages the licence is `licences/OpenSSL.txt`.

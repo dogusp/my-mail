@@ -16,10 +16,8 @@ use my_mail_system::replace;
 
 use crate::contents::{is_directory, private_directory};
 use crate::files::DataDirectory;
+use crate::paths::Beside;
 use crate::{Store, StoreError, system};
-
-/// The directory's name, next to the database.
-const DIRECTORY_NAME: &str = "withheld";
 
 /// The name of the file while every order counts.
 const NONE: &str = "none";
@@ -58,6 +56,11 @@ fn read(name: &str) -> Option<Vec<(DraftId, String)>> {
         .collect()
 }
 
+/// Whether a file with this name is ours.
+pub(crate) fn is_name(name: &str) -> bool {
+    read(name).is_some()
+}
+
 /// The names that stand for `orders`.
 fn names(orders: &[(DraftId, String)]) -> Vec<String> {
     if orders.is_empty() {
@@ -79,7 +82,7 @@ struct Place {
 impl Place {
     fn new(data: &DataDirectory) -> Self {
         Self {
-            directory: data.join(DIRECTORY_NAME),
+            directory: data.beside(Beside::Withheld),
             data: data.clone(),
         }
     }
@@ -191,7 +194,7 @@ mod tests {
     async fn store() -> (tempfile::TempDir, Store, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data")).await.unwrap();
-        let place = dir.path().join("data").join(DIRECTORY_NAME);
+        let place = Beside::Withheld.below(&dir.path().join("data"));
         (dir, store, place)
     }
 

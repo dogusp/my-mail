@@ -12,10 +12,12 @@
 //! | `door` | in my-mail-core, by D-Bus | a named pipe | in my-mail-core, a socket |
 //! | `speller` | in my-mail-spell, Hunspell's files | `ISpellChecker` | `NSSpellChecker` |
 //! | `disk` | in my-mail-store, `statvfs` | `GetDiskFreeSpaceExW` | in my-mail-store, `statvfs` |
+//! | `libraries` | nothing to do | `SetDefaultDllDirectories` | the hardened runtime (`packaging/macos`) |
 //!
 //! What Linux does over D-Bus is safe Rust and stays where it is used.
 
 pub mod folders;
+pub mod ours;
 pub mod private;
 pub mod replace;
 
@@ -27,6 +29,8 @@ pub mod disk;
 pub mod door;
 #[cfg(windows)]
 mod full_path;
+#[cfg(windows)]
+pub mod libraries;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod notifications;
 #[cfg(any(windows, target_os = "macos"))]

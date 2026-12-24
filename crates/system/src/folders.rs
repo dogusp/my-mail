@@ -12,6 +12,8 @@
 
 use std::path::PathBuf;
 
+use crate::ours::{Kind, Ours};
+
 // Each is compiled for the tests everywhere: they only put names together.
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -32,6 +34,16 @@ use xdg as here;
 
 /// The name of my-mail's folder in the system's.
 const NAME: &str = "my-mail";
+
+crate::ours! {
+    /// What is a folder of its own on the other systems.
+    enum InData {
+        Cache = "cache", Kind::Everything;
+    }
+}
+
+/// What of the other folders is in the one for data, where the system has them together: on Windows.
+pub const IN_DATA: &[Ours] = InData::ALL;
 
 /// What a folder is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8,6 +8,9 @@
 #
 #   OPENSSL_DIR=<folder> OPENSSL_STATIC=1 OPENSSL_NO_VENDOR=1
 #
+# OPENSSL_TARGET names another system or processor than this one, in OpenSSL's words (darwin64-x86_64, darwin64-arm64:
+# the program for macOS is for both).
+#
 # Needs a C compiler, make, tar, and Perl with FindBin, IPC::Cmd, Time::Piece, File::Compare and File::Copy. The same
 # compiler makes the same bytes in any folder and at any time.
 set -euo pipefail
@@ -41,13 +44,14 @@ options=(
   no-tests no-apps no-docs
 )
 hardening=(-fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
-[[ $(uname -m) != x86_64 ]] || hardening+=(-fcf-protection)
+[[ ${OPENSSL_TARGET:-$(uname -m)} != *x86_64 ]] || hardening+=(-fcf-protection)
 
 run() {
   "$@" > "$work/log" 2>&1 || { tail -40 "$work/log" >&2; echo "error: $1 failed" >&2; exit 1; }
 }
 # Both folders are written into the library, and it finds nothing there.
-run ./Configure "${options[@]}" "${hardening[@]}" \
+# Without a target Configure finds out by itself.
+run ./Configure ${OPENSSL_TARGET:+"$OPENSSL_TARGET"} "${options[@]}" "${hardening[@]}" \
   --prefix=/nonexistent --openssldir=/nonexistent/ssl --libdir=lib
 run make -j"${JOBS:-$(nproc)}" build_libs
 run make install_dev DESTDIR="$work/out"

@@ -17,10 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::contents::{is_directory, private_directory};
 use crate::files::DataDirectory;
+use crate::paths::Beside;
 use crate::{StoreError, system};
-
-/// The directory's name, next to the database.
-const DIRECTORY_NAME: &str = "drafts";
 
 /// How much is copied between two looks at whether to go on.
 const CHUNK: usize = 256 * 1024;
@@ -97,7 +95,7 @@ impl DraftFiles {
     /// The files beside the database in `data`. Nothing is created before the first copy.
     pub(crate) fn new(data: &DataDirectory) -> Self {
         Self {
-            directory: data.join(DIRECTORY_NAME),
+            directory: data.beside(Beside::DraftFiles),
             data: data.clone(),
         }
     }
@@ -234,7 +232,7 @@ impl DraftFiles {
 }
 
 /// Whether `name` is one [`unique`] makes.
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     name.len() > 5
         && name.starts_with("file-")
         && name[5..]

@@ -1426,6 +1426,7 @@ fn meeting() -> Invitation {
         instead_of: None,
         progress: AnswerProgress::None,
         availability: Availability::Free,
+        notes: Vec::new(),
     }
 }
 

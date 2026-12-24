@@ -137,7 +137,18 @@ fn parent() {
         "XMLHttpRequest: Using GET on a local file is disabled by default.",
         "Set QML_XHR_ALLOW_FILE_READ to 1 to enable this feature.",
     ];
+    // Where the tests' windowless platform looks for fonts on Windows and macOS, and what it misses there.
+    let fonts = [
+        "QFontDatabase: Cannot find font directory ",
+        "Note that Qt no longer ships fonts. ",
+        "qt.qpa.fonts: Populating font family aliases took ",
+    ];
     for line in stderr.lines().filter(|line| !line.trim().is_empty()) {
+        if cfg!(any(windows, target_os = "macos"))
+            && fonts.iter().any(|start| line.starts_with(start))
+        {
+            continue;
+        }
         if qt_refuses_file_requests.contains(&line.trim()) {
             continue;
         }

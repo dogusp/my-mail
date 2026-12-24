@@ -1,0 +1,23 @@
+The source of my-mail and of what comes with it
+===============================================
+
+my-mail is free software under the GNU General Public License, version 3 or later. You may use, study,
+change and share it. Its source, with everything needed to build this package (the folder "packaging"):
+
+    https://github.com/dogusp/my-mail
+
+The release page this package is from has the source of that very version, and beside the package:
+
+- my-mail-<version>-sources.tar: the source of the libraries that this package carries and that are not
+  part of my-mail: Qt, Qt WebEngine with Chromium, and OpenSSL (linked into my-mail-seal).
+
+    https://github.com/dogusp/my-mail/releases
+
+Qt is used under the GNU Lesser General Public License, version 3. It is here as shared libraries, with
+nothing changed but the places they look for each other (Contents/Frameworks and Contents/PlugIns): you can put your
+own build of the same Qt version in their place and sign the bundle again (codesign --force --deep --sign - my-mail.app),
+and the program will use it.
+
+The Rust libraries that are part of the program are listed, each with its version and
+licence, in my-mail under Settings, About; their exact versions are in the file Cargo.lock of the source, and
+https://crates.io has the source of each.

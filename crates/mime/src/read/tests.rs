@@ -890,6 +890,20 @@ fn a_calendar_with_a_method_is_a_meeting() {
     }
 }
 
+/// What is missing could be who it is from, or that it is an attachment of another kind: nobody answers it.
+#[test]
+fn a_meeting_that_was_not_read_whole_is_none() {
+    let with = |fields: usize| {
+        let text = format!(
+            "Content-Type: text/calendar; method=REQUEST\n{}\nBEGIN:VCALENDAR\n",
+            "a:\n".repeat(fields)
+        );
+        meetings(&text).len()
+    };
+    assert_eq!(with(MAX_HEADER_FIELDS - 1), 1);
+    assert_eq!(with(MAX_HEADER_FIELDS), 0);
+}
+
 #[test]
 fn every_meeting_of_the_message_itself_is_found() {
     let part = |method: &str| format!("Content-Type: text/calendar; method={method}\n\n{method}\n");
@@ -918,6 +932,9 @@ fn a_meeting_is_read_in_its_encoding() {
     assert_eq!(found[0].1, "SUMMARY:Büro");
     let mime = read("Content-Type: text/calendar; method=REPLY\n\nSUMMARY:secret\n");
     let content = mime.message().content();
+    let path = content.meetings().next().and_then(|part| part.path());
+    assert_eq!(path, mime.message().root().path());
+    assert!(path.is_some());
     let shown = format!("{:?}", content.meetings().collect::<Vec<_>>());
     assert!(!shown.contains("secret") && !shown.contains("SUMMARY"));
 }

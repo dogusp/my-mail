@@ -38,6 +38,8 @@ my-mail-pictures.workspace = true
 my-mail-sanitize.workspace = true
 # What is written is checked against the dictionaries on this computer.
 my-mail-spell.workspace = true
+# The names of what is made in the user's folders; on Windows also where libraries are loaded from.
+my-mail-system.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
@@ -126,17 +128,26 @@ tempfile.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-# The same there: a file that tells when it is opened, and what a page's process may do.
+# The same there: a file that tells when it is opened, and what a page's process may do. And what a screen reader sees.
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_JobObjects",
+    "Win32_System_Ole",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
 ] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# What a screen reader sees there, for `tests/tour.rs`.
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXError", "AXUIElement", "libc"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFNumber", "CFString"] }
 
 [build-dependencies]
 cxx-qt-build.workspace = true

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use my_mail_model::{DraftId, MessageId, Timestamp};
 use my_mail_system::folders;
+use my_mail_system::ours::Kind;
 use my_mail_system::private::{self, Readers};
 use my_mail_system::replace;
 use serde::{Deserialize, Serialize};
@@ -24,15 +25,22 @@ use serde::{Deserialize, Serialize};
 use super::crash_names;
 use super::view::{Stopped, TaughtKey};
 
-const STATE: &str = "state.json";
-const LOCK: &str = "lock";
-const CRASH: &str = "crash";
+my_mail_system::ours! {
+    /// What is in the directory.
+    pub(crate) enum Remembered {
+        State = "state.json", Kind::File;
+        /// The state while it is written.
+        NewState = "state.json.new", Kind::File;
+        Lock = "lock", Kind::File;
+        Crash = "crash", Kind::File;
+    }
+}
 
 /// More than any of the files holds.
 const MAX_BYTES: u64 = 1024 * 1024;
 
 /// How long a start waits for a run that is just ending.
-const PATIENCE: Duration = Duration::from_secs(6);
+pub(super) const PATIENCE: Duration = Duration::from_secs(6);
 
 /// How many of the taught keys are enough.
 const ENOUGH: usize = 3;
@@ -48,7 +56,7 @@ pub fn default_state_directory() -> Option<PathBuf> {
 /// Windows the exception's code), a space, the seconds since 1970 and a line's end.
 #[must_use]
 pub fn crash_file(state_directory: &Path) -> PathBuf {
-    state_directory.join(CRASH)
+    Remembered::Crash.below(state_directory)
 }
 
 /// The last run that did not end by itself.
@@ -141,7 +149,7 @@ impl Note {
         };
         let mut stopped = None;
         if let Some(directory) = &note.directory {
-            let (content, changed) = read_state(&directory.join(STATE));
+            let (content, changed) = read_state(&Remembered::State.below(directory));
             note.content = content;
             let crash = take_crash(&crash_file(directory));
             if note.content.running || crash.is_some() {
@@ -246,11 +254,15 @@ impl Note {
 }
 
 /// Takes the lock; `None` when another run keeps it.
-fn lock(directory: &Path, patience: Duration) -> io::Result<Option<File>> {
+pub(super) fn lock(directory: &Path, patience: Duration) -> io::Result<Option<File>> {
     private::create_folder(directory)?;
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
-    let file = private::open(&directory.join(LOCK), &mut options, Readers::User)?;
+    let file = private::open(
+        &Remembered::Lock.below(directory),
+        &mut options,
+        Readers::User,
+    )?;
     let until = Instant::now() + patience;
     loop {
         match file.try_lock() {
@@ -320,14 +332,14 @@ fn take_crash(path: &Path) -> Option<LastProblem> {
 
 /// Replaces the file whole, so that a crash leaves the old one or the new one.
 fn write_state(directory: &Path, content: &Content) -> io::Result<()> {
-    let new = directory.join("state.json.new");
+    let new = Remembered::NewState.below(directory);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     // One of an earlier time may still be there, and held by a virus scanner.
     let mut file = replace::while_held(&new, || private::open(&new, &mut options, Readers::User))?;
     file.write_all(&serde_json::to_vec_pretty(content)?)?;
     file.sync_all()?;
-    replace::rename(&new, &directory.join(STATE))
+    replace::rename(&new, &Remembered::State.below(directory))
 }
 
 #[cfg(test)]
@@ -354,14 +366,18 @@ mod tests {
     #[test]
     fn a_file_left_over_that_a_scanner_holds_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
-        let held = crate::test_files::held_for_a_moment(&dir.path().join("state.json.new"));
+        let held = crate::test_files::held_for_a_moment(&Remembered::NewState.below(dir.path()));
         let content = Content {
             keys_learned: true,
             ..Content::default()
         };
         write_state(dir.path(), &content).unwrap();
         held.join().unwrap();
-        assert!(read_state(&dir.path().join(STATE)).0.keys_learned);
+        assert!(
+            read_state(&Remembered::State.below(dir.path()))
+                .0
+                .keys_learned
+        );
     }
 
     #[test]
@@ -380,7 +396,7 @@ mod tests {
         assert_eq!((stopped, note.last_problem()), (None, None));
         assert_eq!(note.first_used(), Some(moment(5_000)));
         crate::test_files::assert_mode(&place, 0o700);
-        crate::test_files::assert_mode(&place.join(STATE), 0o600);
+        crate::test_files::assert_mode(&Remembered::State.below(&place), 0o600);
     }
 
     #[test]
@@ -460,7 +476,7 @@ mod tests {
     #[test]
     fn what_cannot_be_read_or_written_stops_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(STATE), "{ no").unwrap();
+        fs::write(Remembered::State.below(dir.path()), "{ no").unwrap();
         assert_eq!(open(dir.path()).1, None);
         let file = dir.path().join("file");
         fs::write(&file, "").unwrap();

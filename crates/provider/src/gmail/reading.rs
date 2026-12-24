@@ -13,19 +13,23 @@ use std::task::{Context, Poll};
 use my_mail_gmail::{AttachmentId, FullMessage, GmailError, MessageId, PartBody};
 use my_mail_mime::{FileRole, Mime};
 use my_mail_model::ServerId;
-use my_mail_store::{AttachmentKind, AttachmentRecord};
+use my_mail_store::AttachmentRecord;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use super::skeleton::{self, Contents, Leaf};
 use super::{GmailMailbox, NAME, message_id};
 use crate::error::ProviderError;
-use crate::imap::reading::{Shown, body_of, is_for_the_user};
-use crate::reading::{Body, DownloadError, DownloadProgress, meeting_of};
+use crate::imap::reading::{File, Shown, body_of, is_for_the_user};
+use crate::reading::{
+    Body, DownloadError, DownloadProgress, MAX_CALENDARS, MOST_CALENDARS, meeting_of,
+};
 
 /// The most that is fetched of all texts of a message: what the reader shows, in the longest way to write it.
 const MAX_TEXT: u64 = 4 * my_mail_mime::MAX_BODY_BYTES as u64;
 /// How many texts are fetched each on its own, and how many pictures between them. With more texts the whole message is.
 const MOST_ASKED: usize = 20;
+/// The server mail to Gmail comes in at, by the name [`crate::sender_check`] has for it.
+const INCOMING: &str = "imap.gmail.com";
 /// The start of a picture by which the reader knows it.
 const PICTURE_START: u64 = 512;
 
@@ -53,7 +57,7 @@ pub(super) fn body_and_meeting(mime: &Mime) -> Body {
     let method = calendar.and_then(|calendar| calendar.part.parameter("method"));
     Body {
         meeting: method.and_then(|method| meeting_of(method.as_bytes())),
-        ..body_of(mime)
+        ..body_of(mime, INCOMING)
     }
 }
 
@@ -118,8 +122,41 @@ impl GmailMailbox {
             let start = self.beginning(&id, file, PICTURE_START).await?;
             contents.insert(path.to_owned(), start);
         }
+        self.read_calendars(&id, &bare, &leaves, &mut contents)
+            .await?;
         let bytes = skeleton::write(root, &contents);
         blocking(move || read(bytes).map(|mime| Some(body_and_meeting(&mime)))).await?
+    }
+
+    /// Fetches the calendar texts that say what they are for and did not come with the message.
+    async fn read_calendars(
+        &self,
+        id: &MessageId,
+        bare: &Mime,
+        leaves: &[Leaf<'_>],
+        contents: &mut Contents,
+    ) -> Result<(), ProviderError> {
+        let content = bare.message().content();
+        let paths: Vec<String> = content
+            .meetings()
+            .filter_map(|calendar| calendar.path().map(ToString::to_string))
+            .take(MOST_CALENDARS)
+            .collect();
+        let calendars = leaves.iter().filter(|leaf| paths.contains(&leaf.path));
+        let mut room = MAX_CALENDARS;
+        for leaf in calendars {
+            let Some((path, file)) = apart(leaf).filter(|_| leaf.part.size <= room) else {
+                continue;
+            };
+            let text = self.beginning(id, file, room + 1).await?;
+            // Longer than Gmail said, so it is a file.
+            let length = text.len() as u64;
+            if length <= room {
+                room -= length;
+                contents.insert(path.to_owned(), text);
+            }
+        }
+        Ok(())
     }
 
     async fn body_of_whole(&self, id: &MessageId) -> Result<Option<Body>, ProviderError> {
@@ -201,21 +238,7 @@ impl GmailMailbox {
         Ok(files
             .into_iter()
             .filter(|file| is_for_the_user(file, None))
-            .filter_map(|file| {
-                Some(AttachmentRecord {
-                    server_id: file.path.parse().ok()?,
-                    kind: match file.role {
-                        FileRole::Message => AttachmentKind::Item,
-                        _ => AttachmentKind::File,
-                    },
-                    name: file.name.as_str().to_owned(),
-                    file_name: file.name,
-                    media_type: file.media_type,
-                    size: file.size,
-                    is_inline: file.is_inline,
-                    content_id: file.content_id,
-                })
-            })
+            .filter_map(File::record)
             .collect())
     }
 

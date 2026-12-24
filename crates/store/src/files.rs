@@ -31,7 +31,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::paths::{DATA_DIRECTORY_NAME, DATABASE_FILE_NAME};
+use crate::paths::{Beside, DATA_DIRECTORY_NAME, DATABASE_FILE_NAME};
 use crate::{StoreError, system};
 
 /// The files SQLite keeps beside the database, by their suffix.
@@ -55,14 +55,14 @@ impl DataDirectory {
         })
     }
 
-    /// The file or directory `name` in it, to be opened.
-    pub(crate) fn join(&self, name: &str) -> PathBuf {
-        self.real.join(name)
+    /// A file or directory of the store's in it, to be opened.
+    pub(crate) fn beside(&self, what: Beside) -> PathBuf {
+        what.below(&self.real)
     }
 
     /// The database, to be opened.
     pub(crate) fn database(&self) -> PathBuf {
-        self.join(DATABASE_FILE_NAME)
+        self.real.join(DATABASE_FILE_NAME)
     }
 
     /// The database, to be named.
@@ -208,6 +208,14 @@ mod tests {
             side_file(database, "-wal"),
             PathBuf::from("/data/my-mail/mail.db-wal")
         );
+        // By the names a removal goes by.
+        for suffix in SIDE_FILE_SUFFIXES {
+            let side = side_file(Path::new(DATABASE_FILE_NAME), suffix);
+            assert!(
+                Beside::ALL.iter().any(|one| side == Path::new(one.name)),
+                "{suffix}"
+            );
+        }
     }
 
     #[test]
@@ -371,8 +379,11 @@ mod tests {
             let error = StoreError::from_io(path, io::Error::from(io::ErrorKind::NotFound));
             data.name(error).path().unwrap().to_path_buf()
         };
-        assert_eq!(named(&data.join("")), link);
-        assert_eq!(named(&data.join("drafts").join("a")), link.join("drafts/a"));
+        assert_eq!(named(&data.real.clone()), link);
+        assert_eq!(
+            named(&data.beside(Beside::DraftFiles).join("a")),
+            link.join("drafts/a")
+        );
         assert_eq!(named(Path::new("/other")), Path::new("/other"));
         assert!(matches!(data.name(StoreError::Closed), StoreError::Closed));
 

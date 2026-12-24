@@ -4,9 +4,10 @@ use std::fmt;
 
 use my_mail_model::{InternetId, Mailbox, MeetingMessage, Timestamp};
 use my_mail_search::{Calendar, Places, Query};
-use my_mail_store::BodyKind;
+use my_mail_store::{AttachmentRecord, BodyKind};
 
 use crate::error::ProviderError;
+use crate::sender_check::SenderCheck;
 use crate::sync::Placed;
 use crate::{gmail, imap};
 
@@ -30,9 +31,59 @@ pub struct Body {
     /// What it has to do with a meeting, where the list of messages could not say it and the text does (Gmail); `None` says
     /// nothing against what the list said.
     pub meeting: Option<MeetingMessage>,
+    /// The invitation in it, or the answer to one, for whoever judges it here. `None` without one, and at Microsoft, where Exchange
+    /// judges.
+    pub invitation: Option<MailInvitation>,
     /// Whether the text is all there. A server can end too early, however often it is asked: then what came is here. It must not
     /// be kept, and the user has to be told.
     pub is_whole: bool,
+}
+
+/// The most that is read of all calendar texts of a message together, in bytes as they are sent. What is larger is a file.
+pub(crate) const MAX_CALENDARS: u64 = 4 * 1024 * 1024;
+/// How many calendar texts of a message are read. The rest are files.
+pub(crate) const MOST_CALENDARS: usize = 20;
+
+/// The calendar texts of a message that say what they are for (RFC 6047), as they came: a stranger's. `Debug` shows none of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MailInvitation {
+    /// The texts. Many programs send the same twice.
+    pub parts: Vec<CalendarText>,
+    /// What the message itself proves of who sent it. Whether the name shows another address is for the caller to look at.
+    pub sender: SenderCheck,
+    /// Whether nothing is missing that could be had. If not, the message must not be kept as read to the end.
+    pub is_whole: bool,
+}
+
+/// One calendar text of a message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CalendarText {
+    /// The method its `Content-Type` names.
+    pub method: String,
+    /// The text.
+    pub text: String,
+    /// The part as a file. The list of files leaves it out when it is no more than another form of the message's text.
+    pub file: AttachmentRecord,
+}
+
+impl fmt::Debug for MailInvitation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MailInvitation")
+            .field("parts", &self.parts)
+            .field("sender", &self.sender)
+            .field("is_whole", &self.is_whole)
+            .finish()
+    }
+}
+
+impl fmt::Debug for CalendarText {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CalendarText")
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a message is known, and which it answers, as its header says it: untrusted.

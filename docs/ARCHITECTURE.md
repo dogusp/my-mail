@@ -2801,6 +2801,22 @@ selected" come from §9.4.
   when it starts, and the reading pane's `Reading` alone keeps the list and shows the toast.
 - **The card** is kept with the body, so it shows offline, then without what the calendar has at that time. Only a
   meeting the calendar still calls cancelled is taken out of it.
+- **Invitations by mail** (a mail server, Gmail; `reading/meeting/by_mail.rs`): nobody judged them, so my-mail does. The provider gives the
+  calendar texts of the mail (`Body::invitation`: `text/calendar` with a `method`, of the mail itself and not of one attached or signed inside it,
+  at most 20 and 4 MiB together; what is larger is a file) and what the mail proves of its sender. **The texts are kept, not the verdict**: what a card says
+  depends on the calendar of the moment, so it is judged each time the mail is shown, by `crates/ical`. A text that could not be had is not
+  kept as "none": the mail is asked for again.
+  - What the card says besides is in `Invitation::notes` (DESIGN §3.1). When the sender did not pass the check, or speaks for somebody else's
+    meeting, the card offers nothing and does not repeat the claim: it is `Open` and not `Cancelled`. As long as nobody looked into a calendar
+    (`Held::NotAsked`, until the calendars' store is there), it says nothing about one.
+  - Several different invitations in one mail have no card: `SeveralInvitations` says how many, and all of them are among the files.
+  - **An answer is made of a press and of nothing else** (`reply.rs`), only for a card that offers one, and goes to the organiser the invitation
+    names. It is not sent yet: it needs the outbox's place for mails about meetings. Until then these cards have no buttons.
+- **Who sent an invitation.** An invitation changes the calendar by itself only when its sender is proven: by a good signature with the key of the
+  address in `From`, or by the account's own mail server, if that is on the list of servers that remove forged `Authentication-Results` (empty
+  until a live run puts one there). **The second proves a domain and not a person.** DMARC says that `example.org` sent the mail, not that Ada did:
+  somebody else at the same domain can write as her if their server lets them. So a server enters the list only if it does not let them, and the
+  reader never says that a person was proven by it. Everything else waits for a click.
 
 ### 9.9 The agenda and notifications: commands and events
 
@@ -3585,6 +3601,7 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
 | --- | --- | --- | --- | --- |
 | Folders | `my_mail_system::folders` | XDG | `%LOCALAPPDATA%\my-mail`: a database must not roam | `~/Library` |
 | Private folders and files | `my_mail_system::private` | modes 0700 and 0600 | rights for the user and the system, handed down, nothing taken from above | modes |
+| What is made in the folders | `my_mail_system::ours` | by one list of names, from which the paths are made | the same, and removing everything goes by it (`app/src/uninstall.rs`) | the same |
 | Replacing a file | `my_mail_system::replace` | one step | the same; for a second again while a virus scanner has the file open | one step |
 | A file from the internet | `private::mark_from_the_internet` | no such note | `Zone.Identifier` | `com.apple.quarantine` |
 | Links and files | `core/src/accounts/portal/` | the `OpenURI` portal | `ShellExecuteExW` | `NSWorkspace` |

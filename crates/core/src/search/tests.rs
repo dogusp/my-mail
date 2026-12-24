@@ -30,6 +30,7 @@ use crate::accounts::tests::imap_server::{self, Trick};
 use crate::accounts::tokens::Reached;
 use crate::mail::At;
 use crate::reading::ProblemReason;
+use crate::test_server::own_server;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -183,10 +184,10 @@ fn found(id: &str, folder: &str, minute: i64, subject: &str) -> Value {
 
 /// A mail server on this computer, over pipes.
 #[derive(Clone)]
-struct Spot(Reached, AnyCredentials);
+pub(crate) struct Spot(Reached, AnyCredentials);
 
 impl Spot {
-    async fn of(fake: &imap_server::Fake) -> Self {
+    pub(crate) async fn of(fake: &imap_server::Fake) -> Self {
         let mut server = imap_server::Fake::server(143);
         let pipes = fake.clone();
         server.pipes = Some(Pipes::new(move || {
@@ -208,6 +209,10 @@ impl Spot {
         };
         let passwords = imap_server::Passwords::new(&[imap_server::PASSWORD]);
         Self(reached, AnyCredentials::new(Arc::new(passwords)))
+    }
+
+    pub(crate) fn at(&self) -> At {
+        At::Server(Box::new(self.0.clone()), self.1.clone())
     }
 }
 
@@ -248,9 +253,7 @@ impl Mailbox for Tokens {
     fn at(&self) -> At {
         match &self.server {
             None => At::Microsoft,
-            Some(Spot(reached, credentials)) => {
-                At::Server(Box::new(reached.clone()), credentials.clone())
-            }
+            Some(spot) => spot.at(),
         }
     }
 }
@@ -283,7 +286,7 @@ impl Bench {
     /// The same, and nobody waits longer than so for a server.
     async fn patient(accounts: u8, patience: Duration) -> (Self, Vec<FolderId>) {
         let fake = Fake::default();
-        let server = MockServer::start().await;
+        let server = own_server().await;
         Mock::given(matchers::any())
             .respond_with(fake.clone())
             .mount(&server)

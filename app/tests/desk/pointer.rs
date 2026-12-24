@@ -199,16 +199,34 @@ impl Eyes {
         seen
     }
 
+    /// Every name that shows.
+    pub(crate) fn names(&self, desk: &Desk) -> Vec<String> {
+        let seen = desk.runtime.block_on(self.look());
+        seen.into_iter().map(|(_, name, _)| name).collect()
+    }
+
     /// Where the button or the field with this name is on the screen, once it shows and stands still;
     /// the one that opened last when there are several.
     pub(crate) fn place(&self, desk: &Desk, name: &str) -> (i32, i32) {
+        self.place_of(desk, name, |role, said| {
+            matches!(role, "push button" | "text") && said == name
+        })
+    }
+
+    /// The same for whatever has a role and a name that `is` says yes to.
+    pub(crate) fn place_of(
+        &self,
+        desk: &Desk,
+        what: &str,
+        is: impl Fn(&str, &str) -> bool,
+    ) -> (i32, i32) {
         let deadline = Instant::now() + PATIENCE;
         let mut before = None;
         loop {
             let seen = desk.runtime.block_on(self.look());
             let now = seen
                 .iter()
-                .rfind(|(role, said, _)| matches!(&**role, "push button" | "text") && said == name)
+                .rfind(|(role, said, _)| is(role, said))
                 .map(|(_, _, place)| *place);
             if let Some(place) = now
                 && now == before
@@ -216,7 +234,7 @@ impl Eyes {
                 return place;
             }
             before = now;
-            assert!(Instant::now() < deadline, "no {name:?} among {seen:#?}");
+            assert!(Instant::now() < deadline, "no {what:?} among {seen:#?}");
             std::thread::sleep(Duration::from_millis(100));
         }
     }

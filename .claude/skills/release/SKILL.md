@@ -30,7 +30,7 @@ be prepared in advance.
 - Linux: Flatpak (`packaging/flatpak/`; from GitHub, **never submitted to Flathub**: it accepts no manifest made with AI help), AppImage, `.deb`, `.rpm`.
 - Windows (`.exe`/`.msi`) and macOS (`.dmg`), with their ports. No app stores and no paid signing (the owner,
   2026-12-23): the guide says how to allow the app once. Checksums for every file.
-- The Flatpak, `.deb`, AppImage and `.rpm` can be built today; Windows' and macOS' are to be built.
+- The Flatpak, `.deb`, AppImage and `.rpm` can be built today; Windows' and macOS' are built and tried by `ports.yml` (`packaging/windows`, `packaging/macos`); `release.yml` does not have them yet.
 - `.deb`, AppImage and `.rpm`: `packaging/build-packages.sh`, then `packaging/test-packages.sh` (clean systems in
   containers) and `packaging/collect-sources.sh` (Qt's source, which has to be published beside them).
   DEVELOPMENT.md, "Packages", has the rest, with what only a virtual machine can show (AppArmor on Ubuntu).

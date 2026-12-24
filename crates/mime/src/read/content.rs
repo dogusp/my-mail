@@ -265,6 +265,12 @@ impl<'m> MeetingPart<'m> {
         self.method
     }
 
+    /// Its number in the message.
+    #[must_use]
+    pub fn path(&self) -> Option<&'m PartPath> {
+        self.part.path()
+    }
+
     /// Its text, in UTF-8 whatever it was written in.
     #[must_use]
     pub fn text(&self) -> String {

@@ -8,6 +8,7 @@ use my_mail_auth::CredentialStoreError;
 use my_mail_graph::{AccessTokens, TokenProblem};
 use my_mail_model::AccountId;
 
+use super::changing::until;
 use super::support::{Bench, Op, Person, Refresh, unavailable};
 use crate::accounts::tokens::TokenError;
 use crate::accounts::{AccountSummary, ParentWindow, SignInState};
@@ -41,10 +42,11 @@ async fn many_callers_share_one_refresh_and_the_new_token_is_saved_quietly() {
     let requests = bench.platform.token_requests().await;
     let refresh = requests.last().unwrap();
     assert_eq!(refresh["refresh_token"], "FAKE-REFRESH-TOKEN-1");
-    assert_eq!(
-        bench.vault.token(&person.key()).as_deref(),
-        Some("FAKE-REFRESH-TOKEN-2")
-    );
+    // The access token doesn't wait for the save, which goes on in the background.
+    until("the new refresh token is saved", async || {
+        bench.vault.token(&person.key()).as_deref() == Some("FAKE-REFRESH-TOKEN-2")
+    })
+    .await;
     // After the sign-in's own save: one read, one quiet save.
     assert_eq!(bench.vault.calls(), [Op::Save, Op::Load, Op::SaveQuietly]);
     // The token is kept: no further refresh.

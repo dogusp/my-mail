@@ -11,6 +11,7 @@ use super::*;
 use crate::reading::tests::{
     Fake, Tokens, add_account, add_folder, error, file, graph, put, remote,
 };
+use crate::test_server::own_server;
 use crate::{Events, KeepOffline};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -36,7 +37,7 @@ struct Bench {
 impl Bench {
     async fn new(free_space: FreeSpace) -> Self {
         let fake = Fake::default();
-        let server = MockServer::start().await;
+        let server = own_server().await;
         Mock::given(matchers::any())
             .respond_with(fake.clone())
             .mount(&server)

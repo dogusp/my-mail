@@ -427,7 +427,8 @@ impl PictureServer {
                     let request = String::from_utf8(request).unwrap();
                     let page = request.contains(" /page.html ");
                     if request.contains(" /slow.bmp ") {
-                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        // Long enough for a slow machine to see the page without it first.
+                        tokio::time::sleep(Duration::from_secs(4)).await;
                     }
                     kept.lock().unwrap().push(request);
                     let body = if page {

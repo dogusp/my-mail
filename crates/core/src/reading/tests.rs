@@ -26,7 +26,10 @@ use tokio::task::JoinHandle;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
 use super::*;
+use crate::mail::At;
+use crate::search::tests::Spot;
 use crate::test_files::{assert_no_program, is_read_only};
+use crate::test_server::own_server;
 use crate::{Events, MarkRead};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -36,6 +39,8 @@ const PNG: &[u8] = &[
 ];
 
 // ----- The mailbox -----
+
+mod by_mail;
 
 /// What the fake Graph answers, by method and the path after `/v1.0/me`. Everything else is a 404.
 #[derive(Default)]
@@ -152,6 +157,8 @@ fn inline(id: &str, content_id: &str) -> Value {
 pub(crate) struct Tokens {
     problem: Arc<Mutex<Option<TokenProblem>>>,
     refused: Arc<Mutex<u32>>,
+    /// The mail server the mail is at; Microsoft without one.
+    server: Option<Spot>,
 }
 
 impl Tokens {
@@ -184,6 +191,10 @@ impl Mailbox for Tokens {
 
     fn refused(&self, _claims: Option<String>) {
         *self.refused.lock().unwrap() += 1;
+    }
+
+    fn at(&self) -> At {
+        self.server.as_ref().map_or(At::Microsoft, Spot::at)
     }
 }
 
@@ -234,6 +245,8 @@ impl Desktop for Desk {
 struct Bench {
     fake: Fake,
     server: MockServer,
+    /// The hub's, new with every start.
+    clients: Clients<Tokens>,
     store: Store,
     mailboxes: watch::Sender<Mailboxes<Tokens>>,
     network: watch::Sender<Connectivity>,
@@ -279,7 +292,7 @@ impl Bench {
 
     async fn with(change: impl FnOnce(&mut ReadingConfig)) -> Self {
         let fake = Fake::default();
-        let server = MockServer::start().await;
+        let server = own_server().await;
         Mock::given(matchers::any())
             .respond_with(fake.clone())
             .mount(&server)
@@ -295,10 +308,12 @@ impl Bench {
         let desk = Desk::default();
         let settings = watch::Sender::new(Settings::default());
         let follow = (&mailboxes, &network, &settings);
-        let (inputs, events, hub) = start(&config, &store, &server, follow, desk.clone());
+        let clients = Clients::new(graph(&server), store.clone());
+        let (inputs, events, hub) = start(&config, &store, &clients, follow, desk.clone());
         Self {
             fake,
             server,
+            clients,
             store,
             mailboxes,
             network,
@@ -322,10 +337,11 @@ impl Bench {
     }
 
     fn restart_after_stop(&mut self) {
+        self.clients = Clients::new(graph(&self.server), self.store.clone());
         let (inputs, events, hub) = start(
             &self.config,
             &self.store,
-            &self.server,
+            &self.clients,
             (&self.mailboxes, &self.network, &self.settings),
             self.desk.clone(),
         );
@@ -501,7 +517,7 @@ type Running = (mpsc::UnboundedSender<Input>, Events, JoinHandle<()>);
 fn start(
     config: &ReadingConfig,
     store: &Store,
-    server: &MockServer,
+    clients: &Clients<Tokens>,
     (mailboxes, network, settings): (
         &watch::Sender<Mailboxes<Tokens>>,
         &watch::Sender<Connectivity>,
@@ -513,7 +529,7 @@ fn start(
     let opened = super::open(Parts {
         config: config.clone(),
         store: store.clone(),
-        clients: Clients::new(graph(server), store.clone()),
+        clients: clients.clone(),
         mailboxes: mailboxes.subscribe(),
         network: network.subscribe(),
         settings: settings.subscribe(),
@@ -2299,7 +2315,7 @@ async fn an_answer_that_was_on_the_wire_in_a_crash_is_asked_for_first() {
     let (inputs, events, hub) = start(
         &bench.config,
         &bench.store,
-        &bench.server,
+        &bench.clients,
         (&bench.mailboxes, &bench.network, &bench.settings),
         bench.desk.clone(),
     );

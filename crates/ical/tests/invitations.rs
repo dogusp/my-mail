@@ -922,17 +922,21 @@ fn a_mail_with_different_messages_has_none_to_show() {
     let numbered = request.replace("SEQUENCE:0", "SEQUENCE:1");
     assert_ne!(numbered, request);
     for text in [&other, &later, &numbered] {
-        assert_eq!(in_mail(&[part, ("REQUEST", text)]), InMail::Several);
+        assert_eq!(in_mail(&[part, ("REQUEST", text)]), InMail::Several(2));
     }
     let cancelled = request.replace("METHOD:REQUEST", "METHOD:CANCEL");
-    assert_eq!(in_mail(&[part, ("CANCEL", &cancelled)]), InMail::Several);
+    assert_eq!(in_mail(&[part, ("CANCEL", &cancelled)]), InMail::Several(2));
+    // Each is counted once, however often it is there.
+    let all = [part, ("REQUEST", other.as_str()), part, ("REQUEST", &later)];
+    assert_eq!(in_mail(&all), InMail::Several(3));
     // Two in one file.
     let (start, end) = ("BEGIN:VEVENT", "END:VEVENT\r\n");
     let from = request.find(start).unwrap();
     let to = request.find(end).unwrap() + end.len();
     let second = request[from..to].replace("UID:m1", "UID:m2");
     let both = format!("{}{second}{}", &request[..to], &request[to..]);
-    assert_eq!(in_mail(&[("REQUEST", &both)]), InMail::Several);
+    assert_eq!(in_mail(&[("REQUEST", &both)]), InMail::Several(2));
+    assert_eq!(in_mail(&[("REQUEST", &both), part]), InMail::Several(2));
 }
 
 #[test]
@@ -1175,6 +1179,16 @@ fn a_guest_sees_the_days_they_are_invited_to() {
     // Nor in a series of which nobody knows when it is.
     let text = hers.to_calendar().to_text();
     let start = "DTSTART;TZID=Europe/Berlin:20261215T130000";
+    assert!(text.contains(start));
+    let unread = text.replace(start, "DTSTART:nonsense");
+    let unread = Calendar::read(unread.as_bytes()).unwrap().series.remove(0);
+    assert!(unfolded(&unread.to_calendar()).contains("Only Jonas"));
+    let sam = unread.seen_by(&mailbox(SAM), &zone).unwrap();
+    assert!(!unfolded(&sam.to_calendar()).contains("Only Jonas"));
+
+    // Nor one whose own time nobody can read, which can't be left out by its day.
+    let start = "DTSTART;TZID=Europe/Berlin:20261222T130000";
+    let text = hers.to_calendar().to_text();
     assert!(text.contains(start));
     let unread = text.replace(start, "DTSTART:nonsense");
     let unread = Calendar::read(unread.as_bytes()).unwrap().series.remove(0);

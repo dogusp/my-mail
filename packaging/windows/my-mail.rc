@@ -1,0 +1,34 @@
+// What Windows shows of my-mail.exe: its icon, and its version in "Properties". build.sh writes version.h.
+// Numbers in place of the names in winver.h, so that rc.exe needs no folder of Windows' SDK.
+
+#include "version.h"
+
+1 ICON "my-mail.ico"
+1 24 "my-mail.manifest"
+
+1 VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "dogusp"
+      VALUE "FileDescription", "my-mail"
+      VALUE "FileVersion", VERSION_TEXT
+      VALUE "LegalCopyright", "GPL-3.0-or-later"
+      VALUE "OriginalFilename", "my-mail.exe"
+      VALUE "ProductName", "my-mail"
+      VALUE "ProductVersion", VERSION_TEXT
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

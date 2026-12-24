@@ -27,6 +27,7 @@ my-mail-import = { path = "crates/import" }
 my-mail-key-lookup = { path = "crates/key-lookup" }
 my-mail-layers = { path = "crates/layers" }
 my-mail-mime = { path = "crates/mime" }
+my-mail-meeting-mail = { path = "crates/meeting-mail" }
 my-mail-model = { path = "crates/mail-model" }
 my-mail-net = { path = "crates/mail-net" }
 my-mail-openssl-cms = { path = "crates/openssl-cms" }

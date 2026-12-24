@@ -6,16 +6,17 @@ mod common;
 #[path = "../../imap/tests/common/mod.rs"]
 mod server;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{PATIENCE, Patience, in_time};
 use my_mail_model::{
     AccountId, Capabilities, FailureReason, FolderId, FolderRole, MailAction, MessageId,
-    MessageSummary,
+    MessageSummary, ServerId,
 };
 use my_mail_provider::Client;
-use my_mail_provider::imap::{AnyCredentials, ImapMailbox};
+use my_mail_provider::imap::{AnyCredentials, ImapMailbox, MoveLog};
 use my_mail_store::{Chosen, Store};
 use my_mail_sync::{Activity, BegunMoves, Connectivity, Engine, Notice, Parts};
 use server::{EVERYTHING, Fake, PASSWORD, Passwords, Trick, mail};
@@ -70,6 +71,16 @@ impl Bench {
             config: common::on_demand(),
         }));
         self.up_to_date().await;
+    }
+
+    /// What the server's adapter calls a message.
+    fn server_id(&self, message: MessageId) -> ServerId {
+        let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
+        let sql = "SELECT server_id FROM messages WHERE id = ?1";
+        let id: String = database
+            .query_row(sql, [message.raw()], |row| row.get(0))
+            .unwrap();
+        id.parse().unwrap()
     }
 
     async fn stop(&mut self) {
@@ -574,6 +585,44 @@ async fn a_message_whose_move_was_cut_off_is_there_once() {
             }
         }
     }
+}
+
+/// The adapter begins nothing that is not written down, and takes "not to be had" for no answer: neither may look like a move that was
+/// noted, or like one that was never begun.
+#[tokio::test]
+async fn what_the_store_did_not_write_down_is_not_begun() {
+    let mut bench = Bench::new(2).await;
+    bench.start().await;
+    bench.stop().await;
+    let messages = bench.messages().await;
+    let ids: Vec<_> = messages.iter().map(|one| bench.server_id(one.id)).collect();
+    assert_eq!(ids.len(), 2);
+    let log = BegunMoves::new(bench.store.clone(), bench.account);
+    let note = |id: &ServerId| (id.clone(), "copied".to_owned());
+    let written = HashMap::from([note(&ids[0])]);
+    assert!(log.begin(vec![note(&ids[0])]).await.is_ok());
+    assert_eq!(log.begun(ids.clone()).await.unwrap(), written);
+
+    // One of them is not here any more: nothing is written of the other either.
+    let gone: ServerId = "f-1.1.99".parse().unwrap();
+    assert!(log.begin(vec![note(&ids[1]), note(&gone)]).await.is_err());
+    assert_eq!(log.begun(ids.clone()).await.unwrap(), written);
+
+    // The database refuses.
+    let database = rusqlite::Connection::open(bench.dir.path().join("mail.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF begun ON message_shadows
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    assert!(log.begin(vec![note(&ids[1])]).await.is_err());
+    database.execute_batch("DROP TRIGGER refuse").unwrap();
+    assert_eq!(log.begun(ids.clone()).await.unwrap(), written);
+    database
+        .execute_batch("ALTER TABLE message_shadows RENAME COLUMN begun TO elsewhere")
+        .unwrap();
+    assert!(log.begun(ids).await.is_err());
 }
 
 async fn cut_off(

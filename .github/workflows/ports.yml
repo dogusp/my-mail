@@ -1,4 +1,4 @@
-# Does my-mail build on Windows and macOS? A trial, not a check: it shows what has to change for the two ports, so its
+# Does my-mail build and run on Windows and macOS? A trial, not a check: it shows what has to change for the two ports, so its
 # steps report what fails and the next one goes on. A green run therefore does not mean that all went well; the
 # result is in each job's summary, and the logs are kept for 3 days.
 #
@@ -155,7 +155,8 @@ jobs:
       - *prepare
 
       # Qt's own build with the newest Qt WebEngine, each archive checked by its SHA-256 (.github/ports/qt.txt).
-      - name: Install Qt
+      - &qt
+        name: Install Qt
         id: qt
         continue-on-error: true
         timeout-minutes: 30
@@ -189,6 +190,31 @@ jobs:
           export PATH
           "$PYTHON" .github/ports/ports.py run messages -- \
             cargo test --locked -p my-mail --no-fail-fast --test network_policy --test mail_view
+
+      # The whole app on this system's real desktop: signs in with the system's browser at the tests' stand-in for
+      # Microsoft, opens a message, is closed (app/tests/tour.rs). Pictures and its log are kept with the logs.
+      - &quiet-browser
+        name: No welcome page in the browser
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        continue-on-error: true
+        run: |
+          MSYS2_ARG_CONV_EXCL='*' reg.exe add 'HKCU\Software\Policies\Microsoft\Edge' /v HideFirstRunExperience \
+            /t REG_DWORD /d 1 /f
+
+      - name: Start the app and read mail
+        if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          MY_MAIL_THROWAWAY_MACHINE: "yes"
+        run: |
+          MY_MAIL_TOUR_FOLDER=$PWD/target/ports/tour
+          if [[ $RUNNER_OS == Windows ]]; then
+            PATH="$(cygpath -u "$QT")/bin:$PATH"
+            MY_MAIL_TOUR_FOLDER=$(cygpath -m "$MY_MAIL_TOUR_FOLDER")
+          fi
+          export PATH MY_MAIL_TOUR_FOLDER
+          "$PYTHON" .github/ports/ports.py run tour -- cargo test --locked -p my-mail --test tour -- --nocapture
 
       # The build above stops at the first C++ file that fails.
       - name: Compile each C++ file by itself
@@ -235,24 +261,8 @@ jobs:
           fi
           archive=$(packaging/openssl/fetch.sh "$here")
           if [[ $RUNNER_OS == Windows ]]; then
-            # The script is for gcc and make. This is the same by hand, with its list of what is left out.
-            eval "$(sed -n '/^options=(/,/^)/p' packaging/openssl/build.sh)"
-            command -v nasm || options+=(no-asm)
-            export PATH="/c/Strawberry/perl/bin:$PATH"
-            tar -xzf "$archive" -C "$here"
-            source=$(basename "$archive" .tar.gz)
-            # ONECORE is VC-WIN64A without the window system: a helper may not call into it, and the plain target
-            # links user32 to ask whether it is a service and to show a message box (packaging/openssl/README.md).
-            cat > "$here/build.cmd" <<COMMANDS
-          cd /d "$(cygpath -w "$here/$source")" || exit /b 1
-          perl Configure VC-WIN64A-ONECORE ${options[*]} --prefix=C:\\nonexistent --openssldir=C:\\nonexistent\\ssl || exit /b 1
-          nmake /nologo build_libs || exit /b 1
-          COMMANDS
-            # Otherwise Git's bash takes `/d` for a folder.
-            MSYS2_ARG_CONV_EXCL='*' "$PYTHON" .github/ports/ports.py run openssl --msvc -- cmd.exe /d /c "$(cygpath -w "$here/build.cmd")"
-            mkdir -p "$here/built/lib"
-            cp -r "$here/$source/include" "$here/built/"
-            cp "$here/$source/"{libcrypto,libssl}.lib "$here/built/lib/"
+            "$PYTHON" .github/ports/ports.py run openssl -- "$(cygpath -m /usr/bin/bash.exe)" \
+              packaging/openssl/build-windows.sh "$archive" "$here/built"
             built=$(cygpath -m "$here/built")
           else
             "$PYTHON" .github/ports/ports.py run openssl -- packaging/openssl/build.sh "$archive" "$here/built"
@@ -290,6 +300,122 @@ jobs:
           echo "OpenSSL: ${OPENSSL_DIR:-$OPENSSL_LIB_DIR}"
           "$PYTHON" .github/ports/ports.py crates encryption --features my-mail-seal-helper/program \
             my-mail-openssl-cms my-mail-seal-helper
+
+      - *summary
+      - *logs
+
+  # What a user downloads: the installer for Windows and the disk image for both kinds of Mac, with the tests for them.
+  # They are artifacts of this run for 3 days, and are published nowhere.
+  packages:
+    name: Package (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-2025, macos-26]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 345
+    steps:
+      - *checkout
+      - *prepare
+      - *qt
+
+      - name: Build our own OpenSSL
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          here=$PWD/target/openssl
+          mkdir -p "$here"
+          if [[ $RUNNER_OS == Windows ]]; then
+            archive=$(packaging/openssl/fetch.sh "$here")
+            "$PYTHON" .github/ports/ports.py run openssl -- "$(cygpath -m /usr/bin/bash.exe)" \
+              packaging/openssl/build-windows.sh "$archive" "$here/built"
+            {
+              echo "OPENSSL_DIR=$(cygpath -m "$here/built")"
+              echo "OPENSSL_STATIC=1"
+              echo "OPENSSL_NO_VENDOR=1"
+            } >> "$GITHUB_ENV"
+          else
+            # The scripts use GNU's options of some commands.
+            brew install --quiet coreutils
+            PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+            export PATH
+            archive=$(packaging/openssl/fetch.sh "$here")
+            # The program is for both kinds of Mac.
+            for processor in arm64 x86_64; do
+              OPENSSL_TARGET=darwin64-$processor "$PYTHON" .github/ports/ports.py run "openssl-$processor" -- \
+                packaging/openssl/build.sh "$archive" "$here/$processor"
+            done
+            echo "OPENSSL=$here" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build the package
+        if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 270
+        run: |
+          if [[ $RUNNER_OS == Windows ]]; then
+            export LIBCLANG_PATH="C:/Program Files/LLVM/bin"
+            # By its whole path: a mere `bash` is the one of Windows' own Linux.
+            "$PYTHON" .github/ports/ports.py run package -- "$(cygpath -m /usr/bin/bash.exe)" \
+              packaging/windows/build.sh --test-build target/package
+          else
+            "$PYTHON" .github/ports/ports.py run package -- packaging/macos/build.sh --test-build target/package
+          fi
+
+      - name: Keep the package
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ runner.os }}
+          path: |
+            target/package/my-mail-*
+            target/package/SHA256SUMS
+            target/package/tests
+          if-no-files-found: error
+          retention-days: 3
+
+      - *summary
+      - *logs
+
+  # On machines that have neither Qt nor what built it: installed, started, read mail with, removed.
+  installed:
+    name: Installed (${{ matrix.system }})
+    needs: packages
+    if: ${{ !cancelled() }}
+    strategy: *systems
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *prepare
+      - *quiet-browser
+
+      - name: Get the package
+        id: package
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ runner.os }}
+          path: target/package
+
+      - name: Install, start, read mail, remove
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          MY_MAIL_THROWAWAY_MACHINE: "yes"
+        run: |
+          # An artifact loses the right to be started.
+          chmod +x target/package/tests/*
+          if [[ $RUNNER_OS == Windows ]]; then
+            "$PYTHON" .github/ports/ports.py run installed -- "$(cygpath -m /usr/bin/bash.exe)" \
+              packaging/windows/test.sh target/package target/ports/installed
+          else
+            "$PYTHON" .github/ports/ports.py run installed -- \
+              packaging/macos/test.sh target/package target/ports/installed
+          fi
 
       - *summary
       - *logs

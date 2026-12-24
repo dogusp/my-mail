@@ -261,6 +261,33 @@ fn a_cut_original_says_so() {
     assert!(quote.is_cut());
 }
 
+/// Found by the fuzz target: the picture behind a hidden table stayed in the answer as long as a
+/// rule without use seemed to show something, and was gone when the draft was opened again.
+#[test]
+fn a_picture_that_is_never_seen_is_in_no_quote() {
+    let hidden = "<div style='display:none'><table background='https://example.com/a.png'>\
+                  <tr><td>x</td></tr></table></div>";
+    for (rule, stays) in [
+        ("", false),
+        (".nobody{display:block}", false),
+        // This one shows it on a narrow screen.
+        (
+            "@media (max-width:600px){div{display:block!important}}",
+            true,
+        ),
+    ] {
+        let html = format!("<style>{rule}</style>{hidden}");
+        for kind in [AnswerKind::Reply, AnswerKind::Forward] {
+            let quote = Quote::new(&original(OriginalBody::Html(&html)), kind);
+            assert_eq!(quote.html().contains("a.png"), stays, "{rule}");
+            let body = Body::new(&Fragment::from_text("Hello"), None, Some(&quote));
+            let again = SavedBody::read(&body.html).quote.unwrap();
+            assert_eq!(again.html(), quote.html(), "{rule}");
+            assert_eq!(again.css(), quote.css(), "{rule}");
+        }
+    }
+}
+
 #[test]
 fn real_messages_survive_being_quoted_saved_and_opened() {
     for (name, html) in mail_corpus() {

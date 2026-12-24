@@ -58,6 +58,7 @@ mod mail;
 mod notify;
 pub mod palette;
 mod reading;
+mod removal;
 mod replies;
 mod runtime;
 mod search;
@@ -67,6 +68,8 @@ mod status;
 mod storage;
 #[cfg(test)]
 mod test_files;
+#[cfg(test)]
+mod test_server;
 pub mod times;
 mod words;
 pub mod writing;
@@ -118,10 +121,13 @@ pub use notify::{Activation, NotifyCommand, NotifyEvent};
 pub use reading::{
     ANSWER_DELAY, AllowedSender, AnswerProgress, AttachedFile, Attachments, Availability,
     BodyState, BusyTime, FileId, FileKind, FileProblem, FileState, Folded, HtmlBody, Invitation,
-    InvitationState, InvitationTime, MAX_AHEAD, MAX_LINKS, MAX_SOURCE_BYTES, MessageSource, PaneId,
-    Problem, ProblemReason, Quote, ReadMessage, ReadingCommand, ReadingConfig, ReadingEvent,
-    ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
+    InvitationNote, InvitationState, InvitationTime, MAX_AHEAD, MAX_LINKS, MAX_SOURCE_BYTES,
+    MessageSource, PaneId, Problem, ProblemReason, Quote, ReadMessage, ReadingCommand,
+    ReadingConfig, ReadingEvent, ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
 };
+#[cfg(windows)]
+pub use removal::Alone;
+pub use removal::{HELD_WHILE_IT_RUNS, made_in_the_folder};
 pub use replies::{
     LocalMinute, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm, RepliesMistake,
     RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone,
@@ -159,10 +165,12 @@ pub use my_mail_model::{
 pub use my_mail_pictures::Picture;
 pub use my_mail_sanitize::{Link, RemoteContent, Sanitized};
 pub use my_mail_search::{DateOrder, Field as SearchField, Snippet, Weekday};
+/// Its name in my-mail's folder.
+pub use my_mail_store::DATABASE_FILE_NAME;
 pub use my_mail_store::{
     CalendarAnswer, CalendarTime, ConversationRow, ConversationWindow, FavouriteCounts,
     HistoryStep, InvitationAnswer, ListRow, Losses, MAX_WINDOW, PaneRow, RowKey, StoreError,
-    Window, WindowStart, default_data_directory,
+    Window, WindowStart, default_data_directory, has_our_database, mark_our_database,
 };
 pub use my_mail_store::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, SearchOrder,

@@ -19,6 +19,47 @@ async fn compose_and_send(bench: &mut Bench, is_large: bool) -> DraftId {
     if is_large {
         bench.attach(compose, "large.bin", &large());
     }
+    sends_whatever_was_refused(bench, compose).await
+}
+
+/// Presses Send. On a slow computer a file was refused before that: it is still in the mail then, which does not go
+/// without it, and goes when the user has that file tried again.
+async fn sends_whatever_was_refused(bench: &mut Bench, compose: ComposeId) -> DraftId {
+    bench.send(WritingCommand::Send {
+        compose,
+        anyway: false,
+    });
+    let answer = bench
+        .find(|event| match event {
+            WritingEvent::Closed { compose: one, how } if *one == compose => Some(Ok(*how)),
+            WritingEvent::Blocked {
+                compose: one,
+                blocker,
+            } if *one == compose => Some(Err(blocker.clone())),
+            WritingEvent::Asked { question, .. } => panic!("{question:?}"),
+            _ => None,
+        })
+        .await;
+    let file = match answer {
+        Ok(Closed::Sending(draft)) => return draft,
+        Err(SendBlocker::File { file }) => file,
+        other => panic!("{other:?}"),
+    };
+    assert!(bench.graph.sent().is_empty(), "nothing goes without it");
+    let rows = bench.store.drafts().await.unwrap();
+    let kept = rows[0].files.iter().find(|one| one.id == file).unwrap();
+    let mut bytes = Vec::new();
+    let mut copy = bench
+        .store
+        .open_draft_file(kept.stored.as_deref().unwrap())
+        .unwrap();
+    std::io::Read::read_to_end(&mut copy, &mut bytes).unwrap();
+    let is_whole = match kept.name.as_str() {
+        "notes.txt" => bytes == b"some notes",
+        _ => bytes == large(),
+    };
+    assert!(is_whole, "the file is here as it was");
+    bench.send(WritingCommand::TryFileAgain { compose, file });
     bench.sends(compose).await
 }
 
@@ -190,6 +231,26 @@ async fn a_request_that_fails_anywhere_loses_nothing_and_sends_nothing_twice() {
             bench.stop().await;
         }
     }
+}
+
+/// The server refuses a file for good before Send is pressed: that holds the mail back, and the file is not lost.
+#[tokio::test]
+async fn a_file_that_is_refused_before_send_is_kept_and_goes_when_it_is_tried_again() {
+    let mut bench = Bench::new().await;
+    bench
+        .graph
+        .fail("/attachments", Fault::Refused(400, "ErrorInvalidRequest"));
+    let compose = bench.written(TEXT).await;
+    bench.attach(compose, "notes.txt", b"some notes");
+    let failed = FileProgress::Failed(FileFault::Refused);
+    bench
+        .state(compose, |state| {
+            state.files.iter().any(|file| file.progress == failed)
+        })
+        .await;
+    sends_whatever_was_refused(&mut bench, compose).await;
+    assert!(settle(&mut bench, 1).await);
+    bench.stop().await;
 }
 
 #[tokio::test]

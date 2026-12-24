@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 # The names of the files that hold bodies and inline pictures: the hash of what is in them.
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 # The channels between async callers and the store's own thread, and the blocking pool that reads and
 # writes the files of bodies; the store runs no tasks.
@@ -42,7 +43,6 @@ workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time"] }
 
 # The 100 000-message benchmark of the message list (`cargo bench -p my-mail-store --bench list`):

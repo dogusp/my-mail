@@ -24,6 +24,9 @@ my-mail-imap.workspace = true
 my-mail-net.workspace = true
 # The plain types: accounts, identities, addresses.
 my-mail-model.workspace = true
+# Invitations that come by mail: what they say, and the mails that answer them.
+my-mail-ical.workspace = true
+my-mail-meeting-mail.workspace = true
 # The pictures inside a message, recognised by their bytes before the interface gets them.
 my-mail-pictures.workspace = true
 # Message bodies made safe to show.

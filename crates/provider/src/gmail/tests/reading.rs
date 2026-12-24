@@ -112,11 +112,14 @@ async fn only_what_is_shown_is_fetched() {
     // The list cannot say that it is an invitation; the text does, at no further question.
     assert_eq!(body.meeting, Some(MeetingMessage::Request));
 
-    // A long text is asked for, and the plain one beside it is not.
+    let invitation = body.invitation.as_ref().unwrap();
+    assert_eq!(invitation.parts[0].text, "BEGIN:VCALENDAR\r\nEND:VCALENDAR");
+
+    // A long text is asked for and a long invitation, and the plain text beside them is not.
     gmail.texts_apart_from(1);
     let again = mailbox.body(&id).await.unwrap().unwrap();
     assert_eq!(again, body);
-    assert_eq!(count(&gmail, "/attachments/"), 1);
+    assert_eq!(count(&gmail, "/attachments/"), 2);
 
     let files = mailbox.attachments(&id).await.unwrap();
     // The invitation is shown as one and is no file.
@@ -267,5 +270,29 @@ async fn what_a_calendar_makes_of_a_mail_is_known_once_it_is_read() {
         assert_eq!(listed.message.meeting, None);
         let body = mailbox.body(&id).await.unwrap().unwrap();
         assert_eq!(body.meeting, meeting, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn only_an_invitation_of_the_mail_itself_is_read() {
+    let gmail = FakeGmail::start().await;
+    let mailbox = mailbox(&gmail);
+    let invitation = "text/calendar; method=REQUEST";
+    let big = format!("BEGIN:VCALENDAR\n{}", "X-A:b\n".repeat(1_000_000));
+    for (text, asked) in [
+        (FILES.replace(invitation, "text/calendar"), 1),
+        // Too large to be one, which is known without asking for it.
+        (FILES.replace("BEGIN:VCALENDAR\n", &big), 1),
+        (
+            FILES.replace("Content-Type: text/calendar; method=REQUEST\n\nBEGIN:VCALENDAR", "Content-Type: message/rfc822\n\nContent-Type: text/calendar; method=REQUEST\n\nBEGIN:VCALENDAR"),
+            1,
+        ),
+    ] {
+        let id = server(&gmail.deliver(&raw(&text), &["INBOX"]));
+        gmail.texts_apart_from(1);
+        let _ = gmail.take_asked();
+        let body = mailbox.body(&id).await.unwrap().unwrap();
+        assert_eq!(body.invitation, None);
+        assert_eq!(count(&gmail, "/attachments/"), asked);
     }
 }

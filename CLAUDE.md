@@ -249,3 +249,5 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   elsewhere, no Encrypt button for an account without a key, sixteen groups for keys of version 6, a passphrase gone from the
   keyring (§3.39 to §3.41), and the "not drawn" rows of §6. Two texts still to be written follow the same voice: the "Contacts"
   switch of an account (§3.35) and what encryption doesn't do in the first release (§3.41).
+- **The words shown when my-mail is removed from Windows, approved by the owner without a drawing** (2026-12-24), in
+  `docs/DESIGN.md` §3.45: mail, settings and sign-ins stay on the computer unless the user answers "Yes" to the one question.

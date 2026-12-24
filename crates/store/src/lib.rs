@@ -44,6 +44,7 @@ mod list;
 mod losses;
 mod mailbox;
 mod mailbox_sync;
+mod mark;
 mod messages;
 #[cfg(test)]
 mod migration_tests;
@@ -95,10 +96,13 @@ pub use list::{
 pub use losses::NotOnServer;
 pub use mailbox::Losses;
 pub use mailbox_sync::{MailboxApplied, MailboxChange, MailboxPage};
+pub use mark::{has_our_database, mark_our_database};
 pub use messages::{MessageChange, MessagePage, MessagesApplied};
 pub use missing::MissingMessage;
 pub use pane::{Collapsed, PaneRow};
-pub use paths::{DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, default_data_directory};
+pub use paths::{
+    BESIDE_THE_DATABASE, DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, default_data_directory,
+};
 pub use replies::KeptReplies;
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 pub use search::{

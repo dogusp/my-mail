@@ -28,7 +28,11 @@ use super::ids::MessageAt;
 use super::skeleton::{self, Contents};
 use super::{AnyCredentials, ImapMailbox, Lease, Place, map};
 use crate::error::ProviderError;
-use crate::reading::{Body, DownloadError, DownloadProgress, Names};
+use crate::reading::{
+    Body, CalendarText, DownloadError, DownloadProgress, MAX_CALENDARS, MOST_CALENDARS,
+    MailInvitation, Names,
+};
+use crate::sender_check::{SenderCheck, SenderSignature, sender_check};
 
 /// The largest message that is taken whole into memory, when its server cannot describe it.
 const MAX_WHOLE: u64 = 64 * 1024 * 1024;
@@ -85,6 +89,8 @@ struct Opened {
     at: MessageAt,
     place: Place,
     record: MessageRecord,
+    /// The server the mail came in at.
+    incoming: String,
 }
 
 impl Opened {
@@ -259,6 +265,25 @@ pub(crate) struct File {
     pub(crate) content_id: Option<String>,
     pub(crate) role: FileRole,
     pub(crate) is_inline: bool,
+}
+
+impl File {
+    /// As the store has it.
+    pub(crate) fn record(self) -> Option<AttachmentRecord> {
+        Some(AttachmentRecord {
+            server_id: self.path.parse().ok()?,
+            kind: match self.role {
+                FileRole::Message => AttachmentKind::Item,
+                _ => AttachmentKind::File,
+            },
+            name: self.name.as_str().to_owned(),
+            file_name: self.name,
+            media_type: self.media_type,
+            size: self.size,
+            is_inline: self.is_inline,
+            content_id: self.content_id,
+        })
+    }
 }
 
 /// What a reader is shown of a message.
@@ -532,6 +557,7 @@ impl ImapMailbox {
             at,
             place,
             record,
+            incoming: self.client.host().as_str().to_owned(),
         }))
     }
 
@@ -547,7 +573,11 @@ impl ImapMailbox {
         };
         let mut read = read_body(&mut opened).await;
         let asks_whole = match &read {
-            Ok(body) => !body.is_whole && opened.may_have_it_whole(&ImapError::Incomplete),
+            Ok(body) => {
+                let has_calendars = body.invitation.as_ref().is_none_or(|found| found.is_whole);
+                !(body.is_whole && has_calendars)
+                    && opened.may_have_it_whole(&ImapError::Incomplete)
+            }
             Err(error) => opened.may_have_it_whole(error),
         };
         if asks_whole {
@@ -620,23 +650,7 @@ impl ImapMailbox {
             .files
             .into_iter()
             .filter(|file| is_for_the_user(file, tree.as_ref()));
-        Ok(files
-            .filter_map(|file| {
-                Some(AttachmentRecord {
-                    server_id: file.path.parse().ok()?,
-                    kind: match file.role {
-                        FileRole::Message => AttachmentKind::Item,
-                        _ => AttachmentKind::File,
-                    },
-                    name: file.name.as_str().to_owned(),
-                    file_name: file.name,
-                    media_type: file.media_type,
-                    size: file.size,
-                    is_inline: file.is_inline,
-                    content_id: file.content_id,
-                })
-            })
-            .collect())
+        Ok(files.filter_map(File::record).collect())
     }
 
     /// Writes a file of a message, or the whole message as it came, to `to` as it arrives, and returns its length. More than
@@ -777,7 +791,8 @@ async fn rest_from_whole<W: AsyncWrite + Unpin + Send>(
 
 async fn whole_body(opened: &mut Opened) -> Result<Body, ImapError> {
     let mime = opened.whole().await?;
-    let mut body = blocking(move || body_of(&mime)).await?;
+    let incoming = opened.incoming.clone();
+    let mut body = blocking(move || body_of(&mime, &incoming)).await?;
     if let Some(names) = &mut body.names {
         names.size = opened.record.size;
     }
@@ -801,7 +816,8 @@ async fn read_body(opened: &mut Opened) -> Result<Body, ImapError> {
     let is_header_whole = header.is_some();
     let header = header.unwrap_or_else(|| opened.record.header.0.clone());
     let bare = skeleton::write(&header, &structure, &Contents::new());
-    let shown = Shown::of(&Mime::read(bare).map_err(|_| ImapError::Incomplete)?);
+    let bare = Mime::read(bare).map_err(|_| ImapError::Incomplete)?;
+    let shown = Shown::of(&bare);
     let tree = Tree::of(&structure);
     let mut texts = tree.texts(&structure, &shown);
     if texts.len() > MOST_TEXTS {
@@ -853,13 +869,16 @@ async fn read_body(opened: &mut Opened) -> Result<Body, ImapError> {
             Err(error) => return Err(error),
         }
     }
+    let has_calendars = read_calendars(opened, &bare, &tree, &mut contents).await?;
     let size = opened.record.size;
+    let incoming = opened.incoming.clone();
     blocking(move || {
         let mime = Mime::read(skeleton::write(&header, &structure, &contents));
         mime.map(|mime| {
-            let body = body_of(&mime);
+            let body = body_of(&mime, &incoming);
             let names = body.names.filter(|_| is_header_whole);
             Body {
+                invitation: known_of(body.invitation, has_calendars, is_header_whole),
                 is_whole,
                 names: names.map(|names| Names { size, ..names }),
                 ..body
@@ -868,6 +887,65 @@ async fn read_body(opened: &mut Opened) -> Result<Body, ImapError> {
     })
     .await?
     .map_err(|_| ImapError::Incomplete)
+}
+
+/// The invitation as far as it is known, when a calendar text or the end of the header is missing.
+pub(crate) fn known_of(
+    found: Option<MailInvitation>,
+    has_calendars: bool,
+    is_header_whole: bool,
+) -> Option<MailInvitation> {
+    let nothing = || MailInvitation {
+        parts: Vec::new(),
+        sender: SenderCheck::Unknown,
+        is_whole: false,
+    };
+    let mut found = found.or_else(|| (!has_calendars).then(nothing))?;
+    found.is_whole = has_calendars;
+    if found.sender == SenderCheck::Checked && !is_header_whole {
+        // What speaks against it can be in the rest.
+        found.sender = SenderCheck::Unknown;
+    }
+    Some(found)
+}
+
+/// Fetches the calendar texts that say what they are for. `false` when one could not be had: the text is shown all the same.
+async fn read_calendars(
+    opened: &mut Opened,
+    bare: &Mime,
+    tree: &Tree<'_>,
+    contents: &mut Contents,
+) -> Result<bool, ImapError> {
+    let content = bare.message().content();
+    let calendars: Vec<&Part> = content
+        .meetings()
+        .filter_map(|calendar| tree.part(&calendar.path()?.to_string()))
+        .collect();
+    let mut room = MAX_CALENDARS;
+    let mut is_whole = true;
+    for part in calendars.into_iter().take(MOST_CALENDARS) {
+        let Some(path) = part.path.as_ref().filter(|_| part.size > 0) else {
+            continue;
+        };
+        if part.size > room {
+            continue;
+        }
+        let length = Length::Part(part.size);
+        match opened.all(Content::Part(path), room, length).await {
+            Ok(bytes) => {
+                room = room.saturating_sub(bytes.len() as u64);
+                contents.insert(path.as_str().to_owned(), bytes);
+            }
+            // Longer than the server said, so it is a file.
+            Err(ImapError::ContentTooLarge { .. }) => {}
+            Err(error @ (ImapError::Incomplete | ImapError::Refused(_))) => {
+                tracing::debug!(%error, "an invitation was not given");
+                is_whole = false;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(is_whole)
 }
 
 /// The names of a message's files; `None` when the server cannot describe it.
@@ -885,9 +963,42 @@ pub(super) fn file_names(record: &MessageRecord) -> Option<Vec<String>> {
     )
 }
 
-pub(crate) fn body_of(mime: &Mime) -> Body {
+/// The invitation, or the answer to one, in a message that came in at `incoming`.
+fn invitation_of(mime: &Mime, files: &[File], incoming: &str) -> Option<MailInvitation> {
     let message = mime.message();
-    let (kind, content) = Shown::of(mime).body();
+    let mut room = MAX_CALENDARS;
+    let mut parts = Vec::new();
+    for calendar in message.content().meetings().take(MOST_CALENDARS) {
+        let path = calendar.path()?.to_string();
+        let Some(file) = files.iter().find(|file| file.path == path) else {
+            continue;
+        };
+        // One that is empty was not fetched, or says nothing.
+        if file.size == 0 || file.size > room {
+            continue;
+        }
+        room -= file.size;
+        parts.push(CalendarText {
+            method: calendar.method().to_owned(),
+            text: calendar.text(),
+            file: file.clone().record()?,
+        });
+    }
+    // Who signed it is not known here yet, so nothing is proven by it.
+    let sender = || sender_check(&message, incoming, SenderSignature::None, false);
+    (!parts.is_empty()).then(|| MailInvitation {
+        parts,
+        sender: sender(),
+        is_whole: true,
+    })
+}
+
+/// The text of a message that came in at the server `incoming`.
+pub(crate) fn body_of(mime: &Mime, incoming: &str) -> Body {
+    let message = mime.message();
+    let shown = Shown::of(mime);
+    let invitation = invitation_of(mime, &shown.files, incoming);
+    let (kind, content) = shown.body();
     Body {
         kind,
         content,
@@ -912,6 +1023,7 @@ pub(crate) fn body_of(mime: &Mime) -> Body {
         web_link: None,
         // The list said it, from the parts.
         meeting: None,
+        invitation,
         is_whole: true,
     }
 }

@@ -1,8 +1,16 @@
 //! my-mail: a mail client for Linux with a Rust core and a Qt Quick interface.
 
+// A program with windows: without this Windows opens a console beside them. What is written to standard output and
+// standard error still goes where whoever starts my-mail sends it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Err(error) = my_mail_system::libraries::only_ours_and_the_systems() {
+        eprintln!("my-mail: libraries could still be loaded from other folders: {error}");
+    }
     // Recorded before it is replaced, so that a process the application ever starts gets the
     // user's own value back (ARCHITECTURE.md §7).
     let launch = my_mail::LaunchEnvironment::capture();

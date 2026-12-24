@@ -3,13 +3,36 @@
 
 use std::path::PathBuf;
 
-use crate::StoreError;
+use my_mail_system::ours::{Kind, Ours};
+
+use crate::{StoreError, contents, draft_files, withheld};
 
 /// The name of my-mail's directory inside the user's data directory.
 pub const DATA_DIRECTORY_NAME: &str = "my-mail";
 
 /// The name of the database file inside my-mail's data directory.
 pub const DATABASE_FILE_NAME: &str = "mail.db";
+
+my_mail_system::ours! {
+    /// What the store makes beside the database.
+    pub(crate) enum Beside {
+        /// The write-ahead log.
+        Log = "mail.db-wal", Kind::File;
+        /// The memory that is shared about it.
+        Shared = "mail.db-shm", Kind::File;
+        /// The rollback journal.
+        Journal = "mail.db-journal", Kind::File;
+        /// The contents of messages and attachments.
+        Contents = "bodies", Kind::Folder(contents::is_name);
+        /// Copies of the files attached to drafts.
+        DraftFiles = "drafts", Kind::Folder(draft_files::is_name);
+        /// The orders to send that count no more.
+        Withheld = "withheld", Kind::Folder(withheld::is_name);
+    }
+}
+
+/// All that the store makes in its directory, but for the database itself ([`DATABASE_FILE_NAME`]).
+pub const BESIDE_THE_DATABASE: &[Ours] = Beside::ALL;
 
 /// my-mail's data directory, from this process's environment.
 ///

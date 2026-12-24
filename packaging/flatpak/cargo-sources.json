@@ -3109,6 +3109,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/objc2-application-services/objc2-application-services-0.3.2.crate",
+        "sha256": "69282c2b5bc58fba07cb9de2113619532eb551e98efe3d8d695509ef45fbd53b",
+        "dest": "cargo/vendor/objc2-application-services-0.3.2"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"69282c2b5bc58fba07cb9de2113619532eb551e98efe3d8d695509ef45fbd53b\", \"files\": {}}",
+        "dest": "cargo/vendor/objc2-application-services-0.3.2",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/objc2-core-foundation/objc2-core-foundation-0.3.2.crate",
         "sha256": "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536",
         "dest": "cargo/vendor/objc2-core-foundation-0.3.2"

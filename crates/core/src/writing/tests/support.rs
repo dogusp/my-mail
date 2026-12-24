@@ -30,6 +30,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 use super::super::*;
 use crate::accounts::tokens::Reached;
 use crate::mail::At;
+use crate::test_server::own_server;
 use crate::{Event, Events};
 
 pub(super) const PATIENCE: Duration = Duration::from_mins(3);
@@ -1322,7 +1323,7 @@ impl Bench {
     /// A bench without the time to undo a sending.
     pub(super) async fn new() -> Self {
         let graph = Graph::default();
-        let server = MockServer::start().await;
+        let server = own_server().await;
         *graph.address.lock().unwrap() = server.uri();
         Mock::given(matchers::any())
             .respond_with(graph.clone())

@@ -12,10 +12,13 @@ mod context;
 mod core_dumps;
 mod decorations;
 mod dispatch;
+mod made;
 mod raise;
 mod system_facts;
 #[cfg(test)]
 mod test_names;
+#[cfg(any(windows, test))]
+mod uninstall;
 mod web_engine;
 
 use std::ffi::OsString;
@@ -134,6 +137,10 @@ pub fn run(launch: &LaunchEnvironment) -> ExitCode {
     );
     if let Err(error) = core_dumps::turn_off() {
         tracing::warn!(%error, "a crash could leave a core dump");
+    }
+    #[cfg(windows)]
+    if uninstall::is_asked(std::env::args_os()) {
+        return uninstall::remove_everything();
     }
     let invocation = cli::parse(
         std::env::args_os().skip(1),

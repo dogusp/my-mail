@@ -13,8 +13,8 @@
 #   packaging/check-release-binary.sh --test-build <path to my-mail>
 #
 # The first form is for what ships, and goes by the name of the file. Exit status: 0 every one is clean; 1 one
-# contains a test hook or the wrong OpenSSL; 2 one is missing, empty or not an ELF file, or it could not be read (so a wrong path never
-# passes).
+# contains a test hook or the wrong OpenSSL; 2 one is missing, empty or no program of Linux (ELF), Windows (PE) or macOS
+# (Mach-O, for one processor or for several), or it could not be read (so a wrong path never passes).
 #
 # The second form is for a test build, and proves that the list below is right: 0 every hook of the
 # list is in it, 1 one is missing (it was renamed or removed: correct the list), 2 as above.
@@ -52,10 +52,13 @@ for binary; do
         echo "error: $binary is missing or empty" >&2
         exit 2
     fi
-    if [ "$(head -c 4 "$binary" | od -An -c | tr -d ' ')" != '177ELF' ]; then
-        echo "error: $binary is not an ELF binary" >&2
-        exit 2
-    fi
+    case $(head -c 4 "$binary" | od -An -tx1 | tr -d ' \n') in
+        7f454c46 | 4d5a* | cffaedfe | cafebabe) ;;
+        *)
+            echo "error: $binary is no program" >&2
+            exit 2
+            ;;
+    esac
 done
 
 # Whether the binary contains the text: 0 yes, 1 no. Anything else ends the script.
@@ -97,7 +100,7 @@ for binary; do
     has=0
     ! contains "OpenSSL Base Provider" || has=1
     case ${binary##*/} in
-        my-mail-seal)
+        my-mail-seal | my-mail-seal.exe)
             if [ "$has" -eq 0 ] || ! contains "$openssl"; then
                 echo "error: $binary does not contain OpenSSL $openssl (packaging/openssl/README.md)" >&2
                 clean=0

@@ -533,8 +533,18 @@ packaging/icons.py                                       # after a change to the
 
 Neither is signed with a certificate (CLAUDE.md, 2026-12-23). The bundle for macOS is signed "ad hoc", because Apple silicon starts
 nothing without a signature. Removing my-mail on Windows keeps the mail; the uninstaller asks whether it should go too
-(`/REMOVEMAIL` when silent), and then also deletes the sign-ins (`my-mail.exe --remove-all-secrets`). On macOS removing is
-putting the app in the bin, and the mail stays.
+(`/REMOVEMAIL` when silent), and then my-mail itself removes the sign-ins and its own files (`my-mail.exe --remove-everything`). Installer and
+uninstaller touch only what an installed my-mail wrote (`my-mail.files`): a folder with other files is refused, and files that others put
+beside ours stay. A damaged my-mail, even one without that list, is mended by installing over it, and then nothing unknown is deleted; without the list
+both Windows' entry for it and `my-mail.exe` have to say that it is there. On macOS
+removing is putting the app in the bin, and the mail stays.
+
+`--remove-everything` touches a folder only when the database in it has my-mail's mark. After a crash the mark can be in the database's log alone
+(`mail.db-wal`); SQLite then says from a copy of both what is so, and the folder stays as it was, whosever it is (`crates/store/src/mark.rs`). It
+goes by the names things are made with: whoever makes a file or folder in one of my-mail's folders names it with
+`my_mail_system::ours!` and takes its path from that name; a test in `app/src/uninstall.rs` fails for one that asks where a folder is and isn't
+known. It ends with 1 when sign-ins are left, with 2 when anything is left in the folder, whosever it is, with 3 for both, and with 4 when my-mail runs:
+then nothing was touched, and the uninstaller says so.
 
 **One folder, two wrappers.** `packaging/bundle` builds my-mail on a RHEL 9 compatible system, which Qt's own build for
 Linux is made for, and lays out the program with the parts of Qt it needs: the QML modules

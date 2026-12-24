@@ -36,6 +36,7 @@ pub(crate) async fn body<T: AccessTokens>(
         names: None,
         web_link: answer.web_link.map(String::from),
         meeting: None,
+        invitation: None,
         is_whole: true,
     }))
 }

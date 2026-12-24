@@ -835,6 +835,7 @@ mod tests {
             names: None,
             web_link: None,
             meeting: None,
+            invitation: None,
             is_whole,
         }
     }

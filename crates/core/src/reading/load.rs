@@ -19,6 +19,7 @@ use my_mail_store::{
 use tokio::sync::mpsc;
 
 use super::files::is_program;
+use super::meeting::by_mail::{self, ByMail, Found, Held};
 use super::meeting::{self, Meeting};
 use super::plain;
 use super::view::{
@@ -40,6 +41,8 @@ pub(super) enum Told {
     /// The body that is shown, to use again without reading it again.
     Loaded(Known),
     Meeting(Meeting, Availability),
+    /// So many different invitations, which have no card.
+    Several(usize),
     /// It is over.
     End(End),
 }
@@ -182,7 +185,7 @@ impl<M: Mailbox> Reader<M> {
         let id = job.message.message.id;
         if let Some((body, current)) = &kept {
             let problem = job.known.as_ref().and_then(|known| known.problem.clone());
-            self.show(job, body, problem).await;
+            tokio::join!(self.show(job, body, problem), self.judge(job, body));
             if *current {
                 return End::Done;
             }
@@ -191,13 +194,22 @@ impl<M: Mailbox> Reader<M> {
         }
         match self.fetch(&job.message).await {
             Ok(Fetched::Body(body, problem)) => {
-                let same = kept.is_some_and(|(old, _)| {
+                let old = kept.as_ref().map(|(old, _)| old);
+                let same = old.is_some_and(|old| {
                     (old.kind, &old.content, &old.attachments)
                         == (body.kind, &body.content, &body.attachments)
                 });
-                if !same || problem.is_some() {
-                    self.show(job, &body, problem).await;
-                }
+                let show = async {
+                    if !same || problem.is_some() {
+                        self.show(job, &body, problem).await;
+                    }
+                };
+                let judge = async {
+                    if old.is_none_or(|old| old.meeting != body.meeting) {
+                        self.judge(job, &body).await;
+                    }
+                };
+                tokio::join!(show, judge);
                 End::Done
             }
             Ok(Fetched::Gone) => {
@@ -257,9 +269,13 @@ impl<M: Mailbox> Reader<M> {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Fetched::Gone),
             Err(error) => (Vec::new(), Some(Problem::from_provider(&error))),
         };
-        let is_whole = answer.is_whole;
-        let body = Arc::new(to_show(answer, attachments));
-        // Without its attachments or the rest of its text it is not whole: it is shown, and asked for again next time.
+        let has_invitation = answer
+            .invitation
+            .as_ref()
+            .is_none_or(|found| found.is_whole);
+        let is_whole = answer.is_whole && has_invitation;
+        let body = Arc::new(put_together(answer, attachments).await?);
+        // Without its attachments, its invitation or the rest of its text it is not whole: it is shown, and asked for again next time.
         if problem.is_none() && is_whole {
             match self
                 .store
@@ -273,6 +289,28 @@ impl<M: Mailbox> Reader<M> {
             }
         }
         Ok(Fetched::Body(body, problem))
+    }
+
+    /// Tells what the invitation in a body comes to, where the mail is all that says it.
+    async fn judge(&self, job: &Job, body: &Arc<KeptBody>) {
+        if self.hub.is_none() || body.meeting.is_none() {
+            return;
+        }
+        let reading = by_mail::Reading::of(&job.message);
+        let body = Arc::clone(body);
+        let judged = tokio::task::spawn_blocking(move || {
+            let mail = ByMail::read(body.meeting.as_deref()?)?;
+            Some(mail.judge(&reading, Held::NotAsked))
+        });
+        let id = job.message.message.id;
+        match judged.await {
+            Ok(Some(Found::Card(card))) => {
+                self.tell(id, Told::Meeting(card, Availability::Unknown));
+            }
+            Ok(Some(Found::Several(count))) => self.tell(id, Told::Several(count)),
+            Ok(Some(Found::Nothing) | None) => {}
+            Err(error) => tracing::error!(%error, "an invitation could not be judged"),
+        }
     }
 
     /// Shows a body: made safe first, then with its pictures.
@@ -584,8 +622,34 @@ async fn read(bytes: Vec<u8>) -> Option<Picture> {
 const NOT_ALL: &str =
     "[The mail server sent only part of this message. Open it again to try once more.]";
 
+/// The same, with the files of several invitations and what is kept of one: that takes time in proportion to them.
+async fn put_together(
+    answer: Body,
+    attachments: Vec<AttachmentRecord>,
+) -> Result<KeptBody, Failure> {
+    if answer.invitation.is_none() {
+        return Ok(to_show(answer, attachments));
+    }
+    let work = move || {
+        let mut attachments = attachments;
+        let more = answer.invitation.as_ref().map(by_mail::files);
+        for file in more.unwrap_or_default() {
+            if !attachments
+                .iter()
+                .any(|known| known.server_id == file.server_id)
+            {
+                attachments.push(file);
+            }
+        }
+        to_show(answer, attachments)
+    };
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|_| Failure::Provider(ProviderError::Interrupted))
+}
+
 /// What a provider answered, as it is shown and kept.
 fn to_show(answer: Body, attachments: Vec<AttachmentRecord>) -> KeptBody {
+    let meeting = ByMail::of(&answer).and_then(ByMail::write);
     let content = match answer.kind {
         _ if answer.is_whole => answer.content,
         // Above it: what a text that ends in the middle leaves open would swallow anything below.
@@ -599,7 +663,7 @@ fn to_show(answer: Body, attachments: Vec<AttachmentRecord>) -> KeptBody {
         bcc: answer.bcc,
         web_link: answer.web_link,
         attachments,
-        meeting: None,
+        meeting,
     }
 }
 
@@ -618,6 +682,7 @@ mod tests {
                 names: None,
                 web_link: None,
                 meeting: None,
+                invitation: None,
                 is_whole,
             };
             to_show(answer, Vec::new()).content

@@ -13,6 +13,7 @@ use super::pages::dice_of;
 use super::*;
 use crate::error::ErrorKind;
 use crate::reading::{Body, DownloadError};
+use crate::sender_check::SenderCheck;
 
 /// A value as a server writes it.
 fn string(text: &str) -> String {
@@ -277,7 +278,7 @@ pub(crate) fn kinds() -> Vec<Vec<u8>> {
 }
 
 pub(crate) fn as_a_whole(raw: &[u8]) -> Body {
-    crate::imap::reading::body_of(&Mime::read(raw.to_vec()).unwrap())
+    crate::imap::reading::body_of(&Mime::read(raw.to_vec()).unwrap(), "127.0.0.1")
 }
 
 /// The same, with the size a server says beside it.
@@ -974,4 +975,142 @@ async fn a_message_of_one_text_is_held_against_its_header() {
     fake.inbox(|inbox| inbox.mails[0].raw.truncate(raw.len() - 3));
     let (done, _) = save_as(&mailbox, &one, None).await;
     assert!(matches!(done, Err(DownloadError::Provider(_))), "{done:?}");
+}
+
+/// A mail with an invitation as another form of its text, with this in the header and with this text.
+fn invites(header: &str, calendar: &str) -> Vec<u8> {
+    message(&format!(
+        "{header}Content-Type: multipart/alternative; boundary=\"alt\"\n\n--alt\nContent-Type: text/plain\n\n\
+         Please come\n--alt\n{calendar}\n--alt--\n"
+    ))
+}
+
+const CALENDAR: &str = "Content-Type: text/calendar; charset=iso-8859-9; method=REQUEST\n\
+    Content-Transfer-Encoding: quoted-printable\n\nSUMMARY:=DDzmir";
+
+#[tokio::test(start_paused = true)]
+async fn an_invitation_comes_with_the_text() {
+    let (fake, mailbox, inbox) = with(&[invites("", CALENDAR)]).await;
+    let one = id(&inbox, 1);
+    let read = body(&mailbox, &one).await;
+    assert_eq!(read.content, "Please come");
+    let invitation = read.invitation.unwrap();
+    assert!(invitation.is_whole);
+    // Nothing proves who sent it: the usual case.
+    assert_eq!(invitation.sender, SenderCheck::Unknown);
+    let [calendar] = invitation.parts.as_slice() else {
+        panic!("{invitation:?}");
+    };
+    assert_eq!(calendar.method, "REQUEST");
+    assert_eq!(calendar.text, "SUMMARY:\u{130}zmir");
+    // It is a file only for whoever asks for it as one.
+    assert_eq!(calendar.file.server_id.as_str(), "2");
+    assert_eq!(calendar.file.media_type, "text/calendar");
+    assert_eq!(mailbox.attachments(&one).await.unwrap(), []);
+    assert_eq!(fake.count("BODY.PEEK[2]"), 1);
+    let shown = format!("{invitation:?}");
+    assert!(!shown.contains("zmir") && !shown.contains("SUMMARY"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_no_invitation_is_not_fetched() {
+    let nested = format!("Content-Type: message/rfc822\n\nSubject: x\n{CALENDAR}");
+    let signed = format!(
+        "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"sig\"\n\n--sig\n\
+         {CALENDAR}\n--sig\nContent-Type: application/pgp-signature\n\nxx\n--sig--"
+    );
+    let raws: Vec<Vec<u8>> = [
+        CALENDAR.replace("; method=REQUEST", ""),
+        CALENDAR.replace("text/calendar", "application/ics"),
+        CALENDAR.replace("SUMMARY:=DDzmir", ""),
+        nested,
+        signed,
+    ]
+    .iter()
+    .map(|calendar| invites("", calendar))
+    .collect();
+    let (fake, mailbox, inbox) = with(&raws).await;
+    for uid in 1..=5 {
+        let read = body(&mailbox, &id(&inbox, uid)).await;
+        assert_eq!(read.invitation, None, "{uid}");
+        assert_eq!(read.content, "Please come");
+    }
+    assert_eq!(fake.count("BODY.PEEK[2"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invitation_that_is_too_large_is_a_file() {
+    let large = CALENDAR.replace("=DDzmir", &"a".repeat(4 * 1024 * 1024));
+    let two = format!("{CALENDAR}\n--alt\n{large}");
+    let (fake, mailbox, inbox) = with(&[invites("", &two)]).await;
+    let invitation = body(&mailbox, &id(&inbox, 1)).await.invitation.unwrap();
+    assert!(invitation.is_whole);
+    assert_eq!(invitation.parts.len(), 1);
+    assert_eq!(fake.count("BODY.PEEK[3]"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invitation_that_is_refused_is_looked_for_in_the_whole() {
+    let raw = invites("", CALENDAR);
+    let (fake, mailbox, inbox) = with(std::slice::from_ref(&raw)).await;
+    let one = id(&inbox, 1);
+    let no = || Trick::Say("{tag} NO not this one\r\n".to_owned());
+    fake.trick("BODY.PEEK[2]", no());
+    assert_eq!(body(&mailbox, &one).await, as_the_server_has_it(&raw));
+    // Nowhere to be had: the text is shown, and it is known that something is missing.
+    fake.trick("BODY.PEEK[2]", no());
+    fake.trick("BODY.PEEK[]", no());
+    let read = body(&mailbox, &one).await;
+    assert_eq!(
+        (read.content.as_str(), read.is_whole),
+        ("Please come", true)
+    );
+    let invitation = read.invitation.unwrap();
+    assert!(invitation.parts.is_empty() && !invitation.is_whole);
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_sent_an_invitation_is_looked_at() {
+    let forged = "Authentication-Results: 127.0.0.1; dmarc=pass header.from=example.org\n";
+    let raws = [
+        invites(forged, CALENDAR),
+        invites("From: Eve <eve@example.net>\n", CALENDAR),
+    ];
+    let (_fake, mailbox, inbox) = with(&raws).await;
+    let mut said = Vec::new();
+    for uid in 1..=2 {
+        let read = body(&mailbox, &id(&inbox, uid)).await;
+        said.push(read.invitation.unwrap().sender);
+    }
+    assert_eq!(said, [SenderCheck::Unknown, SenderCheck::Failed]);
+}
+
+#[test]
+fn a_header_without_its_end_proves_nothing() {
+    let found = |sender| {
+        Some(crate::reading::MailInvitation {
+            parts: Vec::new(),
+            sender,
+            is_whole: true,
+        })
+    };
+    let known = |sender, is_header_whole| {
+        crate::imap::reading::known_of(found(sender), true, is_header_whole)
+    };
+    for sender in [
+        SenderCheck::Checked,
+        SenderCheck::Unknown,
+        SenderCheck::Failed,
+    ] {
+        assert_eq!(known(sender, true), found(sender));
+    }
+    assert_eq!(
+        known(SenderCheck::Checked, false),
+        found(SenderCheck::Unknown)
+    );
+    assert_eq!(
+        known(SenderCheck::Failed, false),
+        found(SenderCheck::Failed)
+    );
+    assert_eq!(crate::imap::reading::known_of(None, true, false), None);
 }

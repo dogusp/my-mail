@@ -22,16 +22,20 @@ use my_mail_system::replace;
 use sha2::{Digest as _, Sha256};
 
 use crate::files::{self, DataDirectory};
+use crate::paths::Beside;
 use crate::{StoreError, system};
-
-/// The directory's name, next to the database.
-pub(crate) const DIRECTORY_NAME: &str = "bodies";
 
 /// What the name of a file still being written starts with.
 const INCOMING: &str = "incoming-";
 
 /// How old an unfinished file of another run is before it counts as left behind.
 const ABANDONED_AFTER: Duration = Duration::from_mins(10);
+
+/// Whether something in the directory can be ours: `<two digits>/<hash>`, or a file that was not finished.
+pub(crate) fn is_name(name: &str) -> bool {
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    name.starts_with(INCOMING) || (matches!(name.len(), 2 | 64) && digits(name))
+}
 
 /// A file's name: the SHA-256 of its content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,7 +102,7 @@ impl Contents {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         Self {
-            directory: data.join(DIRECTORY_NAME),
+            directory: data.beside(Beside::Contents),
             data,
             run: format!("{}-{}", std::process::id(), now.as_nanos()),
             next: AtomicU64::new(0),
@@ -400,7 +404,7 @@ mod tests {
         let place = contents.place_of(hash);
         contents.remove(hash).unwrap();
         fs::create_dir(&place).unwrap();
-        let inside = given.join(DIRECTORY_NAME);
+        let inside = Beside::Contents.below(&given);
         for error in [
             contents.read(hash).unwrap_err(),
             contents.remove(hash).unwrap_err(),

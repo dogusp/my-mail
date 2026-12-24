@@ -16,6 +16,7 @@ use crate::Events;
 use crate::ParentWindow;
 use crate::reading::ProblemReason;
 use crate::reading::tests::{Desk, Fake, Tokens, add_account, error, graph};
+use crate::test_server::own_server;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 const SETTING: &str = "/mailboxSettings/automaticRepliesSetting";
@@ -81,7 +82,7 @@ impl Bench {
 
     async fn at_pace(at_microsoft: &Value, pace: Pace) -> Self {
         let fake = Fake::default();
-        let server = MockServer::start().await;
+        let server = own_server().await;
         Mock::given(matchers::any())
             .respond_with(fake.clone())
             .mount(&server)

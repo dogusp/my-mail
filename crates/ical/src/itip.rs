@@ -18,7 +18,7 @@
 //! **Which is newer** is told by `SEQUENCE` and then `DTSTAMP`, for the series and for each changed occurrence by
 //! itself (RFC 5546 2.1.5): mails overtake one another.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -301,12 +301,26 @@ pub enum InMail {
     Nothing,
     /// One, about one event or series.
     One(Box<Message>),
-    /// More than one, which do not say the same.
-    Several,
+    /// So many, which do not say the same.
+    Several(usize),
 }
 
 /// An event's name, which occurrence of it, and its version.
 type Said = (String, Option<String>, trust::Version);
+
+/// What a series is about, and which version: two that say the same are one message.
+fn says(series: &Series) -> Vec<Said> {
+    let mut says: Vec<Said> = series
+        .events()
+        .map(|event| {
+            let which = event.component.property("RECURRENCE-ID");
+            let which = which.map(|which| which.value().to_owned());
+            (event.uid(), which, version(event))
+        })
+        .collect();
+    says.sort_unstable();
+    says
+}
 
 /// Who the user is, and who a mail is from.
 #[derive(Debug, Clone, Copy)]
@@ -379,7 +393,8 @@ impl Message {
     /// the same twice, as a version of the text and as a file: that is one.
     #[must_use]
     pub fn of_mail<'a>(parts: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> InMail {
-        let mut found: Option<(Self, Vec<Said>)> = None;
+        let mut first: Option<Self> = None;
+        let mut said: HashSet<(Method, Vec<Said>)> = HashSet::new();
         for (method, bytes) in parts {
             let Some(method) = Method::parse(method.trim()) else {
                 continue;
@@ -388,40 +403,25 @@ impl Message {
                 continue;
             };
             // What is missing at its end could be another day, or who is invited.
-            if message.calendar.is_cut() {
+            if message.calendar.is_cut() || message.method != method || method == Method::Publish {
                 continue;
             }
-            let is_event = !message.calendar.series.is_empty();
-            if message.method != method || method == Method::Publish || !is_event {
-                continue;
-            }
-            if message.calendar.series.len() > 1 {
-                return InMail::Several;
-            }
-            let says = message.says();
-            match &found {
-                None => found = Some((message, says)),
-                Some((first, said)) if first.method == method && *said == says => {}
-                Some(_) => return InMail::Several,
+            said.extend(
+                message
+                    .calendar
+                    .series
+                    .iter()
+                    .map(|series| (method, says(series))),
+            );
+            if !message.calendar.series.is_empty() {
+                first.get_or_insert(message);
             }
         }
-        found.map_or(InMail::Nothing, |(message, _)| {
-            InMail::One(Box::new(message))
-        })
-    }
-
-    /// What it is about, and which version: two that say the same are one message.
-    fn says(&self) -> Vec<Said> {
-        let events = self.calendar.series.iter().flat_map(Series::events);
-        let mut says: Vec<Said> = events
-            .map(|event| {
-                let which = event.component.property("RECURRENCE-ID");
-                let which = which.map(|which| which.value().to_owned());
-                (event.uid(), which, version(event))
-            })
-            .collect();
-        says.sort_unstable();
-        says
+        match (said.len(), first) {
+            (1, Some(message)) => InMail::One(Box::new(message)),
+            (0, _) | (_, None) => InMail::Nothing,
+            (count, Some(_)) => InMail::Several(count),
+        }
     }
 
     /// What this does to the calendar, for each event in it. `held` gives what the calendar has under a name: a [`Known`],
