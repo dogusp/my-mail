@@ -1,0 +1,177 @@
+//! What is stored of a message at Gmail between the steps, as text with a version number.
+
+use std::fmt;
+
+use my_mail_gmail::{Draft, DraftId, HistoryId, MessageId, SendAttempt, ThreadId};
+use my_mail_model::{InternetId, ServerId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+const VERSION: u32 = 1;
+
+/// Where a message stands at Gmail. The store keeps its text ([`AtGmail::to_text`]) and does not look into it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AtGmail(pub(super) State);
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum State {
+    /// A draft was asked for.
+    Asked { since: HistoryId, at: Timestamp },
+    /// This draft has another text of the mail.
+    Draft(Draft),
+    /// This draft holds the message.
+    Laid(Laid),
+    /// It was asked to be sent.
+    Handed(Laid, SendAttempt),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Laid {
+    pub(super) draft: Draft,
+    /// Which sealing lies in it.
+    pub(super) internet_id: InternetId,
+    /// The `Message-ID` as Gmail has it.
+    pub(super) header: Option<String>,
+}
+
+impl fmt::Debug for AtGmail {
+    /// Without the `Message-ID`, which holds the sender's domain.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.0 {
+            State::Asked { .. } => "asked for",
+            State::Draft(_) => "a draft",
+            State::Laid(_) => "laid down",
+            State::Handed(..) => "handed over",
+        };
+        write!(formatter, "AtGmail({state})")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Written {
+    v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    internet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    header: Option<String>,
+    /// The history's number and the moment, of a draft that was asked for or of an attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<(u64, i64)>,
+}
+
+impl AtGmail {
+    /// A draft that holds the user's text by now, and not the sealed message: its number and its message's, as they were last seen.
+    /// `None` when these are no ids of Gmail's.
+    #[must_use]
+    pub fn draft(draft: &str, message: &ServerId) -> Option<Self> {
+        Some(Self(State::Draft(Draft {
+            id: DraftId::new(draft)?,
+            message_id: MessageId::new(message.as_str())?,
+            thread_id: None,
+        })))
+    }
+
+    /// The number of its draft, once it has one.
+    #[must_use]
+    pub fn draft_id(&self) -> Option<&str> {
+        match &self.0 {
+            State::Asked { .. } => None,
+            State::Draft(draft) => Some(draft.id.as_str()),
+            State::Laid(laid) | State::Handed(laid, _) => Some(laid.draft.id.as_str()),
+        }
+    }
+
+    /// Whether it may have been sent.
+    #[must_use]
+    pub const fn was_handed_over(&self) -> bool {
+        matches!(self.0, State::Handed(..))
+    }
+
+    /// As text for the store.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut written = Written {
+            v: VERSION,
+            draft: None,
+            message: None,
+            thread: None,
+            internet_id: None,
+            header: None,
+            since: None,
+        };
+        let draft = match &self.0 {
+            State::Asked { since, at } => {
+                written.since = Some((since.get(), at.unix_millis()));
+                None
+            }
+            State::Draft(draft) => Some(draft),
+            State::Laid(laid) | State::Handed(laid, _) => {
+                written.internet_id = Some(laid.internet_id.as_str().to_owned());
+                written.header.clone_from(&laid.header);
+                Some(&laid.draft)
+            }
+        };
+        if let State::Handed(_, attempt) = &self.0 {
+            written.since = Some((attempt.since.get(), attempt.at.unix_millis()));
+        }
+        if let Some(draft) = draft {
+            written.draft = Some(draft.id.as_str().to_owned());
+            written.message = Some(draft.message_id.as_str().to_owned());
+            written.thread = draft.thread_id.as_ref().map(|id| id.as_str().to_owned());
+        }
+        // Numbers and strings alone: it cannot fail, and an empty text is read as damaged.
+        serde_json::to_string(&written).unwrap_or_default()
+    }
+
+    /// From the store. `None` when it is damaged or a newer my-mail wrote it: then nobody knows what lies at Gmail.
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<Self> {
+        let written: Written = serde_json::from_str(text).ok()?;
+        if written.v != VERSION {
+            return None;
+        }
+        let since = written
+            .since
+            .map(|(since, at)| (HistoryId::new(since), Timestamp::from_unix_millis(at)));
+        let Some(draft) = written.draft else {
+            let (since, at) = since?;
+            return (written.message.is_none() && written.internet_id.is_none())
+                .then_some(Self(State::Asked { since, at }));
+        };
+        let thread_id = match written.thread {
+            Some(id) => Some(ThreadId::new(&id)?),
+            None => None,
+        };
+        let draft = Draft {
+            id: DraftId::new(&draft)?,
+            message_id: MessageId::new(&written.message?)?,
+            thread_id,
+        };
+        let Some(internet_id) = written.internet_id else {
+            return since.is_none().then_some(Self(State::Draft(draft)));
+        };
+        let laid = Laid {
+            draft,
+            internet_id: InternetId::new(&internet_id)?,
+            header: written.header,
+        };
+        Some(Self(match since {
+            None => State::Laid(laid),
+            Some((since, at)) => {
+                let attempt = SendAttempt {
+                    draft: laid.draft.clone(),
+                    since,
+                    at,
+                    message_id_header: laid.header.clone(),
+                };
+                State::Handed(laid, attempt)
+            }
+        }))
+    }
+}

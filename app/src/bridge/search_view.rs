@@ -13,9 +13,9 @@ use my_mail_core::writing::DraftId;
 use my_mail_core::{
     AccountId, Choices, ChoicesOf, DateOrder, DateRange, Day, Event, FilterValue, FlagStatus,
     FolderRole, FoundPerson, Importance, ListScope, MAX_AHEAD, MAX_ROWS, Mailbox, MessageId,
-    ProblemReason, ReadingTarget, ResultKey, ResultRow, SearchCommand, SearchEvent, SearchField,
-    SearchFilter, SearchId, SearchMarks, SearchOrder, SearchRequest, SearchResults, SelectionFacts,
-    ServerMessage, ServerSearch, Snippet, clear_filter, filters_set, mail_from,
+    Problem, ProblemReason, ReadingTarget, ResultKey, ResultRow, SearchCommand, SearchEvent,
+    SearchField, SearchFilter, SearchId, SearchMarks, SearchOrder, SearchRequest, SearchResults,
+    SelectionFacts, ServerMessage, ServerSearch, Snippet, clear_filter, filters_set, mail_from,
     searches_for_anything, set_filter, utf16_marks,
 };
 
@@ -469,7 +469,7 @@ impl SearchView {
         if same_rows {
             let before = self.shown().map(|shown| shown.people.clone());
             let answered = self.shown().is_some_and(|shown| {
-                shown.server == ServerSearch::Searching
+                matches!(shown.server, ServerSearch::Searching { .. })
                     && matches!(results.server, ServerSearch::Done { .. })
             });
             if let Some(open) = &mut self.open {
@@ -520,7 +520,7 @@ impl SearchView {
         let another = self.shown().is_none();
         let answered = self
             .shown()
-            .is_some_and(|shown| shown.server == ServerSearch::Searching)
+            .is_some_and(|shown| matches!(shown.server, ServerSearch::Searching { .. }))
             && matches!(results.server, ServerSearch::Done { .. });
         for person in &results.people {
             self.learn(&person.mailbox);
@@ -1396,8 +1396,15 @@ impl SearchView {
             face.empty_title = about("No results");
             face.empty_note = match &results.server {
                 // What is so about the server is said in place of the advice.
-                ServerSearch::Offline | ServerSearch::Searching => face.foot_text.clone(),
-                ServerSearch::Done { failed, .. } if !failed.is_empty() => face.foot_text.clone(),
+                ServerSearch::Offline | ServerSearch::Searching { .. } => face.foot_text.clone(),
+                ServerSearch::Done {
+                    failed,
+                    left_out,
+                    cut,
+                    ..
+                } if !(failed.is_empty() && left_out.is_empty() && cut.is_empty()) => {
+                    face.foot_text.clone()
+                }
                 _ if results.waiting > 0 => face.foot_text.clone(),
                 _ => "Check the spelling, try fewer words, or look further back.".to_owned(),
             };
@@ -1447,33 +1454,100 @@ impl SearchView {
             ServerSearch::Offline => {
                 "You're offline, so only the mail on this computer was searched.".to_owned()
             }
-            ServerSearch::Searching => "Searching Microsoft…".to_owned(),
-            ServerSearch::Done { failed, .. } if !failed.is_empty() => {
-                let mut names: Vec<&str> =
-                    failed.iter().map(|(id, _)| self.data.name(*id)).collect();
-                names.retain(|name| !name.is_empty());
-                let sign_in = failed
-                    .iter()
-                    .all(|(_, problem)| problem.reason == ProblemReason::SignInAgain);
-                match (names.as_slice(), sign_in) {
-                    ([], _) => "Couldn't search on the server.".to_owned(),
-                    ([name], true) => {
-                        format!("{name} needs you to sign in again before its server is searched.")
-                    }
-                    (names, _) => {
-                        format!("Couldn't search the server of {}.", names.join(" and "))
-                    }
-                }
-            }
-            ServerSearch::Done { cut: true, .. } => {
-                "Microsoft gave only a part of what it found. Another word or a filter narrows it \
-                 down."
-                    .to_owned()
-            }
-            ServerSearch::Done { .. } => {
-                "Searched the mail on this computer and on the server.".to_owned()
-            }
+            ServerSearch::Searching { accounts } => match self.data.whose_servers(accounts) {
+                Some(company) => format!("Searching {company}…"),
+                None => match self.who(accounts) {
+                    Some(Who { names, .. }) => format!("Searching {names}…"),
+                    None => "Searching the server…".to_owned(),
+                },
+            },
+            ServerSearch::Done {
+                asked,
+                cut,
+                failed,
+                left_out,
+            } => self.answered(asked, cut, failed, left_out),
         }
+    }
+
+    /// The accounts in a sentence: "Work", "Work and Personal", "3 accounts"; `None` for none.
+    fn who(&self, accounts: &[AccountId]) -> Option<Who> {
+        let names: Vec<&str> = accounts
+            .iter()
+            .map(|id| self.data.name(*id))
+            .filter(|name| !name.is_empty())
+            .collect();
+        let names = match names.as_slice() {
+            [] => return None,
+            [one] => {
+                return Some(Who {
+                    names: (*one).to_owned(),
+                    is_one: true,
+                });
+            }
+            [one, other] => format!("{one} and {other}"),
+            more => format!("{} accounts", more.len()),
+        };
+        Some(Who {
+            names,
+            is_one: false,
+        })
+    }
+
+    /// How the servers' search went: a sentence for each thing that is so.
+    fn answered(
+        &self,
+        asked: &[AccountId],
+        cut: &[AccountId],
+        failed: &[(AccountId, Problem)],
+        left_out: &[AccountId],
+    ) -> String {
+        let (sign_in, silent): (Vec<_>, Vec<_>) = failed
+            .iter()
+            .partition(|(_, problem)| problem.reason == ProblemReason::SignInAgain);
+        let of = |some: Vec<&(AccountId, Problem)>| -> Vec<AccountId> {
+            some.into_iter().map(|(id, _)| *id).collect()
+        };
+        let one = |who: &Who, one: &'static str, several: &'static str| {
+            if who.is_one { one } else { several }
+        };
+        let mut sentences = Vec::new();
+        if let Some(who) = self.who(&of(silent)) {
+            let server = one(&who, "server", "servers");
+            sentences.push(format!("Couldn't search the {server} of {}.", who.names));
+        }
+        if let Some(who) = self.who(&of(sign_in)) {
+            let need = one(&who, "needs", "need");
+            let server = one(&who, "its server is", "their servers are");
+            sentences.push(format!(
+                "{} {need} you to sign in again before {server} searched.",
+                who.names
+            ));
+        }
+        if let Some(who) = self.who(left_out) {
+            let server = one(&who, "server", "servers");
+            let its = one(&who, "its", "their");
+            sentences.push(format!(
+                "The {server} of {} can't search for this. Only {its} mail on this computer was searched.",
+                who.names
+            ));
+        }
+        if let Some(who) = self.who(cut) {
+            let it = one(&who, "it", "they");
+            sentences.push(format!(
+                "{} gave only a part of what {it} found. Another word or a filter narrows it down.",
+                who.names
+            ));
+        }
+        if !sentences.is_empty() {
+            return sentences.join(" ");
+        }
+        if !failed.is_empty() {
+            // Of accounts that have left meanwhile.
+            return "Couldn't search on the server.".to_owned();
+        }
+        let server = if asked.len() > 1 { "servers" } else { "server" };
+        format!("Searched the mail on this computer and on the {server}.")
     }
 
     // ----- For the log -----
@@ -1492,7 +1566,7 @@ impl SearchView {
             None => "",
             Some(ServerSearch::Ready) => "ready",
             Some(ServerSearch::Offline) => "offline",
-            Some(ServerSearch::Searching) => "searching",
+            Some(ServerSearch::Searching { .. }) => "searching",
             Some(ServerSearch::Done { failed, .. }) if failed.is_empty() => "done",
             Some(ServerSearch::Done { .. }) => "failed",
             Some(ServerSearch::Unavailable) => "unavailable",
@@ -1580,6 +1654,12 @@ fn beginning(snippet: &Snippet) -> usize {
     before[at..]
         .find(char::is_whitespace)
         .map_or(at, |space| at + space + 1)
+}
+
+/// Accounts as a sentence names them.
+struct Who {
+    names: String,
+    is_one: bool,
 }
 
 /// A part of a text with its marks, and dots where it was cut.

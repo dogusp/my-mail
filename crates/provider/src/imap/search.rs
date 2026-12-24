@@ -6,24 +6,33 @@
 //!
 //! - A word is looked for as letters in a row, wherever they are: such a server knows no beginnings of words.
 //! - Days are the server's own, by its clock, so two more are asked for on each side.
-//! - Servers search one folder at a time. Every folder is asked, and of each the newest messages are taken.
+//! - Whom a message is from and to, and its subject, are looked at here again: a server finds `joanna` for `from:ann`.
+//! - What somebody does not want to see is never left to the server, which would leave out a party for `-art` and every mail for
+//!   `-plain`. It is only asked which of the messages it found have those letters, and the texts of these are read and looked at here.
+//!   What stands over a message is looked at here in each.
+//! - Servers search one folder at a time. Of every folder the newest messages are taken, then of all of them the newest, and the next
+//!   page goes on in each folder where that ended. When a server is slow, a page ends after some time, with folders left for the next.
+
+use std::collections::HashMap;
+use std::time::Duration;
 
 use jiff::ToSpan as _;
 use jiff::civil::Date;
 use my_mail_imap::{
-    Condition, Connection, FolderRef, ImapError, MailboxName, MessageRecord, Query, Term,
-    UidValidity,
+    Condition, Connection, FolderRef, ImapError, MailboxName, MessageRecord, Query, Term, Uid,
+    UidSet, UidValidity,
 };
-use my_mail_model::{Day, ServerId, Timestamp};
-use my_mail_search::{self as search, Filter, State, Text};
+use my_mail_model::{Day, Mailbox, ServerId, Timestamp};
+use my_mail_search::{self as search, Filter, Headers, State, Text};
+use tokio::time::Instant;
 
 use super::reading::file_names;
 use super::{ImapMailbox, folders, ids, map, preview, validity_of};
 use crate::error::ProviderError;
-use crate::reading::{Found, Search};
+use crate::reading::{Found, Rest, Search, SearchOn};
 use crate::sync::Placed;
 
-/// The most messages one search gives.
+/// The most messages given at once.
 const MOST_FOUND: usize = 200;
 /// The most that are taken of one folder when all are searched.
 const OF_A_FOLDER: usize = 50;
@@ -31,8 +40,10 @@ const OF_A_FOLDER: usize = 50;
 const MOST_LOOKED_AT: usize = 1_000;
 /// How many messages are read at a time.
 const AT_ONCE: u64 = 100;
-/// How many folders are searched.
-const MOST_FOLDERS: usize = 300;
+/// How long a page may take before the folders that were not looked in yet are left for the next.
+const LONG_ENOUGH: Duration = Duration::from_secs(10);
+/// How much of a text is read to see whether an unwanted word is in it: as good as all of what people write.
+const TEXT_READ: usize = 64 * 1024;
 /// The most conditions, of the hundred one search may have.
 const MOST_TERMS: usize = 90;
 /// How far a day at the server can be from one here, the hours of the clocks around the world included.
@@ -46,7 +57,26 @@ struct Asked {
     has_files: Option<bool>,
     /// Letters in the name of a file; and whether they have to be there, or must not.
     file_names: Vec<(String, bool)>,
+    /// Somebody or a subject nobody wants to see: the server is not asked, and each message is looked at here.
+    without: bool,
+    /// Letters of words nobody wants to see. A message without any of them is fine, and one with some is read.
+    unwanted: Vec<Term>,
     terms: usize,
+}
+
+/// A folder and how far it was searched.
+#[derive(Clone, PartialEq, Eq)]
+struct Place {
+    token: ServerId,
+    name: MailboxName,
+    /// It goes on below this message; `None` from the newest on.
+    below: Option<(UidValidity, Uid)>,
+}
+
+/// The folders a search has not finished.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SearchRest {
+    places: Vec<Place>,
 }
 
 /// Text as it can be asked for; `None` when nothing in it can be found.
@@ -113,16 +143,10 @@ fn me<'a>(search: &Search<'a>, text: &Text) -> Vec<&'a str> {
 }
 
 /// A person, each way the query can mean one.
-fn person(search: &Search<'_>, text: &Text, term: fn(String) -> Term, excluded: bool) -> Vec<Term> {
+fn person(search: &Search<'_>, text: &Text, term: fn(String) -> Term) -> Vec<Term> {
     let me = me(search, text);
     if me.is_empty() {
-        let said = said(text);
-        // Whom nobody wants to see is asked for exactly, or others would be missing.
-        let said = if excluded {
-            said
-        } else {
-            said.and_then(longest)
-        };
+        let said = said(text).and_then(longest);
         return said.map(term).into_iter().collect();
     }
     me.into_iter()
@@ -139,12 +163,17 @@ impl Asked {
             let excluded = item.is_excluded();
             match item.term() {
                 search::Term::Unfinished(_) => {}
+                search::Term::Word(text) | search::Term::Phrase(text) if excluded => {
+                    asked
+                        .unwanted
+                        .extend(said(text).and_then(longest).map(Term::Anywhere));
+                }
                 search::Term::Word(text) | search::Term::Phrase(text) => {
-                    asked.text(text, Term::Anywhere, excluded);
+                    asked.text(text, Term::Anywhere);
                 }
                 // A message is from one, so several mean any of them.
                 search::Term::Filter(Filter::From(text)) if !excluded => {
-                    from.extend(person(search, text, Term::From, false));
+                    from.extend(person(search, text, Term::From));
                 }
                 search::Term::Filter(Filter::On(when)) => {
                     if let Some(days) = when.days(search.calendar).filter(|_| !excluded) {
@@ -157,67 +186,62 @@ impl Asked {
                 search::Term::Filter(filter) => asked.filter(search, filter, excluded),
             }
         }
-        asked.add(from, false);
+        asked.add(from);
         if let Some((first, end)) = on {
             asked.add(
                 day(first, -DAYS_APART)
                     .map(Term::Since)
                     .into_iter()
                     .collect(),
-                false,
             );
-            asked.add(
-                day(end, DAYS_APART).map(Term::Before).into_iter().collect(),
-                false,
-            );
+            asked.add(day(end, DAYS_APART).map(Term::Before).into_iter().collect());
         }
         asked
     }
 
-    /// Adds a condition: any of these, or none of them.
-    fn add(&mut self, mut terms: Vec<Term>, excluded: bool) {
+    /// Adds a condition: any of these.
+    fn add(&mut self, mut terms: Vec<Term>) {
         if terms.is_empty() || self.terms + terms.len() > MOST_TERMS {
             return;
         }
         self.terms += terms.len();
-        if excluded {
-            self.conditions
-                .extend(terms.into_iter().map(Condition::Not));
-        } else if terms.len() == 1 {
+        if terms.len() == 1 {
             self.conditions.extend(terms.pop().map(Condition::Is));
         } else {
             self.conditions.push(Condition::AnyOf(terms));
         }
     }
 
-    /// Adds a text that is there, or that is not. What is not wanted is asked for exactly, or more would be missing.
-    fn text(&mut self, text: &Text, term: fn(String) -> Term, excluded: bool) {
+    /// Adds a text that is there.
+    fn text(&mut self, text: &Text, term: fn(String) -> Term) {
         let Some(said) = said(text) else {
             return;
         };
-        let pieces = if excluded { vec![said] } else { pieces(said) };
-        for piece in pieces {
-            self.add(vec![term(piece)], excluded);
+        for piece in pieces(said) {
+            self.add(vec![term(piece)]);
         }
     }
 
     fn filter(&mut self, search: &Search<'_>, filter: &Filter, excluded: bool) {
         match filter {
-            Filter::From(text) => self.add(person(search, text, Term::From, excluded), excluded),
-            Filter::To(text) => self.add(person(search, text, Term::To, excluded), excluded),
-            Filter::Cc(text) => self.add(person(search, text, Term::Cc, excluded), excluded),
-            Filter::Subject(text) => {
-                self.text(text, Term::Subject, excluded);
+            Filter::From(text) | Filter::To(text) | Filter::Cc(text) | Filter::Subject(text)
+                if excluded =>
+            {
+                self.without |= said(text).is_some();
             }
+            Filter::From(text) => self.add(person(search, text, Term::From)),
+            Filter::To(text) => self.add(person(search, text, Term::To)),
+            Filter::Cc(text) => self.add(person(search, text, Term::Cc)),
+            Filter::Subject(text) => self.text(text, Term::Subject),
             Filter::Attachment(text) => {
                 if let Some(name) = said(text) {
                     self.file_names.push((name.to_lowercase(), !excluded));
                 }
             }
             Filter::HasAttachment => self.has_files = Some(!excluded),
-            Filter::Is(State::Read) => self.add(vec![Term::Seen(!excluded)], false),
-            Filter::Is(State::Unread) => self.add(vec![Term::Seen(excluded)], false),
-            Filter::Is(State::Flagged) => self.add(vec![Term::Flagged(!excluded)], false),
+            Filter::Is(State::Read) => self.add(vec![Term::Seen(!excluded)]),
+            Filter::Is(State::Unread) => self.add(vec![Term::Seen(excluded)]),
+            Filter::Is(State::Flagged) => self.add(vec![Term::Flagged(!excluded)]),
             // What is not before a day is after it, and the days around it are asked for either way.
             Filter::Before(when) | Filter::After(when) => {
                 let Some(days) = when.days(search.calendar) else {
@@ -228,11 +252,11 @@ impl Asked {
                 } else {
                     day(days.start, DAYS_APART).map(Term::Before)
                 };
-                self.add(term.into_iter().collect(), false);
+                self.add(term.into_iter().collect());
             }
             Filter::Larger(bytes) => {
                 if let Some(bytes) = u32::try_from(*bytes).ok().filter(|_| !excluded) {
-                    self.add(vec![Term::Larger(bytes)], false);
+                    self.add(vec![Term::Larger(bytes)]);
                 }
             }
             // Which folders and accounts are searched is the caller's choice, and the rest he sees himself.
@@ -249,11 +273,18 @@ impl Asked {
     }
 
     fn is_nothing(&self) -> bool {
-        self.conditions.is_empty() && !self.looks_at_files()
+        self.conditions.is_empty()
+            && !self.looks_at_files()
+            && !self.without
+            && self.unwanted.is_empty()
     }
 
-    /// Whether the files of a message are as they were asked for.
-    fn admits(&self, record: &MessageRecord, placed: &Placed) -> bool {
+    /// Whether the people, the subject and the files of a message are as they were asked for.
+    fn admits(&self, search: &Search<'_>, record: &MessageRecord, placed: &Placed) -> bool {
+        let from = senders(placed);
+        if !search::names(search.query, &headers(placed, &from), search.places) {
+            return false;
+        }
         if self
             .has_files
             .is_some_and(|has| has != placed.message.has_attachments)
@@ -274,18 +305,152 @@ impl Asked {
     }
 }
 
+/// Who a message is from, and who sent it for them.
+fn senders(placed: &Placed) -> Vec<Mailbox> {
+    let message = &placed.message;
+    let sender = message.sender.iter();
+    message.from.iter().chain(sender).cloned().collect()
+}
+
+fn headers<'a>(placed: &'a Placed, from: &'a [Mailbox]) -> Headers<'a> {
+    Headers {
+        subject: placed.message.subject.as_str(),
+        from,
+        to: &placed.message.to,
+        cc: &placed.message.cc,
+    }
+}
+
+/// Which of these messages, at most a few hundred, may have something nobody wants to see in their text; `None`: any may.
+async fn doubtful(
+    connection: &mut Connection,
+    at: FolderRef<'_>,
+    asked: &Asked,
+    uids: UidSet,
+) -> Result<Option<UidSet>, ImapError> {
+    // One more says which messages.
+    if asked.unwanted.len() >= MOST_TERMS {
+        return Ok(None);
+    }
+    let query = Query {
+        conditions: vec![
+            Condition::Is(Term::Uids(uids)),
+            Condition::AnyOf(asked.unwanted.clone()),
+        ],
+        newest: None,
+    };
+    connection.search(at, &query).await.map(Some)
+}
+
+/// Takes out of `found` what has a word nobody wants to see. What stands over a message is looked at in each, as a server can miss a
+/// word in a subject that is encoded; its text only where the server found the letters. Of a text that is not given, or is longer
+/// than anybody writes, the message stays: it is rather one too many than one that is missing without a word.
+async fn without_unwanted(
+    connection: &mut Connection,
+    at: FolderRef<'_>,
+    search: &Search<'_>,
+    asked: &Asked,
+    found: Vec<(MessageRecord, Placed)>,
+) -> Result<Vec<(MessageRecord, Placed)>, ImapError> {
+    if asked.unwanted.is_empty() || found.is_empty() {
+        return Ok(found);
+    }
+    let uids = found.iter().map(|(record, _)| record.uid).collect();
+    let doubtful = doubtful(connection, at, asked, uids).await?;
+    let read: Vec<&MessageRecord> = found
+        .iter()
+        .map(|(record, _)| record)
+        .filter(|record| {
+            doubtful
+                .as_ref()
+                .is_none_or(|doubtful| doubtful.contains(record.uid))
+        })
+        .collect();
+    let texts = if read.is_empty() {
+        HashMap::new()
+    } else {
+        preview::texts(connection, at, &read, TEXT_READ).await?
+    };
+    wanted(search.query.clone(), found, texts).await
+}
+
+/// Those of `found` in which nothing is unwanted. Looking through many long texts takes a while: it is not done where everything
+/// else waits for it.
+async fn wanted(
+    query: search::Query,
+    found: Vec<(MessageRecord, Placed)>,
+    texts: HashMap<Uid, String>,
+) -> Result<Vec<(MessageRecord, Placed)>, ImapError> {
+    let is_wanted = move |(record, placed): &(MessageRecord, Placed)| {
+        let from = senders(placed);
+        let files = file_names(record).unwrap_or_default();
+        let text = texts.get(&record.uid).map_or("", String::as_str);
+        !search::has_unwanted(&query, &headers(placed, &from), &files, text)
+    };
+    tokio::task::spawn_blocking(move || found.into_iter().filter(is_wanted).collect())
+        .await
+        .map_err(|_| ImapError::Interrupted)
+}
+
 /// What one folder gave.
 struct InFolder {
-    token: ServerId,
-    name: MailboxName,
+    place: Place,
     validity: UidValidity,
+    /// The newest first.
     found: Vec<(MessageRecord, Placed)>,
+    /// How many of them are given.
+    taken: usize,
+    /// The oldest message that was looked at, when there are older ones.
+    more_below: Option<Uid>,
     is_cut: bool,
 }
 
+impl InFolder {
+    /// The newest message that is not given.
+    fn next(&self) -> Option<Timestamp> {
+        let (_, placed) = self.found.get(self.taken)?;
+        Some(placed.message.received_at)
+    }
+
+    /// The place where it goes on, and the date of what comes there when that can be told; `None` at its end.
+    fn rest(&self) -> Option<(Place, Option<Timestamp>)> {
+        let last = self.taken.checked_sub(1).and_then(|at| self.found.get(at));
+        let (below, reached) = if self.taken < self.found.len() {
+            let below = last.map(|(record, _)| (self.validity, record.uid));
+            (below.or(self.place.below), self.next())
+        } else {
+            let below = Some((self.validity, self.more_below?));
+            (below, last.map(|(_, placed)| placed.message.received_at))
+        };
+        let place = Place {
+            below,
+            ..self.place.clone()
+        };
+        Some((place, reached))
+    }
+}
+
+/// Whether the failure is this folder's alone.
+const fn is_the_folders(error: &ImapError) -> bool {
+    matches!(
+        error,
+        ImapError::NotFound(_)
+            | ImapError::AccessDenied(_)
+            | ImapError::Refused(_)
+            | ImapError::Unavailable(_)
+            | ImapError::Incomplete
+            | ImapError::NoUids
+    )
+}
+
 impl ImapMailbox {
-    /// Searches the mailbox, or one of its folders. What the server cannot be asked is not left out of what is found: the caller
-    /// looks at each message.
+    /// Whether a mail server knows anything of the query.
+    pub(crate) fn can_search(search: Search<'_>) -> bool {
+        !Asked::of(&search).is_nothing()
+    }
+
+    /// Searches the mailbox, or one of its folders, from the beginning or where it ended. What the server cannot be asked is not left
+    /// out of what is found: the caller looks at each message.
     ///
     /// # Errors
     ///
@@ -295,78 +460,106 @@ impl ImapMailbox {
         &self,
         search: Search<'_>,
         folder: Option<&ServerId>,
+        after: Option<&SearchOn>,
     ) -> Result<Found, ProviderError> {
         let asked = Asked::of(&search);
         if asked.is_nothing() {
             return Ok(Found::default());
         }
-        let mut found: Vec<InFolder> = Vec::new();
-        let mut is_cut = false;
         let mut connection;
-        if let Some(token) = folder {
-            let place = self.place(token)?;
-            connection = self.connection_for(&place.name).await?;
-            found.push(in_folder(&mut connection, token, &place.name, &asked, MOST_FOUND).await?);
+        let mut is_cut = false;
+        let mut places = match after {
+            Some(SearchOn(Rest::Imap(rest))) => {
+                connection = self.connection().await?;
+                rest.places.clone()
+            }
+            _ if let Some(token) = folder => {
+                let name = self.place(token)?.name;
+                connection = self.connection_for(&name).await?;
+                vec![Place {
+                    token: token.clone(),
+                    name,
+                    below: None,
+                }]
+            }
+            _ => {
+                connection = self.connection().await?;
+                let (places, all) = self.searchable(&mut connection).await?;
+                is_cut = !all;
+                places
+            }
+        };
+        let most = if folder.is_some() || places.len() == 1 {
+            MOST_FOUND
         } else {
-            connection = self.connection().await?;
-            let mut all = connection.folders().await?;
-            all.retain(|folder| folder.selectable && !folders::is_view(folder));
-            all.sort_by_key(|folder| !(folder.name.is_inbox() || folder.role.is_some()));
-            is_cut = all.len() > MOST_FOLDERS;
-            let mut refused = None;
-            for folder in all.iter().take(MOST_FOLDERS) {
-                let Some(token) = ids::path_of(folder).and_then(|path| self.paths.token(&path))
-                else {
-                    continue;
-                };
-                match in_folder(&mut connection, &token, &folder.name, &asked, OF_A_FOLDER).await {
-                    Ok(more) => found.push(more),
-                    Err(
-                        error @ (ImapError::NotFound(_)
-                        | ImapError::AccessDenied(_)
-                        | ImapError::Refused(_)
-                        | ImapError::Unavailable(_)
-                        | ImapError::Incomplete
-                        | ImapError::NoUids),
-                    ) => {
-                        tracing::debug!(%error, "a folder could not be searched");
-                        refused = Some(error);
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+            OF_A_FOLDER
+        };
+        let mut found: Vec<InFolder> = Vec::new();
+        let mut refused = None;
+        let started = Instant::now();
+        let mut looked_in = 0;
+        for place in &places {
+            if looked_in > 0 && started.elapsed() >= LONG_ENOUGH {
+                break;
             }
-            if let Some(error) = refused {
-                if found.is_empty() {
-                    return Err(error.into());
+            looked_in += 1;
+            match in_folder(&mut connection, place, &search, &asked, most).await {
+                Ok(more) => found.push(more),
+                Err(error) if folder.is_none() && is_the_folders(&error) => {
+                    tracing::debug!(%error, "a folder could not be searched");
+                    refused = Some(error);
                 }
-                is_cut = true;
+                Err(error) => return Err(error.into()),
             }
         }
-        is_cut |= found.iter().any(|folder| folder.is_cut);
-        is_cut |= keep_newest(&mut found);
-        let mut messages = Vec::new();
-        for folder in found.iter_mut().filter(|folder| !folder.found.is_empty()) {
-            let at = FolderRef {
-                name: &folder.name,
-                validity: folder.validity,
-            };
-            let records: Vec<MessageRecord> = folder
-                .found
-                .iter()
-                .map(|(record, _)| record.clone())
-                .collect();
-            let words = preview::of(&mut connection, at, &records).await?;
-            messages.extend(folder.found.iter().map(|(record, _)| {
-                map::placed(
-                    &folder.token,
-                    folder.validity,
-                    record,
-                    words.get(&record.uid),
-                )
-            }));
+        // Those that were not looked in are the first of the next page.
+        let mut rest = places.split_off(looked_in);
+        is_cut |= refused.is_some() || found.iter().any(|folder| folder.is_cut);
+        if let Some(error) = refused
+            && found.is_empty()
+            && rest.is_empty()
+            && after.is_none()
+        {
+            return Err(error.into());
         }
-        messages.sort_by_key(|placed| std::cmp::Reverse(when(placed)));
-        Ok(Found { messages, is_cut })
+        take_newest(&mut found);
+        // The date where the rest begins in each folder: one that nobody can tell may be of any.
+        let mut dates: Vec<Option<Timestamp>> = rest.iter().map(|_| None).collect();
+        for (place, date) in found.iter().filter_map(InFolder::rest) {
+            rest.push(place);
+            dates.push(date);
+        }
+        let dates: Option<Vec<Timestamp>> = dates.into_iter().collect();
+        let messages = given(&mut connection, &found).await?;
+        Ok(Found {
+            messages,
+            is_cut,
+            next: (!rest.is_empty()).then_some(SearchOn(Rest::Imap(SearchRest { places: rest }))),
+            reached: dates.and_then(|dates| dates.into_iter().max()),
+        })
+    }
+
+    /// Every folder that has mail of its own, those people use most first; and whether they are all. One that was made a moment ago
+    /// has no token before the next round of the folder list.
+    async fn searchable(
+        &self,
+        connection: &mut Connection,
+    ) -> Result<(Vec<Place>, bool), ProviderError> {
+        let mut all = connection.folders().await?;
+        all.retain(|folder| folder.selectable && !folders::is_view(folder));
+        all.sort_by_key(|folder| !(folder.name.is_inbox() || folder.role.is_some()));
+        let count = all.len();
+        let places = all.into_iter().filter_map(|folder| {
+            let path = ids::path_of(&folder)?;
+            Some(Place {
+                token: self.paths.token(&path)?,
+                name: folder.name,
+                below: None,
+            })
+        });
+        let places: Vec<Place> = places.collect();
+        let is_all = places.len() == count;
+        Ok((places, is_all))
     }
 }
 
@@ -375,38 +568,75 @@ fn when(placed: &Placed) -> Timestamp {
     message.sent_at.unwrap_or(message.received_at)
 }
 
-/// Leaves only as many as a search gives. Whether there were more.
-fn keep_newest(found: &mut [InFolder]) -> bool {
-    let mut times: Vec<Timestamp> = found
-        .iter()
-        .flat_map(|folder| folder.found.iter().map(|(_, placed)| when(placed)))
-        .collect();
-    if times.len() <= MOST_FOUND {
-        return false;
+/// Takes as many as are given at once, the newest of all folders. In a folder the order is the one they came in, so that each can go on
+/// where it ended.
+fn take_newest(found: &mut [InFolder]) {
+    for _ in 0..MOST_FOUND {
+        let newest = found
+            .iter_mut()
+            .filter(|folder| folder.next().is_some())
+            .max_by_key(|folder| folder.next());
+        let Some(folder) = newest else { return };
+        folder.taken += 1;
     }
-    times.sort_unstable_by_key(|time| std::cmp::Reverse(*time));
-    let oldest = times[MOST_FOUND - 1];
-    let mut room = MOST_FOUND;
-    for folder in found {
-        folder.found.retain(|(_, placed)| {
-            let stays = when(placed) >= oldest && room > 0;
-            room -= usize::from(stays);
-            stays
-        });
-    }
-    true
 }
 
-/// The newest messages of a folder that are as asked for, at most `most`.
+/// The messages that are given, with their first words, those sent last first.
+async fn given(
+    connection: &mut Connection,
+    found: &[InFolder],
+) -> Result<Vec<Placed>, ProviderError> {
+    let mut messages = Vec::new();
+    for folder in found.iter().filter(|folder| folder.taken > 0) {
+        let at = FolderRef {
+            name: &folder.place.name,
+            validity: folder.validity,
+        };
+        let records: Vec<MessageRecord> = folder
+            .found
+            .iter()
+            .take(folder.taken)
+            .map(|(record, _)| record.clone())
+            .collect();
+        let words = preview::of(connection, at, &records).await?;
+        messages.extend(records.iter().map(|record| {
+            let words = words.get(&record.uid);
+            map::placed(&folder.place.token, folder.validity, record, words)
+        }));
+    }
+    messages.sort_by_key(|placed| std::cmp::Reverse(when(placed)));
+    Ok(messages)
+}
+
+/// The newest messages of a folder that are as asked for, at most `most`, from where the page before ended.
 async fn in_folder(
     connection: &mut Connection,
-    token: &ServerId,
-    name: &MailboxName,
+    place: &Place,
+    search: &Search<'_>,
     asked: &Asked,
     most: usize,
 ) -> Result<InFolder, ImapError> {
-    let validity = validity_of(connection, name).await?;
-    let at = FolderRef { name, validity };
+    let validity = validity_of(connection, &place.name).await?;
+    let mut result = InFolder {
+        place: place.clone(),
+        validity,
+        found: Vec::new(),
+        taken: 0,
+        more_below: None,
+        is_cut: false,
+    };
+    let mut conditions = asked.conditions.clone();
+    if let Some((before, below)) = place.below {
+        if before != validity {
+            // The messages have other numbers now: where it ended cannot be told.
+            result.is_cut = true;
+            return Ok(result);
+        }
+        let (Some(first), Some(last)) = (Uid::new(1), Uid::new(below.get() - 1)) else {
+            return Ok(result);
+        };
+        conditions.push(Condition::Is(Term::Uids(UidSet::range(first, last))));
+    }
     let looked_at = if asked.looks_at_files() {
         MOST_LOOKED_AT
     } else {
@@ -414,36 +644,31 @@ async fn in_folder(
     };
     // One more says whether there are more.
     let newest = u32::try_from(looked_at + 1).ok();
-    let query = Query {
-        conditions: asked.conditions.clone(),
-        newest,
+    let at = FolderRef {
+        name: &place.name,
+        validity,
     };
+    let query = Query { conditions, newest };
     let uids = connection.search(at, &query).await?;
     let mut rest = uids.split_newest(looked_at as u64).0;
-    let mut result = InFolder {
-        token: token.clone(),
-        name: name.clone(),
-        validity,
-        found: Vec::new(),
-        is_cut: rest.len() < uids.len(),
-    };
-    while !rest.is_empty() {
-        if result.found.len() >= most {
-            result.is_cut = true;
-            break;
-        }
+    let mut oldest = None;
+    while !rest.is_empty() && result.found.len() < most {
         let (mut now, older) = rest.split_newest(AT_ONCE);
         rest = older;
+        oldest = now.first();
         // What does not fit into memory at once is left for another time, as long as it goes on.
         while !now.is_empty() {
             let batch = connection.messages(at, &now).await?;
             result.is_cut |= !batch.unreadable.is_empty();
+            let mut found = Vec::new();
             for record in batch.found {
-                let placed = map::placed(token, validity, &record, None);
-                if !record.flags.deleted && asked.admits(&record, &placed) {
-                    result.found.push((record, placed));
+                let placed = map::placed(&place.token, validity, &record, None);
+                if !record.flags.deleted && asked.admits(search, &record, &placed) {
+                    found.push((record, placed));
                 }
             }
+            let found = without_unwanted(connection, at, search, asked, found).await?;
+            result.found.extend(found);
             if batch.left.len() >= now.len() {
                 result.is_cut = true;
                 break;
@@ -451,13 +676,10 @@ async fn in_folder(
             now = batch.left;
         }
     }
-    if result.found.len() > most {
-        result
-            .found
-            .sort_by_key(|(record, _)| std::cmp::Reverse(record.uid));
-        result.found.truncate(most);
-        result.is_cut = true;
-    }
+    result
+        .found
+        .sort_by_key(|(record, _)| std::cmp::Reverse(record.uid));
+    result.more_below = oldest.filter(|oldest| uids.first().is_some_and(|first| first < *oldest));
     Ok(result)
 }
 
@@ -483,20 +705,41 @@ mod tests {
         text.to_owned()
     }
 
+    /// Long texts are looked through on another thread: while that one is held up, everything else goes on.
+    #[test]
+    fn nothing_waits_while_texts_are_looked_through() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (go_on, wait) = std::sync::mpsc::channel::<()>();
+            let held_up = tokio::task::spawn_blocking(move || wait.recv());
+            let query = search::Query::parse("-art");
+            let mut looking = std::pin::pin!(wanted(query, Vec::new(), HashMap::new()));
+            let first = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(looking.as_mut().poll(context).is_pending())
+            });
+            assert!(first.await);
+            go_on.send(()).unwrap();
+            assert_eq!(looking.await.unwrap(), []);
+            held_up.await.unwrap().unwrap();
+        });
+    }
+
     fn march(day: u8) -> Day {
         Day::new(2026, 3, day).unwrap()
     }
 
     #[test]
     fn a_query_is_said_in_the_servers_words() {
-        use Condition::{AnyOf, Is, Not};
+        use Condition::{AnyOf, Is};
         for (query, conditions) in [
             (
                 "budget \"next  year\" -draft",
                 vec![
                     Is(Term::Anywhere(text("budget"))),
                     Is(Term::Anywhere(text("next year"))),
-                    Not(Term::Anywhere(text("draft"))),
                 ],
             ),
             (
@@ -519,15 +762,14 @@ mod tests {
                 ],
             ),
             (
-                "-\"plan b\" -from:\"J Smith\" x \"\u{4e2d} \u{6587}\"",
+                "-from:\"J Smith\" x \"\u{4e2d} \u{6587}\"",
                 vec![
-                    Not(Term::Anywhere(text("plan b"))),
-                    Not(Term::From(text("J Smith"))),
                     Is(Term::Anywhere(text("x"))),
                     Is(Term::Anywhere(text("\u{4e2d} \u{6587}"))),
                 ],
             ),
-            ("-from:ann", vec![Not(Term::From(text("ann")))]),
+            // Looked at here.
+            ("-from:ann -to:bob -cc:cem -subject:q4", vec![]),
             (
                 "is:unread is:flagged -is:read",
                 vec![
@@ -536,6 +778,8 @@ mod tests {
                     Is(Term::Seen(false)),
                 ],
             ),
+            ("-is:flagged", vec![Is(Term::Flagged(false))]),
+            ("-is:unread", vec![Is(Term::Seen(true))]),
             ("after:2026-03-05", vec![Is(Term::Since(march(3)))]),
             ("-after:2026-03-05", vec![Is(Term::Before(march(7)))]),
             ("before:2026-03-05", vec![Is(Term::Before(march(7)))]),
@@ -560,6 +804,22 @@ mod tests {
     }
 
     #[test]
+    fn what_nobody_wants_to_see_is_no_condition() {
+        let both = asked("budget -art -\"plan b\" -!");
+        assert_eq!(
+            both.conditions,
+            [Condition::Is(Term::Anywhere(text("budget")))]
+        );
+        // A server that knows no words of one letter finds nothing for the whole of it.
+        assert_eq!(
+            both.unwanted,
+            [Term::Anywhere(text("art")), Term::Anywhere(text("plan"))]
+        );
+        assert!(!asked("-art").is_nothing());
+        assert!(asked("-!").is_nothing());
+    }
+
+    #[test]
     fn files_are_looked_at_here() {
         let both = asked("has:attachment attachment:Report -attachment:draft");
         assert_eq!(both.has_files, Some(true));
@@ -569,6 +829,9 @@ mod tests {
         );
         assert!(both.conditions.is_empty() && !both.is_nothing());
         assert!(asked("category:Red").is_nothing());
+        // Whom nobody wants to see is a question too, and the answer is found here.
+        assert!(!asked("-from:ann").is_nothing());
+        assert!(asked("-from:!").is_nothing());
     }
 
     #[test]

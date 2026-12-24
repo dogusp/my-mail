@@ -125,6 +125,34 @@ async fn a_stranger_s_twin_is_never_taken_for_our_copy() {
     }
 }
 
+/// One the server has and cannot describe may be a second copy, or the only one.
+#[tokio::test(start_paused = true)]
+async fn one_that_cannot_be_described_leaves_a_doubt() {
+    let fake = Fake::new(EVERYTHING);
+    let (mailbox, holder, _) = ready(&fake).await;
+    let folder = holder.token("Archive");
+    // It gives the name of the last one, and when it is to describe it, says something about no message, however often it is asked.
+    for (count, described, seen) in [
+        (2, "* 2 FETCH (UID 2", SentLook::Somewhere),
+        (1, "* 1 FETCH (UID 3", SentLook::Unsure),
+    ] {
+        put(&fake, &vec![ours(); count]);
+        for _ in 0..6 {
+            fake.trick("RFC822.SIZE", Trick::Swap(described, "* 9 FETCH (X 9"));
+        }
+        assert_eq!(look(&mailbox, &folder, None).await.unwrap(), seen);
+        fake.state().tricks.clear();
+    }
+    // One of which not even the name can be had, though the search finds it.
+    put(&fake, &vec![ours(); 2]);
+    fake.trick(
+        "HEADER.FIELDS (MESSAGE-ID)",
+        Trick::Swap("* 2 FETCH (UID 5", "* 9 FETCH (X 9"),
+    );
+    let error = look(&mailbox, &folder, None).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ServiceUnavailable);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_search_that_is_behind_and_a_folder_numbered_anew_hide_nothing() {
     let fake = Fake::new(BARE);

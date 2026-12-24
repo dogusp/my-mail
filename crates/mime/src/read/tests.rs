@@ -853,3 +853,91 @@ fn a_message_in_a_wrapping_is_found() {
     );
     assert!(mime.message().wrapped().is_none());
 }
+
+/// The method and the text of every meeting in a message.
+fn meetings(text: &str) -> Vec<(String, String)> {
+    let mime = read(text);
+    let content = mime.message().content();
+    content
+        .meetings()
+        .map(|part| (part.method().to_owned(), part.text()))
+        .collect()
+}
+
+#[test]
+fn a_calendar_with_a_method_is_a_meeting() {
+    let one = |head: &str| meetings(&format!("Content-Type: {head}\n\nBEGIN:VCALENDAR\n"));
+    for head in [
+        "text/calendar; method=REQUEST",
+        "TEXT/Calendar; charset=UTF-8; component=vevent; METHOD=\"REQUEST\"",
+        "text/calendar; method=REQUEST; name=photo.png",
+        // Called an attachment, as in RFC 6047 4.3.
+        "text/calendar; method=REQUEST\nContent-Disposition: attachment; filename=event.ics",
+    ] {
+        let found = one(head);
+        assert_eq!(found.len(), 1, "{head}");
+        assert_eq!(found[0].0, "REQUEST");
+        assert_eq!(found[0].1.trim(), "BEGIN:VCALENDAR");
+    }
+    for head in [
+        "text/calendar",
+        "text/calendar; method=\"\"",
+        "text/calendar; name=\"invite.ics\"",
+        "application/ics; method=REQUEST; name=invite.ics",
+        "text/plain; method=REQUEST; name=invite.ics",
+    ] {
+        assert_eq!(one(head), [], "{head}");
+    }
+}
+
+#[test]
+fn every_meeting_of_the_message_itself_is_found() {
+    let part = |method: &str| format!("Content-Type: text/calendar; method={method}\n\n{method}\n");
+    let attached = format!(
+        "Content-Type: message/rfc822\n\nSubject: x\n{}",
+        part("INSIDE")
+    );
+    let text = format!(
+        "Content-Type: multipart/mixed; boundary=a\n\n--a\n{}--a\n{attached}--a\n{}--a--\n",
+        part("REQUEST"),
+        part("CANCEL")
+    );
+    let methods: Vec<_> = meetings(&text).into_iter().map(|found| found.0).collect();
+    assert_eq!(methods, ["REQUEST", "CANCEL"]);
+}
+
+#[test]
+fn a_meeting_is_read_in_its_encoding() {
+    let found = meetings(
+        "Content-Type: text/calendar; method=REPLY; charset=iso-8859-1\nContent-Transfer-Encoding: quoted-printable\n\nSUMMARY:B=FCro\n",
+    );
+    assert_eq!(found[0].1.trim(), "SUMMARY:Büro");
+    let found = meetings(
+        "Content-Type: text/calendar; method=REPLY\nContent-Transfer-Encoding: base64\n\nU1VNTUFSWTpCw7xybw==\n",
+    );
+    assert_eq!(found[0].1, "SUMMARY:Büro");
+    let mime = read("Content-Type: text/calendar; method=REPLY\n\nSUMMARY:secret\n");
+    let content = mime.message().content();
+    let shown = format!("{:?}", content.meetings().collect::<Vec<_>>());
+    assert!(!shown.contains("secret") && !shown.contains("SUMMARY"));
+}
+
+#[test]
+fn a_meeting_that_is_signed_is_not_one_of_the_message_around_it() {
+    let text = "Content-Type: multipart/signed; boundary=a; protocol=\"application/pgp-signature\"; micalg=pgp-sha256\n\n--a\nContent-Type: text/calendar; method=REQUEST\n\nx\n--a\nContent-Type: application/pgp-signature\n\ns\n--a--\n";
+    assert!(read(text).message().protection().is_some());
+    assert_eq!(meetings(text), []);
+}
+
+#[test]
+fn what_servers_found_out_is_read_in_order() {
+    let mime = read(
+        "Authentication-Results: mx.example.com;\n dmarc=pass header.from=example.org\nauthentication-results: broken; dmarc\nReceived: x\nAuthentication-Results: other.example; spf=fail\n\ntext\n",
+    );
+    let servers: Vec<_> = mime
+        .message()
+        .authentication_results()
+        .map(|said| said.server().to_owned())
+        .collect();
+    assert_eq!(servers, ["mx.example.com", "other.example"]);
+}

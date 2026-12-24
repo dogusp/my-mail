@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use common::{PATIENCE, in_time};
+use common::PATIENCE;
 use my_mail_imap::{
     Connection, Feature, Flag, FolderRef, ImapClient, MailboxName, MessageRecord, NewMessage, Uid,
     UidSet, UidValidity,
@@ -238,17 +238,14 @@ impl Bench {
     }
 
     async fn up_to_date(&mut self) {
-        in_time(async {
-            loop {
-                let notice = tokio::time::timeout(PATIENCE, self.notices.recv()).await;
-                if let Notice::Status(status) = notice.expect("a notice in time").unwrap().1
-                    && status.activity == Activity::UpToDate
-                {
-                    return;
-                }
+        loop {
+            let notice = tokio::time::timeout(PATIENCE, self.notices.recv()).await;
+            if let Notice::Status(status) = notice.expect("a notice in time").unwrap().1
+                && status.activity == Activity::UpToDate
+            {
+                return;
             }
-        })
-        .await;
+        }
     }
 
     async fn folder(&self, name: &str) -> Folder {
@@ -734,7 +731,7 @@ async fn search(
     };
     let Found {
         messages, is_cut, ..
-    } = mailbox.search(search, folder).await.unwrap();
+    } = mailbox.search(search, folder, None).await.unwrap();
     assert!(!is_cut);
     let mut found: Vec<_> = messages
         .into_iter()
@@ -815,7 +812,7 @@ async fn a_draft_and_a_sent_mail_are_there_once() {
             .save_draft(&drafts.server_id, old.as_ref(), message)
             .await
             .unwrap();
-        let Kept::There(server_id) = kept.new else {
+        let Kept::There(copy) = kept.new else {
             panic!("{kept:?}");
         };
         let was = if version == 1 {
@@ -824,11 +821,8 @@ async fn a_draft_and_a_sent_mail_are_there_once() {
             OldDraft::Removed
         };
         assert_eq!(kept.old, was);
-        old = Some(OwnCopy {
-            server_id,
-            internet_id: id(version),
-            size: raw.len() as u64,
-        });
+        assert_eq!(copy.internet_id, id(version));
+        old = Some(copy);
     }
     assert_eq!(bench.other.count("Drafts").await, 1);
     // The user opens the folder, and the draft is under the id that saving it gave.
@@ -875,13 +869,8 @@ async fn a_draft_and_a_sent_mail_are_there_once() {
     assert_eq!(ids[0], ids[1]);
     let copies = bench.other.all("Sent").await;
     assert_eq!((copies.len(), copies[0].flags.seen), (1, true));
-    let Kept::There(server_id) = kept.new else {
+    let Kept::There(draft) = kept.new else {
         panic!("{:?}", kept.new);
-    };
-    let draft = OwnCopy {
-        server_id,
-        internet_id: id(4),
-        size: raw.len() as u64,
     };
     assert_eq!(own.remove_draft(&draft).await.unwrap(), OldDraft::Removed);
     assert_eq!(bench.other.count("Drafts").await, 1);

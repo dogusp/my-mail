@@ -3,6 +3,7 @@
 mod acting;
 mod folders;
 mod pages;
+mod putting;
 mod reading;
 mod searching;
 

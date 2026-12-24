@@ -16,9 +16,8 @@
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -93,6 +92,26 @@ fn is_installed(program: &str) -> bool {
     })
 }
 
+/// Everything `command` starts is in one group, which is ended as a whole. Where there are no groups there is no `KWin`
+/// either, and the test is skipped before.
+fn in_a_group(command: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+fn end_group(desk: &mut Child) {
+    // SAFETY: a plain system call; the group was made for this child, which is not waited for yet.
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::killpg(i32::try_from(desk.id()).unwrap(), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    desk.kill().unwrap();
+}
+
 fn parent() {
     if !is_installed("kwin_wayland") || !is_installed("dbus-run-session") {
         eprintln!("skipped: kwin_wayland and dbus-run-session are not both installed");
@@ -121,9 +140,8 @@ fn parent() {
         .env_remove("WAYLAND_DISPLAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        // Everything it starts is in one group, which is ended as a whole.
-        .process_group(0);
+        .stderr(Stdio::piped());
+    in_a_group(&mut command);
     for name in [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -160,11 +178,7 @@ fn parent() {
             }
         }
     };
-    // SAFETY: a plain system call; the group was made for the child above, which is not waited for yet.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::killpg(i32::try_from(desk.id()).unwrap(), libc::SIGKILL);
-    }
+    end_group(&mut desk);
     desk.wait().unwrap();
     reader.join().unwrap();
     let _ = std::fs::remove_dir_all(&folder);

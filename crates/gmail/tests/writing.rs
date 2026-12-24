@@ -451,3 +451,34 @@ async fn old_mail_is_put_in_with_its_date_and_labels() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_file_is_put_in_a_piece_at_a_time() {
+    let (gmail, client) = mailbox().await;
+    let mut long = letter("Long");
+    // Two pieces of 8 MiB and a rest, with a line's number in each line.
+    while long.len() < 17 * 1024 * 1024 {
+        let line = format!("{:>70}\r\n", long.len());
+        long.extend_from_slice(line.as_bytes());
+    }
+    let size = long.len() as u64;
+    // One piece does not arrive and is read again; the answer to another gets lost.
+    gmail.fail("PUT upload/gmail/v1/sessions", 1, Fault::LostRequest);
+    gmail.fail("PUT upload/gmail/v1/sessions", 1, Fault::LostAnswer);
+    let mut file = std::io::Cursor::new(long.clone());
+    let message = client
+        .insert_file(&mut file, size, &Insertion::default(), &quiet)
+        .await
+        .unwrap();
+    assert!(gmail.message(&message.id).unwrap().raw == long);
+
+    // A file that is shorter than was said gives no message.
+    let before = gmail.messages().len();
+    let mut file = std::io::Cursor::new(long);
+    let error = client
+        .insert_file(&mut file, size + 1, &Insertion::default(), &quiet)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GmailError::Source(_)), "{error}");
+    assert_eq!(gmail.messages().len(), before);
+}

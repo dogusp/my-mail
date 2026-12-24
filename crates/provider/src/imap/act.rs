@@ -20,8 +20,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use my_mail_imap::{
-    Acted, Connection, Feature, Flag, FolderRef, ImapError, Keyword, MailboxName, MessageRecord,
-    Moved, NewPlace, Uid, UidSet, UidValidity,
+    Acted, Connection, Feature, Flag, Flags, FolderRef, ImapError, Keyword, MailboxName,
+    MessageRecord, Moved, NewPlace, ServerReply, Uid, UidSet, UidValidity,
 };
 use my_mail_model::{
     CategoryName, FailureReason, FlagStatus, InternetId, ServerId, Timestamp, Whereabouts,
@@ -30,6 +30,7 @@ use my_mail_store::{Answer, DeletionResult, DeletionWork, MessageWork, SeenIn, S
 
 use super::ids::{Mark, MessageAt, message_id};
 use super::keep::newest_in;
+use super::moving::{Moving, pass_on};
 use super::{ImapMailbox, Place, folders, ids, map, preview, validity_of};
 use crate::changes::{Deleted, MessagesSent, Told};
 use crate::error::{ErrorKind, ProviderError};
@@ -101,16 +102,6 @@ enum Hit {
     Failed,
 }
 
-/// A move that was begun.
-#[derive(Debug, Clone)]
-pub(super) struct Moving {
-    target: ServerId,
-    /// What arrives there from here on can be the message.
-    since: Option<Mark>,
-    /// The copy is there, and the original has to go.
-    copied: Option<ServerId>,
-}
-
 /// What a failure means for the change it stopped.
 #[derive(Debug)]
 pub(super) enum Verdict {
@@ -146,6 +137,36 @@ pub(super) fn verdict(error: ImapError) -> Verdict {
     }
 }
 
+/// How many different messages the server fails at, and does nothing for any, before the rest are left for later.
+const ENOUGH: usize = 20;
+
+/// At what the server failed by a fault of its own, each asked for alone.
+#[derive(Default)]
+struct Faults {
+    messages: Vec<ServerId>,
+    error: Option<ImapError>,
+    /// It spoke of a bug in itself, which says nothing about the message (RFC 5530), also at a command for several.
+    bug: Option<ImapError>,
+    /// It did something for a message.
+    has_worked: bool,
+}
+
+impl Faults {
+    fn are_enough(&self) -> bool {
+        !self.has_worked && self.messages.len() >= ENOUGH
+    }
+}
+
+/// Keeps the first failure of the server's own, at a change it did not say it is too busy for.
+fn note_fault(fault: &mut Option<ImapError>, error: Option<&ImapError>) {
+    if let Some(ImapError::Unavailable(reply)) = error
+        && !reply.means_later()
+        && fault.is_none()
+    {
+        *fault = Some(ImapError::Unavailable(reply.clone()));
+    }
+}
+
 /// A change: of which message, and which of its changes.
 type Of = (Uid, usize);
 
@@ -161,8 +182,12 @@ struct Progress {
     /// By the message and which of its changes.
     results: HashMap<Of, Sent>,
     folder_gone: bool,
+    /// The server failed at a change, and did not say that it is busy.
+    fault: Option<ImapError>,
     /// The connection or the account is in trouble: no other is begun.
     stopped: Option<ImapError>,
+    /// What was to be begun could not be written down, and was not begun.
+    unwritten: Option<ProviderError>,
 }
 
 impl Progress {
@@ -178,6 +203,7 @@ impl Progress {
 
     /// What to say of a change that was not done, or of which nobody knows.
     fn failed(&mut self, error: Option<ImapError>) -> Sent {
+        note_fault(&mut self.fault, error.as_ref());
         match error.map(verdict) {
             // As far as the server goes in one command.
             None | Some(Verdict::Look) => Sent::Unknown,
@@ -269,7 +295,8 @@ impl ImapMailbox {
         }
         let mut results: HashMap<usize, Vec<Sent>> = HashMap::new();
         let mut sent = MessagesSent::default();
-        for (at, indexes) in by_folder.into_values() {
+        let mut faults = Faults::default();
+        for (at, indexes) in self.apart(by_folder, |&index| work[index].server_id.clone()) {
             let mut messages = Vec::with_capacity(indexes.len());
             for &index in &indexes {
                 if let Some(at) = MessageAt::read(&work[index].server_id) {
@@ -285,16 +312,29 @@ impl ImapMailbox {
                     break;
                 }
             };
+            let mut failed = Vec::new();
             for (&index, (uid, one)) in indexes.iter().zip(&messages) {
-                let of_one = (0..one.sends.len()).map(|change| {
-                    let result = progress.results.get(&(*uid, change));
-                    result.cloned().unwrap_or(Sent::Unknown)
-                });
-                results.insert(index, of_one.collect());
+                let of_one: Vec<Sent> = (0..one.sends.len())
+                    .map(|change| {
+                        let result = progress.results.get(&(*uid, change));
+                        result.cloned().unwrap_or(Sent::Unknown)
+                    })
+                    .collect();
+                faults.has_worked |= of_one
+                    .iter()
+                    .any(|result| matches!(result, Sent::Done | Sent::Moved(_)));
+                if of_one.contains(&Sent::Failing) {
+                    failed.push(one.server_id.clone());
+                }
+                results.insert(index, of_one);
             }
+            self.sort_out(&mut faults, progress.fault, failed, indexes.len());
             sent.folder_gone |= progress.folder_gone;
-            if let Some(error) = progress.stopped {
-                sent.stopped = Some(error.into());
+            if let Some(error) = progress.stopped.map(Into::into).or(progress.unwritten) {
+                sent.stopped = Some(error);
+                break;
+            }
+            if faults.are_enough() {
                 break;
             }
         }
@@ -306,7 +346,87 @@ impl ImapMailbox {
                 (one, results.remove(&index).unwrap_or(unsent))
             })
             .collect();
+        if let Some(error) = self.outage(faults) {
+            for (_, results) in &mut sent.report {
+                for result in results.iter_mut().filter(|one| **one == Sent::Failing) {
+                    *result = Sent::Unknown;
+                }
+            }
+            sent.stopped.get_or_insert_with(|| error.into());
+        }
         Ok(sent)
+    }
+
+    /// The groups, but each of the messages that have to go alone in one of its own, after the others.
+    fn apart<T>(
+        &self,
+        groups: ByFolder<T>,
+        id: impl Fn(&T) -> ServerId,
+    ) -> Vec<(MessageAt, Vec<T>)> {
+        let known = self.known();
+        let mut together = Vec::new();
+        let mut alone = Vec::new();
+        for (at, all) in groups.into_values() {
+            let (ones, rest): (Vec<T>, Vec<T>) = all
+                .into_iter()
+                .partition(|one| known.alone.contains(&id(one)));
+            alone.extend(ones.into_iter().map(|one| (at.clone(), vec![one])));
+            if !rest.is_empty() {
+                together.push((at, rest));
+            }
+        }
+        together.extend(alone);
+        together
+    }
+
+    /// Notes what the server failed at. A command for several says nothing about any one of them.
+    fn sort_out(
+        &self,
+        faults: &mut Faults,
+        fault: Option<ImapError>,
+        failed: Vec<ServerId>,
+        of: usize,
+    ) {
+        let Some(error) = fault else {
+            return;
+        };
+        if let ImapError::Unavailable(reply) = &error
+            && reply.code() == Some("SERVERBUG")
+        {
+            faults.bug = Some(ImapError::Unavailable(reply.clone()));
+        }
+        if of == 1 {
+            faults.messages.extend(failed);
+            faults.error.get_or_insert(error);
+            return;
+        }
+        let mut known = self.known();
+        if known.alone.len() + failed.len() > MOST_MOVING {
+            known.alone.clear();
+        }
+        known.alone.extend(failed);
+    }
+
+    /// What is wrong with the server, when its failures are its own trouble and not that of the messages: it did nothing for any message,
+    /// and failed at different ones one after another, this time and the time before, or spoke of a bug in itself. A limit or damaged data
+    /// can be about one message for good, so that one alone is the reason itself.
+    fn outage(&self, faults: Faults) -> Option<ImapError> {
+        let mut known = self.known();
+        if faults.has_worked {
+            known.failed_at = None;
+            return None;
+        }
+        let Some(first) = faults.messages.first() else {
+            return faults.bug;
+        };
+        let last = known.failed_at.replace(first.clone());
+        // One and the same under another number is not another one.
+        let is_other = |one: &ServerId| {
+            let both = MessageAt::read(first).zip(MessageAt::read(one));
+            both.is_some_and(|(first, one)| first.is(&one) == Some(false))
+        };
+        let is_outage = faults.messages.iter().any(is_other) || last.as_ref().is_some_and(is_other);
+        faults.bug.or(faults.error.filter(|_| is_outage))
     }
 
     /// The changes of messages in one folder: everything but the moves first.
@@ -368,7 +488,7 @@ impl ImapMailbox {
             progress.acted(&of, acted);
         }
         for (target, of) in moves {
-            if progress.stopped.is_some() {
+            if progress.stopped.is_some() || progress.unwritten.is_some() {
                 return Ok(progress);
             }
             self.move_to(&mut connection, at, folder, target, &of, &mut progress)
@@ -402,11 +522,15 @@ impl ImapMailbox {
             to: &to.name,
             of,
         };
-        let uids = match self
+        let (uids, flags) = match self
             .look_first(connection, &going, uids.clone(), progress)
             .await
         {
-            Ok(rest) if rest.is_empty() || progress.stopped.is_some() => {
+            Ok((rest, _))
+                if rest.is_empty()
+                    || progress.stopped.is_some()
+                    || progress.unwritten.is_some() =>
+            {
                 return progress.note(of, &rest, &Sent::Unknown);
             }
             Ok(rest) => rest,
@@ -418,7 +542,16 @@ impl ImapMailbox {
                 return not_moved(connection, &going, &uids, error, progress).await;
             }
         };
-        self.remember(&going, &uids, since);
+        self.remember(&going, &uids, since, &flags);
+        if !connection.can(Feature::Move)
+            && let Err(error) = self.write_down(&going, &uids).await
+        {
+            for uid in uids.iter() {
+                self.known().moving.remove(&going.id(uid));
+            }
+            progress.unwritten = Some(error);
+            return progress.note(of, &uids, &Sent::Unknown);
+        }
         match connection.move_messages(folder, &uids, &to.name).await {
             Ok(moved) => {
                 self.moved(connection, &going, moved, since, &names, progress)
@@ -429,16 +562,21 @@ impl ImapMailbox {
     }
 
     /// Before messages are copied: an earlier try may have copied them, of which nothing is remembered after a new start. A copy
-    /// that is there is not made again; its original goes. Gives those that are still to be copied.
+    /// that is there is not made again; its original goes. Gives those that are still to be copied, and how they are marked.
     async fn look_first(
         &self,
         connection: &mut Connection,
         going: &Going<'_>,
         uids: UidSet,
         progress: &mut Progress,
-    ) -> Result<UidSet, ImapError> {
+    ) -> Result<(UidSet, HashMap<Uid, Flags>), ImapError> {
         if connection.can(Feature::Move) {
-            return Ok(uids);
+            return Ok((uids, HashMap::new()));
+        }
+        let ids: Vec<ServerId> = uids.iter().map(|uid| going.id(uid)).collect();
+        if let Err(error) = self.take_up(ids).await {
+            progress.unwritten = Some(error);
+            return Ok((uids, HashMap::new()));
         }
         let (records, _) = read(connection, going.folder, &uids).await?;
         let mut halves = HashMap::new();
@@ -447,7 +585,10 @@ impl ImapMailbox {
             let id = going.id(record.uid);
             // Somebody asked what became of it: then it is certain that an earlier try may have left a copy.
             let was_asked = self.known().asked.contains(&id);
-            let hit = match copy_of(connection, going.target, going.to, record, None).await {
+            let begun = self.known().moving.get(&id).cloned();
+            let begun = begun.filter(|begun| begun.target == *going.target);
+            let since = begun.as_ref().and_then(|begun| begun.since);
+            let hit = match copy_of(connection, going.target, going.to, record, since).await {
                 Ok(hits) => hits.settle(),
                 Err(error) if was_asked => return Err(error),
                 // The move itself says what is wrong with the folder.
@@ -455,7 +596,12 @@ impl ImapMailbox {
             };
             match hit {
                 Hit::Found(copy) => {
-                    halves.insert(record.uid, copy);
+                    let then = begun.as_ref().and_then(|begun| begun.flags.as_ref());
+                    if pass_on(connection, going.to, &copy, &record.flags, then).await? {
+                        halves.insert(record.uid, copy);
+                    } else {
+                        doubts = doubts.union(&UidSet::from(record.uid));
+                    }
                 }
                 // Both stay, and it counts as a try, so that it ends.
                 Hit::Doubt | Hit::Failed if was_asked => {
@@ -469,33 +615,67 @@ impl ImapMailbox {
         progress.note(going.of, &doubts, &Sent::Failing);
         let found: UidSet = halves.keys().copied().collect();
         if !halves.is_empty() {
-            self.remember(going, &found, None);
-            for (uid, copy) in &halves {
-                let id = going.id(*uid);
+            {
                 let mut known = self.known();
-                known.asked.remove(&id);
-                if let Some(moving) = known.moving.get_mut(&id) {
+                for (uid, copy) in &halves {
+                    let id = going.id(*uid);
+                    known.asked.remove(&id);
+                    let moving = known.moving.entry(id);
+                    let new = || Moving::new(going.target.clone(), None, None);
+                    let moving = moving.or_insert_with(new);
+                    if moving.target != *going.target {
+                        *moving = new();
+                    }
                     moving.copied = Some(copy.clone());
                 }
             }
             self.finish(connection, going, &halves, progress).await;
         }
-        Ok(uids.difference(&doubts).difference(&found))
+        let flags = records.into_iter().map(|record| (record.uid, record.flags));
+        Ok((uids.difference(&doubts).difference(&found), flags.collect()))
     }
 
-    fn remember(&self, going: &Going<'_>, uids: &UidSet, since: Option<Mark>) {
+    fn remember(
+        &self,
+        going: &Going<'_>,
+        uids: &UidSet,
+        since: Option<Mark>,
+        flags: &HashMap<Uid, Flags>,
+    ) {
         let mut known = self.known();
         if known.moving.len() + going.of.len() > MOST_MOVING {
             known.moving.clear();
         }
         for uid in uids.iter() {
-            let moving = Moving {
-                target: going.target.clone(),
-                since,
-                copied: None,
-            };
+            let moving = Moving::new(going.target.clone(), since, flags.get(&uid).cloned());
             known.moving.insert(going.id(uid), moving);
         }
+    }
+
+    /// Writes down what [`Self::remember`] keeps of these, before anything is copied.
+    async fn write_down(&self, going: &Going<'_>, uids: &UidSet) -> Result<(), ProviderError> {
+        let moves = {
+            let known = self.known();
+            let moves = uids.iter().filter_map(|uid| {
+                let id = going.id(uid);
+                let text = known.moving.get(&id)?.write(&id);
+                Some((id, text))
+            });
+            moves.collect()
+        };
+        self.log.begin(moves).await
+    }
+
+    /// Takes up again what an earlier start of my-mail wrote down of these messages.
+    async fn take_up(&self, ids: Vec<ServerId>) -> Result<(), ProviderError> {
+        let mut unknown = ids;
+        unknown.retain(|id| !self.known().moving.contains_key(id));
+        let begun = self.log.begun(unknown).await?;
+        let mut known = self.known();
+        for (id, moving) in begun {
+            known.moving.entry(id).or_insert(moving);
+        }
+        Ok(())
     }
 
     /// Notes what a move did, and finishes what it left half done.
@@ -642,6 +822,8 @@ impl ImapMailbox {
         &self,
         ids: Vec<(ServerId, Option<Identity>)>,
     ) -> Result<Vec<(ServerId, Told)>, ProviderError> {
+        self.take_up(ids.iter().map(|(id, _)| id.clone()).collect())
+            .await?;
         let mut answers: HashMap<ServerId, Told> = HashMap::new();
         let mut groups: ByFolder<Asked> = BTreeMap::new();
         for (id, who) in &ids {
@@ -785,6 +967,8 @@ impl ImapMailbox {
             // It was not moved, and a move is all there is.
             None if connection.can(Feature::Move) => None,
             None => match self.place(&moving.target) {
+                // The only "copy" there would be the message itself.
+                Ok(to) if to.name == *folder.name => None,
                 Ok(to) => {
                     let target = &moving.target;
                     let hits = copy_of(connection, target, &to.name, record, moving.since).await;
@@ -804,6 +988,11 @@ impl ImapMailbox {
         };
         if let Some(moving) = self.known().moving.get_mut(&asked.id) {
             moving.copied = Some(copy.clone());
+        }
+        let to = self.place(&moving.target)?;
+        let then = moving.flags.as_ref();
+        if !pass_on(connection, &to.name, &copy, &record.flags, then).await? {
+            return Ok(Copy::Unsure(Told::Nothing));
         }
         let acted = connection
             .finish_move(folder, &UidSet::from(asked.uid))
@@ -830,7 +1019,7 @@ impl ImapMailbox {
             let moving = self.known().moving.get(&one.id).cloned();
             if moving.is_some() && one.was_renumbered && !connection.can(Feature::Move) {
                 // A move by a copy, whose original can still be there under another number.
-                let original = self.original_of(connection, &one).await?;
+                let original = self.original_of(connection, &one, moving.as_ref()).await?;
                 if let Some(told) = original {
                     self.answered(answers, one.id, told);
                     continue;
@@ -924,11 +1113,13 @@ impl ImapMailbox {
     }
 
     /// The original of a message that was being copied away, in its folder that was numbered anew; `None` when it is not there, or
-    /// not to be told from others. The move goes on with it, and finds the copy that was made.
+    /// not to be told from others. A copy of it that was made ends the move, as if the folder were numbered as before: the user may
+    /// want it back where it was by now, and then nobody would look for the copy again.
     async fn original_of(
         &self,
         connection: &mut Connection,
         asked: &Asked,
+        moving: Option<&Moving>,
     ) -> Result<Option<Told>, ProviderError> {
         let (Some(at), Some(who)) = (MessageAt::read(&asked.id), &asked.who) else {
             return Ok(None);
@@ -940,11 +1131,24 @@ impl ImapMailbox {
             Hit::Failed => return Ok(Some(Told::Nothing)),
             Hit::Nothing | Hit::Doubt => return Ok(None),
         };
-        let told = self.answer_at(connection, &id).await?;
-        if matches!(told, Some(Told::Is(Answer::There(..)))) {
-            self.known().asked.insert(id);
+        let Some(at) = MessageAt::read(&id) else {
+            return Ok(None);
+        };
+        if let Some(moving) = moving {
+            self.known().moving.insert(id.clone(), moving.clone());
         }
-        Ok(Some(told.unwrap_or(Told::Nothing)))
+        let one = Asked {
+            id: id.clone(),
+            uid: at.uid,
+            who: asked.who.clone(),
+            was_renumbered: false,
+            marked: None,
+        };
+        let mut answers = HashMap::new();
+        self.ask_there(connection, &at, &place, vec![one], &mut answers)
+            .await?;
+        // Gone or numbered anew just now: the next question says so.
+        Ok(Some(answers.remove(&id).unwrap_or(Told::Nothing)))
     }
 
     /// Finishes a move that ended between the mark and the removal: its original goes, where the server can remove one alone.
@@ -1018,6 +1222,7 @@ impl ImapMailbox {
     pub async fn delete_forever(&self, work: Vec<DeletionWork>) -> Deleted {
         let mut deleted = Deleted::default();
         let mut groups: ByFolder<(Uid, DeletionWork)> = BTreeMap::new();
+        let mut faults = Faults::default();
         for one in work {
             let Some(at) = MessageAt::read(&one.server_id) else {
                 deleted.results.push((one.server_id, DeletionResult::Gone));
@@ -1028,11 +1233,34 @@ impl ImapMailbox {
             let group = groups.entry(key).or_insert_with(|| (at, Vec::new()));
             group.1.push((uid, one));
         }
-        for (at, work) in groups.into_values() {
-            if let Err(error) = self.delete_in(&at, work, &mut deleted.results).await {
+        for (at, work) in self.apart(groups, |(_, one)| one.server_id.clone()) {
+            let (of, before) = (work.len(), deleted.results.len());
+            let mut fault = None;
+            let done = self
+                .delete_in(&at, work, &mut deleted.results, &mut fault)
+                .await;
+            let mut failed = Vec::new();
+            for (id, result) in &deleted.results[before..] {
+                match result {
+                    DeletionResult::Failing(_) => failed.push(id.clone()),
+                    DeletionResult::Gone => faults.has_worked = true,
+                    _ => {}
+                }
+            }
+            self.sort_out(&mut faults, fault, failed, of);
+            if let Err(error) = done {
                 deleted.stopped = Some(error);
                 break;
             }
+            if faults.are_enough() {
+                break;
+            }
+        }
+        if let Some(error) = self.outage(faults) {
+            deleted
+                .results
+                .retain(|(_, result)| !matches!(result, DeletionResult::Failing(_)));
+            deleted.stopped.get_or_insert_with(|| error.into());
         }
         deleted
     }
@@ -1042,6 +1270,7 @@ impl ImapMailbox {
         at: &MessageAt,
         work: Vec<(Uid, DeletionWork)>,
         results: &mut Vec<(ServerId, DeletionResult)>,
+        fault: &mut Option<ImapError>,
     ) -> Result<(), ProviderError> {
         let place = self.place(&at.folder)?;
         let mut connection = self.connection_for(&place.name).await?;
@@ -1062,9 +1291,13 @@ impl ImapMailbox {
             validity: at.validity,
         };
         let uids: UidSet = work.iter().map(|(uid, _)| *uid).collect();
-        let (records, unreadable) = match read(&mut connection, folder, &uids).await {
-            Ok(found) => found,
+        let (records, unreadable) = match read_all(&mut connection, folder, &uids).await {
+            Ok((records, unreadable, failed)) => {
+                note_fault(fault, failed.map(ImapError::Unavailable).as_ref());
+                (records, unreadable)
+            }
             Err(error) => {
+                note_fault(fault, Some(&error));
                 if let Verdict::Trouble(error) = verdict(error) {
                     return Err(error.into());
                 }
@@ -1118,6 +1351,7 @@ impl ImapMailbox {
                 (nothing, Some(error))
             }
         };
+        note_fault(fault, error.as_ref());
         let why = error.map(verdict);
         for (uid, one, there) in ready {
             let result = if acted.done.contains(uid) || acted.gone.contains(uid) {
@@ -1212,15 +1446,30 @@ fn doubtful_of(error: &ImapError) -> Sent {
     }
 }
 
-/// These messages; and those the server has and does not describe.
+/// These messages; and those the server has and does not describe. When it was busy for one of them it is an error: nothing is known
+/// then, and it is not that message's fault.
 pub(super) async fn read(
     connection: &mut Connection,
     folder: FolderRef<'_>,
     uids: &UidSet,
 ) -> Result<(Vec<MessageRecord>, UidSet), ImapError> {
+    let (records, unreadable, _) = read_all(connection, folder, uids).await?;
+    Ok((records, unreadable))
+}
+
+/// The same, and what the server said when it failed at one of them.
+async fn read_all(
+    connection: &mut Connection,
+    folder: FolderRef<'_>,
+    uids: &UidSet,
+) -> Result<(Vec<MessageRecord>, UidSet, Option<ServerReply>), ImapError> {
     let batch = connection.messages(folder, uids).await?;
+    if let Some(reply) = batch.busy {
+        return Err(ImapError::Unavailable(reply));
+    }
     // What it did not come to is not said to be gone.
-    Ok((batch.found, batch.unreadable.union(&batch.left)))
+    let unreadable = batch.unreadable.union(&batch.left);
+    Ok((batch.found, unreadable, batch.failed))
 }
 
 /// The messages of a folder with this `Message-ID`, of those from `since` on, but for those marked as deleted; and whether there are
@@ -1247,8 +1496,8 @@ pub(super) async fn named(
         _ => first,
     };
     let found = match connection.find_message(at, &text, looks_from).await {
-        // Letters no search can carry.
-        Err(ImapError::InvalidInput(_)) => UidSet::new(),
+        // Letters no search can carry. What can't be asked is not "nothing is there".
+        Err(ImapError::InvalidInput(_)) => return Ok((validity, Vec::new(), true)),
         found => found?,
     };
     let found: UidSet = found

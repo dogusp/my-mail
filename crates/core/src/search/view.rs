@@ -215,13 +215,22 @@ pub enum ServerSearch {
     /// There is no connection.
     Offline,
     /// It is being asked.
-    Searching,
+    Searching {
+        /// The accounts whose server has not answered yet.
+        accounts: Vec<AccountId>,
+    },
     /// It has answered.
     Done {
-        /// It gave no more than a part: there is more than it lets anybody have.
-        cut: bool,
+        /// The accounts whose server was asked.
+        asked: Vec<AccountId>,
+        /// Those whose server has more and does not give it. What can still be had is not told of: it comes by itself when the
+        /// rows near it are looked at. Where there are no rows to look at it is.
+        cut: Vec<AccountId>,
         /// The accounts whose server did not answer, and why ("Try again").
         failed: Vec<(AccountId, Problem)>,
+        /// The accounts whose server cannot be asked this, where another's can: only what is here of them was searched. Asking
+        /// again changes nothing.
+        left_out: Vec<AccountId>,
     },
     /// The server cannot be asked this: there is nothing in it that its search knows (only `is:unread`,
     /// for example), or no account it is about.

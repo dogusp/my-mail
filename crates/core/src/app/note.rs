@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use my_mail_model::{DraftId, MessageId, Timestamp};
 use my_mail_system::folders;
 use my_mail_system::private::{self, Readers};
+use my_mail_system::replace;
 use serde::{Deserialize, Serialize};
 
 use super::crash_names;
@@ -303,7 +304,8 @@ fn read_state(path: &Path) -> (Content, Option<Timestamp>) {
 /// What the signal handler wrote, which is removed.
 fn take_crash(path: &Path) -> Option<LastProblem> {
     let (bytes, changed) = read(path).ok()?;
-    if let Err(error) = fs::remove_file(path) {
+    // One that stays would be told at every start.
+    if let Err(error) = replace::while_held(path, || fs::remove_file(path)) {
         tracing::warn!(kind = ?error.kind(), "the note of a crash could not be removed");
     }
     let text = String::from_utf8_lossy(&bytes);
@@ -324,7 +326,7 @@ fn write_state(directory: &Path, content: &Content) -> io::Result<()> {
     let mut file = private::open(&new, &mut options, Readers::User)?;
     file.write_all(&serde_json::to_vec_pretty(content)?)?;
     file.sync_all()?;
-    fs::rename(&new, directory.join(STATE))
+    replace::rename(&new, &directory.join(STATE))
 }
 
 #[cfg(test)]

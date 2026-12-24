@@ -57,6 +57,11 @@ pub(crate) fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// The same for a file beside the database, which SQLite may be about to delete.
+pub(crate) fn open_beside(path: &Path) -> io::Result<File> {
+    open(path)
+}
+
 /// Whether one of the functions here failed because of a link in the file's place.
 pub(crate) fn is_link(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ELOOP)

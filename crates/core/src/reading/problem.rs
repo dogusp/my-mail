@@ -49,6 +49,14 @@ impl Problem {
         }
     }
 
+    /// The server took longer than anybody waits.
+    pub(crate) fn slow() -> Self {
+        Self {
+            reason: ProblemReason::Busy,
+            details: "no answer in time".to_owned(),
+        }
+    }
+
     /// What was asked for is not there.
     pub(crate) fn not_found() -> Self {
         Self {

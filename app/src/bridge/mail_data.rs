@@ -96,6 +96,23 @@ impl MailData {
                 .is_some_and(|sync| sync.activity == Activity::NeedsSignIn)
     }
 
+    /// Whose servers the mail of these accounts is at, when all of it is at one company's that has a name in the interface.
+    pub(crate) fn whose_servers(&self, accounts: &[AccountId]) -> Option<&'static str> {
+        let is_google =
+            |kind: AccountKind| matches!(kind, AccountKind::Gmail | AccountKind::GoogleWorkspace);
+        let mut kinds = accounts
+            .iter()
+            .filter_map(|id| self.account(*id))
+            .map(|account| account.kind);
+        if kinds.clone().next().is_none() {
+            None
+        } else if kinds.clone().all(AccountKind::is_microsoft) {
+            Some("Microsoft")
+        } else {
+            kinds.all(is_google).then_some("Google")
+        }
+    }
+
     /// What an account is called in the main window: "Work" or "Personal", or its address when
     /// there is more than one of its kind.
     pub(crate) fn name(&self, id: AccountId) -> &str {

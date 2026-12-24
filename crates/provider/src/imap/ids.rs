@@ -4,6 +4,8 @@
 //! `o-` and the server's own lasting id where it gives one (`OBJECTID`), so that a rename made elsewhere is recognised;
 //! `f-` and chance otherwise.
 
+use std::fmt;
+
 use my_mail_imap::{MailboxName, ObjectId, ServerFolder, Uid, UidValidity};
 use my_mail_model::ServerId;
 
@@ -68,6 +70,12 @@ impl Mark {
     /// The number, if the folder is still numbered as it was then.
     pub(super) fn in_numbering(self, validity: UidValidity) -> Option<Uid> {
         (self.validity == validity).then_some(self.first)
+    }
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.validity.get(), self.first.get())
     }
 }
 

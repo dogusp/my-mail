@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use my_mail_system::folders;
 use my_mail_system::private::{self, Readers};
+use my_mail_system::replace;
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 
@@ -96,7 +97,7 @@ impl SettingsFile {
         let directory = target.parent().ok_or(io::ErrorKind::NotADirectory)?;
         private::create_folder(directory)?;
         if self.spoiled {
-            match fs::rename(&target, target.with_extension("json.old")) {
+            match replace::rename(&target, &target.with_extension("json.old")) {
                 Ok(()) => {}
                 // Deleted meanwhile: there is nothing to keep any more.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -111,7 +112,7 @@ impl SettingsFile {
         let mut file = private::open(&new, &mut options, Readers::User)?;
         file.write_all(&text)?;
         file.sync_all()?;
-        fs::rename(&new, &target)
+        replace::rename(&new, &target)
     }
 }
 

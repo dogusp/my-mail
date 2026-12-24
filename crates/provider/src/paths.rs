@@ -17,6 +17,15 @@ impl FolderPaths {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = paths;
     }
 
+    /// Adds a folder that was just made, or that only an import knows. The store's word goes before it: one whose place is known stays
+    /// where it is.
+    pub fn learn(&self, folder: &ServerId, path: &str) {
+        let mut paths = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if !paths.contains_key(folder) {
+            paths.insert(folder.clone(), path.to_owned());
+        }
+    }
+
     /// Where the folder is; `None` when the store has not told yet, or there is no such folder.
     #[must_use]
     pub fn path(&self, folder: &ServerId) -> Option<String> {
@@ -64,5 +73,10 @@ mod tests {
         assert_eq!(other.token("Home/Ann"), Some(token("a")));
         assert_eq!(other.token("Work/Ann"), None);
         assert_eq!(other.path(&token("b")), None);
+        // What an import knows is added, and moves nothing.
+        paths.learn(&token("c"), "Old");
+        paths.learn(&token("a"), "Elsewhere");
+        assert_eq!(other.path(&token("c")).as_deref(), Some("Old"));
+        assert_eq!(other.path(&token("a")).as_deref(), Some("Home/Ann"));
     }
 }

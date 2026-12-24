@@ -102,6 +102,14 @@ fn envelope(to: &[&str]) -> Envelope {
     Envelope::new(&USER.parse().unwrap(), &to).unwrap()
 }
 
+fn sealed(envelope: &Envelope) -> Sealed<'_, &'static [u8]> {
+    Sealed {
+        envelope,
+        facts: MessageFacts::read(LETTER).unwrap(),
+        source: LETTER,
+    }
+}
+
 /// One attempt from the start, and how often it was marked.
 async fn attempt(script: Script, to: &[&str], letter: &[u8]) -> (Delivery, usize, Notes) {
     let (server, notes) = serve(vec![script]).await;
@@ -190,7 +198,7 @@ const fn not_now(moment: &'static str, answer: &'static str) -> No {
     (moment, answer, Next::Later, ErrorKind::ServiceUnavailable)
 }
 
-const NOS: [No; 14] = [
+const NOS: [No; 16] = [
     no(
         GREETING,
         "554 5.7.1 not you\r\n",
@@ -227,6 +235,19 @@ const NOS: [No; 14] = [
         "552 too much\r\n",
         Refusal::TooLarge,
         ErrorKind::TooLarge,
+    ),
+    no(
+        "MAIL",
+        "552 5.2.3 longer than we allow\r\n",
+        Refusal::TooLarge,
+        ErrorKind::TooLarge,
+    ),
+    // The day's limit, which many servers say of the first recipient.
+    no(
+        "RCPT",
+        "550 5.4.5 daily limit\r\n",
+        Refusal::Account,
+        ErrorKind::SendingLimit,
     ),
     not_now("MAIL", "451 4.3.0 later\r\n"),
     no(
@@ -276,6 +297,7 @@ async fn each_no_says_what_is_done_next() {
         let shown = error.server_text().unwrap().for_user();
         assert!(!shown.is_empty() && words.ends_with(shown), "{shown}");
         assert!(!format!("{error}").contains(shown));
+        assert_eq!(error.refused_recipients().len(), 0);
     }
 }
 
@@ -296,6 +318,13 @@ async fn one_refused_recipient_stops_it_for_all_and_is_named() {
             &to[1..2],
         ),
         ("450 later\r\n", "451 later\r\n", Next::Later, &to[1..]),
+        // One that is wrong, and the day's limit behind it: only the first is the user's to correct.
+        (
+            "550 5.1.1 no such\r\n",
+            "550 5.4.5 daily limit\r\n",
+            Next::Never(Refusal::Recipients),
+            &to[1..2],
+        ),
     ] {
         let script = Script::default()
             .on("RCPT TO:<eve", Act::Say(eve))
@@ -358,8 +387,9 @@ async fn a_lost_answer_is_never_taken_for_a_no() {
         let script = Script::default().on(moment, Act::Leave(""));
         let (delivery, marks, _) = attempt(script, &to, LETTER).await;
         let error = not_sent(delivery);
-        assert_eq!((error.next(), marks), (Next::WhenOnline, 0), "{moment}");
-        assert_eq!(error.kind(), ErrorKind::Offline);
+        // The server was there: this is not "offline", and it is told with its reason.
+        assert_eq!((error.next(), marks), (Next::Again, 0), "{moment}");
+        assert_eq!(error.kind(), ErrorKind::ServiceUnavailable);
     }
     for answer in ["", "what?\r\n", "354 more\r\n"] {
         let script = Script::default().on(MESSAGE, Act::Leave(answer));
@@ -396,7 +426,7 @@ async fn a_message_that_cannot_be_marked_does_not_go() {
         source: LETTER,
     };
     let error = not_sent(connection.send(message, || ready(Ok(())), pending()).await);
-    assert_eq!(error.next(), Next::WhenOnline);
+    assert_eq!(error.next(), Next::Again);
 }
 
 #[tokio::test]
@@ -424,6 +454,110 @@ async fn stopping_tells_the_truth() {
             assert!(matches!(delivery, Delivery::Unknown));
         }
     }
+}
+
+/// my-mail ends while the disk still writes the mark: the end does not leave, and nobody waits for the disk.
+#[tokio::test]
+async fn stopping_while_the_mark_is_written_sends_nothing() {
+    let (server, notes) = serve(vec![Script::default(), Script::default()]).await;
+    let post = post(server, Source::new([password(PASSWORD)])).await;
+    let envelope = envelope(&["bob@example.org"]);
+    let mut connection = post.connect().await.unwrap();
+    let (begins, began) = tokio::sync::oneshot::channel();
+    let mark = || {
+        begins.send(()).unwrap();
+        pending()
+    };
+    // Not before the mark began, so it is this moment and no other.
+    let stop = async { began.await.unwrap() };
+    let sending = connection.send(sealed(&envelope), mark, stop);
+    let error = not_sent(sending.await);
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    assert!(!connection.is_open());
+    drop(connection);
+    // The same bytes go the next time, once.
+    let mut connection = post.connect().await.unwrap();
+    let delivery = connection
+        .send(sealed(&envelope), || ready(Ok(())), pending())
+        .await;
+    assert!(matches!(delivery, Delivery::Accepted));
+    assert_eq!(notes.get().taken.len(), 1);
+}
+
+/// Whoever made it: a message that names those in Bcc to everybody does not go, and nothing of it is said to the server.
+#[tokio::test]
+async fn a_message_that_names_bcc_does_not_go() {
+    let letters: [(&str, bool); 10] = [
+        ("Bcc: eve@example.org\r\nSubject: a\r\n\r\nb\r\n", false),
+        ("Subject: a\r\nbcc:eve@example.org\r\n\r\nb\r\n", false),
+        (
+            "Subject: a\r\nBCC \t:\r\n eve@example.org\r\n\r\nb\r\n",
+            false,
+        ),
+        (
+            "Subject: a\r\nResent-Bcc: eve@example.org\r\n\r\nb\r\n",
+            false,
+        ),
+        // Without a text, and with nobody in it, which says that there was one.
+        ("Subject: a\r\nBcc: eve@example.org\r\n", false),
+        ("Subject: a\r\nBcc:\r\n\r\nb\r\n", false),
+        // None of these is such a field.
+        ("Subject: a\r\n Bcc: eve\r\n\r\nb\r\n", true),
+        ("Subject: Bcc: eve\r\nX-Bcc-Not: a\r\n\r\nb\r\n", true),
+        ("Subject: a\r\n\r\nBcc: eve@example.org\r\n", true),
+        ("\r\nBcc: eve@example.org\r\n", true),
+    ];
+    for (letter, goes) in letters {
+        let (delivery, marks, notes) =
+            attempt(Script::default(), &["bob@example.org"], letter.as_bytes()).await;
+        let seen = notes.get();
+        if goes {
+            assert!(matches!(delivery, Delivery::Accepted), "{letter:?}");
+            assert_eq!(seen.taken[0].message, letter.as_bytes());
+            continue;
+        }
+        let Delivery::NotSent(error) = delivery else {
+            panic!("{letter:?}: {delivery:?}");
+        };
+        assert_eq!(error.next(), Next::Never(Refusal::Damaged), "{letter:?}");
+        assert_eq!((error.kind(), marks), (ErrorKind::Other, 0));
+        assert!(!format!("{error} {error:?}").contains("eve"));
+        assert!(!seen.commands.iter().any(|one| one.starts_with("MAIL")));
+        assert_eq!(seen.taken.len(), 0);
+    }
+}
+
+/// A file that gives a byte at a time hides nothing, and one that never gives any is not waited for once my-mail ends.
+#[tokio::test]
+async fn a_slow_file_hides_no_bcc_and_can_be_stopped() {
+    let letter = b"Subject: a\r\nBcc: eve@example.org\r\n\r\nb\r\n";
+    let (server, notes) = serve(vec![Script::default()]).await;
+    let post = post(server, Source::new([password(PASSWORD)])).await;
+    let mut connection = post.connect().await.unwrap();
+    let envelope = envelope(&["bob@example.org"]);
+    let facts = || MessageFacts::read(letter.as_slice()).unwrap();
+    let (mut file, source) = tokio::io::duplex(1);
+    let writing = tokio::spawn(async move {
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut file, letter).await;
+    });
+    let message = Sealed {
+        envelope: &envelope,
+        facts: facts(),
+        source,
+    };
+    let error = not_sent(connection.send(message, || ready(Ok(())), pending()).await);
+    assert_eq!(error.next(), Next::Never(Refusal::Damaged));
+    writing.await.unwrap();
+    let (_file, source) = tokio::io::duplex(1);
+    let message = Sealed {
+        envelope: &envelope,
+        facts: facts(),
+        source,
+    };
+    let stop = tokio::time::sleep(std::time::Duration::from_millis(50));
+    let error = not_sent(connection.send(message, || ready(Ok(())), stop).await);
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    assert!(notes.get().taken.is_empty() && connection.is_open());
 }
 
 /// Other bytes than those that were looked at: the file was changed.

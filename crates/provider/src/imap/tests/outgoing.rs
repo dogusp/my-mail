@@ -114,11 +114,11 @@ async fn a_message_is_sent_found_and_filed_once() {
         filed.push(mailbox.file_sent(&sent_folder, own).await.unwrap());
     }
     assert_eq!(filed[0], filed[1]);
-    let Kept::There(id) = &filed[0] else {
+    let Kept::There(copy) = &filed[0] else {
         panic!("{filed:?}");
     };
     assert_eq!(
         mailbox.was_sent(&sent_folder, &in_sent).await.unwrap(),
-        SentLook::Copy(id.clone())
+        SentLook::Copy(copy.server_id.clone())
     );
 }

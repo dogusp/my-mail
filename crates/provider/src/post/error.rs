@@ -23,6 +23,12 @@ pub enum PostError {
     /// The message itself did not go.
     #[error(transparent)]
     NotSent(#[from] NotSent),
+    /// The header of the bytes says who is in Bcc, which everybody would read. Nothing was said to the server.
+    #[error("the message names those in Bcc")]
+    NamesBcc,
+    /// The bytes could not be read.
+    #[error("the message could not be read")]
+    Unreadable(#[source] std::io::Error),
 }
 
 /// What is done about a message that was not sent.
@@ -30,8 +36,11 @@ pub enum PostError {
 pub enum Next {
     /// The same bytes can go in a while; it counts as a try.
     Later,
-    /// The same bytes can go when there is a connection. It does not count as a try.
+    /// The server was not reached. The same bytes can go when there is a connection. It does not count as a try.
     WhenOnline,
+    /// The server was reached and ended the conversation before the message was handed over. The same bytes go again for as long as it
+    /// takes: it does not count as a try, but the pauses grow, and the message is shown as waiting, with this as the reason.
+    Again,
     /// The user has to sign in, or to type the password again.
     SignIn,
     /// Trying again does not help; the user has to do something.
@@ -88,6 +97,7 @@ impl PostError {
                 _ => Next::Never(Refusal::Other),
             },
             Self::NotSent(error) => not_sent(error),
+            Self::NamesBcc | Self::Unreadable(_) => Next::Never(Refusal::Damaged),
         }
     }
 
@@ -115,7 +125,7 @@ impl PostError {
             _ => {}
         }
         match self.next() {
-            Next::Later => ErrorKind::ServiceUnavailable,
+            Next::Later | Next::Again => ErrorKind::ServiceUnavailable,
             Next::WhenOnline => ErrorKind::Offline,
             Next::SignIn => ErrorKind::SignInAgain,
             Next::Never(refusal) => match refusal {
@@ -136,7 +146,8 @@ impl PostError {
         matches!(self, Self::Credential(error) if error.problem() == CredentialProblem::KeyringLocked)
     }
 
-    /// Those the user has to be told of: refused for good, or for now when that is all there is.
+    /// Those the user has to be told of: refused for good, or for now when that is all there is. Not those of whom the server only said
+    /// that the account may not send any more.
     #[must_use]
     pub fn refused_recipients(&self) -> Vec<&RefusedRecipient> {
         let Self::NotSent(NotSent::Recipients { refused, .. }) = self else {
@@ -147,10 +158,12 @@ impl PostError {
             .filter(|one| !one.reply.is_temporary())
             .collect();
         if for_good.is_empty() {
-            refused.iter().collect()
-        } else {
-            for_good
+            return refused.iter().collect();
         }
+        for_good
+            .into_iter()
+            .filter(|one| !is_about_the_account(&one.reply))
+            .collect()
     }
 
     /// The largest message the server takes, when this one was larger and the server had said so.
@@ -175,6 +188,14 @@ impl PostError {
     /// are with them.
     #[must_use]
     pub fn server_text(&self) -> Option<&ServerText> {
+        if let Self::NotSent(NotSent::Recipients { refused, .. }) = self
+            && self.refused_recipients().is_empty()
+        {
+            let mut about_us = refused.iter().map(|one| &one.reply);
+            return about_us
+                .find(|reply| is_about_the_account(reply))
+                .map(Reply::text);
+        }
         let (Self::Open(
             OpenError::Refused { reply, .. } | OpenError::Broken(Broken::Goodbye(reply)),
         )
@@ -194,7 +215,8 @@ impl PostError {
 /// After a conversation that broke off.
 fn after(broken: &Broken) -> Next {
     match broken {
-        Broken::Closed | Broken::Failed(_) | Broken::Timeout => Next::WhenOnline,
+        // Some servers do this every time. It may still pass, and may not pass in silence.
+        Broken::Closed | Broken::Failed(_) | Broken::Timeout => Next::Again,
         Broken::Goodbye(reply) if reply.is_temporary() => Next::Later,
         // It speaks another language than SMTP, or does not want to talk to us.
         _ => Next::Never(Refusal::Other),
@@ -206,7 +228,14 @@ fn not_sent(error: &NotSent) -> Next {
         NotSent::Refused { reply, .. } if reply.is_temporary() => Next::Later,
         NotSent::Refused { step, reply } => Next::Never(refusal(*step, reply)),
         NotSent::Recipients { .. } if error.is_temporary() => Next::Later,
-        NotSent::Recipients { .. } => Next::Never(Refusal::Recipients),
+        NotSent::Recipients { refused, .. } => {
+            let mut for_good = refused.iter().filter(|one| !one.reply.is_temporary());
+            Next::Never(if for_good.all(|one| is_about_the_account(&one.reply)) {
+                Refusal::Account
+            } else {
+                Refusal::Recipients
+            })
+        }
         NotSent::TooLarge { .. } => Next::Never(Refusal::TooLarge),
         NotSent::NeedsInternational(_) => Next::Never(Refusal::International),
         NotSent::Needs8Bit => Next::Never(Refusal::EightBit),
@@ -219,15 +248,23 @@ fn not_sent(error: &NotSent) -> Next {
     }
 }
 
+/// Whether a no for good says that the account may not send now, at whatever step: Gmail's "daily sending limit exceeded", or a
+/// server that suddenly wants a sign-in for sending.
+fn is_about_the_account(reply: &Reply) -> bool {
+    let detail = reply.enhanced().map(|code| (code.subject, code.detail));
+    !reply.is_temporary() && (detail == Some((4, 5)) || reply.code() == 530)
+}
+
 /// What a no for good to the sender or to the whole message is about. The enhanced code (RFC 3463) says it when there is one.
 fn refusal(step: Step, reply: &Reply) -> Refusal {
     if reply.is_too_large() {
         return Refusal::TooLarge;
     }
+    if is_about_the_account(reply) {
+        return Refusal::Account;
+    }
     let detail = reply.enhanced().map(|code| (code.subject, code.detail));
     match (detail, reply.code()) {
-        // Gmail's "daily sending limit exceeded"; a server that suddenly wants a sign-in for sending.
-        (Some((4, 5)), _) | (_, 530) => Refusal::Account,
         // Exchange's "no permission to send as this sender" comes at any step.
         (Some((7, 60)), _) => Refusal::Sender,
         (Some((1, 7 | 8) | (7, 1)), _) | (None, 553) if step == Step::Sender => Refusal::Sender,

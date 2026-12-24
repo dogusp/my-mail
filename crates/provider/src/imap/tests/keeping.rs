@@ -77,10 +77,10 @@ pub(super) fn there(fake: &Fake) -> Vec<Vec<u8>> {
 }
 
 pub(super) fn placed(kept: &Kept) -> ServerId {
-    let Kept::There(id) = kept else {
+    let Kept::There(copy) = kept else {
         panic!("{kept:?}");
     };
-    id.clone()
+    copy.server_id.clone()
 }
 
 /// Somebody else's messages with the name of version 1: a longer one, and one of the same size.
@@ -186,6 +186,146 @@ async fn an_upload_the_search_does_not_know_yet_is_found() {
     );
     placed(&file(&mailbox, &folder, true).await.unwrap());
     assert_eq!(there(&fake).len(), 1);
+}
+
+/// A server that writes a line on top of what it keeps: the copy is known by what the server shows, and drafts do not pile up.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_changes_the_size_is_understood() {
+    for capabilities in WAYS.into_iter().chain(["IMAP4rev1 UIDPLUS"]) {
+        let fake = Fake::new(capabilities);
+        fake.state().adds = b"X-Kept-By: example.org\r\n".to_vec();
+        let (mailbox, holder, _) = ready(&fake).await;
+        let folder = holder.token("Archive");
+        let mut old = None;
+        for version in 1..=3 {
+            let saved = save(&mailbox, &folder, old.as_ref(), version, false)
+                .await
+                .unwrap();
+            let Kept::There(copy) = saved.new else {
+                panic!("{capabilities}: {saved:?}");
+            };
+            let lies = there(&fake);
+            assert_eq!(lies.len(), 1, "{capabilities}: {version} {:?}", saved.old);
+            assert_eq!(copy.size, lies[0].len() as u64);
+            assert!(copy.size > draft(version).len() as u64);
+            assert_eq!(
+                mailbox.is_there(&copy).await.unwrap(),
+                StillThere::There(copy.clone())
+            );
+            old = Some(copy);
+        }
+        // Without its number, by name and size: ours is known only by the size it has there.
+        let copy = old.unwrap();
+        let sent = draft(3).len() as u64;
+        let look = async |size| mailbox.find_own(&folder, &copy.internet_id, size).await;
+        assert_eq!(look(sent).await.unwrap(), OwnLook::Unsure);
+        assert_eq!(look(copy.size).await.unwrap(), OwnLook::There(copy.clone()));
+        assert_eq!(
+            mailbox.remove_draft(&copy).await.unwrap(),
+            OldDraft::Removed
+        );
+        assert_eq!(there(&fake).len(), 0);
+        // In Sent the server's own copy may come just then, so without the number a doubt stays.
+        let filed = file(&mailbox, &folder, false).await.unwrap();
+        let has_number = capabilities.contains("UIDPLUS") || capabilities == EVERYTHING;
+        assert_eq!(matches!(filed, Kept::There(_)), has_number, "{filed:?}");
+        assert_eq!(filed == Kept::Unseen, !has_number);
+    }
+}
+
+/// An upload without an answer is looked for without another one.
+#[tokio::test(start_paused = true)]
+async fn an_upload_is_looked_for_alone() {
+    for capabilities in WAYS {
+        let fake = Fake::new(capabilities);
+        let (mailbox, holder, _) = ready(&fake).await;
+        let folder = holder.token("Archive");
+        let size = draft(1).len() as u64;
+        let look = async || mailbox.find_own(&folder, &name(1), size).await.unwrap();
+        for (trick, is_there) in [(Trick::Cut, false), (Trick::DoAndCut, true)] {
+            fake.trick("APPEND", trick);
+            save(&mailbox, &folder, None, 1, false).await.unwrap_err();
+            let before = there(&fake);
+            match look().await {
+                OwnLook::There(found) => {
+                    assert!(is_there);
+                    assert_eq!((found.internet_id, found.size), (name(1), size));
+                }
+                seen => assert_eq!((seen, is_there), (OwnLook::Nothing, false)),
+            }
+            assert_eq!(there(&fake), before);
+        }
+        // The search does not know it yet.
+        let last = fake.folder("Archive", |folder| folder.uids());
+        fake.state()
+            .not_searchable
+            .insert("Archive".to_owned(), last.into_iter().collect());
+        assert!(matches!(look().await, OwnLook::There(_)));
+        for is_longer in [true, false] {
+            twin(&fake, is_longer);
+            assert_eq!(look().await, OwnLook::Unsure);
+        }
+        fake.folder("Archive", |folder| folder.mails.clear());
+        twin(&fake, true);
+        assert_eq!(look().await, OwnLook::Unsure);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_is_there_or_gone_or_nobody_can_tell() {
+    let fake = Fake::new(EVERYTHING);
+    let (mailbox, holder, _) = ready(&fake).await;
+    let folder = holder.token("Archive");
+    let Kept::There(copy) = save(&mailbox, &folder, None, 1, false).await.unwrap().new else {
+        panic!("it is not there");
+    };
+    let look = async || mailbox.is_there(&copy).await.unwrap();
+    assert_eq!(look().await, StillThere::There(copy.clone()));
+    // Another version beside it, and a stranger's twin, are nothing to it.
+    twin(&fake, true);
+    assert_eq!(look().await, StillThere::There(copy.clone()));
+    // Marked as deleted, which is how a server without more deletes.
+    fake.folder("Archive", |folder| {
+        folder.mails.truncate(1);
+        folder.flag(1, "\\Deleted", true);
+    });
+    assert_eq!(look().await, StillThere::Gone);
+    fake.folder("Archive", |folder| folder.flag(1, "\\Deleted", false));
+    assert_eq!(look().await, StillThere::There(copy.clone()));
+    // Under its number the server shows something else.
+    let ours = fake.folder("Archive", |folder| {
+        std::mem::replace(&mut folder.mails[0].raw, draft(2))
+    });
+    assert_eq!(look().await, StillThere::CannotTell);
+    // Numbered anew: found by its name, or not, which then proves nothing.
+    fake.folder("Archive", |folder| {
+        folder.validity = 9;
+        folder.mails[0].uid = 5;
+        folder.mails[0].raw = ours;
+        folder.next = 6;
+    });
+    let mailbox = super::mailbox(&fake).await;
+    mailbox.paths().renew(holder.paths.clone());
+    let look = async || mailbox.is_there(&copy).await.unwrap();
+    let StillThere::There(moved) = look().await else {
+        panic!("it is not found");
+    };
+    assert_ne!(moved.server_id, copy.server_id);
+    fake.folder("Archive", |folder| folder.mails.clear());
+    assert_eq!(look().await, StillThere::CannotTell);
+    assert_eq!(mailbox.is_there(&moved).await.unwrap(), StillThere::Gone);
+    let elsewhere = OwnCopy {
+        server_id: "AAMk-graph".parse().unwrap(),
+        ..copy.clone()
+    };
+    assert_eq!(
+        mailbox.is_there(&elsewhere).await.unwrap(),
+        StillThere::CannotTell
+    );
+    fake.state().folders.remove("Archive");
+    let mailbox = super::mailbox(&fake).await;
+    mailbox.paths().renew(holder.paths.clone());
+    assert_eq!(mailbox.is_there(&moved).await.unwrap(), StillThere::Gone);
 }
 
 #[tokio::test(start_paused = true)]
@@ -366,5 +506,18 @@ async fn an_old_draft_stays_when_the_new_one_went() {
         removes.await.unwrap();
         assert_eq!(there(&fake), [draft(1)], "{capabilities}: {saved:?}");
         assert_eq!((saved.new, saved.old), (Kept::Unseen, OldDraft::Left));
+    }
+}
+
+/// What no search can carry can't be asked for, and that is not "nothing is there".
+#[tokio::test(start_paused = true)]
+async fn a_name_that_cannot_be_asked_for_is_a_doubt() {
+    for capabilities in WAYS {
+        let fake = Fake::new(capabilities);
+        let (mailbox, holder, _) = ready(&fake).await;
+        let folder = holder.token("Archive");
+        let foreign = InternetId::new("gr\u{fc}n@example.org").unwrap();
+        let seen = mailbox.find_own(&folder, &foreign, 10).await.unwrap();
+        assert_eq!(seen, OwnLook::Unsure, "{capabilities}");
     }
 }

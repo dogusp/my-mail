@@ -30,6 +30,7 @@ for configuration in "$@"; do
         -v "$here/../../../../imap/tests/dovecot/$configuration.conf:/etc/dovecot/conf.d/90-my-mail.conf:ro,Z" \
         docker.io/dovecot/dovecot:2.4.5 > /dev/null
     run ann@example.org made-up servers
+    run ann@example.org made-up putting
     "$engine" rm -f "$name" > /dev/null
 done
 case " $* " in *" greenmail "*) ;; *) exit 0 ;; esac
@@ -38,4 +39,5 @@ echo "== GreenMail"
     -e GREENMAIL_OPTS="-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=ann:secret@example.org" \
     docker.io/greenmail/standalone:2.1.18 > /dev/null
 run ann secret servers
+run ann secret putting
 MY_MAIL_SMTP_PORT="$smtp_port" run ann secret outgoing

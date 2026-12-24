@@ -345,6 +345,10 @@ pub enum GmailError {
     #[error("the content could not be written")]
     Write(#[source] std::io::Error),
 
+    /// The file to upload could not be read, or is shorter than was said; Gmail has nothing of it.
+    #[error("the content could not be read")]
+    Source(#[source] std::io::Error),
+
     /// Any other refusal.
     #[error("Gmail refused the request ({0})")]
     Rejected(ServiceError),
@@ -404,6 +408,7 @@ impl GmailError {
             Self::Rejected(_)
             | Self::InvalidInput(_)
             | Self::Write(_)
+            | Self::Source(_)
             | Self::Tls(_)
             | Self::Decode(_)
             | Self::UnexpectedResponse { .. }

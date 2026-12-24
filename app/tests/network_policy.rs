@@ -6,8 +6,8 @@
 //! exactly as the application's. The QML asks for images, fonts, components, images inside
 //! rich text and `XMLHttpRequest`s over http and https (at a TCP listener of the parent's on
 //! 127.0.0.1), from local files and from `data:` URLs. The parent checks that every one failed,
-//! that the listener never saw a connection, that none of the files was even opened (they are
-//! FIFOs: opening one for reading is visible to their writer), that the application's own
+//! that the listener never saw a connection, that none of the files was even opened (`watched`
+//! tells), that the application's own
 //! resource still loaded, and that the engine imports only from the application's resources and
 //! Qt's own QML directory.
 
@@ -16,22 +16,18 @@
 // The child reports to the parent on standard output; the parent reports like a test.
 #![allow(clippy::print_stdout)]
 
-use std::ffi::CString;
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::net::TcpListener;
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+
+use watched::Watch;
+
+mod watched;
 
 const CHILD: &str = "MY_MAIL_NETWORK_POLICY_CHILD";
 const HOSTILE_IMPORTS: &str = "/nonexistent/hostile-qml-imports";
-/// The files the QML asks for, all FIFOs.
+/// The files the QML asks for, all watched.
 const FILES: &[&str] = &[
     "image.png",
     "font.ttf",
@@ -57,45 +53,6 @@ fn child(qml_path: &Path) {
     println!("ALLOWED {}", run.allowed_import_paths.join("|"));
 }
 
-/// Makes `path` a FIFO.
-fn make_fifo(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let name = CString::new(path.as_os_str().as_bytes()).expect("no NUL in the path");
-    // SAFETY: `name` is a valid NUL-terminated path for the duration of the call.
-    #[allow(unsafe_code)]
-    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
-    assert_eq!(
-        made,
-        0,
-        "mkfifo {}: {}",
-        path.display(),
-        std::io::Error::last_os_error()
-    );
-}
-
-/// Watches the FIFOs until `stop`: opening one for writing without blocking succeeds only while
-/// someone has it open for reading. The watcher then closes it, so the reader sees an empty file
-/// and goes on. Returns the names that were opened.
-fn watch_fifos(paths: Vec<PathBuf>, stop: Arc<AtomicBool>) -> thread::JoinHandle<Vec<String>> {
-    thread::spawn(move || {
-        let opened = Mutex::new(Vec::new());
-        while !stop.load(Ordering::SeqCst) {
-            for path in &paths {
-                let writer = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(path);
-                if writer.is_ok() {
-                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                    opened.lock().unwrap().push(name);
-                }
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        opened.into_inner().unwrap()
-    })
-}
-
 fn parent() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
     listener.set_nonblocking(true).expect("non-blocking");
@@ -103,21 +60,16 @@ fn parent() {
 
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("network-policy");
     std::fs::create_dir_all(&dir).expect("the test directory");
-    let fifos: Vec<PathBuf> = FILES.iter().map(|name| dir.join(name)).collect();
-    for fifo in &fifos {
-        make_fifo(fifo);
-    }
     let qml = dir.join("policy.qml");
     std::fs::write(
         &qml,
         include_str!("network_policy.qml")
             .replace("@PORT@", &port.to_string())
-            .replace("@DIR@", &dir.display().to_string()),
+            .replace("@DIR@", &watched::in_url(&dir)),
     )
     .expect("the QML file is written");
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let watcher = watch_fifos(fifos, Arc::clone(&stop));
+    let watch = Watch::start(FILES.iter().map(|name| dir.join(name)).collect());
     let output = Command::new(std::env::current_exe().expect("the test binary"))
         .env(CHILD, &qml)
         .env("QT_QPA_PLATFORM", "offscreen")
@@ -126,8 +78,7 @@ fn parent() {
         .env("QML2_IMPORT_PATH", HOSTILE_IMPORTS)
         .output()
         .expect("the child runs");
-    stop.store(true, Ordering::SeqCst);
-    let opened = watcher.join().expect("the watcher");
+    let opened = watch.finish();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     println!("{stdout}{stderr}");

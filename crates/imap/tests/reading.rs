@@ -10,6 +10,7 @@ use common::{
 };
 use my_mail_imap::{
     Condition, Content, ErrorKind, Feature, FolderRef, ImapError, PartPath, Preview, Query, Term,
+    UidSet,
 };
 
 #[tokio::test]
@@ -343,6 +344,28 @@ async fn previews_come_from_the_text_or_from_the_server() {
 }
 
 #[tokio::test]
+async fn beginnings_are_no_longer_than_asked() {
+    let one = PartPath::new("1").unwrap();
+    let inbox = inbox();
+    // A server with previews is asked for the text all the same.
+    let fake = Fake::with_mails(&format!("{PLAIN} PREVIEW"), 3);
+    let mut connection = fake.connect().await;
+    let parts = [3, 9, 1].map(|number| (uid(number), one.clone()));
+    let found = connection.beginnings(at(&inbox), &parts, 5).await.unwrap();
+    // By number, without the one that is not there.
+    assert_eq!(
+        found,
+        [(uid(1), b"Hello".to_vec()), (uid(3), b"Hello".to_vec())]
+    );
+    let all = connection.beginnings(at(&inbox), &parts, 1_000).await;
+    assert_eq!(all.unwrap()[1].1, b"Hello number 3\r\n");
+    assert_eq!(connection.beginnings(at(&inbox), &[], 5).await.unwrap(), []);
+    let many = vec![(uid(1), one); 501];
+    let refused = connection.beginnings(at(&inbox), &many, 5).await;
+    assert!(matches!(refused, Err(ImapError::InvalidInput(_))));
+}
+
+#[tokio::test]
 async fn a_folder_numbered_anew_is_noticed_before_anything_is_read() {
     let fake = Fake::with_mails(PLAIN, 3);
     let mut connection = fake.connect().await;
@@ -410,6 +433,50 @@ async fn searching() {
         let error = connection.search(at(&inbox), &query).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
+}
+
+/// The numbers of so many messages do not fit into one line of an answer.
+#[tokio::test]
+async fn a_large_folder_is_searched_in_portions() {
+    const COUNT: u32 = 120_000;
+    let fake = Fake::new(PLAIN);
+    fake.inbox(|inbox| {
+        inbox.next = 4_000_000_000;
+        for _ in 0..COUNT {
+            inbox.add(b"Subject: Hello\r\n\r\nHello\r\n");
+        }
+        inbox.mails[7].raw = b"Subject: Hello\r\n\r\nThe oldest\r\n".to_vec();
+    });
+    let first = uid(4_000_000_000);
+    let last = uid(4_000_000_000 + COUNT - 1);
+    let mut connection = fake.connect().await;
+    let inbox = inbox();
+    let mut query = Query {
+        conditions: vec![Condition::Is(Term::Subject("hello".to_owned()))],
+        newest: None,
+    };
+    let all = connection.search(at(&inbox), &query).await.unwrap();
+    assert_eq!(all, UidSet::range(first, last));
+    assert_eq!(fake.count("UID SEARCH"), 3);
+    // Only as far as is needed.
+    query.newest = Some(60_000);
+    let newest = connection.search(at(&inbox), &query).await.unwrap();
+    assert_eq!(newest, UidSet::range(uid(last.get() - 59_999), last));
+    assert_eq!(fake.count("UID SEARCH"), 5);
+    // And as far as there is something.
+    query.newest = Some(1);
+    query.conditions = vec![Condition::Is(Term::Anywhere("oldest".to_owned()))];
+    let found = connection.search(at(&inbox), &query).await.unwrap();
+    assert_eq!(numbers(&found), [4_000_000_007]);
+    assert_eq!(fake.count("UID SEARCH"), 8);
+    // A server that does not know the last place by its sign is told the number.
+    fake.trick(
+        "UID SEARCH 70001:*",
+        Trick::Say("{tag} BAD what is *\r\n".to_owned()),
+    );
+    let found = connection.search(at(&inbox), &query).await.unwrap();
+    assert_eq!(numbers(&found), [4_000_000_007]);
+    assert_eq!(fake.count("UID SEARCH 70001:120000 "), 1);
 }
 
 #[tokio::test]

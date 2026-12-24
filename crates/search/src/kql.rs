@@ -260,8 +260,10 @@ fn said(property: Option<&str>, text: &Text) -> (Option<String>, Option<Reason>)
     (Some(format!("{property}{word}*")), None)
 }
 
-/// Text that can stand in quotes: without quotes, wildcards and backslashes, on one line.
-fn quotable(text: &str) -> String {
+/// Text that can stand in the quotes of a server's language: without quotes of any kind, wildcards and backslashes, on one line.
+/// What is between quotes there is never read as a command.
+#[must_use]
+pub fn quotable(text: &str) -> String {
     let spaced: String = text
         .chars()
         .filter(|&c| !is_default_ignorable(c))

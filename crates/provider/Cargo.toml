@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 # What is remembered of an IMAP folder, as the text of a cursor.
 base64.workspace = true
+# A sealed message on its way to Gmail, held once however often it is tried; what Gmail's client takes.
+bytes = "1.12.2"
 # Several messages asked about at a time.
 futures-util = { workspace = true, features = ["alloc"] }
 # The days of a flag, in the computer's own zone.

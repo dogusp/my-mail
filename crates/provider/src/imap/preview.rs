@@ -29,10 +29,14 @@ fn text_part(record: &MessageRecord) -> Option<&Part> {
 }
 
 fn read(raw: Raw, part: &Part) -> Preview {
-    let bytes = match raw {
-        Raw::Text(text) => return Preview::new(&text),
-        Raw::Raw(bytes) => bytes,
-    };
+    match raw {
+        Raw::Text(text) => Preview::new(&text),
+        Raw::Raw(bytes) => Preview::new(&words(&bytes, part)),
+    }
+}
+
+/// The words in the beginning of a part.
+fn words(bytes: &[u8], part: &Part) -> String {
     let is_html = part.subtype == "html";
     let charset = part
         .parameters
@@ -40,12 +44,12 @@ fn read(raw: Raw, part: &Part) -> Preview {
         .find(|one| one.name == "charset")
         .map(|one| String::from_utf8_lossy(&one.value).into_owned());
     // It ends in the middle, which each of these takes as it is.
-    let decoded = TransferEncoding::of_label(&part.encoding).decode(&bytes);
+    let decoded = TransferEncoding::of_label(&part.encoding).decode(bytes);
     let text = decode_text(&decoded, charset.as_deref(), is_html).text;
     if is_html {
-        Preview::new(&plain_text(&text, &Limits::default()))
+        plain_text(&text, &Limits::default())
     } else {
-        Preview::new(text.trim_end_matches('\u{FFFD}'))
+        text.trim_end_matches('\u{FFFD}').to_owned()
     }
 }
 
@@ -86,6 +90,43 @@ pub(super) async fn of(
         owned
             .into_iter()
             .map(|(uid, raw, part)| (uid, read(raw, &part)))
+            .collect()
+    })
+    .await
+    .map_err(|_| ImapError::Interrupted)
+}
+
+/// The texts of these messages, at most 500, each up to `most` bytes of it. One whose text the server does not give is left
+/// out.
+pub(super) async fn texts(
+    connection: &mut Connection,
+    folder: FolderRef<'_>,
+    records: &[&MessageRecord],
+    most: usize,
+) -> Result<HashMap<Uid, String>, ImapError> {
+    let parts: HashMap<Uid, Part> = records
+        .iter()
+        .filter_map(|record| Some((record.uid, text_part(record)?.clone())))
+        .collect();
+    let mut wanted: Vec<(Uid, PartPath)> = parts
+        .iter()
+        .filter_map(|(uid, part)| Some((*uid, part.path.clone()?)))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    wanted.sort_by_key(|(uid, _)| *uid);
+    let found = match connection.beginnings(folder, &wanted, most).await {
+        Err(error @ (ImapError::Refused(_) | ImapError::Unavailable(_))) => {
+            tracing::debug!(%error, "the texts of some messages could not be read");
+            return Ok(HashMap::new());
+        }
+        other => other?,
+    };
+    tokio::task::spawn_blocking(move || {
+        found
+            .into_iter()
+            .filter_map(|(uid, bytes)| Some((uid, words(&bytes, parts.get(&uid)?))))
             .collect()
     })
     .await

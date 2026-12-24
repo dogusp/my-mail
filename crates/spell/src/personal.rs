@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
+use my_mail_system::replace;
 use tempfile::NamedTempFile;
 
 use crate::text::plain;
@@ -129,7 +130,14 @@ impl PersonalWords {
         let mut new = NamedTempFile::new_in(folder)?;
         new.write_all(text.as_bytes())?;
         new.as_file().sync_all()?;
-        new.persist(file).map_err(|error| error.error)?;
+        let mut new = Some(new);
+        replace::while_held(file, || match new.take().map(|new| new.persist(file)) {
+            Some(Err(error)) => {
+                new = Some(error.file);
+                Err(error.error)
+            }
+            _ => Ok(()),
+        })?;
         Ok(())
     }
 }

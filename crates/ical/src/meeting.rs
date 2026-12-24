@@ -82,6 +82,8 @@ impl Own {
             (name, own.cloned().collect())
         })
         .collect();
+        // What takes place again, or whoever is invited again, is asked again.
+        let is_off = event.status() == Status::Cancelled;
         Self {
             alarms,
             properties,
@@ -89,7 +91,8 @@ impl Own {
                 .attendees()
                 .into_iter()
                 .filter(|person| {
-                    person.answer != Answer::NeedsAction
+                    !is_off
+                        && person.answer != Answer::NeedsAction
                         && me.iter().any(|mine| mine.is_same(&person.address))
                 })
                 .map(|person| (person.address, person.answer))

@@ -3,7 +3,7 @@
 
 use jiff::Timestamp;
 use libfuzzer_sys::fuzz_target;
-use my_mail_ical::{Address, Answer, Calendar, Message, Parties, Verdict, zone_named};
+use my_mail_ical::{Address, Answer, Calendar, InMail, Message, Parties, Verdict, zone_named};
 
 fuzz_target!(|bytes: &[u8]| {
     let mut parts = bytes.splitn(2, |byte| *byte == 1);
@@ -13,6 +13,13 @@ fuzz_target!(|bytes: &[u8]| {
     let (Ok(held), Ok(Some(message))) = (Calendar::read(held), Message::read(came)) else {
         return;
     };
+    // Said twice it is the same, whatever it is.
+    let method = message.method.name();
+    let once = Message::of_mail([(method, came)]);
+    assert!(once == Message::of_mail([(method, came), (method, came)]));
+    if let InMail::One(one) = once {
+        assert!(*one == message);
+    }
     let zone = zone_named("Europe/Berlin").unwrap();
     let from = Address::mailbox("a@example.com");
     for me in [Address::mailbox("a@example.com"), Address::mailbox("b@example.com")] {
@@ -37,6 +44,10 @@ fuzz_target!(|bytes: &[u8]| {
             let now = Timestamp::UNIX_EPOCH;
             let _ = series.to_request(now).to_text();
             let _ = series.to_answer(None, &me[0], Answer::Accepted, "x", now, &zone);
+            let mut let_in = series.clone();
+            if let_in.let_in(&me, &me[0], "x") {
+                assert!(let_in.to_answer(None, &me[0], Answer::Accepted, "x", now, &zone).is_some());
+            }
             let _ = series.to_cancellation(None, &[], "x", now, &zone);
         }
     }

@@ -1487,7 +1487,8 @@ base app nor `QTWEBENGINEPROCESS_PATH` nor a further QML directory is needed. Ou
 
 `app/tests/mail_view.rs` runs the view in the real engine, in the sandbox: the hostile messages with and
 without the sanitiser against a server that must see no connection, allowed pictures, parts of other messages,
-links, keys, the wheel, find, the marks of a search, copy, PDF, and a page process that is killed.
+links, keys, the wheel, find, the marks of a search, copy, PDF, and a page process that is killed. That no file is opened and
+that the page's process is locked in is asked of each system in its own way (`app/tests/watched`, `app/tests/page_process`).
 
 ## 8. Writing mail
 
@@ -3011,9 +3012,35 @@ filters are read from it and written into it.
 
 | Event | Meaning |
 | --- | --- |
-| `Results(SearchResults)` | `here` rows of this computer (`more_here`: at least so many), then `on_server` rows; `people`; `back_to` for "back to 15 September"; `waiting`: messages not in the index yet; `server`: `Ready`, `Offline`, `Searching`, `Done{cut, failed}` or `Unavailable` (only `is:unread`, which the server cannot be asked). Another `revision` means other rows. |
+| `Results(SearchResults)` | `here` rows of this computer (`more_here`: at least so many), then `on_server` rows; `people`; `back_to` for "back to 15 September"; `waiting`: messages not in the index yet; `server`: `Ready`, `Offline`, `Searching{accounts}` (those still asked), `Done{asked, cut, failed, left_out}` or `Unavailable` (no account's server can be asked it, as `is:unread` with Microsoft accounts alone). `left_out` are the accounts whose server knows nothing of the query where another's does; `cut` are those that gave only a part and give no more. Where only rows further down are still to be had, nothing is said. Another `revision` means other rows. |
 | `Rows{search, revision, first, rows}` | `Stored(FoundMessage)` or `OnServer(ServerMessage)`; `ResultRow::key` is what `Open` takes. |
 | `Opened`, `OpenFailed`, `Choices`, `Recents`, `Failed` | |
+
+- **One query, every server's words** (`Client::search`, 2026-12-24). Each adapter says what its server knows and leaves the rest out, so a
+  server finds more and never less; what a message says of itself is looked at here (`admits`; in the IMAP adapter also people and subjects,
+  `names`, because such a server finds `joanna` for `from:ann`). `Client::can_search` says whether anything is left to ask.
+
+  | | Microsoft | Gmail | IMAP |
+  | --- | --- | --- | --- |
+  | Words | whole, or their beginning | whole, with their other forms | letters anywhere |
+  | Not asked for | read, flagged, category | category | category, smaller; excluded words, people and subjects |
+  | Looked at in the adapter | – | – | files and their names, people, subjects, excluded words |
+  | Dates | days, one wider on each side | seconds | days, two wider on each side |
+  | At once | all, at most 1,000 | 100 | 200, of each folder 50 |
+  | What is typed | in quotes, or letters and digits | the same | strings or literals; `SEARCH` has no other place for it |
+
+- **Excluded words at a mail server** (`has_unwanted`): `NOT TEXT "art"` would hide a party without a word. What stands over a message (subject,
+  people, names of files) is looked at here in each, as a server can miss a word in an encoded subject. Of what was found, a hundred at a time,
+  the server is asked which have the letters in their texts; the first 64 KB of those are read, looked through on another thread, and the word
+  itself decides. A text that is not given leaves its message in.
+- **Large folders at a mail server**: where a server cannot give only the newest (`PARTIAL`), a folder is searched in portions of 50,000
+  messages, the newest first, until enough are found. A list of them all would not fit into one line of the answer.
+- **Long answers go on where somebody looks** (`Found::next`): a part says up to which date it is complete, and the next is asked for when
+  rows near that place are looked at, at most 1,000 messages and 20 parts for an account. A mail server's page ends after 10 s, with the
+  folders it did not reach left for the next.
+- **Accounts do not wait for each other.** Results are shown as they come; an account gets two minutes for a part and is "slow to answer" then.
+  A part that fails takes away nothing that was found, and "Try again" goes on from there, or from the beginning when the place where it was is
+  what the server refused.
 
 - **Without the hub**, on the interface's thread: `filters_set`, `set_filter`, `clear_filter`, `mail_from` for the pills,
   `SearchMarks` for `marksOf`, `utf16_marks` for a row's `Snippet::matches`.
@@ -3543,6 +3570,7 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
 | --- | --- | --- | --- | --- |
 | Folders | `my_mail_system::folders` | XDG | `%LOCALAPPDATA%\my-mail`: a database must not roam | `~/Library` |
 | Private folders and files | `my_mail_system::private` | modes 0700 and 0600 | rights for the user and the system, handed down, nothing taken from above | modes |
+| Replacing a file | `my_mail_system::replace` | one step | the same; for a second again while a virus scanner has the file open | one step |
 | A file from the internet | `private::mark_from_the_internet` | no such note | `Zone.Identifier` | `com.apple.quarantine` |
 | Links and files | `core/src/accounts/portal/` | the `OpenURI` portal | `ShellExecuteExW` | `NSWorkspace` |
 | File dialogs | `core/src/chooser/` | the `FileChooser` portal | the system's, by `rfd` | the same |
@@ -3566,6 +3594,8 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
   the database's files. It is looked at first, because closing a folder goes through all that is in it. A file that belongs to the
   administrators counts as the user's: Windows gives them what an administrator makes. Files that SQLite makes beside the database have the folder's rights, so in a folder that is
   not my-mail's own, which only a test chooses, they are as open as that folder.
+  These files are looked at in a way that keeps them from being deleted meanwhile (`open_beside`): Windows keeps the name of a deleted file until everybody has closed it, and
+  a journal that is still there makes the next connection undo a change that was done.
 - **The pipe** has the user's id and the session's in its name. Only the user may open it, and whoever knocks makes sure that it is the user's before a word
   is said. Another user can take the name first; then this user's starts don't find each other, and nothing is given away. That is accepted.
 - **What Qt knows of the system** (`app/shims/system_facts.cpp`) is told to the core, which decides what it means, by the same rules as the portals'

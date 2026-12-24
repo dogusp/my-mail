@@ -43,6 +43,31 @@ async fn folders_have_roles_and_counts() {
     }
 }
 
+/// `STATUS` is never sent for the folder that is open, and its counts are the same all the same.
+#[tokio::test]
+async fn the_open_folder_is_counted_too() {
+    for capabilities in [EVERYTHING, CONDSTORE, PLAIN, BARE] {
+        for name in ["INBOX", "Archive"] {
+            let fake = Fake::new(capabilities);
+            fake.folder(name, |folder| {
+                for number in 1..=3 {
+                    folder.add(&common::mail(number));
+                }
+                folder.flag(2, "\\Seen", true);
+            });
+            let mut connection = fake.connect().await;
+            let name = named(name);
+            connection.open(&name).await.unwrap();
+            // Another program adds one meanwhile.
+            fake.folder(&name.to_text(), |folder| folder.add(&common::mail(4)));
+            let status = connection.folder_status(&name).await.unwrap();
+            assert_eq!((status.messages, status.unseen), (Some(4), Some(3)));
+            assert_eq!(status.uid_next, Some(common::uid(5)), "{capabilities}");
+            assert_eq!(status.uid_validity, Some(common::validity(7)));
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_extended_list_that_is_refused_is_asked_for_plainly() {
     let fake = Fake::new(EVERYTHING);

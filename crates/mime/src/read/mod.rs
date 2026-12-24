@@ -11,7 +11,9 @@ mod tree;
 
 use std::fmt;
 
-pub use content::{Block, BodyText, Content, ContentFile, FileRole, MAX_BODY_BYTES, ProtectedPart};
+pub use content::{
+    Block, BodyText, Content, ContentFile, FileRole, MAX_BODY_BYTES, MeetingPart, ProtectedPart,
+};
 pub use flowed::unflow;
 pub use message::{MessageView, decode_header_text};
 pub(crate) use part::Counter;

@@ -1,0 +1,29 @@
+[package]
+name = "my-mail-meeting-mail"
+description = "The mails about meetings: answers, invitations, changes and cancellations, with their words and their calendar text. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Dates and time zones, as in crates/ical.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "tzdb-bundle-platform"] }
+# Recipients and the headers of a conversation.
+my-mail-compose.workspace = true
+# The meetings themselves, and the text programs read.
+my-mail-ical.workspace = true
+# The message that is sent.
+my-mail-mime.workspace = true
+my-mail-model.workspace = true
+# What the user agreed to, compared before it is sent. In the tree already.
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

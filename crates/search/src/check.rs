@@ -4,12 +4,13 @@
 //! is read or flagged, its categories, its exact time. The messages it returns say all of that
 //! themselves, and are checked here by the rules the local index searches by.
 
-use my_mail_model::{FolderId, Timestamp};
+use my_mail_model::{FolderId, Mailbox, Timestamp};
 
 use crate::dates::Calendar;
 use crate::highlight::Needle;
+use crate::index::fold_people;
 use crate::local::{Places, time_of};
-use crate::query::{Filter, Query, State, Term};
+use crate::query::{Filter, Query, State, Term, Text};
 
 /// What a message says of itself.
 #[derive(Clone, Copy)]
@@ -111,6 +112,87 @@ fn holds(
     })
 }
 
+/// What stands over a message: whom it is from and to, and what it is about. `Debug` shows nothing of it.
+#[derive(Clone, Copy)]
+pub struct Headers<'a> {
+    /// Its subject.
+    pub subject: &'a str,
+    /// Who it is from; its sender too when that is someone else.
+    pub from: &'a [Mailbox],
+    /// Who is on the To line.
+    pub to: &'a [Mailbox],
+    /// Who is on the Cc line.
+    pub cc: &'a [Mailbox],
+}
+
+impl std::fmt::Debug for Headers<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Headers").finish_non_exhaustive()
+    }
+}
+
+/// Whether the people and the subject of a message are as asked for, by the rules the local index searches by. For servers that look
+/// for letters wherever they are, and find `joanna` for `from:ann`; nothing else of the query is looked at.
+#[must_use]
+pub fn names(query: &Query, headers: &Headers<'_>, places: &Places<'_>) -> bool {
+    // A message is from one, so of several any may be true.
+    let mut from: Option<bool> = None;
+    for item in query.items() {
+        let Term::Filter(filter) = item.term() else {
+            continue;
+        };
+        let holds = match filter {
+            Filter::From(text) => is_one_of(text, headers.from, places),
+            Filter::To(text) => is_one_of(text, headers.to, places),
+            Filter::Cc(text) => is_one_of(text, headers.cc, places),
+            Filter::Subject(text) => Needle::new(text).map(|needle| needle.is_in(headers.subject)),
+            _ => None,
+        };
+        let Some(holds) = holds else { continue };
+        if matches!(filter, Filter::From(_)) && !item.is_excluded() {
+            from = Some(from.unwrap_or(false) || holds);
+        } else if holds == item.is_excluded() {
+            return false;
+        }
+    }
+    from != Some(false)
+}
+
+/// Whether a word or phrase nobody wants to see is in a message: over it, in its text, or in the name of a file. By the rules
+/// the local index searches by, for servers that look for letters wherever they are and would leave out a party for `-art`.
+#[must_use]
+pub fn has_unwanted(query: &Query, headers: &Headers<'_>, files: &[String], text: &str) -> bool {
+    let people = [headers.from, headers.to, headers.cc].map(fold_people);
+    query
+        .items()
+        .iter()
+        .filter(|item| item.is_excluded())
+        .filter_map(|item| match item.term() {
+            Term::Word(text) | Term::Phrase(text) => Needle::new(text),
+            _ => None,
+        })
+        .any(|needle| {
+            needle.is_in(headers.subject)
+                || people.iter().any(|people| needle.is_in(people))
+                || files.iter().any(|name| needle.is_in(name))
+                || needle.is_in(text)
+        })
+}
+
+/// Whether one of these people is meant; `None` when nobody is.
+fn is_one_of(text: &Text, people: &[Mailbox], places: &Places<'_>) -> Option<bool> {
+    let me = places.me(text);
+    let needles: Vec<Needle> = if me.is_empty() {
+        Needle::new(text).into_iter().collect()
+    } else {
+        me.into_iter()
+            .filter_map(|address| Needle::from_str(address, false))
+            .collect()
+    };
+    let people = fold_people(people);
+    (!needles.is_empty()).then(|| needles.iter().any(|needle| needle.is_in(&people)))
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::civil::date;
@@ -154,6 +236,102 @@ mod tests {
         let now = date(2026, 12, 22).at(9, 0, 0, 0).in_tz("UTC").unwrap();
         let calendar = Calendar::at(&now, Weekday::Monday);
         admits(&Query::parse(query), facts, &places, &calendar)
+    }
+
+    #[test]
+    fn people_and_subjects_are_those_the_index_would_find() {
+        let person = |name: &str, address: &str| Mailbox {
+            name: my_mail_model::DisplayName::new(name),
+            address: my_mail_model::ClaimedAddress::new(address),
+        };
+        let from = [
+            person("Ann Lee", "lee@example.org"),
+            person("", "assistant@example.org"),
+        ];
+        let headers = Headers {
+            subject: "Büro budget",
+            from: &from,
+            to: &[person("Joanna", "jo@example.com")],
+            cc: &[],
+        };
+        let places = Places {
+            accounts: &[],
+            folders: &[],
+        };
+        for (query, expected) in [
+            ("", true),
+            ("anything category:red larger:5mb", true),
+            ("from:ann", true),
+            ("from:an", true),
+            ("from:\"an\"", false),
+            ("from:assist", true),
+            ("from:joanna", false),
+            ("from:joanna from:lee", true),
+            ("from:ee", false),
+            ("-from:ann", false),
+            ("-from:nn", true),
+            ("to:ann", false),
+            ("-to:ann", true),
+            ("to:joanna cc:joanna", false),
+            ("-cc:joanna", true),
+            ("subject:buro", true),
+            ("subject:\"buro budget\"", true),
+            ("subject:udget", false),
+            ("-subject:budget", false),
+            // Nobody is meant.
+            ("from:! -to:!", true),
+        ] {
+            let found = names(&Query::parse(query), &headers, &places);
+            assert_eq!(found, expected, "{query}");
+        }
+        assert_eq!(format!("{headers:?}"), "Headers { .. }");
+    }
+
+    #[test]
+    fn unwanted_words_are_those_the_index_would_find() {
+        let ann = [Mailbox {
+            name: my_mail_model::DisplayName::new("Ann Lee"),
+            address: my_mail_model::ClaimedAddress::new("lee@example.org"),
+        }];
+        let headers = Headers {
+            subject: "Büro budget",
+            from: &ann,
+            to: &[],
+            cc: &[],
+        };
+        let files = ["Offer final.pdf".to_owned()];
+        let text = "The party plans of March";
+        for (query, expected) in [
+            ("", false),
+            // Only what is not to be there counts.
+            ("party budget", false),
+            ("-art", false),
+            ("-part", true),
+            ("-\"part\"", false),
+            ("-PARTY", true),
+            ("-\"party plans\"", true),
+            ("-\"plans party\"", false),
+            ("-buro", true),
+            ("-lee", true),
+            ("-offer", true),
+            ("-zebra -march", true),
+            // Filters are asked of the server.
+            ("-from:ann -subject:budget", false),
+            ("-!", false),
+        ] {
+            let found = has_unwanted(&Query::parse(query), &headers, &files, text);
+            assert_eq!(found, expected, "{query}");
+        }
+        // Whoever it was written to counts too.
+        for (to, cc) in [(ann.as_slice(), [].as_slice()), (&[], &ann)] {
+            let headers = Headers {
+                subject: "",
+                from: &[],
+                to,
+                cc,
+            };
+            assert!(has_unwanted(&Query::parse("-ann"), &headers, &[], ""));
+        }
     }
 
     #[test]

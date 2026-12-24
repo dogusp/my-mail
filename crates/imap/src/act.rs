@@ -233,6 +233,9 @@ impl Connection {
         acted.undone = acted.undone.union(&uids(undone));
         acted.gone = acted.gone.union(&batch.gone);
         acted.unknown = batch.unreadable.union(&batch.left);
+        if !acted.unknown.is_empty() {
+            acted.error = batch.busy.map(ImapError::Unavailable);
+        }
         acted.unknown.is_empty()
     }
 

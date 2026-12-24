@@ -230,3 +230,22 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   is no room. Neutral greys in place of the cool graphite, my-kde's eight accents in place of Ubuntu's ten. With them: the
   reading pane stands on the list's ground; the selected message takes the accent in full with white words, folders a tint; the
   gear and the "Press ?" hint move into the main menu; an accent that no longer exists becomes the nearest one without asking.
+- **Boards Small 2, Small 3 and Small 4, and the sentences without a board, approved by the owner** (2026-12-24): the small
+  parts of Small 2, invitations by mail (Small 3), import and saving (Small 4). With them: calendars and contacts are also
+  brought in from files and saved to files (`.ics`, `.vcf`, Google Takeout, `.pst`); a "Choose a folder…" button; messages
+  that are already in other folders of the account come in again. Without a drawing, worded in `docs/DESIGN.md`: the spelling
+  hints for Windows and macOS, Gmail's automatic replies and rules, bringing old mail into Microsoft, the results and losses of
+  an import, search over several accounts, what is lost when a calendar or an account is removed, and the calendar's rare
+  states (clock changes, repetitions that can't be shown in full or worked out).
+- **Changing a whole series at Microsoft asks first when single meetings would lose what is different in them** (approved by
+  the owner, 2026-12-24; it changes what was approved before): "Change the whole series?" with their number; with none it asks
+  nothing. A hidden calendar of one's own still reminds, a colleague's or a subscribed one never does.
+- **The rare states of encrypted mail, and the rest of deleting a calendar, approved by the owner without a drawing**
+  (2026-12-24), worded in `docs/DESIGN.md` §3.39 to §3.41 and §3.27: why a message can't be opened (no "Open anyway"), what a
+  doubtful signature means, nothing sent readable in place of encrypted, a server that doesn't answer is not "no key", and
+  passphrases that are easy to guess are refused.
+- **The small texts that had no approval noted, approved by the owner without a drawing** (2026-12-24), worded in
+  `docs/DESIGN.md`: an invitation that may not have been sent and earlier meetings changed by Microsoft (§3.29), a key part kept
+  elsewhere, no Encrypt button for an account without a key, sixteen groups for keys of version 6, a passphrase gone from the
+  keyring (§3.39 to §3.41), and the "not drawn" rows of §6. Two texts still to be written follow the same voice: the "Contacts"
+  switch of an account (§3.35) and what encryption doesn't do in the first release (§3.41).

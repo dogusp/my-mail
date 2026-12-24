@@ -63,6 +63,8 @@ pub(crate) struct Pace {
     /// How long after something was written the results are looked at again: a sync writes many pages
     /// in a row.
     pub(crate) refresh: Duration,
+    /// How long one server may take for a part of an answer. The others' results are shown meanwhile.
+    pub(crate) patience: Duration,
     /// The indexer's.
     pub(crate) indexer: indexer::Pace,
 }
@@ -71,6 +73,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             refresh: Duration::from_millis(500),
+            patience: Duration::from_mins(2),
             indexer: indexer::Pace::default(),
         }
     }

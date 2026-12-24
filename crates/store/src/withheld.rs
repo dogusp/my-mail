@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use my_mail_model::DraftId;
+use my_mail_system::replace;
 
 use crate::contents::{is_directory, private_directory};
 use crate::files::DataDirectory;
@@ -115,7 +116,8 @@ impl Place {
         }
         if let ([old], [new]) = (old.as_slice(), new.as_slice()) {
             let new = self.directory.join(new);
-            fs::rename(self.directory.join(old), &new).map_err(|error| self.failed(&new, error))?;
+            replace::rename(&self.directory.join(old), &new)
+                .map_err(|error| self.failed(&new, error))?;
         } else {
             // Whatever ends this half way, no order counts again by it.
             for name in new {
@@ -125,7 +127,8 @@ impl Place {
             self.flush()?;
             for name in old {
                 let path = self.directory.join(name);
-                fs::remove_file(&path).map_err(|error| self.failed(&path, error))?;
+                replace::while_held(&path, || fs::remove_file(&path))
+                    .map_err(|error| self.failed(&path, error))?;
             }
         }
         self.flush()

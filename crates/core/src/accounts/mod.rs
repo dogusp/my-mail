@@ -451,4 +451,4 @@ pub(crate) async fn assemble<R: Records, V: Vault, B: Browser>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

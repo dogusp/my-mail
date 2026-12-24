@@ -6,8 +6,8 @@ mod common;
 
 use common::{at, berlin, calendar, times};
 use my_mail_ical::{
-    Address, Answer, Attendee, Calendar, CalendarTime, Event, Ignored, InstanceId, Message, Method,
-    Organizer, Parties, Rule, SentBy, Series, ShowAs, Status, Trigger, Update, Verdict,
+    Address, Answer, Attendee, Calendar, CalendarTime, Event, Ignored, InMail, InstanceId, Message,
+    Method, Organizer, Parties, Rule, SentBy, Series, ShowAs, Status, Trigger, Update, Verdict,
 };
 
 const MARA: &str = "mara@example.com";
@@ -544,7 +544,15 @@ fn another_time_is_proposed() {
     let (start, end) = (local("20261222T160000"), local("20261222T170000"));
     let me = mailbox(JONAS);
     let proposal = at_jonas()
-        .to_proposal(id, &me, (&start, &end), "Dentist", at(NOW), &berlin())
+        .to_proposal(
+            id,
+            &me,
+            Answer::Tentative,
+            (&start, &end),
+            "Dentist",
+            at(NOW),
+            &berlin(),
+        )
         .unwrap();
     assert_eq!(proposal.method(), Some("COUNTER"));
     let Verdict::Proposed {
@@ -730,4 +738,260 @@ fn an_invitation_by_google_is_answered() {
         assert!(text.contains(part), "{part}");
     }
     assert!(!text.contains("VALARM") && !text.contains("room4"));
+}
+
+#[test]
+fn another_time_goes_with_a_maybe_or_a_no() {
+    let (start, end) = (local("20261222T160000"), local("20261222T170000"));
+    let propose = |answer| {
+        let id = Some(occurrence("22"));
+        let me = mailbox(JONAS);
+        at_jonas().to_proposal(id, &me, answer, (&start, &end), "", at(NOW), &berlin())
+    };
+    for answer in [Answer::Tentative, Answer::Declined] {
+        let Verdict::Proposed { by, .. } =
+            judge(&propose(answer).unwrap(), MARA, JONAS, Some(&meeting()))
+        else {
+            panic!();
+        };
+        assert_eq!(by.who.answer, answer);
+    }
+    for answer in [Answer::Accepted, Answer::NeedsAction, Answer::Delegated] {
+        assert_eq!(propose(answer), None, "{answer:?}");
+    }
+}
+
+#[test]
+fn who_is_not_named_can_answer_and_the_organiser_decides() {
+    const NINA: &str = "nina@example.com";
+    let request = meeting().to_request(at(NOW));
+    let named = updated(judge(&request, JONAS, MARA, None));
+    assert!(named.is_named);
+    let mut held = updated(judge(&request, NINA, MARA, None));
+    assert!(!held.is_named && !held.asks && held.is_new);
+
+    let (nina, list) = (mailbox(NINA), mailbox("team@example.com"));
+    let answer =
+        |series: &Series| series.to_answer(None, &nina, Answer::Accepted, "", at(NOW), &berlin());
+    assert_eq!(answer(&held.series), None);
+    assert!(held.series.let_in(&[list], &nina, "Nina"));
+    let reply = answer(&held.series).unwrap();
+    assert_eq!(reply.series[0].master().unwrap().attendees().len(), 1);
+    let Verdict::Answered { answers, .. } = judge(&reply, MARA, NINA, Some(&meeting())) else {
+        panic!();
+    };
+    assert!(answers[0].is_uninvited && answers[0].sent_by == SentBy::Themselves);
+    assert!(!judge(&reply, MARA, NINA, Some(&meeting())).is_trusted());
+
+    // The change of a series that is about them.
+    let changed = updated(judge(
+        &meeting().to_request(at(LATER)),
+        JONAS,
+        MARA,
+        Some(&at_jonas()),
+    ));
+    assert!(changed.is_named);
+}
+
+#[test]
+fn nobody_is_let_in_twice() {
+    let before = at_jonas();
+    let jonas = mailbox(JONAS);
+    for (mine, who) in [
+        (vec![], jonas.clone()),
+        (vec![jonas.clone()], mailbox("jonas@example.net")),
+        (vec![mailbox(MARA)], mailbox("mara@example.net")),
+    ] {
+        let mut series = before.clone();
+        assert!(!series.let_in(&mine, &who, "x"));
+        assert_eq!(series, before);
+    }
+    // Invited to one occurrence, they answer for that one and not for all.
+    let mut one = meeting();
+    let event = one.change(occurrence("22"), &berlin()).unwrap();
+    let mut people = event.attendees();
+    people.push(Attendee::new(mailbox("nina@example.com"), "Nina"));
+    event.set_attendees(&people);
+    assert!(!one.let_in(&[], &mailbox("nina@example.com"), "Nina"));
+}
+
+#[test]
+fn an_answer_from_another_address_says_whose_it_is() {
+    let (jonas, other) = (mailbox(JONAS), mailbox("jonas@example.net"));
+    let answer = |series: &Series| {
+        series
+            .to_answer(None, &jonas, Answer::Accepted, "", at(NOW), &berlin())
+            .unwrap()
+    };
+    let sent_by = |calendar: &Calendar| {
+        calendar.series[0].master().unwrap().attendees()[0]
+            .sent_by
+            .clone()
+    };
+    let mut reply = answer(&at_jonas());
+    reply.set_answer_sent_by(&jonas);
+    assert_eq!(sent_by(&reply), None, "they send it themselves");
+    reply.set_answer_sent_by(&other);
+    assert_eq!(sent_by(&reply), Some(other.clone()));
+    let Verdict::Answered { answers, .. } =
+        judge(&reply, MARA, "jonas@example.net", Some(&meeting()))
+    else {
+        panic!();
+    };
+    assert!(answers[0].who.address.is_same(&jonas));
+
+    // What somebody else once sent for them is not in their own next answer.
+    let mut held = at_jonas();
+    let event = held.master_mut().unwrap();
+    let mut people = event.attendees();
+    for person in &mut people {
+        person.sent_by = Some(other.clone());
+    }
+    event.set_attendees(&people);
+    assert_eq!(sent_by(&answer(&held)), None);
+
+    // An invitation speaks for the organiser.
+    let mut request = meeting().to_request(at(NOW));
+    let before = request.clone();
+    request.set_answer_sent_by(&other);
+    assert_eq!(request, before);
+}
+
+#[test]
+fn an_organiser_can_take_no_other_time() {
+    let says = |line: &str| {
+        let text = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20261215T090000Z\r\n{line}END:VEVENT\r\n\
+             END:VCALENDAR\r\n"
+        );
+        let calendar = Calendar::read(text.as_bytes()).unwrap();
+        calendar.series[0].master().unwrap().takes_proposals()
+    };
+    assert!(says(""));
+    assert!(says("X-MICROSOFT-DISALLOW-COUNTER:FALSE\r\n"));
+    assert!(!says("X-MICROSOFT-DISALLOW-COUNTER:TRUE\r\n"));
+    assert!(!says("x-microsoft-disallow-counter: true\r\n"));
+}
+
+/// What a mail with these parts has.
+fn in_mail(parts: &[(&str, &str)]) -> InMail {
+    Message::of_mail(
+        parts
+            .iter()
+            .map(|(method, text)| (*method, text.as_bytes())),
+    )
+}
+
+#[test]
+fn a_mail_has_one_message_or_files() {
+    let request = meeting().to_request(at(NOW)).to_text();
+    let one = InMail::One(Box::new(message(&meeting().to_request(at(NOW)))));
+    assert_eq!(in_mail(&[]), InMail::Nothing);
+    assert_eq!(in_mail(&[("REQUEST", &request)]), one);
+    assert_eq!(in_mail(&[(" request ", &request)]), one);
+    // The same as a version of the text and as a file, which says a little more.
+    let file = request.replace("SUMMARY:Review", "SUMMARY:Review\r\nX-FILE:1");
+    assert_ne!(file, request);
+    assert_eq!(in_mail(&[("REQUEST", &request), ("REQUEST", &file)]), one);
+    // What is no message does not hide the one there is.
+    let broken = ("REQUEST", "BEGIN:VCAL");
+    assert_eq!(in_mail(&[broken, ("REQUEST", &request)]), one);
+
+    let without = request.replace("METHOD:REQUEST\r\n", "");
+    let published = request.replace("METHOD:REQUEST", "METHOD:PUBLISH");
+    let task = request.replace("VEVENT", "VTODO");
+    for (method, text) in [
+        ("CANCEL", &request),
+        ("", &request),
+        ("SOMETHING", &request),
+        ("REQUEST", &without),
+        ("PUBLISH", &published),
+        ("REQUEST", &task),
+        ("REQUEST", &String::new()),
+    ] {
+        assert_eq!(in_mail(&[(method, text)]), InMail::Nothing, "{method}");
+    }
+}
+
+#[test]
+fn a_mail_with_different_messages_has_none_to_show() {
+    let request = meeting().to_request(at(NOW)).to_text();
+    let part = ("REQUEST", request.as_str());
+    let other = request.replace("UID:m1", "UID:m2");
+    let later = meeting().to_request(at(LATER)).to_text();
+    let numbered = request.replace("SEQUENCE:0", "SEQUENCE:1");
+    assert_ne!(numbered, request);
+    for text in [&other, &later, &numbered] {
+        assert_eq!(in_mail(&[part, ("REQUEST", text)]), InMail::Several);
+    }
+    let cancelled = request.replace("METHOD:REQUEST", "METHOD:CANCEL");
+    assert_eq!(in_mail(&[part, ("CANCEL", &cancelled)]), InMail::Several);
+    // Two in one file.
+    let (start, end) = ("BEGIN:VEVENT", "END:VEVENT\r\n");
+    let from = request.find(start).unwrap();
+    let to = request.find(end).unwrap() + end.len();
+    let second = request[from..to].replace("UID:m1", "UID:m2");
+    let both = format!("{}{second}{}", &request[..to], &request[to..]);
+    assert_eq!(in_mail(&[("REQUEST", &both)]), InMail::Several);
+}
+
+#[test]
+fn one_occurrence_is_sent_without_the_series() {
+    let id = occurrence("22");
+    let request = meeting().to_request_for(id, at(LATER), &berlin()).unwrap();
+    let [series] = request.series.as_slice() else {
+        panic!("{request:?}");
+    };
+    assert!(series.master().is_none());
+    let event = &series.changed()[0];
+    assert_eq!(event.start(), Some(local("20261222T130000")));
+    assert_eq!(event.attendees().len(), 2);
+    assert!(!event.repeats().is_series() && event.alarms().is_empty());
+    // Somebody who was invited to nothing else has only that.
+    let update = updated(judge(&request, SAM, MARA, None));
+    assert!(update.is_new && update.asks);
+    let never = meeting().id_of(&local("20270622T130000"), &berlin());
+    let none = meeting().to_request_for(never.unwrap(), at(LATER), &berlin());
+    assert_eq!(none, None);
+}
+
+#[test]
+fn everybody_but_the_organiser_is_asked_again() {
+    let mut series = meeting();
+    let event = series.master_mut().unwrap();
+    let mut people = event.attendees();
+    people.push(Attendee::new(mailbox(MARA), "Mara"));
+    event.set_attendees(&people);
+    for who in [MARA, JONAS] {
+        assert!(event.set_answer(&mailbox(who), Answer::Accepted));
+    }
+    assert!(!event.attendees()[0].asks);
+    event.ask_again();
+    assert_eq!(answer_of(event, MARA), Answer::Accepted);
+    assert_eq!(answer_of(event, JONAS), Answer::NeedsAction);
+    assert_eq!(answer_of(event, SAM), Answer::NeedsAction);
+    assert!(event.attendees()[..2].iter().all(|person| person.asks));
+}
+
+#[test]
+fn one_that_only_takes_longer_has_another_time() {
+    let mut hers = meeting();
+    let change = hers.change(occurrence("22"), &berlin()).unwrap();
+    change.set_time(&local("20261222T130000"), &local("20261222T150000"));
+    change.touch(at(LATER), true);
+    let request = hers
+        .to_request_for(occurrence("22"), at(LATER), &berlin())
+        .unwrap();
+    let update = updated(judge(&request, JONAS, MARA, Some(&at_jonas())));
+    assert!(update.differences.time);
+    // Another place alone is no other time.
+    let mut hers = meeting();
+    let change = hers.change(occurrence("22"), &berlin()).unwrap();
+    change.set_location("Room 5");
+    change.touch(at(LATER), true);
+    let request = hers
+        .to_request_for(occurrence("22"), at(LATER), &berlin())
+        .unwrap();
+    let update = updated(judge(&request, JONAS, MARA, Some(&at_jonas())));
+    assert!(update.differences.place && !update.differences.time);
 }

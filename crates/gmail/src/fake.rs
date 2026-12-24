@@ -1614,6 +1614,8 @@ fn matches(message: &FakeMessage, word: &str) -> Option<bool> {
             .collect::<Option<Vec<bool>>>()
             .map(|each| each.contains(&true));
     }
+    // What is in quotes is text, also when it looks like an operator.
+    let is_text = word.starts_with('"');
     let word = word.replace('"', "");
     let mime = Mime::read(message.raw.clone()).ok()?;
     let seconds = message.date / 1000;
@@ -1623,7 +1625,7 @@ fn matches(message: &FakeMessage, word: &str) -> Option<bool> {
             .unwrap_or_default()
             .to_lowercase()
     };
-    Some(match word.split_once(':') {
+    Some(match word.split_once(':').filter(|_| !is_text) {
         Some(("after", moment)) => seconds > moment.parse().ok()?,
         Some(("before", moment)) => seconds < moment.parse().ok()?,
         Some(("has", "attachment")) => mime.parts().any(|part| has_name(&part)),

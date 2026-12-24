@@ -397,7 +397,7 @@ fn twins(fake: &Fake, folder: &str) {
 }
 
 /// Everything there is, to see that nothing changed.
-fn everything(fake: &Fake) -> Vec<(String, u32, Vec<String>)> {
+pub(super) fn everything(fake: &Fake) -> Vec<(String, u32, Vec<String>)> {
     let state = fake.state();
     let all = state.folders.iter().flat_map(|(name, folder)| {
         folder.mails.iter().map(|mail| {
@@ -843,7 +843,8 @@ async fn a_busy_folder_is_a_server_that_failed_to_say() {
     assert_eq!(answers[0].1, Told::Is(Answer::Gone));
 }
 
-/// A server that is away or busy says nothing about the change: it ends the sending and is no try. An answer about this very step is.
+/// A server that is away or busy says nothing about the change: it ends the sending and is no try. An answer about this very step is,
+/// unless several messages get it.
 #[tokio::test(start_paused = true)]
 async fn a_busy_server_is_not_a_failed_try() {
     let commands = ["UID STORE", "UID MOVE", "UID COPY"];
@@ -851,16 +852,18 @@ async fn a_busy_server_is_not_a_failed_try() {
         ("[UNAVAILABLE] x", Sent::Unknown),
         ("[INUSE] x", Sent::Unknown),
         ("Server busy, try again later", Sent::Unknown),
-        ("[SERVERBUG] x", Sent::Failing),
+        ("[SERVERBUG] x", Sent::Unknown),
         ("[LIMIT] x", Sent::Failing),
+        ("[CORRUPTION] x", Sent::Failing),
     ];
     for capabilities in WAYS {
         for (says, expected) in &ways {
-            for sends_a_move in [false, true] {
-                let fake = Fake::with_mails(capabilities, 2);
+            for (sends_a_move, count) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+                let fake = Fake::with_mails(capabilities, count);
                 let (mailbox, holder, inbox) = ready(&fake).await;
                 let before = everything(&fake);
-                for command in commands {
+                // What fails for several is tried for each.
+                for command in commands.repeat(6) {
                     fake.trick(command, Trick::Say(format!("{{tag}} NO {says}\r\n")));
                 }
                 let send = if sends_a_move {
@@ -868,16 +871,235 @@ async fn a_busy_server_is_not_a_failed_try() {
                 } else {
                     Send::Read(true)
                 };
-                let all = [1, 2].map(|uid| work(&id(&inbox, uid), vec![send.clone()]));
-                let done = mailbox.act(all.to_vec()).await.unwrap();
+                let all = (1..=count).map(|uid| work(&id(&inbox, uid), vec![send.clone()]));
+                let done = mailbox.act(all.collect()).await.unwrap();
                 let results: Vec<_> = done.report.into_iter().map(|(_, one)| one).collect();
-                let at = format!("{capabilities} {says} {sends_a_move}");
-                assert_eq!(results, vec![vec![expected.clone()]; 2], "{at}");
+                let at = format!("{capabilities} {says} {sends_a_move} {count}");
+                assert_eq!(results.len(), count as usize, "{at}");
+                assert!(
+                    results.iter().all(|one| one[..] == [expected.clone()]),
+                    "{at}: {results:?}"
+                );
                 assert_eq!(done.stopped.is_some(), *expected == Sent::Unknown, "{at}");
                 assert_eq!(everything(&fake), before, "{at}");
+                if *expected == Sent::Failing && count == 2 {
+                    // One command for both says nothing about either. Each alone is the same: it is the server.
+                    let all = [1, 2].map(|uid| work(&id(&inbox, uid), vec![send.clone()]));
+                    let done = mailbox.act(all.to_vec()).await.unwrap();
+                    let results: Vec<_> = done.report.into_iter().map(|(_, one)| one).collect();
+                    assert_eq!(results, vec![vec![Sent::Unknown]; 2], "{at}");
+                    assert!(done.stopped.is_some(), "{at}");
+                    assert_eq!(everything(&fake), before, "{at}");
+                }
             }
         }
     }
+}
+
+/// The same for what is deleted for good: a message nobody answered about is not named, and what ended it is.
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_no_answer_about_a_deletion() {
+    let busy = |says: &str| Trick::Say(format!("{{tag}} NO {says}\r\n"));
+    // While the message is looked at, while it is marked, and while it is taken away.
+    for step in ["LIST", "UID FETCH", "UID STORE", "UID EXPUNGE"] {
+        for (trick, is_outage) in [
+            (busy("[UNAVAILABLE] x"), true),
+            (busy("[INUSE] x"), true),
+            (busy("Server busy, try again later"), true),
+            (Trick::Cut, true),
+            (Trick::DoAndCut, true),
+            (busy("[SERVERBUG] x"), true),
+            (busy("[SERVERBUG] one"), true),
+            (busy("[LIMIT] one"), step == "LIST"),
+            (busy("[LIMIT] two"), true),
+        ] {
+            let count = if format!("{trick:?}").contains("one") {
+                1
+            } else {
+                2
+            };
+            let fake = Fake::with_mails(EVERYTHING, count);
+            let (mailbox, _, inbox) = ready(&fake).await;
+            let work = || -> Vec<DeletionWork> {
+                let all = (1..=count).map(|uid| deletion(id(&inbox, uid), &inbox, None));
+                all.collect()
+            };
+            // A refusal is narrowed down message by message.
+            for _ in 0..12 {
+                fake.trick(step, trick.clone());
+            }
+            let at = format!("{step}: {trick:?}");
+            let mut done = mailbox.delete_forever(work()).await;
+            if is_outage && done.stopped.is_none() {
+                // One command for both says nothing about either. Then each goes alone.
+                assert!(
+                    at.contains("two") && done.results.len() == 2,
+                    "{at}: {done:?}"
+                );
+                done = mailbox.delete_forever(work()).await;
+            }
+            assert_eq!(done.stopped.is_some(), is_outage, "{at}: {done:?}");
+            if is_outage {
+                assert_eq!(done.results, [], "{at}");
+            } else {
+                assert_eq!(done.results.len(), 1, "{at}");
+                for (_, result) in &done.results {
+                    assert!(matches!(result, DeletionResult::Failing(_)), "{at}");
+                }
+            }
+            fake.state().tricks.clear();
+            let done = mailbox.delete_forever(work()).await;
+            assert!(done.stopped.is_none(), "{at}: {done:?}");
+            for (_, result) in &done.results {
+                assert_eq!(*result, DeletionResult::Gone, "{at}");
+            }
+            assert_eq!(done.results.len(), count as usize, "{at}");
+        }
+    }
+}
+
+/// A bug of the server ends no change, however long it lasts and however few are waiting. It is a message's own when others go through.
+#[tokio::test(start_paused = true)]
+async fn a_bug_of_the_server_ends_no_change() {
+    let fake = Fake::with_mails(EVERYTHING, 3);
+    let (mailbox, holder, inbox) = ready(&fake).await;
+    let archive = holder.token("Archive");
+    let bug = || Trick::Say("{tag} NO [SERVERBUG] x\r\n".to_owned());
+    for _ in 0..30 {
+        fake.trick("UID STORE", bug());
+        let one = work(&id(&inbox, 1), vec![Send::Read(true)]);
+        let done = mailbox.act(vec![one]).await.unwrap();
+        assert_eq!(done.report[0].1, [Sent::Unknown]);
+        assert_eq!(done.stopped.unwrap().kind(), ErrorKind::ServiceUnavailable);
+        fake.trick("UID STORE", bug());
+        let one = deletion(id(&inbox, 1), &inbox, None);
+        let done = mailbox.delete_forever(vec![one]).await;
+        assert_eq!(done.results, []);
+        assert_eq!(done.stopped.unwrap().kind(), ErrorKind::ServiceUnavailable);
+    }
+    // The server works for another message, so this one's failure is a try.
+    fake.trick("UID STORE", bug());
+    let both = vec![
+        work(&id(&inbox, 1), vec![Send::Read(true)]),
+        work(&id(&inbox, 2), vec![to(&archive)]),
+    ];
+    let done = mailbox.act(both).await.unwrap();
+    assert!(done.stopped.is_none());
+    assert_eq!(done.report[0].1, [Sent::Failing]);
+    assert!(matches!(done.report[1].1[..], [Sent::Moved(_)]));
+}
+
+/// A failure of the server's own is one message's fault until another message gets it too, at once or the next time, and nothing went
+/// through in between.
+#[tokio::test(start_paused = true)]
+async fn a_fault_that_goes_round_is_the_servers() {
+    for deletes in [false, true] {
+        let fake = Fake::with_mails(EVERYTHING, 4);
+        let (mailbox, _, inbox) = ready(&fake).await;
+        // Whether it counted as a try, and whether it ended the sending.
+        let send = async |uids: &[u32]| {
+            if deletes {
+                let work = uids
+                    .iter()
+                    .map(|uid| deletion(id(&inbox, *uid), &inbox, None));
+                let done = mailbox.delete_forever(work.collect()).await;
+                let failing = |one: &DeletionResult| matches!(one, DeletionResult::Failing(_));
+                let counted = done.results.iter().filter(|(_, one)| failing(one)).count();
+                (counted, done.stopped.is_some())
+            } else {
+                let work = uids
+                    .iter()
+                    .map(|uid| work(&id(&inbox, *uid), vec![Send::Read(true)]));
+                let done = mailbox.act(work.collect()).await.unwrap();
+                let failing = |one: &[Sent]| one[..] == [Sent::Failing];
+                let counted = done.report.iter().filter(|(_, one)| failing(one)).count();
+                (counted, done.stopped.is_some())
+            }
+        };
+        let fails = |times: usize| {
+            fake.state().tricks.clear();
+            for _ in 0..times {
+                let bug = Trick::Say("{tag} NO [LIMIT] x\r\n".to_owned());
+                fake.trick("UID STORE", bug);
+            }
+        };
+        fails(9);
+        // The same one again and again comes to an end.
+        assert_eq!(send(&[1]).await, (1, false), "{deletes}");
+        assert_eq!(send(&[1]).await, (1, false), "{deletes}");
+        // Another one: it is the server, and stays so.
+        assert_eq!(send(&[2]).await, (0, true), "{deletes}");
+        assert_eq!(send(&[1]).await, (0, true), "{deletes}");
+        // One command for both, and then one for each.
+        fails(9);
+        assert_eq!(send(&[1, 2]).await, (2, false), "{deletes}");
+        assert_eq!(send(&[1, 2]).await, (0, true), "{deletes}");
+        // It does something again, so the next failure is about its message.
+        fails(0);
+        assert_eq!(send(&[4]).await, (0, false), "{deletes}");
+        fails(9);
+        assert_eq!(send(&[1]).await, (1, false), "{deletes}");
+        // Each alone: the first fails and the other one does not, so it is the first one's fault.
+        fails(1);
+        assert_eq!(send(&[1, 2]).await, (1, false), "{deletes}");
+        // One and the same under another number is not another one.
+        fails(9);
+        assert_eq!(send(&[3]).await, (1, false), "{deletes}");
+        fake.inbox(|inbox| {
+            inbox.validity = 8;
+            for mail in &mut inbox.mails {
+                mail.uid += 10;
+            }
+            inbox.next = 20;
+        });
+        mailbox.client().reset();
+        let again: ServerId = format!("{inbox}.8.13").parse().unwrap();
+        let (counted, stopped) = if deletes {
+            let done = mailbox
+                .delete_forever(vec![deletion(again, &inbox, None)])
+                .await;
+            (done.results.len(), done.stopped.is_some())
+        } else {
+            let done = mailbox.act(vec![work(&again, vec![Send::Read(true)])]);
+            let done = done.await.unwrap();
+            (
+                usize::from(done.report[0].1 == [Sent::Failing]),
+                done.stopped.is_some(),
+            )
+        };
+        assert_eq!((counted, stopped), (1, false), "{deletes}");
+        fake.state().tricks.clear();
+    }
+}
+
+/// A server in trouble is not asked for every message of a long list, one by one.
+#[tokio::test(start_paused = true)]
+async fn a_round_ends_when_the_server_fails_at_everything() {
+    let fake = Fake::with_mails(EVERYTHING, 50);
+    let (mailbox, _, inbox) = ready(&fake).await;
+    let all = || -> Vec<MessageWork> {
+        let all = (1..=50).map(|uid| work(&id(&inbox, uid), vec![Send::Read(true)]));
+        all.collect()
+    };
+    for _ in 0..80 {
+        let bug = Trick::Say("{tag} NO [SERVERBUG] x\r\n".to_owned());
+        fake.trick("UID STORE", bug);
+    }
+    mailbox.act(all()).await.unwrap();
+    let before = fake.count("UID STORE");
+    let done = mailbox.act(all()).await.unwrap();
+    assert_eq!(fake.count("UID STORE") - before, 20);
+    assert!(done.stopped.is_some());
+    assert!(
+        done.report
+            .iter()
+            .all(|(_, one)| one[..] == [Sent::Unknown])
+    );
+    // It is back, and everything is done.
+    fake.state().tricks.clear();
+    let done = mailbox.act(all()).await.unwrap();
+    assert!(done.stopped.is_none());
+    assert!(done.report.iter().all(|(_, one)| one[..] == [Sent::Done]));
 }
 
 /// Whatever the server answers with `OK` and does not do is a try that failed: it is counted, and nothing is lost or changed.

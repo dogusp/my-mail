@@ -120,7 +120,13 @@ impl Connection {
             gone,
             unreadable,
             left,
+            busy,
+            // Those are among the unreadable ones, and stay where they are.
+            failed: _,
         } = self.every_message(folder, uids).await?;
+        if let Some(reply) = busy {
+            return Err(ImapError::Unavailable(reply));
+        }
         let uids: UidSet = originals.iter().map(|record| record.uid).collect();
         let validity = self.open(target).await?.validity;
         let first = self.next_uid().await?;
@@ -211,6 +217,7 @@ impl Connection {
             all.found.extend(batch.found);
             all.gone = all.gone.union(&batch.gone);
             all.unreadable = all.unreadable.union(&batch.unreadable);
+            all.busy = all.busy.or(batch.busy);
             let is_stuck = batch.left.len() >= all.left.len();
             all.left = batch.left;
             if is_stuck {

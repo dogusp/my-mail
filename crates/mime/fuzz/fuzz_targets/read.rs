@@ -68,6 +68,9 @@ fuzz_target!(|bytes: &[u8]| {
         message.references(),
     );
     let _ = (message.importance(), message.protection());
+    let _ = message.authentication_results().count();
+    assert!(content.meetings().all(|part| !part.method().is_empty()));
+    let _ = content.meetings().map(|part| part.text()).count();
     assert_eq!(mime.into_bytes(), bytes);
 });
 

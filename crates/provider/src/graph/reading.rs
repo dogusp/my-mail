@@ -33,6 +33,7 @@ pub(crate) async fn body<T: AccessTokens>(
         content,
         reply_to: people(answer.reply_to),
         bcc: people(answer.bcc),
+        names: None,
         web_link: answer.web_link.map(String::from),
         meeting: None,
         is_whole: true,
@@ -121,7 +122,14 @@ fn from_graph(error: GraphError) -> DownloadError {
     DownloadError::Provider(error.into())
 }
 
-/// Searches the mailbox, or one of its folders.
+/// Whether Microsoft's search knows anything of the query.
+pub(crate) fn can_search(search: Search<'_>) -> bool {
+    Kql::new(search.query, search.places, search.calendar)
+        .expression()
+        .is_some()
+}
+
+/// Searches the mailbox, or one of its folders, to its end: Microsoft gives a thousand messages at most.
 pub(crate) async fn search<T: AccessTokens>(
     client: &GraphClient<T>,
     search: Search<'_>,
@@ -137,5 +145,6 @@ pub(crate) async fn search<T: AccessTokens>(
     Ok(Found {
         messages: found.messages.iter().filter_map(sync::placed).collect(),
         is_cut: found.cut,
+        ..Found::default()
     })
 }

@@ -174,6 +174,10 @@ pub struct State {
     pub refused_with: Option<u32>,
     /// How far its number of messages is off, always.
     pub miscounts: i64,
+    /// The lines it puts on top of a message it is given to keep.
+    pub adds: Vec<u8>,
+    /// What its search does not find yet, by folder, though it is there.
+    pub not_searchable: BTreeMap<String, BTreeSet<u32>>,
     /// It rests so long after every 8 KB.
     pub rests: Option<Duration>,
     /// What the client must never do, and did.
@@ -257,6 +261,8 @@ impl Fake {
                 news: Vec::new(),
                 message_limit: None,
                 refused_with: None,
+                adds: Vec::new(),
+                not_searchable: BTreeMap::new(),
                 rests: None,
                 miscounts: 0,
                 violations: Vec::new(),
@@ -1020,7 +1026,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             }
             found
         });
-        found.retain(|uid| all.contains(uid));
+        found.retain(|uid| all.binary_search(uid).is_ok());
+        if let Some(name) = &self.open
+            && let Some(not_yet) = self.fake.state().not_searchable.get(name)
+            // By their numbers they are found at once.
+            && ["HEADER", "TEXT", "SUBJECT", "FROM", "TO", "CC"].contains(&args[0].as_str())
+        {
+            found.retain(|uid| !not_yet.contains(uid));
+        }
         let list: Vec<String> = found.iter().map(ToString::to_string).collect();
         if ranges {
             let all = if list.is_empty() {
@@ -1120,15 +1133,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
         let target = args[0].text();
         let mut state = self.fake.state();
         let uidplus = state.capabilities.contains("UIDPLUS");
+        let stored = [&state.adds, args.last().unwrap().0.as_slice()].concat();
         let Some(folder) = state.folders.get_mut(&target) else {
             return format!("{tag} NO [TRYCREATE] no such folder\r\n");
         };
-        let uid = folder.add(&args.last().unwrap().0);
+        let uid = folder.add(&stored);
         for arg in &args[1..args.len() - 1] {
             let text = arg.text();
             if let Some(flags) = text.strip_prefix('(') {
                 let flags = flags.trim_end_matches(')').split(' ').map(str::to_owned);
                 folder.mails.last_mut().unwrap().flags = flags.collect();
+            } else {
+                folder.mails.last_mut().unwrap().received = text;
             }
         }
         if let Some(old) = old {

@@ -299,6 +299,9 @@ jobs:
           echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
           "$CARGO_HOME/bin/rustup" toolchain install
 
+      - name: Every package has the same OpenSSL
+        run: packaging/tests/openssl.sh
+
       # `fetch.sh` and `build.sh` both check the archive's SHA-256 (source.txt).
       - name: Build OpenSSL
         run: |

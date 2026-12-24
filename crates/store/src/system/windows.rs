@@ -9,12 +9,16 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 
-use my_mail_system::private;
+use my_mail_system::{private, replace};
 
 /// Opens the link itself and not what it leads to (`FILE_FLAG_OPEN_REPARSE_POINT`).
 const OPEN_LINK: u32 = 0x0020_0000;
 /// Without it no directory is opened (`FILE_FLAG_BACKUP_SEMANTICS`).
 const OPEN_DIRECTORY: u32 = 0x0200_0000;
+/// Others may read (`FILE_SHARE_READ`).
+const SHARE_READ: u32 = 1;
+/// Others may write (`FILE_SHARE_WRITE`).
+const SHARE_WRITE: u32 = 2;
 /// "The operation was stopped on a symbolic link" (`ERROR_STOPPED_ON_SYMLINK`).
 const STOPPED_ON_LINK: i32 = 681;
 
@@ -77,6 +81,21 @@ pub(crate) fn open(path: &Path) -> io::Result<File> {
     )
 }
 
+/// The same for a file beside the database, which nobody can delete meanwhile; SQLite tries again then. With the usual
+/// open it could: Windows then keeps the name until we close the file, and another connection takes the journal of a
+/// change that is done for one that was cut off, and undoes the change.
+pub(crate) fn open_beside(path: &Path) -> io::Result<File> {
+    // It is being deleted right now, or a virus scanner looks at it.
+    let opened = replace::while_held(path, || {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ | SHARE_WRITE)
+            .custom_flags(OPEN_LINK)
+            .open(path)
+    });
+    not_a_link(opened?)
+}
+
 /// `file`, unless it is a link that was opened itself. Asked of the open file, so nothing is swapped in between.
 fn not_a_link(file: File) -> io::Result<File> {
     if file.metadata()?.is_symlink() {
@@ -115,4 +134,45 @@ pub(crate) fn flush_directory(directory: &Path) -> io::Result<()> {
 /// See [`room`](super::room).
 pub(super) fn room(directory: &Path) -> Option<u64> {
     my_mail_system::disk::room(directory)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::*;
+
+    /// SQLite deletes the journal to say that a change is done. While somebody looks at the journal it has to wait; were the
+    /// name still there afterwards, the next connection would undo the change.
+    #[test]
+    fn looking_at_a_journal_does_not_undo_what_is_done() {
+        let place = tempfile::tempdir().unwrap();
+        let database = place.path().join("mail.db");
+        let writer = Connection::open(&database).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE t (x); INSERT INTO t VALUES (1); BEGIN; UPDATE t SET x = 2;",
+            )
+            .unwrap();
+        writer.cache_flush().unwrap();
+        let journal = place.path().join("mail.db-journal");
+        let looked_at = open_beside(&journal).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(looked_at);
+            });
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        assert!(!journal.exists());
+        assert_eq!(
+            open_beside(&journal).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let other = Connection::open(&database).unwrap();
+        let x: i64 = other
+            .query_row("SELECT x FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(x, 2);
+    }
 }

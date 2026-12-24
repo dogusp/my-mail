@@ -9,6 +9,9 @@
 //! among those of this computer, or, where its text is only at the server's, with the server's, but
 //! as the stored message it is.
 //!
+//! **The rest of a long answer.** Where a server gives its answer in parts, the next one is asked for when somebody looks at rows it
+//! can have a place among, and not before: most people never scroll that far. What an account gave stays when a later part of it fails.
+//!
 //! **Current.** When something is written to the database (mail comes, is read, is indexed) the search
 //! is done again a moment later, and told only when something in it is different.
 
@@ -24,7 +27,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::filters::{SearchFilter, clear_filter};
-use super::server::{self, Answer, Hit, Plan};
+use super::server::{self, Answer, CanAsk, Hit, Plan, Rest};
 use super::view::{
     Choices, ChoicesOf, MAX_ROWS, ResultKey, ResultRow, SearchCommand, SearchEvent, SearchId,
     SearchRequest, SearchResults, ServerMessage, ServerSearch,
@@ -34,7 +37,7 @@ use crate::accounts::tokens::Mailboxes;
 use crate::event::EventSink;
 use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
-use crate::reading::Problem;
+use crate::reading::{Problem, ProblemReason};
 use crate::{Event, Settings};
 
 /// How many people stand over the messages, and how many the "From" filter offers.
@@ -42,6 +45,15 @@ const MOST_PEOPLE: usize = 8;
 
 /// How many folders the "Folder" filter offers.
 const MOST_FOLDERS: usize = 20;
+
+/// The next part of an answer is asked for when it can begin this near to the rows that are looked at.
+const NEAR: usize = 50;
+
+/// The most one account's server is asked for: as much as Microsoft gives of itself.
+const MOST_HITS: usize = 1_000;
+
+/// The most parts of one answer. With filters no server knows most of what it gives is left out, and it is not asked for ever.
+const MOST_PARTS: u32 = 20;
 
 /// With fewer messages than this waiting for the index nothing is said of them: they are in it a moment
 /// later, and mail that comes in would make every open search flicker.
@@ -84,10 +96,65 @@ enum Place {
 }
 
 /// How far an account's server is.
-enum Asked {
+struct Asked {
+    /// What it is asked by: the rest of an answer belongs to the question.
+    plan: Arc<Plan>,
+    hits: Vec<Arc<Hit>>,
+    /// There is more that is not to be had.
+    cut: bool,
+    /// What can still be asked for; `None` with a failure means from the beginning.
+    rest: Option<Rest>,
+    parts: u32,
+    stands: Stands,
+}
+
+enum Stands {
     Asking,
-    Answered(Vec<Arc<Hit>>, bool),
+    Answered,
     Failed(Problem),
+}
+
+impl Asked {
+    /// Takes a part of the answer, or why there was none.
+    fn take(&mut self, result: Result<Answer, Problem>) {
+        match result {
+            Ok(answer) => {
+                let known: HashSet<ServerId> = self
+                    .hits
+                    .iter()
+                    .map(|hit| hit.message.server_id.clone())
+                    .collect();
+                let new = answer.hits.into_iter();
+                self.hits.extend(
+                    new.filter(|hit| !known.contains(&hit.message.server_id))
+                        .map(Arc::new),
+                );
+                self.parts += 1;
+                self.cut |= answer.cut;
+                self.rest = answer.rest;
+                if self.hits.len() >= MOST_HITS || self.parts >= MOST_PARTS {
+                    self.cut |= self.rest.take().is_some();
+                }
+                self.stands = Stands::Answered;
+            }
+            Err(problem) => {
+                let goes_on = matches!(
+                    problem.reason,
+                    ProblemReason::Offline
+                        | ProblemReason::Busy
+                        | ProblemReason::NoAnswer
+                        | ProblemReason::SignInAgain
+                        | ProblemReason::KeyringLocked
+                );
+                if !goes_on {
+                    // The place where it was may be what the server does not know any more.
+                    self.rest = None;
+                    self.parts = 0;
+                }
+                self.stands = Stands::Failed(problem);
+            }
+        }
+    }
 }
 
 /// Stops what runs for a search when the search is over.
@@ -196,6 +263,8 @@ impl<M: Mailbox> Hub<M> {
                     self.tell();
                 }
                 Ok(()) = self.network.changed() => {
+                    // Somebody may have looked at rows near the end meanwhile.
+                    self.go_on();
                     self.tell();
                 }
                 Ok(()) = self.settings.changed() => {
@@ -227,6 +296,9 @@ impl<M: Mailbox> Hub<M> {
                 if let Some(current) = self.current(search) {
                     current.seen = Some((first, count.min(MAX_ROWS)));
                     current.told_rows = None;
+                    if self.go_on() {
+                        self.tell();
+                    }
                     self.read_rows();
                 }
             }
@@ -407,6 +479,14 @@ impl<M: Mailbox> Hub<M> {
             ids.push(hit.message.server_id.clone());
         }
         let store = self.store.clone();
+        let (mailboxes, clients) = (self.mailboxes.borrow().clone(), self.clients.clone());
+        // Without a client nobody knows: it is asked, and why that fails is told.
+        let can_ask: CanAsk = Box::new(move |account, search| {
+            let mailbox = mailboxes.iter().find(|(id, _)| *id == account);
+            mailbox
+                .and_then(|(_, mailbox)| clients.mailbox(account, mailbox).ok())
+                .is_none_or(|client| client.can_search(search))
+        });
         let task = self.work.spawn(async move {
             let found = async {
                 let ids = store.find_messages(query.clone(), order, MAX_FOUND).await?;
@@ -422,7 +502,7 @@ impl<M: Mailbox> Hub<M> {
                     people,
                     oldest: store.oldest_indexed().await?,
                     waiting: store.waiting_to_be_indexed().await?,
-                    plan: Plan::new(&store, query.query, query.calendar).await?,
+                    plan: Plan::new(&store, query.query, query.calendar, can_ask).await?,
                     stored,
                 })
             };
@@ -449,29 +529,65 @@ impl<M: Mailbox> Hub<M> {
         let Some(plan) = found.plan.clone() else {
             return;
         };
-        let id = search.request.id;
-        let mailboxes = self.mailboxes.borrow().clone();
-        for account in plan.accounts() {
-            if matches!(
-                search.asked.get(&account),
-                Some(Asked::Asking | Asked::Answered(..))
-            ) {
-                continue;
-            }
-            let Some((_, mailbox)) = mailboxes.iter().find(|(id, _)| *id == account) else {
-                search
-                    .asked
-                    .insert(account, Asked::Failed(Problem::no_account()));
-                continue;
-            };
-            search.asked.insert(account, Asked::Asking);
-            let (plan, clients, mailbox) =
-                (Arc::clone(&plan), self.clients.clone(), mailbox.clone());
-            let task = self.work.spawn(async move {
-                Done::Server(id, account, plan.ask(clients, account, mailbox).await)
-            });
-            search.tasks.add(task);
+        let accounts: Vec<AccountId> = plan
+            .accounts()
+            .filter(|account| {
+                let asked = search.asked.get(account);
+                asked.is_none_or(|asked| matches!(asked.stands, Stands::Failed(_)))
+            })
+            .collect();
+        for account in accounts {
+            self.ask(account, &plan);
         }
+    }
+
+    /// Asks for more where the rows that are looked at come near to the end of what was given; whether anybody was asked.
+    fn go_on(&mut self) -> bool {
+        if *self.network.borrow() == Connectivity::Offline {
+            return false;
+        }
+        let Some(search) = &self.search else {
+            return false;
+        };
+        let wanted = search.wanted();
+        let plan = search.found.as_ref().and_then(|found| found.plan.clone());
+        let Some(plan) = plan else { return false };
+        for account in &wanted {
+            self.ask(*account, &plan);
+        }
+        !wanted.is_empty()
+    }
+
+    /// Asks one account's server for what it has not given yet, all of it with `plan` when it was not asked before.
+    fn ask(&mut self, account: AccountId, plan: &Arc<Plan>) {
+        let mailbox = self.mailbox(account);
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let asked = search.asked.entry(account).or_insert_with(|| Asked {
+            plan: Arc::clone(plan),
+            hits: Vec::new(),
+            cut: false,
+            rest: None,
+            parts: 0,
+            stands: Stands::Asking,
+        });
+        let Some(mailbox) = mailbox else {
+            asked.stands = Stands::Failed(Problem::no_account());
+            return;
+        };
+        asked.stands = Stands::Asking;
+        let (id, patience) = (search.request.id, self.pace.patience);
+        let (plan, rest, clients) = (
+            Arc::clone(&asked.plan),
+            asked.rest.clone(),
+            self.clients.clone(),
+        );
+        let task = self.work.spawn(async move {
+            let answer = plan.ask(clients, account, mailbox, rest, patience).await;
+            Done::Server(id, account, answer)
+        });
+        search.tasks.add(task);
     }
 
     /// Reads the rows somebody looks at.
@@ -521,16 +637,12 @@ impl<M: Mailbox> Hub<M> {
             Done::Found(id, result) => self.found(id, result),
             Done::Rows(id, rows, result) => self.rows(id, rows, result),
             Done::Server(id, account, result) => {
-                let Some(search) = self.current(id) else {
-                    return;
-                };
-                let asked = match result {
-                    Ok(answer) => {
-                        Asked::Answered(answer.hits.into_iter().map(Arc::new).collect(), answer.cut)
-                    }
-                    Err(problem) => Asked::Failed(problem),
-                };
-                search.asked.insert(account, asked);
+                let asked = self
+                    .current(id)
+                    .and_then(|search| search.asked.get_mut(&account));
+                // The account may be gone by now.
+                let Some(asked) = asked else { return };
+                asked.take(result);
                 // Which of them are here is looked up before they are shown.
                 self.find();
             }
@@ -575,6 +687,7 @@ impl<M: Mailbox> Hub<M> {
             Ok(found) => {
                 search.found = Some(found);
                 self.ask_server();
+                self.go_on();
                 if !self.tell() {
                     // No row is another one, but what one shows can be.
                     self.read_rows();
@@ -653,7 +766,7 @@ impl<M: Mailbox> Hub<M> {
         let Some(found) = &search.found else {
             return false;
         };
-        let places = search.arrange(found);
+        let (places, _) = search.arrange(found);
         let here = found.ids.len();
         if search.told.is_some() && (*search.places != places || search.here != here) {
             search.revision += 1;
@@ -741,18 +854,54 @@ async fn until(time: Option<Instant>) {
 
 impl Search {
     fn hits(&self) -> impl Iterator<Item = &Arc<Hit>> {
-        self.asked.values().flat_map(|asked| match asked {
-            Asked::Answered(hits, _) => hits.as_slice(),
-            Asked::Asking | Asked::Failed(_) => &[],
+        self.asked.values().flat_map(|asked| &asked.hits)
+    }
+
+    /// Whether it is known of all the server's messages which of them are here.
+    fn is_looked_up(&self, found: &Found) -> bool {
+        self.hits().all(|hit| {
+            let key = (hit.account, hit.message.server_id.clone());
+            found.stored.contains_key(&key)
         })
     }
 
-    /// The rows in order: what is here, then what only the server found, the newest first.
-    fn arrange(&self, found: &Found) -> Vec<Place> {
+    /// The accounts that have more, which can belong among the rows that are looked at or right after them.
+    fn wanted(&self) -> Vec<AccountId> {
+        let Some(found) = &self.found else {
+            return Vec::new();
+        };
+        let open = |asked: &Asked| matches!(asked.stands, Stands::Answered) && asked.rest.is_some();
+        if !self.asked.values().any(open) || !self.is_looked_up(found) {
+            return Vec::new();
+        }
+        let (places, times) = self.arrange(found);
+        let seen = match self.seen {
+            Some((first, count)) => first as usize + count as usize + NEAR,
+            // Nobody asks for rows where there are none.
+            None if places.is_empty() => NEAR,
+            None => return Vec::new(),
+        };
+        let here = places.len() - times.len();
+        let is_near = |rest: &Rest| {
+            let before = rest
+                .reached
+                .map_or(0, |reached| times.partition_point(|time| *time >= reached));
+            here + before < seen
+        };
+        self.asked
+            .iter()
+            .filter(|(_, asked)| open(asked) && asked.rest.as_ref().is_some_and(is_near))
+            .map(|(account, _)| *account)
+            .collect()
+    }
+
+    /// The rows in order: what is here, then what only the server found, the newest first; and the dates of the second kind.
+    fn arrange(&self, found: &Found) -> (Vec<Place>, Vec<Timestamp>) {
         let mut places: Vec<Place> = found.ids.iter().copied().map(Place::Here).collect();
+        let mut times = Vec::new();
         let mut hits: Vec<&Arc<Hit>> = self.hits().collect();
         if hits.is_empty() {
-            return places;
+            return (places, times);
         }
         hits.sort_by(|one, other| {
             let time = |hit: &Hit| hit.message.received_at;
@@ -764,36 +913,49 @@ impl Search {
         let here: HashSet<MessageId> = found.ids.iter().copied().collect();
         for hit in hits {
             let key = (hit.account, hit.message.server_id.clone());
-            match found.stored.get(&key) {
-                Some(Some(id)) if here.contains(id) => {}
-                Some(Some(id)) => places.push(Place::Here(*id)),
-                Some(None) => places.push(Place::OnServer(Arc::clone(hit))),
+            places.push(match found.stored.get(&key) {
+                Some(Some(id)) if here.contains(id) => continue,
+                Some(Some(id)) => Place::Here(*id),
+                Some(None) => Place::OnServer(Arc::clone(hit)),
                 // It came after this was begun: it is looked up now, and shown then.
-                None => {}
-            }
+                None => continue,
+            });
+            times.push(hit.message.received_at);
         }
-        places
+        (places, times)
     }
 
     /// Where the server's search stands.
     fn server(&self, found: &Found, offline: bool) -> ServerSearch {
         let mut failed = Vec::new();
-        let mut cut = false;
+        let mut cut = Vec::new();
+        let mut asking = Vec::new();
+        let has_rows = !self.arrange(found).0.is_empty();
         for (account, asked) in &self.asked {
-            match asked {
-                Asked::Asking => return ServerSearch::Searching,
-                Asked::Answered(_, more) => cut |= more,
-                Asked::Failed(problem) => failed.push((*account, problem.clone())),
+            match &asked.stands {
+                Stands::Asking => asking.push(*account),
+                Stands::Answered if asked.cut || (asked.rest.is_some() && !has_rows) => {
+                    cut.push(*account);
+                }
+                Stands::Answered => {}
+                Stands::Failed(problem) => failed.push((*account, problem.clone())),
             }
         }
-        let is_looked_up = |hit: &Arc<Hit>| {
-            let key = (hit.account, hit.message.server_id.clone());
-            found.stored.contains_key(&key)
-        };
-        if !self.hits().all(is_looked_up) {
-            ServerSearch::Searching
+        let all = || self.asked.keys().copied().collect();
+        if !asking.is_empty() {
+            ServerSearch::Searching { accounts: asking }
+        } else if !self.is_looked_up(found) {
+            ServerSearch::Searching { accounts: all() }
         } else if !self.asked.is_empty() {
-            ServerSearch::Done { cut, failed }
+            ServerSearch::Done {
+                asked: all(),
+                cut,
+                failed,
+                left_out: found
+                    .plan
+                    .as_ref()
+                    .map_or_else(Vec::new, |plan| plan.left_out().to_vec()),
+            }
         } else if found.plan.is_none() {
             ServerSearch::Unavailable
         } else if offline {
@@ -885,4 +1047,91 @@ async fn fetch<M: Mailbox>(
         .await
         .map_err(from_store)?
         .ok_or_else(Problem::not_found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::mail;
+    use super::*;
+
+    fn asked() -> Asked {
+        Asked {
+            plan: Arc::new(Plan::empty()),
+            hits: Vec::new(),
+            cut: false,
+            rest: None,
+            parts: 0,
+            stands: Stands::Asking,
+        }
+    }
+
+    fn answer(first: usize, count: usize, has_rest: bool) -> Answer {
+        let account = AccountId::random();
+        let hits = (first..first + count).map(|number| Hit {
+            account,
+            message: mail(&format!("m{number}"), 0, "Budget"),
+            folder: None,
+        });
+        Answer {
+            hits: hits.collect(),
+            cut: false,
+            rest: has_rest.then(Rest::anywhere),
+        }
+    }
+
+    #[test]
+    fn a_long_answer_ends_at_a_thousand_and_says_so() {
+        for (last, has_rest, goes_on, cut) in [
+            (99, true, true, false),
+            (100, true, false, true),
+            (100, false, false, false),
+        ] {
+            let mut asked = asked();
+            asked.take(Ok(answer(0, MOST_HITS - 100, true)));
+            asked.take(Ok(answer(MOST_HITS - 100, last, has_rest)));
+            assert_eq!(
+                (asked.hits.len(), asked.rest.is_some(), asked.cut),
+                (MOST_HITS - 100 + last, goes_on, cut),
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_answer_ends_after_twenty_parts_and_says_so() {
+        for (has_rest, cut) in [(true, true), (false, false)] {
+            let mut asked = asked();
+            for part in 1..MOST_PARTS {
+                asked.take(Ok(answer(0, 1, true)));
+                assert!(asked.rest.is_some() && !asked.cut, "{part}");
+            }
+            asked.take(Ok(answer(0, 1, has_rest)));
+            assert!(asked.rest.is_none());
+            assert_eq!((asked.cut, asked.hits.len()), (cut, 1));
+        }
+    }
+
+    #[test]
+    fn it_goes_on_where_it_was_unless_that_can_be_the_reason() {
+        for (reason, goes_on) in [
+            (ProblemReason::Offline, true),
+            (ProblemReason::Busy, true),
+            (ProblemReason::NoAnswer, true),
+            (ProblemReason::SignInAgain, true),
+            (ProblemReason::KeyringLocked, true),
+            (ProblemReason::Unexpected, false),
+            (ProblemReason::NotAllowed, false),
+            (ProblemReason::NotFound, false),
+        ] {
+            let mut asked = asked();
+            asked.take(Ok(answer(0, 3, true)));
+            asked.take(Err(Problem {
+                reason,
+                ..Problem::slow()
+            }));
+            assert!(matches!(asked.stands, Stands::Failed(_)));
+            assert_eq!(asked.hits.len(), 3, "{reason:?}");
+            assert_eq!(asked.rest.is_some(), goes_on, "{reason:?}");
+            assert_eq!(asked.parts, u32::from(goes_on), "{reason:?}");
+        }
+    }
 }

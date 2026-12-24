@@ -33,7 +33,7 @@ const PREVIEW: usize = 2048;
 /// How many messages' flags one command asks for.
 const FLAGS_AT_ONCE: u64 = 5_000;
 /// How many places of a folder one plain search covers: the answer stays well under a line's limit.
-const PLACES_AT_ONCE: u32 = 50_000;
+pub(crate) const PLACES_AT_ONCE: u32 = 50_000;
 /// The longest list of UIDs in one command; RFC 7162 advises 8,000 bytes a line.
 pub(crate) const MAX_SET: usize = 7_000;
 
@@ -68,6 +68,10 @@ struct Rest {
     gone: UidSet,
     unreadable: UidSet,
     left: UidSet,
+    /// See [`MessageBatch::busy`].
+    busy: Option<ServerReply>,
+    /// See [`MessageBatch::failed`].
+    failed: Option<ServerReply>,
 }
 
 /// Asks for messages and takes what comes.
@@ -129,6 +133,11 @@ pub struct MessageBatch {
     pub unreadable: UidSet,
     /// Those not looked at yet: ask again with these.
     pub left: UidSet,
+    /// What the server said when it was away or busy for some of those. A message named above as unreadable may then be a good one: whoever
+    /// decides something about it asks again later. A list goes on without it.
+    pub busy: Option<ServerReply>,
+    /// What the server said when it failed at some of those by a fault of its own (`SERVERBUG`), which can be about the message or not.
+    pub failed: Option<ServerReply>,
 }
 
 /// The flags of the messages asked for. Every UID is in exactly one of the four, as in
@@ -143,6 +152,9 @@ pub struct FlagBatch {
     pub unreadable: UidSet,
     /// Those not looked at yet: ask again with these.
     pub left: UidSet,
+    /// What the server said when it was away or busy for some of those. A message named above as unreadable may then be a good one: whoever
+    /// decides something about it asks again later. A list goes on without it.
+    pub busy: Option<ServerReply>,
 }
 
 /// The flags of one message.
@@ -333,7 +345,11 @@ impl Connection {
         Ok((found, is_plausible))
     }
 
-    async fn search_raw(&mut self, words: &str, until: Until) -> Result<Listing, ImapError> {
+    pub(crate) async fn search_raw(
+        &mut self,
+        words: &str,
+        until: Until,
+    ) -> Result<Listing, ImapError> {
         let mut command = self.command("UID SEARCH");
         if self.can(Feature::ESearch) {
             command = command.word("RETURN (ALL)");
@@ -470,6 +486,8 @@ impl Connection {
             gone: rest.gone,
             unreadable: rest.unreadable,
             left: left.union(&rest.left).union(&postponed),
+            busy: rest.busy,
+            failed: rest.failed,
         })
     }
 
@@ -504,6 +522,11 @@ impl Connection {
                     refusals += 1;
                     let reply = ServerReply::new(name, &line);
                     let not_now = reply.has(&["UNAVAILABLE", "LIMIT", "INUSE"]);
+                    if reply.means_later() {
+                        rest.busy = Some(reply);
+                    } else if let ImapError::Unavailable(reply) = ImapError::refused(name, &line) {
+                        rest.failed = Some(reply);
+                    }
                     if not_now || refusals > MOST_REFUSALS {
                         if reader.seen().is_empty() {
                             return Err(ImapError::refused(name, &line));
@@ -580,6 +603,13 @@ impl Connection {
         while let Some(portion) = asked.pop() {
             let rest = match self.read(portion.clone(), &mut reading).await {
                 Ok(rest) => rest,
+                Err(ImapError::Unavailable(reply))
+                    if reply.means_later() && !reading.found.is_empty() =>
+                {
+                    batch.left = batch.left.union(&portion);
+                    batch.busy = Some(reply);
+                    break;
+                }
                 // Nothing of this portion; the ones before are worth keeping, and it will be asked for
                 // first the next time.
                 Err(ImapError::Refused(_) | ImapError::Unavailable(_) | ImapError::Incomplete)
@@ -593,6 +623,7 @@ impl Connection {
             batch.gone = batch.gone.union(&rest.gone);
             batch.unreadable = batch.unreadable.union(&rest.unreadable);
             batch.left = batch.left.union(&rest.left);
+            batch.busy = batch.busy.or(rest.busy);
             if !reading.postponed.is_empty() {
                 break;
             }
@@ -660,20 +691,52 @@ impl Connection {
                 .await?;
             }
         }
-        // What the server did not make: by part, because one command asks for one part.
+        // What the server did not make.
         let have: UidSet = found.iter().map(|(uid, _)| *uid).collect();
+        let left: Vec<_> = parts
+            .iter()
+            .filter(|(uid, _)| !have.contains(*uid))
+            .cloned()
+            .collect();
+        let beginnings = self.beginnings(folder, &left, PREVIEW).await?;
+        found.extend(
+            beginnings
+                .into_iter()
+                .map(|(uid, bytes)| (uid, Preview::Raw(bytes))),
+        );
+        found.sort_by_key(|(uid, _)| *uid);
+        found.dedup_by_key(|(uid, _)| *uid);
+        Ok(found)
+    }
+
+    /// The first `most` bytes of one part of each of these messages, as they are on their way. At most 500 messages at once;
+    /// more are refused. One that is gone is left out.
+    ///
+    /// # Errors
+    ///
+    /// [`ImapError::Renumbered`], or the connection's own errors.
+    pub async fn beginnings(
+        &mut self,
+        folder: FolderRef<'_>,
+        parts: &[(Uid, PartPath)],
+        most: usize,
+    ) -> Result<Vec<(Uid, Vec<u8>)>, ImapError> {
+        if parts.len() > 500 {
+            return Err(ImapError::InvalidInput("more than 500 beginnings at once"));
+        }
+        self.at(folder).await?;
+        let mut found: Vec<(Uid, Vec<u8>)> = Vec::new();
+        // One command asks for one part.
         let mut by_part: std::collections::BTreeMap<&str, Vec<Uid>> =
             std::collections::BTreeMap::new();
         for (uid, path) in parts {
-            if !have.contains(*uid) {
-                by_part.entry(path.as_str()).or_default().push(*uid);
-            }
+            by_part.entry(path.as_str()).or_default().push(*uid);
         }
         for (path, uids) in by_part {
             let uids: UidSet = uids.into_iter().collect();
             for portion in uids.portions(self.batch(), MAX_SET) {
-                let items = format!("(UID BODY.PEEK[{path}]<0.{PREVIEW}>)");
-                let command = self.fetch(&portion, &items, PREVIEW);
+                let items = format!("(UID BODY.PEEK[{path}]<0.{most}>)");
+                let command = self.fetch(&portion, &items, most);
                 self.ask(command, &mut |incoming| match incoming {
                     Incoming::Data(Untagged::Fetch(mut message)) => {
                         let content = message
@@ -682,10 +745,7 @@ impl Connection {
                             .find(|content| content.section == path);
                         match (message.uid, content) {
                             (Some(uid), Some(content)) if portion.contains(uid) => {
-                                found.push((
-                                    uid,
-                                    Preview::Raw(content.bytes.take().unwrap_or_default()),
-                                ));
+                                found.push((uid, content.bytes.take().unwrap_or_default()));
                                 None
                             }
                             _ => Some(Untagged::Fetch(message)),

@@ -199,7 +199,8 @@ impl Sender {
     /// one with it is unknown.
     ///
     /// When `stop` completes, sending ends at once with [`NotSent::Stopped`] or [`Unknown`],
-    /// whichever is true. (Dropping the future is safe too, but then only the mark tells.) Without
+    /// whichever is true. While `mark` is still writing it is the first: its future is dropped, and the end does not leave, though what it
+    /// began can go on and be written afterwards. Whoever stores this end takes such a mark away, after it. (Dropping the future is safe too, but then only the mark tells.) Without
     /// a wish to stop it is [`std::future::pending`].
     ///
     /// # Errors

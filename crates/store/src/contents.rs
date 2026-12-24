@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use my_mail_system::replace;
 use sha2::{Digest as _, Sha256};
 
 use crate::files::{self, DataDirectory};
@@ -144,7 +145,8 @@ impl Contents {
         if let Some(directory) = place.parent() {
             private_directory(directory)?;
         }
-        fs::rename(&incoming.path, &place).map_err(|error| StoreError::from_io(&place, error))?;
+        replace::rename(&incoming.path, &place)
+            .map_err(|error| StoreError::from_io(&place, error))?;
         incoming.placed = true;
         Ok(())
     }

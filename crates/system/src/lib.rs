@@ -5,6 +5,7 @@
 //! | --- | --- | --- | --- |
 //! | [`folders`] | the XDG directories | `%LOCALAPPDATA%` | `~/Library` |
 //! | [`private`] | modes | rights for the user alone, `Zone.Identifier` | modes, `com.apple.quarantine` |
+//! | [`replace`] | once | again while a virus scanner holds the file | once |
 //! | `opener` | in my-mail-core, by the portal | `ShellExecuteExW` | `NSWorkspace` |
 //! | `chooser` | in my-mail-core, by the portal | the system's dialogs | the system's panels |
 //! | `notifications` | in my-mail-core, by D-Bus | toasts | `UNUserNotificationCenter` |
@@ -16,6 +17,7 @@
 
 pub mod folders;
 pub mod private;
+pub mod replace;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub mod chooser;
@@ -23,6 +25,8 @@ pub mod chooser;
 pub mod disk;
 #[cfg(windows)]
 pub mod door;
+#[cfg(windows)]
+mod full_path;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod notifications;
 #[cfg(any(windows, target_os = "macos"))]

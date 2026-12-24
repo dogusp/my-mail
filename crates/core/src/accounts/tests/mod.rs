@@ -8,7 +8,7 @@
 mod adding;
 mod changing;
 #[path = "../../../../imap/tests/common/mod.rs"]
-mod imap_server;
+pub(crate) mod imap_server;
 #[path = "../../../../discover/tests/common/mod.rs"]
 mod internet;
 mod keyring;

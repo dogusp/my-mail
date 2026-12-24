@@ -14,7 +14,8 @@ use crate::gmail::{self, GmailMailbox};
 use crate::graph;
 use crate::imap::{self, ImapMailbox};
 use crate::paths::FolderPaths;
-use crate::reading::{Body, DownloadError, DownloadProgress, Found, Search};
+use crate::putting::{Hashed, Putting, Source};
+use crate::reading::{Body, DownloadError, DownloadProgress, Found, Search, SearchOn};
 use crate::sync::{
     FolderChanges, FolderNews, FolderRound, Heard, NewsError, NewsPage, PageOf, Placed,
     RenumberedPart, Roles,
@@ -113,13 +114,31 @@ impl<T> Client<T> {
     }
 
     /// Where drafts and copies of sent mail are whole messages that my-mail puts there itself ([`ImapMailbox::save_draft`],
-    /// [`ImapMailbox::remove_draft`], [`ImapMailbox::file_sent`]). `None` where the server keeps the draft and files what was
+    /// [`ImapMailbox::find_own`], [`ImapMailbox::is_there`], [`ImapMailbox::remove_draft`], [`ImapMailbox::file_sent`]). `None` where the server keeps the draft and files what was
     /// sent.
     #[must_use]
     pub const fn own_copies(&self) -> Option<&ImapMailbox> {
         match self {
             Self::Graph(_) | Self::Gmail(_) => None,
             Self::Imap(mailbox) => Some(mailbox),
+        }
+    }
+}
+
+/// Old mail.
+impl<T> Client<T> {
+    /// The way old mail takes into the account. Keep it while an import runs: it has the pace.
+    ///
+    /// Microsoft's Graph has none that leaves a message whole and is open to everybody. `beside_graph` is the same mailbox by IMAP, under
+    /// an agreement of its own; without it the answer to [`Putting::permission`] is that it is missing. Other accounts need none.
+    #[must_use]
+    pub fn putting(&self, beside_graph: Option<&ImapMailbox>) -> Putting {
+        match self {
+            Self::Graph(_) => beside_graph.map_or_else(Putting::closed, |mailbox| {
+                Putting::beside_graph(mailbox.clone())
+            }),
+            Self::Gmail(mailbox) => Putting::gmail(mailbox),
+            Self::Imap(mailbox) => Putting::imap(mailbox.clone()),
         }
     }
 }
@@ -476,8 +495,53 @@ impl<T: AccessTokens> Client<T> {
         }
     }
 
+    /// Writes a whole message to `to` as it arrives, to be kept as a file. As [`Self::download`], for many messages nobody waits for: at
+    /// Gmail it leaves the user's share alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::download`]. A part may be written then.
+    pub async fn source<W: AsyncWrite + Unpin + Send>(
+        &self,
+        message: &ServerId,
+        to: &mut W,
+        limit: u64,
+    ) -> Result<Source, DownloadError> {
+        let mut to = Hashed::new(to);
+        let size = match self {
+            Self::Gmail(mailbox) => {
+                let mailbox = mailbox.in_background();
+                mailbox
+                    .download(message, None, &mut to, limit, |_| {})
+                    .await?
+            }
+            Self::Graph(_) | Self::Imap(_) => {
+                self.download(message, None, &mut to, limit, |_| {}).await?
+            }
+        };
+        Ok(Source {
+            size,
+            sha256: to.finish(),
+            is_original: !matches!(self, Self::Graph(_)),
+        })
+    }
+
+    /// Whether the server can be asked anything of a query. What it knows differs: Microsoft's search does not know which mail is
+    /// unread, Gmail's and a mail server's do.
+    #[must_use]
+    pub fn can_search(&self, search: Search<'_>) -> bool {
+        match self {
+            Self::Graph(_) => graph::reading::can_search(search),
+            Self::Gmail(_) => GmailMailbox::can_search(search),
+            Self::Imap(_) => ImapMailbox::can_search(search),
+        }
+    }
+
     /// Searches the mailbox, or one of its folders. A server that cannot say all of the query finds more than was asked for:
-    /// the caller looks at each message.
+    /// the caller looks at each message. With `after` ([`Found::next`]) it goes on where the search before ended; that has to be for
+    /// the same query, places and calendar.
+    ///
+    /// Dropping the future ends the search, at the server too where it can be told.
     ///
     /// # Errors
     ///
@@ -486,11 +550,13 @@ impl<T: AccessTokens> Client<T> {
         &self,
         search: Search<'_>,
         folder: Option<&ServerId>,
+        after: Option<&SearchOn>,
     ) -> Result<Found, ProviderError> {
         match self {
+            // All of it comes at once.
             Self::Graph(client) => Ok(graph::reading::search(client, search, folder).await?),
-            Self::Gmail(mailbox) => mailbox.search(search, folder).await,
-            Self::Imap(mailbox) => mailbox.search(search, folder).await,
+            Self::Gmail(mailbox) => mailbox.search(search, folder, after).await,
+            Self::Imap(mailbox) => mailbox.search(search, folder, after).await,
         }
     }
 }

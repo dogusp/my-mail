@@ -118,12 +118,25 @@ x11rb = { workspace = true, features = ["xtest"] }
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 # The same server's TLS, as in `my-mail-pictures`.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
-# FIFOs that tell the network policy test whether a file was opened.
+# FIFOs that tell the security tests whether a file was opened, and the end of a page's process.
 libc.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 # Theme's token dump in the DESIGN.md test, and the fake platform's answers.
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# The same there: a file that tells when it is opened, and what a page's process may do.
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 cxx-qt-build.workspace = true

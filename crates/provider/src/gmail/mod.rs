@@ -9,6 +9,7 @@
 //! - `map`: messages as my-mail's types;
 //! - `act`: the user's changes of messages and labels, and what became of them;
 //! - `reading` and `skeleton`: a message's text and files;
+//! - `putting`: old mail from an import;
 //! - `search`: finding messages at Gmail;
 //! - `tokens`: whatever gives the access tokens.
 //!
@@ -30,6 +31,7 @@ mod listing;
 mod map;
 mod meanwhile;
 mod pages;
+mod putting;
 mod reading;
 mod replies;
 mod rules;
@@ -58,6 +60,7 @@ use meanwhile::Meanwhile;
 use pages::Reading;
 
 pub use rules::{FilterDraft, FilterLock, FilterObstacle, FilterOutcome, FilterRule};
+pub(crate) use search::SearchRest;
 
 /// How errors and the log name the server.
 pub(crate) const NAME: &str = "Gmail";
@@ -109,6 +112,16 @@ impl GmailMailbox {
     #[must_use]
     pub const fn client(&self) -> &GmailClient<AnyTokens> {
         &self.client
+    }
+
+    /// The same mailbox for work nobody waits for: it leaves a part of what Gmail allows to the user.
+    #[must_use]
+    pub(crate) fn in_background(&self) -> Self {
+        Self {
+            client: self.client.in_background(),
+            known: Arc::clone(&self.known),
+            wait: self.wait,
+        }
     }
 
     /// What the mailbox can do.

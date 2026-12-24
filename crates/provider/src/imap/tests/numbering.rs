@@ -6,7 +6,7 @@ use proptest::prelude::*;
 
 use super::acting::{deletion, id, there as numbers, to, who, work};
 use super::common::{BARE, EVERYTHING, Trick, mail};
-use super::keeping::{WAYS, copy, draft, file, placed, save, there};
+use super::keeping::{WAYS, copy, draft, file, name, placed, save, there};
 use super::sent::{look, ours};
 use super::*;
 use crate::changes::Told;
@@ -251,6 +251,55 @@ async fn an_old_version_goes_only_beside_the_new_one() {
     }
 }
 
+// shadow: begin
+#[tokio::test(start_paused = true)]
+async fn a_draft_that_is_there_is_never_said_to_be_gone() {
+    for capabilities in WAYS {
+        for shift in [0, 1] {
+            for after in 0.. {
+                let context = format!("{capabilities}, {shift}, {after}");
+                let (fake, mailbox, folder, old) = with_draft(capabilities).await;
+                let asks = mailbox.is_there(&old);
+                let (first, happened) =
+                    renumbered_after((&fake, &mailbox), &["Archive"], shift, after, asks).await;
+                let mut found = Vec::new();
+                match first {
+                    Ok(StillThere::There(copy)) => found.push(copy),
+                    Ok(StillThere::Gone) => panic!("{context}"),
+                    Ok(StillThere::CannotTell) | Err(_) => {}
+                }
+                let (fake_2, mailbox_2, folder_2, _) = with_draft(capabilities).await;
+                let name = name(1);
+                let looks = mailbox_2.find_own(&folder_2, &name, draft(1).len() as u64);
+                let (look, happened_2) =
+                    renumbered_after((&fake_2, &mailbox_2), &["Archive"], shift, after, looks)
+                        .await;
+                if let Ok(OwnLook::There(copy)) = look
+                    && let Some(raw) = named_by(&fake_2, "Archive", &copy.server_id)
+                {
+                    assert_eq!(raw, draft(1), "{context}");
+                }
+                for copy in found {
+                    if let Some(raw) = named_by(&fake, "Archive", &copy.server_id) {
+                        assert_eq!(raw, draft(1), "{context}");
+                    }
+                }
+                // Afterwards it is found under its number of now.
+                let again = mailbox.is_there(&old).await.unwrap();
+                let StillThere::There(copy) = again else {
+                    panic!("{context}: {again:?}");
+                };
+                assert_eq!(named_by(&fake, "Archive", &copy.server_id), Some(draft(1)));
+                let look = mailbox.find_own(&folder, &name, draft(1).len() as u64);
+                assert_eq!(look.await.unwrap(), OwnLook::There(copy), "{context}");
+                if !happened && !happened_2 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// The server's search can be behind, so a draft it does not find in the new numbering is not a draft that is gone.
 #[tokio::test(start_paused = true)]
 async fn one_the_search_does_not_find_in_a_new_numbering_is_not_gone() {
@@ -263,11 +312,15 @@ async fn one_the_search_does_not_find_in_a_new_numbering_is_not_gone() {
         }
     });
     mailbox.client().reset();
-    let behind = "* SEARCH\r\n{tag} OK done\r\n".to_owned();
-    fake.trick("HEADER Message-ID", Trick::Say(behind));
+    let behind = || Trick::Say("* SEARCH\r\n{tag} OK done\r\n".to_owned());
+    fake.trick("HEADER Message-ID", behind());
+    let said = mailbox.is_there(&old).await.unwrap();
+    assert_eq!(said, StillThere::CannotTell);
+    fake.trick("HEADER Message-ID", behind());
     let said = mailbox.remove_draft(&old).await.unwrap();
     assert_eq!(said, OldDraft::NotOurs);
 }
+// shadow: end
 
 #[tokio::test(start_paused = true)]
 async fn a_copy_in_sent_is_put_there_once() {
@@ -519,6 +572,7 @@ enum Deed {
     SaveNew,
     /// The number known is of a version before.
     ForgetTheNumber,
+    Ask,
     StartAnew,
 }
 
@@ -527,6 +581,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         3 => Just(Deed::SaveAgain),
         4 => Just(Deed::SaveNew),
         1 => Just(Deed::ForgetTheNumber),
+        2 => Just(Deed::Ask),
         1 => Just(Deed::StartAnew),
     ];
     let step =
@@ -571,6 +626,16 @@ async fn play(capabilities: &str, steps: &[Step]) {
                 earlier = std::mem::replace(&mut current, new).server_id;
             }
             Deed::ForgetTheNumber => current.server_id = earlier.clone(),
+            Deed::Ask => {
+                // shadow: begin
+                let asks = mailbox.is_there(&current);
+                let (said, _) =
+                    renumbered_after((&fake, &mailbox), &["Archive"], shift, after, asks).await;
+                if let Ok(StillThere::There(copy)) = said {
+                    current = copy;
+                }
+                // shadow: end
+            }
             Deed::StartAnew => {
                 mailbox = super::mailbox(&fake).await;
                 mailbox.paths().renew(paths.paths.clone());

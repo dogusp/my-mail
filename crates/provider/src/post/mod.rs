@@ -2,6 +2,7 @@
 //! is told as one of three things that cannot be mistaken for each other ([`Delivery`]).
 //!
 //! - **The bytes are the caller's.** They were made and stored before, and are the same at every attempt. Nothing here changes them.
+//! - **Nobody learns who is in Bcc.** Whoever made the bytes: with a `Bcc` in their header they do not go ([`PostError::NamesBcc`]).
 //! - **Nothing is tried again**, with one exception: a token the server refused is replaced once, before anything of the message
 //!   was said. A password is shown once, since servers lock accounts.
 //! - **What is to be done next** is said by [`PostError::next`] in few words, so that nobody above has to know codes of SMTP.
@@ -10,14 +11,15 @@
 //! ([`ImapMailbox::was_sent`](crate::imap::ImapMailbox::was_sent)).
 
 mod error;
+mod header;
 
 use std::fmt;
 use std::future::Future;
 
 use my_mail_imap::Credentials as _;
 use my_mail_net::TlsClient;
-use my_mail_smtp::{Connection, SendError, Sender, Server, SignInError};
-use tokio::io::AsyncRead;
+use my_mail_smtp::{Connection, NotSent, SendError, Sender, Server, SignInError};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 pub use error::{Next, PostError, Refusal};
 /// What a message needs to travel: who gets it, and what its bytes are.
@@ -148,7 +150,8 @@ impl PostConnection {
     /// from now on whether the message was sent; when it fails, the end does not leave. So after a crash a message without the
     /// mark was not sent.
     ///
-    /// When `stop` completes it ends at once, with whichever is true. Without a wish to stop it is
+    /// When `stop` completes it ends at once, with whichever is true. While `mark` is still writing it is "not sent": the end does not
+    /// leave, though the mark can be written afterwards; whoever stores this end takes it away again. Without a wish to stop it is
     /// [`pending`](std::future::pending).
     pub async fn send<R, M, F>(
         &mut self,
@@ -164,8 +167,23 @@ impl PostConnection {
         let Sealed {
             envelope,
             facts,
-            source,
+            mut source,
         } = message;
+        let mut stop = std::pin::pin!(stop);
+        let header = tokio::select! {
+            biased;
+            () = &mut stop => return Delivery::NotSent(NotSent::Stopped.into()),
+            header = header::read(&mut source) => header,
+        };
+        let header = match header {
+            Ok(header) if header::names_bcc(&header) => {
+                tracing::error!("a message that names its Bcc was not sent");
+                return Delivery::NotSent(PostError::NamesBcc);
+            }
+            Ok(header) => header,
+            Err(error) => return Delivery::NotSent(PostError::Unreadable(error)),
+        };
+        let source = header.as_slice().chain(source);
         match self.sender.send(envelope, facts, source, mark, stop).await {
             Ok(accepted) => {
                 tracing::debug!(reply = %accepted.reply, "a message was taken");

@@ -7,6 +7,7 @@
 //!   the server's own copy or a stranger's. Then nothing is uploaded and nothing is removed.
 //! - **What was just found or written is never removed.** The old one goes only after a look that shows the new one, and only
 //!   when it is another message: a draft saved again as it was is found, and is both.
+//! - **A copy is known by what the server shows**, not by what it was given ([`OwnCopy::size`]): some add lines of their own.
 //! - **Another number is no other message** when the folder was numbered anew in between ([`MessageAt`]): then nothing is removed.
 //! - **An old draft goes only when it is ours.** One that somebody changed elsewhere, or that is not where it was, stays, and
 //!   there are two drafts. The new one is safe before the old one is touched.
@@ -47,15 +48,15 @@ pub struct OwnCopy {
     pub server_id: ServerId,
     /// Its `Message-ID`.
     pub internet_id: InternetId,
-    /// Its size in bytes.
+    /// Its size in bytes, as the server says it. It can be another than that of what was uploaded.
     pub size: u64,
 }
 
 /// What became of a message that was to be put into a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kept {
-    /// It is there, from now or from an earlier attempt.
-    There(ServerId),
+    /// It is there, from now or from an earlier attempt. This is what is stored, to know it again.
+    There(OwnCopy),
     /// The server said that it took it, and it is not to be seen. Nobody knows whether it is there: try it again later with
     /// [`OwnMessage::was_tried`], and remove nothing because of it.
     Unseen,
@@ -90,9 +91,32 @@ pub struct KeptDraft {
     pub old: OldDraft,
 }
 
+/// What a look for a message of our own showed ([`ImapMailbox::find_own`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnLook {
+    /// It is there, once.
+    There(OwnCopy),
+    /// It was not found. That proves nothing for a while: what arrived a moment ago can be hidden.
+    Nothing,
+    /// Several are there, or one of the name with another size, or the server could not describe one. Nothing follows from it.
+    Unsure,
+}
+
+/// Whether a copy of ours is where it was ([`ImapMailbox::is_there`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StillThere {
+    /// It is, unchanged. The copy to store from now on: its number is another when the server numbered the folder anew.
+    There(OwnCopy),
+    /// It is not: sent, changed, moved or deleted elsewhere. Which of them, nobody can say.
+    Gone,
+    /// The server says something that does not fit, or numbered the folder anew and does not show it.
+    CannotTell,
+}
+
 /// What was found of a message of our own.
 enum Own {
-    One(UidValidity, Uid),
+    /// With its size, as the server says it.
+    One(UidValidity, Uid, u64),
     None,
     /// Several, or one of the name that is another.
     Unsure,
@@ -122,7 +146,27 @@ async fn find_own(
     let (validity, records, others) = named(connection, &place.name, internet_id, since).await?;
     Ok(match records.as_slice() {
         [] if !others => Own::None,
-        [one] if !others && is_own(one, internet_id, size) => Own::One(validity, one.uid),
+        [one] if !others && is_own(one, internet_id, size) => Own::One(validity, one.uid, size),
+        _ => Own::Unsure,
+    })
+}
+
+/// The same right after a draft was uploaded, among what came since: its name was in the folder a moment ago in no message, and
+/// nobody else knows it. So the name is enough, and the size is the server's.
+async fn find_new(
+    connection: &mut Connection,
+    place: &Place,
+    internet_id: &InternetId,
+    size: u64,
+    since: Mark,
+) -> Result<Own, ImapError> {
+    let (validity, records, others) =
+        named(connection, &place.name, internet_id, Some(since)).await?;
+    Ok(match records.as_slice() {
+        [one] if !others && is_named(one, internet_id) => {
+            Own::One(validity, one.uid, one.size.unwrap_or(size))
+        }
+        [] if !others => Own::None,
         _ => Own::Unsure,
     })
 }
@@ -134,6 +178,7 @@ async fn own_at(
     folder: &MailboxName,
     said: NewPlace,
     internet_id: &InternetId,
+    size: u64,
 ) -> Result<Own, ImapError> {
     let NewPlace { validity, uid } = said;
     let at = FolderRef {
@@ -142,7 +187,9 @@ async fn own_at(
     };
     let (records, _) = read(connection, at, &UidSet::from(uid)).await?;
     Ok(match records.first() {
-        Some(record) if is_named(record, internet_id) => Own::One(validity, uid),
+        Some(record) if is_named(record, internet_id) => {
+            Own::One(validity, uid, record.size.unwrap_or(size))
+        }
         _ => Own::None,
     })
 }
@@ -203,8 +250,10 @@ impl ImapMailbox {
             && ready.at.folder == *folder
         {
             // This version was just seen there: it is the old one and the new one, whatever number it has by now.
+            let at = &ready.at;
+            let copy = own_copy(folder, at.validity, at.uid, internet_id, old.size);
             return Ok(KeptDraft {
-                new: Kept::There(ready.at.id()),
+                new: Kept::There(copy),
                 old: OldDraft::Same,
             });
         }
@@ -228,8 +277,9 @@ impl ImapMailbox {
         };
         said = match (replaced, &new) {
             (Some(true), _) => OldDraft::Removed,
-            (None, Kept::There(id)) => {
-                let new_one = MessageAt::read(id);
+            // Not in one step: the size was another than was given, or the server would not. Here the new one is known by its name.
+            (None | Some(false), Kept::There(copy)) => {
+                let new_one = MessageAt::read(&copy.server_id);
                 match new_one.map(|at| (at.is(&ready.at), at)) {
                     Some((Some(true), _)) => OldDraft::Same,
                     Some((Some(false), at)) => {
@@ -237,7 +287,9 @@ impl ImapMailbox {
                             validity: at.validity,
                             uid: at.uid,
                         };
-                        let look = own_at(&mut connection, &place.name, said, internet_id).await;
+                        let look =
+                            own_at(&mut connection, &place.name, said, internet_id, copy.size)
+                                .await;
                         if !matches!(look, Ok(Own::One(..))) {
                             // It went meanwhile, or nobody can say: the old one is all there is.
                             return Ok(KeptDraft {
@@ -298,6 +350,52 @@ impl ImapMailbox {
         })
     }
 
+    /// Looks for a message of our own whose upload got no answer, or was not to be seen, and uploads nothing. `size` is that of what was
+    /// uploaded: at a server that changes it, one whose answer was lost stays [`OwnLook::Unsure`].
+    ///
+    /// # Errors
+    ///
+    /// Any [`ProviderError`]; then nothing is known.
+    pub async fn find_own(
+        &self,
+        folder: &ServerId,
+        internet_id: &InternetId,
+        size: u64,
+    ) -> Result<OwnLook, ProviderError> {
+        let place = self.place(folder)?;
+        let mut connection = self.connection_for(&place.name).await?;
+        let since = newest(&mut connection, &place).await?;
+        let found = find_own(&mut connection, &place, internet_id, size, since).await?;
+        Ok(match found {
+            Own::One(validity, uid, size) => {
+                OwnLook::There(own_copy(folder, validity, uid, internet_id, size))
+            }
+            Own::None => OwnLook::Nothing,
+            Own::Unsure => OwnLook::Unsure,
+        })
+    }
+
+    /// Whether a draft is still the one we put there: one short question, which changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ProviderError`]; then nothing is known.
+    pub async fn is_there(&self, copy: &OwnCopy) -> Result<StillThere, ProviderError> {
+        if MessageAt::read(&copy.server_id).is_none() {
+            return Ok(StillThere::CannotTell);
+        }
+        let mut connection = self.connection().await?;
+        let (said, ready) = self.ready(&mut connection, copy).await?;
+        Ok(match (ready, said) {
+            (Some(ready), _) => StillThere::There(OwnCopy {
+                server_id: ready.at.id(),
+                ..copy.clone()
+            }),
+            (None, OldDraft::Gone) => StillThere::Gone,
+            _ => StillThere::CannotTell,
+        })
+    }
+
     /// Where a draft of ours is, or why it stays alone.
     async fn ready(
         &self,
@@ -316,7 +414,7 @@ impl ImapMailbox {
             Ok((records, unreadable)) => match records.first() {
                 Some(record) if record.flags.deleted => Own::None,
                 Some(record) if is_own(record, &draft.internet_id, draft.size) => {
-                    Own::One(at.validity, at.uid)
+                    Own::One(at.validity, at.uid, draft.size)
                 }
                 None if unreadable.is_empty() => Own::None,
                 _ => Own::Unsure,
@@ -337,7 +435,7 @@ impl ImapMailbox {
         Ok(match found {
             Own::None => (OldDraft::Gone, None),
             Own::Unsure => (OldDraft::NotOurs, None),
-            Own::One(validity, uid) => {
+            Own::One(validity, uid, _) => {
                 let at = MessageAt {
                     folder: at.folder,
                     validity,
@@ -372,8 +470,9 @@ impl ImapMailbox {
             None
         };
         match find_own(connection, place, name, size, since).await? {
-            Own::One(validity, uid) => {
-                return Ok((Kept::There(message_id(folder, validity, uid)), None));
+            Own::One(validity, uid, size) => {
+                let copy = own_copy(folder, validity, uid, name, size);
+                return Ok((Kept::There(copy), None));
             }
             Own::Unsure => return Ok((Kept::Unsure, None)),
             Own::None => {}
@@ -397,11 +496,17 @@ impl ImapMailbox {
             None => (connection.append(&place.name, new).await?, None),
         };
         let seen = match new_place {
-            Some(said) => own_at(connection, &place.name, said, name).await,
-            None => find_own(connection, place, name, size, next).await,
+            Some(said) => own_at(connection, &place.name, said, name, size).await,
+            // In Sent the server's own copy can come at the same moment, with the same name.
+            None => match next.filter(|_| flags.contains(&Flag::Draft)) {
+                Some(since) => find_new(connection, place, name, size, since).await,
+                None => find_own(connection, place, name, size, next).await,
+            },
         };
         let kept = match seen {
-            Ok(Own::One(validity, uid)) => Kept::There(message_id(folder, validity, uid)),
+            Ok(Own::One(validity, uid, size)) => {
+                Kept::There(own_copy(folder, validity, uid, name, size))
+            }
             Ok(Own::None | Own::Unsure) => Kept::Unseen,
             Err(error) => {
                 tracing::debug!(%error, "where a message was put is not known");
@@ -409,6 +514,20 @@ impl ImapMailbox {
             }
         };
         Ok((kept, replaced))
+    }
+}
+
+fn own_copy(
+    folder: &ServerId,
+    validity: UidValidity,
+    uid: Uid,
+    internet_id: &InternetId,
+    size: u64,
+) -> OwnCopy {
+    OwnCopy {
+        server_id: message_id(folder, validity, uid),
+        internet_id: internet_id.clone(),
+        size,
     }
 }
 

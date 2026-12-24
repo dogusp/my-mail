@@ -356,8 +356,10 @@ fn people_stand_above_the_messages_and_the_servers_below() {
         person("", "tamara@example.com"),
     ];
     results.server = ServerSearch::Done {
-        cut: false,
+        asked: Vec::new(),
+        cut: Vec::new(),
         failed: Vec::new(),
+        left_out: Vec::new(),
     };
     run.search(SearchEvent::Results(results));
     run.rows(0, 0..14, 2);
@@ -532,11 +534,19 @@ fn nothing_found_says_what_can_be_done() {
             "You're offline, so only the mail on this computer was searched.",
             "",
         ),
-        (ServerSearch::Searching, "Searching Microsoft…", ""),
+        (
+            ServerSearch::Searching {
+                accounts: vec![run.work.id],
+            },
+            "Searching Microsoft…",
+            "",
+        ),
         (
             ServerSearch::Done {
-                cut: false,
+                asked: Vec::new(),
+                cut: Vec::new(),
                 failed: vec![(run.work.id, problem(ProblemReason::NoAnswer))],
+                left_out: Vec::new(),
             },
             "Couldn't search the server of Work.",
             "Try again",
@@ -564,6 +574,28 @@ fn nothing_found_says_what_can_be_done() {
     );
 }
 
+fn searching(accounts: Vec<AccountId>) -> ServerSearch {
+    ServerSearch::Searching { accounts }
+}
+
+fn done(asked: Vec<AccountId>) -> ServerSearch {
+    ServerSearch::Done {
+        asked,
+        cut: Vec::new(),
+        failed: Vec::new(),
+        left_out: Vec::new(),
+    }
+}
+
+fn gave_a_part(cut: Vec<AccountId>) -> ServerSearch {
+    ServerSearch::Done {
+        asked: cut.clone(),
+        cut,
+        failed: Vec::new(),
+        left_out: Vec::new(),
+    }
+}
+
 #[test]
 fn the_foot_tells_how_the_servers_search_went() {
     let mut run = Run::new();
@@ -576,29 +608,44 @@ fn the_foot_tells_how_the_servers_search_went() {
     );
     let (work, home) = (run.work.id, run.home.id);
     let failed = |who: Vec<AccountId>, reason| ServerSearch::Done {
-        cut: false,
+        asked: Vec::new(),
+        cut: Vec::new(),
         failed: who.into_iter().map(|id| (id, problem(reason))).collect(),
+        left_out: Vec::new(),
     };
     for (server, foot) in [
-        (ServerSearch::Searching, "Searching Microsoft…"),
+        (searching(vec![work, home]), "Searching Microsoft…"),
         (
             failed(vec![work, home], ProblemReason::Busy),
-            "Couldn't search the server of Work and Personal.",
+            "Couldn't search the servers of Work and Personal.",
         ),
         (
             failed(vec![work], ProblemReason::SignInAgain),
             "Work needs you to sign in again before its server is searched.",
         ),
         (
+            failed(vec![work, home], ProblemReason::SignInAgain),
+            "Work and Personal need you to sign in again before their servers are searched.",
+        ),
+        (
             failed(vec![AccountId::random()], ProblemReason::Busy),
             "Couldn't search on the server.",
         ),
         (
-            ServerSearch::Done {
-                cut: true,
-                failed: Vec::new(),
-            },
-            "Microsoft gave only a part of what it found. Another word or a filter narrows it down.",
+            done(vec![work]),
+            "Searched the mail on this computer and on the server.",
+        ),
+        (
+            done(vec![work, home]),
+            "Searched the mail on this computer and on the servers.",
+        ),
+        (
+            gave_a_part(vec![work]),
+            "Work gave only a part of what it found. Another word or a filter narrows it down.",
+        ),
+        (
+            gave_a_part(vec![work, home]),
+            "Work and Personal gave only a part of what they found. Another word or a filter narrows it down.",
         ),
     ] {
         let results = SearchResults {
@@ -616,18 +663,136 @@ fn the_foot_tells_how_the_servers_search_went() {
     assert_eq!(run.face().foot_text, "Searched the mail on this computer.");
 }
 
+/// Of an account whose server does not know a filter it is said that only what is here was searched, and nothing is offered: asking
+/// again changes nothing.
+#[test]
+fn an_account_that_was_not_asked_is_named() {
+    let mut run = Run::new();
+    run.finds("is:unread", 1);
+    let done = |failed: Vec<(AccountId, Problem)>, left_out| ServerSearch::Done {
+        asked: Vec::new(),
+        cut: Vec::new(),
+        failed,
+        left_out,
+    };
+    let (work, home) = (run.work.id, run.home.id);
+    let signed_out = || (home, problem(ProblemReason::SignInAgain));
+    for (server, foot, button) in [
+        (
+            done(Vec::new(), vec![work]),
+            "The server of Work can't search for this. Only its mail on this computer was searched.",
+            "",
+        ),
+        (
+            done(vec![signed_out()], vec![work]),
+            "Personal needs you to sign in again before its server is searched. The server of Work can't search for \
+             this. Only its mail on this computer was searched.",
+            "Try again",
+        ),
+    ] {
+        let results = SearchResults {
+            server,
+            ..run.results(1)
+        };
+        run.search(SearchEvent::Results(results));
+        let face = run.face();
+        assert_eq!(
+            (face.foot_text.as_str(), face.server_text.as_str()),
+            (foot, button)
+        );
+    }
+    // With nothing found it is said in the place of the advice.
+    let results = SearchResults {
+        server: done(Vec::new(), vec![work]),
+        revision: 1,
+        ..run.results(0)
+    };
+    run.search(SearchEvent::Results(results));
+    assert_eq!(
+        run.face().empty_note,
+        "The server of Work can't search for this. Only its mail on this computer was searched."
+    );
+}
+
+/// Each thing that is so has its sentence, in one order, with the names of its accounts.
+#[test]
+fn everything_that_is_so_is_said_at_once() {
+    let mut run = Run::new();
+    let accounts: Vec<AccountSummary> = [
+        (AccountKind::WorkOrSchool, "a@example.org"),
+        (AccountKind::Personal, "b@example.org"),
+        (AccountKind::Gmail, "c@example.org"),
+        (AccountKind::Gmail, "d@example.org"),
+    ]
+    .map(|(kind, address)| account(kind, address))
+    .to_vec();
+    let ids: Vec<AccountId> = accounts.iter().map(|account| account.id).collect();
+    run.tell(&Event::Accounts(accounts));
+    run.finds("budget", 0);
+    let sentences = |run: &mut Run, server: ServerSearch| {
+        let results = SearchResults {
+            server,
+            ..run.results(0)
+        };
+        run.search(SearchEvent::Results(results));
+        let face = run.face();
+        (face.empty_note, face.server_text)
+    };
+    let all = ServerSearch::Done {
+        asked: ids[..3].to_vec(),
+        cut: vec![ids[0]],
+        failed: vec![
+            (ids[2], problem(ProblemReason::SignInAgain)),
+            (ids[1], problem(ProblemReason::Busy)),
+        ],
+        left_out: vec![ids[3]],
+    };
+    assert_eq!(
+        sentences(&mut run, all),
+        (
+            "Couldn't search the server of b@example.org. c@example.org needs you to sign in again before its server is \
+             searched. The server of d@example.org can't search for this. Only its mail on this computer was searched. \
+             Work gave only a part of what it found. Another word or a filter narrows it down."
+                .to_owned(),
+            "Try again".to_owned()
+        )
+    );
+    // From three on their number is said.
+    for (server, says) in [
+        (searching(ids[..3].to_vec()), "Searching 3 accounts…"),
+        (searching(ids[..1].to_vec()), "Searching Microsoft…"),
+        (searching(ids[2..].to_vec()), "Searching Google…"),
+        (
+            searching(vec![ids[0], ids[2]]),
+            "Searching Work and c@example.org…",
+        ),
+        (
+            gave_a_part(ids[..3].to_vec()),
+            "3 accounts gave only a part of what they found. Another word or a filter narrows it down.",
+        ),
+        (
+            done(ids.clone()),
+            "Check the spelling, try fewer words, or look further back.",
+        ),
+    ] {
+        assert_eq!(sentences(&mut run, server).0, says);
+    }
+}
+
 #[test]
 fn what_the_server_has_comes_after_what_is_shown() {
     let mut run = Run::new();
     run.finds("budget", 3);
     run.with(|view, _| view.select(1));
     let mut results = run.results(3);
-    results.server = ServerSearch::Searching;
+    results.server = searching(vec![run.work.id]);
     run.search(SearchEvent::Results(results.clone()));
     run.effects();
     results.server = ServerSearch::Done {
-        cut: false,
+        asked: Vec::new(),
+        cut: Vec::new(),
         failed: Vec::new(),
+        left_out: Vec::new(),
     };
     results.on_server = 2;
     results.revision = 1;

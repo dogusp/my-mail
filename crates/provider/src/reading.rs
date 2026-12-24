@@ -2,12 +2,13 @@
 
 use std::fmt;
 
-use my_mail_model::{Mailbox, MeetingMessage};
+use my_mail_model::{InternetId, Mailbox, MeetingMessage, Timestamp};
 use my_mail_search::{Calendar, Places, Query};
 use my_mail_store::BodyKind;
 
 use crate::error::ProviderError;
 use crate::sync::Placed;
+use crate::{gmail, imap};
 
 /// The text of a message, not sanitised. `Debug` does not show it.
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +21,10 @@ pub struct Body {
     pub reply_to: Vec<Mailbox>,
     /// The Bcc recipients: known only for mail the user sent or is writing.
     pub bcc: Vec<Mailbox>,
+    /// What names it and what it answers, to write a draft on. `None` where its server knows a draft by its own id (Graph), and
+    /// where its header could not be read to the end: such a draft is not opened for writing, as what it answers and who is in Bcc
+    /// would be lost.
+    pub names: Option<Names>,
     /// The message in the provider's web mail.
     pub web_link: Option<String>,
     /// What it has to do with a meeting, where the list of messages could not say it and the text does (Gmail); `None` says
@@ -28,6 +33,19 @@ pub struct Body {
     /// Whether the text is all there. A server can end too early, however often it is asked: then what came is here. It must not
     /// be kept, and the user has to be told.
     pub is_whole: bool,
+}
+
+/// How a message is known, and which it answers, as its header says it: untrusted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Names {
+    /// Its `Message-ID`.
+    pub internet_id: Option<InternetId>,
+    /// What it answers (`In-Reply-To`).
+    pub in_reply_to: Vec<InternetId>,
+    /// What came before it in the conversation (`References`), the oldest first.
+    pub references: Vec<InternetId>,
+    /// Its exact size in bytes, when the server says it.
+    pub size: Option<u64>,
 }
 
 impl fmt::Debug for Body {
@@ -93,6 +111,32 @@ pub struct Search<'a> {
 pub struct Found {
     /// The messages, those sent last first.
     pub messages: Vec<Placed>,
-    /// There may be more than the server gives.
+    /// There may be more that nobody can have.
     pub is_cut: bool,
+    /// Where the rest begins, when there is more to be had.
+    pub next: Option<SearchOn>,
+    /// With a rest: what was received after this has been given, as far as anybody can tell. `None` when nothing is known of the
+    /// rest, and then it may be newer than everything here.
+    pub reached: Option<Timestamp>,
+}
+
+/// Where a search goes on: for the same query in the same place, and only while my-mail runs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SearchOn(pub(crate) Rest);
+
+/// What each kind of mailbox remembers of a search.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Rest {
+    Gmail(gmail::SearchRest),
+    Imap(imap::SearchRest),
+}
+
+impl fmt::Debug for SearchOn {
+    /// Without the names of folders.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self.0 {
+            Rest::Gmail(_) => "SearchOn(Gmail)",
+            Rest::Imap(_) => "SearchOn(Imap)",
+        })
+    }
 }

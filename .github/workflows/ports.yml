@@ -41,10 +41,11 @@ env:
 jobs:
   crates:
     name: Crates (${{ matrix.system }})
-    strategy: &systems
+    strategy:
       fail-fast: false
       matrix:
-        system: [windows-2025, macos-15]
+        # They ran on Apple silicon already; its few machines are for the two jobs below.
+        system: [windows-2025, macos-15-intel]
     runs-on: ${{ matrix.system }}
     timeout-minutes: 330
     steps:
@@ -140,7 +141,13 @@ jobs:
 
   app:
     name: App with Qt (${{ matrix.system }})
-    strategy: *systems
+    strategy: &systems
+      fail-fast: false
+      matrix:
+        # Both kinds of Mac, on two versions of macOS. All of these are free for a public repository
+        # (docs.github.com/en/actions/reference/runners/github-hosted-runners, 2026-12-24); names with "-large" or
+        # "-xlarge" cost money. `macos-15` (Apple silicon) got no machine three times in a row.
+        system: [windows-2025, macos-26, macos-15-intel]
     runs-on: ${{ matrix.system }}
     timeout-minutes: 180
     steps:
@@ -169,6 +176,19 @@ jobs:
         timeout-minutes: 90
         run: |
           "$PYTHON" .github/ports/ports.py crates app --no-run my-mail
+
+      # That a message reaches no network and no file, and that its page's process is locked in: in the real engine, and
+      # with this system's own means (app/tests/watched, app/tests/page_process).
+      - name: Nothing in a message reaches anything
+        if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: |
+          # Windows finds Qt's libraries by it; on macOS the programs know the folder.
+          if [[ $RUNNER_OS == Windows ]]; then PATH="$(cygpath -u "$QT")/bin:$PATH"; fi
+          export PATH
+          "$PYTHON" .github/ports/ports.py run messages -- \
+            cargo test --locked -p my-mail --no-fail-fast --test network_policy --test mail_view
 
       # The build above stops at the first C++ file that fails.
       - name: Compile each C++ file by itself

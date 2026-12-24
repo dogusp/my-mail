@@ -7,7 +7,7 @@ use crate::command::Command;
 use crate::connection::{Connection, FolderRef, Incoming, keep_nothing};
 use crate::error::ImapError;
 use crate::response::{Keyword, Untagged, write_day};
-use crate::scan::{MAX_SET, Until};
+use crate::scan::{MAX_SET, MOST_PAGES, PLACES_AT_ONCE, Until};
 use crate::uids::{Uid, UidSet};
 
 /// The most conditions of one search.
@@ -91,8 +91,7 @@ pub enum Condition {
 pub struct Query {
     /// The conditions.
     pub conditions: Vec<Condition>,
-    /// Only the newest so many, if there are more. For the whole folder at most as many as the server
-    /// can list in one line.
+    /// Only the newest so many, if there are more.
     pub newest: Option<u32>,
 }
 
@@ -177,7 +176,8 @@ impl Query {
 }
 
 impl Connection {
-    /// Searches the folder on the server.
+    /// Searches the folder on the server. A large one is looked through in portions, the newest first, because no answer
+    /// has room for every message of it; with [`Query::newest`] only until so many are found.
     ///
     /// # Errors
     ///
@@ -195,7 +195,54 @@ impl Connection {
         if !self.can(Feature::Gmail) && query.terms().any(|term| matches!(term, Term::Gmail(_))) {
             return Err(ImapError::Unsupported(Feature::Gmail));
         }
-        self.at(folder).await?;
+        let exists = self.at(folder).await?.exists;
+        let is_short = query.newest.is_some() && self.can(Feature::Partial);
+        let mut found = UidSet::new();
+        // From the last place to the first: a message removed meanwhile only moves others to where is still to be looked.
+        let step = PLACES_AT_ONCE.max(exists / MOST_PAGES + 1);
+        let mut last = exists;
+        loop {
+            let from = last.saturating_sub(step - 1);
+            let is_all = is_short || (last == exists && from <= 1);
+            // The end may be past the last message by now, which some servers refuse. `*` is not.
+            let places = if is_all {
+                None
+            } else if last == exists {
+                Some(format!("{from}:*"))
+            } else {
+                Some(format!("{}:{last}", from.max(1)))
+            };
+            let some = match self.search_at(query, places.as_deref()).await {
+                // Others do not know `*` among the places (GreenMail), and take the number.
+                Err(ImapError::Refused(_))
+                    if places.is_some_and(|places| places.ends_with('*')) =>
+                {
+                    self.search_at(query, Some(&format!("{from}:{last}")))
+                        .await?
+                }
+                some => some?,
+            };
+            found = found.union(&some);
+            let has_enough = query
+                .newest
+                .is_some_and(|count| found.len() >= u64::from(count));
+            if is_all || from <= 1 || has_enough {
+                break;
+            }
+            last = from - 1;
+        }
+        Ok(match query.newest {
+            Some(count) => found.split_newest(u64::from(count)).0,
+            None => found,
+        })
+    }
+
+    /// Searches among the messages at some places of the open folder, or among all.
+    async fn search_at(
+        &mut self,
+        query: &Query,
+        places: Option<&str>,
+    ) -> Result<UidSet, ImapError> {
         let mut command = self.command("UID SEARCH");
         match query.newest {
             Some(count) if self.can(Feature::Partial) => {
@@ -209,6 +256,9 @@ impl Connection {
         if !ascii && !self.utf8() {
             command = command.word("CHARSET UTF-8");
         }
+        if let Some(places) = places {
+            command = command.word(places);
+        }
         let command = query.write(command)?;
         let until = Until {
             enough: query.newest.map(u64::from),
@@ -218,11 +268,7 @@ impl Connection {
         if !listing.whole {
             return Err(ImapError::Incomplete);
         }
-        let found = listing.uids;
-        Ok(match query.newest {
-            Some(count) => found.split_newest(u64::from(count)).0,
-            None => found,
-        })
+        Ok(listing.uids)
     }
 
     /// Finds the messages in the folder with exactly this `Message-ID` (with its angle brackets).
@@ -236,7 +282,7 @@ impl Connection {
     /// # Errors
     ///
     /// As [`Connection::search`], and [`ImapError::Incomplete`] when the server did not show every
-    /// message from `since` on.
+    /// message from `since` on, or one that its own search found.
     pub async fn find_message(
         &mut self,
         folder: FolderRef<'_>,
@@ -258,7 +304,8 @@ impl Connection {
             .word("HEADER Message-ID")
             .string(message_id.as_bytes())?;
         let hits = self.found_by(command, Until::default()).await?.uids;
-        let (mut candidates, _) = hits.split_newest(MOST_CANDIDATES);
+        let (hits, _) = hits.split_newest(MOST_CANDIDATES);
+        let mut candidates = hits.clone();
         let mut must_be_read = UidSet::new();
         if let Some(since) = since
             && self.open.as_ref().is_some_and(|open| open.exists > 0)
@@ -300,10 +347,15 @@ impl Connection {
             })
             .await?;
         }
-        // "Not there" is only said when every message it could be was looked at.
+        // "Not there" is only said when every message it could be was looked at, and "this one" only when each that the server
+        // itself takes for one was: whoever wants to change a message has to know that there is no other.
+        let must_be_read = if found.is_empty() {
+            must_be_read.union(&hits)
+        } else {
+            hits
+        };
         let unread = must_be_read.difference(&read.into_iter().collect());
-        if found.is_empty()
-            && !unread.is_empty()
+        if !unread.is_empty()
             && self
                 .present(&unread)
                 .await?

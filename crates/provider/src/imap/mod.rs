@@ -12,6 +12,8 @@
 //! - `act`: the user's changes of messages, and what became of them;
 //! - `organise`: changes of folders and categories;
 //! - `keep`: drafts, and the copy of what was sent;
+//! - `moving`: moves by copying that were begun, and what is written down of them;
+//! - `putting`: old mail from an import;
 //! - `ids` and `credentials`: the ids of folders and messages; whatever the account signs in with.
 //!
 //! **Nothing is concluded from what is missing** unless the server's list is as long as its folder: `crates/imap` proves
@@ -27,10 +29,12 @@ mod folders;
 mod ids;
 mod keep;
 mod map;
+mod moving;
 mod news;
 mod organise;
 mod pages;
 mod preview;
+mod putting;
 pub(crate) mod reading;
 mod renumbered;
 mod search;
@@ -53,12 +57,14 @@ use crate::sync::{NewsError, Placed};
 pub use act::Identity;
 pub use credentials::AnyCredentials;
 pub use folders::ListedFolders;
-pub use keep::{Kept, KeptDraft, OldDraft, OwnCopy, OwnMessage};
+pub use keep::{Kept, KeptDraft, OldDraft, OwnCopy, OwnLook, OwnMessage, StillThere};
+pub use moving::{MoveLog, MoveLogUnavailable, Waiting};
+pub(crate) use search::SearchRest;
 pub use sent::{FolderPosition, SentLook, SentMessage};
 
-use act::Moving;
 use folders::Listed;
 use ids::MessageAt;
+use moving::{Log, Moving};
 use pages::Memory;
 
 /// How errors and the log name the server.
@@ -69,6 +75,7 @@ pub(crate) const NAME: &str = "The mail server";
 pub struct ImapMailbox {
     client: ImapClient<AnyCredentials>,
     paths: FolderPaths,
+    log: Log,
     known: Arc<Mutex<Known>>,
 }
 
@@ -81,6 +88,10 @@ struct Known {
     moving: HashMap<ServerId, Moving>,
     /// Messages somebody asked about that were where they had been, at a server that moves by copying.
     asked: HashSet<ServerId>,
+    /// The message the server failed at last with a failure of its own, if it did nothing for any other since.
+    failed_at: Option<ServerId>,
+    /// Messages of a command for several at which the server failed: each goes alone from then on, which shows whose fault it was.
+    alone: HashSet<ServerId>,
 }
 
 impl fmt::Debug for ImapMailbox {
@@ -89,6 +100,7 @@ impl fmt::Debug for ImapMailbox {
             .debug_struct("ImapMailbox")
             .field("client", &self.client)
             .field("paths", &self.paths)
+            .field("log", &self.log)
             .finish_non_exhaustive()
     }
 }
@@ -108,13 +120,26 @@ impl ImapMailbox {
         Self {
             client,
             paths: FolderPaths::default(),
+            log: Log::default(),
             known: Arc::new(Mutex::new(Known {
                 can,
                 folders: HashMap::new(),
                 listed: Listed::default(),
                 moving: HashMap::new(),
                 asked: HashSet::new(),
+                failed_at: None,
+                alone: HashSet::new(),
             })),
+        }
+    }
+
+    /// Writes down in `log` what is begun and takes more than one command. Without it, a move that was cut off is remembered only until
+    /// my-mail ends.
+    #[must_use]
+    pub fn with_move_log(self, log: impl MoveLog + 'static) -> Self {
+        Self {
+            log: Log::new(log),
+            ..self
         }
     }
 

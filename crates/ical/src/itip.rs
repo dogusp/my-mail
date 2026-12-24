@@ -144,6 +144,12 @@ pub struct Differences {
 }
 
 impl Differences {
+    /// What people see differently in `after`, another version of the same event.
+    #[must_use]
+    pub fn of(before: &Event, after: &Event) -> Self {
+        Self::between(&Shown::of(before), &Shown::of(after))
+    }
+
     fn between(before: &Shown, after: &Shown) -> Self {
         Self {
             time: before.time != after.time,
@@ -197,6 +203,9 @@ pub struct Update {
     pub first_from: Option<Address>,
     /// The user is invited, and their answer is asked for.
     pub asks: bool,
+    /// The user is among those invited, by one of their addresses. Without it the invitation came by a list or was passed
+    /// on: they may answer all the same, and the organiser decides ([`Series::let_in`]).
+    pub is_named: bool,
 }
 
 /// What somebody invited answers or asks.
@@ -284,6 +293,20 @@ pub struct Message {
     pub calendar: Calendar,
 }
 
+/// What a mail has of these messages.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InMail {
+    /// None. What it has of calendars are files.
+    Nothing,
+    /// One, about one event or series.
+    One(Box<Message>),
+    /// More than one, which do not say the same.
+    Several,
+}
+
+/// An event's name, which occurrence of it, and its version.
+type Said = (String, Option<String>, trust::Version);
+
 /// Who the user is, and who a mail is from.
 #[derive(Debug, Clone, Copy)]
 pub struct Parties<'a> {
@@ -345,6 +368,55 @@ impl Message {
             .method()
             .map_or(Some(Method::Publish), Method::parse);
         Ok(method.map(|method| Self { method, calendar }))
+    }
+
+    /// The message of a mail, from its parts of the type `text/calendar`: each with the `method` its `Content-Type` names,
+    /// and its bytes.
+    ///
+    /// A part is one only when both name the same method (RFC 6047 2.4), and it is about an event. A calendar that somebody
+    /// sent along (`PUBLISH`) asks nothing, and what can't be read says nothing: these are files. Many programs send
+    /// the same twice, as a version of the text and as a file: that is one.
+    #[must_use]
+    pub fn of_mail<'a>(parts: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> InMail {
+        let mut found: Option<(Self, Vec<Said>)> = None;
+        for (method, bytes) in parts {
+            let Some(method) = Method::parse(method.trim()) else {
+                continue;
+            };
+            let Ok(Some(message)) = Self::read(bytes) else {
+                continue;
+            };
+            let is_event = !message.calendar.series.is_empty();
+            if message.method != method || method == Method::Publish || !is_event {
+                continue;
+            }
+            if message.calendar.series.len() > 1 {
+                return InMail::Several;
+            }
+            let says = message.says();
+            match &found {
+                None => found = Some((message, says)),
+                Some((first, said)) if first.method == method && *said == says => {}
+                Some(_) => return InMail::Several,
+            }
+        }
+        found.map_or(InMail::Nothing, |(message, _)| {
+            InMail::One(Box::new(message))
+        })
+    }
+
+    /// What it is about, and which version: two that say the same are one message.
+    fn says(&self) -> Vec<Said> {
+        let events = self.calendar.series.iter().flat_map(Series::events);
+        let mut says: Vec<Said> = events
+            .map(|event| {
+                let which = event.component.property("RECURRENCE-ID");
+                let which = which.map(|which| which.value().to_owned());
+                (event.uid(), which, version(event))
+            })
+            .collect();
+        says.sort_unstable();
+        says
     }
 
     /// What this does to the calendar, for each event in it. `held` gives what the calendar has under a name: a [`Known`],
@@ -448,6 +520,7 @@ impl Message {
             let claims = claims.all();
             return Ok(Verdict::Update(Box::new(Update {
                 asks: asks(&came, parties, &claims),
+                is_named: is_named(&came, parties),
                 delegates: trust::delegates_after(&came, organizer.as_ref(), sent_by, &[]),
                 first_from: organizer.map(|organizer| organizer.address),
                 series: came,
@@ -489,6 +562,7 @@ impl Message {
         let claims = claims.all();
         Ok(Verdict::Update(Box::new(Update {
             asks: asks(&merged.series, parties, &claims),
+            is_named: is_named(&merged.series, parties),
             series: merged.series,
             is_new: false,
             delegates,
@@ -706,6 +780,7 @@ impl Merged {
             .master
             .as_ref()
             .map(|master| (Shown::of(master), Own::of(master, parties.me)));
+        let length_of_master = held.master.as_ref().and_then(length);
         let mut taken = HashMap::new();
         for change in &came.changed {
             let Some(id) = change_id(ids, change, came) else {
@@ -733,7 +808,8 @@ impl Merged {
             } else if let Some((before, own)) = &of_master {
                 let mut different = Differences::between(before, &shown);
                 // Another time than that of the series, which it has anyway.
-                different.time = change.occurrence().map(|known| known.original) != change.start();
+                different.time = change.occurrence().map(|known| known.original) != change.start()
+                    || length(change) != length_of_master;
                 self.differences = self.differences.or(different);
                 Some(own)
             } else {
@@ -770,6 +846,12 @@ impl Merged {
             .changed
             .extend(taken.into_iter().map(|(_, event)| event));
     }
+}
+
+/// How long it takes, on its clock.
+fn length(event: &Event) -> Option<jiff::SignedDuration> {
+    let (start, end) = event.start().zip(event.end())?;
+    Some(end.clock().duration_since(start.clock()))
 }
 
 /// Whether it is from before `since` in every way.
@@ -915,6 +997,11 @@ fn declined(
     })
 }
 
+fn is_named(series: &Series, parties: &Parties<'_>) -> bool {
+    let mut people = series.events().flat_map(Event::attendees);
+    people.any(|person| parties.is_me(&person.address))
+}
+
 fn asks(series: &Series, parties: &Parties<'_>, claims: &[Claim]) -> bool {
     // Whoever says that the user has answered does not ask.
     let is_said = claims
@@ -1025,6 +1112,7 @@ fn added(
     let claims = claims.all();
     Ok(Verdict::Update(Box::new(Update {
         asks: asks(&series, parties, &claims),
+        is_named: is_named(&series, parties),
         // One more date is not the organiser's word about who acts for them.
         delegates: known.delegates.clone(),
         first_from: None,
@@ -1085,6 +1173,7 @@ fn cancelled(
     }
     proved.write_into(&mut series, parties.zone);
     Ok(Verdict::Update(Box::new(Update {
+        is_named: is_named(&series, parties),
         series,
         is_new: false,
         differences: Differences {
@@ -1463,7 +1552,48 @@ fn write_answer(
     Ok(())
 }
 
+impl Calendar {
+    /// Says of an answer, a proposal or a question of somebody invited that `sender` sends it for them: the mail goes out from
+    /// another address than the one that was invited. It does nothing to any other message, nor when both are the same.
+    pub fn set_answer_sent_by(&mut self, sender: &Address) {
+        let of_attendee = [Method::Reply, Method::Counter, Method::Refresh];
+        let method = self.method().and_then(Method::parse);
+        if !method.is_some_and(|method| of_attendee.contains(&method)) {
+            return;
+        }
+        for event in self.series.iter_mut().flat_map(Series::events_mut) {
+            for property in event.component.properties_mut() {
+                if property.is("ATTENDEE") && !Attendee::read(property).address.is_same(sender) {
+                    property.set_parameter("SENT-BY", Some(sender.as_str()));
+                }
+            }
+        }
+    }
+}
+
 impl Series {
+    /// Puts the user among those invited when none of their addresses `mine` is there: the invitation came by a list, or
+    /// somebody passed it on. Then it can be answered as `who`, and the organiser decides whether they are let in (RFC 5546
+    /// 3.2.2.6). `false`, and nothing is changed, when they are invited, even to one occurrence alone, or organise it.
+    pub fn let_in(&mut self, mine: &[Address], who: &Address, name: &str) -> bool {
+        let is_mine = |address: &Address| {
+            address.is_same(who) || mine.iter().any(|mine| mine.is_same(address))
+        };
+        let is_in = |event: &Event| {
+            let organizes = event.organizer().is_some_and(|one| is_mine(&one.address));
+            organizes || event.attendees().iter().any(|one| is_mine(&one.address))
+        };
+        if self.events().any(is_in) {
+            return false;
+        }
+        for event in self.events_mut() {
+            let mut people = event.attendees();
+            people.push(Attendee::new(who.clone(), name));
+            event.set_attendees(&people);
+        }
+        true
+    }
+
     /// The invitation to everybody in it, or the news of a change. Without the user's own reminders.
     #[must_use]
     pub fn to_request(&self, now: Timestamp) -> Calendar {
@@ -1476,6 +1606,19 @@ impl Series {
                 .retain(|inside| !inside.is("VALARM"));
         }
         message(&series, Method::Request)
+    }
+
+    /// The same for one occurrence alone, with its `RECURRENCE-ID`: only that one is news, or somebody is invited to no other and
+    /// must not see the rest. `None` when there is no such occurrence.
+    #[must_use]
+    pub fn to_request_for(
+        &self,
+        id: InstanceId,
+        now: Timestamp,
+        own: &TimeZone,
+    ) -> Option<Calendar> {
+        let event = self.about(Some(id), own)?;
+        Some(self.of_event(event).to_request(now))
     }
 
     /// The cancellation of the whole, or of one occurrence, to those of `people` who are uninvited, or to all when
@@ -1542,19 +1685,24 @@ impl Series {
         Some(message(&self.of_event(event), Method::Refresh))
     }
 
-    /// Another time the user proposes to the organiser. `None` as in [`Series::to_answer`].
+    /// Another time the user proposes to the organiser, with a maybe or a no. `None` as in [`Series::to_answer`], and with
+    /// any other answer: a yes is one to the time the meeting has.
     #[must_use]
     #[allow(clippy::too_many_arguments, reason = "an answer and a time")]
     pub fn to_proposal(
         &self,
         id: Option<InstanceId>,
         me: &Address,
+        answer: Answer,
         (start, end): (&CalendarTime, &CalendarTime),
         comment: &str,
         now: Timestamp,
         own: &TimeZone,
     ) -> Option<Calendar> {
-        let mut event = self.answer_event(id, me, Answer::Tentative, comment, now, own)?;
+        if !matches!(answer, Answer::Tentative | Answer::Declined) {
+            return None;
+        }
+        let mut event = self.answer_event(id, me, answer, comment, now, own)?;
         event.set_time(start, end);
         Some(message(&self.of_event(event), Method::Counter))
     }
@@ -1591,12 +1739,20 @@ impl Series {
         prepare(&mut event, now);
         only(&mut event, me)?;
         event.set_answer(me, answer);
+        // Who answered for the user before, or passed it on to them, does not do so now.
+        for property in event.component.properties_mut() {
+            if property.is("ATTENDEE") {
+                property.set_parameter("SENT-BY", None);
+            }
+        }
         set_comment(&mut event, comment);
         Some(event)
     }
 
-    /// The event for the whole, or for one occurrence with its `RECURRENCE-ID`.
-    fn about(&self, id: Option<InstanceId>, own: &TimeZone) -> Option<Event> {
+    /// The event for the whole, or what is said of one occurrence, with its `RECURRENCE-ID` and its own time, also where nothing
+    /// is different about it. `None` when there is no such occurrence.
+    #[must_use]
+    pub fn about(&self, id: Option<InstanceId>, own: &TimeZone) -> Option<Event> {
         match id {
             None => self.any().cloned(),
             Some(id) => self.clone().change(id, own).cloned(),

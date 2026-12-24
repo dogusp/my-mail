@@ -19,7 +19,7 @@ use my_mail_imap::{
     Content, FolderRef, ImapError, MessageRecord, Part, PartKind, PartPath, Structure, UidSet,
 };
 use my_mail_mime::{Block, FileRole, Mime, Protection, TransferDecoder, TransferEncoding};
-use my_mail_model::{SafeFileName, ServerId};
+use my_mail_model::{InternetId, SafeFileName, ServerId};
 use my_mail_store::{AttachmentKind, AttachmentRecord, BodyKind};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -28,7 +28,7 @@ use super::ids::MessageAt;
 use super::skeleton::{self, Contents};
 use super::{AnyCredentials, ImapMailbox, Lease, Place, map};
 use crate::error::ProviderError;
-use crate::reading::{Body, DownloadError, DownloadProgress};
+use crate::reading::{Body, DownloadError, DownloadProgress, Names};
 
 /// The largest message that is taken whole into memory, when its server cannot describe it.
 const MAX_WHOLE: u64 = 64 * 1024 * 1024;
@@ -777,7 +777,11 @@ async fn rest_from_whole<W: AsyncWrite + Unpin + Send>(
 
 async fn whole_body(opened: &mut Opened) -> Result<Body, ImapError> {
     let mime = opened.whole().await?;
-    blocking(move || body_of(&mime)).await
+    let mut body = blocking(move || body_of(&mime)).await?;
+    if let Some(names) = &mut body.names {
+        names.size = opened.record.size;
+    }
+    Ok(body)
 }
 
 /// The text by its parts. Of one that ends too early what came is taken, and the answer says that it is not all.
@@ -790,10 +794,12 @@ async fn read_body(opened: &mut Opened) -> Result<Body, ImapError> {
         .all(Content::Headers, MAX_HEADER, Length::Unknown)
         .await
     {
-        Ok(header) => header,
-        Err(ImapError::ContentTooLarge { .. }) => opened.record.header.0.clone(),
+        Ok(header) => Some(header),
+        Err(ImapError::ContentTooLarge { .. }) => None,
         Err(error) => return Err(error),
     };
+    let is_header_whole = header.is_some();
+    let header = header.unwrap_or_else(|| opened.record.header.0.clone());
     let bare = skeleton::write(&header, &structure, &Contents::new());
     let shown = Shown::of(&Mime::read(bare).map_err(|_| ImapError::Incomplete)?);
     let tree = Tree::of(&structure);
@@ -847,11 +853,17 @@ async fn read_body(opened: &mut Opened) -> Result<Body, ImapError> {
             Err(error) => return Err(error),
         }
     }
+    let size = opened.record.size;
     blocking(move || {
         let mime = Mime::read(skeleton::write(&header, &structure, &contents));
-        mime.map(|mime| Body {
-            is_whole,
-            ..body_of(&mime)
+        mime.map(|mime| {
+            let body = body_of(&mime);
+            let names = body.names.filter(|_| is_header_whole);
+            Body {
+                is_whole,
+                names: names.map(|names| Names { size, ..names }),
+                ..body
+            }
         })
     })
     .await?
@@ -881,6 +893,22 @@ pub(crate) fn body_of(mime: &Mime) -> Body {
         content,
         reply_to: message.reply_to().mailboxes,
         bcc: message.bcc().mailboxes,
+        names: Some(Names {
+            internet_id: message
+                .message_id()
+                .and_then(|id| InternetId::new(id.as_str())),
+            in_reply_to: message
+                .in_reply_to()
+                .iter()
+                .filter_map(|id| InternetId::new(id.as_str()))
+                .collect(),
+            references: message
+                .references()
+                .iter()
+                .filter_map(|id| InternetId::new(id.as_str()))
+                .collect(),
+            size: None,
+        }),
         web_link: None,
         // The list said it, from the parts.
         meeting: None,

@@ -1,14 +1,14 @@
 //! The message view (`MailBodyView`) in the real engine: what a hostile message can reach, what a
 //! reader can do with a harmless one, and what happens when the page's process dies.
 //!
-//! The test binary starts itself again as a child without a display. The parent runs two servers on
+//! The test binary starts itself again as a child. The parent runs two servers on
 //! 127.0.0.1: one that only counts connections, which stands in for every address in the hostile
 //! messages and must never see one, and one that serves pictures over TLS, which only my-mail's own
 //! fetcher may ask. The child shows the messages of `crates/sanitize`'s hostile corpus, sanitised and
 //! as they are, then runs `mail_view.qml`'s checks.
 //!
-//! The engine needs its sandbox here as in the application, so the test needs a system that allows
-//! unprivileged user namespaces.
+//! The engine needs its sandbox here as in the application, so on Linux the test needs a system that allows
+//! unprivileged user namespaces. On Windows and macOS a window comes up while it runs.
 
 // A test that cannot go on fails.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -16,10 +16,8 @@
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::io::{BufRead as _, BufReader, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -34,6 +32,10 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use watched::Watch;
+
+mod page_process;
+mod watched;
 
 /// Set in the child: the directory with the certificate; the ports and the theme beside it.
 const CHILD: &str = "MY_MAIL_MAIL_VIEW_CHILD";
@@ -42,6 +44,9 @@ const PICTURES: &str = "MY_MAIL_MAIL_VIEW_PICTURES";
 const THEME: &str = "MY_MAIL_MAIL_VIEW_THEME";
 /// Another file in place of `mail_view.qml`, to try something by hand.
 const OTHER_QML: &str = "MY_MAIL_MAIL_VIEW_QML";
+
+/// The file nobody may open, beside the certificate.
+const SECRET: &str = "secret.bmp";
 
 /// The names the picture server has.
 const NAMES: [&str; 2] = ["example.com", "pictures.example.com"];
@@ -101,7 +106,7 @@ const BLUE: [u8; 3] = [0, 0, 200];
 
 /// The sanitiser's hostile messages (its `tests/hostile.rs` says how they are written), and what only
 /// an engine can be asked for.
-fn hostile(trap: &str, fifo: &str) -> Vec<String> {
+fn hostile(trap: &str, file: &str) -> Vec<String> {
     let corpus = [
         include_str!("../../crates/sanitize/tests/corpus/hostile/scripts.txt"),
         include_str!("../../crates/sanitize/tests/corpus/hostile/mutation.txt"),
@@ -119,7 +124,7 @@ fn hostile(trap: &str, fifo: &str) -> Vec<String> {
                 .replace("\\t", "\t")
                 .replace("\\0", "\0")
                 .replace('\u{e000}', "\\")
-                .replace("@FILE@", fifo)
+                .replace("@FILE@", file)
                 .replace("example.com", trap)
         })
         .collect()
@@ -335,11 +340,11 @@ fn child(directory: &Path) {
     let fetcher = Fetcher::for_tests(names, server, &certificate).unwrap();
     let dark = std::env::var(THEME).unwrap() == "dark";
 
-    let fifo = directory.join("secret.bmp");
+    let file = watched::in_url(&directory.join(SECRET));
     let mut messages = harmless(&trap);
     let harmless = messages.len();
     if !dark {
-        for html in hostile(&trap, fifo.to_str().unwrap()) {
+        for html in hostile(&trap, &file) {
             messages.push(message(&html));
             messages.push(TestMessage {
                 raw: true,
@@ -347,7 +352,7 @@ fn child(directory: &Path) {
             });
         }
         // The same with pictures allowed, from a server that is really there.
-        for html in hostile("example.com", fifo.to_str().unwrap()) {
+        for html in hostile("example.com", &file) {
             messages.push(TestMessage {
                 raw: true,
                 remote_pictures: true,
@@ -451,66 +456,10 @@ impl PictureServer {
     }
 }
 
-/// Makes `path` a FIFO: whoever opens it hangs, or is seen by [`is_open`].
-fn make_fifo(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `name` is a valid NUL-terminated path for the duration of the call.
-    #[allow(unsafe_code)]
-    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
-    assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
-}
-
-/// Whether anybody has the FIFO open for reading: only then can it be opened for writing at once.
-fn is_open(path: &Path) -> bool {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .is_ok()
-}
-
-/// The page's process of the view, which the QML asks to have killed. It must be in the sandbox:
-/// system calls filtered, and no way to gain rights.
-fn kill_renderer(pid: &str) {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("the process runs");
-    let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-    let command = String::from_utf8_lossy(&command);
-    assert!(
-        command.contains("--type=renderer"),
-        "not a page's process: {command:?}"
-    );
-    assert!(status.contains("Seccomp:\t2"), "no system call filter");
-    assert!(status.contains("NoNewPrivs:\t1"), "can gain rights");
-    // In a Flatpak the page's process is in a sandbox that Flatpak made: the user namespace can be the
-    // same there, the files it sees are not.
-    let is_apart = |kind: &str| {
-        let own = std::fs::read_link(format!("/proc/self/ns/{kind}")).unwrap();
-        let theirs = std::fs::read_link(format!("/proc/{pid}/ns/{kind}"));
-        theirs.expect("the process's namespaces can be read") != own
-    };
-    let in_flatpak = Path::new("/.flatpak-info").exists();
-    assert!(
-        is_apart("user") || (in_flatpak && is_apart("mnt")),
-        "no namespace of its own"
-    );
-    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
-    let core = limits.lines().find(|line| line.starts_with("Max core"));
-    let soft = core.and_then(|line| line.split_whitespace().nth(4));
-    // Not 0: a program that dumps are piped to would still get this one.
-    assert_eq!(soft, Some("1"), "a crash dumps the message");
-    // SAFETY: a plain system call; the process is the engine's own, as just checked.
-    #[allow(unsafe_code)]
-    let killed = unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
-    assert_eq!(killed, 0);
-}
-
 fn parent(theme: &str) {
     let directory: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mail-view");
     std::fs::create_dir_all(&directory).unwrap();
-    let fifo = directory.join("secret.bmp");
-    make_fifo(&fifo);
+    let watch = Watch::start(vec![directory.join(SECRET)]);
     let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     trap.set_nonblocking(true).unwrap();
     let pictures = PictureServer::start();
@@ -522,9 +471,8 @@ fn parent(theme: &str) {
         .env(TRAP, trap.local_addr().unwrap().port().to_string())
         .env(PICTURES, pictures.port.to_string())
         .env(THEME, theme)
-        .env("QT_QPA_PLATFORM", "offscreen")
         // What Chromium sets when there is no session bus. Setting it itself moves its environment, and its
-        // processes then keep the name of the one they were forked from: `kill_renderer` looks at that name.
+        // processes then keep the name of the one they were forked from: `page_process` looks at that name.
         .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
         .env("QT_FORCE_STDERR_LOGGING", "1")
         .env_remove("QT_LOGGING_RULES")
@@ -532,6 +480,10 @@ fn parent(theme: &str) {
         .env_remove("WAYLAND_DISPLAY")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Elsewhere the engine draws only into a window of the system's own.
+    if cfg!(target_os = "linux") {
+        command.env("QT_QPA_PLATFORM", "offscreen");
+    }
     for (name, value) in my_mail::web_engine_environment() {
         match value {
             Some(value) => command.env(name, value),
@@ -545,7 +497,7 @@ fn parent(theme: &str) {
         let line = String::from_utf8_lossy(&line.unwrap()).into_owned();
         println!("{line}");
         if let Some((_, pid)) = line.split_once("KILL ") {
-            kill_renderer(pid.trim());
+            page_process::end(pid.trim());
         }
         log.push_str(&line);
         log.push('\n');
@@ -558,10 +510,6 @@ fn parent(theme: &str) {
         "the child failed: {}",
         output.status
     );
-    assert!(
-        stdout.contains("EXIT 0\n"),
-        "checks failed, see FAILED above"
-    );
     assert!(log.contains("DONE"), "the checks did not run to their end");
 
     let connections = std::iter::from_fn(|| match trap.accept() {
@@ -571,7 +519,11 @@ fn parent(theme: &str) {
     })
     .count();
     assert_eq!(connections, 0, "a message opened connections");
-    assert!(!is_open(&fifo), "a message opened a file");
+    assert_eq!(
+        watch.finish(),
+        Vec::<PathBuf>::new(),
+        "messages opened a file"
+    );
 
     let requests = pictures.requests.lock().unwrap();
     assert!(requests.iter().any(|r| r.contains("GET /allowed.bmp ")));
@@ -597,4 +549,10 @@ fn parent(theme: &str) {
             assert!(!line.contains(told), "in the log: {line}");
         }
     }
+
+    // Last: what a message could reach is told also when something else is wrong.
+    assert!(
+        stdout.contains("EXIT 0\n"),
+        "checks failed, see FAILED above"
+    );
 }

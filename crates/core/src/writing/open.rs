@@ -829,6 +829,7 @@ mod tests {
             content: content.to_owned(),
             reply_to: Vec::new(),
             bcc: Vec::new(),
+            names: None,
             web_link: None,
             meeting: None,
             is_whole,

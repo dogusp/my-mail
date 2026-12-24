@@ -280,6 +280,47 @@ pub(crate) fn as_a_whole(raw: &[u8]) -> Body {
     crate::imap::reading::body_of(&Mime::read(raw.to_vec()).unwrap())
 }
 
+/// The same, with the size a server says beside it.
+fn as_the_server_has_it(raw: &[u8]) -> Body {
+    let mut body = as_a_whole(raw);
+    body.names.as_mut().unwrap().size = Some(raw.len() as u64);
+    body
+}
+
+/// What a draft needs to go on: its name and size, what it answers, and who is in Bcc.
+#[tokio::test(start_paused = true)]
+async fn an_opened_draft_says_what_it_answers() {
+    let raw = message(
+        "In-Reply-To: <b@example.org>\nReferences: <a@example.org>\n <b@example.org>\n\
+         Content-Type: text/plain\n\nWords\n",
+    );
+    let bare = message("Content-Type: text/plain\n\nWords\n");
+    let huge = format!("X-Long: {}\n", "a ".repeat(2_000_000));
+    let huge = message(&(huge + "Content-Type: text/plain\n\nWords\n"));
+    let (fake, mailbox, inbox) = with(&[raw.clone(), bare, huge]).await;
+    let id_of = |text: &str| my_mail_model::InternetId::new(text).unwrap();
+    // By its parts, and then, where the server's words make no sense, as a whole.
+    for _ in 0..2 {
+        let read = body(&mailbox, &id(&inbox, 1)).await;
+        assert!(read.is_whole);
+        assert_eq!(read.bcc[0].address.as_str(), "bo@example.org");
+        let names = read.names.unwrap();
+        assert_eq!(names.internet_id, Some(id_of("<parts@example.org>")));
+        assert_eq!(names.in_reply_to, [id_of("<b@example.org>")]);
+        let before = [id_of("<a@example.org>"), id_of("<b@example.org>")];
+        assert_eq!(names.references, before);
+        assert_eq!(names.size, Some(raw.len() as u64));
+        fake.inbox(|inbox| {
+            inbox.mails[0].parts.as_mut().unwrap().structure = "(NIL)".to_owned();
+        });
+    }
+    let names = body(&mailbox, &id(&inbox, 2)).await.names.unwrap();
+    assert!(names.in_reply_to.is_empty() && names.references.is_empty());
+    // A header nobody reads to its end: its text is shown, and nothing is written on it.
+    let read = body(&mailbox, &id(&inbox, 3)).await;
+    assert_eq!((read.names, read.content.trim_end()), (None, "Words"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn parts_say_what_the_whole_says() {
     let kinds = kinds();
@@ -302,7 +343,11 @@ async fn parts_say_what_the_whole_says() {
     }
     for ((uid, raw), files) in (1..).zip(&kinds).zip(&files) {
         let one = id(&inbox, uid);
-        assert_eq!(body(&mailbox, &one).await, as_a_whole(raw), "{uid}");
+        assert_eq!(
+            body(&mailbox, &one).await,
+            as_the_server_has_it(raw),
+            "{uid}"
+        );
         let whole = mailbox.attachments(&one).await.unwrap();
         assert!(
             names(&whole).ends_with(&names(files)[names(files).len().min(1)..]),
@@ -387,7 +432,7 @@ async fn whatever_a_message_is_made_of_its_parts_say_what_the_whole_says() {
     for (uid, raw) in (1..).zip(&messages) {
         let text = String::from_utf8_lossy(raw);
         let one = body(&mailbox, &id(&inbox, uid)).await;
-        assert_eq!(one, as_a_whole(raw), "{text}");
+        assert_eq!(one, as_the_server_has_it(raw), "{text}");
         // Nothing disappears: what is no text and no other form of it is a file.
         let files = mailbox.attachments(&id(&inbox, uid)).await.unwrap();
         let mime = Mime::read(raw.clone()).unwrap();
@@ -714,7 +759,7 @@ async fn what_is_refused_in_parts_is_read_from_the_whole() {
     let one = id(&inbox, 1);
     let no = || Trick::Say("{tag} NO what charset is that\r\n".to_owned());
     fake.trick("BODY.PEEK[1.2.1]", no());
-    assert_eq!(body(&mailbox, &one).await, as_a_whole(&raw));
+    assert_eq!(body(&mailbox, &one).await, as_the_server_has_it(&raw));
     let file: ServerId = "2".parse().unwrap();
     let mut out = Vec::new();
     let mut told = Vec::new();

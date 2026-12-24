@@ -2235,6 +2235,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows",
  "wiremock",
  "x11rb",
  "zbus",
@@ -2602,6 +2603,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "my-mail-meeting-mail"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "my-mail-compose",
+ "my-mail-ical",
+ "my-mail-mime",
+ "my-mail-model",
+ "proptest",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "my-mail-mime"
 version = "0.1.0"
 dependencies = [
@@ -2697,6 +2712,7 @@ name = "my-mail-provider"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "futures-util",
  "getrandom 0.4.4",
  "hmac",

@@ -1,0 +1,649 @@
+//! Against the fake Gmail of `crates/gmail`, on this computer.
+
+use std::future::{pending, ready};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use my_mail_gmail::fake::{FakeGmail, Fault};
+use my_mail_gmail::{GmailConfig, QuotaBudget, RetryPolicy};
+use my_mail_model::EmailAddress;
+
+use super::*;
+use crate::error::ErrorKind;
+use crate::post::{Next, Refusal};
+
+const CREATE: &str = "POST upload/drafts";
+const UPDATE: &str = "PUT upload/drafts";
+/// The bytes of a message on their way.
+const PIECE: &str = "/sessions/";
+const SEND: &str = "POST drafts/send";
+
+fn mailbox(gmail: &FakeGmail) -> GmailMailbox {
+    let config = GmailConfig::default()
+        .with_endpoint(gmail.endpoint())
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5))
+        .with_budget(QuotaBudget::new(u32::MAX, 0))
+        .with_retry(RetryPolicy::new(
+            2,
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+        ));
+    GmailMailbox::new(GmailClient::new(config, AnyTokens::new(gmail.tokens())).unwrap())
+}
+
+fn raw(name: &str, people: &str, subject: &str) -> Vec<u8> {
+    format!(
+        "From: Ada <ada@example.com>\r\n{people}Subject: {subject}\r\nDate: Thu, 24 Dec 2026 09:00:00 +0100\r\n\
+         Message-ID: <{name}@example.com>\r\nContent-Type: text/plain\r\n\r\nAt one?\r\n"
+    )
+    .into_bytes()
+}
+
+const PEOPLE: &str = "To: Bo <bo@example.org>\r\nCc: cy@example.org\r\nBcc: di@example.org\r\n";
+
+fn letter(name: &str) -> GmailLetter {
+    read(raw(name, PEOPLE, "Lunch"), &["bo", "cy", "di"]).unwrap()
+}
+
+fn read(bytes: Vec<u8>, people: &[&str]) -> Result<GmailLetter, GmailPostError> {
+    let people = people.iter().map(|who| format!("{who}@example.org"));
+    let people: Vec<EmailAddress> = people.map(|one| one.parse().unwrap()).collect();
+    GmailLetter::read(bytes, &people)
+}
+
+/// What is on this computer's disk: every state goes through its text.
+#[derive(Default)]
+struct Disk {
+    at: Mutex<Option<String>>,
+    is_full: bool,
+}
+
+impl Disk {
+    fn write(&self, at: &AtGmail) -> Result<(), MarkError> {
+        if self.is_full {
+            return Err("no room".into());
+        }
+        *self.at.lock().unwrap() = Some(at.to_text());
+        Ok(())
+    }
+
+    fn read(&self) -> Option<AtGmail> {
+        let text = self.at.lock().unwrap().clone()?;
+        Some(AtGmail::from_text(&text).unwrap())
+    }
+}
+
+struct Bench {
+    gmail: FakeGmail,
+    post: GmailPost,
+    disk: Disk,
+}
+
+impl Bench {
+    async fn new() -> Self {
+        let gmail = FakeGmail::start().await;
+        let post = GmailPost::new(&mailbox(&gmail));
+        Self {
+            gmail,
+            post,
+            disk: Disk::default(),
+        }
+    }
+
+    async fn lay(&self, letter: &GmailLetter) -> Result<AtGmail, GmailPostError> {
+        let so_far = self.disk.read();
+        let note = |at: AtGmail| ready(self.disk.write(&at));
+        let at = self.post.lay(letter, None, so_far.as_ref(), note).await?;
+        self.disk.write(&at).unwrap();
+        Ok(at)
+    }
+
+    async fn lay_until_done(&self, letter: &GmailLetter) -> AtGmail {
+        for _ in 0..20 {
+            if let Ok(at) = self.lay(letter).await {
+                return at;
+            }
+        }
+        panic!("it is never laid down");
+    }
+
+    async fn send(&self) -> GmailDelivery {
+        let at = self.disk.read().unwrap();
+        let mark = |at: AtGmail| ready(self.disk.write(&at));
+        self.post.send(&at, mark, pending()).await
+    }
+
+    async fn settle(&self, letter: &GmailLetter) -> GmailLook {
+        let at = self.disk.read().unwrap();
+        self.post.settle(letter, &at).await.unwrap()
+    }
+
+    fn count(&self, what: &str) -> usize {
+        self.gmail
+            .asked()
+            .iter()
+            .filter(|asked| format!("{} {}", asked.method, asked.path).contains(what))
+            .count()
+    }
+
+    /// What was sent, whole.
+    fn sent(&self) -> Vec<Vec<u8>> {
+        self.gmail
+            .messages()
+            .into_iter()
+            .filter(|message| message.labels.contains("SENT"))
+            .map(|message| message.raw)
+            .collect()
+    }
+
+    /// Another device puts this text into the only draft.
+    async fn change_elsewhere(&self, text: Vec<u8>) {
+        let (id, _) = self.gmail.drafts().pop().unwrap();
+        let now = self.post.client.draft(&id).await.unwrap().unwrap();
+        self.post
+            .client
+            .update_draft(&now, text, &|_| {})
+            .await
+            .unwrap();
+    }
+
+    async fn send_elsewhere(&self) {
+        let (id, message) = self.gmail.drafts().pop().unwrap();
+        let attempt = SendAttempt {
+            draft: Draft {
+                id,
+                message_id: message,
+                thread_id: None,
+            },
+            since: self.gmail.history_id(),
+            at: Timestamp::now(),
+            message_id_header: None,
+        };
+        self.post.client.send_draft(&attempt).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_message_is_laid_down_and_sent_once() {
+    let bench = Bench::new().await;
+    bench.gmail.keep_message_ids(true);
+    let letter = letter("one");
+    let laid = bench.lay(&letter).await.unwrap();
+    assert!(laid.draft_id().is_some() && !laid.was_handed_over());
+    // Laid down already: no byte goes there again.
+    assert_eq!(bench.lay(&letter).await.unwrap(), laid);
+    assert_eq!((bench.count(CREATE), bench.count(UPDATE)), (1, 0));
+    let GmailDelivery::Accepted(id) = bench.send().await else {
+        panic!("it was not sent");
+    };
+    assert!(bench.disk.read().unwrap().was_handed_over());
+    assert_eq!(bench.sent(), [raw("one", PEOPLE, "Lunch")]);
+    assert_eq!(bench.gmail.drafts().len(), 0);
+    assert_eq!(bench.settle(&letter).await, GmailLook::Sent(id));
+}
+
+/// The draft in which the text was saved gets the sealed message, in its place.
+#[tokio::test]
+async fn the_draft_that_is_there_is_used() {
+    let bench = Bench::new().await;
+    let saved = raw("saved", "To: bo@example.org\r\n", "Lun");
+    let draft = bench
+        .post
+        .client
+        .create_draft(saved, None, &|_| {})
+        .await
+        .unwrap();
+    let message: ServerId = draft.message_id.as_str().parse().unwrap();
+    let at = AtGmail::draft(draft.id.as_str(), &message).unwrap();
+    bench.disk.write(&at).unwrap();
+    // Every answer to the first try is lost, and it was done: the next try knows its own.
+    bench.gmail.fail(PIECE, 3, Fault::LostAnswer);
+    let letter = letter("one");
+    let laid = bench.lay_until_done(&letter).await;
+    assert_eq!(laid.draft_id(), Some(draft.id.as_str()));
+    assert_eq!(bench.gmail.drafts().len(), 1);
+    // Sealed again, it takes the place of the first sealing.
+    let again = self::letter("two");
+    assert_eq!(bench.lay(&again).await.unwrap().draft_id(), laid.draft_id());
+    assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
+    assert_eq!(bench.sent().len(), 1);
+}
+
+/// Whatever is lost while a draft is made, there is one, and it is found after a crash as well.
+#[tokio::test]
+async fn a_draft_whose_answer_was_lost_is_found() {
+    for expires in [false, true] {
+        let bench = Bench::new().await;
+        let letter = letter("one");
+        // Laid down by a request whose answer never came; then my-mail ended.
+        let at = AtGmail(State::Asked {
+            since: bench.gmail.history_id(),
+            at: Timestamp::now(),
+        });
+        bench.disk.write(&at).unwrap();
+        for text in [raw("other", PEOPLE, "Lunch"), raw("one", PEOPLE, "Lunch")] {
+            let made = bench.post.client.create_draft(text, None, &|_| {}).await;
+            made.unwrap();
+        }
+        if expires {
+            bench.gmail.expire_history();
+        }
+        bench.lay(&letter).await.unwrap();
+        assert_eq!(bench.gmail.drafts().len(), 2, "expired: {expires}");
+        assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
+        let sent = String::from_utf8(bench.sent().pop().unwrap()).unwrap();
+        assert!(sent.contains("At one?"));
+        // The other draft was not taken for it.
+        let (_, left) = bench.gmail.drafts().pop().unwrap();
+        let all = bench.gmail.messages();
+        let left = all.iter().find(|message| message.id == left).unwrap();
+        let left = String::from_utf8(left.raw.clone()).unwrap();
+        assert!(left.contains("<other@example.com>"), "{left}");
+        assert_eq!(bench.gmail.drafts().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_makes_no_second_draft() {
+    let bench = Bench::new().await;
+    bench.gmail.fail(PIECE, 3, Fault::LostAnswer);
+    let letter = letter("one");
+    bench.lay_until_done(&letter).await;
+    assert_eq!(bench.gmail.drafts().len(), 1);
+    // Nothing was made when the request itself was lost each time: a later try makes it.
+    let bench = Bench::new().await;
+    bench.gmail.fail(PIECE, 12, Fault::LostRequest);
+    let error = bench.lay(&letter).await.unwrap_err();
+    assert_eq!(error.next(), Some(Next::Later), "{error}");
+    assert_eq!(bench.gmail.drafts().len(), 0);
+    bench.lay_until_done(&letter).await;
+    assert_eq!(bench.gmail.drafts().len(), 1);
+}
+
+/// A lost answer to the sending is settled by the mailbox, whether or not Gmail keeps our `Message-ID`.
+#[tokio::test]
+async fn a_lost_answer_is_settled() {
+    for keeps in [true, false] {
+        let bench = Bench::new().await;
+        bench.gmail.keep_message_ids(keeps);
+        let letter = letter("one");
+        bench.lay(&letter).await.unwrap();
+        bench.gmail.fail(SEND, 1, Fault::LostRequest);
+        assert!(matches!(bench.send().await, GmailDelivery::Unknown));
+        let still = GmailLook::StillDraft { is_changed: false };
+        assert_eq!(bench.settle(&letter).await, still);
+        // The user sends it again: the same draft, and this time only the answer is lost.
+        bench.gmail.fail(SEND, 1, Fault::LostAnswer);
+        assert!(matches!(bench.send().await, GmailDelivery::Unknown));
+        assert!(matches!(bench.settle(&letter).await, GmailLook::Sent(_)));
+        // Once more, which cannot send it twice, and is not said to be "not sent".
+        assert!(matches!(bench.send().await, GmailDelivery::Unknown));
+        assert_eq!(bench.sent().len(), 1, "keeps: {keeps}");
+    }
+}
+
+/// Of messages with another number each and the same date and subject, only the one to the same people is ours.
+#[tokio::test]
+async fn another_parcel_of_the_same_mail_is_not_taken_for_this_one() {
+    let bench = Bench::new().await;
+    let parcel = |name: &str, who: &str| {
+        let people = format!("Bcc: {who}@example.org\r\n");
+        read(raw(name, &people, "..."), &[who]).unwrap()
+    };
+    let (first, second) = (parcel("one", "di"), parcel("two", "ed"));
+    bench.lay(&second).await.unwrap();
+    // Before the second leaves, the first does, from another place; then the second's draft is deleted.
+    let since = bench.gmail.history_id();
+    let other = Disk::default();
+    let note = |at: AtGmail| ready(other.write(&at));
+    let at = bench.post.lay(&first, None, None, note).await.unwrap();
+    let sent = bench.post.send(&at, |_| ready(Ok(())), pending()).await;
+    assert!(matches!(sent, GmailDelivery::Accepted(_)));
+    let State::Laid(laid) = bench.disk.read().unwrap().0 else {
+        panic!("it is not laid down");
+    };
+    bench.gmail.delete(&laid.draft.message_id);
+    let attempt = SendAttempt {
+        draft: laid.draft.clone(),
+        since,
+        at: Timestamp::now(),
+        message_id_header: laid.header.clone(),
+    };
+    let handed = AtGmail(State::Handed(laid, attempt));
+    let look = bench.post.settle(&second, &handed).await.unwrap();
+    assert_ne!(look, GmailLook::StillDraft { is_changed: true });
+    assert!(!matches!(look, GmailLook::Sent(_)), "{look:?}");
+}
+
+#[tokio::test]
+async fn what_another_device_did_to_the_draft_is_respected() {
+    let bench = Bench::new().await;
+    let letter = letter("one");
+    bench.lay(&letter).await.unwrap();
+    bench
+        .change_elsewhere(raw("theirs", PEOPLE, "Dinner"))
+        .await;
+    let error = bench.lay(&letter).await.unwrap_err();
+    assert!(matches!(error, GmailPostError::ChangedElsewhere));
+    assert_eq!((error.next(), error.kind()), (None, ErrorKind::Changed));
+    let GmailDelivery::NotSent(GmailPostError::ChangedElsewhere) = bench.send().await else {
+        panic!("theirs was sent");
+    };
+    assert_eq!(
+        bench.settle(&letter).await,
+        GmailLook::StillDraft { is_changed: true }
+    );
+    // An older sealing does not go over it either.
+    let again = self::letter("two");
+    assert!(matches!(
+        bench.lay(&again).await,
+        Err(GmailPostError::ChangedElsewhere)
+    ));
+    assert_eq!(bench.sent().len(), 0);
+}
+
+#[tokio::test]
+async fn a_draft_that_is_gone_is_told_and_looked_for() {
+    for was_sent in [true, false] {
+        let bench = Bench::new().await;
+        let letter = letter("one");
+        bench.lay(&letter).await.unwrap();
+        // The other device is busy right between the note and the request.
+        let at = bench.disk.read().unwrap();
+        let mark = async |at: AtGmail| {
+            bench.disk.write(&at)?;
+            if was_sent {
+                bench.send_elsewhere().await;
+            } else {
+                let (_, message) = bench.gmail.drafts().pop().unwrap();
+                bench.gmail.delete(&message);
+            }
+            Ok(())
+        };
+        let delivery = bench.post.send(&at, mark, pending()).await;
+        assert!(
+            matches!(
+                delivery,
+                GmailDelivery::NotSent(GmailPostError::Gone | GmailPostError::ChangedElsewhere)
+            ),
+            "{delivery:?}"
+        );
+        assert!(bench.lay(&letter).await.is_err());
+        let look = bench.settle(&letter).await;
+        assert_eq!(matches!(look, GmailLook::Sent(_)), was_sent, "{look:?}");
+        assert_eq!(bench.sent().len(), usize::from(was_sent));
+    }
+}
+
+/// Nothing is asked for that could not be written down before.
+#[tokio::test]
+async fn a_full_disk_sends_nothing() {
+    let mut bench = Bench::new().await;
+    let letter = letter("one");
+    bench.disk.is_full = true;
+    let note = |at: AtGmail| ready(bench.disk.write(&at));
+    let error = bench.post.lay(&letter, None, None, note).await.unwrap_err();
+    assert!(matches!(error, GmailPostError::NotMarked(_)));
+    assert_eq!(error.next(), Some(Next::Later));
+    assert_eq!(bench.count(CREATE), 0);
+    bench.disk.is_full = false;
+    bench.lay(&letter).await.unwrap();
+    bench.disk.is_full = true;
+    assert!(matches!(
+        bench.send().await,
+        GmailDelivery::NotSent(GmailPostError::NotMarked(_))
+    ));
+    assert_eq!(bench.count(SEND), 0);
+    assert_eq!(bench.sent().len(), 0);
+}
+
+#[tokio::test]
+async fn it_stops_with_whichever_is_true() {
+    let bench = Bench::new().await;
+    let letter = letter("one");
+    let at = bench.lay(&letter).await.unwrap();
+    let mark = |at: AtGmail| ready(bench.disk.write(&at));
+    let stopped = bench.post.send(&at, mark, ready(())).await;
+    assert!(matches!(
+        stopped,
+        GmailDelivery::NotSent(GmailPostError::Stopped)
+    ));
+    assert_eq!((bench.count(SEND), bench.disk.read().unwrap()), (0, at));
+    // After it was handed over nobody knows.
+    bench
+        .gmail
+        .fail(SEND, 1, Fault::Slow(Duration::from_secs(3)));
+    let at = bench.disk.read().unwrap();
+    let mark = |at: AtGmail| ready(bench.disk.write(&at));
+    let stop = async {
+        while bench.sent().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert!(matches!(
+        bench.post.send(&at, mark, stop).await,
+        GmailDelivery::Unknown
+    ));
+    assert!(matches!(bench.settle(&letter).await, GmailLook::Sent(_)));
+}
+
+#[tokio::test]
+async fn an_answer_goes_into_its_conversation() {
+    let bench = Bench::new().await;
+    let first = bench.gmail.deliver_text("bo@example.org", "Lunch", "One?");
+    let first_thread = bench.gmail.message(&first).unwrap().thread;
+    for (thread, joins) in [(first_thread.as_str(), true), ("18c00000000fffff", false)] {
+        let id: ServerId = thread.parse().unwrap();
+        let note = |_: AtGmail| ready(Ok(()));
+        let letter = letter(if joins { "one" } else { "two" });
+        if !joins {
+            // The conversation is gone.
+            bench.gmail.fail(CREATE, 1, Fault::status(404, "notFound"));
+        }
+        let at = bench
+            .post
+            .lay(&letter, Some(&id), None, note)
+            .await
+            .unwrap();
+        let GmailDelivery::Accepted(id) = bench.post.send(&at, |_| ready(Ok(())), pending()).await
+        else {
+            panic!("it was not sent");
+        };
+        let sent = bench.gmail.message(&MessageId::new(id.as_str()).unwrap());
+        assert_eq!(sent.unwrap().thread == first_thread, joins);
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_says_what_to_do() {
+    let limit = Fault::Answer {
+        status: 429,
+        reason: "rateLimitExceeded",
+        message: "User-rate limit exceeded (Mail sending)".to_owned(),
+        retry_after: None,
+    };
+    for (fault, next, kind) in [
+        (
+            limit,
+            Next::Never(Refusal::Account),
+            ErrorKind::SendingLimit,
+        ),
+        (Fault::throttled(600), Next::Later, ErrorKind::Throttled),
+        (
+            Fault::status(403, "domainPolicy"),
+            Next::Never(Refusal::Account),
+            ErrorKind::BlockedByAdmin,
+        ),
+        (
+            Fault::status(400, "invalidArgument"),
+            Next::Never(Refusal::Other),
+            ErrorKind::Other,
+        ),
+        (
+            Fault::status(413, "uploadTooLarge"),
+            Next::Never(Refusal::TooLarge),
+            ErrorKind::TooLarge,
+        ),
+    ] {
+        let bench = Bench::new().await;
+        let letter = letter("one");
+        bench.lay(&letter).await.unwrap();
+        let shown = format!("{fault:?}");
+        bench.gmail.fail(SEND, 9, fault);
+        let GmailDelivery::NotSent(error) = bench.send().await else {
+            panic!("{shown}");
+        };
+        assert_eq!((error.next(), error.kind()), (Some(next), kind), "{shown}");
+        let words = format!("{error} {error:?}");
+        assert!(
+            !words.contains("ada@") && !words.contains("Lunch"),
+            "{words}"
+        );
+        assert!(!error.is_keyring_locked());
+        assert_eq!(
+            error.retry_after(),
+            shown.contains("600").then(|| Duration::from_mins(10))
+        );
+    }
+    // A failing service may have sent it.
+    let bench = Bench::new().await;
+    bench.lay(&letter("one")).await.unwrap();
+    bench
+        .gmail
+        .fail(SEND, 9, Fault::status(503, "backendError"));
+    assert!(matches!(bench.send().await, GmailDelivery::Unknown));
+}
+
+#[tokio::test]
+async fn an_ended_sign_in_is_no_damage() {
+    let bench = Bench::new().await;
+    bench.gmail.end_sign_in();
+    let error = bench.lay(&letter("one")).await.unwrap_err();
+    assert_eq!(error.next(), Some(Next::SignIn));
+    assert_eq!(error.kind(), ErrorKind::SignInAgain);
+}
+
+#[test]
+fn a_letter_is_whole_or_none() {
+    let whole = letter("one");
+    assert_eq!(whole.internet_id().as_str(), "one@example.com");
+    assert!(!format!("{whole:?}").contains("example"));
+    let without = |line: &str| {
+        let text = String::from_utf8(raw("one", PEOPLE, "Lunch")).unwrap();
+        let kept = text.split_inclusive("\r\n");
+        kept.filter(|kept| !kept.starts_with(line))
+            .collect::<String>()
+            .into_bytes()
+    };
+    for line in ["Message-ID", "Date"] {
+        assert!(matches!(
+            read(without(line), &["bo", "cy", "di"]),
+            Err(GmailPostError::Damaged)
+        ));
+    }
+    for bytes in [raw("one", "", "Lunch"), b"Subject: a\r\n".to_vec(), vec![]] {
+        let error = read(bytes, &[]).unwrap_err();
+        assert_eq!(error.next(), Some(Next::Never(Refusal::Damaged)));
+        assert_eq!(error.kind(), ErrorKind::Other);
+    }
+}
+
+/// Gmail delivers to everybody the header names, and what is outside of an encrypted message can be read by all of them.
+#[test]
+fn a_message_names_those_it_is_for_and_no_bcc_beside_others() {
+    const PLAIN: &str = "text/plain";
+    const PGP: &str = "multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=a";
+    const SMIME: &str = "application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m";
+    const TO: &str = "To: Bo <Bo@example.org>\r\n";
+    const TO_CC: &str = "To: bo@example.org\r\nCc: cy@example.org\r\n";
+    const BCC: &str = "Bcc: di@example.org\r\n";
+    const TWO_BCC: &str = "Bcc: di@example.org, ed@example.org\r\n";
+    let cases: [(&str, &str, &[&str], bool); 18] = [
+        (PLAIN, PEOPLE, &["bo", "cy", "di"], true),
+        (PLAIN, TWO_BCC, &["di", "ed"], true),
+        // Somebody would get nothing, or something not meant for them.
+        (PLAIN, TO_CC, &["bo", "cy", "di"], false),
+        (PLAIN, PEOPLE, &["bo", "cy"], false),
+        (PLAIN, TO_CC, &["bo", "ed"], false),
+        (PGP, TO_CC, &["bo", "cy"], true),
+        (SMIME, TO, &["bo"], true),
+        (PGP, BCC, &["di"], true),
+        (SMIME, BCC, &["di"], true),
+        // With Bcc outside, whatever the caller took for right.
+        (PGP, PEOPLE, &["bo", "cy", "di"], false),
+        (SMIME, PEOPLE, &["bo", "cy", "di"], false),
+        (PGP, PEOPLE, &["bo", "cy"], false),
+        (PGP, PEOPLE, &["di"], false),
+        (SMIME, TWO_BCC, &["di", "ed"], false),
+        (
+            "Application/X-PKCS7-Mime",
+            PEOPLE,
+            &["bo", "cy", "di"],
+            false,
+        ),
+        // Only signed: everybody reads it, and Gmail takes Bcc out.
+        (
+            "application/pkcs7-mime; smime-type=signed-data",
+            PEOPLE,
+            &["bo", "cy", "di"],
+            true,
+        ),
+        (
+            "multipart/signed; micalg=sha-256; boundary=a",
+            PEOPLE,
+            &["bo", "cy", "di"],
+            true,
+        ),
+        (PLAIN, TO, &[], false),
+    ];
+    for (kind, header, people, is_right) in cases {
+        let bytes = String::from_utf8(raw("one", header, "...")).unwrap();
+        let bytes = bytes.replace(PLAIN, kind).into_bytes();
+        match read(bytes, people) {
+            Ok(_) => assert!(is_right, "{kind}: {header:?} for {people:?}"),
+            Err(error) => {
+                assert!(!is_right, "{kind}: {header:?} for {people:?}: {error}");
+                assert!(matches!(error, GmailPostError::WrongPeople), "{error:?}");
+                assert_eq!(error.next(), Some(Next::Never(Refusal::Damaged)));
+                assert!(!format!("{error} {error:?}").contains("example.org"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_stored_is_read_again_or_refused() {
+    let bench = Bench::new().await;
+    let letter = letter("one");
+    let laid = bench.lay(&letter).await.unwrap();
+    let draft = AtGmail::draft("r-1", &"18c0000000000001".parse().unwrap()).unwrap();
+    // Neither can be sent, nor settled.
+    for at in [&draft, &laid] {
+        assert!(matches!(
+            bench.post.settle(&letter, at).await,
+            Err(GmailPostError::NotLaid)
+        ));
+    }
+    let nothing = bench.post.send(&draft, |_| ready(Ok(())), pending()).await;
+    assert!(matches!(
+        nothing,
+        GmailDelivery::NotSent(GmailPostError::NotLaid)
+    ));
+    assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
+    let handed = bench.disk.read().unwrap();
+    for at in [draft, laid, handed] {
+        let text = at.to_text();
+        assert_eq!(AtGmail::from_text(&text), Some(at.clone()));
+        assert!(!format!("{at:?}").contains("example"));
+        // A piece of it, or one of a newer my-mail, is nothing.
+        assert_eq!(AtGmail::from_text(&text[..text.len() - 2]), None);
+        assert_eq!(
+            AtGmail::from_text(&text.replace("\"v\":1", "\"v\":2")),
+            None
+        );
+    }
+    for bad in ["", "{}", r#"{"v":1}"#, r#"{"v":1,"draft":"r-1"}"#] {
+        assert_eq!(AtGmail::from_text(bad), None, "{bad}");
+    }
+    assert_eq!(AtGmail::draft("a b", &"1".parse().unwrap()), None);
+}

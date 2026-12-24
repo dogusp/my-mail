@@ -15,12 +15,14 @@
 //! examples, and it is never logged.
 
 use std::fmt;
+use std::io::SeekFrom;
 use std::time::Duration;
 
 use bytes::Bytes;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderValue, LOCATION, RANGE};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncSeek, AsyncSeekExt as _};
 use url::Url;
 
 use crate::client::{
@@ -42,6 +44,55 @@ const PIECE: u64 = 32 * PIECE_UNIT;
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// How often a lost session is begun again.
 const MAX_SESSIONS: u32 = 3;
+
+/// A message that is read as it is needed, such as a file. A piece that got lost is read again.
+pub trait MessageFile: AsyncRead + AsyncSeek + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncSeek + Send + Unpin> MessageFile for T {}
+
+/// Where the message is.
+pub(crate) enum Content<'a> {
+    /// In memory.
+    Here(Bytes),
+    /// In a file, with its size.
+    File(&'a mut dyn MessageFile, u64),
+}
+
+impl Content<'_> {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Here(bytes) => bytes.len() as u64,
+            Self::File(_, size) => *size,
+        }
+    }
+
+    /// The bytes from `start` to `end`.
+    async fn piece(&mut self, start: u64, end: u64) -> Result<Bytes, GmailError> {
+        match self {
+            Self::Here(bytes) => {
+                let index = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
+                Ok(bytes.slice(index(start)..index(end)))
+            }
+            Self::File(file, _) => {
+                let mut piece = Vec::with_capacity(usize::try_from(end - start).unwrap_or(0));
+                file.seek(SeekFrom::Start(start))
+                    .await
+                    .map_err(GmailError::Source)?;
+                (&mut **file)
+                    .take(end - start)
+                    .read_to_end(&mut piece)
+                    .await
+                    .map_err(GmailError::Source)?;
+                if piece.len() as u64 == end - start {
+                    Ok(piece.into())
+                } else {
+                    // Shorter than it was said to be: what Google has of it is never finished.
+                    Err(GmailError::Source(std::io::ErrorKind::UnexpectedEof.into()))
+                }
+            }
+        }
+    }
+}
 
 /// The address of a session. Whoever has it can write to it.
 struct Session(Url);
@@ -69,8 +120,6 @@ pub(crate) struct Upload<'a> {
     pub(crate) url: Url,
     /// What is said beside the message: labels, the conversation.
     pub(crate) about: Value,
-    /// The message (RFC 5322).
-    pub(crate) message: Bytes,
     pub(crate) limit: u64,
     /// Whether it may be done twice: replacing a draft's content may, making one may not.
     pub(crate) repeat: Repeat,
@@ -92,13 +141,14 @@ impl Upload<'_> {
 }
 
 impl<T: AccessTokens> GmailClient<T> {
-    /// Uploads a message and reads what came of it with `parse`.
+    /// Uploads a message (RFC 5322) and reads what came of it with `parse`.
     pub(crate) async fn upload<R>(
         &self,
         upload: &Upload<'_>,
+        mut message: Content<'_>,
         parse: impl FnOnce(&Value) -> Result<R, &'static str>,
     ) -> Result<R, GmailError> {
-        let size = upload.message.len() as u64;
+        let size = message.size();
         if size == 0 {
             return Err(GmailError::InvalidInput("an empty message"));
         }
@@ -112,7 +162,7 @@ impl<T: AccessTokens> GmailClient<T> {
         loop {
             let session = self.begin(upload, size).await?;
             sessions += 1;
-            match self.fill(upload, &session, size).await? {
+            match self.fill(upload, &mut message, &session, size).await? {
                 Ok(answer) => return answer.read(parse).map_err(|error| upload.ends(error, true)),
                 Err(lost) if sessions >= MAX_SESSIONS => return Err(lost),
                 Err(_) => tracing::debug!("the upload's session is gone; beginning another"),
@@ -151,6 +201,7 @@ impl<T: AccessTokens> GmailClient<T> {
     async fn fill(
         &self,
         upload: &Upload<'_>,
+        message: &mut Content<'_>,
         session: &Session,
         size: u64,
     ) -> Result<Result<Answer, GmailError>, GmailError> {
@@ -160,7 +211,7 @@ impl<T: AccessTokens> GmailClient<T> {
         loop {
             let end = (arrived + PIECE).min(size);
             let sent = if arrived < size {
-                self.piece(upload, session, arrived, end, size).await
+                self.piece(message, session, arrived, end, size).await
             } else {
                 self.standing(session, size).await
             };
@@ -239,14 +290,13 @@ impl<T: AccessTokens> GmailClient<T> {
 
     async fn piece(
         &self,
-        upload: &Upload<'_>,
+        message: &mut Content<'_>,
         session: &Session,
         start: u64,
         end: u64,
         size: u64,
     ) -> Result<Standing, GmailError> {
-        let index = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
-        let bytes = upload.message.slice(index(start)..index(end));
+        let bytes = message.piece(start, end).await?;
         let range = format!("bytes {start}-{}/{size}", end - 1);
         self.put(
             session,

@@ -23,6 +23,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::{BOOL, HSTRING};
 
 use super::Readers;
+use crate::full_path::full_path;
 use crate::rights::{Freed, Rights, text_of, this_user};
 
 /// The administrators' group: Windows gives it what an administrator makes.
@@ -55,8 +56,7 @@ pub(super) fn create_folder(folder: &Path, parents: bool) -> io::Result<()> {
     }
     let rights = of_the_user(true)?;
     let attributes = rights.attributes();
-    // The full form, so that the length of a path has no limit.
-    let path = HSTRING::from(std::path::absolute(folder)?.as_path());
+    let path = full_path(folder)?;
     // SAFETY: the path ends with a zero, and the attributes and the rights they name outlive the call, which copies them.
     let made = unsafe { CreateDirectoryW(&path, Some(&raw const attributes)) };
     match made.map_err(io::Error::from) {
@@ -74,7 +74,7 @@ pub(super) fn close_folder(folder: &Path) -> io::Result<()> {
     if !fs::metadata(folder)?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    set_rights(&HSTRING::from(std::path::absolute(folder)?.as_path()), true)
+    set_rights(&full_path(folder)?, true)
 }
 
 /// The list of who may do what in `rights`, which it points into.
@@ -326,6 +326,20 @@ mod tests {
         assert!(is_the_users(&opened(place.path())).unwrap());
         let system = std::env::var_os("SystemRoot").unwrap();
         assert!(!is_the_users(&opened(Path::new(&system))).unwrap());
+    }
+
+    /// Longer than Windows takes without the mark: 248 characters for a folder, 260 for a file.
+    #[test]
+    fn a_long_path_is_made_closed_and_measured() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = (0..4).fold(place.path().to_owned(), |path, _| {
+            path.join("a".repeat(100))
+        });
+        create_folder(&folder, true).unwrap();
+        close_folder(&folder).unwrap();
+        fs::write(folder.join("file"), "text").unwrap();
+        close(&opened(&folder.join("file"))).unwrap();
+        assert!(crate::disk::room(&folder).is_some());
     }
 
     #[test]

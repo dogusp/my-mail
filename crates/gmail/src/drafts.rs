@@ -31,7 +31,7 @@ use crate::ids::{DraftId, HistoryId, LabelId, MessageId, PageToken, SystemLabel,
 use crate::lists::{ListPage, ListQuery, PAGE, Pages};
 use crate::messages::{CLOCK_ROOM, Message};
 use crate::tokens::AccessTokens;
-use crate::uploads::{MAX_DRAFT_BYTES, Upload};
+use crate::uploads::{Content, MAX_DRAFT_BYTES, MessageFile, Upload};
 
 /// The most drafts one list may have.
 const MAX_DRAFTS: usize = 100_000;
@@ -135,13 +135,13 @@ impl<T: AccessTokens> GmailClient<T> {
             method: Method::POST,
             url: self.inner.config.endpoint.upload(["drafts"]),
             about,
-            message: message.into(),
             limit: MAX_DRAFT_BYTES,
             repeat: Repeat::Never,
             units: 10,
             progress,
         };
-        self.upload(&upload, Draft::parse).await
+        self.upload(&upload, Content::Here(message.into()), Draft::parse)
+            .await
     }
 
     /// Replaces the message of a draft, when it still is the one last seen: another computer or the
@@ -177,13 +177,13 @@ impl<T: AccessTokens> GmailClient<T> {
                 .endpoint
                 .upload(["drafts", last_seen.id.as_str()]),
             about,
-            message: message.into(),
             limit: MAX_DRAFT_BYTES,
             repeat: Repeat::Harmless,
             units: 15,
             progress,
         };
-        self.upload(&upload, Draft::parse).await
+        self.upload(&upload, Content::Here(message.into()), Draft::parse)
+            .await
     }
 
     fn look(&self, id: &DraftId) -> Call {
@@ -431,6 +431,33 @@ impl<T: AccessTokens> GmailClient<T> {
         how: &Insertion,
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<Message, GmailError> {
+        self.insert(Content::Here(message.into()), how, progress)
+            .await
+    }
+
+    /// As [`GmailClient::insert_message`], for a message in a file: `size` bytes from its start. It is
+    /// read a piece at a time.
+    ///
+    /// # Errors
+    ///
+    /// The same; [`GmailError::Source`] when the file cannot be read or is shorter: then the message
+    /// was not put in.
+    pub async fn insert_file(
+        &self,
+        file: &mut dyn MessageFile,
+        size: u64,
+        how: &Insertion,
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<Message, GmailError> {
+        self.insert(Content::File(file, size), how, progress).await
+    }
+
+    async fn insert(
+        &self,
+        message: Content<'_>,
+        how: &Insertion,
+        progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<Message, GmailError> {
         if how
             .labels
             .iter()
@@ -457,12 +484,11 @@ impl<T: AccessTokens> GmailClient<T> {
             method: Method::POST,
             url,
             about,
-            message: message.into(),
             limit: crate::uploads::MAX_INSERT_BYTES,
             repeat: Repeat::Never,
             units: 25,
             progress,
         };
-        self.upload(&upload, Message::parse).await
+        self.upload(&upload, message, Message::parse).await
     }
 }

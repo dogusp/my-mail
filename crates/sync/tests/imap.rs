@@ -502,3 +502,44 @@ async fn a_long_outage_ends_no_change() {
     }));
     bench.stop().await;
 }
+
+/// At a server that moves by copying, my-mail ends when the copy was made and the answer had not come. The user marks the message before
+/// the next start: it is there once, and marked.
+#[tokio::test]
+async fn a_mark_given_while_a_move_was_cut_off_goes_with_the_message() {
+    let mut bench = Bench::new(2).await;
+    bench.fake = Fake::with_mails("IMAP4rev1 UIDPLUS", 2);
+    bench.start().await;
+    let folders = bench.store.folders(bench.account).await.unwrap();
+    let archive = folders
+        .iter()
+        .find(|folder| folder.role == FolderRole::Archive)
+        .unwrap();
+    let one = bench.messages().await[0].id;
+    bench.fake.trick("UID COPY", Trick::DoAndCut);
+    let act = |action| bench.store.act(Chosen::Messages(vec![one]), action);
+    act(MailAction::MoveTo(archive.id)).await.unwrap();
+    bench.engine.as_ref().unwrap().changed();
+    let began = Instant::now();
+    while !bench.fake.state().tricks.is_empty() {
+        assert!(began.elapsed() < PATIENCE, "nothing is copied");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    act(MailAction::Read(true)).await.unwrap();
+    bench.stop().await;
+
+    bench.start().await;
+    assert_eq!(bench.until_nothing_waits().await, 0);
+    assert_eq!(bench.fake.count("UID COPY"), 1);
+    assert_eq!(bench.fake.inbox(|inbox| inbox.mails.len()), 1);
+    let is_read = bench.fake.folder("Archive", |folder| {
+        let mails = folder.mails.iter();
+        mails
+            .map(|mail| mail.flags.contains("\\Seen"))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(is_read, [true]);
+    let shown = common::messages(&bench.store, archive.id).await;
+    assert_eq!(shown.iter().map(|one| one.read).collect::<Vec<_>>(), [true]);
+    bench.stop().await;
+}

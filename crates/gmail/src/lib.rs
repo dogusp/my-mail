@@ -17,7 +17,7 @@
 //!   deletes for good: that needs a permission my-mail does not ask for.
 //! - **Writing.** Drafts, and sending them by their id alone, so that a lost answer can be settled
 //!   ([`GmailClient::send_draft`], [`GmailClient::settle_send`]); old mail put in
-//!   ([`GmailClient::insert_message`]).
+//!   ([`GmailClient::insert_message`], [`GmailClient::insert_file`]).
 //! - **Settings.** The automatic reply, filters, and the addresses to send from.
 //!
 //! Every request stays within the quota Google gives an account, waits when Google says so, and is
@@ -95,4 +95,4 @@ pub use messages::{
 pub use my_mail_web::RetryPolicy;
 pub use settings::{Filter, FilterAction, FilterCriteria, FilterSize, SendAs, Vacation};
 pub use tokens::{AccessTokens, TokenProblem, TokenUnavailable};
-pub use uploads::{MAX_DRAFT_BYTES, MAX_INSERT_BYTES};
+pub use uploads::{MAX_DRAFT_BYTES, MAX_INSERT_BYTES, MessageFile};

@@ -25,7 +25,7 @@ mod local;
 mod query;
 mod tokens;
 
-pub use check::{Facts, admits};
+pub use check::{Facts, Headers, admits, has_unwanted, names};
 pub use dates::{Calendar, DateOrder, Unit, When};
 pub use error::SearchError;
 pub use highlight::{Field, Highlighter, Snippet};
@@ -35,7 +35,7 @@ pub use index::{
 };
 /// The first day of the week, for [`Calendar`].
 pub use jiff::civil::Weekday;
-pub use kql::{Kql, MAX_KQL_CHARS};
+pub use kql::{Kql, MAX_KQL_CHARS, quotable};
 pub use local::{LocalQuery, Places, Reason, Unexpressed};
 pub use query::{
     Completion, CompletionKind, Filter, FilterKey, Item, Query, State, Term, Text, Unfinished,

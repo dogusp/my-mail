@@ -4,6 +4,7 @@
 //! proportion to it, whatever it says.
 
 pub(crate) mod address;
+pub(crate) mod authentication;
 pub(crate) mod date;
 pub(crate) mod parameter;
 pub(crate) mod word;

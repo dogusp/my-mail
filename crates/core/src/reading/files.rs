@@ -19,6 +19,7 @@ use my_mail_model::{SafeFileName, ServerId};
 use my_mail_provider::{Client, DownloadError, DownloadProgress};
 use my_mail_system::folders;
 use my_mail_system::private::{self, Readers};
+use my_mail_system::replace;
 use tokio::io::AsyncWriteExt as _;
 
 use super::view::{FileProblem, Problem};
@@ -269,7 +270,7 @@ pub(super) async fn save<M: Mailbox>(
     let target = to.clone();
     blocking(move || {
         private::mark_from_the_internet(&partial.path);
-        fs::rename(&partial.path, &target)?;
+        replace::rename(&partial.path, &target)?;
         partial.keep();
         if let Some(reserved) = reserved {
             reserved.keep();

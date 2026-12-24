@@ -1,6 +1,7 @@
 //! Against the scripted server of `crates/imap`, with a holder that does with the news what the engine and the store do.
 
 mod acting;
+mod begun;
 #[path = "../../../../imap/tests/common/mod.rs"]
 mod common;
 mod folders;
@@ -9,6 +10,7 @@ mod numbering;
 mod organising;
 mod outgoing;
 mod pages;
+mod putting;
 pub(crate) mod reading;
 #[path = "../../../../imap/tests/common/real.rs"]
 mod real;

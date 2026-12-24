@@ -241,7 +241,55 @@ impl<'m> Bodies<'m> {
     }
 }
 
+/// A part that says it is an invitation, or an answer to one. `Debug` shows nothing of what is in it.
+#[derive(Clone, Copy)]
+pub struct MeetingPart<'m> {
+    part: Part<'m>,
+    method: &'m str,
+}
+
+impl fmt::Debug for MeetingPart<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MeetingPart")
+            .field("bytes", &self.part.raw_body().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'m> MeetingPart<'m> {
+    /// The method its `Content-Type` names. The one in the text has to be the same (RFC 6047 2.4), which is for whoever
+    /// reads calendars to compare.
+    #[must_use]
+    pub const fn method(&self) -> &'m str {
+        self.method
+    }
+
+    /// Its text, in UTF-8 whatever it was written in.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.part.text().map(|read| read.text).unwrap_or_default()
+    }
+}
+
 impl<'m> Content<'m> {
+    /// Every part that is an invitation, a change, a cancellation or an answer by RFC 6047: of the type `text/calendar`, with a
+    /// `method`. Its name and whether it is called an attachment say nothing. Any other calendar is a file, and so is one that
+    /// did not come whole; those of messages attached to this one are not in it.
+    pub fn meetings(&self) -> impl Iterator<Item = MeetingPart<'m>> + '_ {
+        let calendars = self
+            .files
+            .iter()
+            .filter(|file| file.media_type.as_str() == "text/calendar" && !file.part.is_cut());
+        calendars.filter_map(|file| {
+            let method = file.part.parameter("method")?.trim();
+            (!method.is_empty()).then_some(MeetingPart {
+                part: file.part,
+                method,
+            })
+        })
+    }
+
     /// The first invitation, or answer to one.
     #[must_use]
     pub fn calendar(&self) -> Option<&ContentFile<'m>> {

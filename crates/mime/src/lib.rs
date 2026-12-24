@@ -43,14 +43,15 @@ mod write;
 pub use charset::{DecodedText, decode_text};
 pub use file_name::distinct_names;
 pub use header::address::{AddressGroup, Addresses};
+pub use header::authentication::{AuthenticationResult, AuthenticationResults};
 pub use line_ends::CrlfWriter;
 pub use mbox::{MboxEntry, MboxError, MboxReader, MboxWriter};
 pub use media_type::{MediaType, ParseMediaTypeError};
 pub use read::{
     Block, BodyText, Content, ContentFile, Disposition, FileRole, MAX_BODY_BYTES, MAX_DEPTH,
-    MAX_HEADER_BYTES, MAX_HEADER_FIELDS, MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_PARTS, MessageView,
-    Mime, ParsePartPathError, Part, PartPath, ProtectedPart, Protection, ReadError, Scheme,
-    SignedPart, SmimeKind, decode_header_text, unflow,
+    MAX_HEADER_BYTES, MAX_HEADER_FIELDS, MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_PARTS, MeetingPart,
+    MessageView, Mime, ParsePartPathError, Part, PartPath, ProtectedPart, Protection, ReadError,
+    Scheme, SignedPart, SmimeKind, decode_header_text, unflow,
 };
 pub use transfer::{TransferDecoder, TransferEncoding};
 pub use write::{

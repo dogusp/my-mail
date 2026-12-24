@@ -228,6 +228,19 @@ mod tests {
         assert!(!another_runs(&place));
     }
 
+    /// Who may go in may speak to the running one, also when the folder was there before.
+    #[tokio::test]
+    async fn a_place_that_was_open_to_others_is_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        let (inputs, _heard) = mpsc::unbounded_channel();
+        let _running = first(&at(folder.path()), &inputs).await;
+        let mode = fs::metadata(folder.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     #[tokio::test]
     async fn what_a_crash_left_is_no_running_one() {
         let folder = tempfile::tempdir().unwrap();

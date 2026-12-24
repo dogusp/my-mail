@@ -96,11 +96,11 @@ impl Reply {
         self.code / 100 == 4
     }
 
-    /// Whether the server says that the message is too large (`552`, or `x.3.4`).
+    /// Whether the server says that the message is too large (`552`, `x.3.4`, or `x.2.3`: longer than is allowed here).
     #[must_use]
     pub fn is_too_large(&self) -> bool {
         match self.enhanced {
-            Some(code) => (code.subject, code.detail) == (3, 4),
+            Some(code) => matches!((code.subject, code.detail), (3, 4) | (2, 3)),
             None => self.code == 552,
         }
     }
@@ -370,6 +370,7 @@ mod tests {
     fn too_large_is_told_from_a_full_mailbox() {
         assert!(answer("552 too big").into_reply().is_too_large());
         assert!(answer("554 5.3.4 too big").into_reply().is_too_large());
+        assert!(answer("552 5.2.3 too long").into_reply().is_too_large());
         assert!(!answer("552 5.2.2 mailbox full").into_reply().is_too_large());
     }
 

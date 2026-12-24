@@ -4,14 +4,15 @@
 use std::path::Path;
 
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::core::HSTRING;
+
+use crate::full_path::full_path;
 
 /// The bytes this user can still write to the disk `folder` is on; `None` when there is no such folder, or Windows doesn't
 /// say.
 #[must_use]
 pub fn room(folder: &Path) -> Option<u64> {
     let mut room = 0;
-    let path = HSTRING::from(std::path::absolute(folder).ok()?.as_path());
+    let path = full_path(folder).ok()?;
     // SAFETY: the path ends with a zero, and the place outlives the call.
     unsafe { GetDiskFreeSpaceExW(&path, Some(&raw mut room), None, None) }.ok()?;
     Some(room)

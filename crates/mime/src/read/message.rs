@@ -119,6 +119,16 @@ impl<'m> MessageView<'m> {
         self.fields(name).map(|field| text_line(&field))
     }
 
+    /// What servers on its way found out about where it is from (`Authentication-Results`), the one written last first.
+    /// **Anybody can have written any of them**: see [`AuthenticationResults::server`](crate::AuthenticationResults::server). What
+    /// can't be read is left out.
+    pub fn authentication_results(
+        &self,
+    ) -> impl Iterator<Item = crate::AuthenticationResults> + use<'m> {
+        self.fields("authentication-results")
+            .filter_map(|field| crate::AuthenticationResults::read(&field))
+    }
+
     /// A parameter of its own `Content-Type`.
     #[must_use]
     pub fn parameter(&self, name: &str) -> Option<&'m str> {

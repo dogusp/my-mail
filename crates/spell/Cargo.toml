@@ -17,6 +17,8 @@ icu_normalizer = { version = "2.4.0", default-features = false, features = ["com
 # Reads and applies Hunspell dictionaries, without C++: affixes, compounds and suggestions. By the
 # Helix editor's developers, MPL-2.0. Why this one: docs/ARCHITECTURE.md §9.7.
 spellbook = "0.4.2"
+# The systems' spell checkers, and replacing the file of the user's words.
+my-mail-system.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -25,8 +27,6 @@ tracing.workspace = true
 # The letters of each language, which the systems' spell checkers do not give. Unicode's own, of the same family as
 # `icu_normalizer`; Unicode-3.0.
 icu_locale = { version = "2.4.1", default-features = false, features = ["compiled_data"] }
-# The systems' spell checkers.
-my-mail-system.workspace = true
 
 [dev-dependencies]
 icu_locale = { version = "2.4.1", default-features = false, features = ["compiled_data"] }

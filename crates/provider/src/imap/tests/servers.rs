@@ -7,9 +7,10 @@ use my_mail_store::{
 
 use super::real::{self, Fixed};
 use super::*;
+use crate::imap::ids::Mark;
 
 /// A new start of my-mail at the server the script started.
-async fn mailbox() -> ImapMailbox {
+pub(super) async fn mailbox() -> ImapMailbox {
     let (server, tls) = real::server().await;
     let credentials = AnyCredentials::new(Fixed::of(&real::var("MY_MAIL_IMAP_USER")));
     let client = ImapClient::new(server, tls, credentials, None);
@@ -338,6 +339,66 @@ async fn what_is_written_is_read_and_found() {
     assert!(message.message.read && !message.message.draft);
 }
 
+/// A folder is removed and made again under its name, with the same draft in it, which has another number then. And the open folder is
+/// counted.
+#[tokio::test]
+#[ignore = "needs a server on this computer: tests/servers.sh"]
+async fn a_draft_in_a_folder_numbered_anew_is_one_message() {
+    use super::keeping::{copy, draft, placed, save};
+    let elsewhere = mailbox().await;
+    let mut other = elsewhere.connection().await.unwrap();
+    let name = MailboxName::new("Numbered anew").unwrap();
+    other.create_folder(&name, None).await.unwrap();
+    add(&mut other, &name, 1, &[]).await;
+    let before = other.open(&name).await.unwrap().validity;
+    let status = other.folder_status(&name).await.unwrap();
+    assert_eq!((status.messages, status.unseen), (Some(1), Some(1)));
+
+    let mine = mailbox().await;
+    let mut holder = Holder::default();
+    holder.folders(&mine).await.unwrap();
+    let token = holder.token("Numbered anew");
+    let first = save(&mine, &token, None, 1, false).await.unwrap();
+    let old = copy(&placed(&first.new), 1);
+    mine.client().reset();
+    other.delete_folder(&name).await.unwrap();
+    other.create_folder(&name, None).await.unwrap();
+    for version in [1, 2] {
+        let raw = draft(version);
+        let new = NewMessage {
+            source: &mut raw.as_slice(),
+            size: raw.len() as u64,
+            flags: &[Flag::Draft, Flag::Seen],
+            date: None,
+        };
+        other.append(&name, new).await.unwrap();
+    }
+    assert_ne!(other.open(&name).await.unwrap().validity, before);
+
+    let StillThere::There(now) = mine.is_there(&old).await.unwrap() else {
+        panic!("it is there");
+    };
+    assert_ne!(now.server_id, old.server_id);
+    let again = save(&mine, &token, Some(&old), 1, false).await.unwrap();
+    assert_eq!(
+        (again.new, again.old),
+        (Kept::There(now.clone()), OldDraft::Same)
+    );
+    assert_eq!(mine.remove_old(&old, &now).await.unwrap(), OldDraft::Same);
+    let second = copy(&token, 2);
+    let look = mine.find_own(&token, &second.internet_id, second.size);
+    let OwnLook::There(newer) = look.await.unwrap() else {
+        panic!("the other version is there");
+    };
+    assert_eq!(
+        mine.remove_old(&old, &newer).await.unwrap(),
+        OldDraft::Removed
+    );
+    assert_eq!(mine.is_there(&now).await.unwrap(), StillThere::Gone);
+    let left = mine.is_there(&newer).await.unwrap();
+    assert_eq!(left, StillThere::There(newer));
+}
+
 /// Another program takes a message away while my-mail has the folder open: what the user did is not said to be done.
 #[tokio::test]
 #[ignore = "needs a server on this computer: tests/servers.sh"]
@@ -408,4 +469,90 @@ async fn a_change_of_a_message_that_just_went_is_not_said_to_be_done() {
         let there = MessageAt::read(&found.server_id).unwrap().folder;
         assert_eq!(there, holder.token("Raced to"));
     }
+}
+
+/// At a server without `MOVE`: the copy is made, my-mail ends, and the message is marked before the next start. With what was written down the
+/// question ends the move, and without it the move itself does.
+#[tokio::test]
+#[ignore = "needs a server on this computer: tests/servers.sh"]
+async fn marks_go_with_a_message_whose_move_was_cut_off() {
+    let first = mailbox().await;
+    let mut other = first.connection().await.unwrap();
+    if other.can(Feature::Move) {
+        return;
+    }
+    let names = ["Cut off", "Cut target"].map(|name| MailboxName::new(name).unwrap());
+    for name in &names {
+        other.create_folder(name, None).await.unwrap();
+    }
+    for number in [31, 32] {
+        add(&mut other, &names[0], number, &[Flag::Flagged]).await;
+    }
+    let mut holder = Holder::default();
+    holder.folders(&first).await.unwrap();
+    let (from, target) = (holder.token("Cut off"), holder.token("Cut target"));
+    holder.round(&first, &from).await.unwrap();
+    let old: Vec<RemoteMessage> = holder.messages.values().cloned().collect();
+    let at = MessageAt::read(&old[0].server_id).unwrap();
+    let folder = FolderRef {
+        name: &names[0],
+        validity: at.validity,
+    };
+    let status = other.folder_status(&names[1]).await.unwrap();
+    let mark = Mark::new(status.uid_validity.unwrap(), status.uid_next.unwrap());
+    let flags = my_mail_imap::Flags {
+        flagged: true,
+        ..Default::default()
+    };
+    let begun = Moving::new(target.clone(), Some(mark), Some(flags));
+    let paper = super::begun::Paper::default();
+    let id = &old[0].server_id;
+    let text = begun.write(id);
+    paper.texts.lock().unwrap().insert(id.clone(), text);
+
+    let both = uids(1..=2);
+    let copied = other.copy_messages(folder, &both, &names[1]).await.unwrap();
+    assert!(copied.error.is_none(), "{copied:?}");
+    let changes = [(Flag::Seen, true), (Flag::Flagged, false)];
+    for (flag, set) in changes {
+        let acted = other.change_flags(folder, &both, &[flag], set).await;
+        assert!(acted.unwrap().error.is_none());
+    }
+
+    let again = mailbox().await.with_move_log(paper);
+    again.paths().renew(holder.paths.clone());
+    for (number, message) in [(31, &old[0]), (32, &old[1])] {
+        let who = Identity {
+            internet_id: my_mail_model::InternetId::new(&format!("<{number}@example.org>"))
+                .unwrap(),
+            received_at: message.received_at,
+            size: message.size.unwrap(),
+        };
+        let id = message.server_id.clone();
+        let answers = again.ask(vec![(id.clone(), Some(who))]).await.unwrap();
+        let crate::changes::Told::Is(Answer::There(told, _)) = &answers[0].1 else {
+            panic!("{answers:?}");
+        };
+        if number == 31 {
+            assert!(told.server_id.as_str().starts_with(target.as_str()));
+            continue;
+        }
+        assert_eq!(told.server_id, id);
+        let work = super::acting::work(&id, vec![super::acting::to(&target)]);
+        let sent = again.act(vec![work]).await.unwrap();
+        assert!(matches!(sent.report[0].1[..], [Sent::Moved(_)]), "{sent:?}");
+    }
+    holder.cursor = None;
+    holder.messages.clear();
+    holder.round(&again, &target).await.unwrap();
+    let marks = holder
+        .messages
+        .values()
+        .map(|message| (message.read, message.flag));
+    let is = (true, my_mail_model::FlagStatus::NotFlagged);
+    assert_eq!(marks.collect::<Vec<_>>(), [is, is]);
+    holder.cursor = None;
+    holder.messages.clear();
+    holder.round(&again, &from).await.unwrap();
+    assert_eq!(holder.messages.len(), 0);
 }

@@ -15,19 +15,22 @@ mod client;
 pub mod contacts;
 mod error;
 pub mod gmail;
+pub mod gmail_post;
 mod graph;
 pub mod imap;
 mod paths;
 pub mod post;
+pub mod putting;
 mod reading;
 mod replies;
+pub mod sender_check;
 mod sync;
 
 pub use changes::{CategorySent, Deleted, FolderSent, MessagesSent, Told};
 pub use client::Client;
 pub use error::{ErrorKind, ProviderError};
 pub use paths::FolderPaths;
-pub use reading::{Body, DownloadError, DownloadProgress, Found, Search};
+pub use reading::{Body, DownloadError, DownloadProgress, Found, Names, Search, SearchOn};
 pub use replies::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
 pub use sync::{
     FolderChanges, FolderRound, Heard, MessageNews, NewsError, NewsPage, PageOf, Placed,

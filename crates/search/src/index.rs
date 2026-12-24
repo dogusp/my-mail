@@ -229,7 +229,7 @@ fn index_one(connection: &Connection, document: &Document<'_>) -> Result<(), Sea
     Ok(())
 }
 
-fn fold_people(people: &[Mailbox]) -> String {
+pub(crate) fn fold_people(people: &[Mailbox]) -> String {
     let mut folded = String::new();
     for person in people {
         fold_into(person.name.as_str(), &mut folded);

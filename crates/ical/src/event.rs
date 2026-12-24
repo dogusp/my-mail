@@ -159,6 +159,12 @@ impl Repeats {
     pub fn is_series(&self) -> bool {
         !self.rules.is_empty() || !self.extra.is_empty()
     }
+
+    /// Whether there are times beside the rules, or rules for what is left out: no rule alone says when it is.
+    #[must_use]
+    pub fn has_more_than_rules(&self) -> bool {
+        !self.extra.is_empty() || !self.except_rules.is_empty()
+    }
 }
 
 /// An event, or what is different about one or more of a series.
@@ -668,6 +674,33 @@ impl Event {
             }
         }
         is_found
+    }
+
+    /// Asks everybody again, the organiser aside: the time is another one, and what they answered was about the old one
+    /// (RFC 5546 3.2.2.1). What they wrote with it goes too. To be saved as well as sent, as both have to say the same.
+    pub fn ask_again(&mut self) {
+        let organizer = self.organizer();
+        let mut people = self.attendees();
+        for person in &mut people {
+            let holds = organizer.as_ref();
+            if !holds.is_some_and(|holds| holds.address.is_same(&person.address)) {
+                person.answer = Answer::NeedsAction;
+                person.asks = true;
+                person.comment.clear();
+            }
+        }
+        self.set_attendees(&people);
+    }
+
+    /// Whether its organiser takes another time that somebody proposes. Exchange says when not
+    /// (`X-MICROSOFT-DISALLOW-COUNTER`); nobody else says anything.
+    #[must_use]
+    pub fn takes_proposals(&self) -> bool {
+        let says_no = |property: &Property| property.value().trim().eq_ignore_ascii_case("TRUE");
+        !self
+            .component
+            .all("X-MICROSOFT-DISALLOW-COUNTER")
+            .any(says_no)
     }
 
     /// Adds a link to a file.

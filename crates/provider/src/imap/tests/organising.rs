@@ -284,6 +284,95 @@ async fn the_list_of_categories_is_my_mails_own() {
     ));
 }
 
+/// A server that is busy or away, at whatever step, says nothing about the folder: nothing is reported, and the change waits. Only an
+/// answer about this very step is a failed try.
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_no_answer_about_a_folder() {
+    let busy = |says: &str| Trick::Say(format!("{{tag}} NO {says}\r\n"));
+    for (command, number) in [("CREATE", 0), ("RENAME", 1), ("DELETE", 2)] {
+        for step in ["LIST", command] {
+            for (trick, is_outage) in [
+                (busy("[UNAVAILABLE] x"), true),
+                (busy("[INUSE] x"), true),
+                (busy("Server busy, try again later"), true),
+                (Trick::Cut, true),
+                (Trick::DoAndCut, true),
+                (busy("[SERVERBUG] x"), step == "LIST"),
+            ] {
+                let fake = Fake::new(EVERYTHING);
+                add(&fake, &["Trash/Leaf", "Work"]);
+                let (mailbox, holder, _) = ready(&fake).await;
+                let task = |unsure| match number {
+                    0 => FolderWork {
+                        unsure,
+                        ..create(None, "New")
+                    },
+                    1 => work(
+                        change(&holder.token("Work"), Some("Job"), None, false),
+                        unsure,
+                    ),
+                    _ => FolderWork {
+                        unsure,
+                        ..delete(&holder.token("Leaf"), Some(&holder.token("Trash")))
+                    },
+                };
+                let at = format!("{command} at {step}: {trick:?}");
+                // The connection is tried twice where nothing was asked for yet.
+                let times = if step == "LIST" { 3 } else { 1 };
+                for _ in 0..times {
+                    fake.trick(step, trick.clone());
+                }
+                let answer = mailbox.change_folder(&task(false)).await;
+                if is_outage {
+                    let error = answer.expect_err(&at);
+                    assert!(!matches!(error.kind(), ErrorKind::Other), "{at}: {error}");
+                } else {
+                    let answer = answer.expect(&at);
+                    let failing = matches!(answer, FolderSent::Result(FolderResult::Failing));
+                    assert!(failing, "{at}: {answer:?}");
+                }
+                // The server is back, and the change goes through.
+                fake.state().tricks.clear();
+                let again = mailbox.change_folder(&task(true)).await.expect(&at);
+                let failed = matches!(
+                    again,
+                    FolderSent::Result(FolderResult::Failing | FolderResult::Refused(..))
+                );
+                assert!(!failed, "{at}: {again:?}");
+            }
+        }
+    }
+}
+
+/// Categories and senders need no server here: while it is away their changes are done, or refused, as always, and nobody is asked.
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_nothing_to_categories_and_senders() {
+    let fake = Fake::new(PLAIN);
+    let (mailbox, _, _) = ready(&fake).await;
+    let before = fake.state().commands.len();
+    for _ in 0..10 {
+        fake.trick("", Trick::Cut);
+    }
+    let made = CategoryWork {
+        name: CategoryName::new("Follow up").unwrap(),
+        task: CategoryTask::Create(CategoryColour::NONE),
+    };
+    assert!(matches!(
+        mailbox.change_category(&made),
+        Ok(CategorySent::Result(CategoryResult::Now(_)))
+    ));
+    let sender = SenderWork {
+        sender: Mailbox {
+            name: my_mail_model::DisplayName::new("Bo"),
+            address: my_mail_model::ClaimedAddress::new("bo@example.org"),
+        },
+        wanted: None,
+        look_first: true,
+    };
+    assert_eq!(mailbox.change_sender(&sender), SenderResult::Had(None));
+    assert_eq!(fake.state().commands.len(), before);
+}
+
 /// `OK` to a deletion after which the folder is still in the list.
 #[tokio::test(start_paused = true)]
 async fn a_folder_is_gone_when_the_list_says_so() {

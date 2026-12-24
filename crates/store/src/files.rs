@@ -87,6 +87,9 @@ impl DataDirectory {
 
 /// Creates `directory` (and its missing parents, `0700` like it) and the database file in it,
 /// checks who owns them, makes what is the store's own private, and says where they are.
+///
+/// Only before this process has the database open: on Unix, closing any descriptor of a file gives up the locks that the
+/// process has on it, `SQLite`'s too.
 pub(crate) fn prepare(directory: &Path) -> Result<DataDirectory, StoreError> {
     let created = create_directory(directory)?;
     let data = DataDirectory::resolve(directory)?;
@@ -128,7 +131,7 @@ fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
     for suffix in SIDE_FILE_SUFFIXES {
         let side = side_file(&database, suffix);
         // Something that is not a file (a FIFO) does not hold the open up; it is refused below.
-        let opened = match system::open(&side) {
+        let opened = match system::open_beside(&side) {
             Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(refuse_link(&side, error)),

@@ -7,6 +7,7 @@ use crate::connection::{Connection, Incoming, keep_nothing};
 use crate::error::ImapError;
 use crate::mutf7::{self, MailboxName};
 use crate::response::{FolderStatus, Listed, Namespaces, Untagged};
+use crate::scan::Until;
 
 /// The most folders of one mailbox; more, and the list ends the connection.
 const MAX_FOLDERS: usize = 100_000;
@@ -254,13 +255,19 @@ impl Connection {
             .ok_or(ImapError::InvalidInput("not a usable folder name"))
     }
 
-    /// The counts of one folder. Not for the open one: [`Connection::open`] and
-    /// [`Connection::check_folder`] know more about it, and servers may answer with old counts.
+    /// The counts of one folder. `STATUS` is not for the open one, as servers may answer with old counts (RFC 9051, 6.3.11): that one is left
+    /// first, or, where a server cannot do that, opened anew and searched for what is unread.
     ///
     /// # Errors
     ///
     /// [`ImapError::NotFound`], or the connection's own errors.
     pub async fn folder_status(&mut self, name: &MailboxName) -> Result<FolderStatus, ImapError> {
+        if self.open.as_ref().is_some_and(|open| open.name == *name) {
+            if !self.can(Feature::Unselect) {
+                return self.counts_of_open(name).await;
+            }
+            self.leave(name).await?;
+        }
         let command = self
             .command("STATUS")
             .folder(name)?
@@ -275,6 +282,25 @@ impl Connection {
         })
         .await?;
         found.ok_or(ImapError::NoContent)
+    }
+
+    /// The counts as opening the folder tells them. Without `STATUS`, its size is not known.
+    async fn counts_of_open(&mut self, name: &MailboxName) -> Result<FolderStatus, ImapError> {
+        let open = self.open(name).await?.clone();
+        let unread = match self.search_raw("UNSEEN", Until::default()).await {
+            Ok(found) if found.said && found.whole => u32::try_from(found.uids.len()).ok(),
+            Ok(_) | Err(ImapError::Refused(_) | ImapError::Unavailable(_)) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(FolderStatus {
+            messages: Some(open.exists),
+            unseen: unread,
+            uid_next: open.uid_next,
+            uid_validity: Some(open.validity),
+            highest_modseq: open.highest_modseq,
+            size: None,
+            mailbox_id: open.mailbox_id,
+        })
     }
 
     /// Makes a folder, with a role if the server can remember one, and subscribes to it so that other
