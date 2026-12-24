@@ -219,6 +219,36 @@ async fn a_body_comes_back_as_it_was_kept() {
 }
 
 #[tokio::test]
+async fn what_the_text_said_of_a_meeting_is_kept() {
+    let bench = Bench::new().await;
+    let id = bench.message(recent("m")).await;
+    bench.keep(id, text("one")).await;
+    let marked = async || {
+        let row = bench.store.message_to_read(id).await.unwrap().unwrap();
+        row.message.meeting
+    };
+    assert_eq!(marked().await, None);
+    let mark = |meeting| bench.store.mark_meeting(id, meeting);
+    assert!(mark(MeetingMessage::Notice).await.unwrap());
+    assert!(!mark(MeetingMessage::Notice).await.unwrap());
+    assert!(mark(MeetingMessage::Request).await.unwrap());
+    // The text that said it is no older for that.
+    assert!(bench.store.body(id).await.unwrap().unwrap().1);
+    // A page that knows nothing of it takes nothing away, and one that knows is believed.
+    let mut read = recent("m");
+    read.read = !read.read;
+    bench.message(read.clone()).await;
+    assert_eq!(marked().await, Some(MeetingMessage::Request));
+    read.meeting = Some(MeetingMessage::Response);
+    bench.message(read).await;
+    assert_eq!(marked().await, Some(MeetingMessage::Response));
+    // One that is not here any more is no news.
+    let gone = MessageId::from_raw(id.raw() + 1).unwrap();
+    let marked = bench.store.mark_meeting(gone, MeetingMessage::Request);
+    assert!(!marked.await.unwrap());
+}
+
+#[tokio::test]
 async fn only_news_of_the_body_make_it_old() {
     let bench = Bench::new().await;
     let id = bench.message(recent("m")).await;

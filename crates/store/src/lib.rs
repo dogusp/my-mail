@@ -70,9 +70,9 @@ mod writing;
 pub use actions::{
     Acted, Answer, CategoryProblem, CategoryResult, CategoryTask, CategoryWork, Chosen,
     ChosenFacts, Deletion, DeletionResult, DeletionWork, FolderProblem, FolderResult, FolderTask,
-    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, MessagesReport, RemoteCategory,
-    SeenIn, Send, SenderResult, SenderWork, Sent, StepDone, StepFailure, Stopped, Touched, Undone,
-    Work, can_try_again,
+    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, MessagesReport, NewParent,
+    RemoteCategory, SeenIn, Send, SenderResult, SenderWork, Sent, StepDone, StepFailure, Stopped,
+    Touched, Undone, Work, can_try_again,
 };
 pub use agenda::{
     CalendarAnswer, CalendarEntry, CalendarFacts, CalendarPerson, CalendarTime, KeptAgenda,

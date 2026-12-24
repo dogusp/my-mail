@@ -14,7 +14,7 @@ use my_mail_gmail::{
     ErrorKind, GmailError, LabelChange, LabelEdit, LabelId, Marked, MessageId, SystemLabel,
 };
 use my_mail_model::{
-    CategoryColour, CategoryName, FailureReason, FlagStatus, Place, ServerId, Whereabouts,
+    CategoryColour, CategoryName, FailureReason, FlagStatus, Place, Places, ServerId, Whereabouts,
 };
 use my_mail_store::{
     Answer, CategoryResult, CategoryTask, CategoryWork, DeletionResult, DeletionWork, FolderResult,
@@ -97,30 +97,25 @@ impl Labelling {
         this
     }
 
-    /// The labels a message has in a folder, and has not.
+    /// The labels a message has in a folder, and has not: as [`Places::of_move`] says, and the store counts on.
     fn into(folder: Target) -> Self {
-        let away = |places: &[Place]| places.iter().map(|place| label_of(*place).id()).collect();
-        let (add, remove, bin) = match folder {
-            // Where it was stays with it, for when it is taken out again.
-            Target::In(Place::Bin) => (BTreeSet::new(), BTreeSet::new(), true),
-            Target::In(Place::Inbox) => (
-                away(&[Place::Inbox]),
-                away(&[Place::Spam, Place::Bin]),
-                false,
-            ),
-            Target::In(Place::Spam) => (
-                away(&[Place::Spam]),
-                away(&[Place::Inbox, Place::Bin]),
-                false,
-            ),
-            // Sent mail and drafts are what they are; there it is in none of the others.
-            Target::In(Place::Sent | Place::Drafts) | Target::AllMail => (
-                BTreeSet::new(),
-                away(&[Place::Inbox, Place::Spam, Place::Bin]),
-                false,
-            ),
+        let (on, off) = Places::of_move(match folder {
+            Target::In(place) => Some(place),
+            Target::AllMail => None,
+        });
+        // The bin has a request of its own.
+        let bin = on.contains(Place::Bin);
+        let labels = |places: Places| {
+            let all = Place::ALL
+                .into_iter()
+                .filter(|place| places.contains(*place));
+            all.filter_map(label_of).map(SystemLabel::id).collect()
         };
-        Self { add, remove, bin }
+        Self {
+            add: if bin { BTreeSet::new() } else { labels(on) },
+            remove: labels(off),
+            bin,
+        }
     }
 
     /// Does this after what is there.
@@ -380,11 +375,11 @@ impl GmailMailbox {
         result: &mut MessagesSent,
         stop: &mut Stop,
     ) -> Result<Vec<Option<Piece>>, ProviderError> {
-        // Categories are set as a whole: which labels that puts on and takes off depends on those the message has now.
+        // Which of two labels of nearly one name a message has, only Gmail knows.
         let with_categories: Vec<MessageId> = work
             .iter()
             .filter(|one| {
-                let is_it = |send: &Send| matches!(send, Send::Categories(_));
+                let is_it = |send: &Send| matches!(send, Send::Categories { .. });
                 one.sends.iter().any(is_it)
             })
             .filter_map(|one| message_id(&one.server_id))
@@ -416,8 +411,8 @@ impl GmailMailbox {
                             Err(Sent::Refused(FailureReason::FolderGone, None))
                         }
                     }
-                    Send::Categories(names) => match now.get(&id) {
-                        Some(On::Labels(has)) => self.categories_of(names, has, stop).await?,
+                    Send::Categories { add, remove, .. } => match now.get(&id) {
+                        Some(On::Labels(has)) => self.categories_of(add, remove, has, stop).await?,
                         // Its other changes need none of this.
                         Some(On::Unread(sent)) => Err(sent.clone()),
                         Some(On::Gone) | None => Err(Sent::Unknown),
@@ -460,16 +455,18 @@ impl GmailMailbox {
         Ok(on)
     }
 
-    /// Which labels give a message that `has` some these categories. One that is not there is made.
+    /// Which labels give a message that `has` some the categories `add` and take `remove` from it. One that is not there is made. What else it
+    /// has is left alone: another device may have put it on a moment ago.
     async fn categories_of(
         &self,
-        names: &[CategoryName],
+        add: &[CategoryName],
+        remove: &[CategoryName],
         has: &[LabelId],
         stop: &mut Stop,
     ) -> Result<Step, ProviderError> {
         let mut labels = self.labels().await?;
         let mut change = Labelling::default();
-        for name in names {
+        for name in add {
             let mut same = labels.named(name);
             if same.is_empty() {
                 // Made elsewhere meanwhile, or not at all.
@@ -499,10 +496,10 @@ impl GmailMailbox {
                 change.add.extend(same.into_iter().take(1));
             }
         }
-        let is_wanted = |own: &CategoryName| names.iter().any(|name| name.key() == own.key());
+        let is_unwanted = |own: &CategoryName| remove.iter().any(|name| name.key() == own.key());
         change.remove = has
             .iter()
-            .filter(|label| labels.category(label).is_some_and(|own| !is_wanted(own)))
+            .filter(|label| labels.category(label).is_some_and(is_unwanted))
             .cloned()
             .collect();
         Ok(Ok(change))

@@ -24,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
 
 use crate::StoreError;
+use crate::actions::labels::Shown;
 use crate::actions::{Touched, organise, pace};
 use crate::db::Db;
 use crate::sync::{self, Scope, SyncState};
@@ -216,15 +217,14 @@ pub(crate) fn at(
     account: &str,
     place: &Whereabouts,
 ) -> Result<Option<Folder>, StoreError> {
-    let (column, value) = match place {
-        Whereabouts::Folder(id) => ("server_id", id.as_str()),
-        Whereabouts::Places(places) => ("role", role_to_column(places.folder())),
+    let id: Option<i64> = match place {
+        Whereabouts::Folder(id) => db.first(
+            "SELECT id FROM folders WHERE account_id = ?1 AND server_id = ?2",
+            [account, id.as_str()],
+            |row| row.get(0),
+        )?,
+        Whereabouts::Places(places) => Shown::of(db, account)?.folder(*places),
     };
-    let id: Option<i64> = db.first(
-        &format!("SELECT id FROM folders WHERE account_id = ?1 AND {column} = ?2"),
-        [account, value],
-        |row| row.get(0),
-    )?;
     id.and_then(FolderId::from_raw)
         .map(|id| require(db.connection, db.path, id))
         .transpose()

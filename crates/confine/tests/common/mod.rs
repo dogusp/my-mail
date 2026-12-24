@@ -32,7 +32,9 @@ pub const PRISONERS_SOURCE: &str = "crates/confine/tests/helpers/shared/prisoner
 /// Runs a test on a thread of its own and gives up after so many seconds, even if that thread is blocked.
 pub fn within<F: Future<Output = ()>>(seconds: u64, test: impl FnOnce() -> F + Send + 'static) {
     let (done, waiting) = channel();
-    let thread = std::thread::spawn(move || {
+    // Under the test's name, which a panic tells.
+    let name = std::thread::current().name().unwrap_or("test").to_owned();
+    let run = move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -40,7 +42,8 @@ pub fn within<F: Future<Output = ()>>(seconds: u64, test: impl FnOnce() -> F + S
             .unwrap();
         runtime.block_on(test());
         let _ = done.send(());
-    });
+    };
+    let thread = std::thread::Builder::new().name(name).spawn(run).unwrap();
     let result = waiting.recv_timeout(Duration::from_secs(seconds));
     assert_ne!(
         result,

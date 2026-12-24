@@ -31,9 +31,13 @@ fn a_crash_says_how_and_the_helper_is_gone() {
             let process = number(&mut helper).await;
             // While there is still content on its way to it, too.
             let got = all(&mut helper, &what, repeat(1).take(10_000_000)).await;
+            // One that closes everything on a Mac closes the queue of its own watch, too. Without the watch no helper goes on: it
+            // ends by itself, or is ended where macOS does not tell the watch.
+            let by_its_watch = cfg!(target_os = "macos") && what == Do::Hush;
             assert!(
-                matches!(&got.end, Err(Error::Died(died)) if *died == how),
-                "{what:?}: {:?}",
+                matches!(&got.end, Err(Error::Died(died))
+                    if *died == how || by_its_watch && *died == Died::Code(0)),
+                "{what:?} ends with {:?}, not with {how:?}",
                 got.end
             );
             gone(process).await;

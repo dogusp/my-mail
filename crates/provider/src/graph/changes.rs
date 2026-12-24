@@ -32,7 +32,7 @@ use jiff::tz::TimeZone;
 use my_mail_graph as graph;
 use my_mail_graph::{
     AccessTokens, ActionOutcome, Destination, Erased, ErrorKind, GraphClient, GraphError,
-    MessageAction,
+    MessageAction, WellKnownFolder,
 };
 use my_mail_model::{
     CategoryColour, CategoryName, Classification, FailureReason, FlagStatus, FolderRole,
@@ -40,8 +40,8 @@ use my_mail_model::{
 };
 use my_mail_store::{
     Answer, CategoryResult, CategoryTask, CategoryWork, DeletionResult, DeletionWork, FolderResult,
-    FolderTask, FolderWork, MessageWork, RemoteCategory, SeenIn, Send, SenderResult, SenderWork,
-    Sent,
+    FolderTask, FolderWork, MessageWork, NewParent, RemoteCategory, SeenIn, Send, SenderResult,
+    SenderWork, Sent,
 };
 use tokio::time::Instant;
 
@@ -204,8 +204,8 @@ fn actions(send: &Send, zone: &TimeZone) -> Result<Vec<MessageAction>, ProviderE
                 .collect()
         }
         Send::Focus(to) => vec![MessageAction::SetInference(inference(*to))],
-        Send::Categories(names) => vec![MessageAction::SetCategories(
-            names.iter().map(|name| name.as_str().to_owned()).collect(),
+        Send::Categories { all, .. } => vec![MessageAction::SetCategories(
+            all.iter().map(|name| name.as_str().to_owned()).collect(),
         )],
         Send::Move { server_id, .. } => {
             vec![MessageAction::Move(folder_id(server_id)?.into())]
@@ -546,7 +546,10 @@ pub(crate) async fn send_folder<T: AccessTokens>(
             match (parent, name) {
                 (Some(_), _) if *to_deleted_items => graph.delete_folder(&id).await,
                 (Some(parent), name) => {
-                    let to = Destination::Folder(folder_id(parent)?);
+                    let to = match parent {
+                        NewParent::Folder(parent) => Destination::Folder(folder_id(parent)?),
+                        NewParent::Top => Destination::WellKnown(WellKnownFolder::Root),
+                    };
                     match (graph.move_folder(&id, &to).await, name) {
                         // Its new name may be free there.
                         (Err(GraphError::AlreadyExists(_)), Some(name)) => {

@@ -23,14 +23,14 @@ use serde::{Deserialize, Serialize};
 
 use super::pace::{self, Turn};
 use super::value::{Field, Value};
-use super::{Touched, folder_order, steps};
+use super::{Touched, folder_order, relabel, steps};
 use crate::StoreError;
 use crate::db::Db;
 use crate::folders::role_to_column;
 use crate::roles;
 
 /// The name of the folder snoozed messages wait in.
-pub(crate) const SNOOZED: &str = "Snoozed";
+pub(crate) use my_mail_model::SNOOZED;
 /// The name of the folder made for a mailbox without an Archive.
 const ARCHIVE: &str = "Archive";
 /// How many levels of folders are followed: far more than a mailbox has, so a circle ends.
@@ -143,14 +143,17 @@ pub(crate) fn with_role(
     )
 }
 
-/// The server's id of the folder at the top of `account`, as its Inbox names it.
-fn top(db: Db<'_>, account: &str) -> Result<Option<String>, StoreError> {
-    let parent: Option<Option<String>> = db.first(
+/// The top of a mailbox: what the folders there have as the one they lie in. Microsoft has a folder for it, others have none.
+#[derive(Debug)]
+struct Top(Option<String>);
+
+/// The top of `account`, as its Inbox says; `None` before the folder list has been read.
+fn top(db: Db<'_>, account: &str) -> Result<Option<Top>, StoreError> {
+    db.first(
         "SELECT parent_server_id FROM folders WHERE account_id = ?1 AND role = 'inbox'",
         [account],
-        |row| row.get(0),
-    )?;
-    Ok(parent.flatten())
+        |row| row.get(0).map(Top),
+    )
 }
 
 /// Folder `id` and every folder under it, by the parents shown, the top one first.
@@ -268,7 +271,7 @@ pub(crate) fn create(
             _ => return Ok(Err(FolderProblem::Gone)),
         },
         None => match top(db, &account)? {
-            Some(top) => Some(top),
+            Some(Top(top)) => top,
             None => return Ok(Err(FolderProblem::Gone)),
         },
     };
@@ -310,12 +313,12 @@ fn make(
 /// The folder at the top of `account` called `name`, made when there is none; `None` before the
 /// folder list has been read.
 fn at_the_top(db: Db<'_>, account: &str, name: &str, step: i64) -> Result<Option<i64>, StoreError> {
-    let Some(top) = top(db, account)? else {
+    let Some(Top(top)) = top(db, account)? else {
         return Ok(None);
     };
-    match named(db, account, Some(&top), name, None)? {
+    match named(db, account, top.as_deref(), name, None)? {
         Some(id) => Ok(Some(id)),
-        None => make(db, account, Some(&top), name, step).map(Some),
+        None => make(db, account, top.as_deref(), name, step).map(Some),
     }
 }
 
@@ -334,6 +337,17 @@ pub(crate) fn snoozed_folder(db: Db<'_>, account: &str) -> Result<Option<i64>, S
         [account],
         |row| row.get(0),
     )
+}
+
+/// Where the snoozed messages of `account` wait, also when it was made by another device and nothing was snoozed here yet.
+pub(crate) fn snoozed_place(db: Db<'_>, account: &str) -> Result<Option<i64>, StoreError> {
+    if let Some(id) = snoozed_folder(db, account)? {
+        return Ok(Some(id));
+    }
+    match top(db, account)? {
+        Some(Top(top)) => named(db, account, top.as_deref(), SNOOZED, None),
+        None => Ok(None),
+    }
 }
 
 /// As [`snoozed_folder`], made when there is none.
@@ -425,10 +439,10 @@ pub(crate) fn change(
             };
         }
         Rearranged::Into(None) => {
-            let Some(top) = top(db, &known.account)? else {
+            let Some(Top(top)) = top(db, &known.account)? else {
                 return Ok(Err(FolderProblem::Gone));
             };
-            to.parent = Some(top);
+            to.parent = top;
         }
     }
     if to == known.placed {
@@ -697,7 +711,7 @@ pub(crate) fn before_removal(
         }
         // What the server had in it and the user took out: where it is now has to be asked.
         db.run(
-            "UPDATE message_shadows SET folder_id = NULL, unsure = 1, looks = 0 WHERE folder_id = ?1",
+            "UPDATE message_shadows SET folder_id = NULL, places = NULL, unsure = 1, looks = 0 WHERE folder_id = ?1",
             [folder],
         )?;
     }
@@ -782,12 +796,21 @@ pub struct FolderWork {
     pub unsure: bool,
 }
 
+/// Where a folder is to lie from now on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewParent {
+    /// At the top of a mailbox that has no folder for that.
+    Top,
+    /// In this one.
+    Folder(ServerId),
+}
+
 /// See [`FolderWork`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderTask {
     /// Make it. Doing it again is harmless: the name is taken then, and the folder list has it.
     Create {
-        /// Where.
+        /// Where; `None`: at the top.
         parent: Option<ServerId>,
         /// Its name.
         name: FolderName,
@@ -798,8 +821,8 @@ pub enum FolderTask {
         server_id: ServerId,
         /// The new name.
         name: Option<FolderName>,
-        /// The new parent.
-        parent: Option<ServerId>,
+        /// The new parent; `None`: it stays where it is.
+        parent: Option<NewParent>,
         /// Whether that parent is Deleted Items, where a name that is taken gets a number.
         to_deleted_items: bool,
     },
@@ -902,10 +925,11 @@ pub(crate) fn folder_work(
         FolderTask::Change {
             server_id: parse(server_id, "server_id")?,
             name: renamed.then(|| FolderName::new(&name)),
-            parent: parent
-                .filter(|_| moved)
-                .map(|id| parse(id, "parent_server_id"))
-                .transpose()?,
+            parent: match parent {
+                _ if !moved => None,
+                Some(id) => Some(NewParent::Folder(parse(id, "parent_server_id")?)),
+                None => Some(NewParent::Top),
+            },
             to_deleted_items: parent_role == role_to_column(FolderRole::DeletedItems),
         }
     } else {
@@ -1240,8 +1264,9 @@ pub(crate) fn heard_categories(
     account: &str,
     list: &[RemoteCategory],
 ) -> Result<bool, StoreError> {
-    pace::answered(db, account)?;
+    pace::heard_categories(db, account)?;
     let before = categories(db, account)?;
+    let messages = relabel::heard(db, account, list)?;
     let mut keys = Vec::with_capacity(list.len());
     for remote in list {
         let key = remote.name.key();
@@ -1292,7 +1317,7 @@ pub(crate) fn heard_categories(
         )?;
         settle_category(db, account, &key)?;
     }
-    Ok(categories(db, account)? != before)
+    Ok(!messages.is_empty() || categories(db, account)? != before)
 }
 
 /// What to do to the list on the server.
@@ -1406,6 +1431,7 @@ pub(crate) fn category_done(
                  unsure = 0 WHERE account_id = ?1 AND name_key = ?2",
                 [account, &key],
             )?;
+            relabel::gone(db, account, &key)?;
             return settle_category(db, account, &key);
         }
         CategoryResult::Failing => {
@@ -1644,7 +1670,7 @@ pub(crate) fn take_back(
                 return Ok(());
             }
             touched.account(&known.account);
-            let parent_there = was.parent == top(db, &known.account)?
+            let parent_there = top(db, &known.account)?.is_some_and(|Top(top)| top == was.parent)
                 || match &was.parent {
                     Some(parent) => db.exists(
                         "SELECT 1 FROM folders WHERE account_id = ?1 AND server_id = ?2",

@@ -1,9 +1,10 @@
 //! The parts of a message a user can change, their values, and how those are written in the
 //! database.
 
-use my_mail_model::{Classification, Day, FlagDates, FlagStatus};
+use my_mail_model::{CategoryName, Classification, Day, FlagDates, FlagStatus, Marks};
 use serde::{Deserialize, Serialize};
 
+use super::labels::Labels;
 use crate::StoreError;
 use crate::db::Db;
 use crate::messages::{
@@ -235,6 +236,8 @@ impl Value {
 pub(crate) struct State {
     /// `None`: it left the folder it was in, and nobody has said where it is now.
     pub(crate) folder: Option<i64>,
+    /// Its places in a mailbox that has labels; `folder` is the one that shows them.
+    pub(crate) labels: Option<Labels>,
     pub(crate) read: bool,
     pub(crate) flag: Flag,
     pub(crate) focus: i64,
@@ -249,7 +252,15 @@ impl State {
             Value::Flag(flag) => self.flag = *flag,
             Value::Focus(focus) => self.focus = *focus,
             Value::Categories(delta) => self.categories = delta.applied_to(&self.categories),
-            Value::Place { folder } => self.folder = *folder,
+            Value::Place { folder } => {
+                self.folder = *folder;
+                if let (Some(labels), Some(folder)) = (self.labels, folder)
+                    && let Some(moved) = labels.moved_into(*folder)
+                {
+                    self.folder = moved.folder().or(Some(*folder));
+                    self.labels = Some(moved);
+                }
+            }
             Value::Snooze { .. } | Value::Gone => {}
         }
     }
@@ -261,9 +272,64 @@ impl State {
             Value::Flag(flag) => self.flag == *flag,
             Value::Focus(focus) => self.focus == *focus,
             Value::Categories(delta) => delta.against(&self.categories).is_empty(),
-            Value::Place { folder } => self.folder == *folder,
+            Value::Place { folder } => {
+                let moved = self
+                    .labels
+                    .and_then(|labels| Some((labels, labels.moved_into((*folder)?)?)));
+                match moved {
+                    Some((labels, moved)) => self.folder.is_some() && labels == moved,
+                    None => self.folder == *folder,
+                }
+            }
             Value::Snooze { .. } | Value::Gone => false,
         }
+    }
+
+    /// Its marks in a mailbox that has labels; `None` when where it is there is not known, or it is in a mailbox that has none.
+    pub(crate) fn marks(&self) -> Option<Marks> {
+        Some(Marks {
+            places: self.labels?.places,
+            unread: !self.read,
+            flagged: self.flag.status() == Some(FlagStatus::Flagged),
+            categories: self
+                .categories
+                .iter()
+                .filter_map(|name| CategoryName::new(name))
+                .collect(),
+        })
+    }
+
+    /// Gives it `marks`, in a mailbox that has labels.
+    pub(crate) fn mark(&mut self, marks: &Marks) {
+        self.read = !marks.unread;
+        if marks.flagged != (self.flag.status() == Some(FlagStatus::Flagged)) {
+            let status = if marks.flagged {
+                FlagStatus::Flagged
+            } else {
+                FlagStatus::NotFlagged
+            };
+            self.flag = Flag::new(status, None);
+        }
+        self.categories = marks
+            .categories
+            .iter()
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        if let Some(labels) = &mut self.labels {
+            labels.places = marks.places;
+            self.folder = labels.folder().or(self.folder);
+        }
+    }
+
+    /// Whether the message can be moved into `folder`.
+    pub(crate) fn can_be_in(&self, folder: i64) -> bool {
+        self.labels.is_none_or(|labels| labels.can_be_in(folder))
+    }
+
+    /// Has the message where `other` has it.
+    pub(crate) fn place_as(&mut self, other: &Self) {
+        self.folder = other.folder;
+        self.labels = other.labels;
     }
 
     /// The value `field` has. For categories, nothing: they change by name.

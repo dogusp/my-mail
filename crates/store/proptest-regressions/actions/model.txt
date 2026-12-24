@@ -10,3 +10,7 @@ cc 003edc56baa0cd1ec8ef10b14e2d985ae7137b6e988d44445fad575c277a2e8d # shrinks to
 cc c752f6a35e81590203580b3332e0f874461b0e6ea7f5012c1d1777482acd81a6 # shrinks to kind = OneCursor, events = [Act([0], Read(false)), Act([0], Flag(Set)), Restart(0), Work(AnswerLost), Work(Done), Elsewhere(0, 0)]
 cc 263d078d809f7231b21c21ae8470e6de8648e1dcf49b9c09fc9fedc6d366831b # shrinks to kind = NewIds, events = [Act([1], DeleteForever), Work(Refused), Renumber(0), Act([1], Flag(Set))]
 cc 490fc833111689d1c2358ead5072b78e1f6ef4559c23167ce7d31b3f20ca3ef8 # shrinks to kind = NewIds, events = [Act([0], Delete), Work(AnswerLost), Renumber(0), Page(0, 2), Act([0], Delete)]
+cc 4948bc53dc906a7fae2856b53c69e433df89d689dfdc299c5bf84240befa48c1 # shrinks to kind = Labels, events = [AlwaysBusy(1), MoveToWork([1, 2]), TryAgain]
+cc c77707bf98368a6343ae6feca63b587e97230cbf7cbc580b74bbd601ae55ba31 # shrinks to kind = Usual, events = [Stubborn(2, Ok), Act([0], Delete), Elsewhere(2, 1), MoveToWork([2]), Work(Done), Undo, MoveToWork([2])]
+cc 5ef01bb0aa53e080ff1c85e363f4fa98d095ddea0a1fbfa38411a893f1b492f7 # shrinks to kind = NewIds, events = [Act([0], Archive), Act([0], Snooze(Timestamp(1000000600000))), Work(Done), Work(Done), Work(AnswerLost), Page(3, 1), Stubborn(0, Ok), Stubborn(0, Ok), MoveToWork([0, 0])]
+cc 5ef01bb0aa53e080ff1c85e363f4fa98d095ddea0a1fbfa38411a893f1b492f7 # shrinks to kind = NewIds, events = [Act([0], Archive), Act([0], Snooze(Timestamp(1000000600000))), Work(Done), Work(Done), Work(AnswerLost), Page(3, 1), Stubborn(0, Ok), Stubborn(0, Ok), MoveToWork([0, 0])]

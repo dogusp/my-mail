@@ -2,8 +2,8 @@
 
 use my_mail_model::{CategoryColour, CategoryName, FailureReason, FolderName, Mailbox};
 use my_mail_store::{
-    CategoryResult, CategoryTask, CategoryWork, FolderResult, FolderTask, FolderWork, SenderResult,
-    SenderWork,
+    CategoryResult, CategoryTask, CategoryWork, FolderResult, FolderTask, FolderWork, NewParent,
+    SenderResult, SenderWork,
 };
 
 use super::common::{EVERYTHING, Folder as Box_, PLAIN, Trick, mail};
@@ -36,7 +36,7 @@ fn change(
     FolderTask::Change {
         server_id: folder.clone(),
         name: name.map(FolderName::new),
-        parent: parent.cloned(),
+        parent: parent.cloned().map(NewParent::Folder),
         to_deleted_items,
     }
 }
@@ -189,6 +189,19 @@ async fn a_folder_goes_to_the_bin_under_a_free_name() {
     };
     assert_eq!((now.name.as_str(), now.parent), ("Work 3", Some(bin)));
     assert!(has(&fake, "Trash/Work 3") && !has(&fake, "Work"));
+    // Out again, to the top.
+    let task = FolderTask::Change {
+        server_id: work_folder.clone(),
+        name: Some(FolderName::new("Back")),
+        parent: Some(NewParent::Top),
+        to_deleted_items: false,
+    };
+    let sent = mailbox.change_folder(&work(task, false)).await.unwrap();
+    let FolderResult::Now(now) = holder.at(&mailbox, sent).await else {
+        panic!("not moved");
+    };
+    assert_eq!((now.name.as_str(), now.parent), ("Back", None));
+    assert!(has(&fake, "Back") && !has(&fake, "Trash/Work 3"));
     // One that is gone.
     fake.state().folders.remove("Other");
     let other = holder.token("Other");

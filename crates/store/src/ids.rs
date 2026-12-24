@@ -21,6 +21,7 @@ use rusqlite::params;
 use crate::actions::value::Value;
 use crate::actions::{deletions, overlay, snooze};
 use crate::db::Db;
+use crate::messages::{At, AtServer};
 use crate::{Store, StoreError, Touched, folders, messages, writing};
 
 /// Migration 20.
@@ -321,9 +322,7 @@ pub(crate) fn rename(
 
 /// What the row that goes had, to be written to the one that stays.
 struct Later {
-    message: my_mail_model::RemoteMessage,
-    /// Where the server has it, when it is known.
-    folder: Option<FolderId>,
+    word: AtServer,
     sync_mark: i64,
     internet_id: Option<String>,
     snoozed: Option<Value>,
@@ -332,7 +331,7 @@ struct Later {
 /// Reads everything of row `theirs` that counts, hands what the user did to it over to `ours`, and deletes it.
 fn take_in(db: Db<'_>, ours: i64, theirs: i64, touched: &mut Touched) -> Result<Later, StoreError> {
     let gone = || db.invalid("messages", "id");
-    let (message, folder) = messages::as_the_server_has_it(db, theirs)?.ok_or_else(gone)?;
+    let word = messages::as_the_server_has_it(db, theirs)?.ok_or_else(gone)?;
     let (sync_mark, internet_id) = db
         .first(
             "SELECT sync_mark, internet_id FROM messages WHERE id = ?1",
@@ -365,8 +364,7 @@ fn take_in(db: Db<'_>, ours: i64, theirs: i64, touched: &mut Touched) -> Result<
         touched.messages.remove(&id);
     }
     Ok(Later {
-        message,
-        folder,
+        word,
         sync_mark,
         internet_id,
         snoozed,
@@ -379,19 +377,27 @@ fn put_on(db: Db<'_>, account: &str, ours: i64, later: &Later) -> Result<(), Sto
         "UPDATE messages SET internet_id = coalesce(?2, internet_id) WHERE id = ?1",
         params![ours, later.internet_id],
     )?;
-    if let Some(folder) = later.folder {
+    let AtServer {
+        message,
+        folder,
+        places,
+    } = &later.word;
+    if let Some(folder) = *folder {
         let folder = folders::require(db.connection, db.path, folder)?;
         messages::upsert(
             db.connection,
             db.path,
             account,
-            &folder,
-            &later.message,
+            At {
+                folder: &folder,
+                places: *places,
+            },
+            message,
             later.sync_mark,
         )?;
     } else {
         // It left where the page had it, and is being asked for.
-        let word = messages::state_of(&later.message, None);
+        let word = messages::state_of(message, None);
         overlay::write_shadow(db, ours, &word)?;
         let then = overlay::over(word, &overlay::changes(db, ours)?);
         if let Some(now) = overlay::shown(db, ours)? {
@@ -410,7 +416,7 @@ fn put_on(db: Db<'_>, account: &str, ours: i64, later: &Later) -> Result<(), Sto
     {
         snooze::write(db, ours, until, Some(stands))?;
     }
-    Ok(())
+    snooze::ends_with_the_other(db, ours)
 }
 
 /// Every place that keeps a message's id, but its own row's number.

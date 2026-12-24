@@ -22,14 +22,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use my_mail_model::{
-    AccountId, ClaimedAddress, ConversationKey, DisplayName, FolderRole, Mailbox, MessageId,
-    MessageSummary, SafeFileName, ServerId, Timestamp,
+    AccountId, ClaimedAddress, ConversationKey, DisplayName, FolderRole, Mailbox, MeetingMessage,
+    MessageId, MessageSummary, SafeFileName, ServerId, Timestamp,
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::contents::{Contents, Hash};
 use crate::db::Db;
+use crate::messages::meeting_to_column;
 use crate::{Store, StoreError, folders, messages};
 
 /// A month on average, in milliseconds.
@@ -365,6 +366,28 @@ impl Store {
                 write_body(db, id, revision, &body, hash, Timestamp::now())?;
                 Ok(Keeping::Kept)
             })
+        })
+        .await
+    }
+
+    /// Notes what the message `id` has to do with a meeting, which its text said and no list of the server's (Gmail). It holds for as long as
+    /// the message is here: a page that knows nothing of it takes nothing away. Answers whether that is news, so that the lists are to
+    /// show it.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn mark_meeting(
+        &self,
+        id: MessageId,
+        meeting: MeetingMessage,
+    ) -> Result<bool, StoreError> {
+        self.call(move |connection, path| {
+            let changed = Db::new(connection, path).run(
+                "UPDATE messages SET meeting = ?2 WHERE id = ?1 AND meeting IS NOT ?2",
+                params![id.raw(), meeting_to_column(meeting)],
+            )?;
+            Ok(changed > 0)
         })
         .await
     }

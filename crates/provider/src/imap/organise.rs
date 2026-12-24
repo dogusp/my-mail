@@ -10,7 +10,7 @@
 use my_mail_imap::{Connection, Feature, ImapError, MailboxName, ServerFolder};
 use my_mail_model::{CategoryColour, FailureReason, FolderName, ServerId};
 use my_mail_store::{
-    CategoryResult, CategoryTask, CategoryWork, FolderResult, FolderTask, FolderWork,
+    CategoryResult, CategoryTask, CategoryWork, FolderResult, FolderTask, FolderWork, NewParent,
     RemoteCategory, SenderResult, SenderWork,
 };
 
@@ -177,7 +177,8 @@ impl ImapMailbox {
         let (was_in, leaf) = old.split_leaf(delimiter);
         let leaf = change.name.map_or(leaf.as_str(), FolderName::as_str);
         let parent = match change.parent {
-            Some(token) => Some(self.place(token)?.name),
+            Some(NewParent::Folder(token)) => Some(self.place(token)?.name),
+            Some(NewParent::Top) => None,
             None => was_in,
         };
         let new = |leaf: &str| match (&parent, delimiter) {
@@ -187,7 +188,17 @@ impl ImapMailbox {
             (None, Some(delimiter)) if leaf.contains(delimiter) => None,
             (None, _) => MailboxName::new(leaf).ok(),
         };
-        let Some(mut to) = new(leaf) else {
+        let to = if change.parent == Some(&NewParent::Top) {
+            // Some servers have the top inside the inbox.
+            match connection.new_folder_name(None, leaf).await {
+                Ok(name) => Some(name),
+                Err(ImapError::InvalidInput(_)) => None,
+                Err(error) => return trouble(error),
+            }
+        } else {
+            new(leaf)
+        };
+        let Some(mut to) = to else {
             return Ok(result(FolderResult::Refused(FailureReason::Refused, None)));
         };
         if named(&folders, &old).is_none() {
@@ -203,7 +214,7 @@ impl ImapMailbox {
             return self.at(connection, folders, change.token, &old, &old).await;
         }
         if let Some(parent) = &parent
-            && let Some(gone) = change.parent
+            && let Some(NewParent::Folder(gone)) = change.parent
             && named(&folders, parent).is_none()
         {
             tracing::debug!(folder = %gone, "the folder another was to go to is gone");
@@ -378,7 +389,7 @@ fn category_id(work: &CategoryWork) -> Option<ServerId> {
 struct Change<'a> {
     token: &'a ServerId,
     name: Option<&'a FolderName>,
-    parent: Option<&'a ServerId>,
+    parent: Option<&'a NewParent>,
     finds_a_name: bool,
     unsure: bool,
 }

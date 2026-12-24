@@ -1,14 +1,25 @@
-# Does my-mail build and run on Windows and macOS? A trial, not a check: it shows what has to change for the two ports, so its
-# steps report what fails and the next one goes on. A green run therefore does not mean that all went well; the
-# result is in each job's summary, and the logs are kept for 3 days.
+# Does my-mail build and run on Windows and macOS? It shows what has to change for the two ports: a step that fails makes its
+# job red, and the ones after it are tried all the same. What failed is in each job's summary; the logs are kept for 3 days.
+# Tests that are known to fail are named in ports.py (KNOWN).
 #
-# Started by hand, and by changes to itself. It publishes nothing, has no cache, and no secret.
+# Started by changes to itself, and by hand, then also for some systems and parts alone:
+#
+#   gh workflow run ports.yml -f systems=windows-2025 -f parts=packages
+#
+# It publishes nothing, has no cache, and no secret.
 # The work is done by .github/ports/ports.py. Actions are pinned to a commit, as in ci.yml.
 
 name: Ports
 
 on:
   workflow_dispatch:
+    inputs:
+      systems:
+        description: "all, or some of: windows-2025 macos-26 macos-15-intel"
+        default: all
+      parts:
+        description: "all, or some of: crates app helper packages (built, then installed)"
+        default: all
   push:
     branches: [main]
     paths:
@@ -19,7 +30,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ports-${{ github.ref }}
+  # One for some parts alone leaves the others running.
+  group: ports-${{ github.ref }}-${{ inputs.systems || 'all' }}-${{ inputs.parts || 'all' }}
   cancel-in-progress: true
 
 defaults:
@@ -39,20 +51,44 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "14.4"
 
 jobs:
-  crates:
-    name: Crates (${{ matrix.system }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # They ran on Apple silicon already; its few machines are for the two jobs below.
-        system: [windows-2025, macos-15-intel]
-    runs-on: ${{ matrix.system }}
-    timeout-minutes: 330
+  # Both kinds of Mac, on two versions of macOS. All of these machines are free for a public repository
+  # (docs.github.com/en/actions/reference/runners/github-hosted-runners, 2026-12-24); names with "-large" or
+  # "-xlarge" cost money. `macos-15` (Apple silicon) got no machine three times in a row.
+  plan:
+    name: What runs where
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      crates: ${{ steps.plan.outputs.crates }}
+      app: ${{ steps.plan.outputs.app }}
+      helper: ${{ steps.plan.outputs.helper }}
+      packages: ${{ steps.plan.outputs.packages }}
+      installed: ${{ steps.plan.outputs.installed }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          SYSTEMS: ${{ inputs.systems }}
+          PARTS: ${{ inputs.parts }}
+        run: python3 .github/ports/ports.py plan "$SYSTEMS" "$PARTS" | tee -a "$GITHUB_OUTPUT"
+
+  crates:
+    name: Crates (${{ matrix.system }})
+    needs: plan
+    if: needs.plan.outputs.crates != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.plan.outputs.crates) }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 330
+    steps:
+      - *checkout
 
       # rustup is on GitHub's machines and reads rust-toolchain.toml.
       - &prepare
@@ -70,7 +106,6 @@ jobs:
 
       # Every crate but those of the two jobs below. A new one has to be added here.
       - name: Every crate is in one group
-        continue-on-error: true
         run: |
           here=$(sed -n '/ports.py crates /,/^$/p' .github/workflows/ports.yml | grep -oE 'my-mail[a-z-]*' | sort -u)
           all=$(cargo metadata --locked --no-deps --format-version=1 |
@@ -80,7 +115,6 @@ jobs:
 
       - name: Text, messages and files
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 60
         run: >-
           "$PYTHON" .github/ports/ports.py crates 1-content
@@ -89,7 +123,6 @@ jobs:
 
       - name: Helpers and import
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 60
         run: >-
           "$PYTHON" .github/ports/ports.py crates 2-helpers
@@ -97,7 +130,6 @@ jobs:
 
       - name: Mail servers
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 60
         run: >-
           "$PYTHON" .github/ports/ports.py crates 3-servers
@@ -105,7 +137,6 @@ jobs:
 
       - name: Sign-in and providers
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 60
         run: >-
           "$PYTHON" .github/ports/ports.py crates 4-providers
@@ -113,7 +144,6 @@ jobs:
 
       - name: Store and core
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 60
         run: >-
           "$PYTHON" .github/ports/ports.py crates 5-core
@@ -141,13 +171,12 @@ jobs:
 
   app:
     name: App with Qt (${{ matrix.system }})
-    strategy: &systems
+    needs: plan
+    if: needs.plan.outputs.app != '[]'
+    strategy:
       fail-fast: false
       matrix:
-        # Both kinds of Mac, on two versions of macOS. All of these are free for a public repository
-        # (docs.github.com/en/actions/reference/runners/github-hosted-runners, 2026-12-24); names with "-large" or
-        # "-xlarge" cost money. `macos-15` (Apple silicon) got no machine three times in a row.
-        system: [windows-2025, macos-26, macos-15-intel]
+        system: ${{ fromJSON(needs.plan.outputs.app) }}
     runs-on: ${{ matrix.system }}
     timeout-minutes: 180
     steps:
@@ -158,7 +187,6 @@ jobs:
       - &qt
         name: Install Qt
         id: qt
-        continue-on-error: true
         timeout-minutes: 30
         env:
           ARCHIVES: ${{ runner.os == 'Windows' && 'windows_x86' || 'mac_x64' }}
@@ -173,7 +201,6 @@ jobs:
       # Its build script and C++ are tried even where the core, which the app needs, does not compile yet.
       - name: Build the app
         if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
-        continue-on-error: true
         timeout-minutes: 90
         run: |
           "$PYTHON" .github/ports/ports.py crates app --no-run my-mail
@@ -182,7 +209,6 @@ jobs:
       # with this system's own means (app/tests/watched, app/tests/page_process).
       - name: Nothing in a message reaches anything
         if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
-        continue-on-error: true
         timeout-minutes: 60
         run: |
           # Windows finds Qt's libraries by it; on macOS the programs know the folder.
@@ -196,14 +222,12 @@ jobs:
       - &quiet-browser
         name: No welcome page in the browser
         if: ${{ !cancelled() && runner.os == 'Windows' }}
-        continue-on-error: true
         run: |
           MSYS2_ARG_CONV_EXCL='*' reg.exe add 'HKCU\Software\Policies\Microsoft\Edge' /v HideFirstRunExperience \
             /t REG_DWORD /d 1 /f
 
       - name: Start the app and read mail
         if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
-        continue-on-error: true
         timeout-minutes: 30
         env:
           MY_MAIL_THROWAWAY_MACHINE: "yes"
@@ -219,7 +243,6 @@ jobs:
       # The build above stops at the first C++ file that fails.
       - name: Compile each C++ file by itself
         if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
-        continue-on-error: true
         timeout-minutes: 20
         run: |
           "$PYTHON" .github/ports/ports.py shims shims "$QT"
@@ -230,7 +253,12 @@ jobs:
   # Trial C0 (the helper without rights, and what it computes with): crates/confine, our own OpenSSL, Sequoia on it.
   helper:
     name: Sandbox and encryption (${{ matrix.system }})
-    strategy: *systems
+    needs: plan
+    if: needs.plan.outputs.helper != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.plan.outputs.helper) }}
     runs-on: ${{ matrix.system }}
     timeout-minutes: 150
     steps:
@@ -240,7 +268,6 @@ jobs:
       # Where a system's lock is not written yet, the right answer is that no helper starts: the test
       # `nothing_runs_without_a_lock` says so.
       - name: Lock a helper in
-        continue-on-error: true
         timeout-minutes: 40
         run: |
           "$PYTHON" .github/ports/ports.py crates confine my-mail-confine
@@ -248,7 +275,6 @@ jobs:
       - name: Build our own OpenSSL
         id: openssl
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 40
         run: |
           here=$PWD/target/openssl
@@ -277,7 +303,6 @@ jobs:
       # So that the crates on it are tried all the same.
       - name: Take the machine's OpenSSL instead
         if: ${{ !cancelled() && steps.openssl.outcome != 'success' }}
-        continue-on-error: true
         run: |
           if [[ $RUNNER_OS == Windows ]]; then
             folder="C:/Program Files/OpenSSL"
@@ -292,7 +317,6 @@ jobs:
 
       - name: Encrypt and sign
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 60
         run: |
           # Sequoia's binding reads OpenSSL's headers with libclang.
@@ -308,10 +332,12 @@ jobs:
   # They are artifacts of this run for 3 days, and are published nowhere.
   packages:
     name: Package (${{ matrix.system }})
+    needs: plan
+    if: needs.plan.outputs.packages != '[]'
     strategy:
       fail-fast: false
       matrix:
-        system: [windows-2025, macos-26]
+        system: ${{ fromJSON(needs.plan.outputs.packages) }}
     runs-on: ${{ matrix.system }}
     timeout-minutes: 345
     steps:
@@ -320,8 +346,8 @@ jobs:
       - *qt
 
       - name: Build our own OpenSSL
+        id: openssl
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 40
         run: |
           here=$PWD/target/openssl
@@ -349,9 +375,14 @@ jobs:
             echo "OPENSSL=$here" >> "$GITHUB_ENV"
           fi
 
+      - name: No package without Qt and OpenSSL
+        if: ${{ !cancelled() && !(steps.qt.outcome == 'success' && steps.openssl.outcome == 'success') }}
+        run: |
+          "$PYTHON" .github/ports/ports.py skip package "Qt or our own OpenSSL is missing"
+
       - name: Build the package
-        if: ${{ !cancelled() && steps.qt.outcome == 'success' }}
-        continue-on-error: true
+        id: package
+        if: ${{ !cancelled() && steps.qt.outcome == 'success' && steps.openssl.outcome == 'success' }}
         timeout-minutes: 270
         run: |
           if [[ $RUNNER_OS == Windows ]]; then
@@ -364,8 +395,7 @@ jobs:
           fi
 
       - name: Keep the package
-        if: ${{ !cancelled() }}
-        continue-on-error: true
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ runner.os }}
@@ -382,9 +412,13 @@ jobs:
   # On machines that have neither Qt nor what built it: installed, started, read mail with, removed.
   installed:
     name: Installed (${{ matrix.system }})
-    needs: packages
-    if: ${{ !cancelled() }}
-    strategy: *systems
+    needs: [plan, packages]
+    # Also where the package of the other system was not built.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.installed != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.plan.outputs.installed) }}
     runs-on: ${{ matrix.system }}
     timeout-minutes: 60
     steps:
@@ -394,15 +428,20 @@ jobs:
 
       - name: Get the package
         id: package
-        continue-on-error: true
+        # When a package is missing, its own job is red.
+        continue-on-error: ${{ needs.packages.result != 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package-${{ runner.os }}
           path: target/package
 
+      - name: Nothing to install
+        if: ${{ !cancelled() && steps.package.outcome == 'failure' }}
+        run: |
+          "$PYTHON" .github/ports/ports.py skip installed "nothing to install: this run has no package for $RUNNER_OS"
+
       - name: Install, start, read mail, remove
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        continue-on-error: true
         timeout-minutes: 45
         env:
           MY_MAIL_THROWAWAY_MACHINE: "yes"

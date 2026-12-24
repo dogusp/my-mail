@@ -14,14 +14,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use my_mail_model::{
-    AccountId, DeltaCursor, Folder, FolderId, InternetId, MessageId, MessagePatch, RemoteMessage,
-    ServerId, Timestamp, Whereabouts,
+    AccountId, DeltaCursor, Folder, FolderId, InternetId, Marks, MessageId, MessagePatch, Place,
+    Places, RemoteMessage, ServerId, Timestamp, Whereabouts,
 };
 use rusqlite::{Connection, params};
 
 use crate::actions::{self, deletions, overlay, pace};
 use crate::db::Db;
-use crate::messages::{self, Written};
+use crate::messages::{self, At, AtServer, Written};
 use crate::missing::MissingMessage;
 use crate::sync::{self, Scope, SyncState};
 use crate::{Store, StoreError, folders};
@@ -68,6 +68,24 @@ pub enum MailboxChange {
         patch: Box<MessagePatch>,
         /// Where it is now, when that is said.
         place: Option<Whereabouts>,
+    },
+    /// Marks were put on the message and taken off it, and the rest of it is as it was. Skipped when it is not stored. When what it had
+    /// before is not known here, or it is a draft now or no more, the server is asked for all of it.
+    Marked {
+        /// The message.
+        server_id: ServerId,
+        /// What it has now.
+        on: Marks,
+        /// What it has no more.
+        off: Marks,
+    },
+    /// The lists of a full pass name the message with these marks. It gets those it lacks; one it is stored with and that is not among them
+    /// can be gone, or the lists were read while it moved, so then the server is asked. Skipped when it is not stored.
+    Listed {
+        /// The message.
+        server_id: ServerId,
+        /// The marks it has at least.
+        marks: Marks,
     },
     /// A list names the message, and nothing in it speaks against what is stored: a full pass has seen it. Skipped when it is
     /// not stored.
@@ -154,13 +172,18 @@ impl Page<'_> {
         message: &RemoteMessage,
         internet_id: Option<&InternetId>,
         folder: Option<Folder>,
+        places: Option<Places>,
     ) -> Result<(), StoreError> {
         let Some(folder) = folder else {
             // The folder list is read before the next round.
             return self.note_missing(&message.server_id, self.now);
         };
         let (db, pass) = (self.db, self.pass);
-        match messages::write_whole(db, &self.key, &folder, message, internet_id, pass)? {
+        let at = At {
+            folder: &folder,
+            places,
+        };
+        match messages::write_whole(db, &self.key, at, message, internet_id, pass)? {
             Written::Added(id) => {
                 self.applied.added.push(id);
                 self.touch(id.raw())?;
@@ -185,7 +208,12 @@ impl Page<'_> {
             self.applied.skipped += 1;
             return Ok(());
         };
-        let Some((mut message, there)) = messages::as_the_server_has_it(self.db, id)? else {
+        let Some(AtServer {
+            mut message,
+            folder: there,
+            places,
+        }) = messages::as_the_server_has_it(self.db, id)?
+        else {
             self.applied.skipped += 1;
             return Ok(());
         };
@@ -196,7 +224,44 @@ impl Page<'_> {
             // Nobody knows where it is, and it is asked for.
             (None, None) => return overlay::doubt(self.db, id),
         };
-        self.write(&message, None, folder)
+        self.write(
+            &message,
+            None,
+            folder,
+            place.map_or(places, Whereabouts::places),
+        )
+    }
+
+    /// What a page says of the marks of message `server_id`: `change` makes what it has now of what it had, or `None` when that cannot be
+    /// said, and then the server is asked.
+    fn mark_as(
+        &mut self,
+        server_id: &ServerId,
+        change: impl FnOnce(&Marks) -> Option<Marks>,
+    ) -> Result<(), StoreError> {
+        let Some(id) = self.seen(server_id)? else {
+            return Ok(());
+        };
+        let (Some(server), Some(before)) = (
+            overlay::at_server(self.db, id)?,
+            overlay::shown(self.db, id)?,
+        ) else {
+            return Ok(());
+        };
+        let had = server.marks();
+        let Some(now) = had.as_ref().and_then(change) else {
+            return overlay::doubt(self.db, id);
+        };
+        let mut state = server;
+        state.mark(&now);
+        let then = overlay::heard(self.db, id, &state)?;
+        if then != before {
+            self.touch(id)?;
+            overlay::show(self.db, id, &before, &then)?;
+            self.touch(id)?;
+            self.applied.changed.extend(MessageId::from_raw(id));
+        }
+        overlay::settle(self.db, id)
     }
 
     fn apply(&mut self, change: MailboxChange) -> Result<(), StoreError> {
@@ -211,13 +276,37 @@ impl Page<'_> {
                     // Only all of it makes up for what could not be had.
                     self.forget_missing(&message.server_id)?;
                 }
-                self.write(&message, internet_id.as_ref(), folder)?;
+                self.write(&message, internet_id.as_ref(), folder, place.places())?;
             }
             MailboxChange::Update {
                 server_id,
                 patch,
                 place,
             } => self.update(&server_id, &patch, place.as_ref())?,
+            MailboxChange::Marked { server_id, on, off } => {
+                let is_draft_or_not = [&on, &off]
+                    .iter()
+                    .any(|marks| marks.places.contains(Place::Drafts));
+                self.mark_as(&server_id, |had| {
+                    let mut now = had.clone();
+                    now.put(&on);
+                    now.take(&off);
+                    (!is_draft_or_not).then_some(now)
+                })?;
+            }
+            MailboxChange::Listed { server_id, marks } => {
+                let mut may_have_lost = false;
+                self.mark_as(&server_id, |had| {
+                    may_have_lost = !marks.has_all(had);
+                    let is_draft = |marks: &Marks| marks.places.contains(Place::Drafts);
+                    let mut now = had.clone();
+                    now.put(&marks);
+                    (is_draft(had) == is_draft(&now)).then_some(now)
+                })?;
+                if may_have_lost && let Some(id) = self.find(&server_id)? {
+                    overlay::doubt(self.db, id)?;
+                }
+            }
             MailboxChange::Seen(server_id) => {
                 self.seen(&server_id)?;
             }

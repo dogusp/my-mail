@@ -458,7 +458,11 @@ fn categories_are_sent_over_a_fresh_list() {
     };
     assert_eq!(
         work[0].sends,
-        [Send::Categories(vec![name("Finance"), name("Travel")])]
+        [Send::Categories {
+            add: vec![name("Travel")],
+            remove: Vec::new(),
+            all: vec![name("Finance"), name("Travel")]
+        }]
     );
     assert_eq!(
         bench.message("b").categories,
@@ -791,12 +795,26 @@ fn a_yes_about_what_has_been_moved_is_answered() {
     );
     let acted = bench.db(|db| delete_forever(db, &asked));
     assert_eq!(acted.done, None);
-    assert_eq!(bench.work(NOW), None);
     let failure = bench.failures().remove(0);
     assert_eq!(
         (failure.failed, failure.messages, failure.reason),
         (2, 2, FailureReason::MovedElsewhere)
     );
+    // Nothing is deleted. Only a page had them there, which can be older than the move: the server is asked where they are.
+    let Some(Work::Ask(asked)) = bench.work(NOW) else {
+        panic!("they are not asked for");
+    };
+    assert_eq!(asked.len(), 2);
+    for one in asked {
+        let (account, there) = (bench.account, there(one.as_str(), "inbox"));
+        bench.db(|db| queue::learn(db, account, &one, &there, NOW, &mut Touched::default()));
+        assert_eq!(bench.message(one.as_str()).folder, inbox);
+    }
+    assert_eq!(bench.work(NOW), None);
+    // So moving them to Deleted Items was not done either, and that is told too.
+    let told = bench.failures();
+    assert_eq!((told.len(), told[0].failed), (1, 2));
+    assert_eq!(told[0].reason, FailureReason::NoAnswer);
     // The same when they are where they were, but in a folder that has left Deleted Items.
     let mut bench = Bench::with_work_in_trash();
     let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
@@ -1528,6 +1546,38 @@ fn a_folder_that_went_with_the_one_it_was_in_goes() {
         }
         assert_eq!(applied.removed, [work, other]);
         assert!(!applied.again && bench.find("o").is_none());
+    }
+}
+
+/// It is said to be gone while a round of the list is being read, by one of its pages or as the answer to the user's own change. That round began
+/// before, so its end says nothing about what was in the folder: only the next one does.
+#[test]
+fn a_folder_that_goes_in_the_middle_of_a_round_waits_for_the_next() {
+    for answered in [false, true] {
+        let mut bench = Bench::new();
+        let (work, other) = (bench.work, bench.other_in_work());
+        let mut changes = Vec::new();
+        if answered {
+            let renamed = Rearranged::Named("Another");
+            bench.db(|db| change_folder(db, work, renamed)).unwrap();
+        } else {
+            changes.push(FolderChange::Remove("work".parse().unwrap()));
+        }
+        let page = FolderPage {
+            changes,
+            cursor: DeltaCursor::Next("f2".parse().unwrap()),
+        };
+        folders::apply(&mut bench.connection, path(), bench.account, page, NOW).unwrap();
+        if answered {
+            bench.folder_sent_for(FolderResult::Gone);
+        }
+        let applied = bench.folder_page(Vec::new());
+        assert!(applied.removed.is_empty(), "answered: {answered}");
+        assert!(applied.again, "answered: {answered}");
+        let moved = placed("other", FolderRole::Regular, "top");
+        let applied = bench.folder_page(vec![FolderChange::Upsert(moved)]);
+        assert_eq!((&applied.removed[..], applied.again), (&[work][..], false));
+        assert_eq!(bench.message("o").folder, other, "answered: {answered}");
     }
 }
 
@@ -2437,6 +2487,32 @@ fn a_message_the_server_never_has_time_for_holds_up_no_other_one() {
     }
 }
 
+/// The list of categories, read on its own while the server has no time for a mail, is no answer to the change of that mail: the next piece is smaller
+/// all the same. Asked for because a category was changed, it is one.
+#[test]
+fn a_list_of_categories_answers_only_who_asked_for_it() {
+    let mut bench = Bench::new();
+    let account = bench.account.to_string();
+    let size = |bench: &mut Bench| bench.db(|db| pace::size(db, &account));
+    bench.act(&["b", "a1"], &MailAction::Read(false));
+    assert_eq!(size(&mut bench), pace::LARGEST);
+    assert!(matches!(bench.work(NOW), Some(Work::Messages(_))));
+    let smaller = size(&mut bench);
+    assert!(smaller < pace::LARGEST);
+    bench.db(|db| organise::heard_categories(db, &account, &[]));
+    assert_eq!(size(&mut bench), smaller);
+
+    let mut bench = Bench::new();
+    let account = bench.account.to_string();
+    bench.category("Travel", 3).unwrap();
+    assert!(matches!(bench.work(NOW), Some(Work::Category(_))));
+    assert!(matches!(bench.work(NOW), Some(Work::Category(_))));
+    bench.db(|db| organise::heard_categories(db, &account, &[]));
+    let is_open = "SELECT is_open FROM sending_pace";
+    let is_open = bench.db(|db| db.first(is_open, [], |row| row.get::<_, bool>(0)));
+    assert_eq!(is_open, Some(false));
+}
+
 /// While the server answers nothing at all, nothing waits longer for that: it all goes out as soon as it is back. One change it has no time for
 /// while it answers others waits by itself, so that it does not slow those down.
 #[test]
@@ -3202,6 +3278,24 @@ fn a_move_that_was_begun_is_asked_about_when_it_was_taken_back() {
     bench.answer(Some(inbox));
     assert_eq!((bench.begun("b"), bench.work(NOW)), (None, None));
     assert_eq!(bench.message("b").folder, inbox);
+}
+
+/// A report on something sent before comes late, and is certain about that. It says nothing of the move that was begun since, which is not
+/// sent a second time but asked about.
+#[test]
+fn a_certain_report_on_something_else_does_not_end_a_move_that_was_begun() {
+    let mut bench = Bench::new();
+    let (inbox, folder) = (bench.inbox, bench.work);
+    bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+    let Some(Work::Messages(late)) = bench.work(NOW) else {
+        panic!("no flag");
+    };
+    assert_eq!(late[0].sends.len(), 1);
+    bench.answer(Some(inbox));
+    bench.begin(folder);
+    bench.report(late, &Sent::Done);
+    assert_eq!(bench.begun("b").as_deref(), Some(BEGUN));
+    assert!(bench.is_asked());
 }
 
 /// The folder is numbered anew before the server was heard: the note goes with the message, word for word.

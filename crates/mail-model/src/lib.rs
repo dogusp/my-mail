@@ -106,7 +106,7 @@ pub use internet_id::{
     InternetId, MAX_INTERNET_ID_LEN, MAX_REFERENCES, MAX_REFERENCES_LEN, References,
 };
 pub use list::{ConversationKey, Grouping, ListFilter, ListScope, ListView, SortBy};
-pub use marks::{Marks, Place, Places, Whereabouts};
+pub use marks::{Marks, Place, Places, SNOOZED, Whereabouts};
 pub use meeting_service::{MeetingService, meeting_service};
 pub use message::{
     CONVERSATION_PARTICIPANTS, ClaimedAddress, Classification, ConversationSummary, FlagStatus,

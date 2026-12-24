@@ -31,7 +31,17 @@ fn flag(status: FlagStatus) -> Send {
 }
 
 fn categories(names: &[&str]) -> Send {
-    Send::Categories(names.iter().map(|name| category(name)).collect())
+    instead_of(&[], names)
+}
+
+/// The message had the categories `old` and is to have `names`.
+fn instead_of(old: &[&str], names: &[&str]) -> Send {
+    let all = |names: &[&str]| names.iter().map(|name| category(name)).collect();
+    Send::Categories {
+        add: all(names),
+        remove: all(old),
+        all: all(names),
+    }
 }
 
 fn labels(gmail: &FakeGmail, id: &MessageId) -> Vec<String> {
@@ -56,7 +66,7 @@ async fn what_was_done_to_a_message_goes_in_one_request() {
     let sends = vec![
         Send::Read(true),
         flag(FlagStatus::Flagged),
-        categories(&["trip"]),
+        instead_of(&["old"], &["trip"]),
         to(ALL_MAIL),
     ];
     let sent = act(&mailbox, vec![work(&id, sends)]).await;
@@ -182,13 +192,19 @@ async fn a_category_nobody_has_yet_is_made_and_one_that_went_is_looked_up() {
     let again = gmail.add_label("Trip");
     let sent = act(
         &mailbox,
-        vec![work(&ids[0], vec![categories(&["Trip"]), Send::Read(true)])],
+        vec![work(
+            &ids[0],
+            vec![instead_of(&["New"], &["Trip"]), Send::Read(true)],
+        )],
     )
     .await;
     assert_eq!(sent, [[Sent::Unknown, Sent::Unknown]]);
     let sent = act(
         &mailbox,
-        vec![work(&ids[0], vec![categories(&["Trip"]), Send::Read(true)])],
+        vec![work(
+            &ids[0],
+            vec![instead_of(&["New"], &["Trip"]), Send::Read(true)],
+        )],
     )
     .await;
     assert_eq!(sent, [[Sent::Done, Sent::Done]]);

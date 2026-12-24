@@ -893,7 +893,7 @@ server did it or not.
   transaction with the version it sets. A file that is not SQLite or is damaged, another
   program's database, or one from a newer my-mail is refused with a typed error carrying its
   path and is never changed; the interface offers to move a damaged or foreign file aside, and
-  the store never deletes anything by itself. Read-only and full disks are typed errors too.
+  the store never deletes anything by itself. Read-only and full disks are typed errors too. A full quota is one: SQLite names only a full disk so, so after a write that failed the store tries whether anything more can be written there (`error.rs`).
   Accounts are keyed by a random id of ours (a GUID that keys everything the database keeps about
   the account) and are unique by directory and user (`tid`, `oid`), which is how "already added"
   is recognised. The keyring entry is filed under that identity (`<oid>.<tid>`), not under our
@@ -981,6 +981,9 @@ server did it or not.
   later (`ids.rs`).
   Migration 12 added what a deletion for good rests on (`bin`, `was_bin`, `seen_in`, `seen_bin`) and
   `folders.made_here`; deletions waiting from before it are called off, because nobody had noted it.
+- **A page of the folder a message was moved out of** (`overlay::stays`). When it still names the message there, the page can be older than the move, or the server said that it
+  moved it and did not. The server is asked at once, and until it answers the message is shown where the user put it; when it was not moved, it goes back then and the user is told. A
+  yes to deleting it for good, given before that page, no longer counts for it.
 - **A folder that is gone while others are in it** (`folders.leaving`). The server says that a folder is gone, in the list or as the answer to a change. Another device may have taken
   folders out of it before, which only a round of the list that begins afterwards is sure to say. So it stays with what is in it until that round has ended, which the engine
   asks for at once; what is still in it then goes with it. A folder with none in it goes at once.
@@ -988,6 +991,19 @@ server did it or not.
   kept with the message (`message_shadows.begun`, `Store::begin_moves` and `begun_moves`), on the disk before the first step, and goes with the first certain word on that
   move. While it is there the message is asked about, also when the user has taken the move back. A message that was sent on from a folder where it
   was awaited (`message_arrivals.overtaken`) is no failure of the move that brought it there.
+- **Labels** (migration 26, `actions/labels.rs`, `actions/relabel.rs`). At Gmail a message is in several places at once, and its categories are labels.
+  `messages.places` and `message_shadows.places` keep the set (inbox, sent, drafts, junk, bin, snoozed); elsewhere they are NULL. The one folder that
+  shows a message follows from it: bin, junk, drafts, inbox, snoozed, sent, and the archive for what is in none. What the user wants stays a folder,
+  and `Places::of_move` says what a move into it puts on and takes off. That a message was sent, or is a draft, is no matter of where it lies: sent mail that is
+  archived is shown in Sent, and what was received cannot be moved there. A page can say of a message only what was put on and taken off
+  (`MailboxChange::Marked`), or what it has at least (`Listed`); where that is not enough, the server is asked. A label is one thing: when the list says it has another
+  name, or is gone, that is so on every message and in what waits (at Outlook a category on a message is only a name). Of categories, what was
+  put on and taken off is sent; only a server that takes the whole list is asked for the message first. The places from before the migration are not known,
+  so such a mailbox is read once more, and what is here stays meanwhile.
+- **Chosen folders** (`actions/chosen_folders.rs`, for saving mail to files). Whoever chooses the inbox means all that is in it, also what the lists show
+  elsewhere, but nothing that is in the bin or in junk mail. Each message is there once, and the counts follow the same rule (`Store::count_in_folders`).
+- **The top of a mailbox** is what the Inbox lies in: a folder at Microsoft, nothing at the others (`NewParent::Top`).
+- **What the text says of a meeting** (`Store::mark_meeting`) stays with the message: Gmail's list does not know it, so a page that says nothing of it takes nothing away.
 - **Counts.** A folder's counts are counted here (from `messages`) once its messages are synced
   (a round has ended and no full pass is open); before, the server's counts from the folder list
   are shown (`FolderCounts::from_server`), but never less than what is kept here, so that the header

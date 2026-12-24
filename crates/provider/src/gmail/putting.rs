@@ -45,7 +45,7 @@ impl Aim {
     /// `None` for what is no folder of Gmail's.
     fn of(folder: &PutFolder) -> Option<Self> {
         match target(&folder.server_id) {
-            Some(Target::In(place)) => Some(Self::Label(label_of(place).id())),
+            Some(Target::In(place)) => label_of(place).map(|label| Self::Label(label.id())),
             Some(Target::AllMail) => Some(Self::AllMail),
             None => LabelId::new(folder.server_id.as_str()).map(Self::Label),
         }
@@ -63,7 +63,8 @@ impl Aim {
             }
             Self::AllMail => !Place::ALL
                 .into_iter()
-                .any(|place| message.has(label_of(place))),
+                .filter_map(label_of)
+                .any(|label| message.has(label)),
         }
     }
 

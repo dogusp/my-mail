@@ -87,17 +87,22 @@ impl Deletion {
     }
 
     /// The messages that are still here, but not where the user saw them when they were asked: moved
-    /// since, or with a folder that left its bin.
+    /// since, also when only a page of another folder says so yet, or with a folder that left its bin.
     pub(crate) fn moved(&self, db: Db<'_>) -> Result<Vec<i64>, StoreError> {
         let left = self.left(db)?;
         let mut moved = Vec::new();
         for (id, shown_in) in &self.messages {
-            let now_in: Option<i64> = db.first(
-                "SELECT folder_id FROM messages WHERE id = ?1",
+            let now: Option<(i64, bool)> = db.first(
+                &format!(
+                    "SELECT folder_id, {} FROM messages AS m WHERE id = ?1",
+                    overlay::IS_DOUBTED
+                ),
                 [id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if now_in.is_some_and(|now_in| now_in != *shown_in || left.contains(shown_in)) {
+            if now.is_some_and(|(now_in, is_doubted)| {
+                now_in != *shown_in || is_doubted || left.contains(shown_in)
+            }) {
                 moved.push(*id);
             }
         }
@@ -248,8 +253,11 @@ pub(crate) fn delete(
     }
     // What was moved away since the question is not what the user said yes to.
     db.run(
-        "DELETE FROM deleting WHERE NOT EXISTS (SELECT 1 FROM messages AS m \
-         WHERE m.id = deleting.id AND m.folder_id = deleting.shown_in)",
+        &format!(
+            "DELETE FROM deleting WHERE NOT EXISTS (SELECT 1 FROM messages AS m \
+             WHERE m.id = deleting.id AND m.folder_id = deleting.shown_in AND NOT ({}))",
+            overlay::IS_DOUBTED
+        ),
         [],
     )?;
     let accounts = db.all(

@@ -26,15 +26,20 @@ use crate::sync;
 
 pub(crate) mod begun;
 mod bulk;
+pub(crate) mod chosen_folders;
 pub(crate) mod deletions;
 mod folder_order;
 mod kind;
+pub(crate) mod labels;
+#[cfg(test)]
+mod labels_tests;
 #[cfg(test)]
 mod model;
 pub(crate) mod organise;
 pub(crate) mod overlay;
 pub(crate) mod pace;
 pub(crate) mod queue;
+mod relabel;
 pub(crate) mod snooze;
 pub(crate) mod steps;
 #[cfg(test)]
@@ -44,7 +49,7 @@ pub(crate) mod value;
 pub use deletions::{Deletion, DeletionWork, SeenIn};
 pub use organise::{
     CategoryResult, CategoryTask, CategoryWork, FolderProblem, FolderResult, FolderTask,
-    FolderWork, ListedCategory, RemoteCategory, SenderResult, SenderWork,
+    FolderWork, ListedCategory, NewParent, RemoteCategory, SenderResult, SenderWork,
 };
 pub use queue::{Answer, DeletionResult, MessageWork, MessagesReport, Send, Sent, Stopped, Work};
 pub use steps::{HISTORY, HistoryStep, StepFailure};
@@ -840,7 +845,12 @@ fn move_into(
         let Some(identity) = overlay::identity(db, id)? else {
             continue;
         };
+        let can_be_there =
+            || overlay::shown(db, id).map(|now| now.is_none_or(|now| now.can_be_in(folder)));
         match &known {
+            Some(known) if known.account == identity.account && !can_be_there()? => {
+                doing.refuse(id, &Value::place(folder), FailureReason::NotAllowed)?;
+            }
             Some(known) if known.account == identity.account => here.push(id),
             Some(_) => doing.refuse(id, &Value::place(folder), FailureReason::OtherAccount)?,
             None => doing.refuse(id, &Value::place(folder), FailureReason::FolderGone)?,

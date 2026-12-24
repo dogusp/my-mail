@@ -458,7 +458,7 @@ impl ImapMailbox {
                         let no = Sent::Refused(FailureReason::Refused, None);
                         progress.results.insert(of, no);
                     }
-                    Send::Categories(names) => categories.push((*uid, index, names)),
+                    Send::Categories { all, .. } => categories.push((*uid, index, all)),
                     Send::Move { server_id, .. } => {
                         match moves.iter_mut().find(|(target, _)| *target == server_id) {
                             Some((_, all)) => all.push(of),

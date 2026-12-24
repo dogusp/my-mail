@@ -341,8 +341,9 @@ podman run --rm --privileged --shm-size=1g -v "$PWD":/src:ro,z registry.fedorapr
 
 **Windows and macOS (a trial).** `.github/workflows/ports.yml` tries to build my-mail there: the crates with their tests, the
 app with Qt's own build (`.github/ports/qt.txt`), and the helper with its sandbox, our OpenSSL and Sequoia. It is
-started by hand (`gh workflow run ports.yml`) and by changes to itself. Its steps go on after a fault, so a green run says
-nothing: the result is in each job's summary, with the faults grouped by cause, and the logs are kept for 3 days.
+started by hand (`gh workflow run ports.yml`, or for some parts alone `-f systems=windows-2025 -f parts=packages`) and by
+changes to itself. Its steps go on after a fault, and the job is red at the end: what failed is in its summary, grouped by
+cause, and the logs are kept for 3 days. Tests known to fail there are named in `.github/ports/ports.py` (`KNOWN`).
 
 Building is not running, so it also starts the app on those machines' real desktops (`app/tests/tour.rs`): signing in through the
 system's browser at the tests' stand-in for Microsoft, opening a formatted message, closing. What the app shows is read

@@ -150,7 +150,11 @@ async fn what_the_user_does_is_done() {
         server_id: ids[1].clone(),
         sends: vec![
             Send::Read(true),
-            Send::Categories(vec![category.clone()]),
+            Send::Categories {
+                add: vec![category.clone()],
+                remove: Vec::new(),
+                all: vec![category.clone()],
+            },
             Send::Move {
                 folder: FolderId::from_raw(1).unwrap(),
                 server_id: target.clone(),

@@ -18,11 +18,24 @@ pub enum Place {
     Spam,
     /// Deleted messages, until they are gone for good.
     Bin,
+    /// Messages that come back later. No mailbox has it by itself: it is a label of my-mail's, called [`SNOOZED`], which is put on when
+    /// the Inbox is taken off.
+    Snoozed,
 }
+
+/// What the folder, or the label, for snoozed messages is called in the mailbox.
+pub const SNOOZED: &str = "Snoozed";
 
 impl Place {
     /// Every one, in the order that decides which of them the lists show a message in.
-    pub const ALL: [Self; 5] = [Self::Bin, Self::Spam, Self::Drafts, Self::Inbox, Self::Sent];
+    pub const ALL: [Self; 6] = [
+        Self::Bin,
+        Self::Spam,
+        Self::Drafts,
+        Self::Inbox,
+        Self::Snoozed,
+        Self::Sent,
+    ];
 
     const fn bit(self) -> u8 {
         match self {
@@ -31,6 +44,7 @@ impl Place {
             Self::Drafts => 4,
             Self::Spam => 8,
             Self::Bin => 16,
+            Self::Snoozed => 32,
         }
     }
 
@@ -41,6 +55,7 @@ impl Place {
             Self::Drafts => FolderRole::Drafts,
             Self::Spam => FolderRole::JunkEmail,
             Self::Bin => FolderRole::DeletedItems,
+            Self::Snoozed => FolderRole::Regular,
         }
     }
 }
@@ -81,13 +96,42 @@ impl Places {
         Self(self.0 & !others.0)
     }
 
-    /// The one folder the lists show the message in: no message is in two of them.
+    /// The one place the lists show the message in, `None` for the archive: no message is in two lists.
+    #[must_use]
+    pub fn shown_in(self) -> Option<Place> {
+        Place::ALL.into_iter().find(|place| self.contains(*place))
+    }
+
+    /// The role of the folder the lists show the message in. That of snoozed messages has none of its own.
     #[must_use]
     pub fn folder(self) -> FolderRole {
-        Place::ALL
+        self.shown_in().map_or(FolderRole::Archive, Place::role)
+    }
+
+    /// What moving a message into `place` (`None`: the archive) puts on it and takes off it.
+    ///
+    /// That a message was sent, or is a draft, is no matter of where it lies: no move changes that, so an archived mail that was sent is
+    /// in Sent. In the bin it keeps the places it had, for when it is taken out again.
+    #[must_use]
+    pub fn of_move(place: Option<Place>) -> (Self, Self) {
+        let movable: Self = [Place::Inbox, Place::Spam, Place::Bin, Place::Snoozed]
             .into_iter()
-            .find(|place| self.contains(*place))
-            .map_or(FolderRole::Archive, Place::role)
+            .collect();
+        match place {
+            Some(Place::Bin) => (Self(Place::Bin.bit()), Self::default()),
+            Some(place @ (Place::Inbox | Place::Spam | Place::Snoozed)) => {
+                let on = Self(place.bit());
+                (on, movable.without(on))
+            }
+            Some(Place::Sent | Place::Drafts) | None => (Self::default(), movable),
+        }
+    }
+
+    /// These after the message was moved into `place`.
+    #[must_use]
+    pub fn moved_into(self, place: Option<Place>) -> Self {
+        let (on, off) = Self::of_move(place);
+        self.without(off).with(on)
     }
 }
 
@@ -107,12 +151,25 @@ pub enum Whereabouts {
 }
 
 impl Whereabouts {
+    /// Its places, in a mailbox that has labels.
+    #[must_use]
+    pub fn places(&self) -> Option<Places> {
+        match self {
+            Self::Folder(_) => None,
+            Self::Places(places) => Some(*places),
+        }
+    }
+
     /// Whether the lists show the message in `folder`, one of its account's.
     #[must_use]
     pub fn is_in(&self, folder: &Folder) -> bool {
         match self {
             Self::Folder(id) => folder.server_id == *id,
-            Self::Places(places) => folder.role == places.folder(),
+            Self::Places(places) => {
+                folder.role == places.folder()
+                    && (places.shown_in() != Some(Place::Snoozed)
+                        || folder.name.as_str().eq_ignore_ascii_case(SNOOZED))
+            }
         }
     }
 }
@@ -205,14 +262,51 @@ mod tests {
             (&[Place::Sent, Place::Inbox], FolderRole::Inbox),
             (&[Place::Inbox, Place::Drafts], FolderRole::Drafts),
             (&[Place::Drafts, Place::Spam], FolderRole::JunkEmail),
+            (&[Place::Sent, Place::Snoozed], FolderRole::Regular),
+            (&[Place::Snoozed, Place::Inbox], FolderRole::Inbox),
             (&Place::ALL, FolderRole::DeletedItems),
         ] {
             assert_eq!(places(all).folder(), folder, "{all:?}");
         }
-        // Mail to oneself, archived, belongs in Sent afterwards.
-        let own = places(&[Place::Sent, Place::Inbox]);
-        let archived = own.without(places(&[Place::Inbox]));
-        assert_eq!(archived.folder(), FolderRole::SentItems);
+        assert_eq!(
+            places(&[Place::Sent, Place::Snoozed]).shown_in(),
+            Some(Place::Snoozed)
+        );
+    }
+
+    #[test]
+    fn a_move_changes_where_a_message_lies_and_not_what_it_is() {
+        use Place::{Bin, Drafts, Inbox, Sent, Snoozed, Spam};
+        for (before, into, after) in [
+            // Mail to oneself, archived, belongs in Sent afterwards.
+            (&[Sent, Inbox][..], None, &[Sent][..]),
+            (&[Inbox], None, &[]),
+            (&[Snoozed], None, &[]),
+            (&[Spam], Some(Inbox), &[Inbox]),
+            (&[Bin, Inbox], Some(Inbox), &[Inbox]),
+            (&[Snoozed, Sent], Some(Inbox), &[Inbox, Sent]),
+            (&[Inbox, Sent], Some(Snoozed), &[Snoozed, Sent]),
+            (&[Inbox], Some(Spam), &[Spam]),
+            // What it was is known when it is taken out of the bin.
+            (&[Inbox, Sent], Some(Bin), &[Bin, Inbox, Sent]),
+            (&[Bin, Inbox, Sent], Some(Sent), &[Sent]),
+            (&[Bin, Drafts], Some(Drafts), &[Drafts]),
+        ] {
+            assert_eq!(
+                places(before).moved_into(into),
+                places(after),
+                "{before:?} into {into:?}"
+            );
+        }
+        for bits in 0..64 {
+            let any = Places::from_bits(bits).unwrap();
+            for into in Place::ALL.map(Some).into_iter().chain([None]) {
+                let moved = any.moved_into(into);
+                assert_eq!(moved.moved_into(into), moved, "twice is once");
+                assert_eq!(moved.contains(Sent), any.contains(Sent));
+                assert_eq!(moved.contains(Drafts), any.contains(Drafts));
+            }
+        }
     }
 
     #[test]
@@ -233,14 +327,24 @@ mod tests {
         let own = [Place::Sent, Place::Inbox];
         assert!(Whereabouts::Places(places(&own)).is_in(&folder));
         assert!(!Whereabouts::Places(places(&own[..1])).is_in(&folder));
+        // The snoozed messages' folder is known by its name alone.
+        let snoozed = Whereabouts::Places(places(&[Place::Snoozed]));
+        let called = |name| Folder {
+            role: FolderRole::Regular,
+            name: crate::FolderName::new(name),
+            ..folder.clone()
+        };
+        assert!(snoozed.is_in(&called("Snoozed")));
+        assert!(!snoozed.is_in(&called("Work")));
+        assert!(!snoozed.is_in(&folder));
     }
 
     #[test]
     fn stored_places_come_back() {
-        for bits in 0..32 {
+        for bits in 0..64 {
             assert_eq!(Places::from_bits(bits).map(Places::bits), Some(bits));
         }
-        assert_eq!(Places::from_bits(32), None);
+        assert_eq!(Places::from_bits(64), None);
         assert_eq!(Places::from_bits(255), None);
     }
 

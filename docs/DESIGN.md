@@ -2515,6 +2515,8 @@ with Google** opens the browser card.
 - **Found at the domain itself**: what a domain says could be forged, so the name is shown before a password is typed. "Is this your mail server?",
   "example.org says that its mail is at **example.net**. Go on only if you know that name: your password goes there.", a box with Incoming and
   Outgoing, the domain in 600 and "Encrypted" with a lock (`positive`), then the password.
+  When the two lie at different domains, both are named (approved by the owner without a drawing, 2026-12-24): "example.org says that its mail is at
+  **example.net** and **example.com**. Go on only if you know both names: your password goes to both."
 - **Nothing found** (info): "No settings found for example.org", "example.org doesn't publish them. Two ways go on:" "Ask Thunderbird's public list"
   ("Its server learns the name example.org and your internet address. Your mail address isn't sent.") with **Ask**; "Enter the servers yourself"
   ("They stand in your provider's help, under IMAP and SMTP.") with **Enter…**; Try again.
@@ -3447,6 +3449,8 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on Windows ye
   your settings and the saved sign-ins, also drafts and mail that have not reached the server yet. What is on the server stays there." / "With "No" it is
   all there again when you install my-mail again." When something stays behind: "The saved sign-ins could not be removed. You find them in Windows'
   Credential Manager.", "Some of your mail could not be removed. It is in …" with the folder. Nothing of the user's is removed without that "Yes".
+- **Setup in a wrong folder** (approved by the owner without a drawing, 2026-12-24): "my-mail keeps your mail in …, so it can't be installed there."
+  and "There are other files in …. my-mail doesn't mix with them: move them away, then start this again.", each with the folder.
 
 ### 3.46 macOS (drawn and approved on 2026-12-23, board Mac1Window)
 

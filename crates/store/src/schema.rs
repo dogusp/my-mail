@@ -678,10 +678,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE message_arrivals ADD COLUMN overtaken INTEGER NOT NULL DEFAULT 0 CHECK (overtaken IN (0, 1));
     ALTER TABLE folders ADD COLUMN leaving INTEGER NOT NULL DEFAULT 0 CHECK (leaving BETWEEN 0 AND 2);
     ALTER TABLE folder_numberings ADD COLUMN counts_up INTEGER NOT NULL DEFAULT 1 CHECK (counts_up IN (0, 1));",
+    // 26: the places of a message in a mailbox that has labels (`actions/labels.rs`). Nobody noted them so far, so such a mailbox is read
+    // anew, and what is here stays meanwhile.
+    "ALTER TABLE messages ADD COLUMN places INTEGER CHECK (places BETWEEN 0 AND 63);
+    ALTER TABLE message_shadows ADD COLUMN places INTEGER CHECK (places BETWEEN 0 AND 63);
+    UPDATE sync_passes SET last = last + 1 WHERE EXISTS (SELECT 1 FROM mailbox_sync);
+    UPDATE mailbox_sync SET cursor_kind = NULL, cursor = NULL, pass_open = 1,
+        pass = (SELECT last FROM sync_passes);",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 25;
+pub const SCHEMA_VERSION: u32 = 26;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -1047,7 +1054,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 25] = [
+    pub(crate) const ROWS: [&str; 26] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1162,6 +1169,8 @@ pub(crate) mod tests {
              UPDATE message_arrivals SET overtaken = 1;
              UPDATE folders SET leaving = 1;
              UPDATE folder_numberings SET counts_up = 0;",
+            "UPDATE messages SET places = 3;
+             UPDATE message_shadows SET places = 1;",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.

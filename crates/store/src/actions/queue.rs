@@ -11,8 +11,8 @@
 //! behind all of that (`pace.rs`): a change the server never has time for holds up only what needs it.
 //! Changes of one message go out in one list, its move last.
 //!
-//! **Categories** are sent as a whole list, so a list learnt long ago could undo what was done
-//! elsewhere: the message is asked for just before.
+//! **Categories** are sent to some servers as a whole list, so a list learnt long ago could undo what was done
+//! elsewhere: the message is asked for just before. Where they are labels, only what is put on and taken off is sent.
 
 use my_mail_model::{
     AccountId, CategoryName, Classification, FailureReason, FlagDates, FlagStatus, FolderId,
@@ -22,11 +22,12 @@ use rusqlite::params;
 
 use super::organise::{CategoryWork, FolderWork, SenderWork};
 use super::pace::{self, Turn};
-use super::value::{Field, Value};
+use super::value::{Delta, Field, Value};
 use super::{DeletionWork, Touched, begun, deletions, organise, overlay, steps};
 use crate::StoreError;
 use crate::db::Db;
 use crate::ids::{Known, Renamed};
+use crate::messages::At;
 use crate::{folders, ids, mailbox_sync, messages, sync};
 
 /// How many messages are asked for at a time.
@@ -101,8 +102,15 @@ pub enum Send {
     },
     /// Focused or Other.
     Focus(Classification),
-    /// All its categories.
-    Categories(Vec<CategoryName>),
+    /// Categories it is to have, and those it is not to have.
+    Categories {
+        /// Those it does not have yet.
+        add: Vec<CategoryName>,
+        /// Those it has, as they are written there.
+        remove: Vec<CategoryName>,
+        /// All of them after that, for a server that takes nothing but the whole list.
+        all: Vec<CategoryName>,
+    },
     /// Its folder.
     Move {
         /// Our id of it.
@@ -203,7 +211,7 @@ fn work_of(
          SELECT m.server_id FROM message_changes AS c INDEXED BY message_changes_of_categories \
            CROSS JOIN message_shadows AS s ON s.message_id = c.message_id \
            CROSS JOIN messages AS m ON m.id = c.message_id \
-           WHERE c.field = 3 AND s.unsure = 0 AND {is_turn} AND coalesce(s.asked_at, 0) < ?2 - ?3 \
+           WHERE c.field = 3 AND s.unsure = 0 AND s.places IS NULL AND {is_turn} AND coalesce(s.asked_at, 0) < ?2 - ?3 \
            AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2)) LIMIT ?4"),
         params![account, now.unix_millis(), FRESH_MILLIS, QUESTIONS.min(size)],
         |row| row.get::<_, String>(0),
@@ -352,13 +360,20 @@ fn send(
         Value::Focus(focus) => Some(Send::Focus(
             Value::classification(*focus).ok_or_else(invalid)?,
         )),
-        Value::Categories(delta) => Some(Send::Categories(
-            delta
-                .applied_to(&server.categories)
-                .iter()
-                .filter_map(|name| CategoryName::new(name))
-                .collect(),
-        )),
+        Value::Categories(delta) => {
+            let named = |names: &[String]| {
+                names
+                    .iter()
+                    .filter_map(|name| CategoryName::new(name))
+                    .collect()
+            };
+            let left = delta.against(&server.categories);
+            Some(Send::Categories {
+                add: named(&left.add),
+                remove: named(&left.remove),
+                all: named(&delta.applied_to(&server.categories)),
+            })
+        }
         Value::Place {
             folder: Some(folder),
         } => {
@@ -383,7 +398,7 @@ fn value_of(send: &Send) -> Option<Value> {
         Send::Read(read) => Value::Read(*read),
         Send::Flag { status, dates, .. } => Value::Flag(super::value::Flag::new(*status, *dates)),
         Send::Focus(to) => Value::focus(*to),
-        Send::Categories(_) => return None,
+        Send::Categories { .. } => return None,
         Send::Move { folder, .. } => Value::place(folder.raw()),
     })
 }
@@ -465,7 +480,7 @@ pub(crate) fn sent(
                 Send::Read(_) => Field::Read,
                 Send::Flag { .. } => Field::Flag,
                 Send::Focus(_) => Field::Focus,
-                Send::Categories(_) => Field::Categories,
+                Send::Categories { .. } => Field::Categories,
                 Send::Move { .. } => Field::Place,
             };
             refuse_if_same(db, id, field, send, reason, details, now)?;
@@ -487,8 +502,23 @@ fn done(
     send: &Send,
     is_named: bool,
 ) -> Result<(), StoreError> {
-    if let Send::Categories(names) = send {
-        state.categories = names.iter().map(|name| name.as_str().to_owned()).collect();
+    if let Send::Categories { add, remove, all } = send {
+        let texts = |names: &[CategoryName]| {
+            names
+                .iter()
+                .map(|name| name.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        state.categories = if state.labels.is_some() {
+            // What another device put on it since it was sent is still there.
+            Delta {
+                add: texts(add),
+                remove: texts(remove),
+            }
+            .applied_to(&state.categories)
+        } else {
+            texts(all)
+        };
     }
     let Some(value) = value_of(send) else {
         return Ok(());
@@ -689,8 +719,11 @@ pub(crate) fn learn(
                     Some(id) => (server_folder(db, id)?, overlay::arriving(db, id)?),
                     None => (None, None),
                 };
-                let written =
-                    messages::upsert(db.connection, db.path, &key, &folder, message, mark)?;
+                let at = At {
+                    folder: &folder,
+                    places: place.places(),
+                };
+                let written = messages::upsert(db.connection, db.path, &key, at, message, mark)?;
                 if let messages::Written::Added(id) = written {
                     touched.message(db, id.raw())?;
                 }

@@ -8,8 +8,9 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-archive=$(realpath "${1:?usage: $0 <archive> <folder>}")
-target=$(realpath -m "${2:?usage: $0 <archive> <folder>}")
+# As Git's bash writes them, /d/a/…: tar takes the D of `D:/a/…` for the name of another machine.
+archive=$(realpath "$(cygpath -u "${1:?usage: $0 <archive> <folder>}")")
+target=$(realpath -m "$(cygpath -u "${2:?usage: $0 <archive> <folder>}")")
 [[ ! -e $target ]] || { echo "error: $target exists already" >&2; exit 1; }
 read -r sum address < <(grep -v '^#' "$here/source.txt" | tr -d '\r')
 echo "$sum *$archive" | sha256sum --check --quiet
@@ -42,6 +43,11 @@ cp "$source/"{libcrypto,libssl}.lib "$target/lib/"
 version=$(basename "$address" .tar.gz)
 grep -qaF "OpenSSL ${version#openssl-} " "$target/lib/libcrypto.lib" || {
   echo "error: this is not OpenSSL ${version#openssl-}" >&2
+  exit 1
+}
+# The old ciphers are built in (`no-module`); a program that looks for a legacy.dll finds none, or somebody else's.
+grep -qaF "OpenSSL Legacy Provider" "$target/lib/libcrypto.lib" || {
+  echo "error: the ciphers of old key files are not in it" >&2
   exit 1
 }
 echo "OpenSSL ${version#openssl-} is in $target"

@@ -1,11 +1,11 @@
 //! The store's errors, and how the errors of the file system and of SQLite map onto them.
 
 use std::error::Error as StdError;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use my_mail_model::{AccountId, FolderId, SortBy};
-use rusqlite::ErrorCode;
+use rusqlite::{ErrorCode, ffi};
 
 /// The underlying error of a file-system or database failure.
 pub type Cause = Box<dyn StdError + Send + Sync + 'static>;
@@ -327,7 +327,7 @@ impl StoreError {
                 path,
                 source: Box::new(error),
             },
-            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::DiskFull {
+            _ if is_full(&error) => Self::DiskFull {
                 path,
                 source: Box::new(error),
             },
@@ -340,8 +340,26 @@ impl StoreError {
 
     /// Maps an SQLite error about the database at `path`.
     pub(crate) fn from_sqlite(path: &Path, error: rusqlite::Error) -> Self {
+        Self::of_sqlite(path, error, has_no_room)
+    }
+
+    /// As [`Self::from_sqlite`]; `has_no_room` says whether nothing more can be written beside a file.
+    fn of_sqlite(
+        path: &Path,
+        error: rusqlite::Error,
+        has_no_room: impl FnOnce(&Path) -> bool,
+    ) -> Self {
+        let failed_to_write = error
+            .sqlite_error()
+            .is_some_and(|error| WRITES.contains(&error.extended_code.get()));
         let path = path.to_path_buf();
         match error.sqlite_error_code() {
+            Some(ErrorCode::SystemIoFailure) if failed_to_write && has_no_room(&path) => {
+                Self::DiskFull {
+                    path,
+                    source: Box::new(error),
+                }
+            }
             Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => Self::Corrupt {
                 path,
                 source: Box::new(error),
@@ -366,9 +384,39 @@ impl StoreError {
     }
 }
 
+/// The errors of SQLite for a write the system refused, without the system's reason.
+const WRITES: [i32; 3] = [
+    ffi::SQLITE_IOERR_WRITE,
+    ffi::SQLITE_IOERR_FSYNC,
+    ffi::SQLITE_IOERR_SHMSIZE,
+];
+
+/// How much is tried.
+const ROOM: usize = 64 * 1024;
+
+/// Whether nothing more can be written beside `file`. SQLite calls a disk full only where the system says so in one way: a user whose part of
+/// it is used up gets an error like that of a broken disk. So a file is written, which has no name or goes when it is closed.
+fn has_no_room(file: &Path) -> bool {
+    let Some(directory) = file.parent() else {
+        return false;
+    };
+    let written = tempfile::tempfile_in(directory).and_then(|mut file| {
+        file.write_all(&vec![1; ROOM])?;
+        // Some disks count only then.
+        file.sync_all()
+    });
+    written.is_err_and(|error| is_full(&error))
+}
+
+fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use rusqlite::ffi;
 
     use super::*;
 
@@ -434,6 +482,30 @@ mod tests {
         }
         let other = StoreError::from_sqlite(path(), rusqlite::Error::QueryReturnedNoRows);
         assert!(matches!(other, StoreError::Sqlite { .. }));
+    }
+
+    #[test]
+    fn a_write_that_fails_for_want_of_room_is_a_full_disk() {
+        for code in WRITES {
+            let map = |has_no_room| StoreError::of_sqlite(path(), sqlite(code), |_| has_no_room);
+            assert!(matches!(map(true), StoreError::DiskFull { .. }), "{code}");
+            assert!(matches!(map(false), StoreError::Sqlite { .. }), "{code}");
+        }
+        // Nobody looks after one that has nothing to do with writing.
+        for code in [ffi::SQLITE_IOERR, ffi::SQLITE_IOERR_READ, ffi::SQLITE_BUSY] {
+            StoreError::of_sqlite(path(), sqlite(code), |_| panic!("{code}"));
+        }
+    }
+
+    #[test]
+    fn looking_for_room_leaves_nothing_behind() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(!has_no_room(&directory.path().join("mail.db")));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        assert!(!has_no_room(&directory.path().join("missing/mail.db")));
+        assert!(is_full(&io::ErrorKind::QuotaExceeded.into()));
+        assert!(is_full(&io::ErrorKind::StorageFull.into()));
+        assert!(!is_full(&io::ErrorKind::PermissionDenied.into()));
     }
 
     #[test]

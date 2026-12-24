@@ -25,13 +25,14 @@ use std::path::Path;
 use my_mail_model::{
     AccountId, CategoryName, ClaimedAddress, Classification, DeltaCursor, DisplayName, FlagStatus,
     FolderId, FolderRole, Importance, InternetId, MAX_RECIPIENTS, Mailbox, MeetingMessage,
-    MessageId, MessagePatch, MessageSummary, Preview, RemoteMessage, SUMMARY_RECIPIENTS, ServerId,
-    Subject, Timestamp,
+    MessageId, MessagePatch, MessageSummary, Places, Preview, RemoteMessage, SUMMARY_RECIPIENTS,
+    ServerId, Subject, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
 
 use crate::StoreError;
+use crate::actions::labels::Labels;
 use crate::actions::value::{Flag, State, Value};
 use crate::actions::{self, overlay, pace};
 use crate::actions::{deletions, snooze};
@@ -178,7 +179,7 @@ pub(crate) fn classification_from_column(value: i64) -> Option<Classification> {
     })
 }
 
-fn meeting_to_column(meeting: MeetingMessage) -> i64 {
+pub(crate) fn meeting_to_column(meeting: MeetingMessage) -> i64 {
     match meeting {
         MeetingMessage::Request => 0,
         MeetingMessage::Response => 1,
@@ -426,18 +427,69 @@ fn stored_remote(
         return Ok(None);
     };
     Ok(as_the_server_has_it(db, id)?
-        .filter(|(_, there)| *there == Some(folder))
-        .map(|(message, _)| message))
+        .filter(|there| there.folder == Some(folder))
+        .map(|there| there.message))
 }
 
-/// Message `id` as the server last described it, with every stored recipient, and the folder it has it in, when that is
-/// known.
-pub(crate) fn as_the_server_has_it(
-    db: Db<'_>,
-    id: i64,
-) -> Result<Option<(RemoteMessage, Option<FolderId>)>, StoreError> {
-    let (connection, path) = (db.connection, db.path);
-    let sqlite = |error| StoreError::from_sqlite(path, error);
+/// A message as the server last described it.
+pub(crate) struct AtServer {
+    /// With every stored recipient.
+    pub(crate) message: RemoteMessage,
+    /// The folder it has it in, when that is known.
+    pub(crate) folder: Option<FolderId>,
+    /// Its places, in a mailbox that has labels.
+    pub(crate) places: Option<Places>,
+}
+
+/// Where the server has a message.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct At<'a> {
+    /// The folder that shows it.
+    pub(crate) folder: &'a my_mail_model::Folder,
+    /// Its places, in a mailbox that has labels.
+    pub(crate) places: Option<Places>,
+}
+
+impl<'a> From<&'a my_mail_model::Folder> for At<'a> {
+    fn from(folder: &'a my_mail_model::Folder) -> Self {
+        Self {
+            folder,
+            places: None,
+        }
+    }
+}
+
+/// To and Cc of message `id`.
+fn to_and_cc(db: Db<'_>, id: i64) -> Result<(Vec<Mailbox>, Vec<Mailbox>), StoreError> {
+    let rows = db.all(
+        "SELECT kind, name, address FROM recipients WHERE message_id = ?1 ORDER BY kind, position",
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let (mut to, mut cc) = (Vec::new(), Vec::new());
+    for (kind, name, address) in rows {
+        let mailbox = Mailbox {
+            name: DisplayName::new(&name),
+            address: ClaimedAddress::new(&address),
+        };
+        match kind {
+            0 => to.push(mailbox),
+            1 => cc.push(mailbox),
+            _ => return Err(db.invalid("recipients", "kind")),
+        }
+    }
+    Ok((to, cc))
+}
+
+/// Message `id` as the server last described it.
+pub(crate) fn as_the_server_has_it(db: Db<'_>, id: i64) -> Result<Option<AtServer>, StoreError> {
+    let path = db.path;
     let raw = db.first(
         &format!("SELECT {SUMMARY_COLUMNS} FROM messages m WHERE m.id = ?1"),
         [id],
@@ -448,6 +500,10 @@ pub(crate) fn as_the_server_has_it(
     };
     let categories = category_names(db, raw.id)?;
     let shadow = overlay::shadow(db, raw.id)?;
+    let mut labels = match shadow {
+        Some(_) => None,
+        None => overlay::shown(db, raw.id)?.and_then(|state| state.labels),
+    };
     let mut stored = raw.into_summary(path, Vec::new(), 0, categories)?;
     let mut there = Some(stored.folder);
     if let Some(shadow) = shadow {
@@ -458,7 +514,9 @@ pub(crate) fn as_the_server_has_it(
             focus,
             categories,
             folder,
+            labels: places,
         } = shadow.state;
+        labels = places;
         there = folder.and_then(FolderId::from_raw);
         let invalid = |column| db.invalid("message_shadows", column);
         stored.read = read;
@@ -471,41 +529,7 @@ pub(crate) fn as_the_server_has_it(
             .filter_map(|name| CategoryName::new(name))
             .collect();
     }
-    let mut to = Vec::new();
-    let mut cc = Vec::new();
-    let mut statement = connection
-        .prepare_cached(
-            "SELECT kind, name, address FROM recipients WHERE message_id = ?1 \
-             ORDER BY kind, position",
-        )
-        .map_err(sqlite)?;
-    let rows = statement
-        .query_map([stored.id.raw()], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(sqlite)?;
-    for row in rows {
-        let (kind, name, address) = row.map_err(sqlite)?;
-        let mailbox = Mailbox {
-            name: DisplayName::new(&name),
-            address: ClaimedAddress::new(&address),
-        };
-        match kind {
-            0 => to.push(mailbox),
-            1 => cc.push(mailbox),
-            _ => {
-                return Err(StoreError::InvalidRow {
-                    path: path.to_path_buf(),
-                    table: "recipients",
-                    column: "kind",
-                });
-            }
-        }
-    }
+    let (to, cc) = to_and_cc(db, stored.id.raw())?;
     let message = RemoteMessage {
         server_id: stored.server_id,
         conversation: stored.conversation,
@@ -528,7 +552,11 @@ pub(crate) fn as_the_server_has_it(
         classification: stored.classification,
         size: stored.size,
     };
-    Ok(Some((message, there)))
+    Ok(Some(AtServer {
+        message,
+        folder: there,
+        places: labels.map(|labels| labels.places),
+    }))
 }
 
 /// Which of `server_ids` are in `folder`.
@@ -668,28 +696,17 @@ pub(crate) fn apply(
                 let internet_id = internet_id.as_ref();
                 let db = Db::new(&transaction, path);
                 let written = write_whole(db, &account, &folder, &message, internet_id, pass)?;
+                if let Written::Changed(id, _) = &written {
+                    overlay::stays(db, id.raw(), folder_id.raw())?;
+                }
                 applied.count(&written, &mut moved_from);
             }
             MessageChange::Update { server_id, patch } => {
                 let db = Db::new(&transaction, path);
-                let stored = stored_remote(db, &account, folder_id, &server_id)?;
-                let Some(mut message) = stored else {
-                    applied.skipped += 1;
-                    continue;
-                };
-                patch.apply_to(&mut message);
-                let is_arriving = match overlay::find(db, &account, server_id.as_str())? {
-                    Some(id) => overlay::arriving(db, id)?.is_some(),
-                    None => false,
-                };
-                let written = upsert(&transaction, path, &account, &folder, &message, pass)?;
-                if let Written::Added(id) | Written::Changed(id, _) = written {
-                    if is_arriving {
-                        // It was moved here, and this is the first page to name it. What changed in it in its old folder, before the
-                        // cursor of this one, is in no page: it is asked for as a whole.
-                        overlay::doubt(db, id.raw())?;
-                    }
-                    applied.changed.push(id);
+                match update(db, &account, &folder, &server_id, &patch, pass)? {
+                    Some(Written::Added(id) | Written::Changed(id, _)) => applied.changed.push(id),
+                    Some(Written::Deleted) => {}
+                    None => applied.skipped += 1,
                 }
             }
             MessageChange::Missing {
@@ -745,17 +762,47 @@ pub(crate) fn apply(
     Ok(applied)
 }
 
-/// Writes a message a page of `folder` has whole, with its `Message-ID` when the server said it.
-pub(crate) fn write_whole(
+/// Writes what a page of `folder` says of a message that changed; `None` when it is not stored.
+fn update(
     db: Db<'_>,
     account: &str,
     folder: &my_mail_model::Folder,
+    server_id: &ServerId,
+    patch: &MessagePatch,
+    pass: i64,
+) -> Result<Option<Written>, StoreError> {
+    let Some(mut message) = stored_remote(db, account, folder.id, server_id)? else {
+        return Ok(None);
+    };
+    patch.apply_to(&mut message);
+    let is_arriving = match overlay::find(db, account, server_id.as_str())? {
+        Some(id) => overlay::arriving(db, id)?.is_some(),
+        None => false,
+    };
+    let written = upsert(db.connection, db.path, account, folder, &message, pass)?;
+    if let Written::Added(id) | Written::Changed(id, _) = &written {
+        if is_arriving {
+            // It was moved here, and this is the first page to name it. What changed in it in its old folder, before the
+            // cursor of this one, is in no page: it is asked for as a whole.
+            overlay::doubt(db, id.raw())?;
+        }
+        overlay::stays(db, id.raw(), folder.id.raw())?;
+    }
+    Ok(Some(written))
+}
+
+/// Writes a message a page of `folder` has whole, with its `Message-ID` when the server said it.
+pub(crate) fn write_whole<'a>(
+    db: Db<'_>,
+    account: &str,
+    at: impl Into<At<'a>>,
     message: &RemoteMessage,
     internet_id: Option<&InternetId>,
     pass: i64,
 ) -> Result<Written, StoreError> {
-    missing::forget(db.connection, db.path, folder.id, &message.server_id)?;
-    let written = upsert(db.connection, db.path, account, folder, message, pass)?;
+    let at = at.into();
+    missing::forget(db.connection, db.path, at.folder.id, &message.server_id)?;
+    let written = upsert(db.connection, db.path, account, at, message, pass)?;
     if let (Written::Added(id) | Written::Changed(id, _), Some(internet_id)) =
         (&written, internet_id)
     {
@@ -785,7 +832,7 @@ fn end_full_pass(db: Db<'_>, folder: FolderId, pass: i64) -> Result<Vec<MessageI
         overlay::doubt(db, id)?;
     }
     db.run(
-        "UPDATE message_shadows SET folder_id = NULL, unsure = 1, looks = 0 WHERE folder_id = ?1 \
+        "UPDATE message_shadows SET folder_id = NULL, places = NULL, unsure = 1, looks = 0 WHERE folder_id = ?1 \
          AND message_id IN (SELECT id FROM messages WHERE sync_mark < ?2)",
         params![folder.raw(), pass],
     )?;
@@ -812,10 +859,11 @@ pub(crate) enum Written {
     Deleted,
 }
 
-/// What of `message`, which the server has in `folder`, the user can change.
+/// What of `message`, which the server has in `folder`, the user can change. Its places are for the caller to add.
 pub(crate) fn state_of(message: &RemoteMessage, folder: Option<FolderId>) -> State {
     State {
         folder: folder.map(FolderId::raw),
+        labels: None,
         read: message.read,
         flag: Flag::new(message.flag, message.flag_dates),
         focus: classification_to_column(message.classification),
@@ -878,27 +926,27 @@ const UPDATE_ROW: &str = "UPDATE messages SET folder_id = ?2, conversation_id = 
      received_at = coalesce(stands_at, ?13), \
      arrived_at = CASE WHEN stands_at IS NULL THEN NULL ELSE ?13 END, \
      sent_at = ?14, is_read = ?15, is_draft = ?16, flag = ?17, importance = ?18, \
-     has_attachments = ?19, meeting = ?20, classification = ?21, size = ?22, \
-     sync_mark = ?23, flag_start = ?24, flag_due = ?25 WHERE account_id = ?1 AND server_id = ?3";
+     has_attachments = ?19, meeting = coalesce(?20, meeting), classification = ?21, size = ?22, \
+     sync_mark = ?23, flag_start = ?24, flag_due = ?25, places = ?26 WHERE account_id = ?1 AND server_id = ?3";
 
 const INSERT_ROW: &str = "INSERT INTO messages (account_id, folder_id, server_id, conversation_id, \
      from_name, from_address, sender_name, sender_address, subject, preview, \
      correspondent_key, subject_key, received_at, sent_at, is_read, is_draft, flag, \
      importance, has_attachments, meeting, classification, size, sync_mark, \
-     flag_start, flag_due) \
+     flag_start, flag_due, places) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) RETURNING id";
+     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26) RETURNING id";
 
-/// Writes `message` into `folder` of the account keyed `account`, as of full pass `pass`: the
-/// server has it there.
-pub(crate) fn upsert(
+/// Writes `message` of the account keyed `account`, as of full pass `pass`: the server has it there (`at`).
+pub(crate) fn upsert<'a>(
     connection: &Connection,
     path: &Path,
     account: &str,
-    folder: &my_mail_model::Folder,
+    at: impl Into<At<'a>>,
     message: &RemoteMessage,
     pass: i64,
 ) -> Result<Written, StoreError> {
+    let At { folder, places } = at.into();
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let invalid_id = || StoreError::InvalidRow {
         path: path.to_path_buf(),
@@ -911,7 +959,10 @@ pub(crate) fn upsert(
         params![account, message.server_id.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let state = state_of(message, Some(folder.id));
+    let state = State {
+        labels: Labels::of(db, account, places)?,
+        ..state_of(message, Some(folder.id))
+    };
     let shown = match existing {
         Some((id, _)) => overlay::heard(db, id, &state)?,
         None if deletions::covers_or_ends(
@@ -961,6 +1012,7 @@ pub(crate) fn upsert(
         pass,
         shown.flag.start,
         shown.flag.due,
+        shown.labels.map(|labels| labels.places.bits()),
     ];
     let written = if let Some((id, old_folder)) = existing {
         connection

@@ -6,9 +6,12 @@
     ports.py run <name> [--msvc] -- <command>...    one command; --msvc: with Microsoft's compiler in the environment
     ports.py shims <name> <qt>      compiles each C++ file of the app by itself, after a build of the app
     ports.py qt <system> <folder>   downloads and unpacks the archives of qt.txt
+    ports.py skip <name> <why>      notes that a part had nothing to work with, which is no failure of its own
     ports.py summary <title>        reads what the others wrote, and prints the faults grouped by cause, in Markdown
+    ports.py plan <systems> <parts> which machines each job of the workflow gets, for $GITHUB_OUTPUT
 
-Everything lands in target/ports: `<name>.log` and `<name>.json`. A part that failed ends with 1; the workflow goes on.
+Everything lands in target/ports: `<name>.log` and `<name>.json`. A part that failed ends with 1, which makes its job red;
+the workflow goes on with the next one.
 Standard library only, for Python 3.9 and later.
 """
 
@@ -24,6 +27,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target" / "ports"
 QT_ARCHIVES = "https://download.qt.io/online/qtsdkrepository/"
+
+# Tests that are known to fail on GitHub's machines, by `sys.platform`: {"win32": {"the_test": "why, and until when"}}.
+# A part in which nothing else failed is good, and the summary names them.
+KNOWN = {}
+
+SYSTEMS = ["windows-2025", "macos-26", "macos-15-intel"]
+PARTS = ["crates", "app", "helper", "packages"]
 
 
 class Part:
@@ -66,8 +76,8 @@ class Part:
         caught.unlink()
         return code, text
 
-    def end(self, good, notes=()):
-        self.save("passed" if good else "failed", list(notes))
+    def end(self, good, notes=(), result=None):
+        self.save(result or ("passed" if good else "failed"), list(notes))
         for note in notes:
             self.say(note)
         self.log.close()
@@ -137,17 +147,38 @@ def crates(name, *arguments):
         runs.insert(0, (whole, []))
 
     good = not (some or none or unknown)
+    known = []
     ran = "built"
     if "no-run" not in given:
         ran = "built, tests run"
         for some_packages, targets in runs:
+            start = part.log.tell()
             code, _ = part.run(cargo("test", "--locked", "--no-fail-fast", chosen=some_packages) + targets)
-            good = good and code == 0
+            if code:
+                with open(OUT / f"{name}.log", encoding="utf-8") as log:
+                    log.seek(start)
+                    expected = only_known(log.read())
+                known += expected
+                good = good and bool(expected)
     notes = [f"{ran}: {', '.join(whole)}"] if whole else []
     notes += [f"{package}: not built: {', '.join(missing)}" for package, missing in some.items()]
     notes += [f"not built at all, by a fault of its own or of what it needs: {', '.join(none)}"] if none else []
     notes += [f"no such package: {', '.join(unknown)}"] if unknown else []
+    notes += [f"known: {one}" for one in known]
     return part.end(good, notes)
+
+
+def only_known(log):
+    """The tests of KNOWN that failed, with their reasons; none if anything else went wrong, too."""
+    reasons = KNOWN.get(sys.platform, {})
+    found, tests, _ = faults(log)
+    # A program that crashed names no test.
+    whole = len(re.findall(r"^error: (?:doc)?test failed", log, re.MULTILINE)) == len(
+        re.findall(r"^test result: FAILED", log, re.MULTILINE)
+    )
+    if found or not whole or any(test not in reasons for _, test in tests):
+        return []
+    return [f"{test}: {reasons[test]}" for _, test in tests]
 
 
 def msvc():
@@ -170,6 +201,34 @@ def run(name, *arguments):
     part = Part(name)
     code, _ = part.run(arguments[at + 1 :], env=msvc() if "--msvc" in arguments[:at] else None)
     return part.end(code == 0)
+
+
+def skip(name, why):
+    return Part(name).end(True, [why], "not tried")
+
+
+def plan(systems, parts):
+    """`all`, or some names with spaces between them."""
+    chosen = {}
+    for what, asked, there in (("systems", systems, SYSTEMS), ("parts", parts, PARTS)):
+        chosen[what] = there if asked.split() in ([], ["all"]) else asked.split()
+        if unknown := set(chosen[what]) - set(there):
+            sys.exit(f"error: no such {what}: {' '.join(sorted(unknown))}; there are: all {' '.join(there)}")
+    systems, parts = chosen["systems"], chosen["parts"]
+    machines = {part: systems if part in parts else [] for part in PARTS}
+    # They ran on Apple silicon already; its few machines are for the others, unless it is asked for by name.
+    if "crates" in parts and len(systems) > 1:
+        machines["crates"] = [system for system in systems if system != "macos-26"]
+    # One package is for both kinds of Mac.
+    if "packages" in parts:
+        machines["installed"] = systems
+        mac = ["macos-26"] if any(system.startswith("macos") for system in systems) else []
+        machines["packages"] = [system for system in systems if system.startswith("windows")] + mac
+    else:
+        machines["installed"] = []
+    for part, names in machines.items():
+        print(f"{part}={json.dumps(names)}")
+    return 0
 
 
 def shims(name, qt):
@@ -272,6 +331,7 @@ LINK = re.compile(r"((?:fatal )?error LNK\d+: .+|Undefined symbols for .+|(?<![\
 TEST = re.compile(r"^test (.+?) \.\.\. FAILED$")
 SLOW = re.compile(r"^test (.+?) has been running for over")
 PANIC = re.compile(r"^thread '(.+?)'.* panicked at (.+?):(\d+):\d+:$")
+OUTPUT = re.compile(r"^---- (.+?) stdout ----$")
 RUNNING = re.compile(r"^\s+Running (?:unittests )?(\S+) \((?:.*[/\\])?(\w+)-[0-9a-f]+(?:\.exe)?\)")
 DOCS = re.compile(r"^\s+Doc-tests (\S+)")
 ENDINGS = ("could not compile", "aborting due to", "test failed", "doctest failed", "build failed")
@@ -291,7 +351,7 @@ def faults(text):
     """The faults of one log: a list of (message, place), and those of the tests as {test: message}."""
     lines = re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines()
     found, tests, panics, slow = [], {}, {}, []
-    where = ""
+    where = told_by = ""
     for at, line in enumerate(lines):
         after = lines[at + 1 : at + 8]
         if match := RUST.match(line):
@@ -305,12 +365,15 @@ def faults(text):
         elif match := LINK.search(line):
             found.append((match[1], ""))
         elif match := RUNNING.match(line):
-            where = f"{match[2]} ({short(match[1])})"
+            where, told_by = f"{match[2]} ({short(match[1])})", ""
         elif match := DOCS.match(line):
             where = f"{match[1]} (documentation)"
+        elif match := OUTPUT.match(line):
+            told_by = match[1]
         elif match := PANIC.match(line):
             message = lines[at + 1].strip() if at + 1 < len(lines) else ""
-            panics[where, match[1]] = f"{message} ({short(match[2])}:{match[3]})"
+            # In a thread of the test's own, only the heading over its output says whose it is. The first is the cause.
+            panics.setdefault((where, told_by or match[1]), f"{message} ({short(match[2])}:{match[3]})")
         elif match := TEST.match(line):
             tests[where, match[1]] = ""
         elif match := SLOW.match(line):
@@ -371,7 +434,7 @@ def summary(title):
 if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
-    COMMANDS = {"crates": crates, "run": run, "shims": shims, "qt": qt, "summary": summary}
+    COMMANDS = {"crates": crates, "run": run, "shims": shims, "qt": qt, "skip": skip, "summary": summary, "plan": plan}
     if len(sys.argv) < 3 or sys.argv[1] not in COMMANDS:
         sys.exit(__doc__)
     sys.exit(COMMANDS[sys.argv[1]](*sys.argv[2:]))

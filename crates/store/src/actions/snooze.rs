@@ -281,6 +281,23 @@ pub(crate) fn ends(db: Db<'_>, id: i64, step: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Two rows became message `id`. One had the time, and the user can have moved the other out of the Snoozed folder, which noted no time that it
+/// ended: that is made up for here, so that the time counts again when the move comes to nothing.
+pub(crate) fn ends_with_the_other(db: Db<'_>, id: i64) -> Result<(), StoreError> {
+    let has_time = matches!(kept(db, id)?, Some(Value::Snooze { until: Some(_), .. }));
+    if has_time
+        && !is_in_place(db, id)?
+        && let Some(step) = overlay::step_of(db, id, Field::Place)?
+    {
+        let ended = Value::Snooze {
+            until: None,
+            stands: None,
+        };
+        set(db, id, &ended, step)?;
+    }
+    Ok(())
+}
+
 /// A message came in that was not stored: when it is one that is snoozed, it stands where it comes
 /// back.
 pub(crate) fn came_in(

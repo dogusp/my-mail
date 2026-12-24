@@ -251,3 +251,5 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   switch of an account (§3.35) and what encryption doesn't do in the first release (§3.41).
 - **The words shown when my-mail is removed from Windows, approved by the owner without a drawing** (2026-12-24), in
   `docs/DESIGN.md` §3.45: mail, settings and sign-ins stay on the computer unless the user answers "Yes" to the one question.
+- **Three sentences approved by the owner without a drawing** (2026-12-24), in `docs/DESIGN.md`: both names when a domain says that
+  its incoming and outgoing mail are at different domains (§3.34), and the two of the Windows Setup for a wrong folder (§3.45).

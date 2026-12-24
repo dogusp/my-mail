@@ -269,6 +269,11 @@ impl<M: Mailbox> Reader<M> {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Fetched::Gone),
             Err(error) => (Vec::new(), Some(Problem::from_provider(&error))),
         };
+        if let Some(meeting) = answer.meeting
+            && let Err(error) = self.store.mark_meeting(id, meeting).await
+        {
+            tracing::warn!(%error, "that a message has to do with a meeting could not be kept");
+        }
         let has_invitation = answer
             .invitation
             .as_ref()
@@ -669,7 +674,51 @@ fn to_show(answer: Body, attachments: Vec<AttachmentRecord>) -> KeptBody {
 
 #[cfg(test)]
 mod tests {
+    use my_mail_gmail::fake::FakeGmail;
+    use my_mail_gmail::{GmailClient, GmailConfig};
+    use my_mail_model::{FolderRole, MeetingMessage};
+    use my_mail_provider::gmail::{AnyTokens, GmailMailbox};
+
     use super::*;
+    use crate::reading::tests::{Tokens, add_account, add_folder, put, remote};
+
+    /// Gmail's list of messages doesn't say which are invitations, their text does.
+    #[tokio::test]
+    async fn what_the_text_says_of_a_meeting_is_kept_with_the_message() {
+        let gmail = FakeGmail::start().await;
+        let raw = "From: ada@example.com\r\nTo: bob@example.com\r\nSubject: Lunch\r\nMIME-Version: 1.0\r\n\
+             Content-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+        let sent = gmail.deliver(raw.as_bytes(), &["INBOX"]);
+        let config = GmailConfig::default().with_endpoint(gmail.endpoint());
+        let client = GmailClient::new(config, AnyTokens::new(gmail.tokens())).unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("data")).await.unwrap();
+        let account = add_account(&store, 1).await;
+        let inbox = add_folder(&store, account, "inbox", FolderRole::Inbox).await;
+        let id = put(&store, inbox, remote(sent.as_str(), 1000)).await;
+        let message = async || store.message_to_read(id).await.unwrap().unwrap();
+        assert_eq!(message().await.message.meeting, None);
+        let reader = Reader {
+            store: store.clone(),
+            client: GmailMailbox::new(client).into(),
+            mailbox: Tokens::default(),
+            locks: Locks::default(),
+            hub: None,
+            number: 0,
+            pictures_patience: Duration::ZERO,
+        };
+        let job = Job {
+            message: message().await,
+            known: None,
+            remote: RemoteContent::Block,
+        };
+        assert_eq!(Box::pin(reader.read(job)).await, End::Done);
+        let now = message().await.message.meeting;
+        assert_eq!(now, Some(MeetingMessage::Request));
+        // The text is kept as current all the same.
+        assert!(store.body(id).await.unwrap().unwrap().1);
+    }
 
     #[test]
     fn a_text_that_is_not_all_says_so_above() {

@@ -205,7 +205,9 @@ impl GmailMailbox {
         let mut query = match folder {
             None => ListQuery::all().with_spam_and_trash(),
             Some(folder) => match target(folder).ok_or(ProviderError::Gone(NAME))? {
-                Target::In(place) => ListQuery::labelled(label_of(place)),
+                Target::In(place) => {
+                    ListQuery::labelled(label_of(place).ok_or(ProviderError::Gone(NAME))?)
+                }
                 Target::AllMail => {
                     let elsewhere = ["-in:inbox", "-in:sent", "-in:drafts"];
                     // Spam and the bin are in no list that does not ask for them.

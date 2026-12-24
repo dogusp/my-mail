@@ -321,6 +321,7 @@ pub(crate) fn refuse(
     let mut shown = now_shown.clone();
     match field {
         Field::Categories => shown.categories.clone_from(&shadow.state.categories),
+        Field::Place => shown.place_as(&shadow.state),
         field => shown.set(&shadow.state.get(field)),
     }
     overlay::drop_change(db, id, field)?;

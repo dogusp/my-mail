@@ -24,8 +24,9 @@ serde.workspace = true
 serde_json.workspace = true
 # The names of the files that hold bodies and inline pictures: the hash of what is in them.
 sha2.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
+# A file without a name, to see whether a full quota made a write fail, and a folder for the copy that is asked whose database it is (MIT or Apache-2.0; the workspace's tests use it everywhere).
+tempfile.workspace = true
 # The channels between async callers and the store's own thread, and the blocking pool that reads and
 # writes the files of bodies; the store runs no tasks.
 tokio = { workspace = true, features = ["sync", "rt"] }

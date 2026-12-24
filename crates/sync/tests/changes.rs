@@ -422,6 +422,31 @@ async fn a_folder_that_was_saved_from_a_deleted_one_stays_the_same() {
     bench.assert_same().await;
 }
 
+/// The server names only the folder that was deleted, not the one in it. The list is read once more at once, and until then nothing is asked of
+/// a folder that is gone.
+#[tokio::test]
+async fn a_folder_that_went_with_the_one_it_was_in_is_gone_at_once() {
+    let mut bench = Bench::ready().await;
+    bench.fake.mailbox().add_folder("inner", "work");
+    bench.refresh().await;
+    bench.folder("inner").await;
+    let asked = {
+        let mut mailbox = bench.fake.mailbox();
+        mailbox.remove_folder("work");
+        mailbox.requests.len()
+    };
+    bench.refresh().await;
+    let folders = bench.folders().await;
+    assert!(!folders.contains_key("work") && !folders.contains_key("inner"));
+    let asked: Vec<String> = bench.fake.mailbox().requests[asked..]
+        .iter()
+        .map(|(_, asked)| asked.clone())
+        .collect();
+    let of = |part: &str| asked.iter().filter(|one| one.contains(part)).count();
+    assert_eq!(of("/mailFolders/delta"), 2, "{asked:?}");
+    assert_eq!((of("/work/"), of("/inner/")), (0, 0), "{asked:?}");
+}
+
 #[tokio::test]
 async fn the_list_of_categories_is_kept_and_changed() {
     let mut bench = Bench::new().await;

@@ -53,6 +53,15 @@ fn names(names: &[&str]) -> Vec<CategoryName> {
         .collect()
 }
 
+/// The message had the categories `old` and is to have `new`.
+fn instead_of(old: &[&str], new: &[&str]) -> Send {
+    Send::Categories {
+        add: names(new),
+        remove: names(old),
+        all: names(new),
+    }
+}
+
 pub(super) fn id(folder: &ServerId, uid: u32) -> ServerId {
     format!("{folder}.7.{uid}").parse().unwrap()
 }
@@ -105,7 +114,7 @@ async fn a_message_gets_what_the_user_gave_it() {
         let sends = vec![
             Send::Read(true),
             flag(true),
-            Send::Categories(names(&["Kept", "Follow up"])),
+            instead_of(&["Past"], &["Kept", "Follow up"]),
             to(&archive),
         ];
         let results = only(&mailbox, work(&id(&inbox, 2), sends)).await;
@@ -123,7 +132,7 @@ async fn a_message_gets_what_the_user_gave_it() {
         let sends = vec![
             Send::Read(false),
             flag(false),
-            Send::Categories(Vec::new()),
+            instead_of(&["Kept", "Follow up"], &[]),
             to(&inbox),
         ];
         only(&mailbox, work(&id(&archive, 1), sends)).await;
@@ -174,7 +183,15 @@ impl Row {
             sends.push(flag(wanted.flagged));
         }
         if wanted.categories != has.categories {
-            sends.push(Send::Categories(wanted.categories.clone()));
+            let without = |these: &[CategoryName], those: &[CategoryName]| {
+                let left = these.iter().filter(|name| !those.contains(name));
+                left.cloned().collect()
+            };
+            sends.push(Send::Categories {
+                add: without(&wanted.categories, &has.categories),
+                remove: without(&has.categories, &wanted.categories),
+                all: wanted.categories.clone(),
+            });
         }
         if wanted.folder != has.folder {
             sends.push(to(&wanted.folder));
@@ -215,7 +232,7 @@ impl Row {
                 Send::Flag { status, .. } => {
                     self.has.flagged = *status == FlagStatus::Flagged;
                 }
-                Send::Categories(names) => self.has.categories.clone_from(names),
+                Send::Categories { all: names, .. } => self.has.categories.clone_from(names),
                 Send::Move { server_id, .. } => {
                     self.has.folder = server_id.clone();
                     // Moved, and nobody told the new number: the engine would get it with the sync.
@@ -1119,7 +1136,7 @@ async fn ok_without_the_deed_is_a_failed_try() {
             let sends = vec![
                 Send::Read(true),
                 flag(true),
-                Send::Categories(names(&["Kept"])),
+                instead_of(&[], &["Kept"]),
                 to(&archive),
             ];
             let results = only(&mailbox, work(&id(&inbox, 1), sends)).await;

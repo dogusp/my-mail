@@ -7,8 +7,10 @@
 //! changes, snoozed) goes through [`overlay::change`] one by one; a property test holds both ways
 //! against each other.
 
+use my_mail_model::Places;
 use rusqlite::params;
 
+use super::labels::{Showing, Shown};
 use super::overlay;
 use super::value::{Field, Flag, Value};
 use crate::StoreError;
@@ -27,9 +29,54 @@ fn number(value: Option<i64>) -> String {
     value.map_or_else(|| "NULL".to_owned(), |value| value.to_string())
 }
 
-/// The columns of `value` with what they are to hold; `None` for what is not one value for all.
-fn columns(value: &Value) -> Option<Vec<(&'static str, String)>> {
-    Some(match value {
+/// What a value does to a row, in SQL. `{row}` stands for the row's name in the statement.
+struct Columns {
+    /// The columns with what they are to hold.
+    set: Vec<(&'static str, String)>,
+    /// The condition that a row has it already.
+    is_so: String,
+}
+
+/// Moving into `folder`. In a mailbox that has labels that changes the places of a message, and the folder that shows it follows.
+fn move_into(db: Db<'_>, folder: i64) -> Result<Columns, StoreError> {
+    let in_folder = format!("{{row}}.folder_id IS {folder}");
+    let account: Option<String> = db.first(
+        "SELECT account_id FROM folders WHERE id = ?1",
+        [folder],
+        |row| row.get(0),
+    )?;
+    let shown = account
+        .map(|account| Shown::of(db, &account))
+        .transpose()?
+        .and_then(|shown| Some((shown, shown.by(folder)?)));
+    let Some((shown, Showing(place))) = shown else {
+        return Ok(Columns {
+            set: vec![("folder_id", folder.to_string())],
+            is_so: in_folder,
+        });
+    };
+    let (on, off) = Places::of_move(place);
+    let moved = format!("(({{row}}.places & ~{}) | {})", off.bits(), on.bits());
+    Ok(Columns {
+        set: vec![
+            (
+                "folder_id",
+                format!(
+                    "CASE WHEN {{row}}.places IS NULL THEN {folder} ELSE {} END",
+                    shown.sql(&moved, folder)
+                ),
+            ),
+            ("places", moved.clone()),
+        ],
+        is_so: format!(
+            "CASE WHEN {{row}}.places IS NULL THEN {in_folder} ELSE {{row}}.places = {moved} END"
+        ),
+    })
+}
+
+/// What `value` does; `None` for what is not one value for all.
+fn columns(db: Db<'_>, value: &Value) -> Result<Option<Columns>, StoreError> {
+    let set = match value {
         Value::Read(read) => vec![("is_read", i64::from(*read).to_string())],
         Value::Flag(flag) => vec![
             ("flag", flag.status.to_string()),
@@ -39,21 +86,34 @@ fn columns(value: &Value) -> Option<Vec<(&'static str, String)>> {
         Value::Focus(focus) => vec![("classification", focus.to_string())],
         Value::Place {
             folder: Some(folder),
-        } => vec![("folder_id", folder.to_string())],
+        } => return move_into(db, *folder).map(Some),
         Value::Place { folder: None }
         | Value::Categories(_)
         | Value::Snooze { .. }
-        | Value::Gone => return None,
-    })
+        | Value::Gone => return Ok(None),
+    };
+    let is_so = set
+        .iter()
+        .map(|(name, value)| format!("{{row}}.{name} IS {value}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    Ok(Some(Columns { set, is_so }))
 }
 
 /// The condition that the row `alias` has `columns`.
-fn has(alias: &str, columns: &[(&'static str, String)]) -> String {
-    columns
-        .iter()
-        .map(|(name, value)| format!("{alias}.{name} IS {value}"))
-        .collect::<Vec<_>>()
-        .join(" AND ")
+fn has(alias: &str, columns: &Columns) -> String {
+    columns.is_so.replace("{row}", alias)
+}
+
+/// The condition that the row `alias` is shown with `value`, one of [`values`].
+fn is_shown_with(db: Db<'_>, alias: &str, value: &Value) -> Result<String, StoreError> {
+    if let Value::Place {
+        folder: Some(folder),
+    } = value
+    {
+        return Ok(format!("{alias}.folder_id IS {folder}"));
+    }
+    Ok(columns(db, value)?.map_or_else(|| "0".to_owned(), |columns| has(alias, &columns)))
 }
 
 /// Puts `ids` into the temporary table `bulk`, which this connection keeps.
@@ -72,7 +132,7 @@ fn fill(db: Db<'_>, ids: &[i64]) -> Result<(), StoreError> {
 
 /// Those of `ids` that are shown with `value`.
 pub(crate) fn having(db: Db<'_>, ids: &[i64], value: &Value) -> Result<Vec<i64>, StoreError> {
-    let Some(columns) = columns(value) else {
+    let Some(columns) = columns(db, value)? else {
         return Ok(Vec::new());
     };
     fill(db, ids)?;
@@ -121,7 +181,7 @@ pub(crate) fn change(
     value: &Value,
     step: i64,
 ) -> Result<Changed, StoreError> {
-    let Some(columns) = columns(value) else {
+    let Some(columns) = columns(db, value)? else {
         return Ok(Changed {
             changed: Vec::new(),
             rest: ids.to_vec(),
@@ -138,11 +198,7 @@ pub(crate) fn change(
 
 /// Leaves in `bulk` only what can be given `columns` together, and answers what has to be done one by
 /// one. What has them already is in neither.
-fn keep_simple(
-    db: Db<'_>,
-    field: Field,
-    columns: &[(&'static str, String)],
-) -> Result<Vec<i64>, StoreError> {
+fn keep_simple(db: Db<'_>, field: Field, columns: &Columns) -> Result<Vec<i64>, StoreError> {
     db.run(
         &format!(
             "DELETE FROM bulk WHERE NOT EXISTS (SELECT 1 FROM messages AS m WHERE m.id = bulk.id) \
@@ -181,7 +237,7 @@ fn keep_simple(
 fn write(
     db: Db<'_>,
     value: &Value,
-    columns: &[(&'static str, String)],
+    columns: &Columns,
     changed: &[i64],
     step: i64,
 ) -> Result<(), StoreError> {
@@ -189,15 +245,14 @@ fn write(
     let became = value.write();
     let before = values(db, field)?;
     for was in &before {
-        let now = self::columns(was).unwrap_or_default();
+        let shown_so = is_shown_with(db, "m", was)?;
         db.run(
             &format!(
                 "INSERT INTO step_changes \
                  (step_id, message_id, field, account_id, server_id, was, became) \
                  SELECT ?1, m.id, ?2, m.account_id, m.server_id, ?3, ?4 \
-                 FROM bulk AS b JOIN messages AS m ON m.id = b.id WHERE {} \
-                 ON CONFLICT (step_id, message_id, field) DO UPDATE SET became = excluded.became",
-                has("m", &now)
+                 FROM bulk AS b JOIN messages AS m ON m.id = b.id WHERE {shown_so} \
+                 ON CONFLICT (step_id, message_id, field) DO UPDATE SET became = excluded.became"
             ),
             params![step, field.column(), was.write(), became],
         )?;
@@ -212,6 +267,19 @@ fn write(
          JOIN message_shadows AS s ON s.message_id = b.id",
         [],
     )?;
+    let assign: Vec<String> = columns
+        .set
+        .iter()
+        .map(|(name, value)| format!("{name} = {}", value.replace("{row}", "messages")))
+        .collect();
+    if field == Field::Place {
+        // They have the value for the server, and are where it has them: the places can be others than a move there would leave.
+        db.run(
+            "UPDATE messages SET (folder_id, places) = (SELECT s.folder_id, s.places FROM message_shadows AS s \
+               WHERE s.message_id = messages.id) WHERE id IN (SELECT id FROM taken_back)",
+            [],
+        )?;
+    }
     // The shadow takes its changes with it.
     db.run(
         "DELETE FROM message_shadows WHERE message_id IN (SELECT id FROM taken_back)",
@@ -219,10 +287,10 @@ fn write(
     )?;
     db.run(
         "INSERT INTO message_shadows (message_id, folder_id, is_read, flag, flag_start, flag_due, \
-         classification, categories) \
+         classification, categories, places) \
          SELECT m.id, m.folder_id, m.is_read, m.flag, m.flag_start, m.flag_due, m.classification, \
          (SELECT json_group_array(x.name ORDER BY x.position) FROM message_categories AS x \
-          WHERE x.message_id = m.id) \
+          WHERE x.message_id = m.id), m.places \
          FROM bulk AS b JOIN messages AS m ON m.id = b.id \
          WHERE b.id NOT IN (SELECT id FROM taken_back)",
         [],
@@ -232,19 +300,24 @@ fn write(
          SELECT id, ?1, ?2, ?3 FROM bulk WHERE id NOT IN (SELECT id FROM taken_back)",
         params![field.column(), step, became],
     )?;
-    let assign: Vec<String> = columns
-        .iter()
-        .map(|(name, value)| format!("{name} = {value}"))
-        .collect();
-    let recipients = moved_between_kinds(db, &before, value)?;
+    let others = if field == Field::Place {
+        "AND id NOT IN (SELECT id FROM taken_back)"
+    } else {
+        ""
+    };
     db.run(
         &format!(
-            "UPDATE messages SET {} WHERE id IN (SELECT id FROM bulk)",
+            "UPDATE messages SET {} WHERE id IN (SELECT id FROM bulk) {others}",
             assign.join(", ")
         ),
         [],
     )?;
-    if recipients {
+    let mut folders = before;
+    if field == Field::Place {
+        // Where there are labels, a move leads to more than one folder.
+        folders.extend(values(db, field)?);
+    }
+    if are_of_both_kinds(db, &folders)? {
         for &id in changed {
             crate::messages::write_correspondent(db, id)?;
         }
@@ -252,17 +325,15 @@ fn write(
     Ok(())
 }
 
-/// Whether a move goes from a folder that lists senders to one that lists recipients, or back.
-fn moved_between_kinds(db: Db<'_>, before: &[Value], value: &Value) -> Result<bool, StoreError> {
-    let Value::Place { folder: to } = value else {
-        return Ok(false);
-    };
-    let there = overlay::shows_recipients(db, *to)?;
-    for was in before {
-        if let Value::Place { folder: from } = was
-            && overlay::shows_recipients(db, *from)? != there
-        {
-            return Ok(true);
+/// Whether of these folders, where messages were and where they are now, some list senders and others recipients.
+fn are_of_both_kinds(db: Db<'_>, folders: &[Value]) -> Result<bool, StoreError> {
+    let mut first = None;
+    for value in folders {
+        if let Value::Place { folder } = value {
+            let recipients = overlay::shows_recipients(db, *folder)?;
+            if *first.get_or_insert(recipients) != recipients {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -280,10 +351,10 @@ mod tests {
     /// Everything the two ways write, row by row (without the account's random id).
     fn dump(connection: &Connection) -> Vec<String> {
         [
-            "SELECT id, folder_id, is_read, flag, flag_start, flag_due, classification, \
+            "SELECT id, folder_id, places, is_read, flag, flag_start, flag_due, classification, \
              correspondent_key FROM messages ORDER BY id",
             "SELECT message_id, folder_id, is_read, flag, flag_start, flag_due, classification, \
-             categories, unsure, tries, retry_at FROM message_shadows ORDER BY message_id",
+             categories, places, unsure, tries, retry_at FROM message_shadows ORDER BY message_id",
             "SELECT * FROM message_changes ORDER BY message_id, field",
             "SELECT step_id, message_id, field, server_id, was, became FROM step_changes \
              ORDER BY step_id, message_id, field",
@@ -305,8 +376,8 @@ mod tests {
         .collect()
     }
 
-    /// Six messages in two folders and in Sent Items, one with categories.
-    fn mailbox() -> (Connection, Vec<i64>, Vec<i64>) {
+    /// Six messages in two folders and in Sent Items, one with categories. With `labels` they have places, and one is in two of them.
+    fn mailbox(labels: bool) -> (Connection, Vec<i64>, Vec<i64>) {
         let mut connection = crate::testing::database();
         let account = add_account(&mut connection, 1).id;
         let folders = add_folders(
@@ -314,7 +385,14 @@ mod tests {
             account,
             vec![
                 remote_folder("inbox", FolderRole::Inbox),
-                remote_folder("work", FolderRole::Regular),
+                remote_folder(
+                    "work",
+                    if labels {
+                        FolderRole::Archive
+                    } else {
+                        FolderRole::Regular
+                    },
+                ),
                 remote_folder("sent", FolderRole::SentItems),
             ],
         );
@@ -344,6 +422,17 @@ mod tests {
             ids.extend(applied.added.iter().map(|id| id.raw()));
         }
         assert_eq!(ids.len(), 6);
+        if labels {
+            // In the inbox, in none and in Sent, as their folders say; the fourth was sent to oneself.
+            for (id, places) in ids.iter().zip([1, 0, 2, 3, 0, 2]) {
+                connection
+                    .execute(
+                        "UPDATE messages SET places = ?2 WHERE id = ?1",
+                        [*id, places],
+                    )
+                    .unwrap();
+            }
+        }
         (connection, ids, folders.iter().map(|id| id.raw()).collect())
     }
 
@@ -371,12 +460,13 @@ mod tests {
         /// Together or one by one, the same comes of it; also over messages that are on their way.
         #[test]
         fn many_at_once_are_changed_as_one_by_one(
+            labels in any::<bool>(),
             events in proptest::collection::vec(
                 (any::<u8>(), 1_u8..64, proptest::option::weighted(0.2, 0_usize..6)), 1..12,
             )
         ) {
-            let (one, ids, folders) = mailbox();
-            let (many, ..) = mailbox();
+            let (one, ids, folders) = mailbox(labels);
+            let (many, ..) = mailbox(labels);
             for (step, (what, chosen, unsure)) in (1_i64..).zip(events) {
                 let value = value(what, &folders);
                 let chosen: Vec<i64> = ids.iter().enumerate()
@@ -416,7 +506,7 @@ mod tests {
 
     #[test]
     fn what_has_no_one_value_is_left_for_one_by_one() {
-        let (connection, ids, _) = mailbox();
+        let (connection, ids, _) = mailbox(false);
         let db = Db::new(&connection, path());
         let nowhere = Value::Place { folder: None };
         let done = change(db, &ids, &nowhere, 1).unwrap();

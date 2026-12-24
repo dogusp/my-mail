@@ -280,6 +280,21 @@ pub(crate) fn heard(db: Db<'_>, account: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The server gave the list of categories. That answers a change of one, if it was asked for that; read on its own, it is as a page, and says
+/// nothing about a piece the server had no time for: the next one is smaller all the same.
+pub(crate) fn heard_categories(db: Db<'_>, account: &str) -> Result<(), StoreError> {
+    let was_asked = db.exists(
+        "SELECT 1 FROM sending_pace AS p JOIN categories AS c ON c.account_id = p.account_id AND c.turn = p.turn \
+         WHERE p.account_id = ?1",
+        [account],
+    )?;
+    if was_asked {
+        answered(db, account)
+    } else {
+        heard(db, account)
+    }
+}
+
 /// When the user took the oldest step that is still on its way. Those of an account that is being removed do not count.
 pub(crate) fn waiting_since(db: Db<'_>) -> Result<Option<Timestamp>, StoreError> {
     let oldest: Option<Option<i64>> = db.first(

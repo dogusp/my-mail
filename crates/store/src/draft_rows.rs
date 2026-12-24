@@ -432,7 +432,7 @@ pub(crate) fn taken_over(
 const SAID: &str = "folder_id, conversation_id, from_name, from_address, sender_name, sender_address, \
      subject, preview, correspondent_key, subject_key, received_at, sent_at, is_read, is_draft, flag, \
      importance, has_attachments, meeting, classification, size, sync_mark, flag_start, flag_due, \
-     stands_at, arrived_at, internet_id";
+     stands_at, arrived_at, internet_id, places";
 
 /// The message `server_id` came in by itself while `row` still stood for the draft. They become one: under
 /// the id of `row`, which may be selected, unless the user did something to the other already or it is not in

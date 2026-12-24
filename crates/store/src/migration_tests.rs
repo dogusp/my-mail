@@ -193,6 +193,34 @@ fn assert_same(now: &Rows, before: &Rows, when: &str) {
     }
 }
 
+/// The rows of a database of version `from` as they are after every migration: what was there is as it was, except that a mailbox with one
+/// cursor for all of it is read anew, as the places of its messages were not noted before.
+fn rows_in_the_end(connection: &Connection, columns: &Columns, from: usize) -> Rows {
+    let mut all = rows(connection, columns);
+    let places = MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("ADD COLUMN places"))
+        .unwrap();
+    if from <= places && columns.contains_key("mailbox_sync") {
+        connection
+            .execute_batch(
+                "SAVEPOINT looking; UPDATE sync_passes SET last = last + 1; \
+                 UPDATE mailbox_sync SET cursor_kind = NULL, cursor = NULL, pass_open = 1, \
+                 pass = (SELECT last FROM sync_passes);",
+            )
+            .unwrap();
+        let anew = rows(connection, columns);
+        assert_ne!(anew["mailbox_sync"], all["mailbox_sync"]);
+        for table in ["mailbox_sync", "sync_passes"] {
+            all.insert(table.to_owned(), anew[table].clone());
+        }
+        connection
+            .execute_batch("ROLLBACK TO looking; RELEASE looking;")
+            .unwrap();
+    }
+    all
+}
+
 fn version(connection: &Connection) -> usize {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -301,7 +329,7 @@ fn from_every_version_to_the_last_nothing_is_lost() {
         let mut before = filled(from);
         schema::migrate(&mut before, path(), &MIGRATIONS[..from.max(BEFORE + 1)]).unwrap();
         let columns = columns(&before);
-        let expected = rows(&before, &columns);
+        let expected = rows_in_the_end(&before, &columns, from.max(BEFORE + 1));
         let mut after = filled(from);
         schema::migrate(&mut after, path(), MIGRATIONS).unwrap();
         assert_same(&rows(&after, &columns), &expected, &when);
@@ -526,11 +554,12 @@ fn a_death_after_any_statement_leaves_the_version_before() {
 fn cut_off_after_every_statement(before: usize) {
     let root = tempfile::tempdir().unwrap();
     let source = directory(root.path(), before);
-    let (columns, expected) = {
+    let (columns, expected, in_the_end) = {
         let (connection, _) = database::open(&source, &MIGRATIONS[..before]).unwrap();
         let columns = columns(&connection);
         let expected = rows(&connection, &columns);
-        (columns, expected)
+        let in_the_end = rows_in_the_end(&connection, &columns, before);
+        (columns, expected, in_the_end)
     };
     let (work, left) = (root.path().join("work"), root.path().join("left"));
     for journal in ["wal", "delete"] {
@@ -557,7 +586,7 @@ fn cut_off_after_every_statement(before: usize) {
             }
             let (new, _) = database::open(&left, MIGRATIONS).unwrap();
             assert_eq!(version(&new), MIGRATIONS.len());
-            assert_same(&rows(&new, &columns), &expected, &when);
+            assert_same(&rows(&new, &columns), &in_the_end, &when);
             assert_sound(&new, &when);
             let Some(mut statement) = batch.next().unwrap() else {
                 break;

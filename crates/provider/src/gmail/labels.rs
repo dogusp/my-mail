@@ -81,15 +81,16 @@ pub(super) fn target(id: &ServerId) -> Option<Target> {
     })
 }
 
-/// The label that says a message is in this place.
-pub(super) const fn label_of(place: Place) -> SystemLabel {
-    match place {
+/// The label of Gmail's that says a message is in this place. It has none for snoozed messages: theirs is one of the user's.
+pub(super) const fn label_of(place: Place) -> Option<SystemLabel> {
+    Some(match place {
         Place::Inbox => SystemLabel::Inbox,
         Place::Sent => SystemLabel::Sent,
         Place::Drafts => SystemLabel::Draft,
         Place::Spam => SystemLabel::Spam,
         Place::Bin => SystemLabel::Trash,
-    }
+        Place::Snoozed => return None,
+    })
 }
 
 /// The labels of a mailbox.
@@ -164,7 +165,7 @@ impl Labels {
                 Some(system) => places.extend(
                     Place::ALL
                         .into_iter()
-                        .find(|place| label_of(*place) == system),
+                        .find(|place| label_of(*place) == Some(system)),
                 ),
                 None => {
                     if let Some(name) = self.category(label)
@@ -181,7 +182,7 @@ impl Labels {
 
     /// The labels that are marks of my-mail's.
     pub(super) fn that_count(&self) -> Vec<LabelId> {
-        let system = Place::ALL.into_iter().map(label_of);
+        let system = Place::ALL.into_iter().filter_map(label_of);
         system
             .chain([SystemLabel::Unread, SystemLabel::Starred])
             .map(SystemLabel::id)
@@ -292,7 +293,7 @@ mod unit {
         for (place, label, role, _) in FOLDERS {
             let id: ServerId = label.map_or(ALL_MAIL, SystemLabel::as_str).parse().unwrap();
             assert_eq!(target(&id), Some(place.map_or(Target::AllMail, Target::In)));
-            assert_eq!(label, place.map(label_of));
+            assert_eq!(label, place.and_then(label_of));
             // What is only there is shown there.
             assert_eq!(role, place.into_iter().collect::<Places>().folder());
         }
