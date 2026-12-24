@@ -1465,6 +1465,92 @@ fn a_folder_removed_on_the_server_loses_nothing_that_is_elsewhere() {
     );
 }
 
+impl Bench {
+    /// The folder "other" in "work", with a mail that the user is just flagging.
+    fn other_in_work(&mut self) -> FolderId {
+        let page = vec![FolderChange::Upsert(placed(
+            "other",
+            FolderRole::Regular,
+            "work",
+        ))];
+        let other = self.folder_page(page).added[0];
+        add_messages(&mut self.connection, other, vec![remote_message("o", 1)]);
+        self.act(&["o"], &MailAction::Flag(FlagChange::Set));
+        other
+    }
+
+    fn folder_sent_for(&mut self, result: FolderResult) {
+        assert!(matches!(self.work(NOW), Some(Work::Folder(_))));
+        let work = self.work;
+        self.folder_sent(work, result);
+    }
+}
+
+/// Another device took "other" out of "work" and deleted "work"; what we hear first is that "work" is gone: from the list, or as the answer to
+/// the user's own change. Nothing says that "other" went with it, so it stays, with what waits in it.
+#[test]
+fn a_folder_that_was_taken_out_of_one_that_is_gone_stays() {
+    for answered in [false, true] {
+        let mut bench = Bench::new();
+        let (work, other) = (bench.work, bench.other_in_work());
+        if answered {
+            let renamed = Rearranged::Named("Another");
+            bench.db(|db| change_folder(db, work, renamed)).unwrap();
+            bench.folder_sent_for(FolderResult::Gone);
+        } else {
+            let applied = bench.folder_page(vec![FolderChange::Remove("work".parse().unwrap())]);
+            assert!(applied.removed.is_empty() && applied.again);
+        }
+        assert!(bench.folders().iter().any(|one| one.id == work));
+        let moved = placed("other", FolderRole::Regular, "top");
+        let applied = bench.folder_page(vec![FolderChange::Upsert(moved)]);
+        assert_eq!((&applied.removed[..], applied.again), (&[work][..], false));
+        assert_eq!(bench.message("o").folder, other, "answered: {answered}");
+        assert_eq!(bench.send_all(&Sent::Done), 1, "the flag");
+    }
+}
+
+/// The next round says nothing of it, or the same one names it: it went as well.
+#[test]
+fn a_folder_that_went_with_the_one_it_was_in_goes() {
+    let gone = |id: &str| FolderChange::Remove(id.parse().unwrap());
+    for named in [false, true] {
+        let mut bench = Bench::new();
+        let (work, other) = (bench.work, bench.other_in_work());
+        let mut page = vec![gone("work")];
+        if named {
+            page.push(gone("other"));
+        }
+        let mut applied = bench.folder_page(page);
+        assert_eq!(applied.again, !named);
+        if !named {
+            applied = bench.folder_page(Vec::new());
+        }
+        assert_eq!(applied.removed, [work, other]);
+        assert!(!applied.again && bench.find("o").is_none());
+    }
+}
+
+/// It was not gone after all: what the user did to it is sent.
+#[test]
+fn a_folder_that_is_there_again_is_changed_as_the_user_wants() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench.other_in_work();
+    bench.send_all(&Sent::Done);
+    let renamed = Rearranged::Named("Another");
+    bench.db(|db| change_folder(db, work, renamed)).unwrap();
+    bench.folder_sent_for(FolderResult::Gone);
+    assert_eq!(bench.work(NOW), None);
+    let there = placed("work", FolderRole::Regular, "top");
+    let applied = bench.folder_page(vec![FolderChange::Upsert(there)]);
+    assert!(applied.removed.is_empty() && !applied.again);
+    let Some(Work::Folder(sent)) = bench.work(NOW) else {
+        panic!("it is not renamed");
+    };
+    assert_eq!(sent.folder, work);
+}
+
 #[test]
 fn the_end_of_a_full_pass_keeps_a_folder_that_is_still_to_be_made() {
     let mut bench = Bench::new();
@@ -3015,4 +3101,211 @@ fn another_wish_for_a_mail_does_not_wait() {
     assert_eq!(bench.work(NOW), None);
     bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
     assert!(bench.work(NOW).is_some());
+}
+
+// ----- Moves that take several steps -----
+
+const BEGUN: &str = "work: 7 of 1, copied into inbox";
+
+impl Bench {
+    /// "b" is to go into `folder`; its move is handed out, and what the adapter notes of it is kept. Answers what was handed out.
+    fn begin(&mut self, folder: FolderId) -> Vec<queue::MessageWork> {
+        self.act(&["b"], &MailAction::MoveTo(folder));
+        let Some(Work::Messages(work)) = self.work(NOW) else {
+            panic!("no move");
+        };
+        let account = self.account;
+        let moves = [(work[0].server_id.clone(), BEGUN.to_owned())];
+        assert!(self.db(|db| begun::begin(db, account, &moves)));
+        work
+    }
+
+    fn report(&mut self, work: Vec<queue::MessageWork>, outcome: &Sent) {
+        let report: Vec<_> = work
+            .into_iter()
+            .map(|one| (one, vec![outcome.clone()]))
+            .collect();
+        self.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
+    }
+
+    fn begun(&mut self, server_id: &str) -> Option<String> {
+        let account = self.account;
+        let ids = vec![server_id.parse().unwrap()];
+        self.db(|db| begun::begun(db, account, ids))
+            .into_values()
+            .next()
+    }
+
+    /// The server says that "b" is in `folder`, or that it is gone.
+    fn answer(&mut self, folder: Option<FolderId>) {
+        let (account, id) = (self.account, "b".parse().unwrap());
+        let mut there = remote_message("b", 40);
+        there.read = false;
+        let answer = folder.map_or(queue::Answer::Gone, |folder| {
+            let folder = self.folders().into_iter().find(|one| one.id == folder);
+            let place = my_mail_model::Whereabouts::Folder(folder.unwrap().server_id);
+            queue::Answer::There(Box::new(there), place)
+        });
+        self.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
+    }
+
+    fn is_asked(&mut self) -> bool {
+        matches!(self.work(NOW), Some(Work::Ask(_)))
+    }
+}
+
+#[test]
+fn what_was_begun_is_kept_until_the_server_is_heard() {
+    // Certain or not.
+    for (outcome, ends) in [
+        (Sent::Done, true),
+        (Sent::Moved("b2".parse().unwrap()), true),
+        (Sent::Refused(FailureReason::NotAllowed, None), true),
+        (Sent::Failing, false),
+        (Sent::Unknown, false),
+    ] {
+        let mut bench = Bench::new();
+        let folder = bench.work;
+        let work = bench.begin(folder);
+        assert_eq!(bench.begun("b").as_deref(), Some(BEGUN));
+        bench.report(work, &outcome);
+        let id = if matches!(outcome, Sent::Moved(_)) {
+            "b2"
+        } else {
+            "b"
+        };
+        assert_eq!(bench.begun(id).is_none(), ends, "{outcome:?}");
+    }
+    // An answer is certain, wherever it is. That nobody finds it is none.
+    for place in [Some(true), Some(false), None] {
+        let mut bench = Bench::new();
+        let (inbox, folder) = (bench.inbox, bench.work);
+        bench.begin(folder);
+        let (account, id) = (bench.account, "b".parse().unwrap());
+        bench.db(|db| queue::not_found(db, account, &id, NOW, &mut Touched::default()));
+        assert!(bench.begun("b").is_some());
+        bench.answer(place.map(|is_there| if is_there { folder } else { inbox }));
+        assert_eq!(bench.begun("b"), None);
+    }
+}
+
+/// The user takes the move back before anybody knows what came of it: nothing is left to be sent, and still it is asked about.
+#[test]
+fn a_move_that_was_begun_is_asked_about_when_it_was_taken_back() {
+    let mut bench = Bench::new();
+    let (inbox, folder) = (bench.inbox, bench.work);
+    let work = bench.begin(folder);
+    bench.undo().unwrap();
+    bench.report(work, &Sent::Unknown);
+    assert!(bench.is_asked());
+    assert_eq!(bench.begun("b").as_deref(), Some(BEGUN));
+    bench.answer(Some(inbox));
+    assert_eq!((bench.begun("b"), bench.work(NOW)), (None, None));
+    assert_eq!(bench.message("b").folder, inbox);
+}
+
+/// The folder is numbered anew before the server was heard: the note goes with the message, word for word.
+#[test]
+fn what_was_begun_goes_with_the_message_to_its_new_id() {
+    let mut bench = Bench::new();
+    let folder = bench.work;
+    bench.begin(folder);
+    let (account, old, new) = (bench.account, "b".parse().unwrap(), "b9".parse().unwrap());
+    bench.db(|db| {
+        crate::ids::rename(
+            db,
+            &account.to_string(),
+            &old,
+            &new,
+            &mut Touched::default(),
+        )
+    });
+    assert_eq!(bench.begun("b"), None);
+    assert_eq!(bench.begun("b9").as_deref(), Some(BEGUN));
+    let asked = bench.work(NOW);
+    assert!(matches!(asked, Some(Work::Ask(ids)) if ids == [new]));
+}
+
+/// A page named the message under its new id before anybody knew that it is the same one, and a move was begun with that row.
+#[test]
+fn what_was_begun_with_a_row_that_is_the_same_mail_stays() {
+    let mut bench = Bench::new();
+    let (account, inbox) = (bench.account, bench.inbox);
+    let mut again = remote_message("b9", 40);
+    again.subject = bench.message("b").subject;
+    again.read = false;
+    add_messages(&mut bench.connection, inbox, vec![again]);
+    // Only what agrees in everything is one mail.
+    bench.db(|db| {
+        db.run(
+            "UPDATE messages SET internet_id = '<b@example.com>' WHERE server_id IN ('b', 'b9')",
+            [],
+        )
+    });
+    let (old, new) = ("b".parse().unwrap(), "b9".parse().unwrap());
+    let moves = [(new, BEGUN.to_owned())];
+    assert!(bench.db(|db| begun::begin(db, account, &moves)));
+    let [(new, _)] = moves;
+    let key = account.to_string();
+    let renamed = bench.db(|db| crate::ids::rename(db, &key, &old, &new, &mut Touched::default()));
+    assert_eq!(renamed, crate::ids::Renamed::United);
+    assert_eq!(bench.begun("b9").as_deref(), Some(BEGUN));
+    assert!(bench.is_asked());
+}
+
+/// Given up, nothing is asked any more.
+#[test]
+fn what_nobody_finds_does_not_stay_begun() {
+    let mut bench = Bench::new();
+    let folder = bench.work;
+    bench.begin(folder);
+    let (account, id) = (bench.account, "b".parse().unwrap());
+    for _ in 0..10 {
+        bench.db(|db| queue::not_found(db, account, &id, NOW, &mut Touched::default()));
+    }
+    assert_eq!((bench.begun("b"), bench.work(NOW)), (None, None));
+}
+
+/// All or nothing: what is not here can't be begun, as nobody could say later what became of it.
+#[test]
+fn a_message_that_is_gone_cannot_be_begun() {
+    let mut bench = Bench::new();
+    let account = bench.account;
+    let moves = ["b", "nobody"].map(|id| (id.parse().unwrap(), BEGUN.to_owned()));
+    assert!(!bench.db(|db| begun::begin(db, account, &moves)));
+    assert_eq!((bench.begun("b"), bench.work(NOW)), (None, None));
+}
+
+/// Into B, back, into B again, and the answer to the second is lost. That the message is not in B says that the second was done, not that
+/// the first or the third failed.
+#[test]
+fn a_move_that_was_followed_by_another_is_not_told_as_failed() {
+    for refused in [false, true] {
+        let mut bench = Bench::new();
+        let (inbox, folder) = (bench.inbox, bench.work);
+        bench.act(&["b"], &MailAction::MoveTo(folder));
+        assert_eq!(bench.send_all(&Sent::Done), 1);
+        bench.act(&["b"], &MailAction::MoveTo(inbox));
+        let Some(Work::Messages(work)) = bench.work(NOW) else {
+            panic!("no second move");
+        };
+        if refused {
+            // It is still awaited there, so that it is not there says something again.
+            bench.report(work, &Sent::Refused(FailureReason::NotAllowed, None));
+            assert_eq!(bench.failures().len(), 1);
+            bench.answer(Some(inbox));
+            let told = bench.failures();
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0].reason, FailureReason::NoAnswer);
+            continue;
+        }
+        bench.act(&["b"], &MailAction::MoveTo(folder));
+        bench.report(work, &Sent::Unknown);
+        assert!(bench.is_asked());
+        bench.answer(Some(inbox));
+        assert_eq!(bench.failures(), Vec::new());
+        assert_eq!(bench.send_all(&Sent::Done), 1, "the third");
+        assert_eq!(bench.message("b").folder, folder);
+        assert_eq!(bench.failures(), Vec::new());
+    }
 }

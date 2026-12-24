@@ -497,3 +497,64 @@ async fn links_are_what_they_seem_or_none() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_event_is_found_by_the_name_everybody_has_for_it() {
+    limited(async {
+        let (google, client) = calendar().await;
+        google.put_event(ADDRESS, "single", &review(&json!({})));
+        google.put_event(ADDRESS, "other", &review(&json!({})));
+        google.pages_of(1);
+        google.begin_with_empty_pages();
+        let found = client.events_with_uid(&own(), "single@google.com").await;
+        assert_eq!(names(&found.unwrap()), ["+single"]);
+        let found = client.events_with_uid(&own(), "nobody@google.com").await;
+        assert_eq!(found.unwrap(), []);
+
+        // Others are left out. A meeting that does not take place says at least whose it is.
+        let start = json!({"dateTime": "2027-03-16T09:00:00Z"});
+        let own_one = json!({"id": "one", "iCalUID": "one", "status": "confirmed", "start": start,
+            "end": {"dateTime": "2027-03-16T10:00:00Z"}});
+        let mut other = own_one.clone();
+        other["id"] = json!("other");
+        other["iCalUID"] = json!("one-more");
+        let cancelled = |id: &str, of: &str| {
+            json!({"id": id, "recurringEventId": of, "originalStartTime": start, "status": "cancelled"})
+        };
+        let ask = async |items: Value| {
+            let body = json!({"kind": "calendar#events", "timeZone": "UTC", "items": items});
+            google.fail("iCalUID=", 1, Fault::Body(body.to_string()));
+            client.events_with_uid(&own(), "one").await
+        };
+        let all = json!([cancelled("one_1", "one"), other, own_one, cancelled("other_1", "other")]);
+        assert_eq!(names(&ask(all).await.unwrap()), ["+one", "oone_1"]);
+        // When that is all there is, the question was not understood, and nothing is known.
+        for others in [json!([other]), json!([cancelled("other_1", "other")])] {
+            let error = ask(others).await.unwrap_err();
+            assert!(matches!(error, GoogleError::UnexpectedAnswer { .. }));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_event_is_said_as_a_round_says_it() {
+    limited(async {
+        let (google, client) = calendar().await;
+        google.put_event(ADDRESS, "single", &review(&json!({})));
+        google.put_event(ADDRESS, "odd", &json!({"start": {"dateTime": "soon"}}));
+        let mut said = Vec::new();
+        for name in ["single", "odd", "nobody"] {
+            said.push(client.event_now(&own(), &id(name), ZONE).await.unwrap());
+        }
+        assert_eq!(names(&said), ["+single", "?odd", "-nobody"]);
+        google.delete_event(ADDRESS, "single");
+        let gone = client.event_now(&own(), &id("single"), ZONE).await;
+        assert_eq!(names(&[gone.unwrap()]), ["-single"]);
+        // About the calendar, not about the event.
+        let nowhere = CalendarId::new("gone@example.com").unwrap();
+        let error = client.event_now(&nowhere, &id("single"), ZONE).await;
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::NotFound);
+    })
+    .await;
+}

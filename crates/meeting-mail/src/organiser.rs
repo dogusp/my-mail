@@ -1,7 +1,7 @@
 //! What whoever holds a meeting tells the people in it (RFC 5546 3.2.2, 3.2.5 and 3.2.8).
 //!
-//! **Everybody hears what is theirs and no more.** Who is invited to one occurrence gets that one, not the series; who is
-//! uninvited is told alone; who gets nothing new gets no mail. A mail that says a time is new asks for the answer again, also in its
+//! **Everybody hears what is theirs and no more.** Who is invited to one occurrence gets that one, not the series; who is not
+//! invited to every occurrence gets a series without the others, in a mail of their own; who is uninvited is told alone; who gets nothing new gets no mail. A mail that says a time is new asks for the answer again, also in its
 //! calendar text.
 
 use jiff::Timestamp;
@@ -182,7 +182,7 @@ impl Organiser<'_> {
     /// only kept informed are left alone. Who is invited to single ones is reminded of these with `which`.
     ///
     /// # Errors
-    /// As for [`Organiser::called_off`].
+    /// As for [`Organiser::called_off`], and when somebody is left out of all later ones at once.
     pub fn reminder(
         &self,
         series: &Series,
@@ -204,8 +204,9 @@ impl Organiser<'_> {
             &self.meeting(&event, series.zones())?,
             &event.description(),
         );
-        let calendar = self.request(series, which)?;
-        self.push(&mut mails, people, Method::Request, calendar, words);
+        for (people, calendar) in self.requests(series, which, people)? {
+            self.push(&mut mails, people, Method::Request, calendar, words.clone());
+        }
         Ok(mails)
     }
 
@@ -258,8 +259,9 @@ impl Organiser<'_> {
             &self.meeting(&event, series.zones())?,
             &event.description(),
         );
-        let calendar = self.request(series, which)?;
-        self.push(mails, people, Method::Request, calendar, words);
+        for (people, calendar) in self.requests(series, which, people)? {
+            self.push(mails, people, Method::Request, calendar, words.clone());
+        }
         Ok(())
     }
 
@@ -293,13 +295,14 @@ impl Organiser<'_> {
             said.place = Some(was.place);
         }
         let words = words::changed(&self.name(), message, &meeting, &said, differences.time);
-        let mut calendar = self.request(after, which)?;
-        if differences.time {
-            for event in calendar.series.iter_mut().flat_map(Series::events_mut) {
-                event.ask_again();
+        for (people, mut calendar) in self.requests(after, which, people)? {
+            if differences.time {
+                for event in calendar.series.iter_mut().flat_map(Series::events_mut) {
+                    event.ask_again();
+                }
             }
+            self.push(mails, people, Method::Request, calendar, words.clone());
         }
-        self.push(mails, people, Method::Request, calendar, words);
         Ok(())
     }
 
@@ -454,17 +457,38 @@ impl Organiser<'_> {
         guests
     }
 
-    fn request(
+    /// The calendar text for each of `people`: of one occurrence the same for all, of the whole one for those who are invited to the
+    /// same occurrences.
+    fn requests(
         &self,
         series: &Series,
         which: Option<InstanceId>,
-    ) -> Result<Calendar, MeetingMailError> {
-        match which {
-            None => Ok(series.to_request(self.now)),
-            Some(id) => series
-                .to_request_for(id, self.now, self.zone)
-                .ok_or(MeetingMailError::NoMeeting),
+        people: Vec<Attendee>,
+    ) -> Result<Vec<(Vec<Attendee>, Calendar)>, MeetingMailError> {
+        if let Some(id) = which {
+            let calendar = series.to_request_for(id, self.now, self.zone);
+            let calendar = calendar.ok_or(MeetingMailError::NoMeeting)?;
+            return Ok(vec![(people, calendar)]);
         }
+        let changed: Vec<_> = series.changed().iter().map(Event::attendees).collect();
+        let mut groups: Vec<(Vec<bool>, Vec<Attendee>)> = Vec::new();
+        for person in people {
+            let days = changed.iter().map(|there| is_among(there, &person));
+            let days: Vec<bool> = days.collect();
+            match groups.iter_mut().find(|(known, _)| *known == days) {
+                Some((_, group)) => group.push(person),
+                None => groups.push((days, vec![person])),
+            }
+        }
+        let of_group = |(_, people): (Vec<bool>, Vec<Attendee>)| {
+            let one = people.first().ok_or(MeetingMailError::NotInvited)?;
+            let seen = series.seen_by(&one.address, self.zone);
+            let calendar = seen
+                .ok_or(MeetingMailError::LaterOnes)?
+                .to_request(self.now);
+            Ok((people, calendar))
+        };
+        groups.into_iter().map(of_group).collect()
     }
 
     fn meeting(&self, event: &Event, zones: &Zones) -> Result<Meeting, MeetingMailError> {

@@ -661,6 +661,82 @@ pub(crate) fn outbox_state(
     }
 }
 
+/// Whose account a message of the outbox leaves from, where that changes the words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AtServer {
+    /// What answers: "iCloud", or "the mail server".
+    pub(crate) place: String,
+    /// "iCloud needs a new password".
+    pub(crate) needs: String,
+}
+
+/// [`outbox_state`] for an account at a mail server (DESIGN §3.35).
+pub(crate) fn outbox_state_at(
+    server: Option<&AtServer>,
+    state: &OutboxState,
+    account: &str,
+    calendar: &Calendar,
+) -> (&'static str, String) {
+    let (kind, words) = outbox_state(state, account, calendar);
+    let Some(server) = server else {
+        return (kind, words);
+    };
+    let words = match told_apart(state) {
+        OutboxState::Unsure => "We don't know if this was sent".to_owned(),
+        OutboxState::Checking => "Finding out if this was sent…".to_owned(),
+        OutboxState::SignIn => server.needs.clone(),
+        _ => words,
+    };
+    (kind, words)
+}
+
+/// [`explained`] for an account at a mail server: looking in Sent may prove nothing there (DESIGN §3.35).
+pub(crate) fn explained_at(
+    server: Option<&AtServer>,
+    state: &OutboxState,
+    account: &str,
+    calendar: &Calendar,
+) -> Explained {
+    let mut card = explained(state, account, calendar);
+    let Some(AtServer { place, needs }) = server else {
+        return card;
+    };
+    let broke = format!("The connection to {place} broke at the last moment. my-mail");
+    match told_apart(state) {
+        OutboxState::Unsure => {
+            "We don't know if this was sent".clone_into(&mut card.title);
+            card.text = format!(
+                "{broke} did not find it in Sent, but this server may not keep a copy. Sending again could deliver it \
+                 twice."
+            );
+            for (action, words) in &mut card.actions {
+                if *action == "look" {
+                    *words = "Look in Sent again";
+                }
+            }
+        }
+        OutboxState::Checking => {
+            "Finding out if this was sent…".clone_into(&mut card.title);
+            card.text = format!(
+                "{broke} is looking in Sent; it does so for five minutes before it asks you."
+            );
+        }
+        OutboxState::SignIn => {
+            card.title.clone_from(needs);
+            card.actions = vec![("sign-in", "Enter password")];
+        }
+        OutboxState::Later { at } => {
+            card.text = format!(
+                "{} didn't take it yet. my-mail tries again at {}.",
+                upper(place),
+                calendar.time(*at)
+            );
+        }
+        _ => {}
+    }
+    card
+}
+
 /// What the card above the chosen message says, how far its files are, and what can be done: each with
 /// the words of its button.
 #[derive(Debug, Clone, PartialEq)]

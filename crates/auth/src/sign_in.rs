@@ -15,7 +15,9 @@ use crate::AuthError;
 use crate::error::{Endpoint, RawServerError, ServerError, Stage};
 use crate::id_token;
 use crate::ids::{self, AccountIdentity, SignInRegistration};
-use crate::platform::{self, AuthorizeRequest, IdentityPlatform, SCOPES};
+use crate::platform::{
+    self, AuthorizeRequest, IMAP_PERMISSION, IdentityPlatform, graph_scope_line,
+};
 use crate::secret::{AccessToken, RefreshToken};
 use crate::token::TokenEndpoint;
 
@@ -130,6 +132,7 @@ pub struct SignInRequest {
     registration: SignInRegistration,
     login_hint: Option<String>,
     claims: Option<String>,
+    further: Vec<String>,
 }
 
 impl fmt::Debug for SignInRequest {
@@ -141,6 +144,7 @@ impl fmt::Debug for SignInRequest {
                 &format_args!("{}", ids::redacted(self.login_hint.as_deref())),
             )
             .field("claims", &self.claims.is_some())
+            .field("further", &self.further)
             .finish()
     }
 }
@@ -153,6 +157,7 @@ impl SignInRequest {
             registration,
             login_hint: None,
             claims: None,
+            further: Vec::new(),
         }
     }
 
@@ -169,6 +174,14 @@ impl SignInRequest {
     #[must_use]
     pub fn with_claims(mut self, challenge: impl Into<String>) -> Self {
         self.claims = Some(challenge.into());
+        self
+    }
+
+    /// Asks for these permissions beside [`SCOPES`](crate::SCOPES): what the user wants to use now for the first time, and
+    /// what the account was allowed before. Microsoft shows a page only when one of them is new.
+    #[must_use]
+    pub fn with_further(mut self, scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.further = scopes.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -224,6 +237,7 @@ impl Authenticator {
                 code_challenge: pkce.challenge(),
                 login_hint: request.login_hint.as_deref(),
                 claims: request.claims.as_deref(),
+                further: &request.further,
             },
         )?;
         tracing::debug!(port = loopback.port(), "waiting for the browser's answer");
@@ -231,6 +245,7 @@ impl Authenticator {
             url,
             redirect_uri,
             registration: request.registration,
+            further: request.further,
             pkce,
             loopback,
             stop: CancellationToken::new(),
@@ -253,33 +268,98 @@ impl Authenticator {
         account: &IdentityKey,
         refresh_token: &RefreshToken,
     ) -> Result<Tokens, AuthError> {
-        let client_id = registration.client_id().to_string();
-        let scope = SCOPES.join(" ");
-        let response = self
-            .tokens
-            .request(
-                registration,
-                &[
-                    ("client_id", &client_id),
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh_token.expose_secret()),
-                    ("scope", &scope),
-                ],
-                Stage::Refresh,
-            )
-            .await?;
-        if let Some(id_token) = &response.id_token {
-            let identity = id_token::identity(id_token, registration)?;
-            if identity.id != *account {
-                return Err(AuthError::AccountMismatch);
-            }
-        }
-        Ok(Tokens {
-            access: response.access,
-            refresh: response.refresh.unwrap_or_else(|| refresh_token.clone()),
-            granted_scopes: response.scopes,
-        })
+        self.refresh_with(registration, account, refresh_token, &[])
+            .await
     }
+
+    /// [`Self::refresh`] for a token that also carries these permissions, which the account was allowed.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refresh`]; [`AuthError::SignInAgain`] also when one of `further` was taken back.
+    pub async fn refresh_with(
+        &self,
+        registration: &SignInRegistration,
+        account: &IdentityKey,
+        refresh_token: &RefreshToken,
+        further: &[String],
+    ) -> Result<Tokens, AuthError> {
+        let scope = graph_scope_line(further);
+        let stage = Stage::Refresh;
+        renew(
+            &self.tokens,
+            registration,
+            account,
+            refresh_token,
+            &scope,
+            stage,
+        )
+        .await
+    }
+
+    /// An access token for Outlook's mail server, for an account that allowed [`IMAP_PERMISSION`]. The refresh token is the
+    /// account's one ("bound to a combination of user and client, but aren't tied to a resource"), and what comes back replaces it as after
+    /// any refresh: no other may run at the same time.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refresh`]. With [`AuthError::needs_permission`] only this permission is missing, and the account is as good as
+    /// before.
+    pub async fn imap_token(
+        &self,
+        registration: &SignInRegistration,
+        account: &IdentityKey,
+        refresh_token: &RefreshToken,
+    ) -> Result<Tokens, AuthError> {
+        let stage = Stage::Refresh;
+        renew_for_imap(&self.tokens, registration, account, refresh_token, stage).await
+    }
+}
+
+async fn renew_for_imap(
+    tokens: &TokenEndpoint,
+    registration: &SignInRegistration,
+    account: &IdentityKey,
+    refresh_token: &RefreshToken,
+    stage: Stage,
+) -> Result<Tokens, AuthError> {
+    let scope = format!("{IMAP_PERMISSION} offline_access");
+    renew(tokens, registration, account, refresh_token, &scope, stage).await
+}
+
+/// New tokens from a refresh token.
+async fn renew(
+    tokens: &TokenEndpoint,
+    registration: &SignInRegistration,
+    account: &IdentityKey,
+    refresh_token: &RefreshToken,
+    scope: &str,
+    stage: Stage,
+) -> Result<Tokens, AuthError> {
+    let client_id = registration.client_id().to_string();
+    let response = tokens
+        .request(
+            registration,
+            &[
+                ("client_id", &client_id),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.expose_secret()),
+                ("scope", scope),
+            ],
+            stage,
+        )
+        .await?;
+    if let Some(id_token) = &response.id_token {
+        let identity = id_token::identity(id_token, registration)?;
+        if identity.id != *account {
+            return Err(AuthError::AccountMismatch);
+        }
+    }
+    Ok(Tokens {
+        access: response.access,
+        refresh: response.refresh.unwrap_or_else(|| refresh_token.clone()),
+        granted_scopes: response.scopes,
+    })
 }
 
 /// What the sign-in page said through the browser, in Microsoft's fields.
@@ -298,6 +378,7 @@ pub struct PendingSignIn {
     url: Url,
     redirect_uri: String,
     registration: SignInRegistration,
+    further: Vec<String>,
     pkce: Pkce,
     loopback: Loopback,
     stop: CancellationToken,
@@ -359,6 +440,7 @@ impl PendingSignIn {
             url: _,
             redirect_uri,
             registration,
+            further,
             pkce,
             loopback,
             stop,
@@ -380,7 +462,7 @@ impl PendingSignIn {
             Answer::Code(code) => code,
         };
         let client_id = registration.client_id().to_string();
-        let scope = SCOPES.join(" ");
+        let scope = graph_scope_line(&further);
         let form = [
             ("client_id", client_id.as_str()),
             ("grant_type", "authorization_code"),
@@ -403,14 +485,33 @@ impl PendingSignIn {
             status: 200,
             problem: "the answer has no refresh token",
         })?;
-        Ok(SignedIn {
-            registration: registration.resolved(account.id.tenant_id),
-            account,
-            tokens: Tokens {
-                access: response.access,
-                refresh,
-                granted_scopes: response.scopes,
+        let registration = registration.resolved(account.id.tenant_id);
+        let mut signed_in = Tokens {
+            access: response.access,
+            refresh,
+            // An answer that leaves them out grants what was asked for (RFC 6749 §5.1).
+            granted_scopes: if response.scopes.is_empty() {
+                scope.split(' ').map(str::to_owned).collect()
+            } else {
+                response.scopes
             },
+        };
+        if further.iter().any(|one| one == IMAP_PERMISSION) {
+            // The answer speaks of Graph alone. Whether the other was granted too is known once there is a token for it.
+            let refresh = &signed_in.refresh;
+            let renewed = tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(AuthError::Stopped),
+                // Still the sign-in: a refusal is told as one of the page, not as "sign in again".
+                renewed = renew_for_imap(&tokens, &registration, &account.id, refresh, Stage::Redeem) => renewed?,
+            };
+            signed_in.refresh = renewed.refresh;
+            signed_in.granted_scopes.push(IMAP_PERMISSION.to_owned());
+        }
+        Ok(SignedIn {
+            registration,
+            account,
+            tokens: signed_in,
         })
     }
 }

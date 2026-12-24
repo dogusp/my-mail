@@ -77,7 +77,11 @@ pub(crate) fn spoken_name(account: &AccountSummary) -> String {
         parts.push("your organisation's own app registration");
     }
     if account.needs_sign_in {
-        parts.push("needs you to sign in again");
+        parts.push(if account.server.is_some() {
+            "needs a new password"
+        } else {
+            "needs you to sign in again"
+        });
     }
     parts.join(", ")
 }

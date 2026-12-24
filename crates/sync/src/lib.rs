@@ -14,11 +14,13 @@
 //! - `engine`: the task, its handle and its work;
 //! - `agenda`: what to do next, when, and what the status is; every decision, no I/O;
 //! - `folders` and `page`: the two kinds of rounds, from the server into the store;
+//! - `begun`: where a mail server's adapter writes down the moves it begins;
 //! - `config` and `status`: the timing, and what the owner is told.
 //!
 //! Nothing here logs a name, an address, a subject or a token.
 
 mod agenda;
+mod begun;
 mod config;
 mod engine;
 mod folders;
@@ -27,6 +29,7 @@ mod mailbox;
 mod page;
 mod status;
 
+pub use begun::BegunMoves;
 pub use config::{Backoff, SyncConfig};
 pub use engine::{Engine, Notices, Parts};
 pub use status::{

@@ -343,6 +343,12 @@ podman run --rm --privileged --shm-size=1g -v "$PWD":/src:ro,z registry.fedorapr
 app with Qt's own build (`.github/ports/qt.txt`), and the helper with its sandbox, our OpenSSL and Sequoia. It is
 started by hand (`gh workflow run ports.yml`) and by changes to itself. Its steps go on after a fault, so a green run says
 nothing: the result is in each job's summary, with the faults grouped by cause, and the logs are kept for 3 days.
+
+Building is not running, so it also starts the app on those machines' real desktops (`app/tests/tour.rs`): signing in through the
+system's browser at the tests' stand-in for Microsoft, opening a formatted message, closing. What the app shows is read
+through UI Automation on Windows and the accessibility API on macOS, and pictures are kept with the logs. The same test then runs on the installed
+packages (see "Packages"). It uses the user's real folders and credential store there, so it runs only with
+`MY_MAIL_THROWAWAY_MACHINE=yes`; on Linux it is an ordinary test with folders of its own.
 A new crate has to be added to one of its groups; its first step says when one is missing.
 
 ## Flatpak
@@ -416,7 +422,7 @@ Microsoft Graph; `MY_MAIL_TEST_PICTURE_SERVER`, a server for remote pictures), a
 release must never ship one. `cargo build --release -p my-mail`, which the manifest runs, does not
 enable the feature, and `packaging/check-release-binary.sh` proves it on the binary itself: it exits
 0 when the binary is clean, 1 when it contains a test hook or the wrong OpenSSL (`my-mail-seal` has ours, nothing else has any), and 2 when the path is missing, empty,
-unreadable or not an ELF file, so a wrong path never passes. With `--test-build` it is asked the
+unreadable or no program of Linux, Windows or macOS, so a wrong path never passes. With `--test-build` it is asked the
 opposite, about a test build: 0 when every hook of its `FORBIDDEN` list is in the binary, 1 when one is
 missing, 2 as before. It runs in these places:
 
@@ -510,6 +516,25 @@ What the images install from their distributions is the newest of the day.
 all of the Rust code is; two of Qt's tools are not. `rcc` writes the time of the build into the resources, because
 `cxx-qt` 0.10.0 starts it without the environment and so without `SOURCE_DATE_EPOCH`; and `qmlcachegen` compiled one
 function of `MailBodyView.qml` in one run and left it to the interpreter in the other. Both are to be repaired in those projects.
+
+**Windows and macOS** cannot be built here. `ports.yml` builds them on GitHub's machines, then installs, starts and
+removes them on other ones; they are artifacts of that run for 3 days and nothing more.
+
+| Package | Its Qt | For | Folder |
+| --- | --- | --- | --- |
+| `my-mail-<version>-x86_64-setup.exe` (Inno Setup) | Qt's own build, laid out by `windeployqt` | Windows 10 and 11, for the user alone, without administrator rights | `packaging/windows` |
+| `my-mail-<version>-universal.dmg` | Qt's own build, laid out by `macdeployqt` | macOS 14.4 and later, both processors in one | `packaging/macos` |
+
+```bash
+packaging/windows/build.sh --test-build target/package   # in Git's bash, or packaging/macos/build.sh on a Mac
+MY_MAIL_THROWAWAY_MACHINE=yes packaging/windows/test.sh target/package target/installed   # deletes my-mail's data there
+packaging/icons.py                                       # after a change to the drawing of the icon
+```
+
+Neither is signed with a certificate (CLAUDE.md, 2026-12-23). The bundle for macOS is signed "ad hoc", because Apple silicon starts
+nothing without a signature. Removing my-mail on Windows keeps the mail; the uninstaller asks whether it should go too
+(`/REMOVEMAIL` when silent), and then also deletes the sign-ins (`my-mail.exe --remove-all-secrets`). On macOS removing is
+putting the app in the bin, and the mail stays.
 
 **One folder, two wrappers.** `packaging/bundle` builds my-mail on a RHEL 9 compatible system, which Qt's own build for
 Linux is made for, and lays out the program with the parts of Qt it needs: the QML modules

@@ -29,6 +29,32 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 /// of every try.
 pub(crate) const ALL_PATIENCE: Duration = Duration::from_secs(120);
 
+/// Waits for something that takes as many tries as it takes, however slow the computer is, but not for an engine that has stopped trying.
+pub(crate) struct Patience {
+    tries: usize,
+    since: std::time::Instant,
+}
+
+impl Patience {
+    pub(crate) fn new() -> Self {
+        Self {
+            tries: 0,
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// The engine has tried `tries` times by now. Answers `false` when the last one is [`PATIENCE`] ago.
+    pub(crate) fn lasts(&mut self, tries: usize) -> bool {
+        if tries > self.tries {
+            *self = Self {
+                tries,
+                since: std::time::Instant::now(),
+            };
+        }
+        self.since.elapsed() < PATIENCE
+    }
+}
+
 pub(crate) async fn in_time<T>(what: impl Future<Output = T>) -> T {
     tokio::time::timeout(ALL_PATIENCE, what)
         .await
@@ -253,11 +279,12 @@ impl Bench {
         }
     }
 
-    /// The same, while time passes quickly.
+    /// The same, while time passes quickly. However long it takes: only an engine that sends nothing more is not waited for.
     pub(crate) async fn sent_in_the_end(&mut self) {
-        let started = std::time::Instant::now();
+        let mut patience = Patience::new();
         while self.store.waiting_steps().await.unwrap() > 0 {
-            assert!(started.elapsed() < PATIENCE, "changes are still waiting");
+            let writes = self.fake.mailbox().writes.len();
+            assert!(patience.lasts(writes), "changes are still waiting");
             self.time_passes();
             self.engine().changed();
             tokio::time::sleep(Duration::from_millis(20)).await;

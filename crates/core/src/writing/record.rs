@@ -38,6 +38,8 @@ pub(super) struct Fields {
     pub(super) quote_at: Option<i64>,
     /// The text is longer than a mail can be: it stays on this computer until it is shorter.
     pub(super) is_too_long: bool,
+    /// It is no mail of the user's, but a copy of one that was made past the store and is to be thrown away.
+    pub(super) is_past: bool,
 }
 
 /// What the signature in the text is.

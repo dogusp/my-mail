@@ -393,6 +393,35 @@ async fn a_folder_with_new_mail_in_it_is_not_deleted_for_good() {
     bench.assert_same().await;
 }
 
+/// Another device takes a folder out of one and deletes that one, and the user renames the deleted one here before anybody heard of it: the
+/// answer is that it is gone. The folder that was in it is the same as before.
+#[tokio::test]
+async fn a_folder_that_was_saved_from_a_deleted_one_stays_the_same() {
+    let mut bench = Bench::ready().await;
+    bench.fake.mailbox().add_folder("inner", "work");
+    bench.refresh().await;
+    let (work, inner) = (bench.folder("work").await, bench.folder("inner").await);
+    {
+        let mut mailbox = bench.fake.mailbox();
+        mailbox.change_folder("inner", |folder| "root".clone_into(&mut folder.parent));
+        mailbox.remove_folder("work");
+    }
+    let name = "Work again".to_owned();
+    bench
+        .store
+        .rename_folder(work, name)
+        .await
+        .unwrap()
+        .unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    let folders = bench.folders().await;
+    assert_eq!(folders.get("inner").map(|folder| folder.id), Some(inner));
+    assert!(!folders.contains_key("work"));
+    bench.refresh().await;
+    bench.assert_same().await;
+}
+
 #[tokio::test]
 async fn the_list_of_categories_is_kept_and_changed() {
     let mut bench = Bench::new().await;

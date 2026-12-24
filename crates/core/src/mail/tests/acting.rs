@@ -9,7 +9,8 @@ use super::fake::Trouble;
 use super::*;
 use crate::mail::{
     AccountCategories, ActionCommand, ActionDone, ActionEvent, ActionFailed, CategoryProblem,
-    FolderProblem, Question, QuestionId, QuestionKind, Selection, SelectionFacts, WaitingChanges,
+    FolderProblem, NamedFolder, Question, QuestionId, QuestionKind, Selection, SelectionFacts,
+    WaitingChanges,
 };
 
 impl Bench {
@@ -93,6 +94,16 @@ impl Bench {
     async fn folder_answer(&mut self, wanted: u64) -> Result<FolderId, FolderProblem> {
         self.did(|event| match event {
             ActionEvent::FolderAnswer { request, result } if *request == wanted => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    async fn folders_named(&mut self, wanted: u64) -> Result<(), FolderProblem> {
+        self.did(|event| match event {
+            ActionEvent::FoldersNamed { request, result } if *request == wanted => {
                 Some(result.clone())
             }
             _ => None,
@@ -713,6 +724,11 @@ fn a_core_without_mail_answers_what_waits_for_an_answer() {
             colour: CategoryColour::NONE,
             add_to: None,
         },
+        ActionCommand::NameFolders {
+            request: 4,
+            account,
+            folders: Vec::new(),
+        },
         ActionCommand::Undo { step: None },
     ] {
         crate::mail::answer_without_mail(&MailCommand::Do(command), &events);
@@ -726,7 +742,8 @@ fn a_core_without_mail_answers_what_waits_for_an_answer() {
         [
             "Mail::Selection",
             "Mail::FolderAnswer",
-            "Mail::CategoryAnswer"
+            "Mail::CategoryAnswer",
+            "Mail::FoldersNamed"
         ]
     );
 }
@@ -805,4 +822,100 @@ async fn a_folder_that_stays_after_undo_is_told_as_a_failure() {
     let undone = |event: &MailEvent| matches!(event, MailEvent::Did(ActionEvent::Undone(_)));
     assert!(!bench.heard.iter().any(undone), "it is not gone again");
     bench.stop().await;
+}
+
+/// "Which folder is which?": the guesses, the folders that are there, a new one, and what can't be.
+#[tokio::test]
+async fn the_user_says_which_folder_is_which() {
+    let (mut bench, account) = Bench::ready().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let work = bench.folder(account, "work").await;
+    let name = |request, folders: Vec<(FolderRole, NamedFolder)>| ActionCommand::NameFolders {
+        request,
+        account,
+        folders,
+    };
+    let new = |name: &str| NamedFolder::New(name.to_owned());
+    let before = bench.store.folders(account).await.unwrap().len();
+    let gone = FolderId::from_raw(9999).unwrap();
+    for (request, folders, problem) in [
+        (
+            1,
+            vec![
+                (FolderRole::SentItems, NamedFolder::This(work)),
+                (FolderRole::Archive, NamedFolder::This(work)),
+            ],
+            FolderProblem::NamedTwice,
+        ),
+        (
+            2,
+            vec![
+                (FolderRole::Archive, new("One")),
+                (FolderRole::Archive, new("Two")),
+            ],
+            FolderProblem::NamedTwice,
+        ),
+        (
+            3,
+            vec![(FolderRole::Inbox, NamedFolder::This(work))],
+            FolderProblem::Standard,
+        ),
+        (
+            4,
+            vec![(FolderRole::Archive, NamedFolder::This(inbox))],
+            FolderProblem::Standard,
+        ),
+        (
+            5,
+            vec![
+                (FolderRole::Archive, new("Never made")),
+                (FolderRole::SentItems, NamedFolder::This(gone)),
+            ],
+            FolderProblem::Gone,
+        ),
+        (
+            6,
+            vec![(FolderRole::Archive, new(" "))],
+            FolderProblem::NoName,
+        ),
+    ] {
+        bench.act(name(request, folders));
+        assert_eq!(bench.folders_named(request).await, Err(problem));
+    }
+    let folders = bench.store.folders(account).await.unwrap();
+    assert_eq!(folders.len(), before, "nothing was made");
+
+    bench.act(name(
+        7,
+        vec![
+            (FolderRole::SentItems, NamedFolder::This(work)),
+            (FolderRole::Archive, new("Old mail")),
+        ],
+    ));
+    assert_eq!(bench.folders_named(7).await, Ok(()));
+    // The new folder gets its real id from the server, and is still the archive.
+    bench.sent().await;
+    let of = async |bench: &Bench, role: FolderRole| {
+        let mut folders = bench.store.folders(account).await.unwrap();
+        folders.retain(|folder| folder.role == role);
+        let mut names = folders.iter().map(|folder| folder.name.to_string());
+        let name = names.next();
+        assert_eq!(names.next(), None, "one at most");
+        name
+    };
+    let archive = of(&bench, FolderRole::Archive).await;
+    assert_eq!(archive.as_deref(), Some("Old mail"));
+    let sent = bench.store.folder(work).await.unwrap().unwrap();
+    assert_eq!(sent.role, FolderRole::SentItems);
+    let confirmed = bench.store.confirmed_folders(account).await.unwrap();
+    let ids: Vec<String> = confirmed.iter().map(|(_, id)| id.to_string()).collect();
+    assert_eq!(ids.len(), 2);
+    bench.refresh_after(|_| {}).await;
+    bench.synced(account).await;
+    let archive = of(&bench, FolderRole::Archive).await;
+    assert_eq!(
+        archive.as_deref(),
+        Some("Old mail"),
+        "the server can't undo it"
+    );
 }

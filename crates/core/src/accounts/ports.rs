@@ -13,7 +13,8 @@ use my_mail_auth::{
     RefreshToken,
 };
 use my_mail_model::{
-    Account, AccountId, Capabilities, Identity, IdentityKey, MailServers, NewAccount,
+    Account, AccountId, Capabilities, DavServers, Identity, IdentityKey, MailServers, NewAccount,
+    Permissions,
 };
 use my_mail_store::{NotOnServer, Store, StoreError};
 use secrecy::SecretString;
@@ -64,6 +65,41 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
         mail: MailServers,
         anyway: bool,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Writes down that an entry of the keyring that no account has yet is to go ([`Store::note_entry_to_remove`]).
+    fn note_entry(&self, entry: Identity) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// The entries of the keyring that are to go and that no account uses.
+    fn entries_to_remove(&self) -> impl Future<Output = Result<Vec<Identity>, StoreError>> + Send;
+    /// The keyring has said that an entry is gone.
+    fn entry_removed(&self, entry: Identity)
+    -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Where the calendars and contacts of an account at a mail server are.
+    fn dav_servers(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<DavServers, StoreError>> + Send;
+
+    /// Gives an account at a mail server other servers for its calendars and contacts.
+    fn set_dav_servers(
+        &self,
+        id: AccountId,
+        servers: DavServers,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// What an account allowed when it signed in last.
+    fn permissions(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Permissions, StoreError>> + Send;
+
+    /// Notes what an account allowed, and what it can do with that.
+    fn set_granted(
+        &self,
+        id: AccountId,
+        permissions: Permissions,
+        can: Capabilities,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// What an account can do.
     fn capabilities(
@@ -133,6 +169,53 @@ impl Records for Store {
         // Its calendars and contacts stay where they are.
         let dav = self.dav_servers(id).await?;
         self.set_servers(id, mail, dav, anyway).await
+    }
+
+    fn note_entry(&self, entry: Identity) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Store::note_entry_to_remove(self, entry)
+    }
+
+    fn entries_to_remove(&self) -> impl Future<Output = Result<Vec<Identity>, StoreError>> + Send {
+        Store::entries_to_remove(self)
+    }
+
+    fn entry_removed(
+        &self,
+        entry: Identity,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Store::entry_removed(self, entry)
+    }
+
+    fn dav_servers(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<DavServers, StoreError>> + Send {
+        Store::dav_servers(self, id)
+    }
+
+    fn set_dav_servers(
+        &self,
+        id: AccountId,
+        servers: DavServers,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Store::set_dav_servers(self, id, servers)
+    }
+
+    fn permissions(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Permissions, StoreError>> + Send {
+        Store::permissions(self, id)
+    }
+
+    async fn set_granted(
+        &self,
+        id: AccountId,
+        permissions: Permissions,
+        can: Capabilities,
+    ) -> Result<(), StoreError> {
+        self.set_permissions(id, permissions).await?;
+        self.set_capabilities(id, can).await
     }
 
     fn capabilities(
@@ -254,10 +337,11 @@ impl Keyring {
         if let Some(store) = &*kept {
             return Ok(Arc::clone(store));
         }
-        let opened = Arc::new(match &self.bus {
+        let opened = match &self.bus {
             Bus::Session => CredentialStore::open().await?,
             Bus::Address(address) => CredentialStore::on_bus(address).await?,
-        });
+        };
+        let opened = Arc::new(opened);
         *kept = Some(Arc::clone(&opened));
         Ok(opened)
     }

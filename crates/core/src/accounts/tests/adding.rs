@@ -14,7 +14,7 @@ use secrecy::ExposeSecret as _;
 use super::internet::{Authority, Internet, Mail, PASSWORD, Page, Tls, settings_file};
 use super::support::{Bench, Call, Door, Op, Person, failed, unavailable};
 use crate::accounts::manager::{Input, adding::Step};
-use crate::accounts::tokens::Shared;
+use crate::accounts::tokens::{Davs, Google, Shared};
 use crate::accounts::{
     AddingCommand, AddingState, CheckFailure, CheckStep, FieldProblems, LocalProblem, ParentWindow,
     PasswordCard, ServerFields, SignInState, TypedPassword, TypedServers,
@@ -22,9 +22,9 @@ use crate::accounts::{
 use crate::{Command, Event};
 
 pub(super) const ANN: &str = "ann@example.org";
-const FILE: &str = "autoconfig.example.org/mail/config-v1.1.xml";
+pub(super) const FILE: &str = "autoconfig.example.org/mail/config-v1.1.xml";
 /// The mail servers the domain's own file names.
-const HOST: &str = "mail.example.net";
+pub(super) const HOST: &str = "mail.example.net";
 
 /// A manager with an internet in which `example.org` has its mail at `mail.example.net`.
 pub(super) struct World {
@@ -32,6 +32,10 @@ pub(super) struct World {
     pub(super) internet: Internet,
     pub(super) imap: Mail,
     pub(super) smtp: Mail,
+    /// How Google is reached, once a test has one.
+    pub(super) google: Option<Google>,
+    /// Who has calendars and contacts, once a test has somebody.
+    pub(super) dav: Option<Davs>,
 }
 
 /// Every folder with its role.
@@ -44,7 +48,7 @@ impl World {
         Self::with(|_, _| {}).await
     }
 
-    async fn with(change: impl FnOnce(&mut Mail, &mut Mail)) -> Self {
+    pub(super) async fn with(change: impl FnOnce(&mut Mail, &mut Mail)) -> Self {
         let mut internet = Internet::new().await;
         let acceptor = internet.root.server(&[HOST, "localhost"]);
         let mut imap = Mail::imap(Tls::First(acceptor.clone()));
@@ -61,6 +65,8 @@ impl World {
             internet,
             imap,
             smtp,
+            google: None,
+            dav: None,
         };
         world.connect(&world.bench).await;
         world
@@ -88,6 +94,12 @@ impl World {
         assert!(shared.discoverer.set(discoverer).is_ok());
         let tls = TlsClient::trusting(&self.internet.root.der).unwrap();
         assert!(shared.tls.set(tls).is_ok());
+        if let Some(dav) = &self.dav {
+            assert!(shared.davs.set(dav.clone()).is_ok());
+        }
+        if let Some(google) = &self.google {
+            assert!(shared.google.set(google.clone()).is_ok());
+        }
     }
 
     /// The manager stops and starts again, over the same database and keyring.
@@ -111,14 +123,14 @@ impl World {
         self.bench.send(Command::Adding(command));
     }
 
-    fn start(&self, address: &str) {
+    pub(super) fn start(&self, address: &str) {
         self.press(AddingCommand::Start {
             address: address.to_owned(),
             window: ParentWindow::none(),
         });
     }
 
-    fn type_password(&self, password: &str) {
+    pub(super) fn type_password(&self, password: &str) {
         self.press(AddingCommand::SignIn(typed(password)));
     }
 
@@ -165,12 +177,16 @@ impl World {
             AddingState::Added {
                 account,
                 asks_folders,
-            } => (account, asks_folders),
+                left_out,
+            } => {
+                assert!(left_out.is_nothing());
+                (account, asks_folders)
+            }
             other => panic!("expected the account, got {other:?}"),
         }
     }
 
-    async fn nothing_was_kept(&self) {
+    pub(super) async fn nothing_was_kept(&self) {
         assert_eq!(self.bench.rows().await.len(), 0);
         assert_eq!(self.bench.vault.secrets(), 0);
     }
@@ -250,12 +266,13 @@ async fn an_account_is_added_from_its_address_alone() {
     let AddingState::Added {
         account,
         asks_folders,
+        left_out,
     } = world.state().await
     else {
         panic!("not added");
     };
     assert_eq!(list, std::slice::from_ref(&account));
-    assert!(!asks_folders);
+    assert!(!asks_folders && left_out.is_nothing());
     assert_eq!(account.address, ANN);
     assert_eq!(account.kind, AccountKind::MailServer);
     assert_eq!(account.server.as_deref(), Some(HOST));

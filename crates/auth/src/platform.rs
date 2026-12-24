@@ -12,7 +12,11 @@ use crate::ids::{SignInRegistration, Tenant};
 /// Microsoft's global identity platform.
 const MICROSOFT: &str = "https://login.microsoftonline.com/";
 
-/// The scopes my-mail asks for (`docs/ARCHITECTURE.md` §5). `openid` and `profile` bring the ID
+/// What Microsoft puts before the name of a permission of Graph when it lists those it granted.
+const GRAPH: &str = "https://graph.microsoft.com/";
+
+/// The scopes my-mail asks every account for; what only some use is added when it is first used
+/// ([`SignInRequest::with_further`](crate::SignInRequest::with_further)) (`docs/ARCHITECTURE.md` §5). `openid` and `profile` bring the ID
 /// token with `oid`, `tid`, `preferred_username` and `name` (Microsoft: "the profile scope is
 /// required to receive" `oid` and `name`); `offline_access` brings the refresh token. Graph
 /// permissions are named without the `https://graph.microsoft.com/` prefix, which the platform
@@ -27,6 +31,47 @@ pub const SCOPES: &[&str] = &[
     "MailboxSettings.ReadWrite",
     "Calendars.ReadWrite",
 ];
+
+/// The one permission that is not Graph's: signing in to Outlook's mail server, for old mail that is brought in. It is asked for on the same
+/// page as the others, and has an access token of its own ([`Authenticator::imap_token`](crate::Authenticator::imap_token)).
+pub const IMAP_PERMISSION: &str = "https://outlook.office.com/IMAP.AccessAsUser.All";
+
+/// Whether an access token for Graph can carry this. A token is for one resource: "must all be from a single resource"; the page may name
+/// several.
+pub(crate) fn is_graphs(scope: &str) -> bool {
+    scope.starts_with(GRAPH) || !scope.contains("://")
+}
+
+/// Those of [`scope_line`] that a token for Graph is asked for with.
+pub(crate) fn graph_scope_line(further: &[String]) -> String {
+    let further: Vec<String> = further
+        .iter()
+        .filter(|scope| is_graphs(scope))
+        .cloned()
+        .collect();
+    scope_line(&further)
+}
+
+/// [`SCOPES`] and the further ones, each once, as the page is asked for them.
+pub(crate) fn scope_line(further: &[String]) -> String {
+    let mut scopes = SCOPES.to_vec();
+    for scope in further {
+        if !scopes.contains(&scope.as_str()) {
+            scopes.push(scope);
+        }
+    }
+    scopes.join(" ")
+}
+
+/// Whether `scope` is among those Microsoft granted. It names a permission of Graph with or without its address.
+#[must_use]
+pub fn is_granted<T: AsRef<str>>(granted: &[T], scope: &str) -> bool {
+    granted.iter().any(|one| {
+        let one = one.as_ref();
+        let name = one.strip_prefix(GRAPH).unwrap_or(one);
+        name.eq_ignore_ascii_case(scope)
+    })
+}
 
 /// The longest `login_hint` sent: a sign-in name is an address or a phone number.
 const MAX_LOGIN_HINT: usize = 256;
@@ -139,6 +184,8 @@ pub(crate) struct AuthorizeRequest<'a> {
     pub(crate) login_hint: Option<&'a str>,
     /// What a claims challenge asked for, base64 as Microsoft sent it.
     pub(crate) claims: Option<&'a str>,
+    /// What is asked for beside [`SCOPES`].
+    pub(crate) further: &'a [String],
 }
 
 /// The JSON of a claims challenge, for the `claims` parameter: Microsoft's documentation ("Claims
@@ -177,7 +224,7 @@ pub(crate) fn authorization_url(
             .append_pair("response_type", "code")
             .append_pair("redirect_uri", request.redirect_uri)
             .append_pair("response_mode", "query")
-            .append_pair("scope", &SCOPES.join(" "))
+            .append_pair("scope", &scope_line(request.further))
             .append_pair("state", request.state)
             .append_pair("code_challenge", request.code_challenge)
             .append_pair("code_challenge_method", "S256");
@@ -329,6 +376,7 @@ mod tests {
                 code_challenge: "challenge-value",
                 login_hint: None,
                 claims: None,
+                further: &[],
             },
         )
         .unwrap();
@@ -374,6 +422,7 @@ mod tests {
                         code_challenge: "c",
                         login_hint: hint,
                         claims: None,
+                        further: &[],
                     },
                 )
                 .unwrap(),
@@ -418,6 +467,7 @@ mod tests {
                         code_challenge: "c",
                         login_hint: Some("person@example.com"),
                         claims,
+                        further: &[],
                     },
                 )
                 .unwrap(),

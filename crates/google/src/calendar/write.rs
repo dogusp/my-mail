@@ -15,6 +15,7 @@ use reqwest::Method;
 use serde_json::{Map, Value, json};
 
 use super::draft::{EventChanges, EventDraft};
+use super::range::{EventChange, change};
 use super::record::{Entry, EventKind, EventRecord, Special, parse};
 use super::repeats::Repeats;
 use crate::client::CalendarClient;
@@ -119,9 +120,25 @@ impl<T: AccessTokens> CalendarClient<T> {
         id: &EventId,
         zone: &str,
     ) -> Result<Found, GoogleError> {
+        let Some(answer) = self.said(calendar, id).await? else {
+            return Ok(Found::Nothing);
+        };
+        match parse(answer, zone) {
+            Entry::Event(event) => Ok(Found::Event(event)),
+            Entry::Cancelled(_) => Ok(Found::Cancelled),
+            Entry::Unreadable(_) => Err(UNREADABLE),
+        }
+    }
+
+    /// What Google says of an event; `None` when it is not there and its calendar is.
+    async fn said(
+        &self,
+        calendar: &CalendarId,
+        id: &EventId,
+    ) -> Result<Option<Value>, GoogleError> {
         let request = self.events(Method::GET, calendar, [id.as_str()]);
-        let answer = match self.json(request).await {
-            Ok(answer) => answer,
+        match self.json(request).await {
+            Ok(answer) => Ok(Some(answer)),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 // "404 … the user attempts to access a calendar that they don't have access to" reads the same. Of
                 // an event nobody can look for nothing is known.
@@ -129,14 +146,9 @@ impl<T: AccessTokens> CalendarClient<T> {
                     .events(Method::GET, calendar, [])
                     .query("maxResults", "1");
                 self.json(calendar).await?;
-                return Ok(Found::Nothing);
+                Ok(None)
             }
-            Err(error) => return Err(error),
-        };
-        match parse(answer, zone) {
-            Entry::Event(event) => Ok(Found::Event(event)),
-            Entry::Cancelled(_) => Ok(Found::Cancelled),
-            Entry::Unreadable(_) => Err(UNREADABLE),
+            Err(error) => Err(error),
         }
     }
 
@@ -156,6 +168,25 @@ impl<T: AccessTokens> CalendarClient<T> {
             Found::Event(event) => Some(*event),
             Found::Cancelled | Found::Nothing => None,
         })
+    }
+
+    /// The same as a round would say it, one that was called off or cannot be read included. A meeting that differs from
+    /// its series is one here; one that does not is said with the id Google gives it. `zone` as with [`Self::event`].
+    ///
+    /// # Errors
+    ///
+    /// Any [`GoogleError`]; [`ErrorKind::NotFound`] is about the calendar.
+    pub async fn event_now(
+        &self,
+        calendar: &CalendarId,
+        id: &EventId,
+        zone: &str,
+    ) -> Result<EventChange, GoogleError> {
+        let Some(answer) = self.said(calendar, id).await? else {
+            return Ok(EventChange::Removed { id: id.clone() });
+        };
+        Ok(change(parse(answer, zone))
+            .unwrap_or_else(|| EventChange::Unreadable { id: id.clone() }))
     }
 
     /// Makes an event with the id `id` ([`EventId::random`], stored beforehand). With people in it they are

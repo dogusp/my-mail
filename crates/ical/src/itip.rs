@@ -35,6 +35,7 @@ use crate::series::{Ids, InstanceId, Series};
 use crate::time::CalendarTime;
 use crate::zone::ZoneSource;
 
+mod outside;
 mod trust;
 
 use trust::Which;
@@ -374,7 +375,7 @@ impl Message {
     /// and its bytes.
     ///
     /// A part is one only when both name the same method (RFC 6047 2.4), and it is about an event. A calendar that somebody
-    /// sent along (`PUBLISH`) asks nothing, and what can't be read says nothing: these are files. Many programs send
+    /// sent along (`PUBLISH`) asks nothing, and what can't be read whole says nothing: these are files. Many programs send
     /// the same twice, as a version of the text and as a file: that is one.
     #[must_use]
     pub fn of_mail<'a>(parts: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> InMail {
@@ -386,6 +387,10 @@ impl Message {
             let Ok(Some(message)) = Self::read(bytes) else {
                 continue;
             };
+            // What is missing at its end could be another day, or who is invited.
+            if message.calendar.is_cut() {
+                continue;
+            }
             let is_event = !message.calendar.series.is_empty();
             if message.method != method || method == Method::Publish || !is_event {
                 continue;
@@ -1594,16 +1599,36 @@ impl Series {
         true
     }
 
-    /// The invitation to everybody in it, or the news of a change. Without the user's own reminders.
+    /// This series as `who` may see it, who is invited to it as a whole: without the occurrences they are not invited to. `None` when
+    /// they are left out of all later ones at once, which can't be said to them this way.
+    #[must_use]
+    pub fn seen_by(&self, who: &Address, own: &TimeZone) -> Option<Self> {
+        let mut seen = self.clone();
+        if self.master.is_none() {
+            return Some(seen);
+        }
+        for event in self.changed.iter().filter(|event| !is_invited(event, who)) {
+            let which = event.occurrence();
+            if which.as_ref().is_some_and(|which| which.and_later) {
+                return None;
+            }
+            let id = which.and_then(|which| self.id_of(&which.original, own));
+            if let Some(id) = id {
+                seen.leave_out(id, own);
+            }
+        }
+        // Whatever could or could not be left out by its day: nothing of the others stays.
+        seen.changed.retain(|event| is_invited(event, who));
+        Some(seen)
+    }
+
+    /// The invitation to everybody in it, or the news of a change. Of the event it has what others may see, and nothing else.
+    /// Guests who are not invited to every occurrence get that of [`Series::seen_by`].
     #[must_use]
     pub fn to_request(&self, now: Timestamp) -> Calendar {
         let mut series = self.clone();
         for event in series.events_mut() {
             prepare(event, now);
-            event
-                .component
-                .components_mut()
-                .retain(|inside| !inside.is("VALARM"));
         }
         message(&series, Method::Request)
     }
@@ -1776,35 +1801,18 @@ impl Series {
 
 fn message(series: &Series, method: Method) -> Calendar {
     let mut calendar = series.to_calendar();
-    calendar.keep_only_zones();
+    calendar.keep_only_zones(outside::keep_the_clock);
+    for event in calendar.series.iter_mut().flat_map(Series::events_mut) {
+        outside::keep_what_is_seen(&mut event.component, method);
+    }
     calendar.set_method(Some(method.name()));
     calendar
 }
 
-/// What goes out says when it was said, and not what the user keeps for themselves.
+/// What goes out says when it was said.
 fn prepare(event: &mut Event, now: Timestamp) {
     let now = CalendarTime::from_moment(now).value();
     event.component.set(Property::raw("DTSTAMP", now));
-    event.component.remove(trust::UNPROVED);
-    event.component.remove(trust::PROVED);
-    for property in event.component.properties_mut() {
-        if property.is("ATTENDEE") {
-            for name in [
-                ANSWERED,
-                trust::UNPROVED,
-                "X-RESPONSE-COMMENT",
-                "SCHEDULE-STATUS",
-                "SCHEDULE-AGENT",
-                "SCHEDULE-FORCE-SEND",
-            ] {
-                property.set_parameter(name, None);
-            }
-        } else if property.is("ORGANIZER") {
-            for name in ["SCHEDULE-STATUS", "SCHEDULE-AGENT", "SCHEDULE-FORCE-SEND"] {
-                property.set_parameter(name, None);
-            }
-        }
-    }
 }
 
 /// Leaves what an answer or a cancellation needs (RFC 5546 3.2.3, 3.2.5): not the text, the files or the user's own.

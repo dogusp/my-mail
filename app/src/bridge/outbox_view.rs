@@ -133,7 +133,8 @@ impl OutboxView {
         };
         // Percents and seconds are not news.
         let account = self.data.name(message.account);
-        let title = words::explained(
+        let title = words::explained_at(
+            self.data.at_server(message.account).as_ref(),
             &message.state,
             account,
             &Calendar::system(my_mail_core::Timestamp::now()),
@@ -231,7 +232,12 @@ impl OutboxView {
         let row = |message: &OutboxMessage| {
             let (person, initials) = words::people(&message.people);
             let account = self.data.name(message.account);
-            let (kind, state_text) = words::outbox_state(&message.state, account, calendar);
+            let (kind, state_text) = words::outbox_state_at(
+                self.data.at_server(message.account).as_ref(),
+                &message.state,
+                account,
+                calendar,
+            );
             let subject = subject(&message.subject);
             let time = calendar.time(message.queued_at);
             Row {
@@ -262,7 +268,8 @@ impl OutboxView {
             };
         };
         let name = self.data.name(message.account);
-        let card: Explained = words::explained(&message.state, name, calendar);
+        let server = self.data.at_server(message.account);
+        let card: Explained = words::explained_at(server.as_ref(), &message.state, name, calendar);
         let account = self.data.account(message.account);
         let sender = account.map_or("", |account| &*account.display_name);
         let address = account.map_or("", |account| &*account.address);

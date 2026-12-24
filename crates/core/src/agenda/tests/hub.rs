@@ -281,7 +281,7 @@ impl Bench {
             .with_retry(once);
         let opened = open(Parts {
             store: store.clone(),
-            clients: Clients::new(graph),
+            clients: Clients::new(graph, store.clone()),
             mailboxes: mailboxes.subscribe(),
             network: network.subscribe(),
             settings: settings.subscribe(),

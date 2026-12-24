@@ -24,6 +24,7 @@ use crate::draft_rows::ROWS_HERE;
 use crate::list;
 use crate::sync;
 
+pub(crate) mod begun;
 mod bulk;
 pub(crate) mod deletions;
 mod folder_order;

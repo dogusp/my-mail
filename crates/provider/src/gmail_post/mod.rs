@@ -109,16 +109,26 @@ impl GmailPost {
             Some(State::Laid(laid) | State::Handed(laid, _)) => {
                 return self.lay_again(letter, laid).await;
             }
-            Some(State::Asked { since, at }) => {
-                if let Some(draft) = self.find(letter, *since, *at).await? {
-                    return self.look_at(letter, draft).await;
+            Some(State::Asked { since, at, named }) => {
+                if let Some(found) = self.find(named, *since, *at).await? {
+                    return self.take(letter, found).await;
+                }
+                if !named.contains(letter.internet_id()) {
+                    // The earlier request can still come through, so both are looked for from now on.
+                    let mut named = named.clone();
+                    named.push(letter.internet_id().clone());
+                    let (since, at) = (*since, *at);
+                    note(AtGmail(State::Asked { since, at, named }))
+                        .await
+                        .map_err(GmailPostError::NotMarked)?;
                 }
                 *since
             }
             None => {
                 let since = self.client.profile().await?.history_id;
                 let at = Timestamp::now();
-                note(AtGmail(State::Asked { since, at }))
+                let named = vec![letter.internet_id().clone()];
+                note(AtGmail(State::Asked { since, at, named }))
                     .await
                     .map_err(GmailPostError::NotMarked)?;
                 since
@@ -133,8 +143,9 @@ impl GmailPost {
         match made {
             Ok(draft) => self.look_at(letter, draft).await,
             Err(error @ GmailError::OutcomeUnknown(_)) => {
-                match self.find(letter, since, Timestamp::now()).await {
-                    Ok(Some(draft)) => self.look_at(letter, draft).await,
+                let named = std::slice::from_ref(letter.internet_id());
+                match self.find(named, since, Timestamp::now()).await {
+                    Ok(Some((draft, _))) => self.look_at(letter, draft).await,
                     // It is looked for again before another is made.
                     _ => Err(error.into()),
                 }
@@ -199,13 +210,26 @@ impl GmailPost {
         }
     }
 
-    /// The draft a request without an answer made.
-    async fn find(
+    /// Takes a draft that was found by one of our names: what lies in it is this sealing, or an earlier one that it replaces.
+    async fn take(
         &self,
         letter: &GmailLetter,
+        (draft, lies_there): (Draft, InternetId),
+    ) -> Result<AtGmail, GmailPostError> {
+        if lies_there == *letter.internet_id() {
+            self.look_at(letter, draft).await
+        } else {
+            self.lay_into(letter, &draft).await
+        }
+    }
+
+    /// The draft that a request without an answer made for one of the sealings `named`, and which one lies in it.
+    async fn find(
+        &self,
+        named: &[InternetId],
         since: HistoryId,
         at: Timestamp,
-    ) -> Result<Option<Draft>, GmailPostError> {
+    ) -> Result<Option<(Draft, InternetId)>, GmailPostError> {
         let drafts = match self.client.drafts_made_since(since).await {
             Err(GmailError::HistoryExpired(_)) => {
                 // Days ago: Gmail's search knows it by now.
@@ -213,9 +237,12 @@ impl GmailPost {
                     at = at.unix_millis(),
                     "the history is gone; searching for a draft"
                 );
-                let named = format!("rfc822msgid:{}", letter.internet_id().as_str());
-                let query = ListQuery::labelled(SystemLabel::Draft).matching(&named);
-                let found = self.client.all_messages(&query).await?;
+                let mut found = Vec::new();
+                for id in named {
+                    let words = format!("rfc822msgid:{}", id.as_str());
+                    let query = ListQuery::labelled(SystemLabel::Draft).matching(&words);
+                    found.extend(self.client.all_messages(&query).await?);
+                }
                 let mut drafts = if found.is_empty() {
                     Vec::new()
                 } else {
@@ -230,18 +257,20 @@ impl GmailPost {
         for drafts in drafts.chunks(AT_A_TIME) {
             let ids: Vec<MessageId> = drafts.iter().map(|one| one.message_id.clone()).collect();
             let messages = self.client.message_summaries(&ids).await?;
-            let named = drafts.iter().zip(messages).filter(|(_, message)| {
-                message
-                    .as_ref()
-                    .is_some_and(|message| is_named(message, letter.internet_id()))
-            });
-            ours.extend(named.map(|(draft, _)| draft.clone()));
+            for (draft, message) in drafts.iter().zip(messages) {
+                let name = message.and_then(|message| name_of(&message));
+                let name = name.filter(|name| named.contains(name));
+                ours.extend(name.map(|name| (draft.clone(), name)));
+            }
         }
         if ours.len() > 1 {
             // A request came through after it was given up. The others stay: nothing is removed on a guess.
             tracing::warn!(count = ours.len(), "a message lies in several drafts");
         }
-        Ok(ours.into_iter().next())
+        // The latest sealing: with it the least is left to do.
+        Ok(ours
+            .into_iter()
+            .max_by_key(|(_, name)| named.iter().position(|one| one == name)))
     }
 
     /// The draft that was made holds the message, as a look shows and not as the answer says.
@@ -270,7 +299,8 @@ impl GmailPost {
     /// nobody can know from now on whether the message was sent. When it fails, nothing leaves. A message whose earlier attempt is
     /// not settled can be sent again with what was stored then: it is the same draft, which goes once.
     ///
-    /// When `stop` completes it ends at once, with whichever is true. Without a wish to stop it is [`pending`](std::future::pending).
+    /// When `stop` completes it ends at once, with whichever is true. A mark that is being written is written to the end; then it is
+    /// "not sent", though the mark is there: whoever stores this end puts back what was stored before. Without a wish to stop it is [`pending`](std::future::pending).
     pub async fn send<M, F>(
         &self,
         at: &AtGmail,
@@ -313,6 +343,11 @@ impl GmailPost {
         let handed = AtGmail(State::Handed(laid.clone(), attempt.clone()));
         if let Err(error) = mark(handed).await {
             return GmailDelivery::NotSent(GmailPostError::NotMarked(error));
+        }
+        tokio::select! {
+            biased;
+            () = &mut stop => return GmailDelivery::NotSent(GmailPostError::Stopped),
+            () = std::future::ready(()) => {}
         }
         let sent = tokio::select! {
             biased;
@@ -383,9 +418,12 @@ impl GmailPost {
     }
 }
 
+fn name_of(message: &Message) -> Option<InternetId> {
+    message.headers.get("Message-ID").and_then(InternetId::new)
+}
+
 fn is_named(message: &Message, id: &InternetId) -> bool {
-    let header = message.headers.get("Message-ID");
-    header.and_then(InternetId::new).as_ref() == Some(id)
+    name_of(message).as_ref() == Some(id)
 }
 
 fn server_id(id: &MessageId) -> Option<ServerId> {

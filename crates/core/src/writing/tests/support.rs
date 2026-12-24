@@ -1,7 +1,7 @@
 //! A mailbox that behaves as Microsoft Graph's does, as far as writing needs it, and can fail or
 //! stop answering at any request; and a bench that runs the hub against it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,8 @@ use my_mail_model::{
     FlagStatus, FolderId, FolderName, FolderRole, IdentityKey, Importance, Mailbox as Person,
     MessageId, NewAccount, Preview, RemoteFolder, RemoteMessage, Subject, Timestamp,
 };
+use my_mail_provider::Client;
+use my_mail_provider::imap::AnyCredentials;
 use my_mail_store::{FolderChange, FolderPage, MessageChange, MessagePage, Store};
 use my_mail_sync::Connectivity;
 use serde_json::{Value, json};
@@ -26,6 +28,8 @@ use tokio::task::JoinHandle;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
 use super::super::*;
+use crate::accounts::tokens::Reached;
+use crate::mail::At;
 use crate::{Event, Events};
 
 pub(super) const PATIENCE: Duration = Duration::from_mins(3);
@@ -65,19 +69,21 @@ pub(super) struct Mail {
     /// What it answers.
     pub(super) answers: Option<String>,
     pub(super) key: Option<String>,
+    /// Its `Message-ID` without the brackets, at a server where a message is known by it.
+    pub(super) internet_id: Option<String>,
     /// Whose mailbox it is in, by [`Tokens::of`]: nobody else finds it there. 0 is everybody's.
     pub(super) owner: u8,
-    modified: u64,
+    pub(super) modified: u64,
     pub(super) files: Vec<Attached>,
     /// What another device did that no request has asked for since.
-    unseen: Unseen,
-    looked: Looked,
+    pub(super) unseen: Unseen,
+    pub(super) looked: Looked,
 }
 
 /// Graph has no "only if unchanged", so what another device does between my-mail's last look and the
 /// write right after it is not seen. [`Looked`] tells that gap from any other.
 #[derive(Debug, Clone, Copy, Default)]
-struct Unseen {
+pub(super) struct Unseen {
     text: bool,
     files: bool,
     sending: bool,
@@ -87,7 +93,7 @@ struct Unseen {
 /// it had its token already at that look, was not sent before in vain, and a file is only added or taken out
 /// right after it was asked whether the message still is a draft.
 #[derive(Debug, Clone, Default)]
-struct Looked {
+pub(super) struct Looked {
     /// The number of the token that asked for its text, and for its files.
     text: usize,
     files: usize,
@@ -982,6 +988,15 @@ pub(super) struct Tokens {
     /// How long each takes.
     pub(super) wait: Arc<Mutex<Duration>>,
     owner: u8,
+    /// Where the account is, if not at Microsoft.
+    server: Option<Arc<MailServerAt>>,
+}
+
+/// A mail server, and what `crates/sync` would tell its client of the folders there.
+struct MailServerAt {
+    reached: Reached,
+    credentials: AnyCredentials,
+    paths: HashMap<my_mail_model::ServerId, String>,
 }
 
 /// How many tokens there were: each request says when it got its own.
@@ -1017,8 +1032,8 @@ impl OutboxGate {
     }
 }
 
-/// Holds the next request that asks for a token until it is opened.
-#[derive(Default)]
+/// Holds the next request that asks for a token, or whatever comes to it, until it is opened.
+#[derive(Debug, Default)]
 pub(super) struct Gate {
     reached: Notify,
     opened: Notify,
@@ -1028,6 +1043,12 @@ impl Gate {
     pub(super) async fn reached(&self) {
         let reached = tokio::time::timeout(PATIENCE, self.reached.notified());
         reached.await.expect("something is asked for");
+    }
+
+    /// Stands here until it is opened.
+    pub(super) async fn pass(&self) {
+        self.reached.notify_one();
+        self.opened.notified().await;
     }
 
     pub(super) fn open(&self) {
@@ -1042,6 +1063,22 @@ impl Tokens {
             owner,
             ..Self::default()
         }
+    }
+
+    /// Those of an account at a mail server, whose folders are at `paths`.
+    pub(super) fn at_server(
+        mut self,
+        reached: Reached,
+        paths: HashMap<my_mail_model::ServerId, String>,
+        credentials: impl FnOnce(Self) -> AnyCredentials,
+    ) -> Self {
+        let credentials = credentials(self.clone());
+        self.server = Some(Arc::new(MailServerAt {
+            reached,
+            credentials,
+            paths,
+        }));
+        self
     }
 
     pub(super) fn problem(&self, problem: Option<TokenProblem>) {
@@ -1076,8 +1113,7 @@ impl AccessTokens for Tokens {
         };
         async move {
             if let Some(gate) = gate {
-                gate.reached.notify_one();
-                gate.opened.notified().await;
+                gate.pass().await;
             }
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
@@ -1107,6 +1143,12 @@ impl Mailbox for Tokens {
 
     fn refused(&self, _claims: Option<String>) {
         *self.refused.lock().unwrap() += 1;
+    }
+
+    fn at(&self) -> At {
+        self.server.as_ref().map_or(At::Microsoft, |server| {
+            At::Server(Box::new(server.reached.clone()), server.credentials.clone())
+        })
     }
 }
 
@@ -1179,6 +1221,58 @@ pub(super) fn person(name: &str, address: &str) -> Person {
 }
 
 // ----- The bench -----
+
+/// What the disk can refuse on the way of a mail (`sending-smtp.md` §4.2), one thing at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// That an attempt begins.
+    Begin,
+    /// That there are parcels.
+    Seal,
+    /// That the end of one may leave.
+    Mark,
+    /// What came of it.
+    Settle,
+    /// That it is to go a second time.
+    Again,
+    /// That they are thrown away.
+    Unseal,
+    /// What became of the copy in Sent.
+    SetCopy,
+}
+
+impl Refusal {
+    pub(super) const OF_PARCELS: [Self; 6] = [
+        Self::Seal,
+        Self::Mark,
+        Self::Settle,
+        Self::Again,
+        Self::Unseal,
+        Self::SetCopy,
+    ];
+
+    /// The statement that does it, as a trigger names it.
+    const fn statement(self) -> &'static str {
+        match self {
+            Self::Begin => {
+                "UPDATE OF state ON outbox \
+                 WHEN NEW.state LIKE 'sending%' AND OLD.state NOT LIKE 'sending%'"
+            }
+            Self::Seal => "INSERT ON parcels",
+            Self::Mark => {
+                "UPDATE OF marked_at ON parcels \
+                 WHEN OLD.marked_at IS NULL AND NEW.marked_at IS NOT NULL AND NEW.state = OLD.state"
+            }
+            Self::Settle => {
+                "UPDATE OF state, marked_at ON parcels WHEN NEW.may_be_out = OLD.may_be_out \
+                 AND (NEW.state <> OLD.state OR OLD.marked_at IS NOT NULL AND NEW.marked_at IS NULL)"
+            }
+            Self::Again => "UPDATE OF may_be_out ON parcels WHEN NEW.may_be_out > OLD.may_be_out",
+            Self::Unseal => "DELETE ON parcels",
+            Self::SetCopy => "UPDATE OF copy ON parcels WHEN NEW.copy <> OLD.copy",
+        }
+    }
+}
 
 pub(super) struct Bench {
     pub(super) graph: Graph,
@@ -1307,6 +1401,18 @@ impl Bench {
 
     pub(super) fn tokens(&self) -> Tokens {
         self.mailboxes.borrow()[0].1.clone()
+    }
+
+    /// A client of the first account beside the hub's.
+    pub(super) fn graph_client(&self) -> my_mail_graph::GraphClient<Tokens> {
+        my_mail_graph::GraphClient::new(graph_at(&self.server), self.tokens()).unwrap()
+    }
+
+    /// A client of this account as the hub makes one.
+    pub(super) fn client_of(&self, account: AccountId, tokens: &Tokens) -> Client<Tokens> {
+        let clients = Clients::new(graph_at(&self.server), self.store.clone());
+        learn_folders(&clients, account, tokens);
+        clients.mailbox(account, tokens).unwrap()
     }
 
     pub(super) async fn second_account(&self) -> AccountId {
@@ -1545,6 +1651,35 @@ impl Bench {
         self.database().execute_batch(sql).unwrap();
     }
 
+    /// The same, where it may be refused.
+    pub(super) fn try_execute(&self, sql: &str) -> rusqlite::Result<()> {
+        self.database().execute_batch(sql)
+    }
+
+    /// The disk does not take this until [`Self::allow`].
+    pub(super) fn refuse(&self, what: Refusal) {
+        let on = what.statement();
+        self.execute(&format!(
+            "CREATE TRIGGER refuse_{what:?} BEFORE {on} BEGIN SELECT RAISE(FAIL, 'full'); END;"
+        ));
+    }
+
+    pub(super) fn allow(&self, what: Refusal) {
+        self.execute(&format!("DROP TRIGGER refuse_{what:?};"));
+    }
+
+    /// The files of all parcels are cut short, as by a disk that lost their ends.
+    pub(super) fn cut_parcels(&self) {
+        let database = self.database();
+        let mut rows = database.prepare("SELECT file FROM parcels").unwrap();
+        let names = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        for name in names {
+            let path = self.data().join("drafts").join(name.unwrap());
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+        }
+    }
+
     fn database(&self) -> rusqlite::Connection {
         let database = rusqlite::Connection::open(self.data().join("mail.db")).unwrap();
         // Longer than any write that is slow on purpose.
@@ -1672,6 +1807,27 @@ impl Bench {
     }
 }
 
+fn graph_at(server: &MockServer) -> GraphConfig {
+    let base = url::Url::parse(&format!("{}/v1.0", server.uri())).unwrap();
+    GraphConfig::default()
+        .with_endpoint(GraphEndpoint::at(base).unwrap())
+        .with_retry(RetryPolicy::new(
+            1,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        ))
+}
+
+/// The hub's client of an account at a mail server knows its folders by the sync, which does not run here.
+fn learn_folders(clients: &Clients<Tokens>, account: AccountId, tokens: &Tokens) {
+    if let Some(server) = &tokens.server
+        && let Ok(client) = clients.mailbox(account, tokens)
+        && let Some(paths) = client.paths()
+    {
+        paths.renew(server.paths.clone());
+    }
+}
+
 type Running = (mpsc::UnboundedSender<Input>, Events, JoinHandle<()>);
 
 fn start(
@@ -1685,19 +1841,15 @@ fn start(
     ),
     mail: mpsc::UnboundedSender<crate::mail::Input>,
 ) -> Running {
-    let base = url::Url::parse(&format!("{}/v1.0", server.uri())).unwrap();
-    let graph = GraphConfig::default()
-        .with_endpoint(GraphEndpoint::at(base).unwrap())
-        .with_retry(RetryPolicy::new(
-            1,
-            Duration::from_millis(5),
-            Duration::from_millis(50),
-        ));
     let (tx, rx) = mpsc::unbounded_channel();
+    let clients = Clients::new(graph_at(server), store.clone());
+    for (account, tokens) in mailboxes.borrow().iter() {
+        learn_folders(&clients, *account, tokens);
+    }
     let opened = super::super::open(Parts {
         config: config.clone(),
         store: store.clone(),
-        clients: Clients::new(graph),
+        clients,
         mailboxes: mailboxes.subscribe(),
         network: network.subscribe(),
         settings: settings.subscribe(),

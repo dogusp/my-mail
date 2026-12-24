@@ -17,8 +17,12 @@ mod drafts;
 mod hub;
 mod view;
 
+use my_mail_gmail::GmailConfig;
 use my_mail_graph::{AccessTokens, GraphConfig};
-use my_mail_model::{AccountId, FolderRole};
+use my_mail_imap::ImapServer;
+use my_mail_model::{AccountId, EmailAddress, FolderRole};
+use my_mail_net::TlsClient;
+use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
 use my_mail_store::{Store, Touched};
 use my_mail_sync::{Connectivity, SyncConfig};
@@ -26,8 +30,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub use actions::{
     AccountCategories, ActionCommand, ActionDone, ActionEvent, ActionFailed, ActionUndone,
-    Category, CategoryProblem, FolderProblem, Question, QuestionId, QuestionKind, Selection,
-    SelectionFacts, UndoHistory, WaitingChanges,
+    Category, CategoryProblem, FolderProblem, NamedFolder, Question, QuestionId, QuestionKind,
+    Selection, SelectionFacts, UndoHistory, WaitingChanges,
 };
 pub use view::{
     AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
@@ -100,6 +104,22 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
     fn at(&self) -> At {
         At::Microsoft
     }
+
+    /// How old mail gets into an account at Microsoft, which is by its mail server alone; `None` where that isn't allowed, or isn't
+    /// needed. `address` is the account's.
+    fn imap_beside_graph(
+        &self,
+        _address: &EmailAddress,
+    ) -> impl Future<Output = Option<Beside>> + Send {
+        std::future::ready(None)
+    }
+}
+
+/// A mail server beside Microsoft Graph, with what it is signed in with.
+pub(crate) struct Beside {
+    pub(crate) server: ImapServer,
+    pub(crate) tls: TlsClient,
+    pub(crate) credentials: AnyCredentials,
 }
 
 /// Where an account's mail is.
@@ -109,6 +129,8 @@ pub(crate) enum At {
     Microsoft,
     /// At a mail server, with what it is signed in with.
     Server(Box<Reached>, AnyCredentials),
+    /// Behind the Gmail API, with what gives its access tokens.
+    Gmail(Box<GmailConfig>, AnyTokens),
     /// Nowhere for the moment: the account's servers are being changed.
     Paused,
     /// Nowhere any more: another speaks for the account now, or it was removed.
@@ -235,6 +257,10 @@ fn without_mail(command: &ActionCommand) -> Option<ActionEvent> {
         ActionCommand::CreateFolder { request, .. }
         | ActionCommand::RenameFolder { request, .. }
         | ActionCommand::MoveFolder { request, .. } => ActionEvent::FolderAnswer {
+            request: *request,
+            result: Err(FolderProblem::Gone),
+        },
+        ActionCommand::NameFolders { request, .. } => ActionEvent::FoldersNamed {
             request: *request,
             result: Err(FolderProblem::Gone),
         },

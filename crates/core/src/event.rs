@@ -1,9 +1,11 @@
 //! Events: what the core tells the interface.
 
+use my_mail_model::AccountId;
 use tokio::sync::mpsc;
 
 use crate::accounts::{
-    AccountSummary, AccountsProblem, AddingState, KeyringState, RemovalFacts, SignInState,
+    AccountPage, AccountPermissions, AccountSummary, AccountsProblem, AddingState, Beside,
+    KeyringState, RemovalFacts, SignInState,
 };
 use crate::agenda::AgendaEvent;
 use crate::app::AppEvent;
@@ -44,6 +46,18 @@ pub enum Event {
     /// Which card of adding an account by its address is shown
     /// ([`Command::Adding`](crate::Command::Adding)).
     Adding(AddingState),
+    /// How it stands with the calendars and contacts beside an account's mail server
+    /// ([`Command::Beside`](crate::Command::Beside)). It also comes by itself after such an account was added.
+    Beside(Beside),
+    /// What an account allows ([`Command::Permission`](crate::Command::Permission)). It also comes by itself when that changed.
+    Permissions(AccountPermissions),
+    /// What an account's own page shows ([`Command::ShowAccount`](crate::Command::ShowAccount)).
+    AccountPage {
+        /// The account.
+        account: AccountId,
+        /// What it shows; the technical detail when the mail database failed.
+        page: Result<AccountPage, String>,
+    },
     /// What removing an account would lose
     /// ([`Command::DescribeRemoval`](crate::Command::DescribeRemoval)), as it was when asked.
     Removal(RemovalFacts),
@@ -109,6 +123,9 @@ impl Event {
             Self::Accounts(_) => "Accounts",
             Self::SignIn(_) => "SignIn",
             Self::Adding(_) => "Adding",
+            Self::Beside(_) => "Beside",
+            Self::Permissions(_) => "Permissions",
+            Self::AccountPage { .. } => "AccountPage",
             Self::Removal(_) => "Removal",
             Self::AccountRemoved(_) => "AccountRemoved",
             Self::AccountMoved { .. } => "AccountMoved",

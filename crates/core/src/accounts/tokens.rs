@@ -17,25 +17,36 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, OnceLock, PoisonError};
 
 use my_mail_auth::{
     AccessToken, AccountIdentity, AccountSecret, AuthError, AuthErrorKind, Authenticator,
-    CredentialStoreError, RefreshToken, RefreshTokenStore, Session, SignInRegistration, SignedIn,
+    CredentialStoreError, GoogleClientSecret, RefreshToken, RefreshTokenStore, Session,
+    SignInRegistration, SignedIn,
 };
+use my_mail_dav::{Dav, DavError, Finder, Limits as DavLimits, Service};
 use my_mail_discover::Discoverer;
+use my_mail_gmail::sign_in::{
+    GoogleAccount, GoogleAuthenticator, GoogleClient, GoogleSession, GoogleTokenStore,
+    SignInConfig, SignInError, SignInErrorKind, SignedIn as GoogleSignedIn,
+};
+use my_mail_gmail::{
+    AccessTokens as GoogleTokens, GmailConfig, TokenProblem as GoogleTokenProblem,
+    TokenUnavailable as GoogleUnavailable,
+};
 use my_mail_graph::{AccessTokens, TokenProblem, TokenUnavailable};
-use my_mail_imap::{CredentialProblem, CredentialUnavailable, Credentials, ImapServer};
-use my_mail_model::{AccountId, Capabilities, Identity, MailServer};
-use my_mail_net::{Credential, TlsClient};
+use my_mail_imap::{CredentialProblem, CredentialUnavailable, Credentials, ImapServer, Security};
+use my_mail_model::{AccountId, Capabilities, EmailAddress, Identity, MailServer};
+use my_mail_net::{Credential, Host, Reach, TlsClient};
+use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
 
 use super::ports::Vault;
-use crate::mail::{At, Mailbox};
+use crate::mail::{At, Beside, Mailbox};
 
 /// Why no access token could be had.
 #[derive(Debug, thiserror::Error)]
@@ -49,10 +60,16 @@ pub(crate) enum TokenError {
     /// Microsoft could not be asked, or refused for another reason (offline, throttled, …).
     #[error("no access token")]
     Auth(#[source] AuthError),
+    /// Google could not be asked, or refused for another reason.
+    #[error("no access token from Google")]
+    Google(#[source] SignInError),
     /// The account was removed, or signed in anew; this service is retired. The account's
     /// current service, if it has one, is asked for again ([`Shared::tokens`]).
     #[error("the account was removed or signed in anew")]
     Retired,
+    /// The user has to allow this in the browser (again); everything else of the account goes on.
+    #[error("the account doesn't allow this")]
+    NotAllowed,
     /// It was asked for a token and has a password, or the other way round.
     #[error("the account signs in in another way")]
     OtherWay,
@@ -65,6 +82,10 @@ pub(crate) enum Told {
     NeedsSignIn(AccountId),
     /// The keyring's entry shows a change of the servers that did not end.
     Unsettled(AccountId),
+    /// Microsoft no longer gives the account what it was allowed beside its mail.
+    FurtherRefused(AccountId),
+    /// The same for old mail alone ([`TokenService::imap_token`]).
+    OldMailRefused(AccountId),
     /// How the keyring was when a refresh token was read.
     Keyring(Seen),
 }
@@ -124,16 +145,105 @@ impl<V: Vault> RefreshTokenStore for SessionVault<V> {
     }
 }
 
+/// How Google is reached.
+#[derive(Clone)]
+pub(crate) struct Google {
+    pub(crate) authenticator: GoogleAuthenticator,
+    pub(crate) gmail: GmailConfig,
+}
+
+impl Google {
+    pub(crate) fn new() -> Result<Self, SignInError> {
+        Ok(Self {
+            authenticator: GoogleAuthenticator::new(SignInConfig::default())?,
+            gmail: GmailConfig::default(),
+        })
+    }
+}
+
+/// How servers of calendars and contacts are found and reached.
+#[derive(Debug, Clone)]
+pub(crate) struct Davs {
+    pub(crate) finder: Finder,
+    /// The tests' own network.
+    #[cfg(test)]
+    pub(crate) network: my_mail_dav::TestNetwork,
+}
+
+impl Davs {
+    #[cfg(not(test))]
+    pub(crate) async fn load() -> Result<Self, DavError> {
+        let finder = Finder::load().await?;
+        Ok(Self { finder })
+    }
+
+    /// In a test nothing is reached that the test didn't put up.
+    #[cfg(test)]
+    pub(crate) fn load() -> std::future::Ready<Result<Self, DavError>> {
+        std::future::ready(Err(DavError::NoClient))
+    }
+
+    /// A client for one service. Nothing is asked yet.
+    pub(crate) async fn client(
+        &self,
+        service: Service,
+        credential: Credential,
+        limits: DavLimits,
+    ) -> Result<Dav, DavError> {
+        #[cfg(test)]
+        return Dav::for_tests(self.network.clone(), service, credential, limits).await;
+        #[cfg(not(test))]
+        Dav::new(service, credential, limits).await
+    }
+}
+
+/// [`SessionVault`] for a sign-in at Google: its client is kept beside its token.
+pub(crate) struct GoogleVault<V> {
+    vault: Arc<V>,
+    writes: Arc<Mutex<()>>,
+    alive: Arc<AtomicBool>,
+    identity: Identity,
+    client: GoogleClientSecret,
+}
+
+impl<V: Vault> GoogleTokenStore for GoogleVault<V> {
+    type Error = CredentialStoreError;
+
+    async fn save_quietly(
+        &self,
+        _: &GoogleAccount,
+        token: &RefreshToken,
+    ) -> Result<(), CredentialStoreError> {
+        let _writes = self.writes.lock().await;
+        if !self.alive.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut secret = AccountSecret::of_refresh_token(token.clone());
+        secret.google_client = Some(self.client.clone());
+        self.vault
+            .save_secret_quietly(&self.identity, &secret)
+            .await
+    }
+}
+
 /// What every token service of the manager shares.
 pub(crate) struct Shared<V> {
     pub(crate) authenticator: Authenticator,
     pub(crate) vault: Arc<V>,
     /// What finds and checks mail servers, made when the first account is added by its address.
     pub(crate) discoverer: OnceCell<Discoverer>,
+    /// What finds the calendars and contacts beside a mail server, made when they are first looked for.
+    pub(crate) davs: OnceCell<Davs>,
     /// How mail servers are talked to safely, made when the first account at one is there.
     pub(crate) tls: OnceCell<TlsClient>,
+    /// How Google is reached, made when it is first needed ([`Shared::google`]).
+    pub(crate) google: OnceLock<Google>,
+    /// Outlook's mail server, when it isn't the usual one.
+    pub(crate) outlook: OnceLock<ImapServer>,
     /// How long an account's work may take to end before its servers are changed, when it isn't the usual time.
     pub(crate) work_ends_within: OnceCell<Duration>,
+    /// What the accounts at Microsoft were allowed beside what all of them are ([`Shared::further`]).
+    pub(super) further: std::sync::Mutex<HashMap<AccountId, Vec<String>>>,
     /// The manager's keyring lock (see [`SessionVault`]).
     pub(crate) writes: Arc<Mutex<()>>,
     /// Where the manager hears what the services found out.
@@ -159,8 +269,12 @@ impl<V> Shared<V> {
             authenticator,
             vault,
             discoverer: OnceCell::new(),
+            davs: OnceCell::new(),
             tls: OnceCell::new(),
+            google: OnceLock::new(),
+            outlook: OnceLock::new(),
             work_ends_within: OnceCell::new(),
+            further: std::sync::Mutex::new(HashMap::new()),
             writes,
             told,
             services: std::sync::Mutex::new(HashMap::new()),
@@ -214,6 +328,10 @@ struct Inner<V> {
     shared: Arc<Shared<V>>,
     alive: Arc<AtomicBool>,
     needs_sign_in: AtomicBool,
+    /// Microsoft no longer gives what the account was allowed beside its mail.
+    further_refused: AtomicBool,
+    /// Microsoft no longer lets it bring in old mail.
+    old_mail_refused: AtomicBool,
     /// What a claims challenge of Microsoft Graph asks the next sign-in for.
     claims: std::sync::Mutex<Option<String>>,
     way: Way<V>,
@@ -235,6 +353,11 @@ enum Way<V> {
         /// `None` when the database can't say where the server is, or how to reach one safely is not known.
         server: Option<Box<Reached>>,
         secret: OnceCell<AccountSecret>,
+    },
+    /// A sign-in at Google with the user's own client.
+    Google {
+        identity: Identity,
+        session: OnceCell<GoogleSession<GoogleVault<V>>>,
     },
     /// Nothing for now: the account's servers are being changed, and nobody may speak for it meanwhile.
     Paused {
@@ -299,7 +422,7 @@ impl<V: Vault> TokenService<V> {
 
     /// A service right after a sign-in whose refresh token was saved: it starts with the sign-in's
     /// access token.
-    pub(crate) fn signed_in(
+    pub(crate) async fn signed_in(
         account: AccountId,
         signed_in: SignedIn,
         shared: Arc<Shared<V>>,
@@ -316,6 +439,7 @@ impl<V: Vault> TokenService<V> {
                 alive: Arc::clone(&alive),
             },
         );
+        let session = session.with_further(shared.further(account)).await;
         Self::build(
             account,
             identity,
@@ -379,6 +503,25 @@ impl<V: Vault> TokenService<V> {
         )
     }
 
+    /// The service of an account at Google with the user's own client. Its sign-in is read from the keyring when first needed,
+    /// unless it is given: then it has just been saved there.
+    pub(crate) fn at_google(
+        account: AccountId,
+        identity: Identity,
+        fresh: Option<(GoogleClient, GoogleSignedIn)>,
+        shared: Arc<Shared<V>>,
+    ) -> Self {
+        let alive = Arc::new(AtomicBool::new(true));
+        // Google was reached for it a moment ago.
+        let session = fresh.and_then(|(client, signed_in)| {
+            let google = shared.google().ok()?.authenticator.clone();
+            let vault = google_vault(&shared, &alive, &identity, &client);
+            Some(GoogleSession::signed_in(google, client, signed_in, vault))
+        });
+        let session = OnceCell::new_with(session);
+        Self::with_way(account, shared, alive, Way::Google { identity, session })
+    }
+
     /// Stands for an account whose servers are being changed.
     pub(crate) fn paused(account: AccountId, shared: Arc<Shared<V>>) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
@@ -401,7 +544,7 @@ impl<V: Vault> TokenService<V> {
         let secret = match &self.inner.way {
             Way::Password { secret, .. } => secret.get().cloned(),
             Way::Paused { secret } => secret.clone(),
-            Way::Browser { .. } => None,
+            Way::Browser { .. } | Way::Google { .. } => None,
         };
         let (account, shared) = (self.inner.account, Arc::clone(&self.inner.shared));
         let alive = Arc::new(AtomicBool::new(true));
@@ -415,7 +558,7 @@ impl<V: Vault> TokenService<V> {
     pub(crate) fn resumed(&self, identity: Identity, server: Option<Reached>) -> Self {
         let secret = match &self.inner.way {
             Way::Paused { secret } => secret.clone(),
-            Way::Browser { .. } | Way::Password { .. } => None,
+            Way::Browser { .. } | Way::Password { .. } | Way::Google { .. } => None,
         };
         let shared = Arc::clone(&self.inner.shared);
         let resumed = Self::at_server(self.inner.account, identity, server, secret, shared);
@@ -453,6 +596,8 @@ impl<V: Vault> TokenService<V> {
                 shared,
                 alive,
                 needs_sign_in: AtomicBool::new(false),
+                further_refused: AtomicBool::new(false),
+                old_mail_refused: AtomicBool::new(false),
                 claims: std::sync::Mutex::new(None),
                 way,
                 life: watch::Sender::new(()),
@@ -463,6 +608,16 @@ impl<V: Vault> TokenService<V> {
     /// Whether the account has to sign in again.
     pub(crate) fn needs_sign_in(&self) -> bool {
         self.inner.needs_sign_in.load(Ordering::SeqCst)
+    }
+
+    /// Whether what the account was allowed beside its mail was taken back.
+    pub(crate) fn is_further_refused(&self) -> bool {
+        self.inner.further_refused.load(Ordering::SeqCst)
+    }
+
+    /// Whether Microsoft took back that old mail may be brought in.
+    pub(crate) fn is_old_mail_refused(&self) -> bool {
+        self.inner.old_mail_refused.load(Ordering::SeqCst)
     }
 
     /// Microsoft Graph refused the account's sign-in: the account has to sign in again, and the
@@ -506,6 +661,7 @@ impl<V: Vault> TokenService<V> {
         match &self.inner.way {
             Way::Browser { session, .. } => session.initialized(),
             Way::Password { secret, .. } => secret.initialized(),
+            Way::Google { session, .. } => session.initialized(),
             // It isn't waiting for the keyring.
             Way::Paused { .. } => true,
         }
@@ -563,8 +719,8 @@ impl<V: Vault> TokenService<V> {
         }
     }
 
-    /// An access token good for at least auth's expiry margin.
-    pub(crate) async fn access_token(&self) -> Result<AccessToken, TokenError> {
+    /// The session of an account at Microsoft, from the keyring when it is first needed.
+    async fn session(&self) -> Result<&Session<SessionVault<V>>, TokenError> {
         let Way::Browser {
             identity,
             registration,
@@ -587,22 +743,59 @@ impl<V: Vault> TokenService<V> {
             // Told only now: the manager replaces the services that have loaded nothing.
             self.tell(Told::Keyring(Seen::Open));
         }
+        Ok(session)
+    }
+
+    /// An access token good for at least auth's expiry margin.
+    pub(crate) async fn access_token(&self) -> Result<AccessToken, TokenError> {
+        let session = self.session().await?;
         match session.access_token().await {
-            Ok(token) => Ok(token),
-            Err(error)
-                if error.kind() == AuthErrorKind::SignInAgain
-                    || matches!(error, AuthError::AccountMismatch) =>
-            {
-                // Kind and code only: Microsoft's text can name the account.
-                tracing::debug!(
-                    kind = ?error.kind(),
-                    code = ?error.code(),
-                    "the account's refresh token was refused"
-                );
-                self.mark_needs_sign_in();
-                Err(TokenError::SignInAgain)
+            Ok(token) => {
+                if session.is_further_refused().await
+                    && !self.inner.further_refused.swap(true, Ordering::SeqCst)
+                {
+                    self.tell(Told::FurtherRefused(self.inner.account));
+                }
+                Ok(token)
             }
-            Err(error) => Err(TokenError::Auth(error)),
+            Err(error) => Err(self.no_token(error)),
+        }
+    }
+
+    fn no_token(&self, error: AuthError) -> TokenError {
+        if error.kind() != AuthErrorKind::SignInAgain
+            && !matches!(error, AuthError::AccountMismatch)
+        {
+            return TokenError::Auth(error);
+        }
+        // Kind and code only: Microsoft's text can name the account.
+        tracing::debug!(
+            kind = ?error.kind(),
+            code = ?error.code(),
+            "the account's refresh token was refused"
+        );
+        self.mark_needs_sign_in();
+        TokenError::SignInAgain
+    }
+
+    /// An access token for Outlook's mail server, by which old mail is brought in. When this is refused, the mail goes on, and the
+    /// permission has to be asked for again ([`TokenError::NotAllowed`]).
+    pub(super) async fn imap_token(&self) -> Result<AccessToken, TokenError> {
+        let session = self.session().await?;
+        let account = self.inner.account;
+        if self.is_old_mail_refused() || !self.inner.shared.may_bring_old_mail(account) {
+            return Err(TokenError::NotAllowed);
+        }
+        match session.imap_token().await {
+            Ok(token) => Ok(token),
+            Err(error) if error.needs_permission() => {
+                tracing::debug!(code = ?error.code(), "bringing in old mail isn't allowed any more");
+                if !self.inner.old_mail_refused.swap(true, Ordering::SeqCst) {
+                    self.tell(Told::OldMailRefused(account));
+                }
+                Err(TokenError::NotAllowed)
+            }
+            Err(error) => Err(self.no_token(error)),
         }
     }
 
@@ -615,13 +808,77 @@ impl<V: Vault> TokenService<V> {
         }
     }
 
+    /// An access token for Google's services.
+    async fn google_token(&self) -> Result<AccessToken, TokenError> {
+        let Way::Google { identity, session } = &self.inner.way else {
+            return Err(TokenError::OtherWay);
+        };
+        if !self.is_alive() {
+            return Err(TokenError::Retired);
+        }
+        if self.needs_sign_in() {
+            return Err(TokenError::SignInAgain);
+        }
+        let is_first = !self.is_loaded();
+        let session = session
+            .get_or_try_init(|| self.load_google(identity))
+            .await?;
+        if is_first {
+            self.tell(Told::Keyring(Seen::Open));
+        }
+        session.fresh_token().await.map_err(|error| {
+            if error.kind() == SignInErrorKind::SignInAgain {
+                tracing::debug!(%error, "the account's refresh token was refused");
+                self.mark_needs_sign_in();
+                TokenError::SignInAgain
+            } else {
+                TokenError::Google(error)
+            }
+        })
+    }
+
+    async fn load_google(
+        &self,
+        identity: &Identity,
+    ) -> Result<GoogleSession<GoogleVault<V>>, TokenError> {
+        let shared = &self.inner.shared;
+        let secret = self.kept(shared.vault.load_secret(identity).await)?;
+        let client = secret.google_client.as_ref().and_then(|client| {
+            let secret = client.secret.as_ref().map_or("", |one| one.expose_secret());
+            GoogleClient::pasted(&client.id, secret).ok()
+        });
+        let (Some(client), Some(refresh), Identity::Google(subject)) =
+            (client, secret.refresh, identity)
+        else {
+            tracing::debug!("the keyring has no usable sign-in for the account");
+            self.mark_needs_sign_in();
+            return Err(TokenError::SignInAgain);
+        };
+        let account = GoogleAccount {
+            subject: subject.as_str().to_owned(),
+            address: None,
+            name: None,
+            domain: None,
+        };
+        let google = shared.google().map_err(TokenError::Google)?;
+        let vault = google_vault(shared, &self.inner.alive, identity, &client);
+        let authenticator = google.authenticator.clone();
+        Ok(GoogleSession::new(
+            authenticator,
+            client,
+            account,
+            refresh,
+            vault,
+        ))
+    }
+
     async fn load_session(
         &self,
         identity: &AccountIdentity,
         registration: &SignInRegistration,
     ) -> Result<Session<SessionVault<V>>, TokenError> {
         let refresh = self.kept(self.inner.shared.vault.load(&identity.id).await)?;
-        Ok(Session::new(
+        let session = Session::new(
             self.inner.shared.authenticator.clone(),
             registration.clone(),
             identity.clone(),
@@ -631,7 +888,9 @@ impl<V: Vault> TokenService<V> {
                 writes: Arc::clone(&self.inner.shared.writes),
                 alive: Arc::clone(&self.inner.alive),
             },
-        ))
+        );
+        let further = self.inner.shared.further(self.inner.account);
+        Ok(session.with_further(further).await)
     }
 
     fn mark_needs_sign_in(&self) {
@@ -645,6 +904,53 @@ impl<V: Vault> TokenService<V> {
     fn tell(&self, told: Told) {
         // The manager may have stopped (shutdown); then nobody needs to hear it.
         let _ = self.inner.shared.told.send(told);
+    }
+}
+
+fn google_vault<V>(
+    shared: &Shared<V>,
+    alive: &Arc<AtomicBool>,
+    identity: &Identity,
+    client: &GoogleClient,
+) -> GoogleVault<V> {
+    GoogleVault {
+        vault: Arc::clone(&shared.vault),
+        writes: Arc::clone(&shared.writes),
+        alive: Arc::clone(alive),
+        identity: identity.clone(),
+        client: GoogleClientSecret {
+            id: client.id().to_owned(),
+            secret: client.expose_secret().map(Into::into),
+        },
+    }
+}
+
+/// Where the clients of Google's services get their access tokens.
+impl<V: Vault> GoogleTokens for TokenService<V> {
+    async fn access_token(&self) -> Result<AccessToken, GoogleUnavailable> {
+        let error = match self.google_token().await {
+            Ok(token) => return Ok(token),
+            // As for Microsoft: whoever asks is stopped, or gets the new service, any moment.
+            Err(TokenError::Retired) => return std::future::pending().await,
+            Err(TokenError::Google(error)) => return Err(error.into()),
+            Err(error) => error,
+        };
+        let problem = match &error {
+            TokenError::SignInAgain => GoogleTokenProblem::SignInAgain,
+            TokenError::Keyring(CredentialStoreError::Locked | CredentialStoreError::Dismissed) => {
+                GoogleTokenProblem::KeyringLocked
+            }
+            _ => GoogleTokenProblem::Other,
+        };
+        Err(GoogleUnavailable::new(problem, error))
+    }
+
+    async fn reject(&self, refused: &AccessToken) {
+        if let Way::Google { session, .. } = &self.inner.way
+            && let Some(session) = session.get()
+        {
+            GoogleTokens::reject(session, refused).await;
+        }
     }
 }
 
@@ -667,9 +973,11 @@ impl<V: Vault> AccessTokens for TokenService<V> {
             TokenError::Auth(error) if error.kind() == AuthErrorKind::Offline => {
                 TokenProblem::Offline
             }
-            TokenError::Keyring(_) | TokenError::Auth(_) | TokenError::OtherWay => {
-                TokenProblem::Other
-            }
+            TokenError::Keyring(_)
+            | TokenError::Auth(_)
+            | TokenError::Google(_)
+            | TokenError::NotAllowed
+            | TokenError::OtherWay => TokenProblem::Other,
         };
         Err(TokenUnavailable::new(problem, error))
     }
@@ -692,7 +1000,16 @@ impl<V: Vault> Mailbox for TokenService<V> {
         match &self.inner.way {
             Way::Browser { .. } => At::Microsoft,
             Way::Paused { .. } => At::Paused,
-            Way::Password { .. } if !self.is_alive() => At::Over,
+            Way::Google { .. } | Way::Password { .. } if !self.is_alive() => At::Over,
+            Way::Google { .. } => match self.inner.shared.google() {
+                Ok(google) => {
+                    At::Gmail(Box::new(google.gmail.clone()), AnyTokens::new(self.clone()))
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Google cannot be reached");
+                    At::Unknown
+                }
+            },
             Way::Password { server, .. } => server.as_ref().map_or(At::Unknown, |reached| {
                 At::Server(
                     Box::new((**reached).clone()),
@@ -701,6 +1018,88 @@ impl<V: Vault> Mailbox for TokenService<V> {
             }),
         }
     }
+
+    async fn imap_beside_graph(&self, address: &EmailAddress) -> Option<Beside> {
+        let shared = &self.inner.shared;
+        if !matches!(self.inner.way, Way::Browser { .. })
+            || !self.is_alive()
+            || self.is_old_mail_refused()
+            || !shared.may_bring_old_mail(self.inner.account)
+        {
+            return None;
+        }
+        let tls = shared.tls.get_or_try_init(TlsClient::load).await;
+        let tls = tls.inspect_err(|error| {
+            tracing::warn!(%error, "no mail server can be reached safely");
+        });
+        Some(Beside {
+            server: shared.outlook.get().cloned().or_else(outlook)?,
+            tls: tls.ok()?.clone(),
+            credentials: AnyCredentials::new(OldMail {
+                service: self.clone(),
+                address: address.as_str().to_owned(),
+                given: Mutex::default(),
+            }),
+        })
+    }
+}
+
+/// Outlook's mail server, for every account at Microsoft.
+fn outlook() -> Option<ImapServer> {
+    let host = Host::new("outlook.office365.com").ok()?;
+    let mut server = ImapServer::new(host, 993, Security::Implicit);
+    server.reach = Reach::Internet;
+    Some(server)
+}
+
+/// What an account at Microsoft signs in with at Outlook's mail server.
+struct OldMail<V> {
+    service: TokenService<V>,
+    address: String,
+    /// The token that was given last, to be able to say that it was refused.
+    given: Mutex<Option<AccessToken>>,
+}
+
+impl<V: Vault> Credentials for OldMail<V> {
+    async fn credential(&self) -> Result<Credential, CredentialUnavailable> {
+        let token = self.service.imap_token().await;
+        let token = token.map_err(no_credential)?;
+        let bearer = token.expose_secret().to_owned().into();
+        *self.given.lock().await = Some(token);
+        Credential::bearer(&self.address, bearer).map_err(|error| {
+            CredentialUnavailable::new(CredentialProblem::Other, Some(Box::new(error)))
+        })
+    }
+
+    async fn refused(&self, _: &Credential) -> bool {
+        // Another connection may have been given a newer one since; renewing that too costs one request. The client asks once more and
+        // no further.
+        let Some(token) = self.given.lock().await.clone() else {
+            return false;
+        };
+        self.service.reject(&token).await;
+        true
+    }
+}
+
+/// Why there is nothing to sign in with at a mail server. For a missing permission too only the user can help.
+fn no_credential(error: TokenError) -> CredentialUnavailable {
+    let problem = match &error {
+        TokenError::SignInAgain | TokenError::NotAllowed => CredentialProblem::SignInAgain,
+        TokenError::Keyring(CredentialStoreError::Locked | CredentialStoreError::Dismissed) => {
+            CredentialProblem::KeyringLocked
+        }
+        TokenError::Auth(error) if error.kind() == AuthErrorKind::Offline => {
+            CredentialProblem::Offline
+        }
+        // Not a wait without an end, as for a token: whoever changes the servers waits for all that was begun.
+        TokenError::Retired
+        | TokenError::Keyring(_)
+        | TokenError::Auth(_)
+        | TokenError::Google(_)
+        | TokenError::OtherWay => CredentialProblem::Other,
+    };
+    CredentialUnavailable::new(problem, Some(Box::new(error)))
 }
 
 /// Where the account's mail server's client gets the password.
@@ -722,18 +1121,7 @@ impl<V: Vault> Credentials for TokenService<V> {
             }
             Err(error) => error,
         };
-        let problem = match &error {
-            TokenError::SignInAgain => CredentialProblem::SignInAgain,
-            TokenError::Keyring(CredentialStoreError::Locked | CredentialStoreError::Dismissed) => {
-                CredentialProblem::KeyringLocked
-            }
-            // Not a wait without an end, as for a token: whoever changes the servers waits for all that was begun.
-            TokenError::Retired
-            | TokenError::Keyring(_)
-            | TokenError::Auth(_)
-            | TokenError::OtherWay => CredentialProblem::Other,
-        };
-        Err(CredentialUnavailable::new(problem, Some(Box::new(error))))
+        Err(no_credential(error))
     }
 
     fn refused(&self, _: &Credential) -> impl Future<Output = bool> + Send {

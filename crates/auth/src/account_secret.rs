@@ -13,13 +13,18 @@
 //!
 //! **A password belongs to the server it was given for.** It is kept with that server's name, port and login, and is given out
 //! only for the same ([`AccountSecret::for_incoming`], [`AccountSecret::for_outgoing`]): whatever else goes wrong, no other
-//! server gets it. The keyring and the database can't be written in one step, so while an account's servers are changed its
-//! entry holds what signs in at the old ones too, and names the other entry when the new servers have one of their own; whoever
-//! finds that later settles it ([`AccountSecret::settled`]).
+//! server gets it. The keyring and the database can't be written in one step, so while an account's servers are changed and its
+//! entry stays the same one, that holds what signs in at the old ones too; whoever finds that later settles it
+//! ([`AccountSecret::settled`]). Which entries have to go is written down in the database and nowhere here.
+//!
+//! The servers of the calendars and contacts have the incoming server's password or one of their own ([`AccountSecret::for_dav`]).
+//! That they have the incoming one's is noted and not the password, so that a new one reaches them too; once the account has
+//! another incoming server, they keep the password they had, and the new one never goes there.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use my_mail_model::{Identity, MailServer, MailServers};
+use my_mail_model::{DavServer, DavServers, MailServer, MailServers};
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Serialize;
@@ -55,12 +60,10 @@ pub struct AccountSecret {
     outgoing_password: Option<SecretString>,
     /// The outgoing server.
     outgoing_for: Option<String>,
-    /// The password of the calendar and contacts server, where it is another than the mail's.
-    pub dav_password: Option<SecretString>,
+    /// The passwords of the calendars' and contacts' servers; `None` for one that has the incoming server's.
+    dav: BTreeMap<String, Option<SecretString>>,
     /// What signs in at the servers the account had, while they are being changed.
     before: Option<Box<AccountSecret>>,
-    /// The other entry of the same change.
-    other_entry: Option<Identity>,
     /// Parts a newer my-mail wrote.
     unknown: Map<String, Value>,
 }
@@ -72,9 +75,8 @@ impl fmt::Debug for AccountSecret {
             .field("google_client", &self.google_client.is_some())
             .field("password", &self.password.is_some())
             .field("outgoing_password", &self.outgoing_password.is_some())
-            .field("dav_password", &self.dav_password.is_some())
+            .field("dav", &self.dav.len())
             .field("before", &self.before.is_some())
-            .field("other_entry", &self.other_entry.is_some())
             .field("unknown", &self.unknown.len())
             // The servers' lines name the account's login.
             .finish_non_exhaustive()
@@ -99,12 +101,10 @@ struct Written<'a> {
     outgoing_password: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     outgoing_for: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dav_password: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    dav: BTreeMap<&'a str, Option<&'a str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     before: Option<Box<Written<'a>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    other_entry: Option<(&'static str, String)>,
     #[serde(flatten)]
     unknown: &'a Map<String, Value>,
 }
@@ -112,6 +112,22 @@ struct Written<'a> {
 /// The only server a password may go to, and the name it signs in with there.
 fn place(server: &MailServer) -> String {
     format!("{}:{} {}", server.host(), server.port(), server.login())
+}
+
+/// The same for a server of calendars or contacts: `https://dav.example.org:443 ann`. The path is not in it, as both can be at one
+/// server.
+fn dav_place(server: &DavServer) -> String {
+    let address = server.address();
+    let rest = address.strip_prefix("https://").unwrap_or(address);
+    let host = rest.split('/').next().unwrap_or_default();
+    let after_address = host.rsplit(']').next().unwrap_or_default();
+    let port = if after_address.contains(':') {
+        ""
+    } else {
+        ":443"
+    };
+    let host = host.to_ascii_lowercase();
+    format!("https://{host}{port} {}", server.login())
 }
 
 fn shown(secret: Option<&SecretString>) -> Option<&str> {
@@ -162,6 +178,47 @@ impl AccountSecret {
         self.before.as_ref()?.for_outgoing(server)
     }
 
+    /// The password for this server of calendars or contacts; `None` when there is none for it.
+    #[must_use]
+    pub fn for_dav(&self, server: &DavServer) -> Option<&SecretString> {
+        match self.dav.get(&dav_place(server)) {
+            Some(own) => own.as_ref().or(self.password.as_ref()),
+            None => self.before.as_ref()?.for_dav(server),
+        }
+    }
+
+    /// Notes what signs in at `server`: a password of its own, or `None` for the incoming server's. Servers that are neither this
+    /// one nor among `servers` lose theirs.
+    #[must_use]
+    pub fn with_dav(
+        self,
+        servers: &DavServers,
+        server: &DavServer,
+        own: Option<SecretString>,
+    ) -> Self {
+        let mut secret = self.with_dav_of(servers);
+        secret.dav.insert(dav_place(server), own);
+        secret
+    }
+
+    /// How many servers of calendars and contacts have one.
+    #[must_use]
+    pub fn dav_count(&self) -> usize {
+        self.dav.len()
+    }
+
+    /// Forgets what signs in at servers of calendars and contacts that are not among `servers`.
+    #[must_use]
+    pub fn with_dav_of(mut self, servers: &DavServers) -> Self {
+        let has: Vec<String> = [&servers.calendars, &servers.contacts]
+            .into_iter()
+            .flatten()
+            .map(dav_place)
+            .collect();
+        self.dav.retain(|place, _| has.contains(place));
+        self
+    }
+
     /// Whether outgoing mail has a password of its own.
     #[must_use]
     pub const fn has_outgoing(&self) -> bool {
@@ -182,8 +239,15 @@ impl AccountSecret {
         self.refresh = self.refresh.or_else(|| before.refresh.clone());
         let client = &before.google_client;
         self.google_client = self.google_client.or_else(|| client.clone());
-        let dav = &before.dav_password;
-        self.dav_password = self.dav_password.or_else(|| dav.clone());
+        let same_server = self.password_for == before.password_for;
+        for (place, own) in &before.dav {
+            // The new server's password is nothing for them.
+            let own = match own {
+                None if !same_server => before.password.clone(),
+                own => own.clone(),
+            };
+            self.dav.entry(place.clone()).or_insert(own);
+        }
         self.keeping_unknown(before.clone())
     }
 
@@ -194,23 +258,10 @@ impl AccountSecret {
         self
     }
 
-    /// The same, where the other servers have an entry of their own.
-    #[must_use]
-    pub fn beside(mut self, other: Identity) -> Self {
-        self.other_entry = Some(other);
-        self
-    }
-
-    /// The other entry of a change that did not end.
-    #[must_use]
-    pub const fn other_entry(&self) -> Option<&Identity> {
-        self.other_entry.as_ref()
-    }
-
     /// Whether a change of the servers did not end: my-mail was stopped in the middle of it.
     #[must_use]
     pub const fn is_unsettled(&self) -> bool {
-        self.before.is_some() || self.other_entry.is_some()
+        self.before.is_some()
     }
 
     /// Those that are right for the servers the account has: the new ones, or those from before.
@@ -227,7 +278,6 @@ impl AccountSecret {
 
     fn without_change(mut self) -> Self {
         self.before = None;
-        self.other_entry = None;
         self
     }
 
@@ -244,14 +294,13 @@ impl AccountSecret {
         self.google_client.is_some()
             || self.password.is_some()
             || self.outgoing_password.is_some()
-            || self.dav_password.is_some()
+            || !self.dav.is_empty()
             || self.is_unsettled()
             || !self.unknown.is_empty()
     }
 
     fn written(&self) -> Written<'_> {
         let client = self.google_client.as_ref();
-        let other = self.other_entry.as_ref();
         Written {
             my_mail: VERSION,
             refresh_token: self.refresh.as_ref().map(RefreshToken::expose_secret),
@@ -261,12 +310,15 @@ impl AccountSecret {
             password_for: self.password_for.as_deref(),
             outgoing_password: shown(self.outgoing_password.as_ref()),
             outgoing_for: self.outgoing_for.as_deref(),
-            dav_password: shown(self.dav_password.as_ref()),
+            dav: self
+                .dav
+                .iter()
+                .map(|(place, own)| (place.as_str(), shown(own.as_ref())))
+                .collect(),
             before: self
                 .before
                 .as_ref()
                 .map(|before| Box::new(before.written())),
-            other_entry: other.map(|other| (other.provider().as_str(), other.key())),
             unknown: &self.unknown,
         }
     }
@@ -315,12 +367,14 @@ impl AccountSecret {
             }
             Some(_) => return Err(CORRUPT),
         };
-        let other_entry = match parts.remove("other_entry") {
-            None => None,
-            Some(other) => {
-                let (provider, key): (String, String) =
-                    serde_json::from_value(other).map_err(|_| CORRUPT)?;
-                Some(Identity::from_parts(&provider, &key).map_err(|_| CORRUPT)?)
+        let dav = match parts.remove("dav") {
+            None => BTreeMap::new(),
+            Some(dav) => {
+                let dav: BTreeMap<String, Option<String>> =
+                    serde_json::from_value(dav).map_err(|_| CORRUPT)?;
+                dav.into_iter()
+                    .map(|(place, own)| (place, own.map(SecretString::from)))
+                    .collect()
             }
         };
         let mut take = |name: &str| match parts.remove(name) {
@@ -341,9 +395,8 @@ impl AccountSecret {
             password_for: take("password_for")?,
             outgoing_password: take("outgoing_password")?.map(SecretString::from),
             outgoing_for: take("outgoing_for")?,
-            dav_password: take("dav_password")?.map(SecretString::from),
+            dav,
             before,
-            other_entry,
             unknown: parts,
         };
         if secret.refresh.is_none() && !secret.has_more_than_a_token() {
@@ -355,7 +408,7 @@ impl AccountSecret {
 
 #[cfg(test)]
 mod tests {
-    use my_mail_model::{Encryption, Origin};
+    use my_mail_model::{DavOrigin, Encryption, Origin};
     use proptest::prelude::*;
 
     use super::*;
@@ -375,6 +428,21 @@ mod tests {
 
     fn of_password(password: &str) -> AccountSecret {
         AccountSecret::of_mail(&servers(), password.into(), None)
+    }
+
+    fn dav(address: &str) -> DavServer {
+        DavServer::new(address, "ann", DavOrigin::Typed).unwrap()
+    }
+
+    fn calendars(server: &DavServer) -> DavServers {
+        DavServers {
+            calendars: Some(server.clone()),
+            contacts: None,
+        }
+    }
+
+    fn at<'a>(secret: &'a AccountSecret, server: &DavServer) -> Option<&'a str> {
+        shown(secret.for_dav(server))
     }
 
     fn both<'a>(secret: &'a AccountSecret, servers: &MailServers) -> [Option<&'a str>; 2] {
@@ -409,7 +477,8 @@ mod tests {
         assert_eq!(both(&again(&secret), &servers()), [Some("p w\"\u{e4}"); 2]);
         assert!(!secret.has_outgoing());
         secret.outgoing_password = Some("out".into());
-        secret.dav_password = Some("dav".into());
+        let own = dav("https://dav.example.org/x/");
+        secret = secret.with_dav(&DavServers::default(), &own, Some("dav".into()));
         secret.refresh = Some(RefreshToken::new("1//token".to_owned()));
         secret.google_client = Some(GoogleClientSecret {
             id: "1-a.apps.googleusercontent.com".to_owned(),
@@ -418,7 +487,7 @@ mod tests {
         let read = again(&secret);
         assert_eq!(both(&read, &servers()), [Some("p w\"\u{e4}"), Some("out")]);
         assert!(read.has_outgoing());
-        assert_eq!(shown(read.dav_password.as_ref()), Some("dav"));
+        assert_eq!(at(&read, &own), Some("dav"));
         assert_eq!(read.refresh.as_ref().unwrap().expose_secret(), "1//token");
         let client = read.google_client.as_ref().unwrap();
         assert_eq!(client.id, "1-a.apps.googleusercontent.com");
@@ -426,7 +495,7 @@ mod tests {
         assert_eq!(
             format!("{read:?}"),
             "AccountSecret { refresh: true, google_client: true, password: true, outgoing_password: true, \
-             dav_password: true, before: false, other_entry: false, unknown: 0, .. }"
+             dav: 1, before: false, unknown: 0, .. }"
         );
     }
 
@@ -471,7 +540,8 @@ mod tests {
             Origin::Typed,
         );
         let mut before = of_password("old");
-        before.dav_password = Some("dav".into());
+        let own = dav("https://dav.example.org/");
+        before = before.with_dav(&DavServers::default(), &own, Some("dav".into()));
         let after = AccountSecret::of_mail(&new, "old".into(), Some("new".into()))
             .with_the_rest_of(&before)
             .instead_of(before.clone().instead_of(of_password("older")));
@@ -484,7 +554,7 @@ mod tests {
             assert!(!settled.is_unsettled());
             assert!(settled.fits(servers));
             assert_eq!(both(&settled, servers)[1], Some(expected));
-            assert_eq!(shown(settled.dav_password.as_ref()), Some("dav"));
+            assert_eq!(at(&settled, &own), Some("dav"));
         }
         // Neither fits: nobody gets anything.
         let third = MailServers::new(
@@ -498,15 +568,80 @@ mod tests {
     }
 
     #[test]
-    fn the_other_entry_of_a_change_is_named() {
-        let other = Identity::from(servers().mailbox());
-        let secret = again(&of_password("p").beside(other.clone()));
-        assert_eq!(secret.other_entry(), Some(&other));
-        assert!(secret.is_unsettled());
-        assert!(again(&secret).settled(&servers()).other_entry().is_none());
-        // Also when there is nothing else to keep.
-        let alone = again(&AccountSecret::default().beside(other.clone()));
-        assert_eq!(alone.other_entry(), Some(&other));
+    fn calendars_have_a_password_of_their_server_only() {
+        let here = dav("https://Dav.example.org/calendars/");
+        let own = of_password("in").with_dav(&DavServers::default(), &here, Some("dav".into()));
+        for same in ["https://dav.example.org/", "https://dav.example.org:443/x"] {
+            assert_eq!(at(&again(&own), &dav(same)), Some("dav"), "{same}");
+        }
+        let bob = DavServer::new("https://dav.example.org/", "bob", DavOrigin::Typed).unwrap();
+        for other in [
+            dav("https://dav.example.org:8443/"),
+            dav("https://dav.example.net/"),
+            dav("https://[2001:db8::1]/"),
+            bob,
+        ] {
+            assert_eq!(at(&own, &other), None, "{other:?}");
+        }
+        assert_eq!(both(&own, &servers()), [Some("in"); 2]);
+        // An address that is a number: with a port and without.
+        let number = dav("https://[2001:db8::1]/");
+        let there = of_password("in").with_dav(&DavServers::default(), &number, None);
+        assert_eq!(at(&there, &dav("https://[2001:db8::1]:443/")), Some("in"));
+        assert_eq!(at(&there, &dav("https://[2001:db8::1]:8443/")), None);
+        // Another one in its place, and none.
+        let new = dav("https://dav.example.net/");
+        let moved = own.clone().with_dav(&calendars(&new), &new, None);
+        assert_eq!([at(&moved, &here), at(&moved, &new)], [None, Some("in")]);
+        let beside = own.clone().with_dav(&calendars(&here), &new, None);
+        assert_eq!(
+            [at(&beside, &here), at(&beside, &new)],
+            [Some("dav"), Some("in")]
+        );
+        let none = own.with_dav_of(&DavServers::default());
+        assert_eq!(at(&again(&none), &here), None);
+    }
+
+    #[test]
+    fn a_new_password_reaches_the_calendars_but_never_that_of_another_server() {
+        let calendar = dav("https://dav.example.org/");
+        let before = of_password("old").with_dav(&DavServers::default(), &calendar, None);
+        let renewed = of_password("new").with_the_rest_of(&before);
+        assert_eq!(at(&again(&renewed), &calendar), Some("new"));
+        let elsewhere = MailServers::new(
+            server("imap.example.net", 993),
+            server("smtp.example.net", 465),
+            Origin::Typed,
+        );
+        let changed =
+            AccountSecret::of_mail(&elsewhere, "new".into(), None).with_the_rest_of(&before);
+        assert_eq!(at(&again(&changed), &calendar), Some("old"));
+        // Stopped in the middle, whichever servers the account has.
+        let kept = again(&changed.instead_of(before));
+        for servers in [servers(), elsewhere] {
+            assert_eq!(at(&kept.clone().settled(&servers), &calendar), Some("old"));
+        }
+    }
+
+    #[test]
+    fn the_own_client_stays_when_only_the_token_is_new() {
+        let client = |id: &str| {
+            Some(GoogleClientSecret {
+                id: id.to_owned(),
+                secret: Some("made up".into()),
+            })
+        };
+        let mut before = AccountSecret::of_refresh_token(RefreshToken::new("old".to_owned()));
+        before.google_client = client("1-a");
+        let new = AccountSecret::of_refresh_token(RefreshToken::new("new".to_owned()));
+        let kept = again(&new.clone().with_the_rest_of(&before));
+        assert_eq!(kept.google_client.unwrap().id, "1-a");
+        assert_eq!(kept.refresh.unwrap().expose_secret(), "new");
+        // Another client takes its place.
+        let mut other = new;
+        other.google_client = client("2-b");
+        let kept = again(&other.with_the_rest_of(&before));
+        assert_eq!(kept.google_client.unwrap().id, "2-b");
     }
 
     #[test]
@@ -536,17 +671,14 @@ mod tests {
             (r#"{"my_mail":0,"password":"p"}"#, false),
             (r#"{"my_mail":"1","password":"p"}"#, false),
             (r#"{"my_mail":1,"password":7}"#, false),
+            (r#"{"my_mail":1,"password":"p","dav":7}"#, false),
+            (r#"{"my_mail":1,"password":"p","dav":{"x":7}}"#, false),
             (r#"{"my_mail":1,"password":"p","before":{}}"#, false),
             (r#"{"my_mail":1,"password":"p","before":7}"#, false),
             (
                 r#"{"my_mail":1,"password":"p","before":{"my_mail":1,"password":"p","before":{"my_mail":1,"password":"p"}}}"#,
                 false,
             ),
-            (
-                r#"{"my_mail":1,"password":"p","other_entry":["mail","x"]}"#,
-                false,
-            ),
-            (r#"{"my_mail":1,"password":"p","other_entry":"x"}"#, false),
         ] {
             let error = AccountSecret::from_text(text).unwrap_err();
             assert_eq!(

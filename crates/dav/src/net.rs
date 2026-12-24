@@ -264,7 +264,6 @@ impl Dns {
         let mut builder =
             TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
         set_options(builder.options_mut());
-        builder.options_mut().timeout = Duration::from_millis(500);
         builder.build().ok()
     }
 

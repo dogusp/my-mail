@@ -32,3 +32,17 @@ pub(super) fn link_folder(target: &Path, link: &Path) -> io::Result<()> {
 pub(super) fn remove_folder_link(link: &Path) -> io::Result<()> {
     fs::remove_dir(link)
 }
+
+/// Makes `path` and holds it as a virus scanner does, for a short while and beside what the caller goes on with.
+pub(crate) fn held_for_a_moment(path: &Path) -> std::thread::JoinHandle<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    fs::write(path, "left over").unwrap();
+    let mut options = fs::OpenOptions::new();
+    // Others may read it.
+    let held = options.read(true).share_mode(1).open(path).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(held);
+    })
+}

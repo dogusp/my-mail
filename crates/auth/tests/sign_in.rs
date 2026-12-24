@@ -14,8 +14,8 @@ use common::{
     query, redirect, registration, s256,
 };
 use my_mail_auth::{
-    AuthConfig, AuthError, AuthErrorKind, Authenticator, IdentityPlatform, OUR_CLIENT_ID,
-    PendingSignIn, SignInRegistration, SignInRequest, Tenant,
+    AuthConfig, AuthError, AuthErrorKind, Authenticator, IMAP_PERMISSION, IdentityPlatform,
+    OUR_CLIENT_ID, PendingSignIn, SignInRegistration, SignInRequest, Tenant,
 };
 use my_mail_model::{AccountKind, AppRegistration};
 use serde_json::json;
@@ -720,4 +720,102 @@ fn a_sign_in_request_does_not_show_its_login_hint() {
     assert!(shown.contains("login_hint: Some([redacted])"), "{shown}");
     let shown = format!("{:?}", SignInRequest::new(registration()));
     assert!(shown.contains("login_hint: None"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_further_permission_is_asked_for_beside_the_others() {
+    let platform = Platform::start().await;
+    // Without a list, what was asked for is granted.
+    let mut answer: serde_json::Value =
+        serde_json::from_str(&fixture("token-code.json", &id_token(OBJECT))).unwrap();
+    answer.as_object_mut().unwrap().remove("scope");
+    platform
+        .answer(json_response(200, answer.to_string()))
+        .await;
+    let request = SignInRequest::new(registration())
+        .with_login_hint("person@example.com")
+        .with_further(["Contacts.ReadWrite"]);
+    let pending = platform
+        .authenticator()
+        .start_sign_in(request)
+        .await
+        .unwrap();
+    let scope = query(pending.authorization_url())["scope"].clone();
+    assert_eq!(
+        scope,
+        format!("{} Contacts.ReadWrite", my_mail_auth::SCOPES.join(" "))
+    );
+    let (uri, state) = (pending.redirect_uri().to_owned(), state_of(&pending));
+    let waiting = tokio::spawn(pending.finish());
+    redirect(&uri, &format!("code=FAKE-AUTH-CODE&state={state}")).await;
+    let signed_in = waiting.await.unwrap().unwrap();
+    assert_eq!(platform.token_requests().await[0]["scope"], scope);
+    assert_eq!(signed_in.tokens.granted_scopes.join(" "), scope);
+}
+
+/// The page asks for both at once, the code is for Graph alone, and a second token shows that the mail server was allowed too.
+#[tokio::test]
+async fn the_mail_server_is_asked_for_on_the_same_page() {
+    let consent = serde_json::json!({
+        "error": "invalid_grant",
+        "error_description": "AADSTS65001: The user or administrator has not consented to use the application.",
+        "error_codes": [65001],
+        "suberror": "consent_required",
+    });
+    for is_allowed in [true, false] {
+        let platform = Platform::start().await;
+        let code = fixture("token-code.json", &id_token(OBJECT));
+        platform.answer_times(1, json_response(200, code)).await;
+        let answer = if is_allowed {
+            let answer = serde_json::json!({
+                "token_type": "Bearer",
+                "scope": IMAP_PERMISSION,
+                "expires_in": 3599,
+                "access_token": "FAKE-IMAP-TOKEN",
+                "refresh_token": "FAKE-REFRESH-TOKEN-OF-IMAP",
+            });
+            json_response(200, answer.to_string())
+        } else {
+            json_response(400, consent.to_string())
+        };
+        platform.answer(answer).await;
+        let request = SignInRequest::new(registration())
+            .with_further(["Contacts.ReadWrite", IMAP_PERMISSION]);
+        let pending = platform
+            .authenticator()
+            .start_sign_in(request)
+            .await
+            .unwrap();
+        let graphs = format!("{} Contacts.ReadWrite", my_mail_auth::SCOPES.join(" "));
+        assert_eq!(
+            query(pending.authorization_url())["scope"],
+            format!("{graphs} {IMAP_PERMISSION}")
+        );
+        let (uri, state) = (pending.redirect_uri().to_owned(), state_of(&pending));
+        let waiting = tokio::spawn(pending.finish());
+        redirect(&uri, &format!("code=FAKE-AUTH-CODE&state={state}")).await;
+        let ended = waiting.await.unwrap();
+        let asked = platform.token_requests().await;
+        assert_eq!(asked[0]["scope"], graphs);
+        assert_eq!(asked[1]["grant_type"], "refresh_token");
+        assert_eq!(
+            asked[1]["scope"],
+            format!("{IMAP_PERMISSION} offline_access")
+        );
+        if is_allowed {
+            let tokens = ended.unwrap().tokens;
+            assert_eq!(tokens.refresh.expose_secret(), "FAKE-REFRESH-TOKEN-OF-IMAP");
+            assert!(
+                tokens
+                    .granted_scopes
+                    .iter()
+                    .any(|one| one == IMAP_PERMISSION)
+            );
+            assert_ne!(tokens.access.expose_secret(), "FAKE-IMAP-TOKEN");
+        } else {
+            let error = ended.unwrap_err();
+            assert!(error.needs_permission());
+            assert_eq!(error.kind(), AuthErrorKind::AdminConsentRequired);
+        }
+    }
 }

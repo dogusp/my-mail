@@ -5,6 +5,7 @@
 //! - Google has no categories, no answer that proposes another time, no words with a cancellation, and only busy and free.
 //! - What was lost on the way Google's client finds out by itself, with the version and the id of a new event.
 
+mod asking;
 mod cut;
 mod managing;
 mod moving;
@@ -37,6 +38,7 @@ pub(super) const HABITS: CalendarHabits = CalendarHabits {
     short_months: ShortMonths::None,
     series_change_resets: false,
     rich_text: true,
+    moves_files: false,
 };
 const DAY: i64 = 86_400_000;
 
@@ -150,7 +152,8 @@ impl<G> Google<G> {
             invitations: Invitations::ByServer,
             telling_is_a_choice: self.can.telling_is_a_choice,
             free_busy: self.can.free_busy,
-            colleagues_calendars: self.can.colleagues_calendars,
+            // One that somebody shares comes into the list by itself.
+            colleagues_calendars: false,
             cancel_message: self.can.cancel_message,
             propose_time: self.can.propose_time,
             categories: self.can.categories,

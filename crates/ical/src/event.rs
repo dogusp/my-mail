@@ -88,6 +88,11 @@ impl std::fmt::Debug for Attachment<'_> {
 }
 
 impl<'a> Attachment<'a> {
+    /// What `ATTACH` says.
+    pub(crate) const fn of(property: &'a Property) -> Self {
+        Self(property)
+    }
+
     /// Its name as the file says it. **Not safe as a file name** before `SafeFileName` has made one of it.
     #[must_use]
     pub fn name(&self) -> Option<String> {

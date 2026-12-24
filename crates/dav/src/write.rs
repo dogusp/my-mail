@@ -18,7 +18,7 @@ use my_mail_ical::Calendar;
 use crate::answer::{Reasons, problem};
 use crate::client::Dav;
 use crate::collections::Collection;
-use crate::error::{DavError, Result};
+use crate::error::{BadAnswer, DavError, Result};
 use crate::file::{CALENDAR, File, Item, has_all, is_done, is_same, uid};
 use crate::homes::Homes;
 use crate::href::Href;
@@ -29,6 +29,8 @@ use crate::xml::{self, Space, escape};
 
 /// How often one change is sent in all.
 const MAX_TRIES: usize = 3;
+/// So many of those the server gives for a `UID` are looked at.
+const MOST_ALIKE: usize = 5;
 
 /// Something that was saved.
 #[derive(Debug, Clone)]
@@ -288,8 +290,47 @@ impl Dav {
     /// # Errors
     /// [`DavError::OutcomeUnknown`] when it was not the server that answered, or nobody: it could be there.
     async fn with_uid<F: File>(&self, at: &Collection, wished: &F) -> Result<Option<Item<F>>> {
-        let uid = wished.identity();
-        let text = escape(&uid);
+        match self
+            .look_for_uid(at, &wished.identity(), wished.accept())
+            .await
+        {
+            Ok((found, _)) => Ok(found),
+            Err(
+                DavError::Refused { .. }
+                | DavError::Forbidden(_)
+                | DavError::Unsupported
+                | DavError::Server(_),
+            ) => Ok(None),
+            Err(_) => Err(DavError::OutcomeUnknown),
+        }
+    }
+
+    /// The file with this `UID`, whatever its name; `None` when the server finds none.
+    ///
+    /// # Errors
+    /// [`DavError::Unsupported`] when the server knows no such question, and any other: whether there is one is not known.
+    /// [`BadAnswer::Incomplete`] when not everything it named was looked at.
+    pub async fn event_with_uid(
+        &self,
+        at: &Collection,
+        uid: &str,
+    ) -> Result<Option<Item<Calendar>>> {
+        match self.look_for_uid(at, uid, CALENDAR).await {
+            Ok((None, Some(error))) => Err(error),
+            Ok((found, _)) => Ok(found),
+            Err(DavError::Refused { .. } | DavError::Forbidden(_)) => Err(DavError::Unsupported),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The one with this `UID`, and what kept one that matches from being read.
+    async fn look_for_uid<F: File>(
+        &self,
+        at: &Collection,
+        uid: &str,
+        accept: &'static str,
+    ) -> Result<(Option<Item<F>>, Option<DavError>)> {
+        let text = escape(uid);
         let (root, filter) = match F::KIND {
             Kind::Calendars => (
                 "C:calendar-query",
@@ -313,32 +354,36 @@ impl Dav {
                 root,
                 &format!("<D:prop><D:getetag/></D:prop>{filter}"),
             ));
-        let multi = match self.listing(call).await {
-            Ok(multi) => multi,
-            Err(
-                DavError::Refused { .. }
-                | DavError::Forbidden(_)
-                | DavError::Unsupported
-                | DavError::Server(_),
-            ) => return Ok(None),
-            Err(_) => return Err(DavError::OutcomeUnknown),
-        };
-        let base = multi.base.as_ref().ok_or(DavError::OutcomeUnknown)?;
+        let multi = self.listing(call).await?;
+        let base = multi.base.as_ref().ok_or(BadAnswer::Incomplete)?;
+        let mut unread = None;
+        // `507`: the list was cut short.
+        if multi.unreadable > 0 || multi.replies.iter().any(|reply| reply.status == Some(507)) {
+            unread = Some(BadAnswer::Incomplete.into());
+        }
         // A match is a part of the text at some servers, so each is looked at.
-        for reply in multi
+        for (looked_at, reply) in multi
             .replies
             .iter()
             .filter(|reply| reply.is_there() && reply.property(Space::Dav, "getetag").is_some())
-            .take(5)
+            .enumerate()
         {
-            if let Ok(href) = self.resolve(base, &reply.href)
-                && let Ok(Ok(item)) = self.get::<F>(&href, wished.accept()).await
-                && item.uid() == uid
-            {
-                return Ok(Some(item));
+            if looked_at == MOST_ALIKE {
+                unread = Some(BadAnswer::Incomplete.into());
+                break;
+            }
+            let Ok(href) = self.resolve(base, &reply.href) else {
+                unread = Some(BadAnswer::Incomplete.into());
+                continue;
+            };
+            match self.get::<F>(&href, accept).await {
+                Ok(Ok(item)) if item.uid() == uid => return Ok((Some(item), None)),
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => unread = Some(BadAnswer::Malformed.into()),
+                Err(error) => unread = Some(error),
             }
         }
-        Ok(None)
+        Ok((None, unread))
     }
 
     /// Changes one. `item` is what the change was made from, `file` a changed copy of its file.

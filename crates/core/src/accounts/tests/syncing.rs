@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use my_mail_discover::Problem;
-use my_mail_model::{AccountId, Encryption, FolderRole};
-use my_mail_store::{Losses, StoreError};
+use my_mail_model::{AccountId, Encryption, FolderRole, ListScope, ListView, MailAction};
+use my_mail_store::{Chosen, Losses, StoreError, WindowStart};
 use my_mail_sync::{Activity, SyncConfig, SyncStatus};
 use secrecy::ExposeSecret as _;
 use tokio::net::TcpListener;
@@ -48,7 +48,7 @@ impl Hub {
         let config = MailConfig::default().with_sync(sync);
         let opened = mail::open(
             config.clone(),
-            Clients::new(config.graph),
+            Clients::new(config.graph, world.bench.records.store.clone()),
             News::default(),
             world.bench.records.store.clone(),
             world.bench.shared.mailboxes(),
@@ -187,6 +187,56 @@ async fn an_account_that_was_just_added_gets_its_mail() {
     hub.stop().await;
 }
 
+/// The clients of mail servers write down in the store what they begin: a server without `MOVE` copied a message, the answer was lost, my-mail
+/// ended, and the user wants the message somewhere else by the next start. It is there once.
+#[tokio::test]
+async fn a_move_that_was_cut_off_leaves_one_message() {
+    let mut world = World::new().await;
+    let fake = Fake::with_mails("IMAP4rev1 UIDPLUS", 1);
+    let port = put_up(&world, &fake).await;
+    let mut hub = Hub::over(&world);
+    let account = add(&mut world, port).await.id;
+    hub.up_to_date(account).await;
+    until_inbox_has(&world, account, 1).await;
+    hub.stop().await;
+    let store = world.bench.records.store.clone();
+    let folders = store.folders(account).await.unwrap();
+    let id = |role| folders.iter().find(|one| one.role == role).unwrap().id;
+    let view = ListView::new(ListScope::Folder(id(FolderRole::Inbox)));
+    let window = store.list_window(view, WindowStart::Offset(0), 10).await;
+    let one = window.unwrap().rows[0].message.id;
+    let wish = async |role| {
+        let action = MailAction::MoveTo(id(role));
+        let chosen = Chosen::Messages(vec![one]);
+        store.act(chosen, action).await.unwrap();
+    };
+
+    wish(FolderRole::Archive).await;
+    fake.trick("UID COPY", Trick::DoAndGo);
+    let hub = Hub::over(&world);
+    let began = Instant::now();
+    while !fake.state().is_down {
+        assert!(began.elapsed() < PATIENCE, "nothing is copied");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    wish(FolderRole::DeletedItems).await;
+    hub.stop().await;
+    let counts =
+        || ["INBOX", "Archive", "Trash"].map(|name| fake.folder(name, |one| one.mails.len()));
+    assert_eq!(counts(), [1, 1, 0]);
+
+    fake.state().is_down = false;
+    let hub = Hub::over(&world);
+    let began = Instant::now();
+    while store.waiting_steps().await.unwrap() > 0 {
+        assert!(began.elapsed() < PATIENCE, "it waits, at {:?}", counts());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(counts(), [0, 0, 1]);
+    assert_eq!(store.take_failures().await.unwrap(), []);
+    hub.stop().await;
+}
+
 #[tokio::test]
 async fn a_password_that_works_no_longer_is_tried_once() {
     let mut world = World::new().await;
@@ -312,7 +362,10 @@ async fn a_new_password_starts_the_mail_again() {
 
     // The same password was typed for both servers once, so the new one is for both.
     world.press(AddingCommand::SignIn(typed("new at the provider")));
-    let AddingState::Renewed { account: renewed } = end(&mut world).await else {
+    let AddingState::Renewed {
+        account: renewed, ..
+    } = end(&mut world).await
+    else {
         panic!("expected the account");
     };
     assert_eq!(renewed.id, account);

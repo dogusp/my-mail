@@ -56,7 +56,7 @@ fn a_second_start_hands_over_and_a_later_one_is_new() {
 
     let second = start(&bus, state.path(), None, Some("token 1"));
     assert!(matches!(second, Err(CoreError::HandedOver)));
-    let activation = Some("token 1".to_owned());
+    let activation = Place::HEARS_ACTIVATION.then(|| "token 1".to_owned());
     assert_eq!(next(&mut events), AppEvent::Raise { activation });
 
     let link = "mailto:a@example.com";

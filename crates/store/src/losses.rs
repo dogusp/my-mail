@@ -171,7 +171,8 @@ mod tests {
         ("snoozes", Counted),
     ];
     /// The rest: how far things are, and what "Undo" and "Try again" go by.
-    const OURS: [(&str, Fate); 3] = [
+    const OURS: [(&str, Fate); 4] = [
+        ("entries_to_remove", Stays),
         ("space_freed", Stays),
         ("step_changes", Taste),
         ("sync_passes", Stays),

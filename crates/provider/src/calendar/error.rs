@@ -44,6 +44,12 @@ pub enum Refusal {
     /// What was kept of it cannot be read, or belongs to something else: read the calendar again.
     #[error("what was kept of this cannot be read")]
     Kept,
+    /// The account has no such thing.
+    #[error("the account does not offer this")]
+    NotOffered,
+    /// Whose calendar it is does not share this, or not any more.
+    #[error("this is not shared")]
+    NotShared,
     /// It makes no sense, which is a mistake of the caller.
     #[error("{0}")]
     Invalid(&'static str),
@@ -64,6 +70,9 @@ pub enum CalendarError {
     /// Something that takes several calls stopped in the middle, as others changed the same meanwhile.
     #[error("what was made is changed by others all the time")]
     Unsettled,
+    /// The calendar is not there.
+    #[error("the calendar is not there")]
+    NoCalendar,
     /// Nothing was sent, or all of it was taken back.
     #[error(transparent)]
     Refused(#[from] Refusal),
@@ -92,10 +101,14 @@ impl CalendarError {
             Self::Google(error) => error.kind().into(),
             Self::Dav(error) => of_dav(error),
             Self::Unsettled => ErrorKind::OutcomeUnknown,
-            Self::Refused(Refusal::Unsupported(_)) => ErrorKind::Unsupported,
-            Self::Refused(Refusal::NotYours | Refusal::NotInvited | Refusal::MainCalendar) => {
-                ErrorKind::AccessDenied
-            }
+            Self::NoCalendar => ErrorKind::NotFound,
+            Self::Refused(Refusal::Unsupported(_) | Refusal::NotOffered) => ErrorKind::Unsupported,
+            Self::Refused(
+                Refusal::NotYours
+                | Refusal::NotInvited
+                | Refusal::MainCalendar
+                | Refusal::NotShared,
+            ) => ErrorKind::AccessDenied,
             Self::Refused(_) => ErrorKind::Other,
         }
     }
@@ -150,7 +163,7 @@ impl CalendarError {
             Self::Graph(error) => error.retry_after(),
             Self::Google(error) => error.retry_after(),
             Self::Dav(DavError::Busy { retry_after }) => *retry_after,
-            Self::Dav(_) | Self::Unsettled | Self::Refused(_) => None,
+            Self::Dav(_) | Self::Unsettled | Self::NoCalendar | Self::Refused(_) => None,
         }
     }
 

@@ -467,6 +467,26 @@ impl AuthError {
         }
     }
 
+    /// Whether Microsoft says that a permission that was asked for is not granted (any more).
+    pub(crate) fn lacks_consent(&self) -> bool {
+        self.server_error().is_some_and(|said| {
+            let is_consent = |code: &u32| aadsts::classify(*code) == Some(Class::AdminConsent);
+            said.codes().iter().any(is_consent)
+                || said.error() == "consent_required"
+                || said.suberror() == Some("consent_required")
+        })
+    }
+
+    /// Whether a token for one permission alone was refused because the user has to be asked for it in the browser (again): it was taken back, or
+    /// the organisation wants something more than a refresh token for it. The account's sign-in is as good as before.
+    #[must_use]
+    pub fn needs_permission(&self) -> bool {
+        self.lacks_consent()
+            || self
+                .server_error()
+                .is_some_and(|said| said.error() == "interaction_required")
+    }
+
     /// Which sign-in state this error leads to.
     #[must_use]
     pub fn kind(&self) -> AuthErrorKind {

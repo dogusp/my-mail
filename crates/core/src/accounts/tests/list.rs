@@ -7,6 +7,7 @@ use my_mail_auth::CredentialStoreError;
 use my_mail_model::{AccountId, AppRegistration, DisplayName, NewAccount};
 use my_mail_store::{Agreed, NewDraft, OutboxRow, Store, StoreError};
 
+use super::changing::until;
 use super::support::{Bench, Call, FakeVault, FaultyRecords, Op, Person, Platform, failed};
 use crate::accounts::manager::moved;
 use crate::accounts::{AccountAction, AccountSummary, AccountsProblem, RemovalFacts};
@@ -197,9 +198,12 @@ async fn a_finished_removal_deletes_the_keyring_entry_and_the_row() {
     bench.send(Command::FinishRemovingAccount {
         account: accounts[0].id,
     });
+    until("the account is gone", async || {
+        bench.rows().await.len() == 1
+    })
+    .await;
     bench.quiet().await;
     let rows = bench.rows().await;
-    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, accounts[1].id);
     assert!(bench.vault.token(&key).is_none());
     assert_eq!(bench.vault.keys().len(), 1);

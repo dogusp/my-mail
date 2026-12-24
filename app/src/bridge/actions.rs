@@ -20,7 +20,7 @@ use super::commands_view::Naming;
 use super::compose::run;
 use super::folders_view::Key;
 use super::hub;
-use super::reading_view::Offer;
+use super::reading_view::{Notice, Offer};
 use super::sign_in::send;
 use super::values::{list, object, text};
 use super::when::Calendar;
@@ -267,7 +267,23 @@ fn values(entries: &[Entry]) -> QVariant {
 
 impl qobject::Actions {
     fn apply(mut self: Pin<&mut Self>, event: &Event) {
-        if acting::with(|acting| acting.apply(event)) {
+        let (is_ours, refused) = acting::with(|acting| {
+            let before = acting.data.refused_passwords();
+            let is_first = acting.data.accounts().is_empty();
+            let is_ours = acting.apply(event);
+            // What was so at the start stands in the pane and the bars; it is no news.
+            let refused = if is_first {
+                Vec::new()
+            } else {
+                acting.data.newly_refused(&before)
+            };
+            (is_ours, refused)
+        });
+        for account in refused {
+            let words = acting::with(|acting| acting.data.needs_words(account));
+            hub::tell(Notice::error(words));
+        }
+        if is_ours {
             hub::acting_changed();
         }
         let Event::Mail(MailEvent::Did(event)) = event else {

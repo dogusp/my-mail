@@ -400,6 +400,11 @@ impl FakeGmail {
         self.state().faults.push((what.to_owned(), times, fault));
     }
 
+    /// Everything works again.
+    pub fn work_again(&self) {
+        self.state().faults.clear();
+    }
+
     /// Everything asked so far.
     pub fn asked(&self) -> Vec<Asked> {
         self.state().asked.clone()

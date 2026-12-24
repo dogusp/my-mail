@@ -1352,6 +1352,7 @@ mod tests {
             store.try_again(step),
             store.wake(now),
             store.next_work(account, now),
+            store.begin_moves(account, Vec::new()),
         );
         let answer = crate::PendingAnswer {
             account,

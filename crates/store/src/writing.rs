@@ -675,6 +675,74 @@ fn copies(db: Db<'_>, condition: &str, id: i64) -> Result<Vec<String>, StoreErro
     )
 }
 
+/// The write of [`Store::add_draft`].
+fn insert_draft(db: Db<'_>, new: &NewDraft) -> Result<DraftId, StoreError> {
+    let account = new.account.to_string();
+    if !db.exists("SELECT 1 FROM accounts WHERE id = ?1", [&account])? {
+        return Err(StoreError::NotFound { id: new.account });
+    }
+    let now = Timestamp::now().unix_millis();
+    let server = new.server.as_ref();
+    let id: Option<i64> = db.first(
+        "INSERT INTO drafts (account_id, server_key, fields, body, revision, \
+         saved_revision, server_id, seen_at, seen, changed_at, saved_at) \
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+        params![
+            account,
+            new.key,
+            new.fields,
+            new.body,
+            server.is_some(),
+            server.map(|copy| copy.id.as_str()),
+            server
+                .and_then(|copy| copy.seen_at)
+                .map(Timestamp::unix_millis),
+            server.and_then(|copy| copy.seen),
+            now,
+            server.map(|_| now),
+        ],
+        |row| row.get(0),
+    )?;
+    id.and_then(DraftId::from_raw)
+        .ok_or_else(|| db.invalid(DRAFTS, "id"))
+}
+
+/// The write of [`Store::draft_writing`].
+fn note_words(db: Db<'_>, id: DraftId, words: Vec<[u8; 32]>) -> Result<(), StoreError> {
+    let before: Option<Vec<u8>> = db.first(
+        "SELECT written FROM drafts WHERE id = ?1",
+        [id.raw()],
+        |row| row.get(0),
+    )?;
+    let mut written = before.unwrap_or_default().as_chunks().0.to_vec();
+    written.retain(|known| !words.contains(known));
+    written.extend(words);
+    let old = written.len().saturating_sub(MAX_WRITTEN);
+    db.run(
+        "UPDATE drafts SET written = ?2 WHERE id = ?1",
+        params![id.raw(), written[old..].concat()],
+    )?;
+    Ok(())
+}
+
+/// The write of [`Store::drop_draft`].
+fn drop_draft(db: Db<'_>, id: DraftId, dropped: bool) -> Result<Touched, StoreError> {
+    db.run(
+        "UPDATE drafts SET dropped = ?2 WHERE id = ?1",
+        params![id.raw(), dropped],
+    )?;
+    let mut touched = Touched::default();
+    if let Some((account, message)) = in_drafts(db, id, None)? {
+        touched.account(&account);
+        if dropped {
+            touched.removed.extend(MessageId::from_raw(message));
+        } else {
+            touched.messages.extend(MessageId::from_raw(message));
+        }
+    }
+    Ok(touched)
+}
+
 impl Store {
     fn draft_files(&self) -> DraftFiles {
         DraftFiles::new(self.data())
@@ -687,36 +755,27 @@ impl Store {
     /// [`StoreError::NotFound`] when there is no such account, and the write errors of
     /// [`Store::add_account`].
     pub async fn add_draft(&self, new: NewDraft) -> Result<DraftId, StoreError> {
+        self.call(move |connection, path| lasting(connection, path, |db| insert_draft(db, &new)))
+            .await
+    }
+
+    /// Keeps a copy of a draft that is one too many at the server as a draft the user threw away, all of it or nothing: `new` with the
+    /// server's copy, the words that say that nobody else changed it ([`Store::draft_writing`]), and that it is hidden
+    /// ([`Store::drop_draft`]). Were these written one after the other, my-mail could end in between and the copy would be a draft like any other.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::add_draft`].
+    pub async fn add_dropped_draft(
+        &self,
+        new: NewDraft,
+        words: Vec<[u8; 32]>,
+    ) -> Result<(DraftId, Touched), StoreError> {
         self.call(move |connection, path| {
             lasting(connection, path, |db| {
-                let account = new.account.to_string();
-                if !db.exists("SELECT 1 FROM accounts WHERE id = ?1", [&account])? {
-                    return Err(StoreError::NotFound { id: new.account });
-                }
-                let now = Timestamp::now().unix_millis();
-                let server = new.server.as_ref();
-                let id: Option<i64> = db.first(
-                    "INSERT INTO drafts (account_id, server_key, fields, body, revision, \
-                     saved_revision, server_id, seen_at, seen, changed_at, saved_at) \
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
-                    params![
-                        account,
-                        new.key,
-                        new.fields,
-                        new.body,
-                        server.is_some(),
-                        server.map(|copy| copy.id.as_str()),
-                        server
-                            .and_then(|copy| copy.seen_at)
-                            .map(Timestamp::unix_millis),
-                        server.and_then(|copy| copy.seen),
-                        now,
-                        server.map(|_| now),
-                    ],
-                    |row| row.get(0),
-                )?;
-                id.and_then(DraftId::from_raw)
-                    .ok_or_else(|| db.invalid(DRAFTS, "id"))
+                let id = insert_draft(db, &new)?;
+                note_words(db, id, words)?;
+                Ok((id, drop_draft(db, id, true)?))
             })
         })
         .await
@@ -866,25 +925,8 @@ impl Store {
     ///
     /// The write errors of [`Store::add_account`].
     pub async fn draft_writing(&self, id: DraftId, words: Vec<[u8; 32]>) -> Result<(), StoreError> {
-        self.call(move |connection, path| {
-            lasting(connection, path, |db| {
-                let before: Option<Vec<u8>> = db.first(
-                    "SELECT written FROM drafts WHERE id = ?1",
-                    [id.raw()],
-                    |row| row.get(0),
-                )?;
-                let mut written = before.unwrap_or_default().as_chunks().0.to_vec();
-                written.retain(|known| !words.contains(known));
-                written.extend(words);
-                let old = written.len().saturating_sub(MAX_WRITTEN);
-                db.run(
-                    "UPDATE drafts SET written = ?2 WHERE id = ?1",
-                    params![id.raw(), written[old..].concat()],
-                )?;
-                Ok(())
-            })
-        })
-        .await
+        self.call(move |connection, path| lasting(connection, path, |db| note_words(db, id, words)))
+            .await
     }
 
     /// Notes that it is known what became of the writing of these words. Those of other requests stay: a
@@ -1067,22 +1109,7 @@ impl Store {
     /// The write errors of [`Store::add_account`].
     pub async fn drop_draft(&self, id: DraftId, dropped: bool) -> Result<Touched, StoreError> {
         self.call(move |connection, path| {
-            lasting(connection, path, |db| {
-                db.run(
-                    "UPDATE drafts SET dropped = ?2 WHERE id = ?1",
-                    params![id.raw(), dropped],
-                )?;
-                let mut touched = Touched::default();
-                if let Some((account, message)) = in_drafts(db, id, None)? {
-                    touched.account(&account);
-                    if dropped {
-                        touched.removed.extend(MessageId::from_raw(message));
-                    } else {
-                        touched.messages.extend(MessageId::from_raw(message));
-                    }
-                }
-                Ok(touched)
-            })
+            lasting(connection, path, |db| drop_draft(db, id, dropped))
         })
         .await
     }

@@ -14,8 +14,12 @@ pub struct AtGmail(pub(super) State);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum State {
-    /// A draft was asked for.
-    Asked { since: HistoryId, at: Timestamp },
+    /// A draft was asked for, once for each of these sealings: an answer that was lost can have been for any of them.
+    Asked {
+        since: HistoryId,
+        at: Timestamp,
+        named: Vec<InternetId>,
+    },
     /// This draft has another text of the mail.
     Draft(Draft),
     /// This draft holds the message.
@@ -60,6 +64,9 @@ struct Written {
     internet_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     header: Option<String>,
+    /// The sealings a draft was asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asked: Vec<String>,
     /// The history's number and the moment, of a draft that was asked for or of an attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since: Option<(u64, i64)>,
@@ -103,10 +110,12 @@ impl AtGmail {
             thread: None,
             internet_id: None,
             header: None,
+            asked: Vec::new(),
             since: None,
         };
         let draft = match &self.0 {
-            State::Asked { since, at } => {
+            State::Asked { since, at, named } => {
+                written.asked = named.iter().map(|id| id.as_str().to_owned()).collect();
                 written.since = Some((since.get(), at.unix_millis()));
                 None
             }
@@ -141,9 +150,15 @@ impl AtGmail {
             .map(|(since, at)| (HistoryId::new(since), Timestamp::from_unix_millis(at)));
         let Some(draft) = written.draft else {
             let (since, at) = since?;
+            let named: Option<Vec<InternetId>> =
+                written.asked.iter().map(|id| InternetId::new(id)).collect();
+            let named = named.filter(|named| !named.is_empty())?;
             return (written.message.is_none() && written.internet_id.is_none())
-                .then_some(Self(State::Asked { since, at }));
+                .then_some(Self(State::Asked { since, at, named }));
         };
+        if !written.asked.is_empty() {
+            return None;
+        }
         let thread_id = match written.thread {
             Some(id) => Some(ThreadId::new(&id)?),
             None => None,

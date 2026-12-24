@@ -98,8 +98,8 @@ pub use identity::{
     MAX_SERVER_NAME_LEN, MailboxLogin, ParseIdentityError,
 };
 pub use ids::{
-    ConversationId, DeltaCursor, DeltaLink, DraftId, FolderId, MAX_DELTA_LINK_LEN,
-    MAX_SERVER_ID_LEN, MessageId, ParseIdError, ServerId, StepId,
+    CalendarId, ConversationId, DeltaCursor, DeltaLink, DraftId, EventId, FolderId, ItemChangeId,
+    MAX_DELTA_LINK_LEN, MAX_SERVER_ID_LEN, MessageId, ParseIdError, ServerId, StepId,
 };
 pub use internet::is_public_address;
 pub use internet_id::{

@@ -193,6 +193,13 @@ impl Zones {
         }
     }
 
+    /// Runs `clean` over what the file says of each. It must leave how the clocks go.
+    pub(crate) fn clean(&mut self, clean: impl Fn(&mut Component)) {
+        for zone in self.described.values_mut() {
+            clean(&mut zone.component);
+        }
+    }
+
     /// These and those of `other`, with the names some of them have now: two files can mean different zones by one name.
     pub(crate) fn with(&self, other: &Self) -> (Self, HashMap<String, String>) {
         let mut all = self.clone();

@@ -17,6 +17,7 @@ use my_mail_discover::{
     Progress, Provider, Ready, Secret, Server, Settings, Side, SignIn, Trouble, Way as Port,
     split_host,
 };
+use my_mail_gmail::sign_in::GoogleClient;
 use my_mail_model::{
     Account, AccountId, AppRegistration, ConfirmedFolders, DavServers, DisplayName, MailServers,
     NewAccess, NewAccount, Permissions,
@@ -27,13 +28,15 @@ use secrecy::{ExposeSecret as _, SecretString};
 use tokio::task::AbortHandle;
 
 use super::super::adding::{
-    AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ConfirmServers, FieldProblems,
-    PasswordCard, ServerFields, ServerName, ServerTrouble, TypedPassword, TypedServers,
+    AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ClientProblem, ConfirmServers,
+    FieldProblems, PasswordCard, ServerFields, ServerName, ServerTrouble, TypedPassword,
+    TypedServers,
 };
 use super::super::failure::error_details;
 use super::super::ports::{Browser, Records, Vault};
 use super::super::tokens::Seen;
 use super::super::view::{AccountSummary, LocalProblem, ParentWindow};
+use super::google::{GoogleEnd, Own};
 use super::{Flow, Fresh, Input, Mailbox, Manager, Plan, Purpose, Way};
 use crate::Command;
 
@@ -48,6 +51,14 @@ pub(crate) enum Step {
     Checked(Result<Box<Checked>, Refused>),
     /// The user was asked to open the keyring, for the card of an account that is here.
     Unlocked(Result<(), CredentialStoreError>),
+    /// The file of the user's Google client was read.
+    Client(Result<GoogleClient, ClientProblem>),
+    /// What the keyring has for an account that signs in again.
+    Kept(Box<Result<Option<AccountSecret>, CredentialStoreError>>),
+    /// The browser may open this page of Google's.
+    Page(String),
+    /// The sign-in at Google ended.
+    Google(GoogleEnd),
 }
 
 /// Both servers let the user in.
@@ -66,10 +77,10 @@ pub(crate) enum Refused {
 
 /// The account that is being added.
 pub(super) struct Adding {
-    generation: u64,
-    address: Address,
-    window: ParentWindow,
-    card: Card,
+    pub(super) generation: u64,
+    pub(super) address: Address,
+    pub(super) window: ParentWindow,
+    pub(super) card: Card,
     /// The servers as they were found or typed. Those the password went to are ready.
     servers: Option<Servers>,
     /// What was found of them when it was not enough.
@@ -81,11 +92,13 @@ pub(super) struct Adding {
     passwords: Option<Passwords>,
     /// The account they are for, when it is here already.
     known: Option<Box<Known>>,
+    /// The user's own client at Google.
+    pub(super) own: Own,
     steps: CheckSteps,
     /// What the last check found, for the buttons that do something about it.
     problems: Vec<(Side, Problem)>,
     /// What "Try again" and the network's return start again.
-    again: Again,
+    pub(super) again: Again,
     /// Whether it may start again by itself; it does so once.
     may_retry: bool,
     task: Option<AbortHandle>,
@@ -156,9 +169,16 @@ impl Known {
 
 /// The card that is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Card {
+pub(super) enum Card {
     Looking,
     HowGmail,
+    OwnClient,
+    ClientReady,
+    ReadingClient,
+    LockedClient,
+    AtGoogle,
+    LookingAtGmail,
+    GoogleFailed,
     Password,
     NotFound,
     InsideNetwork,
@@ -173,10 +193,11 @@ enum Card {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Again {
+pub(super) enum Again {
     Looking,
     Thunderbird,
     Checking,
+    Google,
 }
 
 enum Servers {
@@ -199,7 +220,7 @@ struct Passwords {
 }
 
 impl Adding {
-    fn new(address: Address, window: ParentWindow, may_retry: bool) -> Self {
+    pub(super) fn new(address: Address, window: ParentWindow, may_retry: bool) -> Self {
         Self {
             generation: 0,
             address,
@@ -211,6 +232,7 @@ impl Adding {
             is_inside_network: false,
             passwords: None,
             known: None,
+            own: Own::default(),
             steps: CheckSteps::default(),
             problems: Vec::new(),
             again: Again::Looking,
@@ -228,7 +250,20 @@ impl Adding {
 
     /// The account it is for, when that is here already.
     pub(super) fn account(&self) -> Option<AccountId> {
-        self.known.as_ref().map(|known| known.account.id)
+        let known = self.known.as_ref().map(|known| known.account.id);
+        known.or(self.own.account())
+    }
+
+    /// Whether the task of `generation` is its own.
+    pub(super) const fn is_at(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    /// Whether its mail is at Google, so that the user's own client is of use.
+    fn is_at_google(&self) -> bool {
+        let provider = self.servers.as_ref().map(|one| one.settings().provider());
+        self.known.is_none()
+            && (self.own.account().is_some() || provider == Some(Some(Provider::Google)))
     }
 
     fn domain(&self) -> String {
@@ -317,7 +352,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 self.open_known(account, Wants::Servers).await;
             }
             AddingCommand::ChangeAnyway => self.change_anyway(),
-            AddingCommand::Continue => match self.flow {
+            AddingCommand::AskGoogleAgain { account, window } => {
+                self.open_google(account, Some(window), None);
+            }
+            AddingCommand::Continue if !matches!(self.flow, Flow::Adding(_)) => match self.flow {
                 Flow::Unlocking { account, wants, .. } => self.unlock_for(account, wants),
                 _ => self.continue_sign_in(Way::Address),
             },
@@ -475,7 +513,32 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     /// A button of the card that is shown.
     fn pressed(&mut self, adding: &mut Adding, command: AddingCommand) {
         match (command, adding.card) {
-            (AddingCommand::UseAppPassword, Card::HowGmail) => self.ask_password(adding),
+            (
+                AddingCommand::UseAppPassword,
+                Card::HowGmail | Card::OwnClient | Card::ClientReady | Card::GoogleFailed,
+            ) if adding.servers.is_some() => self.ask_password(adding),
+            (
+                AddingCommand::UseOwnClient,
+                Card::HowGmail
+                | Card::Password
+                | Card::Failed
+                | Card::ClientReady
+                | Card::GoogleFailed,
+            ) if adding.is_at_google() => self.ask_client(adding, None),
+            (AddingCommand::ReadClientFile(path), Card::OwnClient) => {
+                self.read_client(adding, path);
+            }
+            (AddingCommand::PasteClient { id, secret }, Card::OwnClient) => {
+                self.paste_client(adding, &id, &secret);
+            }
+            (
+                AddingCommand::SignInWithGoogle { window },
+                Card::ClientReady | Card::GoogleFailed,
+            ) => self.sign_in_at_google(adding, window),
+            (AddingCommand::OpenGooglePage { window }, Card::AtGoogle) => {
+                self.open_google_page(adding, window);
+            }
+            (AddingCommand::Continue, Card::LockedClient) => self.keyring_open(adding),
             (AddingCommand::AskThunderbird, Card::NotFound) => {
                 self.look(adding, Again::Thunderbird);
             }
@@ -517,14 +580,14 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             }
             (
                 AddingCommand::TryAgain,
-                Card::Failed | Card::NetworkSignIn | Card::Offline { .. },
+                Card::Failed | Card::GoogleFailed | Card::NetworkSignIn | Card::Offline { .. },
             ) => self.again(adding),
             (command, card) => tracing::debug!(?command, ?card, "a button of another card"),
         }
     }
 
     /// Starts `work` in place of what ran for this account.
-    fn start_task<F>(&mut self, adding: &mut Adding, work: F)
+    pub(super) fn start_task<F>(&mut self, adding: &mut Adding, work: F)
     where
         F: Future<Output = Step> + Send + 'static,
     {
@@ -575,6 +638,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             how @ (Again::Looking | Again::Thunderbird) => self.look(adding, how),
             Again::Checking if adding.passwords.is_some() => self.check(adding),
             Again::Checking => self.ask_password(adding),
+            Again::Google => self.at_google(adding),
         }
     }
 
@@ -784,6 +848,25 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             }
             // Only while the keyring was waited for.
             Step::Unlocked(_) => self.flow = Flow::Adding(adding),
+            Step::Client(client) => {
+                self.client_read(&mut adding, client);
+                self.flow = Flow::Adding(adding);
+            }
+            Step::Kept(kept) => {
+                self.client_kept(&mut adding, *kept);
+                self.flow = Flow::Adding(adding);
+            }
+            Step::Page(url) => {
+                self.google_page(&mut adding, url);
+                self.flow = Flow::Adding(adding);
+            }
+            Step::Google(GoogleEnd::Done(signed_in, address)) => {
+                self.google_done(*adding, *signed_in, address);
+            }
+            Step::Google(end) => {
+                self.google_failed(&mut adding, end);
+                self.flow = Flow::Adding(adding);
+            }
             Step::Checked(Ok(checked)) => self.checked(*adding, *checked).await,
             Step::Checked(Err(Refused::Servers(failure))) => {
                 self.refused(&mut adding, *failure);
@@ -863,7 +946,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
 
     /// As a sign-in in the browser does it: once more by itself, at once if the network is back already, and only where
     /// the desktop tells when it is.
-    fn no_network(&mut self, adding: &mut Adding) {
+    pub(super) fn no_network(&mut self, adding: &mut Adding) {
         let connectivity = *self.network.borrow_and_update();
         let may_retry = std::mem::take(&mut adding.may_retry);
         if may_retry && connectivity == Connectivity::Online {
@@ -1102,7 +1185,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
 }
 
 /// An app password without the spaces it is shown with; every other one as it was typed.
-fn tidy(ready: &Ready, password: SecretString) -> SecretString {
+pub(super) fn tidy(ready: &Ready, password: SecretString) -> SecretString {
     match ready.provider() {
         Some(provider) => provider.tidy_password(password),
         None => password,

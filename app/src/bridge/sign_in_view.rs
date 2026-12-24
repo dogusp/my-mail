@@ -2,8 +2,8 @@
 //! tested without Qt; the `QObject` only copies it into properties (ARCHITECTURE §9.2).
 
 use my_mail_core::{
-    AccountId, AccountKind, AccountSummary, Command, LocalProblem, OUR_CLIENT_ID, ParentWindow,
-    SignInFailure, SignInState, SignInTarget, check_registration,
+    AccountId, AccountKind, AccountSummary, AddingCommand, Command, LocalProblem, OUR_CLIENT_ID,
+    ParentWindow, SignInFailure, SignInState, SignInTarget, check_registration,
 };
 
 /// The line under a field of "Your IT team registered its own app?" that is not an id
@@ -43,6 +43,8 @@ pub(crate) enum Start {
         /// The directory (tenant) id or domain.
         tenant: String,
     },
+    /// An address: whose it is, the core finds out.
+    Address(String),
     /// "Sign in again" for an account, as listed when it started: the cards about it (11, 12)
     /// name it, also when "Try again" starts it once more.
     Again(AccountSummary),
@@ -53,7 +55,7 @@ impl Start {
     pub(crate) fn account(&self) -> Option<&AccountSummary> {
         match self {
             Self::Again(account) => Some(account),
-            Self::Ours | Self::Organisation { .. } => None,
+            Self::Ours | Self::Organisation { .. } | Self::Address(_) => None,
         }
     }
 
@@ -71,6 +73,10 @@ impl Start {
                 },
                 window,
             },
+            Self::Address(address) => Command::Adding(AddingCommand::Start {
+                address: address.clone(),
+                window,
+            }),
             Self::Again(account) => Command::SignInAgain {
                 account: account.id,
                 window,

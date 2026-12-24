@@ -28,8 +28,9 @@ use tokio::sync::Mutex;
 use crate::AuthError;
 use crate::ids::{AccountIdentity, SignInRegistration};
 use crate::keyring::{CredentialStore, CredentialStoreError};
+use crate::platform::{is_granted, is_graphs};
 use crate::secret::{AccessToken, RefreshToken};
-use crate::sign_in::{Authenticator, SignedIn};
+use crate::sign_in::{Authenticator, SignedIn, Tokens};
 
 /// How long before its expiry an access token is replaced: five minutes, as Microsoft's own
 /// libraries do, so a request never starts with a token that expires on the way and small clock
@@ -65,9 +66,17 @@ impl RefreshTokenStore for CredentialStore {
 }
 
 /// The tokens in memory.
-struct Tokens {
+struct Held {
     refresh: RefreshToken,
     access: Option<AccessToken>,
+    /// The one for Outlook's mail server, with an end of its own ([`Session::imap_token`]).
+    imap: Option<AccessToken>,
+    /// What `access` was granted, when it came from a sign-in.
+    granted: Vec<String>,
+    /// Permissions of the account beside [`SCOPES`](crate::SCOPES), which every new access token has to carry.
+    further: Vec<String>,
+    /// Microsoft takes `further` for refused.
+    further_refused: bool,
     /// Counts the refresh tokens held: it grows by one each time Microsoft rotates it.
     generation: u64,
     /// The newest generation known to be in the store.
@@ -76,11 +85,26 @@ struct Tokens {
     saving: bool,
 }
 
+impl Held {
+    /// Takes the refresh token that came with new access tokens; often it is the same one.
+    fn keep(&mut self, refresh: RefreshToken) {
+        if refresh.expose_secret() != self.refresh.expose_secret() {
+            self.refresh = refresh;
+            self.generation += 1;
+        }
+    }
+}
+
+fn still_fresh(access: Option<&AccessToken>) -> Option<AccessToken> {
+    let access = access.filter(|one| one.is_fresh_at(SystemTime::now(), EXPIRY_MARGIN));
+    access.cloned()
+}
+
 /// What the session and its background saves share.
 struct Shared<S> {
     account: AccountIdentity,
     store: S,
-    tokens: Mutex<Tokens>,
+    tokens: Mutex<Held>,
 }
 
 /// A signed-in account's tokens.
@@ -115,7 +139,8 @@ impl<S: RefreshTokenStore> Session<S> {
         refresh: RefreshToken,
         store: S,
     ) -> Self {
-        Self::with_tokens(authenticator, registration, account, refresh, None, store)
+        let tokens = (refresh, None, Vec::new());
+        Self::with_tokens(authenticator, registration, account, tokens, store)
     }
 
     /// A session right after a sign-in, whose refresh token the caller has already saved (with
@@ -126,8 +151,11 @@ impl<S: RefreshTokenStore> Session<S> {
             authenticator,
             signed_in.registration,
             signed_in.account,
-            signed_in.tokens.refresh,
-            Some(signed_in.tokens.access),
+            (
+                signed_in.tokens.refresh,
+                Some(signed_in.tokens.access),
+                signed_in.tokens.granted_scopes,
+            ),
             store,
         )
     }
@@ -136,8 +164,7 @@ impl<S: RefreshTokenStore> Session<S> {
         authenticator: Authenticator,
         registration: SignInRegistration,
         account: AccountIdentity,
-        refresh: RefreshToken,
-        access: Option<AccessToken>,
+        (refresh, access, granted): (RefreshToken, Option<AccessToken>, Vec<String>),
         store: S,
     ) -> Self {
         Self {
@@ -146,9 +173,13 @@ impl<S: RefreshTokenStore> Session<S> {
             shared: Arc::new(Shared {
                 account,
                 store,
-                tokens: Mutex::new(Tokens {
+                tokens: Mutex::new(Held {
                     refresh,
                     access,
+                    imap: None,
+                    granted,
+                    further: Vec::new(),
+                    further_refused: false,
                     generation: 0,
                     saved: 0,
                     saving: false,
@@ -156,6 +187,28 @@ impl<S: RefreshTokenStore> Session<S> {
             }),
             refreshing: Mutex::new(()),
         }
+    }
+
+    /// Asks for these permissions with every new access token, beside [`SCOPES`](crate::SCOPES): the account was allowed
+    /// them. An access token of the sign-in that lacks one is replaced when the first is asked for. A permission that isn't Graph's is
+    /// left out: its access tokens are others.
+    #[must_use]
+    pub async fn with_further(self, mut scopes: Vec<String>) -> Self {
+        scopes.retain(|scope| is_graphs(scope));
+        {
+            let mut tokens = self.shared.tokens.lock().await;
+            if !scopes.iter().all(|one| is_granted(&tokens.granted, one)) {
+                tokens.access = None;
+            }
+            tokens.further = scopes;
+        }
+        self
+    }
+
+    /// Whether Microsoft no longer gives the permissions of [`Self::with_further`], while everything else goes on: they were
+    /// taken back, and have to be asked for in the browser again.
+    pub async fn is_further_refused(&self) -> bool {
+        self.shared.tokens.lock().await.further_refused
     }
 
     /// The account.
@@ -196,41 +249,91 @@ impl<S: RefreshTokenStore> Session<S> {
         if let Some(access) = self.fresh_access().await {
             return Ok(access);
         }
-        let refresh = self.shared.tokens.lock().await.refresh.clone();
-        let fresh = self
-            .authenticator
-            .refresh(&self.registration, &self.shared.account.id, &refresh)
-            .await?;
+        let (refresh, further) = {
+            let tokens = self.shared.tokens.lock().await;
+            (tokens.refresh.clone(), tokens.further.clone())
+        };
+        let (fresh, is_refused) = self.refresh(&refresh, &further).await?;
         let mut tokens = self.shared.tokens.lock().await;
-        if fresh.refresh.expose_secret() != tokens.refresh.expose_secret() {
-            tokens.refresh = fresh.refresh;
-            tokens.generation += 1;
+        if is_refused {
+            tokens.further.clear();
+            tokens.further_refused = true;
         }
+        tokens.keep(fresh.refresh);
         tokens.access = Some(fresh.access.clone());
         Shared::save_in_background(&self.shared, &mut tokens);
         Ok(fresh.access)
     }
 
-    async fn fresh_access(&self) -> Option<AccessToken> {
-        let tokens = self.shared.tokens.lock().await;
-        tokens
-            .access
-            .as_ref()
-            .filter(|access| access.is_fresh_at(SystemTime::now(), EXPIRY_MARGIN))
-            .cloned()
+    /// An access token for Outlook's mail server, as [`Self::access_token`] gives one for Graph, for an account that allowed
+    /// [`IMAP_PERMISSION`](crate::IMAP_PERMISSION). Both come from the account's one refresh token, so one is renewed at a time: two at once could each keep one
+    /// that the other has replaced.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Authenticator::imap_token`]. The access to Graph goes on after each of them, unless the refresh token itself is no
+    /// longer accepted.
+    pub async fn imap_token(&self) -> Result<AccessToken, AuthError> {
+        if let Some(access) = self.fresh_imap().await {
+            return Ok(access);
+        }
+        let _refreshing = self.refreshing.lock().await;
+        if let Some(access) = self.fresh_imap().await {
+            return Ok(access);
+        }
+        let refresh = self.shared.tokens.lock().await.refresh.clone();
+        let account = &self.shared.account.id;
+        let fresh = self
+            .authenticator
+            .imap_token(&self.registration, account, &refresh)
+            .await?;
+        let mut tokens = self.shared.tokens.lock().await;
+        tokens.keep(fresh.refresh);
+        tokens.imap = Some(fresh.access.clone());
+        Shared::save_in_background(&self.shared, &mut tokens);
+        Ok(fresh.access)
     }
 
-    /// Forgets an access token Microsoft Graph refused (`401`), so the next
-    /// [`Session::access_token`] refreshes. A token already replaced by another task is left
+    /// New tokens, and whether they come without `further`: mail doesn't stop because the permission for contacts was
+    /// taken back.
+    async fn refresh(
+        &self,
+        refresh: &RefreshToken,
+        further: &[String],
+    ) -> Result<(Tokens, bool), AuthError> {
+        let (registration, account) = (&self.registration, &self.shared.account.id);
+        let answer = self
+            .authenticator
+            .refresh_with(registration, account, refresh, further)
+            .await;
+        match answer {
+            Err(error) if !further.is_empty() && error.lacks_consent() => {
+                tracing::debug!(code = ?error.code(), "further permissions were taken back");
+                let base = self.authenticator.refresh(registration, account, refresh);
+                Ok((base.await?, true))
+            }
+            answer => Ok((answer?, false)),
+        }
+    }
+
+    async fn fresh_access(&self) -> Option<AccessToken> {
+        still_fresh(self.shared.tokens.lock().await.access.as_ref())
+    }
+
+    async fn fresh_imap(&self) -> Option<AccessToken> {
+        still_fresh(self.shared.tokens.lock().await.imap.as_ref())
+    }
+
+    /// Forgets an access token that Microsoft Graph (`401`) or the mail server refused, so the next
+    /// [`Session::access_token`] or [`Session::imap_token`] refreshes. A token already replaced by another task is left
     /// alone, so several requests refused at once cause one refresh, not one each.
     pub async fn reject(&self, refused: &AccessToken) {
         let mut tokens = self.shared.tokens.lock().await;
-        if tokens
-            .access
-            .as_ref()
-            .is_some_and(|current| current.same_token(refused))
-        {
-            tokens.access = None;
+        let Held { access, imap, .. } = &mut *tokens;
+        for held in [access, imap] {
+            if held.as_ref().is_some_and(|one| one.same_token(refused)) {
+                *held = None;
+            }
         }
     }
 
@@ -245,7 +348,7 @@ impl<S: RefreshTokenStore> Session<S> {
 impl<S: RefreshTokenStore> Shared<S> {
     /// Starts saving the newest refresh token unless it is saved or a save is running (which
     /// saves the newest before it ends).
-    fn save_in_background(shared: &Arc<Self>, tokens: &mut Tokens) {
+    fn save_in_background(shared: &Arc<Self>, tokens: &mut Held) {
         if tokens.saving || tokens.saved == tokens.generation {
             return;
         }

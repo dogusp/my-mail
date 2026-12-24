@@ -513,7 +513,7 @@ fn start(
     let opened = super::open(Parts {
         config: config.clone(),
         store: store.clone(),
-        clients: Clients::new(graph(server)),
+        clients: Clients::new(graph(server), store.clone()),
         mailboxes: mailboxes.subscribe(),
         network: network.subscribe(),
         settings: settings.subscribe(),

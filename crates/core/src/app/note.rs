@@ -323,7 +323,8 @@ fn write_state(directory: &Path, content: &Content) -> io::Result<()> {
     let new = directory.join("state.json.new");
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    let mut file = private::open(&new, &mut options, Readers::User)?;
+    // One of an earlier time may still be there, and held by a virus scanner.
+    let mut file = replace::while_held(&new, || private::open(&new, &mut options, Readers::User))?;
     file.write_all(&serde_json::to_vec_pretty(content)?)?;
     file.sync_all()?;
     replace::rename(&new, &directory.join(STATE))
@@ -347,6 +348,20 @@ mod tests {
             DraftId::from_raw(3).unwrap(),
             MessageId::from_raw(8).unwrap(),
         )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_left_over_that_a_scanner_holds_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = crate::test_files::held_for_a_moment(&dir.path().join("state.json.new"));
+        let content = Content {
+            keys_learned: true,
+            ..Content::default()
+        };
+        write_state(dir.path(), &content).unwrap();
+        held.join().unwrap();
+        assert!(read_state(&dir.path().join(STATE)).0.keys_learned);
     }
 
     #[test]

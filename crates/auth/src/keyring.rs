@@ -214,6 +214,17 @@ impl fmt::Debug for CredentialStore {
     }
 }
 
+/// Removes every secret of my-mail from the Credential Manager, for the uninstaller of a user who wants nothing to stay
+/// (`packaging/windows/my-mail.iss`). On the other systems no uninstaller runs a program of ours.
+///
+/// # Errors
+///
+/// [`CredentialStoreError`] when Windows refuses; some may be gone then.
+#[cfg(windows)]
+pub fn remove_all_secrets() -> Result<(), CredentialStoreError> {
+    system::remove_all()
+}
+
 impl CredentialStore {
     fn with(system: system::Store) -> Self {
         Self { system }

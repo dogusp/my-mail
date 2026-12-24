@@ -23,7 +23,7 @@ use rusqlite::params;
 use super::organise::{CategoryWork, FolderWork, SenderWork};
 use super::pace::{self, Turn};
 use super::value::{Field, Value};
-use super::{DeletionWork, Touched, deletions, organise, overlay, steps};
+use super::{DeletionWork, Touched, begun, deletions, organise, overlay, steps};
 use crate::StoreError;
 use crate::db::Db;
 use crate::ids::{Known, Renamed};
@@ -319,6 +319,11 @@ fn messages_to_send(
             "UPDATE message_shadows SET unsure = 1, retry_at = NULL WHERE message_id = ?1",
             [id],
         )?;
+        for send in &sends {
+            if let Send::Move { folder, .. } = send {
+                overlay::overtaken(db, id, folder.raw(), true)?;
+            }
+        }
         work.push(MessageWork {
             message: MessageId::from_raw(id).ok_or_else(|| db.invalid("messages", "id"))?,
             server_id: identity
@@ -416,8 +421,15 @@ pub(crate) fn sent(
             match outcomes.get(index).unwrap_or(&Sent::Unknown) {
                 Sent::Done | Sent::Moved(_) => {
                     done(db, id, &mut shadow.state, send, is_named)?;
+                    if matches!(send, Send::Move { .. }) {
+                        begun::ended(db, id)?;
+                    }
                 }
                 Sent::Refused(reason, details) => {
+                    if let Send::Move { folder, .. } = send {
+                        overlay::overtaken(db, id, folder.raw(), false)?;
+                        begun::ended(db, id)?;
+                    }
                     refused.push((send, *reason, details.as_deref()));
                 }
                 Sent::Failing => failing = true,
@@ -430,7 +442,7 @@ pub(crate) fn sent(
         // server was busy or away: that never ends a change. An OK beside it takes nothing back, as the message is asked for, and that says
         // what was done.
         db.run(
-            "UPDATE message_shadows SET unsure = ?2, tries = CASE WHEN ?2 = 0 THEN 0 WHEN ?5 THEN tries \
+            "UPDATE message_shadows SET unsure = max(?2, begun IS NOT NULL), tries = CASE WHEN ?2 = 0 THEN 0 WHEN ?5 THEN tries \
              WHEN ?3 THEN max(tries, ?4) + 1 ELSE tries + 1 END, \
              turn = CASE WHEN ?5 AND ?2 = 1 THEN turn END, \
              held_until = CASE WHEN ?5 AND ?2 = 1 THEN held_until END WHERE message_id = ?1",
@@ -722,7 +734,7 @@ fn tried(db: Db<'_>, id: i64, now: Timestamp) -> Result<(), StoreError> {
     )?;
     let before = overlay::changes(db, id)?.len();
     let tries: Option<i64> = db.first(
-        "UPDATE message_shadows SET unsure = 0, asked_at = ?2, retry_at = NULL, looks = 0, held_until = NULL \
+        "UPDATE message_shadows SET unsure = 0, begun = NULL, asked_at = ?2, retry_at = NULL, looks = 0, held_until = NULL \
          WHERE message_id = ?1 RETURNING tries",
         params![id, now.unix_millis()],
         |row| row.get(0),

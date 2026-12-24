@@ -1,0 +1,649 @@
+//! The calendars and contacts beside an account's mail server, against a mail server and a calendar server on this computer.
+
+use my_mail_auth::AccountSecret;
+use my_mail_dav::Finder;
+use my_mail_dav::fake::{FakeDav, Fault, Manner};
+use my_mail_model::{AccountId, DavOrigin, DavServer, DavServers};
+use my_mail_store::StoreError;
+use secrecy::ExposeSecret as _;
+
+use super::adding::{FILE, HOST, World, typed};
+use super::changing::until;
+use super::internet::{PASSWORD, Page, settings_file};
+use super::support::{Call, Door, Op, PATIENCE, failed, unavailable};
+use crate::accounts::tokens::Davs;
+use crate::accounts::{
+    AddingState, Beside, BesideCommand, BesideKind, BesideProblem, BesideState, LocalProblem,
+    ServerName,
+};
+use crate::{Command, Event};
+
+const HERE: [u8; 4] = [127, 0, 0, 1];
+const OWN: &str = "only for calendars";
+use BesideKind::{Calendars, Contacts};
+
+/// A calendar server beside the mail. `is_mails` puts it where the mail server is; otherwise only the domain's own web server
+/// points to it.
+async fn world(manner: Manner, is_mails: bool) -> (World, FakeDav) {
+    let mut world = World::with(|imap, _| imap.user = "ann@example.org").await;
+    let file = String::from_utf8(settings_file(HOST, HOST)).unwrap();
+    let file = file.replace("%EMAILLOCALPART%", "%EMAILADDRESS%");
+    world.internet.page(FILE, Page::File(file.into_bytes()));
+    let fake = FakeDav::start(manner).await;
+    fake.set_password(PASSWORD);
+    if is_mails {
+        fake.host("mail.example.net", HERE);
+    }
+    world.dav = Some(Davs {
+        finder: Finder::for_tests(fake.network()).await.unwrap(),
+        network: fake.network(),
+    });
+    world.restart().await;
+    (world, fake)
+}
+
+async fn add(world: &mut World) -> AccountId {
+    world.start("ann@example.org");
+    loop {
+        match world.state().await {
+            AddingState::Password(_) => break,
+            AddingState::Looking { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    world.type_password(PASSWORD);
+    world.added().await.0.id
+}
+
+/// Added, with both as they are once nothing is on its way.
+async fn added(manner: Manner, is_mails: bool) -> (World, FakeDav, AccountId, Beside) {
+    let (mut world, fake) = world(manner, is_mails).await;
+    let account = add(&mut world).await;
+    let beside = settled(&mut world).await;
+    assert_eq!(beside.account, account);
+    (world, fake, account, beside)
+}
+
+async fn settled(world: &mut World) -> Beside {
+    let is_busy =
+        |state: &BesideState| matches!(state, BesideState::Looking | BesideState::Checking { .. });
+    loop {
+        let beside = world.bench.beside().await;
+        if !is_busy(&beside.calendars) && !is_busy(&beside.contacts) {
+            return beside;
+        }
+    }
+}
+
+fn press(world: &World, command: BesideCommand) {
+    world.bench.send(Command::Beside(command));
+}
+
+fn enter(
+    account: AccountId,
+    kind: BesideKind,
+    address: &str,
+    password: Option<&str>,
+) -> BesideCommand {
+    BesideCommand::Enter {
+        account,
+        kind,
+        address: address.to_owned(),
+        user: String::new(),
+        password: password.map(typed),
+    }
+}
+
+fn sign_in(account: AccountId, kind: BesideKind, password: &str) -> BesideCommand {
+    BesideCommand::SignIn {
+        account,
+        kind,
+        user: String::new(),
+        password: typed(password),
+    }
+}
+
+fn server(before: &str, domain: &str) -> ServerName {
+    ServerName {
+        before: before.to_owned(),
+        domain: domain.to_owned(),
+    }
+}
+
+fn there(before: &str, domain: &str) -> BesideState {
+    BesideState::There {
+        server: server(before, domain),
+    }
+}
+
+async fn stored(world: &World, account: AccountId) -> DavServers {
+    world
+        .bench
+        .records
+        .store
+        .dav_servers(account)
+        .await
+        .unwrap()
+}
+
+/// The password that is kept for a server.
+async fn password(world: &World, account: AccountId, server: &DavServer) -> Option<String> {
+    let servers = world.bench.records.store.mail_servers(account).await;
+    let identity = servers.unwrap().unwrap().mailbox().into();
+    let secret = world.bench.vault.secret(&identity)?;
+    Some(secret.for_dav(server)?.expose_secret().to_owned())
+}
+
+/// How many requests carried a password.
+fn signed_in(fake: &FakeDav) -> usize {
+    let requests = fake.requests();
+    let with = requests
+        .iter()
+        .filter(|one| one.header("authorization").is_some());
+    with.count()
+}
+
+#[tokio::test]
+async fn both_at_the_mail_server_come_by_themselves() {
+    let (world, fake, account, beside) = added(Manner::default(), true).await;
+    assert_eq!(beside.calendars, there("mail.", "example.net"));
+    assert_eq!(beside.contacts, there("mail.", "example.net"));
+    let servers = stored(&world, account).await;
+    for server in [servers.calendars.unwrap(), servers.contacts.unwrap()] {
+        assert_eq!(server.address(), "https://mail.example.net/dav/");
+        assert_eq!(server.origin(), DavOrigin::MailServer);
+        assert_eq!(server.login(), "ann@example.org");
+        // The domain named the mail server, and that is no more trusted here.
+        assert!(server.only_public());
+        let kept = password(&world, account, &server).await;
+        assert_eq!(kept.as_deref(), Some(PASSWORD));
+    }
+    let can = world
+        .bench
+        .records
+        .store
+        .capabilities(account)
+        .await
+        .unwrap();
+    assert!(can.calendar && can.contacts);
+    assert!(signed_in(&fake) > 0);
+}
+
+#[tokio::test]
+async fn a_server_somebody_named_gets_nothing_before_the_yes() {
+    let (mut world, fake, account, beside) = added(Manner::default(), false).await;
+    let asked = BesideState::Confirm {
+        server: server("", "example.org"),
+        is_elsewhere: false,
+    };
+    assert_eq!(beside.calendars, asked);
+    assert_eq!(beside.contacts, asked);
+    assert_eq!(signed_in(&fake), 0);
+    assert_eq!(stored(&world, account).await, DavServers::default());
+
+    press(
+        &world,
+        BesideCommand::Use {
+            account,
+            kind: Calendars,
+        },
+    );
+    let beside = settled(&mut world).await;
+    assert_eq!(beside.calendars, there("", "example.org"));
+    assert_eq!(beside.contacts, asked, "a yes is for one of them");
+    let servers = stored(&world, account).await;
+    let calendars = servers.calendars.unwrap();
+    assert_eq!(calendars.origin(), DavOrigin::Website);
+    assert!(calendars.only_public());
+    assert_eq!(servers.contacts, None);
+
+    // No: nothing is asked of it any more.
+    let before = fake.requests().len();
+    press(
+        &world,
+        BesideCommand::Leave {
+            account,
+            kind: Contacts,
+        },
+    );
+    assert_eq!(settled(&mut world).await.contacts, BesideState::Unknown);
+    press(
+        &world,
+        BesideCommand::Use {
+            account,
+            kind: Contacts,
+        },
+    );
+    assert_eq!(settled(&mut world).await.contacts, BesideState::Unknown);
+    assert_eq!(fake.requests().len(), before);
+}
+
+#[tokio::test]
+async fn without_any_the_account_is_as_it_was() {
+    let (mut world, fake) = world(Manner::default(), false).await;
+    fake.fail("PROPFIND", "", Fault::status(404), usize::MAX);
+    let account = add(&mut world).await;
+    let beside = settled(&mut world).await;
+    assert_eq!(beside.calendars, BesideState::Nothing);
+    assert_eq!(beside.contacts, BesideState::Nothing);
+    let can = world
+        .bench
+        .records
+        .store
+        .capabilities(account)
+        .await
+        .unwrap();
+    assert!(!can.calendar && !can.contacts);
+    // Looking once more finds what has come since.
+    fake.recover();
+    press(&world, BesideCommand::Look { account });
+    let beside = settled(&mut world).await;
+    assert!(matches!(beside.calendars, BesideState::Confirm { .. }));
+    assert!(matches!(beside.contacts, BesideState::Confirm { .. }));
+}
+
+#[tokio::test]
+async fn a_refused_mail_password_is_shown_once_and_one_of_its_own_is_for_both() {
+    let (mut world, fake) = world(Manner::default(), true).await;
+    fake.set_password(OWN);
+    let account = add(&mut world).await;
+    let beside = settled(&mut world).await;
+    let asked = BesideState::NeedsPassword {
+        server: server("mail.", "example.net"),
+        user: "ann@example.org".to_owned(),
+    };
+    assert_eq!(beside.calendars, asked);
+    assert_eq!(beside.contacts, asked);
+    assert_eq!(signed_in(&fake), 1, "servers close an account after a few");
+    assert_eq!(stored(&world, account).await, DavServers::default());
+
+    press(&world, sign_in(account, Calendars, "wrong"));
+    assert_eq!(settled(&mut world).await.calendars, asked);
+    press(&world, sign_in(account, Calendars, OWN));
+    let mut beside = settled(&mut world).await;
+    while beside.contacts == asked {
+        beside = settled(&mut world).await;
+    }
+    assert_eq!(beside.calendars, there("mail.", "example.net"));
+    assert_eq!(beside.contacts, there("mail.", "example.net"));
+    let servers = stored(&world, account).await;
+    let calendars = servers.calendars.unwrap();
+    assert_eq!(
+        password(&world, account, &calendars).await.as_deref(),
+        Some(OWN)
+    );
+    let mail = world.bench.records.store.mail_servers(account).await;
+    let mail = mail.unwrap().unwrap();
+    let kept = world.bench.vault.secret(&mail.mailbox().into()).unwrap();
+    let mails = kept.for_incoming(mail.incoming()).unwrap();
+    assert_eq!(mails.expose_secret(), PASSWORD, "the mail keeps its own");
+
+    // With none left at the server, its password goes too.
+    for kind in [Calendars, Contacts] {
+        press(&world, BesideCommand::Leave { account, kind });
+        settled(&mut world).await;
+        let left = stored(&world, account).await;
+        assert_eq!(left.calendars, None);
+        let kept = password(&world, account, &calendars).await;
+        assert_eq!(kept.is_some(), kind == Calendars, "{kind:?}");
+    }
+    let can = world
+        .bench
+        .records
+        .store
+        .capabilities(account)
+        .await
+        .unwrap();
+    assert!(!can.calendar && !can.contacts);
+}
+
+#[tokio::test]
+async fn a_typed_server_may_be_anywhere_and_have_its_own_password() {
+    let (mut world, fake, account, _) = added(Manner::default(), false).await;
+    fake.set_password(OWN);
+    for (address, problem) in [
+        ("http://dav.example.org", BesideProblem::NoEncryption),
+        ("ftp://dav.example.org", BesideProblem::BadAddress),
+        ("", BesideProblem::BadAddress),
+    ] {
+        press(&world, enter(account, Calendars, address, Some(OWN)));
+        let state = settled(&mut world).await.calendars;
+        assert_eq!(state, BesideState::Failed(problem), "{address}");
+    }
+    press(
+        &world,
+        enter(account, Calendars, "dav.example.org", Some(OWN)),
+    );
+    let state = settled(&mut world).await.calendars;
+    assert_eq!(state, there("dav.", "example.org"));
+    let calendars = stored(&world, account).await.calendars.unwrap();
+    assert_eq!(calendars.origin(), DavOrigin::Typed);
+    assert!(!calendars.only_public());
+    assert_eq!(
+        password(&world, account, &calendars).await.as_deref(),
+        Some(OWN)
+    );
+
+    // Another one in its place; the password of the first is nobody's any more.
+    press(&world, enter(account, Calendars, "example.net", Some(OWN)));
+    fake.host("example.net", HERE);
+    let mut state = settled(&mut world).await.calendars;
+    if matches!(state, BesideState::Failed(_)) {
+        press(
+            &world,
+            BesideCommand::TryAgain {
+                account,
+                kind: Calendars,
+            },
+        );
+        state = settled(&mut world).await.calendars;
+    }
+    assert_eq!(state, there("", "example.net"));
+    assert_eq!(password(&world, account, &calendars).await, None);
+}
+
+#[tokio::test]
+async fn a_further_server_gets_the_password_only_when_allowed() {
+    let manner = Manner {
+        home_host: Some("p1.example.net".to_owned()),
+        ..Manner::default()
+    };
+    let (mut world, fake) = world(manner, true).await;
+    fake.host("p1.example.net", HERE);
+    let account = add(&mut world).await;
+    let beside = settled(&mut world).await;
+    let asked = BesideState::OtherServer {
+        server: server("p1.", "example.net"),
+        port: 443,
+    };
+    assert_eq!(beside.calendars, asked);
+    let hosts = |fake: &FakeDav| {
+        let requests = fake.requests();
+        requests.iter().any(|one| one.host.starts_with("p1."))
+    };
+    assert!(!hosts(&fake));
+    // A password is no answer to this question.
+    press(&world, sign_in(account, Calendars, PASSWORD));
+    assert_eq!(settled(&mut world).await.calendars, asked);
+    press(
+        &world,
+        BesideCommand::Allow {
+            account,
+            kind: Calendars,
+        },
+    );
+    assert_eq!(
+        settled(&mut world).await.calendars,
+        there("mail.", "example.net")
+    );
+    assert!(hosts(&fake));
+    let calendars = stored(&world, account).await.calendars.unwrap();
+    assert_eq!(calendars.others().len(), 1);
+    assert_eq!(calendars.others()[0].0, "p1.example.net");
+}
+
+#[tokio::test]
+async fn what_is_kept_is_known_after_a_restart_and_can_get_a_new_password() {
+    let (mut world, fake, account, _) = added(Manner::default(), true).await;
+    world.restart().await;
+    fake.clear_requests();
+    press(&world, BesideCommand::Show { account });
+    let beside = world.bench.beside().await;
+    assert_eq!(beside.calendars, there("mail.", "example.net"));
+    assert_eq!(beside.contacts, there("mail.", "example.net"));
+    press(&world, BesideCommand::Look { account });
+    world.bench.beside().await;
+    assert_eq!(fake.requests().len(), 0, "nothing is missing");
+    fake.set_password(OWN);
+    press(&world, sign_in(account, Contacts, OWN));
+    assert_eq!(
+        settled(&mut world).await.contacts,
+        there("mail.", "example.net")
+    );
+    let contacts = stored(&world, account).await.contacts.unwrap();
+    assert_eq!(
+        password(&world, account, &contacts).await.as_deref(),
+        Some(OWN)
+    );
+}
+
+#[tokio::test]
+async fn what_fails_here_is_said_and_tried_again() {
+    let (mut world, fake, account, _) = added(Manner::default(), false).await;
+    let vault = world.bench.vault.clone();
+    let again = BesideCommand::TryAgain {
+        account,
+        kind: Calendars,
+    };
+    // The secret could not be saved: the account has no calendars.
+    vault.fail(Op::Save, failed());
+    press(
+        &world,
+        BesideCommand::Use {
+            account,
+            kind: Calendars,
+        },
+    );
+    let state = settled(&mut world).await.calendars;
+    let is_local = |state: &BesideState, part| matches!(state, BesideState::Failed(BesideProblem::Local { problem, .. }) if *problem == part);
+    assert!(is_local(&state, LocalProblem::Keyring), "{state:?}");
+    assert_eq!(stored(&world, account).await, DavServers::default());
+
+    world
+        .bench
+        .records
+        .fail(Call::SetDavServers, StoreError::Closed);
+    press(&world, again.clone());
+    let state = settled(&mut world).await.calendars;
+    assert!(is_local(&state, LocalProblem::Storage), "{state:?}");
+
+    vault.fail(Op::Load, unavailable());
+    press(&world, again.clone());
+    let state = settled(&mut world).await.calendars;
+    assert_eq!(state, BesideState::Failed(BesideProblem::NoKeyring));
+
+    // The user is asked to open it, once for each press.
+    vault.set_door(Door::Locked);
+    press(&world, again.clone());
+    let state = settled(&mut world).await.calendars;
+    assert_eq!(state, BesideState::Failed(BesideProblem::KeyringLocked));
+    assert_eq!(vault.windows(), 1);
+    vault.will_answer(true);
+    fake.fail("PROPFIND", "/dav/", Fault::status(500), usize::MAX);
+    press(&world, again.clone());
+    let state = settled(&mut world).await.calendars;
+    assert!(
+        matches!(state, BesideState::Failed(BesideProblem::Other { .. })),
+        "{state:?}"
+    );
+    fake.recover();
+    press(&world, again);
+    let state = settled(&mut world).await.calendars;
+    assert_eq!(state, there("", "example.org"));
+}
+
+#[tokio::test]
+async fn an_account_that_is_removed_meanwhile_gets_nothing() {
+    let (mut world, _fake, account, _) = added(Manner::default(), false).await;
+    let gate = world.bench.vault.hold(Op::Save);
+    press(
+        &world,
+        BesideCommand::Use {
+            account,
+            kind: Calendars,
+        },
+    );
+    // Its secret is being saved while the account is removed for good.
+    tokio::time::timeout(PATIENCE, async {
+        while world.bench.vault.calls().last() != Some(&Op::Save) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    world.bench.send(Command::RemoveAccount { account });
+    assert_eq!(world.bench.list().await.len(), 0);
+    world.bench.count(0).await;
+    assert!(matches!(world.bench.next().await, Event::AccountRemoved(_)));
+    world.bench.send(Command::FinishRemovingAccount { account });
+    drop(gate);
+    tokio::time::timeout(PATIENCE, async {
+        while world.bench.vault.secrets() > 0 || !world.bench.rows().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    world.bench.quiet().await;
+    press(&world, BesideCommand::Show { account });
+    world.bench.quiet().await;
+    assert_eq!(world.bench.vault.secrets(), 0);
+}
+
+/// Presses "Use" for the calendars and waits until the server has let the mail's password in, while nothing can be written.
+async fn uses_the_mails_password(world: &World, fake: &FakeDav, account: AccountId) {
+    press(
+        world,
+        BesideCommand::Use {
+            account,
+            kind: Calendars,
+        },
+    );
+    until("the server is asked", async || signed_in(fake) > 0).await;
+}
+
+#[tokio::test]
+async fn a_mail_password_that_changed_meanwhile_is_not_noted_for_the_calendars() {
+    let (mut world, fake, account, _) = added(Manner::default(), false).await;
+    let shared = world.bench.shared.clone();
+    let writes = shared.writes.lock().await;
+    uses_the_mails_password(&world, &fake, account).await;
+    let servers = world.bench.records.store.mail_servers(account).await;
+    let servers = servers.unwrap().unwrap();
+    let new = AccountSecret::of_mail(&servers, "new at the provider".to_owned().into(), None);
+    let everything = [(servers.mailbox().into(), new)];
+    world.bench.vault.has_again(everything.into());
+    drop(writes);
+    let state = settled(&mut world).await.calendars;
+    let BesideState::Failed(BesideProblem::Other { details }) = &state else {
+        panic!("expected the reason, got {state:?}");
+    };
+    assert!(details.contains("changed meanwhile"), "{details}");
+    assert_eq!(stored(&world, account).await, DavServers::default());
+    // Asked once more, the new one is tried, and it is refused there.
+    press(
+        &world,
+        BesideCommand::TryAgain {
+            account,
+            kind: Calendars,
+        },
+    );
+    let state = settled(&mut world).await.calendars;
+    assert!(matches!(state, BesideState::NeedsPassword { .. }));
+}
+
+#[tokio::test]
+async fn an_account_that_waits_for_its_removal_gets_no_calendars() {
+    let (mut world, fake, account, _) = added(Manner::default(), false).await;
+    let shared = world.bench.shared.clone();
+    let vault = world.bench.vault.clone();
+    let count = |op: Op| vault.calls().iter().filter(|one| **one == op).count();
+    let writes = shared.writes.lock().await;
+    uses_the_mails_password(&world, &fake, account).await;
+    // The write begins and reads the keyring first; the account is removed then, which can still be undone.
+    let (loads, saves) = (count(Op::Load), count(Op::Save));
+    let gate = vault.hold(Op::Load);
+    drop(writes);
+    until("the write begins", async || count(Op::Load) > loads).await;
+    world.bench.send(Command::RemoveAccount { account });
+    assert_eq!(world.bench.list().await.len(), 0);
+    world.bench.count(0).await;
+    assert!(matches!(world.bench.next().await, Event::AccountRemoved(_)));
+    drop(gate);
+    // Whoever is waited for at the end has written by then.
+    drop(shared);
+    world.restart().await;
+    assert_eq!(count(Op::Save), saves);
+}
+
+#[tokio::test]
+async fn a_password_for_one_server_is_not_tried_at_another() {
+    let (mut world, fake) = world(Manner::default(), true).await;
+    fake.set_password(OWN);
+    let account = add(&mut world).await;
+    settled(&mut world).await;
+    press(
+        &world,
+        enter(account, Contacts, "dav.example.org", Some("wrong")),
+    );
+    let asked = BesideState::NeedsPassword {
+        server: server("dav.", "example.org"),
+        user: "ann@example.org".to_owned(),
+    };
+    assert_eq!(settled(&mut world).await.contacts, asked);
+    let there_so_far = |fake: &FakeDav| {
+        let requests = fake.requests();
+        let there = requests.iter().filter(|one| one.host.starts_with("dav."));
+        there.count()
+    };
+    let before = there_so_far(&fake);
+    press(&world, sign_in(account, Calendars, OWN));
+    let beside = settled(&mut world).await;
+    assert_eq!(beside.calendars, there("mail.", "example.net"));
+    assert_eq!(beside.contacts, asked);
+    assert_eq!(there_so_far(&fake), before);
+}
+
+#[test]
+fn nothing_private_is_shown_for_logs() {
+    let account = AccountId::from_hyphenated("0190a000-0000-7000-8000-000000000001").unwrap();
+    let shown = format!(
+        "{:?} {:?} {:?}",
+        enter(account, Calendars, "dav.example.org", Some(OWN)),
+        there("dav.", "example.org"),
+        BesideState::Failed(BesideProblem::Other {
+            details: "dav.example.org".to_owned()
+        })
+    );
+    assert_eq!(shown, "Enter(Calendars) There Failed(Other)");
+}
+
+/// What the account's own page shows: the calendars that were found with it, and its servers.
+#[tokio::test]
+async fn the_accounts_page_says_what_works_and_where_it_is() {
+    let (mut world, _fake, account, _) = added(Manner::default(), true).await;
+    world.bench.send(Command::ShowAccount { account });
+    let Event::AccountPage {
+        account: of,
+        page: Ok(page),
+    } = world.bench.next().await
+    else {
+        panic!("expected the page");
+    };
+    assert_eq!(of, account);
+    assert!(page.can.calendar && page.can.contacts);
+    assert!(!page.can.automatic_replies && !page.can.focused);
+    let servers = page.servers.unwrap();
+    assert_eq!(servers.incoming, HOST);
+    assert_eq!(servers.outgoing, HOST);
+
+    // A database that fails is said; an account that is gone has no page.
+    world
+        .bench
+        .records
+        .fail(Call::MailServers, StoreError::OrderMismatch);
+    world.bench.send(Command::ShowAccount { account });
+    let Event::AccountPage {
+        page: Err(details), ..
+    } = world.bench.next().await
+    else {
+        panic!("expected a failure");
+    };
+    assert_ne!(details, "");
+    world.bench.send(Command::RemoveAccount { account });
+    assert_eq!(world.bench.list().await.len(), 0);
+    world.bench.count(0).await;
+    assert!(matches!(world.bench.next().await, Event::AccountRemoved(_)));
+    world.bench.send(Command::ShowAccount { account });
+    world.bench.quiet().await;
+}

@@ -140,6 +140,8 @@ pub enum Trick {
     Swap(&'static str, &'static str),
     /// Carry it out, then cut the connection without a word.
     DoAndCut,
+    /// The same, and then nobody gets through any more ([`State::is_down`]).
+    DoAndGo,
     /// Cut the connection without carrying it out.
     Cut,
     /// Never answer.
@@ -158,6 +160,8 @@ pub struct State {
     pub commands: Vec<String>,
     /// The next command that contains the text gets the trick, once.
     pub tricks: Vec<(String, Trick)>,
+    /// Every connection ends at its next command, and a new one at once.
+    pub is_down: bool,
     /// The connection is cut after so many bytes came in, or went out.
     pub cut_input: Option<usize>,
     pub cut_output: Option<usize>,
@@ -252,6 +256,7 @@ impl Fake {
                 password: PASSWORD.to_owned(),
                 commands: Vec::new(),
                 tricks: Vec::new(),
+                is_down: false,
                 cut_input: None,
                 cut_output: None,
                 connections: 0,
@@ -541,6 +546,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
     }
 
     async fn run(&mut self) -> Result<(), Cut> {
+        if self.fake.state().is_down {
+            return Err(Cut);
+        }
         let greeting = self.fake.state().greeting.clone();
         self.say(&format!("{greeting}\r\n")).await?;
         self.greeted = true;
@@ -551,6 +559,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             let given = given.to_owned();
             let trick = {
                 let mut state = self.fake.state();
+                if state.is_down {
+                    return Err(Cut);
+                }
                 state.commands.push(given.clone());
                 state
                     .tricks
@@ -568,6 +579,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
                 Some(Trick::First(lines)) => self.say(&lines).await?,
                 Some(Trick::Swap(from, to)) => swap = (from, to),
                 Some(Trick::DoAndCut) => cut = true,
+                Some(Trick::DoAndGo) => {
+                    self.fake.state().is_down = true;
+                    cut = true;
+                }
                 Some(Trick::Cut) => return Err(Cut),
                 Some(Trick::Silence) => std::future::pending().await,
                 Some(Trick::Late(time)) => tokio::time::sleep(time).await,
@@ -1026,7 +1041,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             }
             found
         });
-        found.retain(|uid| all.binary_search(uid).is_ok());
+        found.retain(|uid| all.contains(uid));
         if let Some(name) = &self.open
             && let Some(not_yet) = self.fake.state().not_searchable.get(name)
             // By their numbers they are found at once.

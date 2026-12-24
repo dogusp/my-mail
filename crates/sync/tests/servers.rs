@@ -8,25 +8,26 @@ mod common;
 mod real;
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use common::PATIENCE;
 use my_mail_imap::{
-    Connection, Feature, Flag, FolderRef, ImapClient, MailboxName, MessageRecord, NewMessage, Uid,
-    UidSet, UidValidity,
+    Connection, Feature, Flag, FolderRef, ImapClient, ImapServer, MailboxName, MessageRecord,
+    NewMessage, Pipes, Security, Uid, UidSet, UidValidity,
 };
 use my_mail_model::{
     AccountId, Capabilities, Folder, FolderRole, ListScope, MailAction, MessageSummary, ServerId,
 };
+use my_mail_net::TlsClient;
 use my_mail_provider::imap::{AnyCredentials, ImapMailbox, Kept, OldDraft, OwnCopy, OwnMessage};
 use my_mail_provider::{Client, DownloadError, ErrorKind, Found, Search};
 use my_mail_search::{Calendar, Places, Query};
 use my_mail_store::{Chosen, Store};
-use my_mail_sync::{Activity, Connectivity, Engine, Notice, Parts};
+use my_mail_sync::{Activity, BegunMoves, Connectivity, Engine, Notice, Parts};
 use real::Fixed;
-use tokio::io::{AsyncReadExt as _, AsyncWrite};
+use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::{mpsc, watch};
 
 /// The token source of the clients that have one; a mail server has none.
@@ -166,6 +167,8 @@ struct Bench {
     sender: mpsc::UnboundedSender<(AccountId, Notice)>,
     notices: mpsc::UnboundedReceiver<(AccountId, Notice)>,
     user: String,
+    /// What my-mail's connections go through, if they do.
+    line: Option<Line>,
 }
 
 /// A new start of my-mail: nothing is in memory.
@@ -209,12 +212,21 @@ impl Bench {
             sender,
             notices,
             user,
+            line: None,
         }
     }
 
     /// Starts my-mail anew, with what is in the store.
     async fn start(&mut self) {
-        self.mailbox = client(&self.user).await.into();
+        let (mut server, tls) = real::server().await;
+        if let Some(line) = &self.line {
+            server = line.to(server, &tls);
+        }
+        let credentials = AnyCredentials::new(Fixed::of(&self.user));
+        let client = ImapClient::new(server, tls, credentials, None);
+        let begun = BegunMoves::new(self.store.clone(), self.account);
+        let mailbox = ImapMailbox::new(client, Capabilities::IMAP);
+        self.mailbox = mailbox.with_move_log(begun).into();
         self.engine = Some(Engine::start(Parts {
             account: self.account,
             mailbox: self.mailbox.clone(),
@@ -898,4 +910,190 @@ async fn the_server_is_the_one_that_was_asked_for() {
         _ => return,
     };
     assert_eq!(can, wanted);
+}
+
+/// What lies between my-mail and the server: it can keep an answer back and break, and it can hide that the server moves by itself.
+#[derive(Clone, Default)]
+struct Line(Arc<Mutex<Fault>>);
+
+#[derive(Default)]
+struct Fault {
+    /// The server does the first command that has this in it, and its answer is lost.
+    command: Option<&'static str>,
+    /// It was lost: nothing gets through from then on.
+    is_down: bool,
+}
+
+impl Line {
+    fn fault(&self) -> std::sync::MutexGuard<'_, Fault> {
+        self.0.lock().unwrap()
+    }
+
+    fn to(&self, server: ImapServer, tls: &TlsClient) -> ImapServer {
+        let (line, real, tls) = (self.clone(), server.clone(), tls.clone());
+        let pipes = Pipes::new(move || {
+            let (near, far) = tokio::io::duplex(256 * 1024);
+            let (line, real, tls) = (line.clone(), real.clone(), tls.clone());
+            tokio::spawn(async move { line.carry(&real, &tls, far).await });
+            near
+        });
+        ImapServer {
+            security: Security::NoneForTests,
+            pipes: Some(pipes),
+            ..server
+        }
+    }
+
+    async fn carry(&self, server: &ImapServer, tls: &TlsClient, mut here: DuplexStream) {
+        if self.fault().is_down {
+            return;
+        }
+        let there = tls.connect(&server.host, server.port, &server.reach, server.trust);
+        let mut there = there.await.unwrap();
+        let (mut asked, mut said) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+        // The tag of the command whose answer is kept back, and what came since.
+        let mut lost: Option<(Vec<u8>, Vec<u8>)> = None;
+        loop {
+            tokio::select! {
+                read = here.read(&mut asked) => {
+                    let Ok(size @ 1..) = read else { return };
+                    let bytes = &asked[..size];
+                    {
+                        let mut fault = self.fault();
+                        if fault.is_down {
+                            return;
+                        }
+                        if fault.command.is_some_and(|command| has(bytes, command)) {
+                            fault.command = None;
+                            let tag = bytes.split(|byte| *byte == b' ').next().unwrap();
+                            lost = Some((tag.to_vec(), Vec::new()));
+                        }
+                    }
+                    if there.write_all(bytes).await.is_err() || there.flush().await.is_err() {
+                        return;
+                    }
+                }
+                read = there.read(&mut said) => {
+                    let Ok(size @ 1..) = read else { return };
+                    let bytes = &said[..size];
+                    if let Some((tag, since)) = &mut lost {
+                        since.extend_from_slice(bytes);
+                        let mut lines = since.split(|byte| *byte == b'\n');
+                        if lines.any(|line| line.starts_with(tag) && line.ends_with(b"\r")) {
+                            self.fault().is_down = true;
+                            return;
+                        }
+                        continue;
+                    }
+                    let mut bytes = bytes.to_vec();
+                    if has(&bytes, "CAPABILITY") {
+                        let text = String::from_utf8(bytes).unwrap();
+                        bytes = text.replace(" MOVE", "").replace(" IMAP4rev2", "").into_bytes();
+                    }
+                    if here.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has(bytes: &[u8], text: &str) -> bool {
+    bytes
+        .windows(text.len())
+        .any(|part| part == text.as_bytes())
+}
+
+/// The condition for accounts at mail servers: a server without `MOVE` copies a message, the answer is lost, my-mail ends, and before it starts
+/// again the user marks the message, and leaves it, wants it back or into the bin, and folders are numbered anew. It is there once, where he
+/// wants it, and marked.
+#[tokio::test]
+#[ignore = "needs a server on this computer: tests/servers.sh"]
+async fn a_message_whose_move_was_cut_off_is_there_once() {
+    const WORK: &str = "Work";
+    let mut number = 0;
+    for command in ["UID COPY", "UID STORE", "UID EXPUNGE"] {
+        for wanted in [ARCHIVE, WORK, TRASH] {
+            for anew in [&[][..], &[WORK], &[ARCHIVE], &[WORK, ARCHIVE]] {
+                // Another program that makes a folder anew takes away what only waited to be removed.
+                if command != "UID COPY" && !anew.is_empty() {
+                    continue;
+                }
+                let context = format!("{command}, to {wanted}, anew {anew:?}");
+                number += 1;
+                let mut bench = Bench::new(&format!("cut-off-{number}")).await;
+                if command == "UID EXPUNGE" && !bench.other.0.can(Feature::UidPlus) {
+                    continue;
+                }
+                bench
+                    .other
+                    .0
+                    .create_folder(&named(WORK), None)
+                    .await
+                    .unwrap();
+                for number in [1, 2] {
+                    bench.other.add(WORK, &letter(number), &[]).await;
+                }
+                let line = Line::default();
+                bench.line = Some(line.clone());
+                bench.start().await;
+                bench.until(WORK, |all| all.len() == 2).await;
+                let one = bench.message(WORK, 1).await;
+                let archive = bench.folder(ARCHIVE).await.id;
+                line.fault().command = Some(command);
+                bench.act(&one, MailAction::MoveTo(archive)).await;
+                bench.engine().changed();
+                let began = Instant::now();
+                while !line.fault().is_down {
+                    assert!(began.elapsed() < PATIENCE, "{context}: it is not reached");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                bench.act(&one, MailAction::Read(true)).await;
+                if wanted != ARCHIVE {
+                    let folder = bench.folder(wanted).await.id;
+                    bench.act(&one, MailAction::MoveTo(folder)).await;
+                }
+                bench.stop().await;
+                // The copy was made: what follows is about two of them.
+                assert_eq!(bench.other.count(ARCHIVE).await, 1, "{context}");
+                if command == "UID COPY" {
+                    assert_eq!(bench.other.count(WORK).await, 2, "{context}");
+                }
+
+                for name in anew {
+                    let mails = [letter(1), letter(2)];
+                    let count = if *name == WORK { 2 } else { 1 };
+                    bench.other.number_anew(name, &mails[..count]).await;
+                }
+                line.fault().is_down = false;
+                bench.start().await;
+                bench.sent().await;
+                assert_eq!(bench.failures().await, 0, "{context}");
+                for name in [WORK, ARCHIVE, TRASH] {
+                    let all = bench.other.all(name).await;
+                    let mut there: Vec<_> = all
+                        .iter()
+                        .map(|record| (has(&record.header.0, "<1@example.org>"), record.flags.seen))
+                        .collect();
+                    there.sort_unstable();
+                    let mut expected = Vec::new();
+                    if name == WORK {
+                        expected.push((false, false));
+                    }
+                    if name == wanted {
+                        expected.push((true, true));
+                    }
+                    assert_eq!(there, expected, "{context}: {name}");
+                }
+                bench.engine().refresh();
+                for name in [WORK, ARCHIVE, TRASH] {
+                    let count = usize::from(name == WORK) + usize::from(name == wanted);
+                    bench.until(name, |all| all.len() == count).await;
+                }
+                assert!(bench.message(wanted, 1).await.read, "{context}");
+                bench.stop().await;
+            }
+        }
+    }
 }

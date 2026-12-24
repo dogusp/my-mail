@@ -7,6 +7,7 @@
 //! - A round lists first and fetches then, some hundred files at a time: the cursor holds what is still to come, and what
 //!   the server lists, as many servers have no other way to say what changed.
 
+mod asking;
 mod cut;
 mod managing;
 mod moving;
@@ -45,6 +46,7 @@ pub(super) const HABITS: CalendarHabits = CalendarHabits {
     short_months: ShortMonths::None,
     series_change_resets: false,
     rich_text: false,
+    moves_files: true,
 };
 /// How many files one round fetches: as many as are stored in one transaction.
 const PORTION: usize = 200;
@@ -334,7 +336,7 @@ impl CalDav {
             propose_time: false,
             categories: true,
             private: true,
-            shared_reminders: true,
+            shared_reminders: false,
             reminders: None,
             files: false,
             new_calendars: can.new_collections,

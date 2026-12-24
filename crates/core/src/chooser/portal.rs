@@ -41,7 +41,7 @@ pub(crate) async fn choose(bus: &Bus, choice: &FileChoice, window: &ParentWindow
             let chosen = match choice {
                 FileChoice::Open { .. } if !paths.is_empty() => Some(Chosen::Files(paths)),
                 FileChoice::Open { .. } => None,
-                FileChoice::SaveAs(_) | FileChoice::SaveIn => {
+                FileChoice::SaveAs(_) | FileChoice::SaveIn | FileChoice::GoogleClient => {
                     paths.drain(..).next().map(Chosen::Path)
                 }
             };
@@ -67,6 +67,7 @@ async fn ask(
     let portal = FileChooserProxy::new(&asking.connection).await?;
     let accept = match choice {
         FileChoice::Open { .. } => "Attach",
+        FileChoice::GoogleClient => "Choose",
         FileChoice::SaveAs(_) | FileChoice::SaveIn => "Save",
     };
     let mut options = HashMap::from([asking.token(), ("accept_label", Variant::from(accept))]);
@@ -79,6 +80,14 @@ async fn ask(
         }
         FileChoice::SaveIn => {
             options.insert("directory", Variant::from(true));
+            portal
+                .open_file(window.as_str(), title(choice), options)
+                .await?
+        }
+        FileChoice::GoogleClient => {
+            let kinds = vec![(1u32, "application/json".to_owned())];
+            let filters = vec![("Files from Google".to_owned(), kinds)];
+            options.insert("filters", Variant::from(filters));
             portal
                 .open_file(window.as_str(), title(choice), options)
                 .await?
@@ -265,6 +274,11 @@ mod tests {
                 (1, Vec::new()),
                 Chosen::Cancelled,
             ),
+            (
+                FileChoice::GoogleClient,
+                (0, vec!["file:///home/someone/client.json"]),
+                path("/home/someone/client.json"),
+            ),
             // Nothing that can be written to.
             (plan(), (0, Vec::new()), Chosen::Failed),
             (plan(), (0, vec!["https://example.com/x"]), Chosen::Failed),
@@ -278,7 +292,7 @@ mod tests {
             let expected = match choice {
                 FileChoice::SaveAs(name) => ("save", window, Some(name.as_str().to_owned()), false),
                 FileChoice::SaveIn => ("open", window, None, true),
-                FileChoice::Open { .. } => ("open", window, None, false),
+                FileChoice::Open { .. } | FileChoice::GoogleClient => ("open", window, None, false),
             };
             assert_eq!(*asked.lock().unwrap(), [expected]);
         }

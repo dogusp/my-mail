@@ -375,7 +375,7 @@ impl World {
             ..Manner::default()
         };
         let fake = FakeDav::start(manner).await;
-        let client = fake.client(Kind::Calendars).await;
+        let client = fake.patient_client(Kind::Calendars).await;
         let me = my_mail_dav::fake::USER;
         let client = Calendars::dav(client, me.parse().unwrap());
         let name = if schedules {

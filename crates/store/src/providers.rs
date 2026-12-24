@@ -16,7 +16,7 @@ use my_mail_model::{
 use rusqlite::{Row, params};
 
 use crate::db::Db;
-use crate::{Store, StoreError, dav_servers, mailbox, roles};
+use crate::{Store, StoreError, dav_servers, entries, mailbox, roles};
 
 /// Migration 19.
 ///
@@ -376,7 +376,7 @@ fn identity_of(db: Db<'_>, account: AccountId) -> Result<(String, String), Store
 }
 
 /// Everything that hangs on the servers of `account`. Answers whether it is another mailbox now. In the caller's transaction.
-fn change_servers(
+pub(crate) fn change_servers(
     db: Db<'_>,
     account: AccountId,
     mail: &MailServers,
@@ -396,7 +396,15 @@ fn change_servers(
     write_servers(db, account, mail)?;
     // Where the servers are who the account is, that decides, also when the old ones cannot be read.
     let is_other = if before.0 == IdentityProvider::MailServer.as_str() {
-        identity_of(db, account)? != before
+        let now = identity_of(db, account)?;
+        if now != before {
+            // In this step: whenever my-mail is stopped, what is written down is what has to go.
+            if let Ok(old) = Identity::from_parts(&before.0, &before.1) {
+                entries::note(db, &old)?;
+            }
+            entries::forget(db, &mail.mailbox().into())?;
+        }
+        now != before
     } else {
         !same_mailbox
     };

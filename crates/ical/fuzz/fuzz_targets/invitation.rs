@@ -42,7 +42,17 @@ fuzz_target!(|bytes: &[u8]| {
                 }
             }
             let now = Timestamp::UNIX_EPOCH;
-            let _ = series.to_request(now).to_text();
+            let sent = series.to_request(now).to_text();
+            // What is kept here beside an event, by this program or another one, does not leave.
+            for own in ["X-MY-MAIL", "BEGIN:VALARM", "X-CALENDARSERVER"] {
+                assert!(!sent.lines().any(|line| line.starts_with(own)), "{own}");
+            }
+            for who in &me {
+                if let Some(seen) = series.seen_by(who, &zone) {
+                    let _ = seen.to_request(now).to_text();
+                    assert!(seen.changed().len() <= series.changed().len());
+                }
+            }
             let _ = series.to_answer(None, &me[0], Answer::Accepted, "x", now, &zone);
             let mut let_in = series.clone();
             if let_in.let_in(&me, &me[0], "x") {

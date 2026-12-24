@@ -827,8 +827,24 @@ async fn play(server: Server, before: Vec<Event>, after: Vec<Event>) {
     bench.stop().await;
 }
 
+/// Prints what it holds when the test fails.
+struct Steps(String);
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.0);
+        }
+    }
+}
+
 /// Runs [`play`] as the engine runs in the app: on more threads than one.
+/// When it fails, it says all that happened: the engine works beside it, so that the same steps can go well the next time, and what
+/// `proptest` makes shorter need not be what failed.
 fn run(server: Server, before: Vec<Event>, after: Vec<Event>) {
+    let _steps = Steps(format!(
+        "failed with {server:?}\nbefore: {before:?}\nafter: {after:?}"
+    ));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

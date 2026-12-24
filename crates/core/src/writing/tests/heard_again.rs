@@ -462,3 +462,182 @@ async fn a_mail_that_could_not_be_taken_out_again_waits_for_the_user_after_a_res
     assert_eq!(bench.graph.count("/send"), 0);
     bench.stop().await;
 }
+
+/// What the list or the window says of the whole mail is heard, too: it does not go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_that_is_given_up_while_it_is_put_in_the_outbox_does_not_go() {
+    for is_from_list in [true, false] {
+        let mut bench = Bench::new().await;
+        let compose = bench.written("first").await;
+        let draft = bench.saved(compose).await.draft.unwrap();
+        presses_send(&mut bench, compose, 1).await;
+        let (command, wanted) = if is_from_list {
+            let command = WritingCommand::DiscardDraft { draft };
+            (command, Closed::Discarded(draft))
+        } else {
+            let command = WritingCommand::Close {
+                compose,
+                lose: true,
+            };
+            (command, Closed::Lost)
+        };
+        bench.send(command);
+        bench.outbox_goes_on();
+        assert_eq!(bench.closed(compose).await, wanted);
+        bench.outbox_is_empty().await;
+        bench
+            .until("it is a draft or gone", async || {
+                let row = bench.store.draft(draft).await.unwrap();
+                row.map(|row| (row.dropped, row.outbox.is_none()))
+                    == (!is_from_list).then_some((false, true))
+            })
+            .await;
+        assert_eq!(bench.graph.count("/send"), 0);
+        bench.stop().await;
+    }
+}
+
+async fn picture_in(bench: &mut Bench, compose: ComposeId) -> String {
+    bench.send(WritingCommand::AttachPicture {
+        compose,
+        bytes: PNG.to_vec(),
+    });
+    picture_told(bench).await
+}
+
+async fn picture_told(bench: &mut Bench) -> String {
+    let id = bench.find(|event| match event {
+        WritingEvent::Picture { content_id, .. } => Some(content_id.clone()),
+        _ => None,
+    });
+    id.await
+}
+
+/// The interface puts a picture in the text once it is copied, which is another change and heard as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_that_is_added_while_it_is_put_in_the_outbox_goes_along() {
+    let mut bench = Bench::new().await;
+    let compose = sending(&mut bench, 2).await;
+    bench.send(WritingCommand::AttachPicture {
+        compose,
+        bytes: PNG.to_vec(),
+    });
+    bench.outbox_goes_on();
+    let id = picture_told(&mut bench).await;
+    bench.outbox_is_held().await;
+    let shown = picture_name(&PictureSource::Inline(id.clone()));
+    bench.write(compose, &format!("look <img src=\"{shown}\">"));
+    goes(&mut bench, compose).await;
+    let sent = only_one(&bench);
+    assert_eq!(sent.files.len(), 1);
+    assert_eq!(sent.files[0].content_id.as_ref(), Some(&id));
+    bench.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_made_a_file_while_it_is_put_in_the_outbox_goes_as_one() {
+    let mut bench = Bench::new().await;
+    let compose = bench.written("first").await;
+    let content_id = picture_in(&mut bench, compose).await;
+    bench.write(compose, "see the file");
+    bench.saved(compose).await;
+    presses_send(&mut bench, compose, 1).await;
+    bench.send(WritingCommand::PictureAsFile {
+        compose,
+        content_id,
+    });
+    goes(&mut bench, compose).await;
+    let sent = only_one(&bench);
+    assert_eq!(sent.files.len(), 1);
+    assert_eq!(sent.files[0].content_id, None);
+    assert_eq!(sent.files[0].bytes, PNG);
+    bench.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signature_that_is_chosen_while_it_is_put_in_the_outbox_goes_along() {
+    let mut bench = Bench::new().await;
+    bench.send(WritingCommand::QuerySignatures);
+    bench.send(WritingCommand::AddSignature {
+        name: "Work".to_owned(),
+    });
+    let signature = bench
+        .find(|event| match event {
+            WritingEvent::Signatures(all) => all.all.first().map(|one| one.id),
+            _ => None,
+        })
+        .await;
+    bench.send(WritingCommand::ChangeSignature {
+        signature,
+        html: "<p>Mara, Example Ltd</p>".to_owned(),
+    });
+    let compose = sending(&mut bench, 1).await;
+    bench.send(WritingCommand::SetSignature {
+        compose,
+        signature: Some(signature),
+    });
+    goes(&mut bench, compose).await;
+    let sent = only_one(&bench);
+    assert!(sent.html.contains("Example Ltd"), "{}", sent.html);
+    bench.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quote_that_is_taken_out_while_it_is_put_in_the_outbox_does_not_go() {
+    let mut bench = Bench::new().await;
+    let message = bench.received("got", "<p>Old words</p>", &[], |_| {}).await;
+    let kind = AnswerKind::Reply;
+    let (compose, content) = bench.open(Start::Answer { message, kind }).await;
+    assert!(content.quote.contains("Old words"));
+    bench.address(compose, "sam@example.com");
+    bench.send(WritingCommand::Edited { compose });
+    bench.send(WritingCommand::Content {
+        compose,
+        body: "<p>mine</p>".to_owned(),
+        signature: None,
+        quote: Some(content.quote),
+    });
+    bench.saved(compose).await;
+    assert!(bench.graph.drafts()[0].html.contains("Old words"));
+    presses_send(&mut bench, compose, 1).await;
+    bench.send(WritingCommand::RemoveQuote { compose });
+    goes(&mut bench, compose).await;
+    let sent = bench.graph.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].html.contains("mine"), "{}", sent[0].html);
+    assert!(!sent[0].html.contains("Old words"), "{}", sent[0].html);
+    bench.stop().await;
+}
+
+/// The same as [`a_mail_that_could_not_be_taken_out_again_waits_for_the_user_after_a_restart`] before the drafts of the
+/// last time could be read: nothing but the taking out itself notes it then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_is_noted_before_the_store_was_read_that_a_mail_does_not_go() {
+    let mut bench = Bench::new().await;
+    bench.stop().await;
+    bench.config.text_patience = Duration::from_secs(15);
+    bench.config.retry_after = Duration::from_secs(600);
+    bench.rename("drafts", "fields", "elsewhere");
+    bench.start();
+    let compose = bench.open_new().await;
+    bench.rename("drafts", "elsewhere", "fields");
+    bench.execute(NO_WAY_OUT);
+    bench.address(compose, "sam@example.com");
+    bench.subject(compose, "Lunch");
+    bench.write(compose, "first");
+    bench.saved(compose).await;
+    presses_send(&mut bench, compose, 1).await;
+    bench.heard.clear();
+    bench.send(WritingCommand::Edited { compose });
+    bench.outbox_goes_on();
+    bench
+        .find(|event| matches!(event, WritingEvent::ContentWanted { .. }).then_some(()))
+        .await;
+    bench.kill().await;
+    bench.start();
+    bench
+        .notice(|told| matches!(told, Notice::Failed { .. }))
+        .await;
+    assert_eq!(bench.graph.count("/send"), 0);
+    bench.stop().await;
+}

@@ -19,7 +19,7 @@ use my_mail_model::{
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use tracing::warn;
 
-use crate::{StoreError, dav_servers, providers, roles};
+use crate::{StoreError, dav_servers, entries, providers, roles};
 
 const TABLE: &str = "accounts";
 
@@ -398,6 +398,7 @@ fn insert(
         roles::write(db, account.id, &new.folders)?;
     }
     insert_address(&transaction, path, account.id, &account.address)?;
+    entries::forget(db, &account.identity)?;
     transaction.commit().map_err(sqlite)?;
     Ok(account)
 }

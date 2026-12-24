@@ -3,6 +3,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+mod asking;
+mod colleagues;
 mod cutting;
 mod gate;
 #[path = "../../../sync/tests/common/fake.rs"]

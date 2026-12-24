@@ -19,9 +19,12 @@
 //!   states ([`failure`]).
 
 pub(crate) mod adding;
+mod beside;
 mod failure;
 pub(crate) mod manager;
 pub(crate) mod network;
+mod page;
+mod permission;
 pub(crate) mod portal;
 pub(crate) mod ports;
 pub(crate) mod tokens;
@@ -37,10 +40,14 @@ use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
 
 pub use adding::{
-    AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ConfirmServers, FieldProblems,
-    PasswordCard, ServerFields, ServerName, ServerTrouble, TypedPassword, TypedServers,
+    AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ClientProblem, ConfirmServers,
+    FieldProblems, GoogleProblem, LeftOut, PasswordCard, ServerFields, ServerName, ServerTrouble,
+    TypedPassword, TypedServers,
 };
+pub use beside::{Beside, BesideCommand, BesideKind, BesideProblem, BesideState};
 pub(crate) use failure::error_details;
+pub use page::{AccountPage, PageServers};
+pub use permission::{AccountPermissions, Permission, PermissionCommand, PermissionState};
 pub use view::{
     AccountAction, AccountSummary, AccountsProblem, KeyringState, LocalProblem, ParentWindow,
     RegistrationProblems, RemovalFacts, SignInFailure, SignInState, SignInTarget,
@@ -230,8 +237,8 @@ pub(crate) async fn open(
     let mut hubs = Vec::new();
     if let Some(mail) = config.mail {
         let around = Around {
+            clients: Clients::new(mail.graph.clone(), store.clone()),
             store,
-            clients: Clients::new(mail.graph.clone()),
             shared,
             network,
             metered: is_metered,

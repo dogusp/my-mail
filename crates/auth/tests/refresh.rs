@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use common::{OBJECT, OTHER_OBJECT, Platform, fixture, id_token, json_response, registration};
 use my_mail_auth::{
     AccessToken, AccountIdentity, AuthConfig, AuthError, AuthErrorKind, Authenticator,
-    CredentialStoreError, IdentityPlatform, RefreshToken, RefreshTokenStore, RetryPolicy, Session,
+    CredentialStoreError, IMAP_PERMISSION, IdentityPlatform, RefreshToken, RefreshTokenStore,
+    RetryPolicy, Session,
 };
 use my_mail_model::IdentityKey;
 use wiremock::{Mock, ResponseTemplate, matchers};
@@ -768,4 +769,205 @@ async fn a_test_that_asks_a_real_server_ends_with_an_error() {
     );
     assert_eq!(output.status.code(), Some(101), "{out}{err}");
     assert!(err.contains("a test build asked 192.0.2.1"), "{err}");
+}
+
+const CONTACTS: &str = "Contacts.ReadWrite";
+
+/// Microsoft's answer when a permission was taken back, with the texts of its documentation.
+fn consent_missing() -> wiremock::ResponseTemplate {
+    json_response(
+        400,
+        serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": "AADSTS65001: The user or administrator has not consented to use the application.",
+            "error_codes": [65001],
+            "suberror": "consent_required",
+        })
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn further_permissions_are_asked_for_with_every_new_access_token() {
+    let (platform, _) = counting_platform(240).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store)
+        .with_further(vec![CONTACTS.to_owned(), "Mail.Send".to_owned()])
+        .await;
+    session.access_token().await.unwrap();
+    session.access_token().await.unwrap();
+    assert!(!session.is_further_refused().await);
+    for request in platform.token_requests().await {
+        // One that every account has is not named twice.
+        assert_eq!(
+            request["scope"],
+            format!("{} {CONTACTS}", my_mail_auth::SCOPES.join(" "))
+        );
+    }
+}
+
+#[tokio::test]
+async fn mail_goes_on_when_a_further_permission_was_taken_back() {
+    let platform = Platform::start().await;
+    platform.answer_times(1, consent_missing()).await;
+    let answer = fixture("token-refresh.json", &id_token(OBJECT));
+    platform.answer(json_response(200, answer)).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store)
+        .with_further(vec![CONTACTS.to_owned()])
+        .await;
+    let token = session.access_token().await.unwrap();
+    assert!(session.is_further_refused().await);
+    session.reject(&token).await;
+    session.access_token().await.unwrap();
+    let asked: Vec<bool> = platform
+        .token_requests()
+        .await
+        .iter()
+        .map(|request| request["scope"].contains(CONTACTS))
+        .collect();
+    assert_eq!(asked, [true, false, false]);
+}
+
+#[tokio::test]
+async fn an_app_that_was_taken_back_altogether_is_an_error() {
+    let platform = Platform::start().await;
+    platform.answer(consent_missing()).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store)
+        .with_further(vec![CONTACTS.to_owned()])
+        .await;
+    let error = session.access_token().await.unwrap_err();
+    assert_eq!(error.kind(), AuthErrorKind::SignInAgain);
+    // Nobody knows yet that it is about the further one.
+    assert!(!session.is_further_refused().await);
+}
+
+#[tokio::test]
+async fn the_token_of_a_sign_in_is_replaced_when_it_lacks_a_permission_the_account_has() {
+    for (granted, expected) in [
+        ("https://graph.microsoft.com/contacts.readwrite", "AT-1"),
+        ("https://graph.microsoft.com/Mail.Send", "AT-2"),
+    ] {
+        let (platform, _) = counting_platform(3600).await;
+        let mut tokens = refresh(&platform).await.unwrap();
+        tokens.granted_scopes = vec![granted.to_owned()];
+        let signed_in = my_mail_auth::SignedIn {
+            account: identity(),
+            registration: registration(),
+            tokens,
+        };
+        let session =
+            Session::signed_in(platform.authenticator(), signed_in, MemoryStore::default())
+                .with_further(vec![CONTACTS.to_owned()])
+                .await;
+        let token = session.access_token().await.unwrap();
+        assert_eq!(token.expose_secret(), expected, "{granted}");
+    }
+}
+
+fn is_same(one: &AccessToken, other: &AccessToken) -> bool {
+    one.expose_secret() == other.expose_secret()
+}
+
+/// The answer to a token request that is not for Graph.
+fn imap_answer(serial: u32) -> wiremock::ResponseTemplate {
+    let answer = serde_json::json!({
+        "token_type": "Bearer",
+        "scope": IMAP_PERMISSION,
+        "expires_in": 3599,
+        "ext_expires_in": 3599,
+        "access_token": format!("FAKE-IMAP-TOKEN-{serial}"),
+        "refresh_token": format!("FAKE-REFRESH-TOKEN-OF-IMAP-{serial}"),
+    });
+    json_response(200, answer.to_string())
+}
+
+#[tokio::test]
+async fn the_mail_server_has_an_access_token_of_its_own() {
+    let platform = Platform::start().await;
+    platform.answer_times(1, imap_answer(1)).await;
+    let graph = fixture("token-refresh.json", &id_token(OBJECT));
+    platform.answer_times(1, json_response(200, graph)).await;
+    platform.answer(imap_answer(2)).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store)
+        .with_further(vec![IMAP_PERMISSION.to_owned()])
+        .await;
+    let first = session.imap_token().await.unwrap();
+    assert_eq!(first.expose_secret(), "FAKE-IMAP-TOKEN-1");
+    assert!(is_same(&session.imap_token().await.unwrap(), &first));
+    let graph = session.access_token().await.unwrap();
+    assert!(!is_same(&graph, &first));
+    // Refused at one of them, the other's stays.
+    session.reject(&first).await;
+    assert!(is_same(&session.access_token().await.unwrap(), &graph));
+    let second = session.imap_token().await.unwrap();
+    assert_eq!(second.expose_secret(), "FAKE-IMAP-TOKEN-2");
+    let asked = platform.token_requests().await;
+    let scopes: Vec<&str> = asked.iter().map(|form| form["scope"].as_str()).collect();
+    let imap = format!("{IMAP_PERMISSION} offline_access");
+    // A token is for one resource: neither names the other's.
+    assert_eq!(scopes, [&imap, &my_mail_auth::SCOPES.join(" "), &imap]);
+    // One refresh token for both, each time the one that came last.
+    assert_eq!(asked[1]["refresh_token"], "FAKE-REFRESH-TOKEN-OF-IMAP-1");
+    assert_ne!(asked[2]["refresh_token"], asked[1]["refresh_token"]);
+}
+
+#[tokio::test]
+async fn both_tokens_are_never_renewed_at_once() {
+    let platform = Platform::start().await;
+    let slow = imap_answer(1).set_delay(Duration::from_millis(200));
+    platform.answer_times(1, slow).await;
+    let graph = fixture("token-refresh.json", &id_token(OBJECT));
+    platform.answer(json_response(200, graph)).await;
+    let store = MemoryStore::default();
+    let session = session(&platform, &store);
+    let (imap, graph) = tokio::join!(session.imap_token(), session.access_token());
+    imap.unwrap();
+    graph.unwrap();
+    let asked = platform.token_requests().await;
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1]["refresh_token"], "FAKE-REFRESH-TOKEN-OF-IMAP-1");
+}
+
+#[tokio::test]
+async fn a_refused_mail_server_leaves_graph_alone() {
+    let interaction = serde_json::json!({
+        "error": "interaction_required",
+        "error_description": "AADSTS50076: Due to a configuration change made by your administrator, you must use multi-factor authentication.",
+        "error_codes": [50076],
+    });
+    for answer in [
+        consent_missing(),
+        json_response(400, interaction.to_string()),
+    ] {
+        let platform = Platform::start().await;
+        platform.answer_times(1, answer).await;
+        let graph = fixture("token-refresh.json", &id_token(OBJECT));
+        platform.answer(json_response(200, graph)).await;
+        let store = MemoryStore::default();
+        let session = session(&platform, &store);
+        let error = session.imap_token().await.unwrap_err();
+        assert!(error.needs_permission(), "{error:?}");
+        session.access_token().await.unwrap();
+        assert!(!session.is_further_refused().await);
+    }
+}
+
+#[tokio::test]
+async fn a_dead_refresh_token_is_no_missing_permission() {
+    let platform = Platform::start().await;
+    let answer = serde_json::json!({
+        "error": "invalid_grant",
+        "error_description": "AADSTS700082: The refresh token has expired due to inactivity.",
+        "error_codes": [700_082],
+    });
+    platform
+        .answer(json_response(400, answer.to_string()))
+        .await;
+    let store = MemoryStore::default();
+    let error = session(&platform, &store).imap_token().await.unwrap_err();
+    assert!(!error.needs_permission());
+    assert_eq!(error.kind(), AuthErrorKind::SignInAgain);
 }

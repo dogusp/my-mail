@@ -482,6 +482,17 @@ async fn an_answer_that_never_comes_times_out() {
     assert_no_address(&error);
 }
 
+/// Reads the whole first record of a TLS connection. With a part of it unread, Windows ends the connection by a reset, and the
+/// client may never see the answer.
+async fn read_hello(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut head = [0_u8; 5];
+    stream.read_exact(&mut head).await.unwrap();
+    let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+    stream.read_exact(&mut hello).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_tls_handshake_is_not_offline() {
     // A server that answers the TLS handshake with plain text.
@@ -493,8 +504,7 @@ async fn a_failed_tls_handshake_is_not_offline() {
                 return;
             };
             tokio::spawn(async move {
-                let mut hello = [0_u8; 1024];
-                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut hello).await;
+                read_hello(&mut stream).await;
                 let _ = tokio::io::AsyncWriteExt::write_all(
                     &mut stream,
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",

@@ -24,6 +24,7 @@ use my_mail_core::{
 use super::acting::{self, Read};
 use super::actions::qobject::Actions;
 use super::actions_text::act;
+use super::add_account::qobject::AddAccount;
 use super::agenda::qobject::Agenda;
 use super::agenda_details::qobject::AgendaDetails;
 use super::category_picker::qobject::CategoryPicker;
@@ -35,6 +36,7 @@ use super::draft::qobject::Draft;
 use super::draft_files::qobject::DraftFiles;
 use super::draft_notes::qobject::DraftNotes;
 use super::folder_picker::qobject::FolderPicker;
+use super::folder_roles::qobject::FolderRoles;
 use super::folders::qobject::Folders;
 use super::mail_page::Missing;
 use super::mail_status::qobject::MailStatus;
@@ -197,6 +199,8 @@ struct Hub {
     folder_pickers: Vec<CxxQtThread<FolderPicker>>,
     category_pickers: Vec<CxxQtThread<CategoryPicker>>,
     message_sources: Vec<CxxQtThread<MessageSource>>,
+    add_accounts: Vec<CxxQtThread<AddAccount>>,
+    folder_roles: Vec<CxxQtThread<FolderRoles>>,
     meeting_proposals: Vec<CxxQtThread<MeetingProposal>>,
     command_palettes: Vec<CxxQtThread<CommandPalette>>,
     composes: Vec<CxxQtThread<Compose>>,
@@ -386,6 +390,14 @@ pub(crate) fn attach_message_source(thread: CxxQtThread<MessageSource>) {
     with(|hub| hub.message_sources.push(thread));
 }
 
+pub(crate) fn attach_add_account(thread: CxxQtThread<AddAccount>) {
+    with(|hub| hub.add_accounts.push(thread));
+}
+
+pub(crate) fn attach_folder_roles(thread: CxxQtThread<FolderRoles>) {
+    with(|hub| hub.folder_roles.push(thread));
+}
+
 pub(crate) fn attach_folder_picker(thread: CxxQtThread<FolderPicker>) {
     with(|hub| hub.folder_pickers.push(thread));
 }
@@ -531,6 +543,16 @@ pub(crate) fn meeting_proposal(
     call: impl FnOnce(Pin<&mut MeetingProposal>) + Clone + Send + 'static,
 ) {
     post(|hub| &mut hub.meeting_proposals, call);
+}
+
+/// Calls `AddAccount` after the current call.
+pub(crate) fn add_account(call: impl FnOnce(Pin<&mut AddAccount>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.add_accounts, call);
+}
+
+/// Calls `FolderRoles` after the current call.
+pub(crate) fn folder_roles(call: impl FnOnce(Pin<&mut FolderRoles>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.folder_roles, call);
 }
 
 /// Calls `MessageSource` after the current call.

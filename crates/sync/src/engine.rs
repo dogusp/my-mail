@@ -471,6 +471,10 @@ impl<T: AccessTokens> Worker<T> {
         })
         .await?;
         self.listed = folders.iter().map(|folder| folder.id).collect();
+        if applied.again {
+            // Which folders went with one that is gone, only a round that begins now can say.
+            return Box::pin(self.folders()).await;
+        }
         Ok(Outcome::Folders(folders))
     }
 
@@ -849,10 +853,18 @@ impl<T: AccessTokens> Worker<T> {
             }
         };
         self.storing.store(true, Ordering::SeqCst);
-        Ok(self
+        let is_gone = matches!(result, FolderResult::Gone);
+        let touched = self
             .store
             .folder_sent(work.folder, result, Timestamp::now())
-            .await?)
+            .await?;
+        if is_gone && self.store.folder(work.folder).await?.is_some() {
+            // Others were in it: the folder list says where they are.
+            if matches!(self.folders().await?, Outcome::Restarted) {
+                self.folders().await?;
+            }
+        }
+        Ok(touched)
     }
 
     /// Reports a folder that has a path of its own at the server. The path is stored before the report, so that a crash in between

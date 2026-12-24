@@ -250,7 +250,7 @@ fn parts<M: Mailbox>(
     let (tx, rx) = mpsc::unbounded_channel();
     let parts = Parts {
         store: store.clone(),
-        clients: Clients::new(graph(server)),
+        clients: Clients::new(graph(server), store.clone()),
         mailboxes: mailboxes.subscribe(),
         network: network.subscribe(),
         desktop: desk.clone(),

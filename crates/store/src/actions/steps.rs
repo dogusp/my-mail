@@ -374,7 +374,7 @@ pub(crate) fn that_moved(
 
 /// The server said that it moved message `id`, no page of the folder named it, and now it says that the message is `there`: when that is where
 /// it was before, the move was not done, and the step says so. Another device can have moved it back as well, which nobody can tell apart; the
-/// user finds the message where it was either way, and is told rather than left to wonder.
+/// user finds the message where it was either way, and is told rather than left to wonder. When it was sent on since, it says nothing.
 pub(crate) fn did_not_arrive(
     db: Db<'_>,
     id: i64,
@@ -382,6 +382,9 @@ pub(crate) fn did_not_arrive(
     there: i64,
     now: Timestamp,
 ) -> Result<(), StoreError> {
+    if arrival.overtaken {
+        return Ok(());
+    }
     if let Some(step) = that_moved(db, id, there, arrival)? {
         db.run(
             "UPDATE step_changes SET failed = ?4 WHERE step_id = ?1 AND message_id = ?2 AND field = ?3",

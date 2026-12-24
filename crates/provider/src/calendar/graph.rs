@@ -5,9 +5,11 @@
 //! - Whether people hear of a change is nobody's choice: what they would hear of is refused unless they are to.
 //! - What was lost on the way is found out by reading the event, and by the `transactionId` of a new one.
 
+mod asking;
 mod cut;
 mod managing;
 mod moving;
+mod shared;
 
 use jiff::tz::TimeZone;
 use my_mail_graph::{
@@ -38,9 +40,12 @@ pub(super) const HABITS: CalendarHabits = CalendarHabits {
     short_months: ShortMonths::LastDay,
     series_change_resets: true,
     rich_text: true,
+    moves_files: false,
 };
 /// What stands before the address of a colleague whose calendar was opened by it. No id of Microsoft's has a colon.
 const COLLEAGUE: &str = "colleague:";
+/// What stands before the address of one who shares only when they are busy.
+const BUSY: &str = "busy:";
 const DAY: i64 = 86_400_000;
 /// How often the meetings of a series are called off one by one before it is deleted: more come only from others who go on
 /// inviting people meanwhile.
@@ -72,6 +77,10 @@ enum Mark {
 
 fn place(calendar: &RemoteId) -> Result<CalendarPlace, Refusal> {
     let text = calendar.as_str();
+    if text.starts_with(BUSY) {
+        // There is nothing in it but the times.
+        return Err(Refusal::NotShared);
+    }
     let place = match text.strip_prefix(COLLEAGUE) {
         Some(address) => address
             .parse::<EmailAddress>()
@@ -179,6 +188,9 @@ impl<M: AccessTokens> Microsoft<M> {
         cursor: Option<&Cursor>,
         span: Span,
     ) -> Result<CalendarRound, CalendarError> {
+        if let Some(who) = calendar.as_str().strip_prefix(BUSY) {
+            return self.busy_round(who, span).await;
+        }
         let place = place(calendar)?;
         let link = cursor.and_then(Cursor::read).and_then(|mark| {
             let Mark::Microsoft { link, span: of } = mark;

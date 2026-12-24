@@ -2,17 +2,18 @@
 //! (`docs/ARCHITECTURE.md` §5 "Writing and sending in the core", §9.12, for the interface's contract in
 //! §9.7).
 //!
-//! - **the hub** ([`hub`]), one task that holds the mails that are open and writes what the user
+//! - **the hub** (`hub`), one task that holds the mails that are open and writes what the user
 //!   types into the store;
-//! - **the parcels** ([`parcels`]), its other half: what is stored on its way to the server, the
+//! - **the parcels** (`parcels`), its other half: what is stored on its way to the server, the
 //!   outbox, Undo, and what waits for what;
-//! - **the courier** ([`courier`]): one step on the server for one draft, from the store and back
-//!   into it;
-//! - **opening** ([`open`]): answers, drafts of the server's and of this computer;
-//! - **people** ([`people`]): whom to write to;
-//! - **signatures** ([`signatures`]): the user's, with their pictures;
-//! - **how it is written down** ([`record`]) and **the values** the interface sends and receives
-//!   ([`view`]).
+//! - **the courier** (`courier`): the way a mail goes, by what its account's server can do, and one step on it
+//!   for one draft, from the store and back into it. There is one way for now: the server has the draft and
+//!   sends it (`server_draft`);
+//! - **opening** (`open`): answers, drafts of the server's and of this computer;
+//! - **people** (`people`): whom to write to;
+//! - **signatures** (`signatures`): the user's, with their pictures;
+//! - **how it is written down** (`record`) and **the values** the interface sends and receives
+//!   (`view`).
 //!
 //! Two promises hold whatever fails and whenever my-mail ends: **what was written is never lost** (it is
 //! on this computer before anything else happens to it), and **a message is never sent twice by
@@ -24,6 +25,7 @@ mod open;
 mod parcels;
 mod people;
 mod record;
+mod server_draft;
 mod signatures;
 mod view;
 

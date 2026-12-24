@@ -444,8 +444,9 @@ pub(crate) fn hand_over(db: Db<'_>, from: i64, to: i64) -> Result<(), StoreError
     }
     if theirs.is_some_and(|shadow| shadow.unsure) {
         db.run(
-            "UPDATE message_shadows SET unsure = 1 WHERE message_id = ?1",
-            [to],
+            "UPDATE message_shadows SET unsure = 1, begun = coalesce(begun, \
+               (SELECT s.begun FROM message_shadows AS s WHERE s.message_id = ?2)) WHERE message_id = ?1",
+            [to, from],
         )?;
     }
     Ok(())
@@ -510,10 +511,14 @@ pub(crate) struct Arrival {
     rounds: i64,
     /// Where the server last had it, when it said that it moved it.
     pub(crate) came_from: Option<i64>,
+    /// Whether a move into another folder was sent since: that the message is not here says nothing of the move that brought it any more.
+    pub(crate) overtaken: bool,
 }
 
 /// The server moved message `id` into `folder` because it was asked to, from `came_from`, or an answer has it there; no page of it says so
 /// yet. A mailbox that is followed as a whole tells of everything that happens to a message, so there nothing is waited for.
+/// A folder it was only said to have come to, and nobody saw it in, is not where it was: after two such moves it can still be where it was before
+/// the first.
 pub(crate) fn arrived(
     db: Db<'_>,
     id: i64,
@@ -523,8 +528,20 @@ pub(crate) fn arrived(
     db.run(
         "INSERT INTO message_arrivals (message_id, folder_id, came_from) SELECT ?1, ?2, ?3 WHERE NOT EXISTS \
            (SELECT 1 FROM folders AS f JOIN mailbox_sync AS b ON b.account_id = f.account_id WHERE f.id = ?2) \
-         ON CONFLICT (message_id) DO UPDATE SET folder_id = excluded.folder_id, came_from = excluded.came_from, rounds = 0",
+         ON CONFLICT (message_id) DO UPDATE SET folder_id = excluded.folder_id, came_from = \
+           CASE WHEN message_arrivals.folder_id = excluded.came_from THEN coalesce(message_arrivals.came_from, excluded.came_from) \
+           ELSE excluded.came_from END, rounds = 0, overtaken = 0",
         params![id, folder, came_from],
+    )?;
+    Ok(())
+}
+
+/// Message `id` is being moved into `folder`, or (`is_so` false) the server refused to: what it says of the folder the message
+/// arrived in before counts no more, or again.
+pub(crate) fn overtaken(db: Db<'_>, id: i64, folder: i64, is_so: bool) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE message_arrivals SET overtaken = ?3 WHERE message_id = ?1 AND folder_id <> ?2",
+        params![id, folder, is_so],
     )?;
     Ok(())
 }
@@ -532,13 +549,14 @@ pub(crate) fn arrived(
 /// Which folder a page has yet to name message `id` in.
 pub(crate) fn arriving(db: Db<'_>, id: i64) -> Result<Option<Arrival>, StoreError> {
     db.first(
-        "SELECT folder_id, rounds, came_from FROM message_arrivals WHERE message_id = ?1",
+        "SELECT folder_id, rounds, came_from, overtaken FROM message_arrivals WHERE message_id = ?1",
         [id],
         |row| {
             Ok(Arrival {
                 into: row.get(0)?,
                 rounds: row.get(1)?,
                 came_from: row.get(2)?,
+                overtaken: row.get(3)?,
             })
         },
     )

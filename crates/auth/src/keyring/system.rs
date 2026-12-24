@@ -36,6 +36,8 @@ mod pieces;
 
 /// The store of the system my-mail was built for.
 pub(super) use here::Store;
+#[cfg(windows)]
+pub(super) use here::remove_all;
 
 /// Where one secret is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

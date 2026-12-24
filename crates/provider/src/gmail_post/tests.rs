@@ -186,6 +186,7 @@ async fn a_message_is_laid_down_and_sent_once() {
 #[tokio::test]
 async fn the_draft_that_is_there_is_used() {
     let bench = Bench::new().await;
+    bench.gmail.keep_message_ids(true);
     let saved = raw("saved", "To: bo@example.org\r\n", "Lun");
     let draft = bench
         .post
@@ -206,7 +207,8 @@ async fn the_draft_that_is_there_is_used() {
     let again = self::letter("two");
     assert_eq!(bench.lay(&again).await.unwrap().draft_id(), laid.draft_id());
     assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
-    assert_eq!(bench.sent().len(), 1);
+    // And its text is the one that goes.
+    assert_eq!(bench.sent(), [raw("two", PEOPLE, "Lunch")]);
 }
 
 /// Whatever is lost while a draft is made, there is one, and it is found after a crash as well.
@@ -219,6 +221,7 @@ async fn a_draft_whose_answer_was_lost_is_found() {
         let at = AtGmail(State::Asked {
             since: bench.gmail.history_id(),
             at: Timestamp::now(),
+            named: vec![letter.internet_id().clone()],
         });
         bench.disk.write(&at).unwrap();
         for text in [raw("other", PEOPLE, "Lunch"), raw("one", PEOPLE, "Lunch")] {
@@ -631,7 +634,15 @@ async fn what_is_stored_is_read_again_or_refused() {
     ));
     assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
     let handed = bench.disk.read().unwrap();
-    for at in [draft, laid, handed] {
+    let asked = AtGmail(State::Asked {
+        since: HistoryId::new(7),
+        at: Timestamp::from_unix_millis(8),
+        named: vec![
+            letter.internet_id().clone(),
+            self::letter("two").internet_id().clone(),
+        ],
+    });
+    for at in [asked, draft, laid, handed] {
         let text = at.to_text();
         assert_eq!(AtGmail::from_text(&text), Some(at.clone()));
         assert!(!format!("{at:?}").contains("example"));
@@ -642,8 +653,140 @@ async fn what_is_stored_is_read_again_or_refused() {
             None
         );
     }
-    for bad in ["", "{}", r#"{"v":1}"#, r#"{"v":1,"draft":"r-1"}"#] {
+    for bad in [
+        "",
+        "{}",
+        r#"{"v":1}"#,
+        r#"{"v":1,"draft":"r-1"}"#,
+        // Asked for, and nobody knows what.
+        r#"{"v":1,"since":[7,8]}"#,
+        r#"{"v":1,"since":[7,8],"asked":[""]}"#,
+        r#"{"v":1,"draft":"r-1","message":"1","asked":["a@example.com"]}"#,
+    ] {
         assert_eq!(AtGmail::from_text(bad), None, "{bad}");
     }
     assert_eq!(AtGmail::draft("a b", &"1".parse().unwrap()), None);
+}
+
+/// The answer was lost and the mail is sealed anew: the draft of the first sealing gets the second, and none is left behind.
+#[tokio::test]
+async fn sealed_anew_after_a_lost_answer_leaves_no_draft_behind() {
+    for expires in [false, true] {
+        for was_made in [true, false] {
+            let bench = Bench::new().await;
+            bench.gmail.keep_message_ids(true);
+            // So long that my-mail gives up without having seen it.
+            let lost = if was_made {
+                Fault::LostAnswer
+            } else {
+                Fault::LostRequest
+            };
+            bench.gmail.fail(PIECE, 3, lost);
+            bench.gmail.fail("messages", 9, Fault::LostRequest);
+            bench.gmail.fail("history", 9, Fault::LostRequest);
+            assert!(bench.lay(&letter("one")).await.is_err());
+            bench.gmail.work_again();
+            assert_eq!(bench.gmail.drafts().len(), usize::from(was_made));
+            if expires {
+                bench.gmail.expire_history();
+            }
+            let again = letter("two");
+            bench.lay_until_done(&again).await;
+            assert_eq!(bench.gmail.drafts().len(), 1, "{expires} {was_made}");
+            assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
+            assert_eq!(bench.sent(), [raw("two", PEOPLE, "Lunch")]);
+            assert_eq!(bench.gmail.drafts().len(), 0);
+        }
+    }
+}
+
+/// The first request comes through after the second sealing was asked for: every name that was asked for stays known.
+#[tokio::test]
+async fn an_earlier_sealing_that_comes_late_is_still_known() {
+    let bench = Bench::new().await;
+    bench.gmail.keep_message_ids(true);
+    let since = bench.gmail.history_id();
+    let one = letter("one");
+    let at = AtGmail(State::Asked {
+        since,
+        at: Timestamp::now(),
+        named: vec![one.internet_id().clone()],
+    });
+    bench.disk.write(&at).unwrap();
+    bench.gmail.fail(PIECE, 12, Fault::LostRequest);
+    let two = letter("two");
+    bench.lay(&two).await.unwrap_err();
+    bench.gmail.work_again();
+    let State::Asked { named, .. } = bench.disk.read().unwrap().0 else {
+        panic!("it was not written down");
+    };
+    let names = [one.internet_id().clone(), two.internet_id().clone()];
+    assert_eq!(named, names);
+    let late = raw("one", PEOPLE, "Lunch");
+    let made = bench.post.client.create_draft(late, None, &|_| {}).await;
+    made.unwrap();
+    bench.lay(&two).await.unwrap();
+    assert_eq!(bench.gmail.drafts().len(), 1);
+    assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
+    assert_eq!(bench.sent(), [raw("two", PEOPLE, "Lunch")]);
+}
+
+/// A wish to stop while the mark is written: the mark is written to the end, and nothing leaves, which is said.
+#[tokio::test]
+async fn stopped_while_it_is_marked_nothing_leaves() {
+    let bench = Bench::new().await;
+    let letter = letter("one");
+    let at = bench.lay(&letter).await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mark = async |marked: AtGmail| {
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bench.disk.write(&marked)
+    };
+    let stopped = async { stopped.await.unwrap() };
+    let delivery = bench.post.send(&at, mark, stopped).await;
+    assert!(
+        matches!(delivery, GmailDelivery::NotSent(GmailPostError::Stopped)),
+        "{delivery:?}"
+    );
+    assert!(bench.disk.read().unwrap().was_handed_over());
+    assert_eq!((bench.count(SEND), bench.sent().len()), (0, 0));
+    // Put back as it was, it goes later.
+    bench.disk.write(&at).unwrap();
+    assert!(matches!(bench.send().await, GmailDelivery::Accepted(_)));
+}
+
+/// Of messages with the same subject and people, only the one with our date is ours.
+#[tokio::test]
+async fn a_message_of_another_time_is_not_taken_for_this_one() {
+    for (date, is_ours) in [("09:00:00", true), ("09:00:01", false), ("08:59:59", false)] {
+        let bench = Bench::new().await;
+        // Gmail gives it another name, so that only its date, subject and people are left.
+        bench.gmail.keep_message_ids(false);
+        let letter = letter("one");
+        bench.lay(&letter).await.unwrap();
+        let at = bench.disk.read().unwrap();
+        let mark = async |at: AtGmail| {
+            bench.disk.write(&at)?;
+            let (_, ours) = bench.gmail.drafts().pop().unwrap();
+            bench.gmail.delete(&ours);
+            let text = String::from_utf8(raw("other", PEOPLE, "Lunch")).unwrap();
+            let text = text.replace("09:00:00", date).into_bytes();
+            let other = bench.post.client.create_draft(text, None, &|_| {}).await?;
+            assert_ne!(other.message_id, ours);
+            bench.send_elsewhere().await;
+            Ok(())
+        };
+        let delivery = bench.post.send(&at, mark, pending()).await;
+        assert!(
+            matches!(delivery, GmailDelivery::NotSent(_)),
+            "{delivery:?}"
+        );
+        let look = bench.settle(&letter).await;
+        assert_eq!(
+            matches!(look, GmailLook::Sent(_)),
+            is_ours,
+            "{date}: {look:?}"
+        );
+    }
 }

@@ -310,7 +310,7 @@ impl Bench {
         let network = watch::Sender::new(Connectivity::Unknown);
         let settings = watch::Sender::new(Settings::default());
         let (tx, rx) = mpsc::unbounded_channel();
-        let clients = Clients::new(graph);
+        let clients = Clients::new(graph, store.clone());
         let opened = open(Parts {
             store: store.clone(),
             clients: clients.clone(),

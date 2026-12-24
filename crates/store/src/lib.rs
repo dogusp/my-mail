@@ -35,6 +35,7 @@ mod db;
 mod draft_answers;
 mod draft_files;
 mod draft_rows;
+mod entries;
 mod error;
 mod files;
 mod folders;

@@ -256,6 +256,11 @@ impl qobject::SignIn {
             tracing::debug!("sign in again for an account that is not listed");
             return;
         };
+        if !account.kind.is_microsoft() {
+            // Its cards are those of `AddAccount`.
+            hub::add_account(move |add| add.renew(&account));
+            return;
+        }
         self.begin(Start::Again(account));
     }
 

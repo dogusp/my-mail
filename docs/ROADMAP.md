@@ -102,3 +102,5 @@ typeface (Ubuntu Sans and Ubuntu Sans Mono, bundled).
   (free, needs a Microsoft partner id).
 - Create the test mailboxes the live tests need: a Microsoft 365 work mailbox and an Outlook.com
   personal one. Provider milestones (M1 on) cannot be marked done without them.
+- Add one permission to the Entra app, for bringing old mail into an account at Microsoft: "Office 365 Exchange Online",
+  delegated, `IMAP.AccessAsUser.All`. Users are asked for it only at their first import.

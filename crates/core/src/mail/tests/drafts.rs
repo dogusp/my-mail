@@ -30,7 +30,7 @@ impl Writing {
         let opened = writing::open(writing::Parts {
             config: WritingConfig::default(),
             store: bench.store.clone(),
-            clients: crate::mail::clients::Clients::new(bench.fake.config()),
+            clients: crate::mail::clients::Clients::new(bench.fake.config(), bench.store.clone()),
             mailboxes: bench.mailboxes.subscribe(),
             network: network.subscribe(),
             settings: settings.subscribe(),
@@ -284,7 +284,7 @@ async fn what_was_not_listed_when_my_mail_ended_is_there_at_the_next_start() {
         MailConfig::default()
             .with_graph(graph.clone())
             .with_sync(on_demand()),
-        crate::mail::clients::Clients::new(graph),
+        crate::mail::clients::Clients::new(graph, bench.store.clone()),
         crate::mail::News::default(),
         bench.store.clone(),
         bench.mailboxes.subscribe(),

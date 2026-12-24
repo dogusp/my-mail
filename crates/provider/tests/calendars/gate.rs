@@ -84,8 +84,29 @@ impl Gate {
         self.state().fails = None;
     }
 
+    /// Everything that comes over one connection goes on over one to the server. Both stay open, as a client keeps them: some
+    /// tests make tens of thousands of requests, and each connection that is closed takes its port with it for a minute.
     async fn pass(&self, mut client: TcpStream, behind: &Url) -> io::Result<()> {
-        let request = message(&mut client).await?;
+        let mut server = TcpStream::connect(authority(behind)).await?;
+        loop {
+            let request = message(&mut client).await?;
+            if !self
+                .pass_one(&request, &mut client, &mut server, behind)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Passes one request on and its answer back. `false` when that was the last one of the connection.
+    async fn pass_one(
+        &self,
+        request: &[u8],
+        client: &mut TcpStream,
+        server: &mut TcpStream,
+        behind: &Url,
+    ) -> io::Result<bool> {
         let number = {
             let mut state = self.state();
             state.passed += 1;
@@ -102,28 +123,26 @@ impl Gate {
                 .map(|(_, mishap)| mishap)
         };
         if matches!(mishap, Some(Mishap::Refused)) {
-            return Ok(());
+            return Ok(false);
         }
         if matches!(mishap, Some(Mishap::Denied)) {
             // As both Microsoft and Google say it, each reading its own words.
             let body = r#"{"error": {"code": "ErrorAccessDenied", "message": "A made-up message.", "errors": [{"reason": "forbidden"}]}}"#;
-            let head =
-                "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\nconnection: close\r\n";
+            let head = "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\n";
             let answer = format!("{head}content-length: {}\r\n\r\n{body}", body.len());
             client.write_all(answer.as_bytes()).await?;
-            return client.shutdown().await;
+            return Ok(true);
         }
-        let mut server = TcpStream::connect(authority(behind)).await?;
-        server.write_all(&request).await?;
-        let answer = message(&mut server).await?;
+        server.write_all(request).await?;
+        let answer = message(server).await?;
         if matches!(mishap, Some(Mishap::LostAnswer)) {
-            return Ok(());
+            return Ok(false);
         }
         // Whatever leads further leads through the gate again. Both addresses are of one length, or the length is wrong.
         let (from, to) = (authority(behind), authority(&self.at));
         let answer = replaced(&answer, from.as_bytes(), to.as_bytes());
         client.write_all(&answer).await?;
-        client.shutdown().await
+        Ok(true)
     }
 }
 
@@ -131,7 +150,7 @@ fn authority(url: &Url) -> String {
     format!("{}:{}", url.host_str().unwrap(), url.port().unwrap())
 }
 
-/// One message with its body, and the wish to end the connection after it.
+/// One message with its body.
 async fn message(from: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut all = Vec::new();
     let head = loop {
@@ -144,28 +163,19 @@ async fn message(from: &mut TcpStream) -> io::Result<Vec<u8>> {
     };
     let words = String::from_utf8(all[..head].to_vec()).unwrap();
     let mut length = 0;
-    let mut lines = Vec::new();
     for line in words.split("\r\n") {
         let name = line.split(':').next().unwrap().to_ascii_lowercase();
         assert_ne!(name, "transfer-encoding", "the fakes say how long it is");
         if name == "content-length" {
             length = line.split(':').nth(1).unwrap().trim().parse().unwrap();
         }
-        if name != "connection" {
-            lines.push(line);
-        }
     }
-    lines.push("connection: close");
-    let mut body = all.split_off(head + 4);
-    while body.len() < length {
-        if from.read_buf(&mut body).await? == 0 {
+    while all.len() < head + 4 + length {
+        if from.read_buf(&mut all).await? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
-    let mut message = lines.join("\r\n").into_bytes();
-    message.extend(b"\r\n\r\n");
-    message.extend(body);
-    Ok(message)
+    Ok(all)
 }
 
 fn replaced(all: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {

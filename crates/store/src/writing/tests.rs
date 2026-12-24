@@ -375,6 +375,39 @@ async fn words_are_ours_until_they_are_confirmed() {
     assert_eq!(last.last(), Some(&[29; 32]));
 }
 
+/// Were it written in parts, my-mail could end with a copy that is one too many as a draft like any other.
+#[tokio::test]
+async fn a_copy_too_many_is_written_down_as_thrown_away_or_not_at_all() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let copy = || NewDraft {
+        server: Some(server("m1")),
+        ..new(account, "k")
+    };
+    let beside = rusqlite::Connection::open(store.path()).unwrap();
+    for column in ["written", "dropped"] {
+        beside
+            .execute_batch(&format!(
+                "CREATE TRIGGER full BEFORE UPDATE OF {column} ON drafts BEGIN SELECT RAISE(FAIL, 'full'); END;"
+            ))
+            .unwrap();
+        let refused = store.add_dropped_draft(copy(), vec![[3; 32]]).await;
+        assert!(refused.is_err(), "{column}");
+        beside.execute_batch("DROP TRIGGER full").unwrap();
+        assert_eq!(store.drafts().await.unwrap().len(), 0, "{column}");
+    }
+    let (id, _) = store
+        .add_dropped_draft(copy(), vec![[3; 32]])
+        .await
+        .unwrap();
+    let row = store.draft(id).await.unwrap().unwrap();
+    assert!(row.dropped);
+    assert_eq!(
+        (row.written, row.server),
+        (vec![[3; 32]], Some(server("m1")))
+    );
+}
+
 #[tokio::test]
 async fn a_file_is_filled_once() {
     let (_root, store) = store().await;

@@ -29,6 +29,8 @@ pub enum FileChoice {
         /// Only pictures, for the text.
         pictures: bool,
     },
+    /// The one file Google gives for the user's own client.
+    GoogleClient,
 }
 
 impl fmt::Debug for FileChoice {
@@ -38,6 +40,7 @@ impl fmt::Debug for FileChoice {
             Self::SaveAs(_) => "SaveAs",
             Self::SaveIn => "SaveIn",
             Self::Open { .. } => "Open",
+            Self::GoogleClient => "GoogleClient",
         })
     }
 }
@@ -74,6 +77,7 @@ fn title(choice: &FileChoice) -> &'static str {
         FileChoice::SaveIn => "Save all files in",
         FileChoice::Open { pictures: true } => "Insert pictures",
         FileChoice::Open { pictures: false } => "Attach files",
+        FileChoice::GoogleClient => "Choose the file from Google",
     }
 }
 

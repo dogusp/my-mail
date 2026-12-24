@@ -216,10 +216,12 @@ impl Calendar {
         self
     }
 
-    /// Leaves out what a calendar says of itself, as its name: it is not for those a message goes to.
-    pub(crate) fn keep_only_zones(&mut self) {
+    /// Leaves out what a calendar says of itself, as its name: it is not for those a message goes to. Its zones become what
+    /// `clean` leaves of them.
+    pub(crate) fn keep_only_zones(&mut self, clean: impl Fn(&mut Component)) {
         let mut shell = Shell::clone(&self.shell);
         shell.properties.clone_from(&Self::new().shell.properties);
+        shell.zones.clean(clean);
         self.replace_shell(shell);
     }
 

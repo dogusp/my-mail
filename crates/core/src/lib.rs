@@ -31,6 +31,8 @@
 //! A mail is written and sent through [`writing::WritingCommand`]s and [`writing::WritingEvent`]s
 //! (`docs/ARCHITECTURE.md` §9.12).
 //!
+//! What the calendar's views show, where everything stands in them and what can be done with an event is in [`calendar`].
+//!
 //! What the user chose about the window (pane widths, density, …) is a [`Settings`], changed with
 //! [`Command::ChangeSetting`] and kept in a file of the user's.
 //!
@@ -43,6 +45,7 @@ mod accounts;
 mod agenda;
 mod app;
 mod appearance;
+pub mod calendar;
 mod chooser;
 mod command;
 pub mod commands;
@@ -70,11 +73,13 @@ pub mod writing;
 
 pub use accent::{AccentColour, AccentTokens, Rgb};
 pub use accounts::{
-    AccountAction, AccountSummary, AccountsConfig, AccountsError, AccountsProblem, AddingCommand,
-    AddingState, Bus, CheckFailure, CheckStep, CheckSteps, ConfirmServers, FieldProblems,
-    KeyringState, LocalProblem, ParentWindow, PasswordCard, RegistrationProblems, RemovalFacts,
-    ServerFields, ServerName, ServerTrouble, SignInFailure, SignInState, SignInTarget,
-    TypedPassword, TypedServers, check_registration, initials,
+    AccountAction, AccountPage, AccountPermissions, AccountSummary, AccountsConfig, AccountsError,
+    AccountsProblem, AddingCommand, AddingState, Beside, BesideCommand, BesideKind, BesideProblem,
+    BesideState, Bus, CheckFailure, CheckStep, CheckSteps, ClientProblem, ConfirmServers,
+    FieldProblems, GoogleProblem, KeyringState, LeftOut, LocalProblem, PageServers, ParentWindow,
+    PasswordCard, Permission, PermissionCommand, PermissionState, RegistrationProblems,
+    RemovalFacts, ServerFields, ServerName, ServerTrouble, SignInFailure, SignInState,
+    SignInTarget, TypedPassword, TypedServers, check_registration, initials,
 };
 pub use agenda::{
     AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Card,
@@ -97,8 +102,8 @@ pub use facts::{Reach, SystemFacts, SystemNetwork, SystemTeller, system_facts};
 pub use licences::{Licence, licences};
 pub use mail::{
     AccountCategories, ActionCommand, ActionDone, ActionEvent, ActionFailed, ActionUndone,
-    Category, CategoryProblem, FolderProblem, Question, QuestionId, QuestionKind, Selection,
-    SelectionFacts, UndoHistory, WaitingChanges,
+    Category, CategoryProblem, FolderProblem, NamedFolder, Question, QuestionId, QuestionKind,
+    Selection, SelectionFacts, UndoHistory, WaitingChanges,
 };
 pub use mail::{
     AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
@@ -139,23 +144,25 @@ pub use storage::{StorageCommand, StorageEvent};
 /// The types the commands and events carry, and what configures sign-in and the sync, from the
 /// crates that define them, so the interface needs no other dependency.
 pub use jiff::tz::TimeZone;
+#[cfg(windows)]
+pub use my_mail_auth::remove_all_secrets;
 pub use my_mail_auth::{AuthConfig, IdentityPlatform, OUR_CLIENT_ID, RetryPolicy};
 pub use my_mail_compose::{MailLink, Recipient};
 pub use my_mail_graph::{GraphConfig, GraphEndpoint};
 pub use my_mail_model::{
-    AccountId, AccountKind, ActionKind, CategoryColour, CategoryName, Classification,
-    ConversationId, ConversationKey, ConversationSummary, CountShown, Day, FailureReason,
-    FlagChange, FlagDates, FlagStatus, FolderId, FolderName, FolderRole, Grouping, Importance,
-    ListFilter, ListScope, ListView, MailAction, Mailbox, MessageId, MessageSummary, SafeFileName,
-    ServerId, SortBy, StepId, Subject, Timestamp, is_bidi_control,
+    AccountId, AccountKind, ActionKind, Capabilities, CategoryColour, CategoryName, Classification,
+    ConversationId, ConversationKey, ConversationSummary, CountShown, Day, Encryption,
+    FailureReason, FlagChange, FlagDates, FlagStatus, FolderId, FolderName, FolderRole, Grouping,
+    Importance, ListFilter, ListScope, ListView, MailAction, Mailbox, MessageId, MessageSummary,
+    SafeFileName, SentCopy, ServerId, SortBy, StepId, Subject, Timestamp, is_bidi_control,
 };
 pub use my_mail_pictures::Picture;
 pub use my_mail_sanitize::{Link, RemoteContent, Sanitized};
 pub use my_mail_search::{DateOrder, Field as SearchField, Snippet, Weekday};
 pub use my_mail_store::{
     CalendarAnswer, CalendarTime, ConversationRow, ConversationWindow, FavouriteCounts,
-    HistoryStep, InvitationAnswer, ListRow, MAX_WINDOW, PaneRow, RowKey, StoreError, Window,
-    WindowStart, default_data_directory,
+    HistoryStep, InvitationAnswer, ListRow, Losses, MAX_WINDOW, PaneRow, RowKey, StoreError,
+    Window, WindowStart, default_data_directory,
 };
 pub use my_mail_store::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, SearchOrder,

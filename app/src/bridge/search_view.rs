@@ -1032,7 +1032,7 @@ impl SearchView {
             ProblemReason::NotFound => "This message isn't there any more.".to_owned(),
             ProblemReason::SignInAgain => match result {
                 ResultKey::OnServer { account, .. } => {
-                    format!("{} needs you to sign in again.", self.data.name(*account))
+                    format!("{}.", self.data.needs_words(*account))
                 }
                 ResultKey::Stored(_) => "Couldn't open this message.".to_owned(),
             },

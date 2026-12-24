@@ -704,6 +704,28 @@ pub(crate) fn before_removal(
     Ok(())
 }
 
+/// The server says that folder `server_id` is gone.
+pub(crate) fn leaves(db: Db<'_>, account: &str, server_id: &str) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE folders SET leaving = 1 WHERE account_id = ?1 AND server_id = ?2 AND leaving = 0",
+        [account, server_id],
+    )?;
+    Ok(())
+}
+
+/// Whether the server said of every one of `folders` that it is gone. One it did not speak of may have been taken out of the others before.
+pub(crate) fn all_leave(db: Db<'_>, folders: &[i64]) -> Result<bool, StoreError> {
+    for &folder in folders {
+        if !db.exists(
+            "SELECT 1 FROM folders WHERE id = ?1 AND leaving > 0",
+            [folder],
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The folders under the folder `server_id` of `account` that go with it when the server removes it,
 /// it first. A folder the user moved in there is not one: it is taken back first.
 pub(crate) fn going_with(
@@ -828,7 +850,7 @@ pub(crate) fn folder_work(
          (SELECT b.server_id FROM folders AS b WHERE b.id = c.bin), coalesce((SELECT p.role FROM folders AS p \
            WHERE p.account_id = f.account_id AND p.server_id = f.parent_server_id), '') \
          FROM folder_changes AS c JOIN folders AS f ON f.id = c.folder_id \
-         WHERE f.account_id = ?1 AND {} AND f.id NOT IN ({waiting}) AND (c.retry_at IS NULL OR c.retry_at <= ?2) \
+         WHERE f.account_id = ?1 AND f.leaving = 0 AND {} AND f.id NOT IN ({waiting}) AND (c.retry_at IS NULL OR c.retry_at <= ?2) \
          AND (c.created = 0 OR coalesce(c.server_parent, '') NOT LIKE 'my-mail:new:%') \
          AND (c.created = 1 OR c.moved = 0 OR coalesce(f.parent_server_id, '') \
               NOT LIKE 'my-mail:new:%') \
@@ -901,6 +923,32 @@ pub(crate) fn folder_work(
         task,
         unsure,
     }))
+}
+
+/// The server answered that folder `id` is gone. Of others that are in it here it said nothing.
+fn is_gone(
+    db: Db<'_>,
+    id: i64,
+    known: &Known,
+    now: Timestamp,
+    touched: &mut Touched,
+) -> Result<(), StoreError> {
+    leaves(db, &known.account, &known.server_id)?;
+    let gone = going_with(db, &known.account, &known.server_id, now, touched)?;
+    if !all_leave(db, &gone)? {
+        // The next round of the folder list says which of them are still there; until then nothing is sent for it.
+        db.run(
+            "UPDATE folder_changes SET unsure = 0, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL \
+             WHERE folder_id = ?1",
+            [id],
+        )?;
+        return Ok(());
+    }
+    before_removal(db, &gone, now, touched)?;
+    for folder in gone {
+        db.run("DELETE FROM folders WHERE id = ?1", [folder])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn folder_done(
@@ -984,14 +1032,7 @@ pub(crate) fn folder_done(
             )?;
             settle(db, id)
         }
-        FolderResult::Gone => {
-            let gone = going_with(db, &known.account, &known.server_id, now, touched)?;
-            before_removal(db, &gone, now, touched)?;
-            for folder in gone {
-                db.run("DELETE FROM folders WHERE id = ?1", [folder])?;
-            }
-            Ok(())
-        }
+        FolderResult::Gone => is_gone(db, id, &known, now, touched),
         FolderResult::Refused(reason, details) => {
             refuse_messages_into(db, id, now, touched)?;
             refuse_folder(db, id, reason, details.as_deref())

@@ -391,10 +391,11 @@ mod tests {
 
     #[test]
     fn an_expiry_beyond_the_clocks_range_is_refused() {
-        // The last second the wall clock can hold: one more hour does not fit.
-        let end_of_time = SystemTime::UNIX_EPOCH
-            .checked_add(Duration::from_secs(i64::MAX.cast_unsigned()))
-            .unwrap();
+        // The last second the wall clock can hold, which is another on Windows: one more hour does not fit.
+        let end_of_time = (0..63).rev().fold(SystemTime::UNIX_EPOCH, |time, bit| {
+            time.checked_add(Duration::from_secs(1 << bit))
+                .unwrap_or(time)
+        });
         let body = br#"{"token_type":"Bearer","expires_in":3600,"access_token":"at"}"#;
         assert!(matches!(
             parse_success(body, end_of_time, StatusCode::OK),

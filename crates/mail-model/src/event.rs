@@ -414,6 +414,8 @@ pub struct CalendarHabits {
     pub series_change_resets: bool,
     /// The words about an event can be HTML. Without it only [`Description::Plain`] is taken.
     pub rich_text: bool,
+    /// An event moves to another calendar of the account as it is, somebody else's meeting too: it is a file (`CalDAV`).
+    pub moves_files: bool,
 }
 
 /// Something about an event that can be refused by itself.

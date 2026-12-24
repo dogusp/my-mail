@@ -517,6 +517,125 @@ async fn a_copy_that_was_changed_stays_when_the_store_has_the_mail_again() {
     }
 }
 
+/// The disk has room again, my-mail quits without a connection or crashes, and only the next start can throw the copy
+/// away: one mail is left, and what another device made of the copy stays and is said.
+#[tokio::test]
+async fn a_copy_past_the_store_is_known_after_a_restart() {
+    for (is_crash, act) in [
+        (false, None),
+        (true, None),
+        (false, Some(Act::Text)),
+        (true, Some(Act::Sent)),
+    ] {
+        let (mut bench, compose, id) = past_the_store().await;
+        bench.network.send_replace(Connectivity::Offline);
+        bench.rename("drafts", "elsewhere", "fields");
+        bench.send(body(compose, "first and last"));
+        bench.closed(compose).await;
+        bench
+            .until("both are written down", async || {
+                let rows = bench.store.drafts().await.unwrap();
+                rows.len() == 2 && rows.iter().any(|row| row.dropped)
+            })
+            .await;
+        if is_crash {
+            bench.kill().await;
+        } else {
+            bench.stop().await;
+        }
+        assert_eq!(bench.graph.drafts().len(), 1);
+        if let Some(act) = act {
+            bench.graph.act(&id, act, "theirs0001");
+        }
+        bench.heard.clear();
+        bench.start();
+        bench.network.send_replace(Connectivity::Online);
+        if let Some(act) = act {
+            let was = bench
+                .find(|event| match event {
+                    WritingEvent::Notice(Notice::CopyKept {
+                        was_sent, subject, ..
+                    }) => Some((*was_sent, subject.clone())),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(was, (act == Act::Sent, "Lunch".to_owned()));
+        }
+        bench
+            .until("only the mail is left here", async || {
+                let rows = bench.store.drafts().await.unwrap();
+                rows.iter().all(|row| !row.dropped && row.server.is_some())
+            })
+            .await;
+        let there = bench.graph.mails();
+        let (old, new): (Vec<_>, Vec<_>) = there.into_iter().partition(|mail| mail.id == id);
+        assert_eq!(new.len(), 1);
+        assert!(new[0].html.contains("first and last"));
+        assert_eq!(old[0].is_deleted, act.is_none());
+        bench.stop().await;
+    }
+}
+
+/// Exchange may write the same words in a form of its own after they were read back: the copy is still ours, and goes.
+#[tokio::test]
+async fn a_copy_past_the_store_is_known_by_its_words() {
+    let (mut bench, compose, id) = past_the_store().await;
+    bench.network.send_replace(Connectivity::Offline);
+    bench.rename("drafts", "elsewhere", "fields");
+    bench.send(body(compose, "first and last"));
+    bench.closed(compose).await;
+    bench
+        .until("both are written down", async || {
+            bench.store.drafts().await.unwrap().len() == 2
+        })
+        .await;
+    bench.graph.elsewhere(|mails| {
+        let mail = mails.get_mut(&id).unwrap();
+        mail.html.push_str("\r\n");
+    });
+    bench.heard.clear();
+    bench.network.send_replace(Connectivity::Online);
+    bench
+        .until("only the mail is left here", async || {
+            let rows = bench.store.drafts().await.unwrap();
+            rows.iter().all(|row| !row.dropped && row.server.is_some())
+        })
+        .await;
+    let old = bench.graph.mails().into_iter().find(|mail| mail.id == id);
+    assert!(old.unwrap().is_deleted);
+    let is_told =
+        |event: &WritingEvent| matches!(event, WritingEvent::Notice(Notice::CopyKept { .. }));
+    bench.stop().await;
+    while let Some(crate::Event::Writing(event)) = bench.events.try_recv() {
+        bench.heard.push(event);
+    }
+    assert!(!bench.heard.iter().any(is_told), "nobody changed it");
+}
+
+/// The disk takes the mail and then no more, and my-mail ends: the copy that is one too many is no draft that opens empty.
+#[tokio::test]
+async fn a_copy_past_the_store_is_no_draft_of_its_own_when_my_mail_ends() {
+    let (mut bench, compose, _) = past_the_store().await;
+    bench.network.send_replace(Connectivity::Offline);
+    bench.rename("drafts", "elsewhere", "fields");
+    bench.execute(
+        "CREATE TRIGGER no_drop BEFORE UPDATE OF dropped ON drafts BEGIN SELECT RAISE(FAIL, 'full'); END; \
+         CREATE TRIGGER no_end BEFORE DELETE ON drafts BEGIN SELECT RAISE(FAIL, 'full'); END;",
+    );
+    bench.send(body(compose, "first and last"));
+    bench.closed(compose).await;
+    // It is tried again and again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bench.kill().await;
+    bench.execute("DROP TRIGGER no_drop; DROP TRIGGER no_end;");
+    bench.start();
+    let rows = bench.store.drafts().await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let whole = bench.store.whole_draft(rows[0].id).await.unwrap().unwrap();
+    assert!(whole.1.contains("first and last"));
+    bench.stop().await;
+}
+
 /// A button that is pressed while the mail is being saved past the store counts when that is done.
 #[tokio::test]
 async fn send_and_discard_are_heard_while_it_is_saved_past_the_store() {
@@ -1159,6 +1278,81 @@ async fn a_file_taken_out_while_the_forward_is_made_does_not_go() {
     assert_eq!(went_with(&bench), [""; 0]);
     assert!(bench.graph.drafts().is_empty());
     bench.stop().await;
+}
+
+/// Exchange puts every file of the original into a forward: what the user took out before is taken out there by its name, and nothing is
+/// downloaded to know it.
+#[tokio::test]
+async fn a_file_taken_out_of_a_forward_early_costs_no_download() {
+    let mut bench = Bench::new().await;
+    let given: &[(&str, &[u8])] = &[("plan.pdf", b"given"), ("notes.txt", b"notes")];
+    let message = bench.received("got", "<p>Hi</p>", given, |_| {}).await;
+    let kind = AnswerKind::Forward;
+    let (compose, _) = bench.open(Start::Answer { message, kind }).await;
+    let state = bench.state(compose, |state| state.files.len() == 2).await;
+    let plan = state
+        .files
+        .iter()
+        .find(|file| file.name.as_str() == "plan.pdf");
+    let file = plan.unwrap().id;
+    bench.send(WritingCommand::RemoveFile { compose, file });
+    bench.state(compose, |state| state.files.len() == 1).await;
+    bench.address(compose, "sam@example.com");
+    bench.write(compose, "mine");
+    bench.saved(compose).await;
+    let drafts = bench.graph.drafts();
+    let names: Vec<_> = drafts[0]
+        .files
+        .iter()
+        .map(|file| file.name.as_str())
+        .collect();
+    assert_eq!(names, ["notes.txt"]);
+    assert_eq!(bench.graph.count("/$value"), 0, "{:?}", bench.graph.asked());
+    bench.stop().await;
+}
+
+/// Another device adds a file to an answer the moment that is there, and the message that is answered has one of the
+/// same name: it is not taken for that one, which nobody wanted along.
+#[tokio::test]
+async fn a_file_that_is_added_to_an_answer_at_once_stays() {
+    for kind in [AnswerKind::Reply, AnswerKind::Forward] {
+        let mut bench = Bench::new().await;
+        let given: &[(&str, &[u8])] = &[("theirs0001.txt", b"given")];
+        let message = bench.received("got", "<p>Hi</p>", given, |_| {}).await;
+        let (compose, _) = bench.open(Start::Answer { message, kind }).await;
+        let what = if kind == AnswerKind::Reply {
+            "/createReply"
+        } else {
+            "/createForward"
+        };
+        bench.graph.slow(what, Duration::from_millis(700));
+        if kind == AnswerKind::Forward {
+            let state = bench.state(compose, |state| state.files.len() == 1).await;
+            let file = state.files[0].id;
+            bench.send(WritingCommand::RemoveFile { compose, file });
+            bench.state(compose, |state| state.files.is_empty()).await;
+        }
+        bench.address(compose, "sam@example.com");
+        bench
+            .until("it is there", async || !bench.graph.drafts().is_empty())
+            .await;
+        bench.graph.elsewhere(|mails| {
+            let mail = mails.values_mut().find(|mail| mail.is_draft).unwrap();
+            mail.files.push(Attached {
+                id: "other".to_owned(),
+                name: "theirs0001.txt".to_owned(),
+                bytes: b"theirs".to_vec(),
+                content_id: None,
+            });
+        });
+        bench.write(compose, "mine");
+        bench.saved(compose).await;
+        let drafts = bench.graph.drafts();
+        let files: Vec<_> = drafts.iter().flat_map(|mail| &mail.files).collect();
+        let contents: Vec<_> = files.iter().map(|file| file.bytes.as_slice()).collect();
+        assert_eq!(contents, [b"theirs"], "{kind:?}");
+        bench.stop().await;
+    }
 }
 
 // ----- An order that counts no more -----

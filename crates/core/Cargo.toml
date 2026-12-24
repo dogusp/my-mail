@@ -34,6 +34,11 @@ my-mail-search.workspace = true
 my-mail-store.workspace = true
 # Microsoft Graph's client, which the accounts' token services give access tokens.
 my-mail-graph.workspace = true
+# Google's sign-in and the Gmail API, with the user's own client; and which permissions Google's calendar and contacts need.
+my-mail-gmail.workspace = true
+my-mail-google.workspace = true
+# Finding calendars and contacts beside a mail server, and signing in to them.
+my-mail-dav.workspace = true
 # The mailbox of an account, whoever keeps it.
 my-mail-provider.workspace = true
 # Folders, private files, and what Windows and macOS do by themselves.
@@ -94,6 +99,9 @@ my-mail-gmail = { workspace = true, features = ["test-endpoints"] }
 my-mail-google = { workspace = true, features = ["test-endpoints"] }
 my-mail-pictures = { workspace = true, features = ["test-endpoints"] }
 my-mail-imap = { workspace = true, features = ["test-endpoints"] }
+# The post office of the writing tests: an outgoing server in front of a mailbox, and messages read by their bytes.
+my-mail-mime.workspace = true
+my-mail-smtp = { workspace = true, features = ["test-endpoints"] }
 # The same for the tests' Microsoft Graph.
 my-mail-graph = { workspace = true, features = ["test-endpoints"] }
 proptest.workspace = true

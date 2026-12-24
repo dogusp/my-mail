@@ -818,11 +818,15 @@ impl<M: Mailbox> Hub<M> {
             let Some(running) = self.running.get_mut(&account) else {
                 continue;
             };
-            let now = running.client.as_ref().map(Client::capabilities);
+            // At Gmail it depends on what the user allowed, which is noted at the sign-in.
+            let told = running.client.as_ref();
+            let told = told.filter(|client| !matches!(client, Client::Gmail(_)));
+            let now = told.map(Client::capabilities);
             let Some(can) = now.filter(|_| now != running.can) else {
                 continue;
             };
-            match self.store.set_capabilities(account, can).await {
+            let is_imap = matches!(running.client, Some(Client::Imap(_)));
+            match write_abilities(&self.store, account, can, is_imap).await {
                 Ok(()) => running.can = Some(can),
                 Err(error) => {
                     tracing::warn!(%error, "what an account can do was not kept");
@@ -1096,6 +1100,29 @@ fn window_problem(error: &StoreError) -> WindowProblem {
             WindowProblem::Storage {
                 details: error_details(error),
             }
+        }
+    }
+}
+
+/// Notes what an account can do. A mail server knows nothing of the calendars and contacts beside it: whether there are any,
+/// the servers that are kept for them say.
+async fn write_abilities(
+    store: &Store,
+    account: AccountId,
+    mut can: Capabilities,
+    is_imap: bool,
+) -> Result<(), StoreError> {
+    if !is_imap {
+        return store.set_capabilities(account, can).await;
+    }
+    loop {
+        let beside = store.dav_servers(account).await?;
+        can.calendar = beside.calendars.is_some();
+        can.contacts = beside.contacts.is_some();
+        store.set_capabilities(account, can).await?;
+        // They may have been changed in between.
+        if store.dav_servers(account).await? == beside {
+            return Ok(());
         }
     }
 }

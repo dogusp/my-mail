@@ -6,6 +6,8 @@ use std::path::Path;
 #[cfg_attr(unix, path = "test_files/unix.rs")]
 #[cfg_attr(windows, path = "test_files/windows.rs")]
 mod here;
+#[cfg(windows)]
+pub(crate) use here::held_for_a_moment;
 
 /// The file or folder has this mode, for the user alone. On Windows it is there: its rights are tested where they are
 /// set, in `my-mail-system`.

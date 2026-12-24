@@ -41,6 +41,7 @@ fn target(can_all: bool) -> Target {
             },
             series_change_resets: false,
             rich_text: can_all,
+            moves_files: false,
         },
         calendar: None,
     }

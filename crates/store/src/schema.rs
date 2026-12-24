@@ -669,10 +669,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // 23: whose turn it is with a server that has no time, and since when a change waits (`actions/pace.rs`); and the numbering a
     // folder was looked through with (`ids.rs`).
     crate::actions::pace::SCHEMA,
+    // 24: the entries the keyring still has to lose (`entries.rs`).
+    crate::entries::SCHEMA,
+    // 25: what a mail server's adapter noted of a move that takes several steps (`actions/begun.rs`); and whether a message was sent on from
+    // where it is awaited (`actions/overlay.rs`). Since which round of the folder list a folder is said to be gone that others may have been taken
+    // out of (`folders.rs`); and whether a folder's numberings count upwards (`ids.rs`).
+    "ALTER TABLE message_shadows ADD COLUMN begun TEXT CHECK (octet_length(begun) <= 65536);
+    ALTER TABLE message_arrivals ADD COLUMN overtaken INTEGER NOT NULL DEFAULT 0 CHECK (overtaken IN (0, 1));
+    ALTER TABLE folders ADD COLUMN leaving INTEGER NOT NULL DEFAULT 0 CHECK (leaving BETWEEN 0 AND 2);
+    ALTER TABLE folder_numberings ADD COLUMN counts_up INTEGER NOT NULL DEFAULT 1 CHECK (counts_up IN (0, 1));",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 23;
+pub const SCHEMA_VERSION: u32 = 25;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -951,6 +960,7 @@ pub(crate) mod tests {
                 "draft_files",
                 "drafts",
                 "drafts_to_list",
+                "entries_to_remove",
                 "favourite_folders",
                 "folder_changes",
                 "folder_list_sync",
@@ -1037,7 +1047,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 23] = [
+    pub(crate) const ROWS: [&str; 25] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1146,7 +1156,12 @@ pub(crate) mod tests {
              UPDATE categories SET turn = 1;
              UPDATE sender_rules SET turn = 1;
              UPDATE action_steps SET begun_at = 5;
-             INSERT INTO folder_numberings SELECT id, 'f.', 'f.2.' FROM folders;",
+             INSERT INTO folder_numberings (folder_id, every, numbering) SELECT id, 'f.', 'f.2.' FROM folders;",
+            "INSERT INTO entries_to_remove VALUES ('mail_server', 'imap.example.com/me');",
+            "UPDATE message_shadows SET begun = 'a note';
+             UPDATE message_arrivals SET overtaken = 1;
+             UPDATE folders SET leaving = 1;
+             UPDATE folder_numberings SET counts_up = 0;",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
@@ -1240,9 +1255,10 @@ pub(crate) mod tests {
     /// A database an earlier my-mail left, with something in every table it had, keeps all of it.
     #[test]
     fn every_version_is_brought_up_to_date_with_its_data() {
-        // What does not hang off an account: the counters, the steps of Undo, which can span
+        // What does not hang off an account: the counters, what the keyring still has to lose, the steps of Undo, which can span
         // accounts, the user's signatures and last searches, and the files, which the store sweeps when the rows that use them are gone.
-        const SHARED: [&str; 8] = [
+        const SHARED: [&str; 9] = [
+            "entries_to_remove",
             "recent_searches",
             "space_freed",
             "signatures",
@@ -1322,7 +1338,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 59);
+        assert_eq!(tables.len(), 60);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

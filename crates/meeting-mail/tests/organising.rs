@@ -642,3 +642,94 @@ fn a_day_that_falls_out_of_a_changed_series_is_in_its_mail() {
     let there = update.series.about(Some(which), &berlin());
     assert!(there.is_none(), "the day is gone at the guest too");
 }
+
+/// Whoever is not invited to every day of a series gets it without the others, and does not learn that there are any.
+#[test]
+fn nobody_is_shown_a_day_they_are_not_invited_to() {
+    let before = weekly();
+    let mut series = before.clone();
+    let which = day(&before, "20261224");
+    let one = series.change(which, &berlin()).unwrap();
+    uninvite(one, LENA);
+    one.set_summary("About Lena");
+    invite(series.master_mut().unwrap(), SAM, "Sam Lee");
+    let one = series.change(which, &berlin()).unwrap();
+    invite(one, SAM, "Sam Lee");
+
+    let mut moved = series.clone();
+    let event = moved.master_mut().unwrap();
+    event.set_location("Room 5");
+    renew(event);
+    let invited = as_alex(|alex| alex.changed(None, &series, "")).unwrap();
+    let told = changed(&series, &moved);
+    let reminded = as_alex(|alex| alex.reminder(&series, None, "")).unwrap();
+    for (mails, subject) in [
+        (invited, "Invitation: Q1 planning"),
+        (told, "Changed: Q1 planning"),
+        (reminded, "Reminder: Q1 planning"),
+    ] {
+        assert_eq!(
+            sent(&mails),
+            [
+                (subject.to_owned(), vec![LENA]),
+                (subject.to_owned(), vec![JONAS, SAM])
+            ]
+        );
+        let [lenas, theirs] = mails.mails.as_slice() else {
+            panic!("{mails:?}");
+        };
+        let (raw, message) = arrived(lenas);
+        assert!(!raw.contains("About Lena") && !lenas.calendar.contains("About Lena"));
+        let seen = &message.calendar.series[0];
+        assert!(seen.about(Some(which), &berlin()).is_none());
+        assert!(
+            seen.about(Some(day(&before, "20261231")), &berlin())
+                .is_some()
+        );
+        assert!(theirs.calendar.contains("About Lena"));
+        assert_eq!(lenas.text, theirs.text);
+    }
+}
+
+/// The one who is uninvited hears nothing of the others, neither from a series nor from one day of it.
+#[test]
+fn whoever_is_uninvited_gets_no_list() {
+    let before = weekly();
+    let which = day(&before, "20261224");
+    let mut day_only = before.clone();
+    uninvite(day_only.change(which, &berlin()).unwrap(), LENA);
+    let mut whole = before.clone();
+    let event = whole.master_mut().unwrap();
+    uninvite(event, LENA);
+    renew(event);
+    for after in [day_only, whole] {
+        let mails = changed(&before, &after);
+        let [mail] = mails.mails.as_slice() else {
+            panic!("{mails:?}");
+        };
+        let (raw, message) = arrived(mail);
+        let event = message.calendar.series[0].any().unwrap();
+        let people: Vec<Address> = event
+            .attendees()
+            .into_iter()
+            .map(|one| one.address)
+            .collect();
+        assert_eq!(people, [address(LENA)]);
+        assert!(!raw.to_lowercase().contains("jonas"), "{raw}");
+        assert!(!mail.calendar.to_lowercase().contains("jonas"));
+    }
+}
+
+/// What the calendar reads is what was agreed to, whole, and the date is the one that was given.
+#[test]
+fn what_arrives_is_what_was_made() {
+    let mails = as_alex(|alex| alex.changed(None, &weekly(), "")).unwrap();
+    let mail = &mails.mails[0];
+    let (raw, message) = arrived(mail);
+    assert_eq!(message.calendar.to_text(), mail.calendar);
+    assert!(mail.calendar.ends_with("END:VEVENT\r\nEND:VCALENDAR\r\n"));
+    assert!(
+        raw.contains("Date: Thu, 1 Jan 1970 01:00:00 +0100\r\n"),
+        "{raw}"
+    );
+}

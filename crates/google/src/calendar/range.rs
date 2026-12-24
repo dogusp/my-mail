@@ -4,7 +4,7 @@
 //! <https://developers.google.com/workspace/calendar/api/v3/reference/events/list>,
 //! <https://developers.google.com/workspace/calendar/api/guides/sync> (read 2026-12-23).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use my_mail_gmail::AccessTokens;
 use my_mail_ical::CalendarTime;
@@ -54,6 +54,33 @@ pub enum EventChange {
         /// The event.
         id: EventId,
     },
+}
+
+impl EventChange {
+    /// Which event it is about.
+    fn id(&self) -> &EventId {
+        match self {
+            Self::Upsert(event) => &event.id,
+            Self::Removed { id } | Self::LeftOut { id, .. } | Self::Unreadable { id } => id,
+        }
+    }
+}
+
+/// What an entry of Google's says; `None` when it does not say which event it is about.
+pub(super) fn change(entry: Entry) -> Option<EventChange> {
+    Some(match entry {
+        Entry::Event(event) => EventChange::Upsert(event),
+        Entry::Cancelled(Cancelled { id, of: None }) => EventChange::Removed { id },
+        Entry::Cancelled(Cancelled {
+            id,
+            of: Some((series, original)),
+        }) => EventChange::LeftOut {
+            id,
+            series,
+            original,
+        },
+        Entry::Unreadable(id) => EventChange::Unreadable { id: id? },
+    })
 }
 
 /// What changed since the last round.
@@ -230,28 +257,9 @@ impl<T: AccessTokens> CalendarClient<T> {
         let last = all_pages(Service::Calendar, ask, |page| {
             let zone = zone_of(page);
             for item in take_list(Service::Calendar, page, "items")? {
-                match parse(item, &zone) {
-                    Entry::Event(event) => keep(event.id.clone(), EventChange::Upsert(event)),
-                    Entry::Cancelled(Cancelled { id, of: None }) => {
-                        keep(id.clone(), EventChange::Removed { id });
-                    }
-                    Entry::Cancelled(Cancelled {
-                        id,
-                        of: Some((series, original)),
-                    }) => {
-                        keep(
-                            id.clone(),
-                            EventChange::LeftOut {
-                                id,
-                                series,
-                                original,
-                            },
-                        );
-                    }
-                    Entry::Unreadable(Some(id)) => {
-                        keep(id.clone(), EventChange::Unreadable { id });
-                    }
-                    Entry::Unreadable(None) => unnamed += 1,
+                match change(parse(item, &zone)) {
+                    Some(change) => keep(change.id().clone(), change),
+                    None => unnamed += 1,
                 }
             }
             Ok(())
@@ -277,6 +285,60 @@ impl<T: AccessTokens> CalendarClient<T> {
                 .collect(),
             changes,
         })
+    }
+
+    /// Everything of a calendar that is known by `uid` everywhere: an event, or a series with those of its meetings that
+    /// differ from it or do not take place. Entries that do not say what they are about are left out.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GoogleError`]; [`GoogleError::UnexpectedAnswer`] also when all that is there have another name: then Google did not
+    /// answer this question, and whether there is one is not known.
+    pub async fn events_with_uid(
+        &self,
+        calendar: &CalendarId,
+        uid: &str,
+    ) -> Result<Vec<EventChange>, GoogleError> {
+        let ask = |page: Option<String>| {
+            let mut request = self
+                .events(Method::GET, calendar, [])
+                .query("iCalUID", uid)
+                .query("maxResults", PAGE);
+            if let Some(page) = page {
+                request = request.query("pageToken", &page);
+            }
+            self.json(request)
+        };
+        let mut found = Vec::new();
+        // A meeting that does not take place need not say more than whose it is.
+        let mut nameless = Vec::new();
+        let mut has_others = false;
+        all_pages(Service::Calendar, ask, |page| {
+            let zone = zone_of(page);
+            for item in take_list(Service::Calendar, page, "items")? {
+                match item.get("iCalUID").and_then(Value::as_str) {
+                    Some(name) if name == uid => found.extend(change(parse(item, &zone))),
+                    Some(_) => has_others = true,
+                    None => nameless.extend(change(parse(item, &zone))),
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        let series: HashSet<EventId> = found.iter().map(|one| one.id().clone()).collect();
+        for one in nameless {
+            match &one {
+                EventChange::LeftOut { series: of, .. } if series.contains(of) => found.push(one),
+                _ => has_others = true,
+            }
+        }
+        if found.is_empty() && has_others {
+            return Err(GoogleError::UnexpectedAnswer {
+                service: Service::Calendar,
+                problem: "events by other names than was asked for",
+            });
+        }
+        Ok(found)
     }
 
     /// What single meetings of `series` have of their own: to be shown before the series' time or rule

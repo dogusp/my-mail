@@ -3,7 +3,9 @@
 use tokio::sync::mpsc;
 
 use crate::CoreError;
-use crate::accounts::{AddingCommand, ParentWindow, SignInTarget};
+use crate::accounts::{
+    AddingCommand, BesideCommand, ParentWindow, PermissionCommand, SignInTarget,
+};
 use crate::agenda::AgendaCommand;
 use crate::app::AppCommand;
 use crate::chooser::FileChoice;
@@ -72,6 +74,21 @@ pub enum Command {
     /// Add an account by its address, whoever has its mail (`docs/DESIGN.md` §3.32). Answered with
     /// [`Event::Adding`](crate::Event::Adding). It and the sign-in above are one: starting either ends the other.
     Adding(AddingCommand),
+
+    /// Find or change the calendars and contacts beside an account's mail server. Answered with
+    /// [`Event::Beside`](crate::Event::Beside); nothing is answered for an account that is not in the list.
+    Beside(BesideCommand),
+
+    /// Say what an account allows beyond its mail, or ask for more in the browser. Answered with
+    /// [`Event::Permissions`](crate::Event::Permissions) and the events of a sign-in.
+    Permission(PermissionCommand),
+
+    /// Say what an account's own page shows. Answered with [`Event::AccountPage`](crate::Event::AccountPage); nothing is
+    /// answered for an account that is not in the list.
+    ShowAccount {
+        /// The account.
+        account: AccountId,
+    },
 
     /// Move an account to `position` among the visible accounts (0 is the top; a position past
     /// the end is the end). Answered with [`Event::Accounts`](crate::Event::Accounts) and

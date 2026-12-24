@@ -995,3 +995,275 @@ fn one_that_only_takes_longer_has_another_time() {
     let update = updated(judge(&request, JONAS, MARA, Some(&at_jonas())));
     assert!(update.differences.place && !update.differences.time);
 }
+
+/// A meeting of Mara's as a calendar server and other programs leave it, with much that is hers alone.
+fn with_secrets() -> Series {
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//secret-program//EN\r\nX-WR-CALNAME:secret-calendar\r\n\
+        BEGIN:VTIMEZONE\r\nTZID:Elsewhere\r\nCOMMENT:secret-zone\r\nX-NOTE:secret-zone-note\r\nBEGIN:STANDARD\r\n\
+        DTSTART:19700101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nTZNAME;X-A=secret-name:EL\r\n\
+        X-NOTE:secret-part\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+        BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20261201T080000Z\r\nSEQUENCE:3\r\n\
+        DTSTART;TZID=Elsewhere;X-A=secret-start:20261215T130000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\n\
+        SUMMARY;X-A=secret-summary:Review\r\nDESCRIPTION;ALTREP=\"file:///home/mara/secret-text.html\":Bring numbers\r\n\
+        LOCATION:Room 4\r\nCLASS:CONFIDENTIAL\r\nTRANSP:TRANSPARENT\r\n\
+        COMMENT:secret-comment\r\nCATEGORIES:secret-category\r\nCONTACT:secret-contact\r\nPRIORITY:1\r\nCOLOR:red\r\n\
+        RELATED-TO:secret-other\r\nRESOURCES:secret-resource\r\nREQUEST-STATUS:3.7;secret-status\r\n\
+        X-MICROSOFT-CDO-BUSYSTATUS:OOF\r\n\
+        X-CALENDARSERVER-PRIVATE-COMMENT:secret-private\r\n\
+        X-CALENDARSERVER-ATTENDEE-COMMENT;X-CALENDARSERVER-ATTENDEE-REF=\"mailto:sam@example.com\":secret-answer\r\n\
+        X-SOMETHING-NEW:secret-new\r\nX-MY-MAIL-PROVED:secret-proved\r\n\
+        ORGANIZER;CN=Mara;SCHEDULE-STATUS=1.1;X-A=secret-organizer:mailto:mara@example.com\r\n\
+        ATTENDEE;CN=Jonas;PARTSTAT=ACCEPTED;X-RESPONSE-COMMENT=secret-response;X-MY-MAIL-ANSWERED=secret-when;\
+        X-CALENDARSERVER-DTSTAMP=secret-stamp;SCHEDULE-STATUS=2.0;DIR=\"ldap://secret-directory\":mailto:jonas@example.com\r\n\
+        ATTENDEE;CN=Sam;MEMBER=\"mailto:secret-list@example.com\":mailto:sam@example.com\r\n\
+        ATTACH;FILENAME=\"/home/mara/secret-folder/plan.pdf\";X-LOCAL=secret-path;MANAGED-ID=secret-id:https://example.com/plan.pdf\r\n\
+        ATTACH;ENCODING=BASE64;VALUE=BINARY;FILENAME=\"C:\\Users\\secret-user\\note.txt\":aGk=\r\n\
+        ATTACH:file:///home/mara/secret-file.pdf\r\nATTACH:cid:secret-part@example.com\r\n\
+        ATTACH:https://mara:secret-password@example.com/a.pdf\r\n\
+        URL:message:%3Csecret-mail@example.com%3E\r\n\
+        CONFERENCE;VALUE=URI;LABEL=Join;X-A=secret-label:https://meet.example.com/abc\r\n\
+        CONFERENCE;VALUE=URI:file:///secret-conference\r\n\
+        BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nDESCRIPTION:secret-alarm\r\nEND:VALARM\r\n\
+        BEGIN:X-PART\r\nX-NOTE:secret-inside\r\nEND:X-PART\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+    Calendar::read(text.as_bytes()).unwrap().series.remove(0)
+}
+
+/// The text of a calendar in whole lines.
+fn unfolded(calendar: &Calendar) -> String {
+    calendar.to_text().replace("\r\n ", "")
+}
+
+#[test]
+fn guests_see_what_is_on_the_list_and_nothing_else() {
+    let hers = with_secrets();
+    assert!(unfolded(&hers.to_calendar()).contains("secret-answer"));
+    let zone = berlin();
+    let one = hers.id_of(
+        &CalendarTime::parse("20261222T130000", Some("Elsewhere")).unwrap(),
+        &zone,
+    );
+    let (now, jonas) = (at(LATER), mailbox(JONAS));
+    let request = hers.to_request(now);
+    let messages = [
+        request.clone(),
+        hers.to_request_for(one.unwrap(), now, &zone).unwrap(),
+        hers.to_cancellation(None, &[], "Ill", now, &zone).unwrap(),
+        hers.to_cancellation(one, std::slice::from_ref(&jonas), "", now, &zone)
+            .unwrap(),
+        hers.to_answer(None, &jonas, Answer::Declined, "No time", now, &zone)
+            .unwrap(),
+        hers.to_answer(one, &jonas, Answer::Accepted, "", now, &zone)
+            .unwrap(),
+        hers.to_refresh(None, &jonas, now, &zone).unwrap(),
+        hers.to_declined_proposal(None, &jonas, "Only then", now, &zone)
+            .unwrap(),
+    ];
+    for message in &messages {
+        let text = unfolded(message);
+        for line in text.lines() {
+            assert!(!line.contains("secret"), "{:?}: {line}", message.method());
+        }
+        for own in ["VALARM", "X-PART", "SCHEDULE-", "BUSYSTATUS", "PRIORITY"] {
+            assert!(!text.contains(own), "{:?}: {own}", message.method());
+        }
+        // The clock of a zone nobody else knows goes along.
+        assert!(text.contains("TZNAME:EL"));
+    }
+    // What a comment says it says for this message.
+    let comments = messages.each_ref().map(|message| {
+        let text = unfolded(message);
+        let mut lines = text.lines().map(str::to_owned);
+        lines.find(|line| line.starts_with("COMMENT"))
+    });
+    assert_eq!(
+        comments.map(Option::unwrap_or_default),
+        [
+            "",
+            "",
+            "COMMENT:Ill",
+            "",
+            "COMMENT:No time",
+            "",
+            "",
+            "COMMENT:Only then"
+        ]
+    );
+    // And what is on it is there.
+    let text = unfolded(&request);
+    for line in [
+        "UID:s1",
+        "SEQUENCE:3",
+        "DTSTART;TZID=Elsewhere:20261215T130000",
+        "DURATION:PT1H",
+        "RRULE:FREQ=WEEKLY;COUNT=4",
+        "SUMMARY:Review",
+        "DESCRIPTION:Bring numbers",
+        "LOCATION:Room 4",
+        "CLASS:CONFIDENTIAL",
+        "TRANSP:TRANSPARENT",
+        "ORGANIZER;CN=Mara:mailto:mara@example.com",
+        "ATTENDEE;CN=Jonas;PARTSTAT=ACCEPTED:mailto:jonas@example.com",
+        "ATTENDEE;CN=Sam:mailto:sam@example.com",
+        "ATTACH;FILENAME=plan.pdf:https://example.com/plan.pdf",
+        "ATTACH;ENCODING=BASE64;VALUE=BINARY;FILENAME=note.txt:aGk=",
+        "CONFERENCE;VALUE=URI;LABEL=Join:https://meet.example.com/abc",
+    ] {
+        assert!(text.lines().any(|there| there == line), "{line}\n{text}");
+    }
+    assert_eq!(text.matches("ATTACH").count(), 2, "{text}");
+}
+
+#[test]
+fn links_that_can_be_followed_go_along() {
+    for (line, goes) in [
+        ("URL:https://example.com/a", true),
+        ("URL:http://example.com/a", true),
+        ("URL:file:///a", false),
+        ("URL:/home/mara/a", false),
+        ("CONFERENCE;VALUE=URI:tel:+49301234", true),
+        ("CONFERENCE;VALUE=URI:sip:a@example.com", true),
+        ("CONFERENCE;VALUE=URI:my-program:a", false),
+        ("X-ZOOM-JOIN-URL:https://zoom.us/j/1", true),
+        ("X-ZOOM-JOIN-URL:file:///a", false),
+        ("STYLED-DESCRIPTION;VALUE=URI:file:///a.html", false),
+        ("STYLED-DESCRIPTION;VALUE=URI:https://example.com/a", true),
+        (
+            "STYLED-DESCRIPTION;VALUE=TEXT;FMTTYPE=text/html:<b>a</b>",
+            true,
+        ),
+        ("X-ALT-DESC;FMTTYPE=text/html:<b>a</b>", true),
+        ("GEO:52.5;13.4", true),
+        ("X-MICROSOFT-DISALLOW-COUNTER:TRUE", true),
+    ] {
+        let text = unfolded(&meeting().to_calendar());
+        let text = text.replace("SUMMARY:Review", &format!("SUMMARY:Review\r\n{line}"));
+        let series = Calendar::read(text.as_bytes()).unwrap().series.remove(0);
+        let sent = unfolded(&series.to_request(at(NOW)));
+        assert_eq!(sent.lines().any(|there| there == line), goes, "{line}");
+    }
+}
+
+#[test]
+fn a_guest_sees_the_days_they_are_invited_to() {
+    let zone = berlin();
+    let mut hers = meeting();
+    let (without_sam, with_nina) = (occurrence("22"), occurrence("29"));
+    let event = hers.change(without_sam, &zone).unwrap();
+    event.set_summary("Only Jonas");
+    event.set_attendees(&[Attendee::new(mailbox(JONAS), "Jonas")]);
+    let event = hers.change(with_nina, &zone).unwrap();
+    let mut people = event.attendees();
+    people.push(Attendee::new(mailbox("nina@example.com"), "Nina"));
+    event.set_attendees(&people);
+
+    let jonas = hers.seen_by(&mailbox(JONAS), &zone).unwrap();
+    assert_eq!(jonas, hers);
+    let sam = hers.seen_by(&mailbox(SAM), &zone).unwrap();
+    assert!(sam.instance(without_sam, &zone).is_none());
+    assert!(sam.instance(with_nina, &zone).is_some());
+    let text = unfolded(&sam.to_request(at(NOW)));
+    assert!(!text.contains("Only Jonas") && text.contains("EXDATE"));
+
+    // A day that is not planned any more is nobody's, and is not sent to who is not in it.
+    let mut fewer = hers.clone();
+    let rule = Rule::parse("FREQ=WEEKLY;COUNT=1").unwrap();
+    fewer.master_mut().unwrap().set_rule(Some(&rule));
+    let sam = fewer.seen_by(&mailbox(SAM), &zone).unwrap();
+    assert!(!unfolded(&sam.to_calendar()).contains("Only Jonas"));
+
+    // Nor in a series of which nobody knows when it is.
+    let text = hers.to_calendar().to_text();
+    let start = "DTSTART;TZID=Europe/Berlin:20261215T130000";
+    assert!(text.contains(start));
+    let unread = text.replace(start, "DTSTART:nonsense");
+    let unread = Calendar::read(unread.as_bytes()).unwrap().series.remove(0);
+    assert!(unfolded(&unread.to_calendar()).contains("Only Jonas"));
+    let sam = unread.seen_by(&mailbox(SAM), &zone).unwrap();
+    assert!(!unfolded(&sam.to_calendar()).contains("Only Jonas"));
+
+    // Left out of all later ones at once.
+    let text = hers.to_calendar().to_text();
+    let text = text.replace("RECURRENCE-ID;", "RECURRENCE-ID;RANGE=THISANDFUTURE;");
+    let later = Calendar::read(text.as_bytes()).unwrap().series.remove(0);
+    assert_eq!(later.seen_by(&mailbox(SAM), &zone), None);
+    assert_eq!(later.seen_by(&mailbox(JONAS), &zone), Some(later.clone()));
+    // Of single ones there is no series to leave anything out of.
+    let single = hers.to_request_for(without_sam, at(NOW), &zone).unwrap();
+    let single = &single.series[0];
+    assert_eq!(single.seen_by(&mailbox(SAM), &zone).as_ref(), Some(single));
+}
+
+#[test]
+fn a_calendar_that_is_cut_off_asks_nothing() {
+    let request = meeting().to_request(at(NOW)).to_text();
+    let part = |text: &str| in_mail(&[("REQUEST", text)]);
+    assert!(matches!(part(&request), InMail::One(_)));
+    let mut said = 0;
+    for (at, _) in request.match_indices("\r\n") {
+        if at + 2 < request.len() {
+            assert_eq!(part(&request[..at + 2]), InMail::Nothing, "{at}");
+            said += 1;
+        }
+    }
+    assert!(said > 10);
+    // The whole one beside it counts.
+    let cut = &request[..request.find("ATTENDEE").unwrap()];
+    let both = in_mail(&[("REQUEST", cut), ("REQUEST", &request)]);
+    assert_eq!(both, part(&request));
+}
+
+#[test]
+fn an_answer_has_no_comment_but_its_own() {
+    let mut theirs = at_jonas();
+    let text = theirs.to_calendar().to_text().replace(
+        "SUMMARY:Review",
+        "SUMMARY:Review\r\nCOMMENT:From Mara\r\nCOMMENT:From another program",
+    );
+    theirs = Calendar::read(text.as_bytes()).unwrap().series.remove(0);
+    assert_eq!(theirs.master().unwrap().comment(), "From Mara");
+    let me = mailbox(JONAS);
+    let time = (&local("20261216T130000"), &local("20261216T140000"));
+    for (said, count) in [("", 0), (" \r\n", 0), ("Mine", 1)] {
+        let zone = berlin();
+        let answer = theirs.to_answer(None, &me, Answer::Accepted, said, at(NOW), &zone);
+        let other = theirs.to_proposal(None, &me, Answer::Declined, time, said, at(NOW), &zone);
+        for sent in [answer.unwrap(), other.unwrap()] {
+            let text = unfolded(&sent);
+            assert!(!text.contains("From "), "{text}");
+            assert_eq!(text.matches("COMMENT").count(), count, "{text}");
+        }
+    }
+}
+
+#[test]
+fn what_takes_place_again_is_asked_again() {
+    let hers = meeting();
+    let mut held = at_jonas();
+    for event in held.events_mut() {
+        event.set_answer(&mailbox(JONAS), Answer::Accepted);
+    }
+    let off = hers.to_cancellation(None, &[], "", at(LATER), &berlin());
+    let off = updated(judge(&off.unwrap(), JONAS, MARA, Some(&held)));
+    let event = off.series.master().unwrap();
+    assert_eq!(
+        (event.status(), answer_of(event, JONAS)),
+        (Status::Cancelled, Answer::Accepted)
+    );
+    // The same time as before, and a yes to it is there: he has to be asked all the same.
+    let mut again = hers;
+    let event = again.master_mut().unwrap();
+    event.touch(at(LATER), true);
+    event.touch(at(LATER), true);
+    let later = at("2026-12-12T08:00:00Z");
+    let update = updated(judge(
+        &again.to_request(later),
+        JONAS,
+        MARA,
+        Some(&off.series),
+    ));
+    let event = update.series.master().unwrap();
+    assert_eq!(event.status(), Status::Confirmed);
+    assert_eq!(answer_of(event, JONAS), Answer::NeedsAction);
+    assert!(update.asks);
+}

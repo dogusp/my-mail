@@ -27,7 +27,7 @@ pub use my_mail_model::MeetingService;
 pub use view::{
     AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Card,
     CardContent, CardMeeting, Countdown, EventDetails, EventKey, Known, LinkText, MonthDay,
-    Participant, Phase as EventPhase, Place, RepeatPattern, Repeats, Trouble, Upcoming,
+    Participant, Phase, Phase as EventPhase, Place, RepeatPattern, Repeats, Trouble, Upcoming,
 };
 
 use self::clock::Clock;

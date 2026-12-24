@@ -36,6 +36,7 @@ use my_mail_model::{
     AccountId, DraftId, FolderRole, MessageId, SafeFileName, ServerId, Subject, Timestamp,
 };
 use my_mail_pictures::{MAX_PICTURE_BYTES, Picture};
+use my_mail_provider::{Client, ProviderError};
 use my_mail_store::{
     Copied, CopyError, DraftRow, NewDraft, NewDraftFile, NotOnServer, Store, StoreError, Touched,
     Withheld,
@@ -45,13 +46,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
-use super::courier::{End, Other, Past, PastChange, Thrown, Trouble, new_key, save_past_store};
+use super::courier::Way;
 use super::open::{self, Extra, Fetched, Found, Fresh, Opening, PictureAt};
 use super::parcels::Parcel;
 use super::people::People;
 use super::record::{
     Fields, SignatureMark, importance_number, kind_of, mark, picture_name, picture_source,
     read_list, sender, written,
+};
+use super::server_draft::{
+    End, Other, Past, PastChange, Thrown, Trouble, new_key, save_past_store,
 };
 use super::signatures::Shelf;
 use super::view::{
@@ -233,6 +237,7 @@ impl Window {
             quote_from: self.extra.quote_from.clone(),
             quote_at: self.extra.quote_at.map(Timestamp::unix_millis),
             is_too_long: self.is_long,
+            is_past: false,
         }
     }
 
@@ -525,9 +530,37 @@ impl<M: Mailbox> Hub<M> {
         self.accounts.iter().find(|own| own.id == account)
     }
 
-    pub(super) fn client(&self, account: AccountId) -> Option<Result<GraphClient<M>, GraphError>> {
+    pub(super) fn client(&self, account: AccountId) -> Option<Result<Client<M>, ProviderError>> {
+        let own = self.own(account)?;
+        Some(self.clients.mailbox(account, &own.mailbox))
+    }
+
+    /// The client of an account whose server has the drafts, for what is done with one of them there. An error for any
+    /// other account.
+    pub(super) fn drafts_at(
+        &self,
+        account: AccountId,
+    ) -> Option<Result<GraphClient<M>, GraphError>> {
         let own = self.own(account)?;
         Some(self.clients.get(account, &own.mailbox))
+    }
+
+    /// How a mail leaves `account`. One that is not here sends nothing, and its mails are taken for what needs the most:
+    /// the server has to have all of it.
+    pub(super) fn way(&self, account: AccountId) -> Way {
+        self.own(account)
+            .map_or(Way::ServerDraft, |own| Way::from(&own.mailbox.at()))
+    }
+
+    /// The accounts are others now, or somewhere else.
+    fn find_ways(&mut self) {
+        for own in &self.accounts {
+            let way = Way::from(&own.mailbox.at());
+            let parcels = self.parcels.values_mut();
+            for parcel in parcels.filter(|parcel| parcel.row.account == own.id) {
+                parcel.goes(way);
+            }
+        }
     }
 
     /// Runs until it is told to shut down, or nobody can tell it anything any more.
@@ -677,10 +710,11 @@ impl<M: Mailbox> Hub<M> {
         match found {
             Ok((rows, withheld)) => {
                 for row in rows {
+                    let way = self.way(row.account);
                     // One that was opened before they could be read is known already.
                     self.parcels
                         .entry(row.id)
-                        .or_insert_with(|| Parcel::new(row));
+                        .or_insert_with(|| Parcel::new(row, way));
                 }
                 self.is_restored = true;
                 self.withhold_known(withheld).await;
@@ -748,7 +782,7 @@ impl<M: Mailbox> Hub<M> {
         for parcel in self.parcels.values_mut() {
             parcel.hurry(now);
         }
-        // Nothing here knows of them after the next start.
+        // Nothing here knows of them after the next start, unless they can be written down now.
         for leftover in &mut self.leftovers {
             leftover.at = now;
         }
@@ -781,6 +815,7 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         let before = std::mem::replace(&mut self.accounts, accounts);
+        self.find_ways();
         let renewed: Vec<AccountId> = self
             .accounts
             .iter()
@@ -826,6 +861,7 @@ impl<M: Mailbox> Hub<M> {
             }
             true
         });
+        self.find_ways();
         for account in renewed {
             self.signed_in(account);
         }
@@ -1279,7 +1315,7 @@ impl<M: Mailbox> Hub<M> {
             return self.not_opened(compose, Problem::no_account());
         };
         let from = own.sender.clone();
-        let client = match self.client(account) {
+        let client = match self.drafts_at(account) {
             Some(Ok(client)) => client,
             Some(Err(error)) => return self.not_opened(compose, Problem::from_graph(&error)),
             None => return self.not_opened(compose, Problem::no_account()),
@@ -1397,11 +1433,12 @@ impl<M: Mailbox> Hub<M> {
             }
             // What the server has of it may have changed all the same.
             let row = opening.row.insert(now);
+            let way = self.way(row.account);
             let parcel = self
                 .parcels
                 .entry(row.id)
-                .and_modify(|parcel| parcel.renew(row.clone()))
-                .or_insert_with(|| Parcel::new(row.clone()));
+                .and_modify(|parcel| parcel.renew(row.clone(), way))
+                .or_insert_with(|| Parcel::new(row.clone(), way));
             parcel.opened(opening.is_deleted);
             if parcel.item.is_some() {
                 // It waits in the outbox: since this began, or the drafts could not be read at the
@@ -1546,10 +1583,11 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         if let Some(row) = row {
+            let way = self.way(row.account);
             self.parcels
                 .entry(row.id)
-                .and_modify(|parcel| parcel.renew(row.clone()))
-                .or_insert_with(|| Parcel::new(row));
+                .and_modify(|parcel| parcel.renew(row.clone(), way))
+                .or_insert_with(|| Parcel::new(row, way));
         }
         self.windows.insert(compose, window);
         self.mention(compose);
@@ -1602,7 +1640,7 @@ impl<M: Mailbox> Hub<M> {
 
     /// Saves what is due.
     async fn due(&mut self, now: Instant) {
-        self.throw_leftovers_away(now);
+        self.throw_leftovers_away(now).await;
         if self.read_again_at.take_if(|at| *at <= now).is_some() {
             self.follow_accounts().await;
             if !self.is_restored {
@@ -1906,7 +1944,7 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Another draft that was opened from the list was the message of `draft`, and gave way to it
-    /// ([`Courier::claim`](super::courier::Courier)). Its window stays, with a mail nobody has written in.
+    /// ([`Courier::claim`](super::server_draft::Courier)). Its window stays, with a mail nobody has written in.
     pub(super) async fn gave_way(&mut self, draft: DraftId) {
         let Some((account, copy)) = self.parcels.get(&draft).and_then(|parcel| {
             let copy = parcel.row.server.as_ref()?;
@@ -2469,15 +2507,23 @@ impl<M: Mailbox> Hub<M> {
         });
     }
 
-    /// Throws away the copies whose time it is.
-    fn throw_leftovers_away(&mut self, now: Instant) {
+    /// Throws away the copies whose time it is. Each becomes a draft of this computer that the user threw away: then it
+    /// goes whenever that can be done, and what another device made of it is said, after a restart, too. Only while the
+    /// store takes nothing it is known in memory alone.
+    async fn throw_leftovers_away(&mut self, now: Instant) {
         let (due, rest) = std::mem::take(&mut self.leftovers)
             .into_iter()
             .partition(|leftover| leftover.at <= now);
         self.leftovers = rest;
         for leftover in due {
+            match self.hand_over(&leftover, now).await {
+                Ok(()) => continue,
+                Err(problem) => {
+                    tracing::warn!(reason = ?problem.reason, "a second copy of a draft could not be written down");
+                }
+            }
             // Signed out, or without a connection: that may pass.
-            let client = match self.client(leftover.past.account) {
+            let client = match self.drafts_at(leftover.past.account) {
                 Some(Ok(client)) if !self.is_offline() => client,
                 _ => {
                     self.put_off_leftover(leftover, now);
@@ -2492,6 +2538,27 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
+    /// Writes a copy down as a draft that was thrown away: all of that, or nothing.
+    async fn hand_over(&mut self, leftover: &Leftover, now: Instant) -> Result<(), Problem> {
+        let (server, words) = leftover.past.as_kept().ok_or_else(Problem::not_found)?;
+        let fields = Fields {
+            subject: leftover.subject.clone(),
+            is_past: true,
+            ..Fields::default()
+        };
+        let new = NewDraft {
+            account: leftover.past.account,
+            key: new_key(),
+            fields: fields.write(),
+            body: String::new(),
+            server: Some(server),
+        };
+        let kept = self.store.add_dropped_draft(new, words).await;
+        let (id, touched) = kept.map_err(|error| Problem::from_store(&error))?;
+        self.is_hidden(id, touched, now).await;
+        Ok(())
+    }
+
     fn put_off_leftover(&mut self, mut leftover: Leftover, now: Instant) {
         let pauses = &self.config.pauses;
         leftover.at = now + pauses[leftover.tries.min(pauses.len() - 1)];
@@ -2500,7 +2567,7 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Another device changed or sent a copy that was made past the store.
-    fn past_changed(&self, subject: String, change: PastChange) {
+    pub(super) fn past_changed(&self, subject: String, change: PastChange) {
         self.emit(WritingEvent::Notice(Notice::CopyKept {
             subject,
             was_sent: change.was_sent,
@@ -2523,7 +2590,7 @@ impl<M: Mailbox> Hub<M> {
                 .blockers
                 .iter()
                 .any(|blocker| matches!(blocker, Blocker::InvalidRecipient { .. }));
-        let client = match self.client(account) {
+        let client = match self.drafts_at(account) {
             Some(Ok(client)) if is_whole && !self.is_offline() => client,
             _ => {
                 self.emit(WritingEvent::CannotKeep { compose, problem });

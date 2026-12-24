@@ -13,6 +13,7 @@
 mod abilities;
 mod draft;
 mod files;
+mod finding;
 mod free_busy;
 mod list;
 mod range;

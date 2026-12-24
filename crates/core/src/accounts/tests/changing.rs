@@ -1,17 +1,22 @@
 //! One account has one change at a time, and a password goes only to the server it was given for: when two changes meet, when
 //! my-mail is stopped between the keyring and the database, and when the keyring is locked.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use my_mail_auth::AccountSecret;
-use my_mail_model::{AccountId, MailServers};
-use my_mail_store::StoreError;
+use my_mail_model::{
+    AccountId, AppRegistration, DavOrigin, DavServer, DavServers, DisplayName, Identity,
+    MailServers, MailboxLogin, NewAccount,
+};
+use my_mail_store::{Store, StoreError};
 use my_mail_sync::Activity;
 use secrecy::{ExposeSecret as _, SecretString};
 
 use super::adding::{ANN, World, by_hand, typed};
 use super::imap_server::{EVERYTHING, Fake, PASSWORD};
-use super::support::{Call, Door, Op, PATIENCE, failed};
+use super::support::{Bench, Call, Door, FakeVault, Op, PATIENCE, Person, failed};
 use super::syncing::{
     HERE, Hub, add, at, end, kept, other, port_of, put_up, servers_card, work_of,
 };
@@ -20,6 +25,7 @@ use crate::accounts::{AddingCommand, AddingState, LocalProblem, TypedServers};
 use crate::{Command, Event};
 
 const NEW: &str = "for the new server alone";
+const NONE: [Identity; 0] = [];
 /// Another address with the same mailbox, so that the check gets to the mailbox.
 const ALIAS: &str = "info@example.org";
 
@@ -54,7 +60,7 @@ async fn secret_of(world: &World, account: AccountId) -> AccountSecret {
     world.bench.vault.secret(&identity).unwrap()
 }
 
-async fn until(what: &str, is_so: impl AsyncFn() -> bool) {
+pub(super) async fn until(what: &str, is_so: impl AsyncFn() -> bool) {
     let began = Instant::now();
     while !is_so().await {
         assert!(began.elapsed() < PATIENCE, "{what}");
@@ -182,7 +188,7 @@ async fn halfway(
     account: AccountId,
     wanted: TypedServers,
     is_refused: bool,
-) -> std::collections::HashMap<my_mail_model::Identity, AccountSecret> {
+) -> HashMap<Identity, AccountSecret> {
     let gate = world.bench.records.hold_change();
     if is_refused {
         let error = StoreError::Closed;
@@ -211,18 +217,38 @@ async fn halfway(
     everything
 }
 
+/// The entries the database says are to go.
+async fn to_go(world: &World) -> Vec<Identity> {
+    let store = &world.bench.records.store;
+    store.entries_to_remove().await.unwrap()
+}
+
+/// As if my-mail had been stopped when the keyring held this: what no account has then is noted ([`halfway`] is past that by now).
+async fn as_it_was(world: &World, everything: HashMap<Identity, AccountSecret>) {
+    let rows = world.bench.rows().await;
+    let store = &world.bench.records.store;
+    for entry in everything.keys() {
+        if !rows.iter().any(|row| row.identity == *entry) {
+            store.note_entry_to_remove(entry.clone()).await.unwrap();
+        }
+    }
+    world.bench.vault.has_again(everything);
+}
+
 /// Starts again with what the keyring held then, and waits until it is in order.
 async fn starts_with(
     world: &mut World,
     account: AccountId,
-    everything: std::collections::HashMap<my_mail_model::Identity, AccountSecret>,
+    everything: HashMap<Identity, AccountSecret>,
 ) {
-    world.bench.vault.has_again(everything);
+    as_it_was(world, everything).await;
     world.restart().await;
     let mut hub = Hub::over(world);
     hub.up_to_date(account).await;
     until("the change is settled", async || {
-        world.bench.vault.secrets() == 1 && !secret_of(world, account).await.is_unsettled()
+        world.bench.vault.secrets() == 1
+            && !secret_of(world, account).await.is_unsettled()
+            && to_go(world).await.is_empty()
     })
     .await;
     hub.stop().await;
@@ -292,9 +318,9 @@ async fn a_change_that_cannot_be_settled_yet_works_and_waits() {
     let (port, new_port) = (put_up(&world, &fake).await, put_up(&world, &new).await);
     let account = add(&mut world, port).await.id;
     let everything = halfway(&mut world, account, other(new_port), true).await;
-    world.bench.vault.has_again(everything);
-    world.restart().await;
+    as_it_was(&world, everything).await;
     world.bench.vault.fail(Op::Delete, failed());
+    world.restart().await;
     let mut hub = Hub::over(&world);
     hub.up_to_date(account).await;
     hub.stop().await;
@@ -307,9 +333,14 @@ async fn a_change_that_cannot_be_settled_yet_works_and_waits() {
     starts_with(&mut world, account, everything).await;
 }
 
+fn calendars() -> DavServer {
+    DavServer::new("https://dav.example.org/", "ann", DavOrigin::Typed).unwrap()
+}
+
 /// The password for calendars of an account, which no card asks for.
-fn put_calendar(world: &World, mut secret: AccountSecret, servers: &MailServers) {
-    secret.dav_password = Some(SecretString::from("calendar"));
+fn put_calendar(world: &World, secret: AccountSecret, servers: &MailServers) {
+    let own = Some(SecretString::from("calendar"));
+    let secret = secret.with_dav(&DavServers::default(), &calendars(), own);
     let identity = servers.mailbox().into();
     world.bench.vault.has_again([(identity, secret)].into());
 }
@@ -334,7 +365,10 @@ async fn a_locked_keyring_is_opened_before_the_card_and_loses_nothing() {
     assert!(matches!(end(&mut world).await, AddingState::Password(_)));
 
     // Locked again before it is saved, and what came meanwhile counts too.
-    let calendar = |secret: AccountSecret| secret.dav_password.unwrap().expose_secret().to_owned();
+    let calendar = |secret: AccountSecret| {
+        let password = secret.for_dav(&calendars()).unwrap();
+        password.expose_secret().to_owned()
+    };
     vault.set_door(Door::Locked);
     world.press(AddingCommand::SignIn(typed(PASSWORD)));
     assert_eq!(end(&mut world).await, AddingState::KeyringLocked);
@@ -369,7 +403,12 @@ async fn a_calendar_password_that_came_while_the_card_was_open_stays() {
     put_calendar(&world, secret_of(&world, account).await, &servers);
     world.press(AddingCommand::SignIn(typed(PASSWORD)));
     assert!(matches!(end(&mut world).await, AddingState::Renewed { .. }));
-    assert!(secret_of(&world, account).await.dav_password.is_some());
+    assert!(
+        secret_of(&world, account)
+            .await
+            .for_dav(&calendars())
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -496,4 +535,308 @@ async fn a_password_for_servers_the_account_has_no_longer_is_not_saved() {
     };
     assert!(details.contains("changed meanwhile"), "{details}");
     assert!(secret_of(&world, account).await.fits(&before));
+}
+
+#[tokio::test]
+async fn removing_takes_both_entries_of_a_change_that_did_not_end() {
+    for is_refused in [true, false] {
+        for is_locked in [true, false] {
+            let mut world = World::new().await;
+            let old = Fake::with_mails(EVERYTHING, 1);
+            let new = Fake::with_mails(EVERYTHING, 2);
+            new.state().password = NEW.to_owned();
+            let (old_port, new_port) = (put_up(&world, &old).await, put_up(&world, &new).await);
+            let account = add(&mut world, old_port).await.id;
+            let everything = halfway(&mut world, account, to_new(new_port), is_refused).await;
+            assert_eq!(everything.len(), 2);
+            world.restart().await;
+            // Past the look at the start, which would take one of them.
+            world.bench.quiet().await;
+            as_it_was(&world, everything).await;
+            if is_locked {
+                world.bench.vault.set_door(Door::Locked);
+                world.bench.vault.will_answer(true);
+            }
+            world.bench.send(Command::RemoveAccount { account });
+            world.bench.send(Command::FinishRemovingAccount { account });
+            until("both are gone", async || {
+                world.bench.vault.secrets() == 0 && to_go(&world).await.is_empty()
+            })
+            .await;
+            let rows = async || world.bench.rows().await.is_empty();
+            until("the row is gone", rows).await;
+            assert_eq!(world.bench.vault.windows(), usize::from(is_locked));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_entry_that_cannot_be_taken_keeps_the_removal_for_later() {
+    let mut world = World::new().await;
+    let old = Fake::with_mails(EVERYTHING, 1);
+    let new = Fake::with_mails(EVERYTHING, 2);
+    let (port, new_port) = (put_up(&world, &old).await, put_up(&world, &new).await);
+    let account = add(&mut world, port).await.id;
+    let everything = halfway(&mut world, account, other(new_port), true).await;
+    world.restart().await;
+    world.bench.quiet().await;
+    as_it_was(&world, everything).await;
+    world.bench.vault.fail(Op::Delete, failed());
+    world.bench.send(Command::RemoveAccount { account });
+    world.bench.send(Command::FinishRemovingAccount { account });
+    let mut is_told = false;
+    while !is_told {
+        is_told = matches!(world.bench.next().await, Event::AccountsProblem(_));
+    }
+    assert_eq!(world.bench.vault.secrets(), 2);
+    assert_eq!(world.bench.rows().await.len(), 1);
+    world.restart().await;
+    until("both are gone", async || {
+        world.bench.vault.secrets() == 0 && to_go(&world).await.is_empty()
+    })
+    .await;
+}
+
+async fn identity_of(world: &World, account: AccountId) -> Identity {
+    servers_of(world, account).await.mailbox().into()
+}
+
+/// An account at one mailbox, and the port of another mailbox that it can change to.
+async fn with_another() -> (World, AccountId, u16, u16) {
+    let mut world = World::new().await;
+    let old = Fake::with_mails(EVERYTHING, 1);
+    let new = Fake::with_mails(EVERYTHING, 2);
+    let (port, new_port) = (put_up(&world, &old).await, put_up(&world, &new).await);
+    let account = add(&mut world, port).await.id;
+    (world, account, port, new_port)
+}
+
+/// The keyring's two entries of a change, and the database's note, at each moment my-mail can be stopped at.
+#[tokio::test]
+async fn stopped_at_every_step_only_the_entry_of_no_use_goes() {
+    for is_changed in [false, true] {
+        for has_the_other in [false, true] {
+            let (mut world, account, _, new_port) = with_another().await;
+            let first = identity_of(&world, account).await;
+            let mut everything = halfway(&mut world, account, other(new_port), !is_changed).await;
+            // Cleared up at once, where nothing stops it.
+            assert_eq!(to_go(&world).await, NONE);
+            assert_eq!(world.bench.vault.secrets(), 1);
+            let mine = identity_of(&world, account).await;
+            assert_eq!(mine == first, !is_changed);
+            let gone = everything.keys().find(|one| **one != mine).unwrap().clone();
+            if !has_the_other {
+                // It is noted and not written yet, or deleted and still noted.
+                everything.remove(&gone);
+            }
+            let store = world.bench.records.store.clone();
+            store.note_entry_to_remove(gone.clone()).await.unwrap();
+            drop(store);
+            starts_with(&mut world, account, everything).await;
+            assert!(world.bench.vault.secret(&gone).is_none());
+            assert!(world.bench.vault.secret(&mine).is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_locked_keyring_keeps_what_has_to_go_until_it_is_opened() {
+    let (mut world, account, _, new_port) = with_another().await;
+    let everything = halfway(&mut world, account, other(new_port), false).await;
+    as_it_was(&world, everything).await;
+    let noted = to_go(&world).await;
+    assert_eq!(noted.len(), 1);
+    world.bench.vault.set_door(Door::Locked);
+    world.restart().await;
+    world.bench.quiet().await;
+    assert_eq!(world.bench.vault.secrets(), 2);
+    assert_eq!(to_go(&world).await, noted);
+    world.bench.vault.will_answer(true);
+    world.bench.send(Command::UnlockKeyring);
+    until("it goes when the keyring is open", async || {
+        world.bench.vault.secrets() == 1 && to_go(&world).await.is_empty()
+    })
+    .await;
+    let mine = identity_of(&world, account).await;
+    assert!(world.bench.vault.secret(&mine).is_some());
+}
+
+/// The note is older than the account that has the entry now.
+#[tokio::test]
+async fn an_entry_that_an_account_came_to_use_stays() {
+    let (mut world, account, port, new_port) = with_another().await;
+    let first = identity_of(&world, account).await;
+    // The old one can't be deleted now, and then another account gets its servers.
+    world.bench.vault.fail(Op::Delete, failed());
+    halfway(&mut world, account, other(new_port), false).await;
+    assert_eq!(to_go(&world).await, std::slice::from_ref(&first));
+    by_hand(&mut world, "bea@example.org", at(port)).await;
+    let second = world.added().await.0.id;
+    assert_eq!(identity_of(&world, second).await, first);
+    assert_eq!(to_go(&world).await, NONE);
+    world.restart().await;
+    world.bench.quiet().await;
+    assert!(world.bench.vault.secret(&first).is_some());
+    world.bench.send(Command::RemoveAccount { account });
+    world.bench.send(Command::FinishRemovingAccount { account });
+    until("the first account is gone", async || {
+        world.bench.rows().await.len() == 1 && world.bench.vault.secrets() == 1
+    })
+    .await;
+    assert!(world.bench.vault.secret(&first).is_some());
+}
+
+/// The note is gone once a new account has the entry. When its password can't be saved, the old one must not stay for ever.
+#[tokio::test]
+async fn an_entry_that_has_to_go_goes_when_adding_an_account_there_fails() {
+    for is_delete_refused in [false, true] {
+        let (mut world, account, port, new_port) = with_another().await;
+        let first = identity_of(&world, account).await;
+        world.bench.vault.fail(Op::Delete, failed());
+        halfway(&mut world, account, other(new_port), false).await;
+        assert_eq!(to_go(&world).await, std::slice::from_ref(&first));
+        world.bench.vault.fail(Op::Save, failed());
+        if is_delete_refused {
+            world.bench.vault.fail(Op::Delete, failed());
+        }
+        by_hand(&mut world, "bea@example.org", at(port)).await;
+        end(&mut world).await;
+        world.press(AddingCommand::Cancel);
+        assert_eq!(end(&mut world).await, AddingState::Idle);
+        // What was refused stays with the hidden account, which the next start removes with its entry.
+        let is_there = world.bench.vault.secret(&first).is_some();
+        assert_eq!(is_there, is_delete_refused);
+        world.restart().await;
+        until("the old password is gone", async || {
+            world.bench.vault.secret(&first).is_none() && world.bench.rows().await.len() == 1
+        })
+        .await;
+        let mine = identity_of(&world, account).await;
+        assert!(world.bench.vault.secret(&mine).is_some());
+    }
+}
+
+/// An entry that nobody here noted may be another computer's: a failed adding leaves it alone.
+#[tokio::test]
+async fn an_entry_of_others_stays_when_adding_an_account_there_fails() {
+    let (mut world, account, _, new_port) = with_another().await;
+    let theirs = Identity::from(MailboxLogin::new("imap.example.net", "ann").unwrap());
+    let mut everything = halfway(&mut world, account, other(new_port), true).await;
+    let mine = identity_of(&world, account).await;
+    let there = everything.keys().find(|one| **one != mine).unwrap().clone();
+    everything.insert(theirs, AccountSecret::default());
+    world.bench.vault.has_again(everything);
+    world.bench.vault.fail(Op::Save, failed());
+    by_hand(&mut world, "bea@example.org", other(new_port)).await;
+    end(&mut world).await;
+    assert_eq!(world.bench.vault.secrets(), 3);
+    assert!(world.bench.vault.secret(&there).is_some());
+}
+
+/// The database is asked again before each deletion, and not once for all of them.
+#[tokio::test]
+async fn an_account_added_between_two_deletions_keeps_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(FakeVault::default());
+    let store = Store::open(dir.path()).await.unwrap();
+    let people = [Person::work(1), Person::work(2)];
+    for person in &people {
+        vault.put(person.key(), "FAKE-REFRESH-TOKEN-0");
+        let entry = person.key().into();
+        store.note_entry_to_remove(entry).await.unwrap();
+    }
+    store.close().await.unwrap();
+    let deleting = vault.hold(Op::Delete);
+    let bench = Bench::start_over(dir, vault, None).await;
+    until("the first is being deleted", async || {
+        bench.vault.calls().contains(&Op::Delete)
+    })
+    .await;
+    let store = &bench.records.store;
+    let noted = store.entries_to_remove().await.unwrap();
+    let is_last = |person: &&Person| noted[1] == person.key();
+    let person = people.iter().find(is_last).unwrap();
+    let new = NewAccount::microsoft(
+        person.key(),
+        person.address().parse().unwrap(),
+        DisplayName::new("Someone"),
+        AppRegistration::MyMail,
+    );
+    store.add_account(new).await.unwrap();
+    deleting.send(()).unwrap();
+    // Quitting waits for what is under way.
+    let (_dir, vault, _) = bench.stop().await;
+    assert_eq!(vault.keys(), [person.key()]);
+}
+
+/// Another computer with the same keyring has that mailbox: a change here that comes to nothing must not take its sign-in away.
+#[tokio::test]
+async fn a_change_that_is_refused_puts_back_what_others_had_there() {
+    let (mut world, account, _, new_port) = with_another().await;
+    let mut everything = halfway(&mut world, account, other(new_port), true).await;
+    let mine = identity_of(&world, account).await;
+    let theirs = everything.keys().find(|one| **one != mine).unwrap().clone();
+    let own = Some(SecretString::from("calendar"));
+    let secret = everything.remove(&theirs).unwrap();
+    let secret = secret.with_dav(&DavServers::default(), &calendars(), own);
+    everything.insert(theirs.clone(), secret);
+    world.bench.vault.has_again(everything);
+    halfway(&mut world, account, other(new_port), true).await;
+    world.restart().await;
+    world.bench.quiet().await;
+    let kept = world.bench.vault.secret(&theirs).unwrap();
+    let password = kept.for_dav(&calendars()).unwrap();
+    assert_eq!(password.expose_secret(), "calendar");
+    assert_eq!(to_go(&world).await, NONE);
+}
+
+/// Nothing is written into the keyring that is not noted before.
+#[tokio::test]
+async fn without_a_note_the_keyring_is_not_written() {
+    for call in [Call::EntriesToRemove, Call::NoteEntry] {
+        let (mut world, account, port, new_port) = with_another().await;
+        let before = world.bench.vault.calls().len();
+        servers_card(&mut world, account).await;
+        world.bench.records.fail(call, StoreError::Closed);
+        world.press(AddingCommand::UseServers(Box::new(other(new_port))));
+        assert_eq!(world.checked().await, AddingState::Saving);
+        assert!(matches!(end(&mut world).await, AddingState::Local { .. }));
+        let calls = world.bench.vault.calls();
+        let writes = [Op::Save, Op::SaveQuietly, Op::Delete];
+        assert!(!calls[before..].iter().any(|op| writes.contains(op)));
+        assert_eq!(port_of(&world, account).await, port);
+    }
+}
+
+#[tokio::test]
+async fn an_entry_nobody_here_wrote_down_stays() {
+    // It may be of a database that was put aside, or of another computer.
+    for is_locked in [true, false] {
+        let mut world = World::new().await;
+        let fake = Fake::with_mails(EVERYTHING, 1);
+        let port = put_up(&world, &fake).await;
+        let account = add(&mut world, port).await.id;
+        let mut everything = world.bench.vault.everything();
+        let theirs = Identity::from(MailboxLogin::new("imap.example.net", "ann").unwrap());
+        everything.insert(theirs.clone(), AccountSecret::default());
+        world.bench.vault.has_again(everything);
+        if is_locked {
+            world.bench.vault.set_door(Door::Locked);
+        }
+        world.restart().await;
+        world.bench.vault.set_door(Door::Open);
+        let mut hub = Hub::over(&world);
+        world.bench.send(Command::UnlockKeyring);
+        hub.up_to_date(account).await;
+        world.bench.quiet().await;
+        hub.stop().await;
+        world.restart().await;
+        world.bench.quiet().await;
+        assert!(world.bench.vault.secret(&theirs).is_some());
+        assert_eq!(world.bench.vault.secrets(), 2);
+        world.bench.send(Command::RemoveAccount { account });
+        world.bench.send(Command::FinishRemovingAccount { account });
+        until("ours is gone", async || world.bench.vault.secrets() == 1).await;
+        assert!(world.bench.vault.secret(&theirs).is_some());
+    }
 }

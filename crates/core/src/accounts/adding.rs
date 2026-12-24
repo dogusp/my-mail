@@ -5,9 +5,11 @@
 //! Everything here carries addresses, names of servers or passwords, so `Debug` leaves them out.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use my_mail_discover::{Address, AddressProblem, Help, Problem, Server, Side, Trouble, split_host};
 use my_mail_model::{AccountId, Encryption};
+use my_mail_net::Host;
 use my_mail_store::Losses;
 use secrecy::{ExposeSecret as _, SecretString};
 
@@ -28,7 +30,13 @@ impl TypedPassword {
         self.0
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) fn expose(&self) -> &str {
+        self.0.expose_secret()
+    }
+
+    /// Whether nothing was typed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.0.expose_secret().is_empty()
     }
 }
@@ -79,6 +87,35 @@ pub enum AddingCommand {
     ChangeAnyway,
     /// "With an app password", then "Continue".
     UseAppPassword,
+    /// "With your own Google client", then "Continue"; "use your own Google client" under the app password; "Make a client";
+    /// "Change".
+    UseOwnClient,
+    /// The file Google gives for the client, dropped or chosen.
+    ReadClientFile(PathBuf),
+    /// "Paste the id and the secret instead", then "Continue".
+    PasteClient {
+        /// The client's id.
+        id: String,
+        /// The client's secret.
+        secret: TypedPassword,
+    },
+    /// "Sign in with Google", and "Sign in again" or "Ask Google again" where it failed.
+    SignInWithGoogle {
+        /// The window the browser is opened for.
+        window: ParentWindow,
+    },
+    /// "Open the page again", while the browser is waited for.
+    OpenGooglePage {
+        /// The window the browser is opened for.
+        window: ParentWindow,
+    },
+    /// "Ask Google again" for an account that is here and was not allowed everything: the browser opens at once.
+    AskGoogleAgain {
+        /// The account.
+        account: AccountId,
+        /// The window the browser is opened for.
+        window: ParentWindow,
+    },
     /// "Ask": the domain's name goes to Thunderbird's public list.
     AskThunderbird,
     /// "Enter the servers", "Change the servers".
@@ -107,6 +144,12 @@ impl fmt::Debug for AddingCommand {
             Self::ChangeServers { .. } => "ChangeServers",
             Self::ChangeAnyway => "ChangeAnyway",
             Self::UseAppPassword => "UseAppPassword",
+            Self::UseOwnClient => "UseOwnClient",
+            Self::ReadClientFile(_) => "ReadClientFile",
+            Self::PasteClient { .. } => "PasteClient",
+            Self::SignInWithGoogle { .. } => "SignInWithGoogle",
+            Self::OpenGooglePage { .. } => "OpenGooglePage",
+            Self::AskGoogleAgain { .. } => "AskGoogleAgain",
             Self::AskThunderbird => "AskThunderbird",
             Self::EnterServers => "EnterServers",
             Self::UseServers(_) => "UseServers",
@@ -209,7 +252,11 @@ pub struct ServerName {
 
 impl ServerName {
     pub(crate) fn of(server: &Server) -> Self {
-        let (before, domain) = split_host(&server.host);
+        Self::of_host(&server.host)
+    }
+
+    pub(crate) fn of_host(host: &Host) -> Self {
+        let (before, domain) = split_host(host);
         Self {
             before: before.to_owned(),
             domain: domain.to_owned(),
@@ -340,6 +387,77 @@ pub struct CheckFailure {
     pub keeps_password: bool,
 }
 
+/// Why a client cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientProblem {
+    /// "That file isn't a desktop client": it is for a web application.
+    WebApplication,
+    /// It is the key of a service account.
+    ServiceAccount,
+    /// It is no file of a client.
+    NotAClient,
+    /// The file could not be read.
+    Unreadable,
+    /// What was pasted is no client's id.
+    Id,
+    /// What was pasted is no client's secret.
+    Secret,
+}
+
+/// Why the sign-in with the user's own client did not work. The client stays, for the next try.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoogleProblem {
+    /// The user said no at Google.
+    Declined,
+    /// The box for mail was left unticked: there is no account without. [`AddingCommand::SignInWithGoogle`] shows the boxes again.
+    MailNotAllowed,
+    /// "The Gmail API is still off". The sign-in is kept: [`AddingCommand::TryAgain`] only looks again.
+    GmailOff {
+        /// The page to turn it on.
+        page: String,
+    },
+    /// Google doesn't take the client: it belongs to another account, was deleted, or its secret is wrong. "Make a client" is
+    /// [`AddingCommand::UseOwnClient`].
+    ClientRefused {
+        /// For "Details".
+        details: String,
+    },
+    /// "Your organisation needs to allow my-mail first".
+    NeedsAdmin {
+        /// The client's id, for the message to the IT team.
+        client_id: String,
+    },
+    /// Another account signed in than the one it was for. Nothing was changed.
+    WrongAccount {
+        /// The account it was for.
+        expected: AccountSummary,
+    },
+    /// Anything else.
+    Other {
+        /// For "Details".
+        details: String,
+    },
+}
+
+/// What the user left unticked at Google: "Google didn't allow everything".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The calendar stays empty.
+    pub calendar: bool,
+    /// Contacts stay empty.
+    pub contacts: bool,
+    /// The automatic reply can't be changed.
+    pub automatic_replies: bool,
+}
+
+impl LeftOut {
+    /// Whether everything was allowed.
+    #[must_use]
+    pub const fn is_nothing(self) -> bool {
+        !(self.calendar || self.contacts || self.automatic_replies)
+    }
+}
+
 /// The card that is shown. Sent as [`Event::Adding`](crate::Event::Adding) whenever it changes.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AddingState {
@@ -360,6 +478,33 @@ pub enum AddingState {
     },
     /// "How do you want to connect Gmail?".
     HowGmail,
+    /// "Make your own Google client": the five steps, and the field for the file.
+    OwnClient {
+        /// The address.
+        address: String,
+        /// The account it is for; `None` while one is added.
+        account: Option<AccountSummary>,
+        /// Why the client that was given can't be used.
+        problem: Option<ClientProblem>,
+    },
+    /// "Your Google client is ready", or "Google needs you to sign in again" for an account that is here.
+    ClientReady {
+        /// The client's id.
+        client_id: String,
+        /// The account that signs in again; `None` while one is added.
+        account: Option<AccountSummary>,
+    },
+    /// The browser card, for Google.
+    AtGoogle {
+        /// The page, to be copied.
+        url: String,
+        /// The browser did not open.
+        browser_failed: bool,
+    },
+    /// The user is signed in; Gmail is asked whether it lets the client in.
+    LookingAtGmail,
+    /// It did not work.
+    Google(GoogleProblem),
     /// A password is to be typed.
     Password(PasswordCard),
     /// "No settings found for example.org".
@@ -432,11 +577,15 @@ pub enum AddingState {
         account: AccountSummary,
         /// The server doesn't say which folder is for what, so "Which folder is which?" comes once they are here.
         asks_folders: bool,
+        /// What Google was not allowed.
+        left_out: LeftOut,
     },
-    /// The account has a new password, and goes on where it was.
+    /// The account has a new password or a new sign-in, and goes on where it was.
     Renewed {
         /// It.
         account: AccountSummary,
+        /// What Google was not allowed.
+        left_out: LeftOut,
     },
     /// The account has these servers now.
     ServersChanged {
@@ -478,6 +627,11 @@ impl AddingState {
             Self::Looking { .. } => "Looking",
             Self::Microsoft { .. } => "Microsoft",
             Self::HowGmail => "HowGmail",
+            Self::OwnClient { .. } => "OwnClient",
+            Self::ClientReady { .. } => "ClientReady",
+            Self::AtGoogle { .. } => "AtGoogle",
+            Self::LookingAtGmail => "LookingAtGmail",
+            Self::Google(_) => "Google",
             Self::Password(_) => "Password",
             Self::NotFound { .. } => "NotFound",
             Self::InsideNetwork { .. } => "InsideNetwork",

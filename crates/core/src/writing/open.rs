@@ -19,10 +19,11 @@ use my_mail_store::{
     Store, StoreError,
 };
 
-use super::courier::{Now, Trouble, compare, is_in_bin, new_key};
+use super::courier::Way;
 use super::record::{
     Answered, Fields, Revived, graph_id, importance_number, revive, revive_text, seen, written,
 };
+use super::server_draft::{Now, Trouble, compare, is_in_bin, new_key};
 use crate::mail::Mailbox;
 
 /// A file of a draft that is not in the store yet.
@@ -494,10 +495,8 @@ pub(super) async fn message<M: Mailbox>(
     let is_ahead = row.saved_revision < row.revision
         || row.dropped
         || row.outbox.is_some()
-        || row
-            .files
-            .iter()
-            .any(|file| file.dropped || file.server_id.is_none());
+        // Only a draft that the server keeps is opened from there.
+        || !Way::ServerDraft.has_all(&row.files);
     let mut is_deleted = false;
     if !is_ahead {
         match compare(&store, &client, &row, true).await {
@@ -788,7 +787,7 @@ pub(super) fn picture_of(row: &DraftRow, file: &DraftFile) -> Option<PictureAt> 
 /// Reads a picture, if it is one and can be had.
 pub(super) async fn picture<M: Mailbox>(
     store: Store,
-    client: Option<GraphClient<M>>,
+    client: Option<Client<M>>,
     at: PictureAt,
 ) -> Option<my_mail_pictures::Picture> {
     let limit = my_mail_pictures::MAX_PICTURE_BYTES as u64;
@@ -804,11 +803,15 @@ pub(super) async fn picture<M: Mailbox>(
         .await
         .ok()??,
         PictureAt::Server(origin) => {
-            let message = graph_id(&origin.message)?;
-            let attachment = my_mail_graph::AttachmentId::from_stored(origin.attachment.as_str())?;
             let mut bytes = Vec::new();
             client?
-                .download_attachment(&message, &attachment, &mut bytes, limit, |_| {})
+                .download(
+                    &origin.message,
+                    Some(&origin.attachment),
+                    &mut bytes,
+                    limit,
+                    |_| {},
+                )
                 .await
                 .inspect_err(|error| tracing::debug!(%error, "a picture of a draft is missing"))
                 .ok()?;

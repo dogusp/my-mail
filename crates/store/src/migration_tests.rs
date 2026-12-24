@@ -278,10 +278,11 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 11] = [
+const CHANGED_SINCE: [&str; 12] = [
     "action_steps",
     "categories",
     "folder_changes",
+    "folder_numberings",
     "folders",
     "message_arrivals",
     "message_deletions",
@@ -565,7 +566,9 @@ fn cut_off_after_every_statement(before: usize) {
             statements += 1;
         }
         // Every statement of it was looked at.
-        assert!(statements > 2, "{before}: {statements}");
+        assert!(statements > 2 || before == 23, "{before}: {statements}");
+        // Its table and its number.
+        assert!(before != 23 || statements == 2, "{statements}");
         assert!(before != BEFORE || statements == 9, "{statements}");
     }
 }
@@ -694,4 +697,19 @@ fn a_death_or_a_full_disk_at_any_write_loses_nothing() {
         assert!(old > 0 && whole > 0, "{old} {new} {whole}");
         assert!(new > 0 || !dies, "{old} {new} {whole}");
     }
+}
+
+#[test]
+fn migration_24_only_adds_an_empty_table() {
+    let mut connection = filled(23);
+    let columns = columns(&connection);
+    let (before, objects_before) = (rows(&connection, &columns), objects(&connection));
+    schema::migrate(&mut connection, path(), &MIGRATIONS[..24]).unwrap();
+    assert_same(&rows(&connection, &columns), &before, "to 24");
+    assert_sound(&connection, "to 24");
+    let mut now = objects(&connection);
+    assert!(now.remove("entries_to_remove").is_some());
+    assert_eq!(now, objects_before);
+    let noted = texts(&connection, "SELECT count(*) || '' FROM entries_to_remove");
+    assert_eq!(noted, ["0"]);
 }

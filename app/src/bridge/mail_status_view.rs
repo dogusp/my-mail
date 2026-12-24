@@ -200,10 +200,7 @@ impl StatusView {
                 "offline",
                 "Offline · changes are kept and sync when you're back".to_owned(),
             ),
-            Standing::NeedsSignIn => (
-                "needs-sign-in",
-                format!("{name} needs you to sign in again"),
-            ),
+            Standing::NeedsSignIn => ("needs-sign-in", self.data.needs_words(account)),
             Standing::Problem => {
                 let Some(Activity::Problem { kind, retry_at, .. }) = activity else {
                     return ("problem", String::new());

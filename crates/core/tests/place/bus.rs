@@ -12,6 +12,9 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    /// Whether the running one hears of an activation token.
+    pub(crate) const HEARS_ACTIVATION: bool = true;
+
     pub(crate) fn new() -> Self {
         // `--session` listens on an address of its own, and activates nothing that is asked here.
         let mut daemon = Process::new("dbus-daemon")

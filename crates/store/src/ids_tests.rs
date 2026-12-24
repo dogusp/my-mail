@@ -134,7 +134,9 @@ const RENAMED: [(&str, &str); 9] = [
 ];
 
 /// Those that hold the id of something else.
-const OTHERS: [(&str, &str); 13] = [
+const OTHERS: [(&str, &str); 14] = [
+    // An adapter's note of where a message was when its move began: it is about that place, so it stays as it was written.
+    ("message_shadows", "begun"),
     ("agenda_events", "series_id"),
     // Of a folder.
     ("folder_changes", "server_parent"),
@@ -157,7 +159,7 @@ const OTHERS: [(&str, &str); 13] = [
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 124] = [
+const NO_IDS: [&str; 126] = [
     "account_addresses.address_key",
     "account_capabilities.sending",
     "account_capabilities.sent_copy",
@@ -225,6 +227,9 @@ const NO_IDS: [&str; 124] = [
     "folder_changes.server_name",
     "folder_list_sync.cursor",
     "folder_list_sync.cursor_kind",
+    // Names of entries in the keyring.
+    "entries_to_remove.key",
+    "entries_to_remove.provider",
     // With what the ids of a folder begin, not one of them.
     "folder_numberings.every",
     "folder_numberings.numbering",
@@ -1286,6 +1291,26 @@ fn an_older_numbering_is_one_of_this_account_and_not_the_last() {
         assert_eq!(is_older(&mut bench, &account, "work.1.1"), first);
         assert_eq!(is_older(&mut bench, &account, "work.2.1"), second);
         assert!(!is_older(&mut bench, "another", "work.1.1"));
+    }
+}
+
+/// The folder was numbered anew again since it was looked through, and a page brought a mail under that number already: the next look finds it.
+/// A server that counts downwards has no such order, and there nothing may wait for ever.
+#[test]
+fn a_later_numbering_is_not_an_older_one() {
+    let mut bench = Bench::new();
+    let (account, work) = (bench.account.to_string(), bench.work);
+    for (numbering, ids) in [
+        ("work.9.", [("work.8.1", true), ("work.10.1", false)]),
+        ("work.10.", [("work.9.1", true), ("work.11.1", false)]),
+        ("work.4.", [("work.10.1", true), ("work.3.1", true)]),
+        ("work.5.", [("work.4.1", true), ("work.6.1", true)]),
+    ] {
+        bench.db(|db| numbered_anew(db, work, "work.", numbering, &mut Touched::default()));
+        for (id, is_older) in ids {
+            let found = bench.db(|db| is_of_an_older_numbering(db, &account, id));
+            assert_eq!(found, is_older, "{id} after {numbering}");
+        }
     }
 }
 

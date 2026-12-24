@@ -12,8 +12,8 @@ use my_mail_gmail::fake::{FakeGmail, Fault};
 use my_mail_gmail::{
     ErrorKind, GmailClient, GmailConfig, GmailEndpoint, GmailError, MessageId, QuotaBudget,
 };
-use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::test]
 async fn a_refused_token_is_replaced_once() {
@@ -120,6 +120,15 @@ async fn no_answer_and_no_server_are_told_apart() {
     assert_eq!(error.kind(), ErrorKind::Offline);
 }
 
+/// Reads the whole first record of a TLS connection. With a part of it unread, Windows ends the connection by a reset, and the
+/// client may never see the answer.
+async fn read_hello(stream: &mut TcpStream) {
+    let mut head = [0_u8; 5];
+    stream.read_exact(&mut head).await.unwrap();
+    let mut hello = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+    stream.read_exact(&mut hello).await.unwrap();
+}
+
 /// A server that speaks no TLS where TLS is asked for.
 #[tokio::test]
 async fn a_connection_that_cannot_be_secured_is_not_called_offline() {
@@ -127,6 +136,7 @@ async fn a_connection_that_cannot_be_secured_is_not_called_offline() {
     let address = format!("https://{}/", listener.local_addr().unwrap());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            read_hello(&mut stream).await;
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         }
     });

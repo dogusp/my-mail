@@ -492,10 +492,14 @@ impl MessagesView {
         .groups_conversations()
             && open.order != Order::Back;
         if let Some(account) = of.filter(|account| self.data.needs_sign_in(*account)) {
-            face.sign_in_text = format!(
-                "Sign in again to keep {} up to date.",
-                self.data.name(account)
-            );
+            face.sign_in_text = if self.data.has_password(account) {
+                format!("{} to keep up to date.", self.data.needs_words(account))
+            } else {
+                format!(
+                    "Sign in again to keep {} up to date.",
+                    self.data.name(account)
+                )
+            };
             face.sign_in_account = account.to_string();
         }
         let state = open.state.unwrap_or_default();

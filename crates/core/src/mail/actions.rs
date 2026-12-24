@@ -4,7 +4,7 @@
 
 use my_mail_model::{
     AccountId, ActionKind, CategoryColour, CategoryName, FailureReason, FolderId, FolderName,
-    MailAction, MessageId, StepId, Subject,
+    FolderRole, MailAction, MessageId, StepId, Subject,
 };
 use my_mail_store::{ChosenFacts, Deletion, HistoryStep, StepDone, StepFailure, StoreError};
 
@@ -112,6 +112,17 @@ pub enum ActionCommand {
         /// Moved into it in the same step.
         then_move: Option<Selection>,
     },
+    /// Say which folder of an account is which ("Which folder is which?", `docs/DESIGN.md` §3.33), in place of what was said
+    /// before; a role that is not named is the server's to say. The guesses are the roles in
+    /// [`MailEvent::Folders`](crate::MailEvent::Folders). Answered with [`ActionEvent::FoldersNamed`].
+    NameFolders {
+        /// The interface's number for the request, repeated in the answer.
+        request: u64,
+        /// The account.
+        account: AccountId,
+        /// Sent mail, drafts, deleted mail, junk and the archive, each with its folder.
+        folders: Vec<(FolderRole, NamedFolder)>,
+    },
     /// Mark everything in every folder of an account as read.
     MarkAccountRead {
         /// The account.
@@ -202,6 +213,13 @@ pub enum ActionEvent {
         /// The folder, or why not.
         result: Result<FolderId, FolderProblem>,
     },
+    /// What came of saying which folder is which.
+    FoldersNamed {
+        /// The request's number.
+        request: u64,
+        /// Why not. Nothing was said about any folder then; folders made for it stay.
+        result: Result<(), FolderProblem>,
+    },
     /// What came of creating a category.
     CategoryAnswer {
         /// The request's number.
@@ -229,6 +247,7 @@ impl ActionEvent {
             Self::NotDone { .. } => "Mail::NotDone",
             Self::Ask(_) => "Mail::Ask",
             Self::FolderAnswer { .. } => "Mail::FolderAnswer",
+            Self::FoldersNamed { .. } => "Mail::FoldersNamed",
             Self::CategoryAnswer { .. } => "Mail::CategoryAnswer",
             Self::Categories(_) => "Mail::Categories",
             Self::Waiting(_) => "Mail::Waiting",
@@ -365,7 +384,16 @@ impl Question {
     }
 }
 
-/// Why a folder could not be created, renamed or moved.
+/// The folder for a role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NamedFolder {
+    /// This one.
+    This(FolderId),
+    /// "Make a new one: Archive": at the top, with this name.
+    New(String),
+}
+
+/// Why a folder could not be created, renamed or moved, or have a role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FolderProblem {
@@ -375,8 +403,10 @@ pub enum FolderProblem {
     NoName,
     /// The name is too long.
     NameTooLong,
-    /// Every mailbox has it: it keeps its name and its place.
+    /// Every mailbox has it: it keeps its name and its place. The inbox can't be named for another role either.
     Standard,
+    /// One folder was named for two roles, or a role twice.
+    NamedTwice,
     /// A folder cannot be inside itself.
     InsideItself,
     /// The folder, or the one it was to be in, is gone.
@@ -406,6 +436,7 @@ impl From<&StoreError> for FolderProblem {
     fn from(error: &StoreError) -> Self {
         match error {
             StoreError::FolderNotFound { .. } | StoreError::NotFound { .. } => Self::Gone,
+            StoreError::InboxStaysInbox { .. } => Self::Standard,
             error => Self::Storage {
                 details: error_details(error),
             },

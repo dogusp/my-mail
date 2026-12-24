@@ -15,7 +15,9 @@ use common::{
     Account, MINE, THEIRS, calendars, elsewhere, event, master, name, saved, summary, text, with,
 };
 use my_mail_dav::fake::{Fault, Manner};
-use my_mail_dav::{DavError, Deleted, Item, Kind, Outcome, Split, Telling, Told, name_for};
+use my_mail_dav::{
+    BadAnswer, DavError, Deleted, Item, Kind, Outcome, Split, Telling, Told, name_for,
+};
 use my_mail_ical::{Address, Answer, Calendar, CardVersion, Contact};
 
 const NOW: &str = "2026-12-10T08:00:00Z";
@@ -1080,4 +1082,66 @@ async fn another_event_under_the_chosen_name_is_never_taken_for_it() {
     assert!(matches!(split().await.unwrap(), Split::ChangedElsewhere(_)));
     assert_eq!(account.fake.text("work", "b.ics"), Some(other));
     assert_eq!(account.fake.told(), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_is_found_by_the_name_everybody_has_for_it() {
+    let account = calendars(Manner::default()).await;
+    // The server gives every one whose name has the letters in it.
+    for (file, uid) in [("a.ics", "one-more"), ("b.ics", "one"), ("c.ics", "a<b")] {
+        let lines = format!("SUMMARY:{file}\r\n");
+        account.fake.put("work", file, text(uid, &lines));
+    }
+    let find = async |uid: &str| account.dav.event_with_uid(&account.at, uid).await;
+    for (uid, file) in [("one", "b.ics"), ("one-more", "a.ics"), ("a<b", "c.ics")] {
+        let found = find(uid).await.unwrap().unwrap();
+        assert!(found.href.as_str().ends_with(file), "{uid}");
+    }
+    assert!(find("on").await.unwrap().is_none());
+    // Of many with the letters only some are looked at: then it is not known whether there is one, and never "none".
+    for number in 0..6 {
+        let uid = format!("many-{number}");
+        let file = format!("{uid}.ics");
+        account.fake.put("work", &file, text(&uid, ""));
+        let found = find("many").await;
+        if number < 5 {
+            assert!(found.unwrap().is_none(), "{number}");
+        } else {
+            assert_eq!(found.unwrap_err(), BadAnswer::Incomplete.into());
+        }
+    }
+    // Neither does a list that was cut short say it, nor one that names what my-mail may not go to.
+    let list = |href: &str, status: &str| {
+        let reply = format!(
+            "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{href}</D:href>{status}</D:response></D:multistatus>"
+        );
+        account.fake.fail("REPORT", "", Fault::body(reply), 1);
+    };
+    list(
+        "/calendars/ann@example.org/work/",
+        "<D:status>HTTP/1.1 507 Insufficient Storage</D:status>",
+    );
+    assert_eq!(find("on").await.unwrap_err(), BadAnswer::Incomplete.into());
+    list(
+        "https://elsewhere.example.net/a.ics",
+        "<D:propstat><D:prop><D:getetag>\"1\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>",
+    );
+    assert_eq!(find("on").await.unwrap_err(), BadAnswer::Incomplete.into());
+    // One that matches and cannot be read could be it.
+    account.fake.fail("GET", "b.ics", Fault::status(500), 1);
+    assert!(find("one").await.is_err());
+    // A server that knows no such question has not said that there is none.
+    for status in [400, 403, 501] {
+        account.fake.fail("REPORT", "", Fault::status(status), 1);
+        assert_eq!(
+            find("one").await.unwrap_err(),
+            DavError::Unsupported,
+            "{status}"
+        );
+    }
+    account.fake.fail("REPORT", "", Fault::LostRequest, 100);
+    assert!(!matches!(
+        find("one").await,
+        Err(DavError::Unsupported) | Ok(_)
+    ));
 }

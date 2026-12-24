@@ -109,7 +109,9 @@ impl SettingsFile {
         let new = target.with_extension("json.new");
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
-        let mut file = private::open(&new, &mut options, Readers::User)?;
+        // One of an earlier time may still be there, and held by a virus scanner.
+        let mut file =
+            replace::while_held(&new, || private::open(&new, &mut options, Readers::User))?;
         file.write_all(&text)?;
         file.sync_all()?;
         replace::rename(&new, &target)
@@ -209,6 +211,17 @@ mod tests {
 
     fn compact() -> Settings {
         Settings::default().after(SettingChange::Density(Density::Compact))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_left_over_that_a_scanner_holds_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join(FILE).with_extension("json.new");
+        let held = crate::test_files::held_for_a_moment(&new);
+        SettingsFile::open(dir.path()).save(&compact()).unwrap();
+        held.join().unwrap();
+        assert_eq!(SettingsFile::open(dir.path()).settings(), compact());
     }
 
     #[test]

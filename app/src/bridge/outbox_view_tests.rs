@@ -224,3 +224,64 @@ fn a_message_sent_from_another_device_is_never_sent_again() {
     let again = WritingCommand::SendAgain { draft: draft(2) };
     assert_eq!(bench.view.take_effects(), [Effect::Send(again)]);
 }
+
+#[test]
+fn a_mail_server_proves_less_and_the_words_say_so() {
+    let mut bench = Bench::new();
+    bench.work = AccountSummary {
+        server: Some("imap.mail.me.com".to_owned()),
+        ..account(AccountKind::MailServer, "sam@icloud.com")
+    };
+    let club = AccountSummary {
+        server: Some("mail.example.org".to_owned()),
+        ..account(AccountKind::MailServer, "club@example.org")
+    };
+    let accounts = vec![bench.work.clone(), club.clone()];
+    bench.view.apply(&Event::Accounts(accounts));
+    let mut other = bench.message(4, unsure());
+    other.account = club.id;
+    bench.show(vec![
+        bench.message(1, unsure()),
+        bench.message(2, OutboxState::Checking),
+        bench.message(3, OutboxState::SignIn),
+        other,
+    ]);
+    let words: Vec<_> = bench
+        .view
+        .rows(&calendar(NOW))
+        .into_iter()
+        .map(|row| (row.kind, row.state_text))
+        .collect();
+    let needs = "iCloud needs a new password";
+    let expected = [
+        ("unsure", "We don't know if this was sent"),
+        ("waiting", "Finding out if this was sent…"),
+        ("sign-in", needs),
+        ("unsure", "We don't know if this was sent"),
+    ];
+    assert_eq!(words, expected.map(|(kind, text)| (kind, text.to_owned())));
+    let card = |state: &OutboxState, id| {
+        let server = bench.view.data.at_server(id);
+        words::explained_at(server.as_ref(), state, "Work", &calendar(NOW))
+    };
+    let card_unsure = card(&unsure(), bench.work.id);
+    assert_eq!(
+        card_unsure.text,
+        "The connection to iCloud broke at the last moment. my-mail did not find it in Sent, but this server may not keep \
+         a copy. Sending again could deliver it twice."
+    );
+    assert_eq!(card_unsure.actions[0], ("look", "Look in Sent again"));
+    let signs_in = card(&OutboxState::SignIn, bench.work.id);
+    assert_eq!(signs_in.title, needs);
+    assert_eq!(signs_in.actions, [("sign-in", "Enter password")]);
+    let later = OutboxState::Later {
+        at: Timestamp::from_unix_millis(NOW),
+    };
+    assert!(
+        card(&later, club.id)
+            .text
+            .starts_with("The mail server didn't take it yet.")
+    );
+    let checking = card(&OutboxState::Checking, club.id).text;
+    assert!(checking.starts_with("The connection to the mail server broke at the last moment."));
+}

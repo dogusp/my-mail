@@ -15,7 +15,8 @@ use my_mail_auth::{
     IdentityPlatform, KeyEntry, RefreshToken, RetryPolicy, SystemError,
 };
 use my_mail_model::{
-    Account, AccountId, Capabilities, Identity, IdentityKey, MailServers, NewAccount,
+    Account, AccountId, Capabilities, DavServers, Identity, IdentityKey, MailServers, NewAccount,
+    Permissions,
 };
 use my_mail_store::{NotOnServer, Store, StoreError};
 use secrecy::SecretString;
@@ -30,7 +31,9 @@ use crate::accounts::manager::{Input, writes_lock};
 use crate::accounts::portal::BrowserError;
 use crate::accounts::ports::{Browser, Records, Vault};
 use crate::accounts::tokens::{Shared, TokenService};
-use crate::accounts::{AccountSummary, KeyringState, ParentWindow, SignInState, assemble};
+use crate::accounts::{
+    AccountPermissions, AccountSummary, Beside, KeyringState, ParentWindow, SignInState, assemble,
+};
 use crate::event::{EventSink, Events};
 use crate::status::StatusCell;
 use crate::{Command, Event};
@@ -110,6 +113,10 @@ pub(super) struct Script {
     pub(super) refresh: Refresh,
     /// How long a refresh's answer takes.
     pub(super) refresh_delay: Duration,
+    /// What it grants beside what every account gets: what was asked for, unless it was taken back.
+    pub(super) is_further_taken_back: bool,
+    /// The same for old mail at Outlook's mail server, and with this answer.
+    pub(super) old_mail_error: Option<Value>,
     /// Every refresh token issued, with whom it belongs to.
     issued: HashMap<String, Person>,
     serial: u32,
@@ -134,6 +141,8 @@ impl Platform {
             code_error: None,
             refresh: Refresh::Rotate,
             refresh_delay: Duration::ZERO,
+            is_further_taken_back: false,
+            old_mail_error: None,
             issued: HashMap::new(),
             serial: 0,
         }));
@@ -255,6 +264,26 @@ fn answer(script: &Mutex<Script>, request: &Request) -> ResponseTemplate {
     let mut script = script.lock().unwrap();
     let client = form.get("client_id").cloned().unwrap_or_default();
     let mut delay = Duration::ZERO;
+    let asked = form.get("scope").cloned().unwrap_or_default();
+    let further: Vec<&str> = asked
+        .split(' ')
+        .filter(|scope| !my_mail_auth::SCOPES.contains(scope))
+        .collect();
+    let is_for_imap = asked.contains(my_mail_auth::IMAP_PERMISSION);
+    if is_for_imap && asked != format!("{} offline_access", my_mail_auth::IMAP_PERMISSION) {
+        // "must all be from a single resource"
+        return json_response(
+            400,
+            &error_body("invalid_scope", 28000, "One resource only."),
+        );
+    }
+    if is_for_imap && let Some(error) = &script.old_mail_error {
+        return json_response(400, error);
+    }
+    if script.is_further_taken_back && !is_for_imap && !further.is_empty() {
+        let text = "The user or administrator has not consented to use the application.";
+        return json_response(400, &error_body("invalid_grant", 65001, text));
+    }
     let person = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
             if let Some((status, body)) = script.code_error.take() {
@@ -289,12 +318,30 @@ fn answer(script: &Mutex<Script>, request: &Request) -> ResponseTemplate {
     script.serial += 1;
     let serial = script.serial;
     let refresh = format!("FAKE-REFRESH-TOKEN-{serial}");
+    let further = further.iter().fold(String::new(), |granted, scope| {
+        granted + " https://graph.microsoft.com/" + scope
+    });
     script.issued.insert(refresh.clone(), person.clone());
+    if is_for_imap {
+        // No ID token: `openid` is not asked for.
+        return json_response(
+            200,
+            &json!({
+                "token_type": "Bearer",
+                "scope": asked.trim_end_matches(" offline_access"),
+                "expires_in": 3599,
+                "ext_expires_in": 3599,
+                "access_token": format!("FAKE-IMAP-TOKEN-{serial}"),
+                "refresh_token": refresh,
+            }),
+        )
+        .set_delay(delay);
+    }
     json_response(
         200,
         &json!({
             "token_type": "Bearer",
-            "scope": "openid profile email https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/MailboxSettings.ReadWrite https://graph.microsoft.com/User.Read",
+            "scope": format!("openid profile email https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/MailboxSettings.ReadWrite https://graph.microsoft.com/User.Read{further}"),
             "expires_in": 3599,
             "ext_expires_in": 3599,
             "access_token": format!("FAKE-ACCESS-TOKEN-{serial}"),
@@ -774,6 +821,11 @@ pub(super) enum Call {
     Remove,
     MailServers,
     ChangeServers,
+    NoteEntry,
+    EntriesToRemove,
+    EntryRemoved,
+    SetDavServers,
+    SetGranted,
     NotOnServer,
 }
 
@@ -889,6 +941,44 @@ impl Records for FaultyRecords {
         Records::change_servers(&self.store, id, mail, anyway).await
     }
 
+    async fn note_entry(&self, entry: Identity) -> Result<(), StoreError> {
+        self.check(Call::NoteEntry)?;
+        self.store.note_entry_to_remove(entry).await
+    }
+
+    async fn entries_to_remove(&self) -> Result<Vec<Identity>, StoreError> {
+        self.check(Call::EntriesToRemove)?;
+        self.store.entries_to_remove().await
+    }
+
+    async fn entry_removed(&self, entry: Identity) -> Result<(), StoreError> {
+        self.check(Call::EntryRemoved)?;
+        self.store.entry_removed(entry).await
+    }
+
+    async fn dav_servers(&self, id: AccountId) -> Result<DavServers, StoreError> {
+        self.store.dav_servers(id).await
+    }
+
+    async fn set_dav_servers(&self, id: AccountId, servers: DavServers) -> Result<(), StoreError> {
+        self.check(Call::SetDavServers)?;
+        self.store.set_dav_servers(id, servers).await
+    }
+
+    async fn permissions(&self, id: AccountId) -> Result<Permissions, StoreError> {
+        Records::permissions(&self.store, id).await
+    }
+
+    async fn set_granted(
+        &self,
+        id: AccountId,
+        permissions: Permissions,
+        can: Capabilities,
+    ) -> Result<(), StoreError> {
+        self.check(Call::SetGranted)?;
+        Records::set_granted(&self.store, id, permissions, can).await
+    }
+
     async fn capabilities(&self, id: AccountId) -> Result<Capabilities, StoreError> {
         self.store.capabilities(id).await
     }
@@ -919,6 +1009,10 @@ pub(super) struct Bench {
     events: Events,
     /// What was told about the keyring and not read yet.
     keyring: VecDeque<KeyringState>,
+    /// The same about calendars and contacts beside a mail server.
+    beside: VecDeque<Beside>,
+    /// The same about what accounts allow.
+    permissions: VecDeque<AccountPermissions>,
     manager: Option<JoinHandle<()>>,
     /// The list announced at start.
     pub(super) initial: Vec<AccountSummary>,
@@ -999,6 +1093,8 @@ impl Bench {
             inputs: opened.inputs,
             events: Events::new(event_rx),
             keyring: VecDeque::new(),
+            beside: VecDeque::new(),
+            permissions: VecDeque::new(),
             manager: Some(manager),
             initial: opened.initial,
         }
@@ -1008,14 +1104,51 @@ impl Bench {
         self.inputs.send(Input::Command(command)).unwrap();
     }
 
-    /// The next event that is not about the keyring; those are for [`Bench::keyring`].
+    /// The next event that is not about the keyring or what is beside a mail server; those are for [`Bench::keyring`] and
+    /// [`Bench::beside`].
     pub(super) async fn next(&mut self) -> Event {
         loop {
             match self.any().await {
                 Event::Keyring(state) => self.keyring.push_back(state),
+                Event::Beside(beside) => self.beside.push_back(beside),
+                Event::Permissions(told) => self.permissions.push_back(told),
                 other => return other,
             }
         }
+    }
+
+    /// The next thing that is told about calendars and contacts beside a mail server.
+    pub(super) async fn beside(&mut self) -> Beside {
+        loop {
+            if let Some(beside) = self.beside.pop_front() {
+                return beside;
+            }
+            match self.any().await {
+                Event::Keyring(state) => self.keyring.push_back(state),
+                Event::Beside(beside) => self.beside.push_back(beside),
+                Event::Permissions(told) => self.permissions.push_back(told),
+                other => panic!("expected calendars and contacts, got {other:?}"),
+            }
+        }
+    }
+
+    /// What an account allows, as it was told last; everything told up to now is taken.
+    pub(super) fn permissions(&mut self) -> Vec<AccountPermissions> {
+        self.permissions.drain(..).collect()
+    }
+
+    /// The next thing that is told about what an account allows, and the only one so far.
+    pub(super) async fn permission_told(&mut self) -> AccountPermissions {
+        while self.permissions.is_empty() {
+            match self.any().await {
+                Event::Keyring(state) => self.keyring.push_back(state),
+                Event::Beside(beside) => self.beside.push_back(beside),
+                Event::Permissions(told) => self.permissions.push_back(told),
+                other => panic!("expected what is allowed, got {other:?}"),
+            }
+        }
+        assert_eq!(self.permissions.len(), 1);
+        self.permissions.pop_front().unwrap()
     }
 
     async fn any(&mut self) -> Event {
@@ -1030,9 +1163,13 @@ impl Bench {
         if let Some(state) = self.keyring.pop_front() {
             return state;
         }
-        match self.any().await {
-            Event::Keyring(state) => state,
-            other => panic!("expected the keyring, got {other:?}"),
+        loop {
+            match self.any().await {
+                Event::Keyring(state) => return state,
+                Event::Beside(beside) => self.beside.push_back(beside),
+                Event::Permissions(told) => self.permissions.push_back(told),
+                other => panic!("expected the keyring, got {other:?}"),
+            }
         }
     }
 
@@ -1074,6 +1211,8 @@ impl Bench {
         while let Ok(Some(event)) = tokio::time::timeout_at(until, self.events.recv()).await {
             match event {
                 Event::Keyring(state) => self.keyring.push_back(state),
+                Event::Beside(beside) => self.beside.push_back(beside),
+                Event::Permissions(told) => self.permissions.push_back(told),
                 event => panic!("expected no event, got {event:?}"),
             }
         }

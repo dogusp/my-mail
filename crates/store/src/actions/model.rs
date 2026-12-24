@@ -973,6 +973,13 @@ impl World {
     fn work(&mut self, fate: Fate) -> bool {
         let (account, now) = (self.account, self.now);
         let key = account.to_string();
+        let is_forgotten = self.db(|db| {
+            db.exists(
+                "SELECT 1 FROM message_shadows WHERE begun IS NOT NULL AND unsure = 0",
+                [],
+            )
+        });
+        assert!(!is_forgotten, "what was begun is asked about");
         let Some(work) = self.db(|db| queue::next(db, &key, now)) else {
             return false;
         };
@@ -998,6 +1005,10 @@ impl World {
                         continue;
                     }
                     let answer = self.look(&id);
+                    let begun = self.db(|db| begun::begun(db, account, vec![id.clone()]));
+                    if let Some(text) = begun.get(&id) {
+                        assert_eq!(self.was[text], self.was[id.as_str()], "of another mail");
+                    }
                     let name = &self.was[id.as_str()];
                     if let Some(mail) = self.mails.get(name) {
                         self.last_said.insert(name.clone(), mail.clone());
@@ -1009,6 +1020,17 @@ impl World {
             }
             Work::Messages(work) => {
                 let mut report = Vec::new();
+                if self.renames {
+                    // A server that moves in several steps: what is begun is written down first.
+                    let is_move = |one: &&MessageWork| {
+                        one.sends.iter().any(|one| matches!(one, Send::Move { .. }))
+                    };
+                    let moves = work.iter().filter(is_move);
+                    let moves: Vec<_> = moves
+                        .map(|one| (one.server_id.clone(), one.server_id.to_string()))
+                        .collect();
+                    assert!(self.db(|db| begun::begin(db, account, &moves)));
+                }
                 for one in work {
                     let mut outcomes = Vec::new();
                     for send in &one.sends {
@@ -1968,6 +1990,27 @@ fn a_message_found_under_another_id_that_goes_before_a_page_named_it_is_there_on
         Event::Undo,
         Event::Work(Fate::Done),
         Event::Elsewhere(2, 2),
+    ] {
+        world.run(event);
+    }
+    world.settle();
+}
+
+/// The server says that it moved a message into the junk folder and does not, and the same when it is taken out again. It lies where another
+/// device had put it, which is where the server had it last, and the user hears of it.
+#[test]
+fn two_moves_that_were_only_claimed_are_told() {
+    let mut world = World::new(Kind::Usual);
+    for event in [
+        Event::Act(vec![2], MailAction::Delete),
+        Event::Work(Fate::Done),
+        Event::Elsewhere(2, 3),
+        Event::Act(vec![2], MailAction::Junk),
+        Event::Stubborn(2, Pretence::Ok),
+        Event::Work(Fate::AnswerLost),
+        Event::Work(Fate::Refused),
+        Event::Work(Fate::Done),
+        Event::Act(vec![2], MailAction::NotJunk),
     ] {
         world.run(event);
     }

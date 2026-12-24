@@ -60,7 +60,7 @@ impl MeetingLink {
 }
 
 /// Fields that hold the link and nothing else, best first.
-const FIELDS: [&str; 5] = [
+pub(crate) const FIELDS: [&str; 5] = [
     "X-GOOGLE-CONFERENCE",
     "X-MICROSOFT-SKYPETEAMSMEETINGURL",
     "X-MICROSOFT-ONLINEMEETINGCONFLINK",

@@ -113,7 +113,7 @@ impl Bench {
             MailConfig::default()
                 .with_graph(graph.clone())
                 .with_sync(on_demand()),
-            super::clients::Clients::new(graph),
+            super::clients::Clients::new(graph, store.clone()),
             super::News::default(),
             store.clone(),
             mailboxes.subscribe(),
@@ -861,7 +861,7 @@ async fn stopping_in_the_middle_of_a_request_is_quick_and_what_is_stored_is_show
     let network = watch::Sender::new(Connectivity::Offline);
     let opened = super::open(
         MailConfig::default().with_graph(fake.config()),
-        super::clients::Clients::new(fake.config()),
+        super::clients::Clients::new(fake.config(), store.clone()),
         super::News::default(),
         store,
         mailboxes.subscribe(),
@@ -890,7 +890,7 @@ async fn the_reading_hub_hears_that_stored_messages_changed() {
     let (reading, mut heard) = mpsc::unbounded_channel();
     let opened = super::open(
         MailConfig::default().with_graph(fake.config()),
-        super::clients::Clients::new(fake.config()),
+        super::clients::Clients::new(fake.config(), store.clone()),
         super::News {
             reading: Some(reading),
             ..super::News::default()
@@ -1324,7 +1324,7 @@ async fn new_mail_is_passed_on_and_a_first_load_is_not() {
         MailConfig::default()
             .with_graph(fake.config())
             .with_sync(on_demand()),
-        super::clients::Clients::new(fake.config()),
+        super::clients::Clients::new(fake.config(), store.clone()),
         super::News {
             reading: None,
             notify: Some(notify),

@@ -12,12 +12,17 @@
 
 pub(crate) mod about;
 mod about_view;
+pub(crate) mod account_page;
+mod account_page_view;
 pub(crate) mod accounts;
 mod accounts_view;
 mod acting;
 pub(crate) mod actions;
 mod actions_text;
 mod actions_view;
+pub(crate) mod add_account;
+mod adding_card;
+mod adding_view;
 pub(crate) mod agenda;
 pub(crate) mod agenda_details;
 mod agenda_details_view;
@@ -43,6 +48,8 @@ pub(crate) mod editor;
 pub(crate) mod engine_policy;
 pub(crate) mod folder_picker;
 mod folder_picker_view;
+pub(crate) mod folder_roles;
+mod folder_roles_view;
 pub(crate) mod folders;
 mod folders_view;
 mod hub;

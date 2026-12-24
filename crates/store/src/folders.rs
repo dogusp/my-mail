@@ -68,6 +68,9 @@ pub struct FoldersApplied {
     pub removed: Vec<FolderId>,
     /// Whether the page ended a full pass (see [`SyncState::full_pass`]).
     pub completed_full_pass: bool,
+    /// Whether a folder is said to be gone and others were in it, as far as is known here. They may have been taken out before, which only a
+    /// round that begins now is sure to say: until its end all of them stay.
+    pub again: bool,
     /// Messages that went back to where the server has them, because the folder the user moved
     /// them to is gone.
     pub touched: Touched,
@@ -290,6 +293,13 @@ pub(crate) fn apply(
     let state = sync::begin_page(&transaction, path, Scope::FolderList, &key)?;
     let mut applied = FoldersApplied::default();
     let mut removals = Vec::new();
+    if !matches!(state.state.cursor, Some(DeltaCursor::Next(_))) {
+        // This round began after they were said to be gone.
+        Db::new(&transaction, path).run(
+            "UPDATE folders SET leaving = 2 WHERE account_id = ?1 AND leaving = 1",
+            [&key],
+        )?;
+    }
     for change in page.changes {
         match change {
             change @ (FolderChange::Upsert(_) | FolderChange::UpsertAt(..)) => {
@@ -313,11 +323,8 @@ pub(crate) fn apply(
         }
     }
     let db = Db::new(&transaction, path);
-    for server_id in removals {
-        // The folder and every folder under it, by the parents stored now.
-        let gone = organise::going_with(db, &key, server_id.as_str(), now, &mut applied.touched)?;
-        remove(db, &gone, now, &mut applied)?;
-    }
+    let is_last = matches!(page.cursor, DeltaCursor::Done(_));
+    take_leave(db, &key, &removals, is_last, now, &mut applied)?;
     let (pass, was_full_pass) = (state.pass, state.state.full_pass);
     applied.completed_full_pass = sync::end_page(
         &transaction,
@@ -365,6 +372,46 @@ pub(crate) fn apply(
         "folder changes applied"
     );
     Ok(applied)
+}
+
+/// The server says that the folders `removals` of `account` are gone. One that others are in, as far as is known here, stays with them until a
+/// round has ended that began after that: another device may have taken them out before, and what is in them would be lost here.
+fn take_leave(
+    db: Db<'_>,
+    account: &str,
+    removals: &[ServerId],
+    is_last: bool,
+    now: Timestamp,
+    applied: &mut FoldersApplied,
+) -> Result<(), StoreError> {
+    for server_id in removals {
+        organise::leaves(db, account, server_id.as_str())?;
+    }
+    if is_last {
+        // What is in them still, after a round that would have said otherwise, went with them.
+        let left = db.all(
+            "SELECT server_id FROM folders WHERE account_id = ?1 AND leaving = 2",
+            [account],
+            |row| row.get::<_, String>(0),
+        )?;
+        for server_id in left {
+            let gone = organise::going_with(db, account, &server_id, now, &mut applied.touched)?;
+            remove(db, &gone, now, applied)?;
+        }
+    }
+    for server_id in removals {
+        // The folder and every folder under it, by the parents stored now.
+        let gone =
+            organise::going_with(db, account, server_id.as_str(), now, &mut applied.touched)?;
+        if organise::all_leave(db, &gone)? {
+            remove(db, &gone, now, applied)?;
+        }
+    }
+    applied.again = db.exists(
+        "SELECT 1 FROM folders WHERE account_id = ?1 AND leaving > 0",
+        [account],
+    )?;
+    Ok(())
 }
 
 /// Deletes the folders `gone`, which the server no longer has, with their messages.
@@ -449,7 +496,7 @@ fn upsert(
         connection
             .prepare_cached(
                 "UPDATE folders SET parent_server_id = ?3, name = ?4, role = ?5, \
-                 unread_count = ?6, total_count = ?7, is_hidden = ?8, sync_mark = ?9 \
+                 unread_count = ?6, total_count = ?7, is_hidden = ?8, sync_mark = ?9, leaving = 0 \
                  WHERE account_id = ?1 AND server_id = ?2",
             )
             .map_err(sqlite)?

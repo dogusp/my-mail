@@ -54,6 +54,13 @@ async fn off_the_way<T: Send + 'static>(
         .unwrap_or_else(|error| Err(CredentialStoreError::Failed(SystemError::new(error))))
 }
 
+/// Removes everything my-mail ever kept here. It blocks: whoever calls it is about to end.
+pub(in crate::keyring) fn remove_all() -> Result<(), CredentialStoreError> {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = format!("{}/", crate::keyring::APP_ID);
+    pieces::delete_all(&Manager, &start).map_err(sorted)
+}
+
 #[allow(
     clippy::unused_async_trait_impl,
     reason = "other systems have to wait where this one has the answer at once"

@@ -292,8 +292,10 @@ const RESOURCES: &[&str] = &[
 #[allow(dead_code)]
 const BRIDGE_FILES: &[&str] = &[
     "src/bridge/about.rs",
+    "src/bridge/account_page.rs",
     "src/bridge/accounts.rs",
     "src/bridge/actions.rs",
+    "src/bridge/add_account.rs",
     "src/bridge/agenda.rs",
     "src/bridge/agenda_details.rs",
     "src/bridge/body_text.rs",
@@ -309,6 +311,7 @@ const BRIDGE_FILES: &[&str] = &[
     "src/bridge/editor.rs",
     "src/bridge/engine_policy.rs",
     "src/bridge/folder_picker.rs",
+    "src/bridge/folder_roles.rs",
     "src/bridge/folders.rs",
     "src/bridge/licences.rs",
     "src/bridge/links.rs",

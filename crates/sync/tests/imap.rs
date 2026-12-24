@@ -9,7 +9,7 @@ mod server;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{PATIENCE, in_time};
+use common::{PATIENCE, Patience, in_time};
 use my_mail_model::{
     AccountId, Capabilities, FailureReason, FolderId, FolderRole, MailAction, MessageId,
     MessageSummary,
@@ -17,7 +17,7 @@ use my_mail_model::{
 use my_mail_provider::Client;
 use my_mail_provider::imap::{AnyCredentials, ImapMailbox};
 use my_mail_store::{Chosen, Store};
-use my_mail_sync::{Activity, Connectivity, Engine, Notice, Parts};
+use my_mail_sync::{Activity, BegunMoves, Connectivity, Engine, Notice, Parts};
 use server::{EVERYTHING, Fake, PASSWORD, Passwords, Trick, mail};
 use tokio::sync::{mpsc, watch};
 
@@ -56,7 +56,9 @@ impl Bench {
     async fn start(&mut self) {
         let passwords = Arc::new(Passwords::new(&[PASSWORD]));
         let client = self.fake.client_with(AnyCredentials::new(passwords)).await;
-        let mailbox: Client<Nobody> = ImapMailbox::new(client, Capabilities::IMAP).into();
+        let mailbox: Client<Nobody> = ImapMailbox::new(client, Capabilities::IMAP)
+            .with_move_log(BegunMoves::new(self.store.clone(), self.account))
+            .into();
         self.engine = Some(Engine::start(Parts {
             account: self.account,
             mailbox,
@@ -446,9 +448,12 @@ async fn a_busy_server_ends_no_change() {
         let chosen = Chosen::Messages(all);
         bench.store.act(chosen, action).await.unwrap();
         bench.engine.as_ref().unwrap().changed();
-        let began = Instant::now();
+        let mut patience = Patience::new();
         while bench.store.waiting_steps().await.unwrap() > 0 {
-            assert!(began.elapsed() < PATIENCE, "{command} {says}: it waits");
+            assert!(
+                patience.lasts(bench.fake.count(command)),
+                "{command} {says}: it waits"
+            );
             // The server answers what it is asked meanwhile, so what it doesn't do waits by itself.
             bench.time_passes();
             bench.engine.as_ref().unwrap().changed();
@@ -486,9 +491,12 @@ async fn a_long_outage_ends_no_change() {
         .await
         .unwrap();
     bench.engine.as_ref().unwrap().changed();
-    let began = Instant::now();
+    let mut patience = Patience::new();
     while bench.store.waiting_steps().await.unwrap() > 0 {
-        assert!(began.elapsed() < PATIENCE, "it still waits");
+        assert!(
+            patience.lasts(bench.fake.count("UID STORE")),
+            "it still waits"
+        );
         // The server answers what it is asked meanwhile, so what it doesn't do waits by itself.
         bench.time_passes();
         bench.engine.as_ref().unwrap().changed();
@@ -541,5 +549,115 @@ async fn a_mark_given_while_a_move_was_cut_off_goes_with_the_message() {
     assert_eq!(is_read, [true]);
     let shown = common::messages(&bench.store, archive.id).await;
     assert_eq!(shown.iter().map(|one| one.read).collect::<Vec<_>>(), [true]);
+    bench.stop().await;
+}
+
+/// At a server that moves by copying, my-mail ends in the middle of a move and hears nothing. Before it starts again the user marks the
+/// message, and leaves it, wants it back or somewhere else, and the server numbers folders anew: it is there once, where he wants it,
+/// marked, and nothing is told.
+#[tokio::test]
+async fn a_message_whose_move_was_cut_off_is_there_once() {
+    for can in ["IMAP4rev1 UIDPLUS", "IMAP4rev1"] {
+        for command in ["UID COPY", "UID STORE", "UID EXPUNGE"] {
+            if command == "UID EXPUNGE" && !can.contains("UIDPLUS") {
+                continue;
+            }
+            for (role, wanted) in [
+                (FolderRole::Archive, "Archive"),
+                (FolderRole::Inbox, "INBOX"),
+                (FolderRole::DeletedItems, "Trash"),
+            ] {
+                for anew in [&[][..], &["INBOX"], &["Archive"], &["INBOX", "Archive"]] {
+                    let context = format!("{can}, {command}, to {wanted}, anew {anew:?}");
+                    cut_off(can, command, role, wanted, anew, &context).await;
+                }
+            }
+        }
+    }
+}
+
+async fn cut_off(
+    can: &str,
+    command: &str,
+    role: FolderRole,
+    wanted: &str,
+    anew: &[&str],
+    context: &str,
+) {
+    let mut bench = Bench::new(2).await;
+    bench.fake = Fake::with_mails(can, 2);
+    bench.start().await;
+    let folders = bench.store.folders(bench.account).await.unwrap();
+    let id = |role| folders.iter().find(|one| one.role == role).unwrap().id;
+    let all = bench.messages().await;
+    let first = all.iter().find(|one| one.subject.as_str() == "Number 1");
+    let one = first.unwrap().id;
+    let act = |action| bench.store.act(Chosen::Messages(vec![one]), action);
+    bench.fake.trick(command, Trick::DoAndGo);
+    act(MailAction::MoveTo(id(FolderRole::Archive)))
+        .await
+        .unwrap();
+    bench.engine.as_ref().unwrap().changed();
+    let began = Instant::now();
+    while !bench.fake.state().is_down {
+        assert!(began.elapsed() < PATIENCE, "{context}: it is not reached");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    act(MailAction::Read(true)).await.unwrap();
+    if role != FolderRole::Archive {
+        act(MailAction::MoveTo(id(role))).await.unwrap();
+    }
+    bench.stop().await;
+
+    for name in anew {
+        bench.fake.folder(name, |folder| {
+            folder.validity += 1;
+            folder.vanished.clear();
+            for (uid, mail) in (5..).zip(&mut folder.mails) {
+                mail.uid = uid;
+            }
+            folder.next = 9;
+        });
+    }
+    bench.fake.state().is_down = false;
+    bench.start().await;
+    assert_eq!(bench.until_nothing_waits().await, 0, "{context}");
+    for name in ["INBOX", "Archive", "Trash"] {
+        let there = bench.fake.folder(name, |folder| {
+            let mails = folder.mails.iter();
+            let mails = mails.filter(|mail| !mail.flags.contains("\\Deleted"));
+            let of = mails.filter(|mail| mail.raw == server::mail(1));
+            of.map(|mail| mail.flags.contains("\\Seen"))
+                .collect::<Vec<_>>()
+        });
+        let expected: &[bool] = if name == wanted { &[true] } else { &[] };
+        assert_eq!(there, expected, "{context}: {name}");
+    }
+    // The other one stays where it was.
+    let others = bench.fake.inbox(|inbox| {
+        let mut mails = inbox.mails.iter();
+        mails.any(|mail| mail.raw == server::mail(2))
+    });
+    assert!(others, "{context}");
+    // Here it is the same.
+    bench.engine.as_ref().unwrap().refresh();
+    let began = Instant::now();
+    loop {
+        let mut shown = Vec::new();
+        for role in [
+            FolderRole::Inbox,
+            FolderRole::Archive,
+            FolderRole::DeletedItems,
+        ] {
+            let here = common::messages(&bench.store, id(role)).await;
+            let here = here.iter().filter(|one| one.subject.as_str() == "Number 1");
+            shown.extend(here.map(|one| (role, one.read)));
+        }
+        if shown == [(role, true)] {
+            break;
+        }
+        assert!(began.elapsed() < PATIENCE, "{context}: {shown:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     bench.stop().await;
 }

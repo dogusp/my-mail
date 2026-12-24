@@ -338,13 +338,28 @@ impl FakeDav {
 
     /// A client for another service or with another password. It waits for nobody longer than five seconds.
     pub async fn client_with(&self, service: Service, password: &str) -> Dav {
-        let credential = Credential::password(USER, password.into()).unwrap();
         let limits = Limits {
             silence: Duration::from_secs(2),
             request: Duration::from_secs(5),
             patience: Duration::from_secs(3),
             ..Limits::default()
         };
+        self.client_within(service, password, limits).await
+    }
+
+    /// A client that waits for an answer as long as my-mail does, for tests in which none is late: on a busy computer five
+    /// seconds can pass before an answer comes.
+    pub async fn patient_client(&self, kind: Kind) -> Dav {
+        let limits = Limits {
+            patience: Duration::from_secs(3),
+            ..Limits::default()
+        };
+        self.client_within(self.service(kind), PASSWORD, limits)
+            .await
+    }
+
+    async fn client_within(&self, service: Service, password: &str, limits: Limits) -> Dav {
+        let credential = Credential::password(USER, password.into()).unwrap();
         Dav::for_tests(self.network(), service, credential, limits)
             .await
             .unwrap()

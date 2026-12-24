@@ -209,6 +209,8 @@ pub(crate) struct Book {
     pub(crate) mails: Vec<Mail>,
     /// Colleagues who let the user into their calendar, and which it is.
     colleagues: BTreeMap<String, String>,
+    /// Calendars that can be looked at and whose events cannot.
+    pub(crate) closed: std::collections::BTreeSet<String>,
     /// Others' busy times: start and end in milliseconds, and their status.
     pub(crate) busy: BTreeMap<String, Vec<(i64, i64, String)>>,
     /// Meetings of a series come in a delta round with their times alone.
@@ -359,6 +361,7 @@ impl Book {
             created: 0,
             mails: Vec::new(),
             colleagues: BTreeMap::new(),
+            closed: std::collections::BTreeSet::new(),
             busy: BTreeMap::new(),
             bare: true,
             zone: "W. Europe Standard Time".to_owned(),
@@ -391,7 +394,11 @@ impl Book {
     /// else made: Graph's own properties. Returns its id.
     pub(crate) fn put(&mut self, calendar: &str, event: &Value) -> String {
         let mails = self.mails.len();
+        // Whoever made it may write there, whatever the user may.
+        let theirs = self.calendars.get_mut(calendar).unwrap();
+        let can_edit = std::mem::replace(&mut theirs.can_edit, true);
         let (status, answer) = self.create(calendar, event);
+        self.calendars.get_mut(calendar).unwrap().can_edit = can_edit;
         assert_eq!(status, 201, "{answer}");
         self.mails.truncate(mails);
         let id = answer["id"].as_str().unwrap().to_owned();
@@ -1414,10 +1421,30 @@ impl State {
                 moment(&query["endDateTime"]),
             )
         };
+        if !rest.is_empty() && book.closed.contains(&calendar) {
+            return json(refused(403, "ErrorAccessDenied"));
+        }
         match rest {
             [] => json((200, book.calendar_json(&calendar))),
             ["calendarView"] => {
                 let seen = book.between(span(), |_, event| event.calendar == calendar);
+                json((200, book.page(&seen, request, page, &base)))
+            }
+            ["events"] => {
+                let query: HashMap<String, String> = query.clone();
+                let filter = query["$filter"].replace("''", "\u{1}");
+                let uid = filter
+                    .strip_prefix("iCalUId eq '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                    .unwrap()
+                    .replace('\u{1}', "'");
+                let ids: Vec<&String> = book
+                    .events
+                    .iter()
+                    .filter(|(id, event)| event.calendar == calendar && format!("FAKE-{id}") == uid)
+                    .map(|(id, _)| id)
+                    .collect();
+                let seen: Vec<Seen> = ids.into_iter().filter_map(|id| book.find(id)).collect();
                 json((200, book.page(&seen, request, page, &base)))
             }
             ["calendarView", "delta"] => json(book.delta(&calendar, path, request, page, &base)),

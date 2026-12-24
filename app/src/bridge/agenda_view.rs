@@ -363,8 +363,7 @@ impl AgendaView {
             && let Some(account) = of(Trouble::SignInAgain)
         {
             // Trying again changes nothing; the bar at the bottom signs in.
-            let name = self.data.name(account.account);
-            return (format!("{name} needs you to sign in again."), "");
+            return (format!("{}.", self.data.needs_words(account.account)), "");
         }
         (
             "Microsoft didn't answer. my-mail keeps trying.".to_owned(),

@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2147c88a143a5f61900d4bf27d257fa0d4b856f9cacbde33129db000b855342e # shrinks to times = [Timed(Timestamp(1825258800000), Timestamp(1825263780000)), Timed(Timestamp(1825255020000), Timestamp(1825258860000))], zone = "Europe/Berlin", most = 2
+cc f1ff4fd7090fa684a030d43ff5b6b1c06bcbf9cbcb80c30b02cfb89a54721634 # shrinks to times = [Timed(Timestamp(1824685800000), Timestamp(1824753300000)), Timed(Timestamp(1824681600000), Timestamp(1824685860000))], zone = "Australia/Lord_Howe", most = 1
+cc 0e77364cbab892016dc7cf588f15207b88942b4e227f926dfbbf2847cd168f60 # shrinks to times = [Timed(Timestamp(1824941880000), Timestamp(1824944400000))], zone = "Europe/Berlin", most = 1

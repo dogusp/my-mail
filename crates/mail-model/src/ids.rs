@@ -174,6 +174,21 @@ local_id! {
 }
 
 local_id! {
+    /// my-mail's own id for a calendar.
+    CalendarId
+}
+
+local_id! {
+    /// my-mail's own id for something in a calendar: an event, a series, or an occurrence that differs.
+    EventId
+}
+
+local_id! {
+    /// my-mail's own id for one thing that is to be written to a calendar or an address book. A later one has a higher number.
+    ItemChangeId
+}
+
+local_id! {
     /// my-mail's own id for one step the user took: an action, or an undo.
     StepId
 }

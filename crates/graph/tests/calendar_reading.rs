@@ -1095,3 +1095,77 @@ async fn a_list_whose_pages_go_in_circles_ends() {
     assert!(matches!(error, GraphError::EndlessRound));
     assert_eq!(requests(&server).await.len(), 2);
 }
+
+#[tokio::test]
+async fn an_event_is_found_by_the_name_everybody_has_for_it() {
+    let server = MockServer::start().await;
+    let at = format!("/v1.0/me/calendars/{TEAM}/events");
+    let mut event: Value = serde_json::from_str(&fixture("calendar-event.json", &server)).unwrap();
+    event["iCalUId"] = value!("it's FAKE");
+    let page = value!({
+        "value": [event],
+        "@odata.nextLink": format!("{}{at}?$skip=2", server.uri()),
+    });
+    Mock::given(method("GET"))
+        .and(path(&at))
+        .and(query_param("$filter", "iCalUId eq 'it''s FAKE'"))
+        .respond_with(json(200, page.to_string()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(&at))
+        .and(query_param("$skip", "2"))
+        .respond_with(json(200, value!({"value": []}).to_string()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = client(&server);
+    let found = client.events_with_uid(&team(), "it's FAKE").await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].event.id.as_str(), EVENT);
+    assert!(found[0].body.is_some());
+    for request in requests(&server).await {
+        let preferences = preferences(&request);
+        assert!(preferences.iter().any(|one| one.contains("ImmutableId")));
+        assert!(preferences.iter().any(|one| one.contains("UTC")));
+    }
+    // One that nothing can be made of is not the same as none.
+    let odd = value!({"value": [{"id": "AAkALgAAFAKEodd0001AAA=", "iCalUId": "odd", "type": 7}]});
+    Mock::given(method("GET"))
+        .and(path(&at))
+        .and(query_param("$filter", "iCalUId eq 'odd'"))
+        .respond_with(json(200, odd.to_string()))
+        .mount(&server)
+        .await;
+    let error = client.events_with_uid(&team(), "odd").await.unwrap_err();
+    assert!(matches!(error, GraphError::UnexpectedResponse { .. }));
+    // Nor is an answer that is about others: the question was not understood. Beside the right one they are left out.
+    let mut other = event.clone();
+    other["iCalUId"] = value!("somebody else's");
+    for (name, all) in [
+        ("theirs", value!([other])),
+        ("it's FAKE", value!([other, event])),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(&at))
+            .respond_with(json(200, value!({"value": all}).to_string()))
+            .mount(&server)
+            .await;
+        match crate::client(&server).events_with_uid(&team(), name).await {
+            Ok(found) => {
+                assert_eq!(name, "it's FAKE");
+                assert_eq!(found.len(), 1);
+            }
+            Err(error) => {
+                assert_eq!(name, "theirs");
+                assert!(matches!(error, GraphError::UnexpectedResponse { .. }));
+            }
+        }
+    }
+    // A calendar that is gone is not one without such an event.
+    let gone = CalendarPlace::One(CalendarId::from_stored("AAMkAGFAKEgone").unwrap());
+    let error = client.events_with_uid(&gone, "x").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}

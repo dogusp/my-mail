@@ -412,7 +412,12 @@ impl FoldersView {
             }
             spoken.push(provider(account.kind).to_owned());
             if needs_sign_in {
-                spoken.push("needs you to sign in again".to_owned());
+                let words = if self.data.has_password(account.id) {
+                    "needs a new password"
+                } else {
+                    "needs you to sign in again"
+                };
+                spoken.push(words.to_owned());
             }
             spoken.extend(count.spoken.clone());
             rows.push(Row {

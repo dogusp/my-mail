@@ -20,11 +20,14 @@ pub(crate) async fn choose(bus: &Bus, choice: &FileChoice, _window: &ParentWindo
         FileChoice::Open { pictures } => {
             Choice::Files(pictures.then_some(("Pictures", &PICTURES[..])))
         }
+        FileChoice::GoogleClient => Choice::Files(Some(("Files from Google", &["json"]))),
     };
     let mut paths = ask(title(choice), asked).await;
     match choice {
         _ if paths.is_empty() => Chosen::Cancelled,
         FileChoice::Open { .. } => Chosen::Files(paths),
-        FileChoice::SaveAs(_) | FileChoice::SaveIn => Chosen::Path(paths.swap_remove(0)),
+        FileChoice::SaveAs(_) | FileChoice::SaveIn | FileChoice::GoogleClient => {
+            Chosen::Path(paths.swap_remove(0))
+        }
     }
 }

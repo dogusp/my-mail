@@ -123,6 +123,14 @@ pub(super) fn delete<E: Entries>(entries: &E, name: &str) -> Result<(), Trouble<
     Ok(())
 }
 
+/// Removes every secret whose name begins with `start`, with their pieces.
+pub(super) fn delete_all<E: Entries>(entries: &E, start: &str) -> Result<(), Trouble<E::Error>> {
+    for name in entries.starting_with(start)? {
+        entries.delete(&name)?;
+    }
+    Ok(())
+}
+
 fn hex(id: &[u8]) -> String {
     let number = id.iter().fold(0, |id, byte| id << 8 | u64::from(*byte));
     format!("{number:016x}")
@@ -247,6 +255,23 @@ mod tests {
             Err(Trouble::TooLong)
         ));
         assert_eq!(loaded(&manager).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn all_go_at_once_and_nobody_elses() {
+        let manager = Manager::default();
+        for (name, len) in [("app/a", 7), ("app/b", 6000), ("another/a", 7)] {
+            save(&manager, name, "A", &vec![b'x'; len], [1; 8]).unwrap();
+        }
+        delete_all(&manager, "app/").unwrap();
+        assert_eq!(manager.names(), ["another/a"]);
+        delete_all(&manager, "app/").unwrap();
+
+        manager.left.set(Some(0));
+        assert!(matches!(
+            delete_all(&manager, "another/"),
+            Err(Trouble::System(_))
+        ));
     }
 
     #[test]

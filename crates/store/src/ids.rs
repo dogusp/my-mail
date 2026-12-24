@@ -542,7 +542,10 @@ pub(crate) fn numbered_anew(
         .to_string();
     db.run(
         "INSERT INTO folder_numberings (folder_id, every, numbering) VALUES (?1, ?2, ?3) \
-         ON CONFLICT (folder_id) DO UPDATE SET every = excluded.every, numbering = excluded.numbering",
+         ON CONFLICT (folder_id) DO UPDATE SET every = excluded.every, numbering = excluded.numbering, \
+         counts_up = folder_numberings.counts_up = 1 \
+           AND CAST(substr(excluded.numbering, length(excluded.every) + 1) AS INTEGER) \
+           >= CAST(substr(folder_numberings.numbering, length(folder_numberings.every) + 1) AS INTEGER)",
         params![folder.raw(), every, numbering],
     )?;
     let left: Vec<String> = db.all(
@@ -559,6 +562,8 @@ pub(crate) fn numbered_anew(
 }
 
 /// Whether `server_id` is an id a folder gave before it was numbered anew, and the folder was looked through since ([`Store::numbered_anew`]).
+/// Numberings count upwards (RFC 9051, 2.3.1.1), so an id of a later one came after that look, and the next look finds it. A server that was seen
+/// to count downwards once is not believed: there every other numbering is an older one.
 pub(crate) fn is_of_an_older_numbering(
     db: Db<'_>,
     account: &str,
@@ -567,7 +572,9 @@ pub(crate) fn is_of_an_older_numbering(
     db.exists(
         "SELECT 1 FROM folder_numberings AS n JOIN folders AS f ON f.id = n.folder_id \
          WHERE f.account_id = ?1 AND substr(?2, 1, length(n.every)) = n.every \
-         AND substr(?2, 1, length(n.numbering)) <> n.numbering",
+         AND substr(?2, 1, length(n.numbering)) <> n.numbering \
+         AND (n.counts_up = 0 OR CAST(substr(?2, length(n.every) + 1) AS INTEGER) \
+              < CAST(substr(n.numbering, length(n.every) + 1) AS INTEGER))",
         [account, server_id],
     )
 }

@@ -13,6 +13,7 @@
 //!
 //! What only one of them does is in its own file and in [`CalendarHabits`].
 
+mod busy;
 mod copying;
 mod cut;
 mod dav;
@@ -22,7 +23,10 @@ mod graph;
 mod managing;
 mod moving;
 mod occurrences;
+mod reading;
+mod reminding;
 mod rules;
+mod shared;
 mod times;
 mod words;
 
@@ -38,9 +42,12 @@ use my_mail_model::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use busy::{BusyTime, PersonsTime};
 pub use error::{CalendarError, Refusal};
 pub use graph::colleague;
 pub use occurrences::Occurrences;
+pub use reminding::{DueReminder, DueReminders};
+pub use shared::Opened;
 
 /// The calendars of one account. Cheap to clone. `M` gives Microsoft's tokens and `G` Google's.
 ///

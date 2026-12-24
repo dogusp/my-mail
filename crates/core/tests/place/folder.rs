@@ -6,6 +6,9 @@ use my_mail_core::Bus;
 pub(crate) struct Place(tempfile::TempDir);
 
 impl Place {
+    /// Whether the running one hears of an activation token: only Linux has them.
+    pub(crate) const HEARS_ACTIVATION: bool = false;
+
     pub(crate) fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
     }

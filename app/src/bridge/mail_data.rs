@@ -8,6 +8,8 @@ use my_mail_core::{
     FolderRole, FolderRow, MailEvent, SyncStatus,
 };
 
+use super::writing_text::AtServer;
+
 /// The accounts, their folders and how their sync stands.
 #[derive(Debug, Default)]
 pub(crate) struct MailData {
@@ -94,6 +96,77 @@ impl MailData {
             || self
                 .sync(id)
                 .is_some_and(|sync| sync.activity == Activity::NeedsSignIn)
+    }
+
+    /// Whether the account signs in with a password that my-mail keeps: a new one has to be typed, and nothing opens in the
+    /// browser.
+    pub(crate) fn has_password(&self, id: AccountId) -> bool {
+        self.account(id)
+            .is_some_and(|account| account.server.is_some())
+    }
+
+    /// Whose password it is: "iCloud", or the account's address when more than one is there.
+    fn place(&self, id: AccountId) -> &str {
+        let Some(account) = self.account(id) else {
+            return "";
+        };
+        let provider = account.provider();
+        let there = self
+            .accounts
+            .iter()
+            .filter(|one| one.provider() == provider);
+        match provider {
+            Some(provider) if there.count() == 1 => provider.name(),
+            _ => &account.address,
+        }
+    }
+
+    /// "Work needs you to sign in again", or "iCloud needs a new password" (DESIGN §3.35).
+    pub(crate) fn needs_words(&self, id: AccountId) -> String {
+        if self.has_password(id) {
+            format!("{} needs a new password", self.place(id))
+        } else {
+            format!("{} needs you to sign in again", self.name(id))
+        }
+    }
+
+    /// For the words of mail that leaves from it: `None` for an account whose mail goes over an API.
+    pub(crate) fn at_server(&self, id: AccountId) -> Option<AtServer> {
+        let account = self
+            .account(id)
+            .filter(|account| account.server.is_some())?;
+        let place = account
+            .provider()
+            .map_or("the mail server", |one| one.name());
+        Some(AtServer {
+            place: place.to_owned(),
+            needs: self.needs_words(id),
+        })
+    }
+
+    /// The button beside it.
+    pub(crate) fn sign_in_word(&self, id: AccountId) -> &'static str {
+        if self.has_password(id) {
+            "Enter password"
+        } else {
+            "Sign in again"
+        }
+    }
+
+    /// The accounts whose password works no longer since `before`.
+    pub(crate) fn newly_refused(&self, before: &[AccountId]) -> Vec<AccountId> {
+        let refused = self.refused_passwords();
+        refused
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect()
+    }
+
+    /// The accounts whose password works no longer.
+    pub(crate) fn refused_passwords(&self) -> Vec<AccountId> {
+        let ids = self.accounts.iter().map(|account| account.id);
+        ids.filter(|id| self.has_password(*id) && self.needs_sign_in(*id))
+            .collect()
     }
 
     /// Whose servers the mail of these accounts is at, when all of it is at one company's that has a name in the interface.
@@ -245,6 +318,49 @@ pub(crate) mod tests {
         data.apply(&Event::Accounts(vec![gmail.clone(), outlook.clone()]));
         assert_eq!(data.name(gmail.id), "alex@gmail.example");
         assert_eq!(data.name(outlook.id), "alex@example.org");
+    }
+
+    #[test]
+    fn a_password_is_asked_for_by_the_name_of_its_provider() {
+        let mut data = MailData::default();
+        let at = |address: &str, server: &str| AccountSummary {
+            server: Some(server.to_owned()),
+            ..account(AccountKind::MailServer, address)
+        };
+        let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        let mut cloud = at("sam@icloud.com", "imap.mail.me.com");
+        let club = at("club@example.org", "mail.example.org");
+        data.apply(&Event::Accounts(vec![
+            work.clone(),
+            cloud.clone(),
+            club.clone(),
+        ]));
+        assert_eq!(data.needs_words(cloud.id), "iCloud needs a new password");
+        assert_eq!(
+            data.needs_words(club.id),
+            "club@example.org needs a new password"
+        );
+        assert_eq!(data.needs_words(work.id), "Work needs you to sign in again");
+        assert_eq!(data.sign_in_word(cloud.id), "Enter password");
+        assert_eq!(data.sign_in_word(work.id), "Sign in again");
+        let before = data.refused_passwords();
+        assert_eq!(before, []);
+        cloud.needs_sign_in = true;
+        let second = at("sam@me.com", "imap.mail.me.com");
+        data.apply(&Event::Accounts(vec![work.clone(), cloud.clone(), second]));
+        assert_eq!(data.newly_refused(&before), [cloud.id]);
+        assert_eq!(data.newly_refused(&data.refused_passwords()), []);
+        assert_eq!(
+            data.needs_words(cloud.id),
+            "sam@icloud.com needs a new password"
+        );
+        // The browser's sign-in has its own words, and no toast.
+        data.apply(&sync(&work, activity(Activity::NeedsSignIn)));
+        assert_eq!(data.newly_refused(&before), [cloud.id]);
+        assert_eq!(
+            data.needs_words(AccountId::random()),
+            " needs you to sign in again"
+        );
     }
 
     #[test]

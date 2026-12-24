@@ -764,6 +764,10 @@ and v1.0's `$metadata`; the live tests (`tests/live_reading.rs`) are written and
 rules are `crates/compose` (§8.1), the requests `crates/graph`; this puts them together, with two
 promises that hold whatever fails and whenever my-mail ends:
 
+The hub never asks which provider an account is at, only which **way** a mail leaves it (`courier.rs`, `Way`): the server has the
+draft and sends it (`server_draft.rs`, Microsoft), or the message is made here and handed over whole (mail servers; not built yet, so nothing
+goes out from such an account). The way says when a file is where it has to be: with the server, or on this computer. What follows is about the first.
+
 - **What was written is never lost.** The text is on this computer before anything else is done with it: a
   mail is written down 2 s after the last change, at the latest every 10 s while the user goes on
   typing, and before it is closed, sent or moved to another account. A window closes when that
@@ -788,7 +792,7 @@ promises that hold whatever fails and whenever my-mail ends:
 server did it or not.
 
 - **What goes out is what is here.** `/send` sends whatever the server has, so right before each attempt all of it is
-  read once more (`Courier::check`): text, people, files, and the folder it is in. The date is not enough to go by, it has only
+  read once more (`server_draft::Courier::check`): text, people, files, and the folder it is in. The date is not enough to go by, it has only
   seconds. Changed on another device: ours becomes a draft of its own and that one is sent; theirs stays in Drafts and a toast says so (after four times
   in a row it is given up, so that it leaves no drafts for ever). **Deleted there** (Deleted Items, a folder in it, Recoverable
   Items, or gone for 30 s): it is not sent and waits under "Needs you" until the user says that it goes all the same. **Sent there**:
@@ -977,6 +981,13 @@ server did it or not.
   later (`ids.rs`).
   Migration 12 added what a deletion for good rests on (`bin`, `was_bin`, `seen_in`, `seen_bin`) and
   `folders.made_here`; deletions waiting from before it are called off, because nobody had noted it.
+- **A folder that is gone while others are in it** (`folders.leaving`). The server says that a folder is gone, in the list or as the answer to a change. Another device may have taken
+  folders out of it before, which only a round of the list that begins afterwards is sure to say. So it stays with what is in it until that round has ended, which the engine
+  asks for at once; what is still in it then goes with it. A folder with none in it goes at once.
+- **A move that takes several steps** (migration 25, `actions/begun.rs`; IMAP without `MOVE`: a copy, a mark, a removal). What the adapter notes before it begins one is
+  kept with the message (`message_shadows.begun`, `Store::begin_moves` and `begun_moves`), on the disk before the first step, and goes with the first certain word on that
+  move. While it is there the message is asked about, also when the user has taken the move back. A message that was sent on from a folder where it
+  was awaited (`message_arrivals.overtaken`) is no failure of the move that brought it there.
 - **Counts.** A folder's counts are counted here (from `messages`) once its messages are synced
   (a round has ended and no full pass is open); before, the server's counts from the folder list
   are shown (`FolderCounts::from_server`), but never less than what is kept here, so that the header
@@ -1860,6 +1871,7 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `picture_senders` | no | Whose pictures are always shown. Without it they are blocked again, which is the safe side, and one click allows them. |
 | `signature_choices` | no | Which signature an account starts with. The signatures stay. |
 | `signatures`, `recent_searches` | no | They belong to no account and stay. |
+| `entries_to_remove` | no | Which entries of the keyring no account uses any more. What hangs on an account goes with it unless somebody still needs it, and this is still needed: the keyring deletes by it, also after the account is gone, and without it a password nobody uses would stay there for ever. A row goes when the keyring has deleted its entry. |
 
 `settings.json`, `state.json` and the personal dictionary belong to no account and stay too.
 
@@ -3289,7 +3301,7 @@ says `AlreadySent` as long as it still waits, and it waits until that is known; 
 The core reads only such names back; any other picture in the editor's HTML is left out.
 
 **Which answer proves what.** A request says what we wanted; only an answer, or a look, says what the server holds. Every step of
-the way out goes by this table, and `courier.rs` and `parcels.rs` do nothing that is not in it. *Words* are the subject, the people and the
+the way out goes by this table, and `server_draft.rs` and `parcels.rs` do nothing that is not in it. *Words* are the subject, the people and the
 text with its links and pictures, whatever the markup around them (`record::words`); *form* is the exact answer (`record::seen`).
 
 | Request | Success proves | A refusal proves | No answer (lost, `408`, `5xx`, killed) proves |
@@ -3326,7 +3338,10 @@ away or without an answer, the draft is compared again first. What the client do
 are all the places in the writing core that wait, and what holds in each. `tests/interleavings.rs` does these things in any order and at any moment, and
 checks after each run that no word is lost, nothing goes twice, nothing of another device goes unseen, Sent Items says what was sent, and what goes out is exactly what the
 user last saw and agreed to: recipients, text, files and account. Among the things it does are a disk that refuses what "Send without the files" changes, an old copy whose look-up takes
-longer than the sending, and another device's change to a copy that only Microsoft has. `tests/reviewed.rs` has what the review of 2026-12-23 found, each as a test of its own.
+longer than the sending, and another device's change to a copy that only Microsoft has. The stories (`tests/stories.rs`) and the promises (`tests/desk.rs`) name no provider; what they need of one is the trait `World`. Microsoft's
+is `tests/graph.rs`. `tests/office.rs` is an outgoing server with the mailbox behind it (`crates/provider/tests/post_office`), or one of those beside an account at
+Microsoft; every connection to it goes through `tests/wire.rs`, where a command can be lost, late, refused or held, and another device can act right before or after
+it. `tests/office_proof.rs` proves that it does what it is asked for. The stories run there too, and are left out by name until the hub can send that way. `tests/reviewed.rs` has what the review of 2026-12-23 found, each as a test of its own.
 
 How much that test sees was measured on 2026-12-23 by putting back 22 defects that reviews had found: it caught 16. Six it cannot express. Five have tests
 of their own: a kept body that says "no files", files that change while a draft is being opened, the other version opened in two ways at once, a half-typed address when the disk is
@@ -3336,7 +3351,7 @@ full, and an account removed for good with a mail open. Nothing we write leads t
 | --- | --- | --- | --- | --- | --- |
 | The editor's text (`ContentWanted`) | Heard; asked again before the window goes. | - | `Raise` | The interface gives it before it quits. After a crash: what was written down last. | The window goes on with another account. |
 | Writing down (the store) | Heard after it, before the window goes. The writing that closes the window is the last: the window takes no keys during it. | - | `Raise` | Done or not done, never half. | As above. |
-| Keeping it on the server because the store refuses | Stays unsaved here; written again, by the store too when it can. Send and Discard count when that is done. | Compared before it is written over or thrown away; what was made of it, a file added to it too, stays and is said (`CopyKept`). | `Raise` | What the server took is there. | It is said that it is kept nowhere. |
+| Keeping it on the server because the store refuses | Stays unsaved here; written again, by the store too when it can. Send and Discard count when that is done. | Compared before it is written over or thrown away; what was made of it, a file added to it too, stays and is said (`CopyKept`). Once the store takes the mail, a copy that is one too many is written down as a draft that was thrown away, so it goes after a restart too; while the disk takes nothing only memory knows of it. | `Raise` | What the server took is there. | It is said that it is kept nowhere. |
 | Copying a file | Send waits, and takes along what is typed. | - | `Raise` | "Attach it again"; with Send it is under "Needs you". | Goes on. |
 | Downloading a file to compare it | - (the text is stored) | Compared again after it. | Opening takes it out of the outbox. | Compared anew at the next start. | Stops; the draft stays. |
 | An upload | A file taken out is deleted after it. | "Still a draft?" before each request that attaches. | Shows the progress. | Looked for in the list, then sent again. | Stops; begins anew elsewhere. |
@@ -3363,7 +3378,7 @@ are asked for again when their dates differ (`whole_message`). After a message w
 a change of another device.
 
 Three gaps are left, and none can be closed from here: what another device does between the last look and the request right after it (Graph has no "only if
-unchanged"), a file it adds to an answer in the moment in which the server makes it (it looks like one of the original's that do not go along), and the key pressed between the end of a copy and the moment the window hears of it.
+unchanged"), a file it adds to an answer in the moment in which the server makes it when it is the very file of the original that does not go along (told by its content), and the key pressed between the end of a copy and the moment the window hears of it.
 
 **How long a text may be.** To be sent, 8 MiB of the editor's HTML; to be kept, 24 MiB; and never more than 650 000 tags
 (`MAX_EDITOR_TAGS`). The tags are what costs: 24 MiB of nothing but short paragraphs or line breaks took up to 4.5 GB and 50 s to read back, too

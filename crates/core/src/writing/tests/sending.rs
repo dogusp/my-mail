@@ -570,6 +570,31 @@ async fn stopped_after_the_attempt_was_stored_it_is_looked_for_and_not_sent() {
     bench.stop().await;
 }
 
+/// Its draft was never known here to be with the server, so there is nothing to look at: the user is asked, and not after a wait.
+#[tokio::test]
+async fn cut_off_without_a_draft_on_the_server_it_is_asked_about() {
+    let mut bench = Bench::new().await;
+    let draft = queued_and_stopped(&mut bench).await;
+    assert!(
+        bench
+            .store
+            .draft(draft)
+            .await
+            .unwrap()
+            .unwrap()
+            .server
+            .is_none()
+    );
+    attempt_was_stored(&bench, draft).await;
+    bench.start();
+    // What is put off is tried again for ever, and says something each time.
+    let told = bench.notice(|notice| matches!(notice, Notice::Unsure { .. }));
+    let told = tokio::time::timeout(Duration::from_secs(30), told);
+    assert!(told.await.is_ok(), "the user is never asked");
+    assert_eq!(bench.graph.count("/send"), 0);
+    bench.stop().await;
+}
+
 #[tokio::test]
 async fn a_store_that_cannot_be_read_at_the_start_is_read_again() {
     for (table, column) in [("accounts", "position"), ("drafts", "changed_at")] {

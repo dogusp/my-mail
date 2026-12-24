@@ -53,7 +53,7 @@ impl Bench {
         let (tx, rx) = mpsc::unbounded_channel();
         let opened = open(Parts {
             store: store.clone(),
-            clients: Clients::new(graph(&server)),
+            clients: Clients::new(graph(&server), store.clone()),
             mailboxes: mailboxes.subscribe(),
             network: network.subscribe(),
             metered: metered.subscribe(),

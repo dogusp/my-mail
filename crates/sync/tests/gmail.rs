@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{ALL_PATIENCE, PATIENCE, in_time};
+use common::{ALL_PATIENCE, PATIENCE, Patience, in_time};
 use my_mail_gmail::fake::{FakeGmail, Fault};
 use my_mail_gmail::{GmailClient, GmailConfig, LabelId, MessageId, QuotaBudget, RetryPolicy};
 use my_mail_model::{
@@ -157,9 +157,10 @@ impl Bench {
 
     /// The same, while time passes quickly.
     async fn sent_in_the_end(&self) {
-        let began = Instant::now();
+        let mut patience = Patience::new();
         while self.store.waiting_steps().await.unwrap() > 0 {
-            assert!(began.elapsed() < PATIENCE, "changes are still waiting");
+            let tries = self.gmail.asked().len();
+            assert!(patience.lasts(tries), "changes are still waiting");
             self.time_passes();
             self.engine.as_ref().unwrap().changed();
             tokio::time::sleep(Duration::from_millis(20)).await;

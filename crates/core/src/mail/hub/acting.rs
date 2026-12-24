@@ -5,16 +5,20 @@
 //! only passes on: it names the lists, keeps the one open question, and tells what changed right
 //! away, without the pause that gathers what the sync finds.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use my_mail_model::{AccountId, MailAction, StepId, Timestamp};
+use my_mail_model::{
+    AccountId, ConfirmFolderError, ConfirmedFolders, FolderId, FolderRole, MailAction, ServerId,
+    StepId, Timestamp,
+};
 use my_mail_store::{Acted, Chosen, Deletion, StoreError, Touched};
 use tokio::time::Instant;
 
 use super::super::Mailbox;
 use super::super::actions::{
     AccountCategories, ActionCommand, ActionEvent, ActionUndone, CategoryProblem, FolderProblem,
-    Question, QuestionId, Selection, SelectionFacts, UndoHistory, WaitingChanges,
+    NamedFolder, Question, QuestionId, Selection, SelectionFacts, UndoHistory, WaitingChanges,
 };
 use super::super::view::MailEvent;
 use super::{Hub, unreadable};
@@ -105,6 +109,14 @@ impl<M: Mailbox> Hub<M> {
             ActionCommand::DescribeSelection { request, selection } => {
                 let facts = self.describe(selection).await;
                 self.did(ActionEvent::Selection { request, facts });
+            }
+            ActionCommand::NameFolders {
+                request,
+                account,
+                folders,
+            } => {
+                let result = self.name_folders(account, folders).await;
+                self.did(ActionEvent::FoldersNamed { request, result });
             }
             ActionCommand::Act { selection, action } => {
                 if let Some(chosen) = self.chosen(selection) {
@@ -231,6 +243,7 @@ impl<M: Mailbox> Hub<M> {
             }
             // `act` did these.
             ActionCommand::DescribeSelection { .. }
+            | ActionCommand::NameFolders { .. }
             | ActionCommand::Act { .. }
             | ActionCommand::Undo { .. }
             | ActionCommand::TryAgain { .. }
@@ -356,6 +369,74 @@ impl<M: Mailbox> Hub<M> {
             }
         };
         self.did(ActionEvent::FolderAnswer { request, result });
+    }
+
+    /// The new folders are made first: a role can only be given to a folder that is there.
+    async fn name_folders(
+        &mut self,
+        account: AccountId,
+        folders: Vec<(FolderRole, NamedFolder)>,
+    ) -> Result<(), FolderProblem> {
+        let mut roles = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for (role, folder) in &folders {
+            if !ConfirmedFolders::ROLES.contains(role) {
+                return Err(FolderProblem::Standard);
+            }
+            let is_new = match folder {
+                NamedFolder::This(id) => ids.insert(*id),
+                NamedFolder::New(_) => true,
+            };
+            if !roles.insert(*role) || !is_new {
+                return Err(FolderProblem::NamedTwice);
+            }
+        }
+        // Those that are there are looked up before anything is made.
+        let mut named = Vec::new();
+        for id in ids {
+            named.push((id, self.server_id(account, id).await?));
+        }
+        let mut confirmed = Vec::new();
+        for (role, folder) in folders {
+            let server_id = match folder {
+                NamedFolder::This(id) => named
+                    .iter()
+                    .find_map(|(one, server_id)| (*one == id).then(|| server_id.clone())),
+                NamedFolder::New(name) => {
+                    let made = self.store.create_folder(account, None, name, None).await;
+                    let (id, acted) = made.map_err(|error| FolderProblem::from(&error))??;
+                    self.acted(Ok(acted));
+                    Some(self.server_id(account, id).await?)
+                }
+            };
+            confirmed.push((role, server_id.ok_or(FolderProblem::Gone)?));
+        }
+        let confirmed = ConfirmedFolders::new(confirmed).map_err(|error| match error {
+            ConfirmFolderError::Role => FolderProblem::Standard,
+            ConfirmFolderError::Twice => FolderProblem::NamedTwice,
+        })?;
+        self.store
+            .set_confirmed_folders(account, confirmed)
+            .await
+            .map_err(|error| FolderProblem::from(&error))?;
+        self.after(&Touched {
+            accounts: BTreeSet::from([account]),
+            ..Touched::default()
+        });
+        Ok(())
+    }
+
+    /// What the server calls a folder of `account`.
+    async fn server_id(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+    ) -> Result<ServerId, FolderProblem> {
+        match self.store.folder(folder).await {
+            Ok(Some(found)) if found.account == account => Ok(found.server_id),
+            Ok(_) => Err(FolderProblem::Gone),
+            Err(error) => Err(FolderProblem::from(&error)),
+        }
     }
 
     fn category_changed(

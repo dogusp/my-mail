@@ -31,6 +31,9 @@
 //! the portal it is not, and the failure says so.
 
 pub(super) mod adding;
+mod beside;
+mod google;
+mod permission;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -41,7 +44,9 @@ use my_mail_auth::{
     SignInRequest, SignInStopper, SignedIn, Tenant,
 };
 use my_mail_discover::Ready;
-use my_mail_model::{Account, AccountId, ClientId, DisplayName, Identity, MailServers, NewAccount};
+use my_mail_model::{
+    Account, AccountId, ClientId, DisplayName, Identity, MailServers, NewAccount, Permissions,
+};
 use my_mail_net::{InvalidHost, NetError, TlsClient};
 use my_mail_store::{Losses, NotOnServer, StoreError};
 use my_mail_sync::Connectivity;
@@ -49,8 +54,11 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use self::adding::Wants;
-use super::adding::{AddingCommand, AddingState};
+use self::google::OwnClient;
+use super::adding::{AddingCommand, AddingState, LeftOut};
 use super::failure::{error_details, sign_in_failure};
+use super::page::{AccountPage, PageServers};
+use super::permission::PermissionCommand;
 use super::portal::BrowserError;
 use super::ports::{Browser, Records, Vault};
 use super::tokens::{Reached, Seen, Shared, TokenService, Told};
@@ -88,6 +96,8 @@ pub(crate) enum Input {
     },
     /// A step of adding an account by its address was done.
     Adding { generation: u64, step: adding::Step },
+    /// How it goes with the calendars or contacts beside a mail server.
+    Beside(beside::Told),
     /// Saving the sign-in of `generation` ended; `claims` are the hidden accounts its plan held.
     Saved {
         generation: u64,
@@ -141,6 +151,8 @@ pub(crate) enum Fresh {
     Microsoft(Box<SignedIn>),
     /// Passwords that two mail servers took.
     Mailbox(Box<Mailbox>),
+    /// A sign-in at Google with the user's own client.
+    Google(Box<OwnClient>),
 }
 
 /// See [`Fresh::Mailbox`].
@@ -156,14 +168,21 @@ impl Fresh {
     const fn way(&self) -> Way {
         match self {
             Self::Microsoft(_) => Way::Browser,
-            Self::Mailbox(_) => Way::Address,
+            Self::Mailbox(_) | Self::Google(_) => Way::Address,
         }
     }
 
     const fn asks_folders(&self) -> bool {
         match self {
-            Self::Microsoft(_) => false,
+            Self::Microsoft(_) | Self::Google(_) => false,
             Self::Mailbox(mailbox) => mailbox.asks_folders,
+        }
+    }
+
+    fn left_out(&self) -> LeftOut {
+        match self {
+            Self::Google(own) => own.left_out(),
+            Self::Microsoft(_) | Self::Mailbox(_) => LeftOut::default(),
         }
     }
 }
@@ -182,9 +201,13 @@ enum Ending {
     Done {
         account: AccountSummary,
         asks_folders: bool,
+        left_out: LeftOut,
     },
     /// An account that was here signs in with something new.
-    Renewed(AccountSummary),
+    Renewed {
+        account: AccountSummary,
+        left_out: LeftOut,
+    },
     ServersChanged {
         account: AccountSummary,
         is_other_mailbox: bool,
@@ -208,7 +231,7 @@ impl From<Ending> for SignInState {
         Self::Failed(match ending {
             // The last three are of accounts at a mail server, which are told in the other stream.
             Ending::Done { account, .. }
-            | Ending::Renewed(account)
+            | Ending::Renewed { account, .. }
             | Ending::ServersChanged { account, .. }
             | Ending::WouldLose { account, .. } => return Self::SignedIn { account },
             Ending::KeyringLocked => return Self::KeyringLocked,
@@ -226,14 +249,16 @@ impl From<Ending> for AddingState {
             Ending::Done {
                 account,
                 asks_folders,
+                left_out,
             } => Self::Added {
                 account,
                 asks_folders,
+                left_out,
             },
             Ending::KeyringLocked => Self::KeyringLocked,
             Ending::NoKeyring => Self::NoKeyring,
             Ending::AlreadyAdded(existing) => Self::AlreadyAdded { existing },
-            Ending::Renewed(account) => Self::Renewed { account },
+            Ending::Renewed { account, left_out } => Self::Renewed { account, left_out },
             Ending::ServersChanged {
                 account,
                 is_other_mailbox,
@@ -438,10 +463,14 @@ pub(crate) struct Manager<R, V, B> {
     /// How the mail servers of the accounts that have one are reached; `None` for one that can't be: it is tried again when the
     /// list is read again.
     reached: HashMap<AccountId, Option<Reached>>,
+    /// What the accounts at a provider allowed.
+    granted: HashMap<AccountId, Permissions>,
     /// Hidden accounts whose removal is being finished.
     committing: HashSet<AccountId>,
     /// Hidden accounts a sign-in is bringing back.
     restoring: HashSet<AccountId>,
+    /// The calendars and contacts of accounts at a mail server that were asked about or looked for in this run.
+    beside: HashMap<AccountId, beside::Places>,
     /// Accounts whose servers are being changed, with the generation of the change.
     changing: HashMap<AccountId, u64>,
     /// The last accounts whose removal was finished in this run (newest last), so a late Undo for
@@ -488,8 +517,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             inputs,
             accounts,
             reached: HashMap::new(),
+            granted: HashMap::new(),
             committing: HashSet::new(),
             restoring: HashSet::new(),
+            beside: HashMap::new(),
             changing: HashMap::new(),
             departed: VecDeque::new(),
             keyring: KeyringState::Open,
@@ -578,8 +609,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     }
                     continue;
                 }
-                // Nothing adds one yet.
-                Identity::Google(_) => continue,
+                Identity::Google(_) => {
+                    let shared = Arc::clone(&self.shared);
+                    let identity = account.identity.clone();
+                    let service = TokenService::at_google(account.id, identity, None, shared);
+                    services.insert(account.id, service);
+                    continue;
+                }
             };
             let identity = my_mail_auth::AccountIdentity {
                 id: *id,
@@ -639,6 +675,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     /// Finds out how the mail servers are reached, for the accounts where that is not known, and gives them their services.
     pub(crate) async fn reach(&mut self) {
         self.learn_servers().await;
+        self.learn_permissions().await;
         self.sync_tokens();
     }
 
@@ -713,6 +750,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         mut told: mpsc::UnboundedReceiver<Told>,
     ) {
         self.finish_leftover_removals();
+        self.clear_entries();
         if self.has_visible() {
             self.look_at_keyring();
         }
@@ -739,6 +777,8 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                         }
                     }
                     Told::Unsettled(id) => self.settle_change(id),
+                    Told::FurtherRefused(id) => self.further_refused(id).await,
+                    Told::OldMailRefused(id) => self.old_mail_refused(id).await,
                     Told::Keyring(seen) => self.keyring_seen(seen),
                 },
                 Ok(()) = self.network.changed() => self.network_changed().await,
@@ -786,6 +826,18 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     }
 
     // ----- The keyring -----
+
+    /// Deletes the entries that the database says are to go. A locked keyring keeps them until it is opened.
+    fn clear_entries(&mut self) {
+        let records = self.records.clone();
+        let shared = Arc::clone(&self.shared);
+        self.essential.spawn(async move {
+            let _writes = shared.writes.lock().await;
+            if let Err(error) = clear_entries(&records, &shared, Ask::Nobody).await {
+                tracing::debug!(%error, "entries of no use stay in the keyring for now");
+            }
+        });
+    }
 
     /// Looks whether the sign-ins can be read, without asking the user anything.
     fn look_at_keyring(&mut self) {
@@ -865,6 +917,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         self.keyring = now;
         self.events.emit(Event::Keyring(now));
         if now == KeyringState::Open {
+            self.clear_entries();
             // Whoever waits for these accounts' mail starts anew with a new service.
             for tokens in self.shared.services().values() {
                 if !tokens.is_loaded() {
@@ -881,6 +934,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Input::Browser { generation, result } => self.browser_answered(generation, result),
             Input::Answer { generation, result } => self.answered(generation, result).await,
             Input::Adding { generation, step } => self.adding_step(generation, step).await,
+            Input::Beside(told) => self.beside_told(told),
             Input::Saved {
                 generation,
                 claims,
@@ -910,9 +964,12 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Command::CancelSignIn => self.cancel_sign_in(),
             Command::ContinueSignIn => self.continue_sign_in(Way::Browser),
             Command::Adding(command) => self.adding(command).await,
+            Command::Beside(command) => self.beside(command).await,
+            Command::Permission(command) => self.permission(command).await,
             Command::MoveAccount { account, position } => {
                 self.move_account(account, position).await;
             }
+            Command::ShowAccount { account } => self.show_account(account).await,
             Command::DescribeRemoval { account } => self.describe_removal(account).await,
             Command::RemoveAccount { account } => self.remove(account).await,
             Command::UndoRemoveAccount { account } => self.undo_remove(account).await,
@@ -956,6 +1013,14 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             }
             Command::Adding(AddingCommand::Start { address, window }) => {
                 self.start_adding(&address, window, retry.is_some());
+            }
+            Command::Permission(PermissionCommand::Allow {
+                account,
+                permission,
+                window,
+            }) => {
+                self.allow(account, permission, window, retry.is_some())
+                    .await;
             }
             _ => {}
         }
@@ -1001,8 +1066,28 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             self.open_known(id, Wants::Password).await;
             return;
         }
+        if matches!(account.identity, Identity::Google(_)) {
+            self.open_google(id, None, None);
+            return;
+        }
+        // Not for what it was allowed beside its mail: if that was taken back, the user could not even get the mail again.
+        self.known_sign_in(id, Vec::new(), window, retry).await;
+    }
+
+    /// The browser for an account at Microsoft that is here, which also asks for `further`.
+    async fn known_sign_in(
+        &mut self,
+        id: AccountId,
+        further: Vec<String>,
+        window: ParentWindow,
+        retry: Option<Command>,
+    ) {
+        let Some(account) = self.visible(id) else {
+            return;
+        };
         let mut request = SignInRequest::new(SignInRegistration::from(&account.registration))
-            .with_login_hint(account.address.as_str());
+            .with_login_hint(account.address.as_str())
+            .with_further(further);
         if let Some(claims) = self.shared.tokens(id).and_then(|tokens| tokens.claims()) {
             request = request.with_claims(claims);
         }
@@ -1081,6 +1166,12 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     }
 
     fn browser_answered(&mut self, answered: u64, result: Result<(), BrowserError>) {
+        if let Flow::Adding(adding) = &self.flow {
+            if adding.is_at(answered) {
+                self.google_page_answered(&result);
+            }
+            return;
+        }
         let Flow::Waiting {
             generation,
             url,
@@ -1362,6 +1453,14 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             // The sign-in was saved in it.
             self.keyring_seen(Seen::Open);
         }
+        if let Outcome::Added {
+            account: Account { id, .. },
+            ..
+        }
+        | Outcome::Renewed { id, .. } = &outcome
+        {
+            self.granted_anew(*id).await;
+        }
         if let Some(ending) = self.settle(saved, current.is_some(), outcome).await
             && let Some(way) = current
         {
@@ -1383,14 +1482,19 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     self.accounts.push(account.clone());
                     self.reach().await;
                 }
-                let asks_folders = signed_in.asks_folders();
-                self.install(account.id, signed_in);
+                let (asks_folders, left_out) = (signed_in.asks_folders(), signed_in.left_out());
+                let is_at_server = matches!(signed_in, Fresh::Mailbox(_));
+                self.install(account.id, signed_in).await;
                 self.publish();
+                if is_at_server {
+                    self.look_beside(account.id);
+                }
                 Some(
                     self.visible(account.id)
                         .map_or(Ending::Gone, |account| Ending::Done {
                             account: self.summary(account),
                             asks_folders,
+                            left_out,
                         }),
                 )
             }
@@ -1399,13 +1503,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 signed_in,
                 already_added,
                 restored,
-            } => Some(self.renewed(id, signed_in, already_added, restored)),
+            } => Some(self.renewed(id, signed_in, already_added, restored).await),
             Outcome::ServersChanged {
                 id,
                 signed_in,
                 is_other_mailbox,
             } => {
-                self.install(id, signed_in);
+                self.install(id, signed_in).await;
                 self.publish();
                 Some(self.ending(id, |account| Ending::ServersChanged {
                     account,
@@ -1468,26 +1572,27 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             .map_or(Ending::Gone, |account| of(self.summary(account)))
     }
 
-    fn renewed(
+    async fn renewed(
         &mut self,
         id: AccountId,
         signed_in: Fresh,
         already_added: bool,
         restored: bool,
     ) -> Ending {
-        let has_password = matches!(signed_in, Fresh::Mailbox(_));
-        self.install(id, signed_in);
+        let (way, left_out) = (signed_in.way(), signed_in.left_out());
+        self.install(id, signed_in).await;
         self.publish();
         self.ending(id, |account| {
             if already_added {
                 Ending::AlreadyAdded(account)
-            } else if has_password && !restored {
-                Ending::Renewed(account)
+            } else if way == Way::Address && !restored {
+                Ending::Renewed { account, left_out }
             } else {
                 // Its folders were named when it was added.
                 Ending::Done {
                     account,
                     asks_folders: false,
+                    left_out,
                 }
             }
         })
@@ -1513,13 +1618,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     }
 
     /// Gives a visible account the token service of a fresh sign-in.
-    fn install(&mut self, id: AccountId, signed_in: Fresh) {
+    async fn install(&mut self, id: AccountId, signed_in: Fresh) {
         if self.visible(id).is_none() {
             return;
         }
         let shared = Arc::clone(&self.shared);
         let service = match signed_in {
-            Fresh::Microsoft(signed_in) => TokenService::signed_in(id, *signed_in, shared),
+            Fresh::Microsoft(signed_in) => TokenService::signed_in(id, *signed_in, shared).await,
             Fresh::Mailbox(mailbox) => {
                 let Mailbox {
                     identity, secret, ..
@@ -1532,6 +1637,14 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 }
                 let reached = self.reached.get(&id).cloned().flatten();
                 TokenService::at_server(id, identity, reached, Some(secret), shared)
+            }
+            Fresh::Google(own) => {
+                let OwnClient {
+                    identity,
+                    client,
+                    signed_in,
+                } = *own;
+                TokenService::at_google(id, identity, Some((client, signed_in)), shared)
             }
         };
         let old = self.shared.services().insert(id, service);
@@ -1588,6 +1701,32 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     }
 
     /// What would be lost with an account, when nobody holds mails that are open.
+    /// Looked up each time: what a mail server can do is learned while its mail is fetched.
+    async fn show_account(&self, id: AccountId) {
+        if self.visible(id).is_none() {
+            return;
+        }
+        let page = async {
+            let can = self.records.capabilities(id).await?;
+            let servers = self.records.mail_servers(id).await?;
+            Ok(AccountPage {
+                can,
+                servers: servers.map(|servers| PageServers {
+                    incoming: servers.incoming().host().to_owned(),
+                    outgoing: servers.outgoing().host().to_owned(),
+                }),
+            })
+        };
+        let page: Result<AccountPage, StoreError> = page.await;
+        self.events.emit(Event::AccountPage {
+            account: id,
+            page: page.map_err(|error| {
+                tracing::warn!(%error, "what an account's page shows cannot be read");
+                error_details(&error)
+            }),
+        });
+    }
+
     async fn describe_removal(&mut self, id: AccountId) {
         let result = self.records.not_on_server(id).await;
         self.removal_facts(id, result).await;
@@ -1623,6 +1762,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 self.publish();
                 self.events
                     .emit(Event::AccountRemoved(self.summary(&account)));
+                self.beside.remove(&id);
                 self.forget_sign_in_for(id);
             }
             Err(error) => self.problem(AccountAction::Remove, id, &error).await,
@@ -1847,12 +1987,14 @@ fn new_account(signed_in: &SignedIn) -> Result<NewAccount, SignInFailure> {
         .ok_or_else(|| SignInFailure::Other {
             details: error_details(&NoAddress),
         })?;
-    Ok(NewAccount::microsoft(
+    let mut new = NewAccount::microsoft(
         signed_in.account.id,
         address,
         DisplayName::new(signed_in.account.display_name.as_deref().unwrap_or("")),
         signed_in.app_registration(),
-    ))
+    );
+    new.permissions = Permissions::new(&signed_in.tokens.granted_scopes.join(" "));
+    Ok(new)
 }
 
 /// An Undo came after the account's removal was finished, or while it was being finished.
@@ -1909,6 +2051,11 @@ async fn add<R: Records, V: Vault>(
     signed_in: Fresh,
 ) -> Outcome {
     let mut replace = replace;
+    // An older password can still be there, noted as one to go. The new row takes the note away.
+    let has_old_entry = match records.entries_to_remove().await {
+        Ok(noted) => noted.contains(&new.identity),
+        Err(error) => return Outcome::storage(&error),
+    };
     // Two rounds at most: the second only after a hidden row was found and deleted, under the
     // lock, so nothing can add the same person in between.
     let mut rounds = 0;
@@ -1941,8 +2088,16 @@ async fn add<R: Records, V: Vault>(
         }
     };
     if let Err(error) = keep(shared, &signed_in).await {
-        // Nothing of the sign-in stays: the hidden row goes (or the next start removes it).
-        if let Err(remove) = records.remove(row.id).await {
+        // Nothing of the sign-in stays: the hidden row goes (or the next start removes it). It is what still knows of an older
+        // entry, so that one goes first. An entry that was not noted may be another computer's and stays.
+        let old_entry = if has_old_entry {
+            shared.vault.delete(&row.identity, Ask::Nobody).await
+        } else {
+            Ok(())
+        };
+        if let Err(delete) = old_entry {
+            tracing::warn!(error = %delete, "a half-added account is left for the next start");
+        } else if let Err(remove) = records.remove(row.id).await {
             tracing::warn!(error = %remove, "a half-added account is left for the next start");
         }
         return keyring_outcome(error, Plan::Add { new, replace: None }, signed_in);
@@ -1966,6 +2121,10 @@ async fn keep<V: Vault>(shared: &Shared<V>, fresh: &Fresh) -> Result<(), Credent
     let entry = match fresh {
         Fresh::Microsoft(signed_in) => Entry::Token(signed_in),
         Fresh::Mailbox(mailbox) => Entry::Secret(&mailbox.identity, &mailbox.secret),
+        Fresh::Google(own) => {
+            let secret = own.secret();
+            return put(shared, Entry::Secret(&own.identity, &secret)).await;
+        }
     };
     put(shared, entry).await
 }
@@ -2064,6 +2223,18 @@ async fn renew<R: Records, V: Vault>(
         };
         return keyring_outcome(error, plan, signed_in);
     }
+    if let Fresh::Google(own) = &signed_in {
+        let (permissions, can) = (own.permissions(), own.capabilities());
+        if let Err(error) = records.set_granted(id, permissions, can).await {
+            return Outcome::storage(&error);
+        }
+    }
+    if let Fresh::Microsoft(at_microsoft) = &signed_in
+        && let Err(error) =
+            permission::note_granted(records, id, &at_microsoft.tokens.granted_scopes).await
+    {
+        return Outcome::storage(&error);
+    }
     if restore && let Err(error) = records.set_removal_pending(id, false).await {
         return Outcome::storage(&error);
     }
@@ -2157,8 +2328,9 @@ async fn pause<V: Vault>(shared: &Arc<Shared<V>>, id: AccountId) -> bool {
 /// Gives an account whose work is over its new servers: first the secret, then the servers with the identity they make. If the
 /// servers are refused, the old secret is there again.
 ///
-/// The keyring and the database can't be written in one step. What is written in between has the old secret too, each for its
-/// own servers, so that a my-mail that is stopped there goes on right either way ([`settle_change`]).
+/// The keyring and the database can't be written in one step. Where the entry stays the same one, it has the old secret too in between, each
+/// for its own servers, so that a my-mail that is stopped there goes on right either way ([`settle_change`]). Where the new servers make
+/// another entry, the old one isn't touched, and the database knows at every moment which of the two has to go ([`clear_entries`]).
 async fn change_servers<R: Records, V: Vault>(
     records: &R,
     shared: &Shared<V>,
@@ -2215,6 +2387,43 @@ async fn change_servers<R: Records, V: Vault>(
     write_change(records, shared, plan, signed_in, was, before).await
 }
 
+/// What was in the entry that a change of servers writes to.
+enum Entered {
+    /// The account's own, with what signed it in.
+    Own(Option<AccountSecret>),
+    /// Nothing, or what an earlier change left. The database has it noted as one to go until the account has it.
+    New,
+    /// Something nobody here put there: another my-mail with the same keyring, or a database that was put aside. It isn't ours to
+    /// delete. `None` when it could not be read.
+    Theirs(Option<AccountSecret>),
+}
+
+/// Why a change of servers has no entry to write to.
+enum NoEntry {
+    Keyring(CredentialStoreError),
+    Store(StoreError),
+}
+
+/// Looks what is in the entry of `identity`, which no account has, and writes down that it has to go if it will be ours.
+async fn enter<R: Records, V: Vault>(
+    records: &R,
+    shared: &Shared<V>,
+    identity: &Identity,
+) -> Result<Entered, NoEntry> {
+    let noted = records.entries_to_remove().await.map_err(NoEntry::Store)?;
+    if !noted.contains(identity) {
+        match shared.vault.load_secret(identity).await {
+            Ok(None) => {}
+            Ok(theirs) => return Ok(Entered::Theirs(theirs)),
+            Err(CredentialStoreError::Corrupt) => return Ok(Entered::Theirs(None)),
+            Err(error) => return Err(NoEntry::Keyring(error)),
+        }
+        let noted = records.note_entry(identity.clone()).await;
+        noted.map_err(NoEntry::Store)?;
+    }
+    Ok(Entered::New)
+}
+
 /// The writes of [`change_servers`], over `before`, which is what `was` signs in with.
 async fn write_change<R: Records, V: Vault>(
     records: &R,
@@ -2239,44 +2448,36 @@ async fn write_change<R: Records, V: Vault>(
         mailbox.secret = mailbox.secret.with_the_rest_of(before);
     }
     let identity = mailbox.identity.clone();
-    let written = if identity == *was {
-        let secret = mailbox.secret.clone();
-        let both = match before.clone() {
-            Some(before) => secret.instead_of(before),
-            None => secret,
-        };
-        put(shared, Entry::Secret(&identity, &both)).await
+    let mut secret = mailbox.secret.clone();
+    let entered = if identity == *was {
+        if let Some(before) = before.clone() {
+            secret = secret.instead_of(before);
+        }
+        Entered::Own(before)
     } else {
-        // Each names the other: whichever is of no use later is found from the one that is.
-        let old = before.clone().unwrap_or_default().beside(identity.clone());
-        let new = mailbox.secret.clone().beside(was.clone());
-        match put(shared, Entry::Secret(was, &old)).await {
-            Ok(()) => {
-                let written = put(shared, Entry::Secret(&identity, &new)).await;
-                if written.is_err() {
-                    take_back(shared, was, &identity, before.as_ref()).await;
-                }
-                written
+        match enter(records, shared, &identity).await {
+            Ok(entered) => entered,
+            Err(NoEntry::Store(error)) => return Outcome::storage(&error),
+            Err(NoEntry::Keyring(error)) => {
+                return keyring_outcome(error, plan, Fresh::Mailbox(mailbox));
             }
-            Err(error) => Err(error),
         }
     };
-    if let Err(error) = written {
+    if let Err(error) = put(shared, Entry::Secret(&identity, &secret)).await {
+        // Whether it was written nobody knows. If it is noted, it goes; an own entry has the old secret in it.
+        clear_after_change(records, shared, Ask::Nobody).await;
         return keyring_outcome(error, plan, Fresh::Mailbox(mailbox));
     }
     let error = match records.change_servers(id, *servers, anyway).await {
         Ok(is_other_mailbox) => {
-            let vault = &shared.vault;
-            let mut settled = Ok(());
-            if identity != *was {
-                settled = vault.delete(was, Ask::Nobody).await;
-            }
-            if settled.is_ok() {
-                // Only now: it names the entry that had to go.
-                settled = vault.save_secret_quietly(&identity, &mailbox.secret).await;
-            }
-            if let Err(error) = settled {
-                tracing::warn!(%error, "the password of an account's old servers stays in the keyring for now");
+            if matches!(entered, Entered::Own(_)) {
+                let settled = &mailbox.secret;
+                let settled = shared.vault.save_secret_quietly(&identity, settled).await;
+                if let Err(error) = settled {
+                    tracing::warn!(%error, "the password of an account's old servers stays in the keyring for now");
+                }
+            } else {
+                clear_after_change(records, shared, Ask::Nobody).await;
             }
             return Outcome::ServersChanged {
                 id,
@@ -2286,7 +2487,7 @@ async fn write_change<R: Records, V: Vault>(
         }
         Err(error) => error,
     };
-    take_back(shared, was, &identity, before.as_ref()).await;
+    take_back(records, shared, &identity, entered).await;
     match error {
         StoreError::MailboxNotDone { losses, .. } => Outcome::WouldLose {
             id,
@@ -2301,24 +2502,60 @@ async fn write_change<R: Records, V: Vault>(
 }
 
 /// The keyring as it was before a change that did not happen. What stays is settled when it is read the next time.
-async fn take_back<V: Vault>(
+async fn take_back<R: Records, V: Vault>(
+    records: &R,
     shared: &Shared<V>,
-    was: &Identity,
     identity: &Identity,
-    before: Option<&AccountSecret>,
+    entered: Entered,
 ) {
-    let mut back = Ok(());
-    if identity != was {
-        back = shared.vault.delete(identity, Ask::User).await;
-    }
-    if back.is_ok() {
-        back = match before {
-            Some(before) => shared.vault.save_secret(was, before).await,
-            None => shared.vault.delete(was, Ask::User).await,
-        };
-    }
-    if let Err(error) = back {
+    let secret = match entered {
+        Entered::New => {
+            clear_after_change(records, shared, Ask::User).await;
+            return;
+        }
+        Entered::Own(Some(secret)) | Entered::Theirs(Some(secret)) => secret,
+        // There was nothing that could be read. What is there now is given to no server but its own.
+        Entered::Own(None) | Entered::Theirs(None) => return,
+    };
+    if let Err(error) = shared.vault.save_secret(identity, &secret).await {
         tracing::warn!(%error, "the keyring keeps the password of servers that were not taken for now");
+    }
+}
+
+/// [`clear_entries`] at the end of a change, which ends well all the same: what is noted goes later.
+async fn clear_after_change<R: Records, V: Vault>(records: &R, shared: &Shared<V>, ask: Ask) {
+    if let Err(error) = clear_entries(records, shared, ask).await {
+        tracing::warn!(%error, "the password of servers an account doesn't have stays in the keyring for now");
+    }
+}
+
+/// Deletes from the keyring what the database has written down as of no use, and nothing else. A note goes when the keyring has said that
+/// the entry is gone. The caller holds the lock of every keyring write; which entries no account uses is asked anew before each one.
+async fn clear_entries<R: Records, V: Vault>(
+    records: &R,
+    shared: &Shared<V>,
+    ask: Ask,
+) -> Result<(), CommitError> {
+    let mut tried: Vec<Identity> = Vec::new();
+    let mut ended = Ok(());
+    loop {
+        let noted = records.entries_to_remove().await;
+        let noted = noted.map_err(CommitError::Store)?;
+        let Some(entry) = noted.into_iter().find(|entry| !tried.contains(entry)) else {
+            return ended;
+        };
+        match shared.vault.delete(&entry, ask).await {
+            Ok(()) => {
+                let removed = records.entry_removed(entry.clone()).await;
+                removed.map_err(CommitError::Store)?;
+            }
+            Err(error) if matches!(Seen::of_error(&error), Some(Seen::Locked | Seen::Missing)) => {
+                // It is closed, or there is none: the others would fail the same way, or ask the user once more.
+                return Err(CommitError::Keyring(error));
+            }
+            Err(error) => ended = Err(CommitError::Keyring(error)),
+        }
+        tried.push(entry);
     }
 }
 
@@ -2330,9 +2567,8 @@ async fn settle_change<R: Records, V: Vault>(
     id: AccountId,
 ) -> Result<(), CommitError> {
     let _writes = shared.writes.lock().await;
-    let all = records.accounts().await.map_err(CommitError::Store)?;
+    let row = records.account(id).await.map_err(CommitError::Store)?;
     let servers = records.mail_servers(id).await.map_err(CommitError::Store)?;
-    let row = all.iter().find(|row| row.id == id);
     let (Some(row), Some(servers)) = (row, servers) else {
         return Ok(());
     };
@@ -2342,12 +2578,6 @@ async fn settle_change<R: Records, V: Vault>(
     };
     if !kept.is_unsettled() {
         return Ok(());
-    }
-    if let Some(other) = kept.other_entry()
-        && !all.iter().any(|row| row.identity == *other)
-    {
-        let gone = shared.vault.delete(other, Ask::Nobody).await;
-        gone.map_err(CommitError::Keyring)?;
     }
     let settled = kept.settled(&servers);
     let saved = shared.vault.save_secret_quietly(&row.identity, &settled);
@@ -2388,9 +2618,12 @@ async fn commit<R: Records, V: Vault>(
         .await
         .map_err(CommitError::Keyring)?;
     match records.remove(id).await {
-        Ok(_) | Err(StoreError::NotFound { .. }) => Ok(()),
-        Err(error) => Err(CommitError::Store(error)),
+        Ok(_) | Err(StoreError::NotFound { .. }) => {}
+        Err(error) => return Err(CommitError::Store(error)),
     }
+    // What an earlier change of its servers may have left: the keyring is open now.
+    clear_after_change(records, shared, ask).await;
+    Ok(())
 }
 
 /// The lock every keyring write holds, with the database writes that go with it.
