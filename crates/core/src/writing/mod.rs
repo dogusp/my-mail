@@ -99,6 +99,8 @@ pub struct WritingConfig {
     pub look_holds: Duration,
     /// How long each second of the time to undo a sending takes: a second, but in tests.
     pub undo_second: Duration,
+    /// How long the user needs at least to see what has to be known before Send: a press within it was made without knowing.
+    pub time_to_see: Duration,
     /// How long quitting waits for messages on their way.
     pub quit_patience: Duration,
     /// Where a test holds a mail that is about to be written in the outbox, as a slow disk does.
@@ -130,6 +132,7 @@ impl Default for WritingConfig {
             late_patience: Duration::from_mins(10),
             look_holds: my_mail_graph::CHECK_HOLDS,
             undo_second: Duration::from_secs(1),
+            time_to_see: Duration::from_secs(1),
             // The core's whole shutdown has five.
             quit_patience: Duration::from_millis(2_500),
             #[cfg(test)]

@@ -1435,9 +1435,11 @@ impl<M: Mailbox> Hub<M> {
                 still_draft: false,
                 changed_at: None,
             }));
+            self.sending_twice_is_told(next);
             self.send_no_more(next).await;
         } else if !is_known && !is_told {
             self.other_kept(id, true, None);
+            self.sending_twice_is_told(next);
         }
     }
 
@@ -1560,8 +1562,12 @@ impl<M: Mailbox> Hub<M> {
             still_draft: other.id.is_some(),
             changed_at: other.changed_at,
         };
+        let was_sent = other.id.is_none();
         parcel.other = Some(other).filter(|other| other.id.is_some());
         self.emit(WritingEvent::Notice(notice));
+        if was_sent {
+            self.sending_twice_is_told(id);
+        }
         if is_restless {
             // Each time leaves a draft behind; that must not go on for ever.
             self.failed(id, FailureReason::TriedTooOften).await;

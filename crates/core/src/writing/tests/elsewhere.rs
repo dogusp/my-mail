@@ -447,9 +447,46 @@ async fn found_to_be_sent_elsewhere_right_after_send_the_user_is_asked_to_press_
     bench.write(compose, "mine, longer still");
     bench.saved(compose).await;
     assert_eq!((copies_out(&bench), bench.graph.count("/send")), (1, 0));
+    tokio::time::sleep(bench.config.time_to_see).await;
     let draft = bench.sends(compose).await;
     bench.notice(|told| *told == Notice::Sent { draft }).await;
     assert_eq!((copies_out(&bench), bench.graph.count("/send")), (2, 1));
+}
+
+/// Send was pressed twice, the second time just as it was found out why the first went no further. Nobody could have read that by then, and
+/// my-mail is closed right after it: it does not go, neither now nor at the next start.
+#[tokio::test]
+async fn a_press_that_crosses_with_the_news_sends_nothing() {
+    for is_first_waiting in [true, false] {
+        let mut bench = patient().await;
+        let (compose, gate) = found_when_opened(&mut bench).await;
+        if is_first_waiting {
+            send_waits(&mut bench, compose).await;
+        }
+        gate.open();
+        bench.notice(is_told).await;
+        if is_first_waiting {
+            let first = answer_to_send(&mut bench).await;
+            assert_eq!(first, Err(SendBlocker::SentElsewhere));
+        }
+        bench.write(compose, "mine, longer still");
+        bench.send(WritingCommand::Send {
+            compose,
+            anyway: true,
+        });
+        let second = answer_to_send(&mut bench).await;
+        assert_eq!(
+            second,
+            Err(SendBlocker::SentElsewhere),
+            "{is_first_waiting}"
+        );
+        bench.stop().await;
+        bench.start();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((copies_out(&bench), bench.graph.count("/send")), (1, 0));
+        assert_eq!(bench.store.drafts().await.unwrap().len(), 1, "it is kept");
+        bench.stop().await;
+    }
 }
 
 /// Send is pressed after the user was told: it is a mail of its own by then, and goes.
@@ -463,6 +500,7 @@ async fn sent_here_after_the_user_was_told_of_the_other_it_goes() {
         if is_saved {
             bench.saved(compose).await;
         }
+        tokio::time::sleep(bench.config.time_to_see).await;
         let draft = bench.sends(compose).await;
         bench.notice(|told| *told == Notice::Sent { draft }).await;
         assert_eq!(copies_out(&bench), 2, "saved: {is_saved}");
@@ -485,7 +523,15 @@ async fn an_account_that_goes_while_send_waits_says_so() {
         });
         let answer = answer_to_send(&mut bench).await;
         let gone = SendBlocker::NotKept(Problem::no_account());
-        assert_eq!(answer, Err(gone), "another account: {has_other}");
+        assert_eq!(answer, Err(gone.clone()), "another account: {has_other}");
+        if has_other {
+            // One that crosses with this would go from an account that the user has not seen in the window.
+            bench.send(WritingCommand::Send {
+                compose,
+                anyway: true,
+            });
+            assert_eq!(answer_to_send(&mut bench).await, Err(gone));
+        }
         bench.write(compose, "mine, longer");
         if !has_other {
             assert_eq!(bench.closed(compose).await, Closed::NoAccount);

@@ -195,6 +195,8 @@ pub(super) struct Window {
     loose: Vec<Loose>,
     last_id: i64,
     after: Option<After>,
+    /// What the user was told that changes what Send does, and when: whoever pressed it before that is told again.
+    news: Option<(Instant, SendBlocker)>,
     /// Whether what can be asked or refused before sending was.
     is_checked: bool,
     /// Until when the text that was asked for is waited for.
@@ -389,6 +391,8 @@ pub(super) struct Hub<M> {
     read_again_at: Option<Instant>,
     /// When stopping ends, once it began.
     pub(super) stop_at: Option<Instant>,
+    /// When nothing was waiting to be heard, the last time: what is heard now was said after that.
+    all_heard_at: Instant,
     /// The orders that are noted beside the database as ones that count no more.
     pub(super) withheld: Withheld,
     /// The copies made past the store that are a draft too many and could not be thrown away yet.
@@ -510,6 +514,7 @@ impl<M: Mailbox> Hub<M> {
             is_restored: false,
             read_again_at: None,
             stop_at: None,
+            all_heard_at: Instant::now(),
             withheld: Withheld::default(),
             leftovers: Vec::new(),
         }
@@ -590,10 +595,18 @@ impl<M: Mailbox> Hub<M> {
             }
             let wake = self.next_wake(now);
             let ready = self.next_ready();
+            let is_all_heard = inputs.is_empty();
+            if is_all_heard {
+                self.all_heard_at = Instant::now();
+            }
             tokio::select! {
                 biased;
                 input = inputs.recv(), if inputs_come => {
                     if let Some(input) = input {
+                        if is_all_heard {
+                            // It came just now.
+                            self.all_heard_at = Instant::now();
+                        }
                         self.hear(input, &mut stopped).await;
                     } else {
                         inputs_come = false;
@@ -909,6 +922,7 @@ impl<M: Mailbox> Hub<M> {
                 // Send was pressed for the account that is gone: the user sees the other one first.
                 self.stop_send(compose, SendBlocker::NotKept(Problem::no_account()));
                 self.set_account(compose, other).await;
+                self.has_to_see(compose, SendBlocker::NotKept(Problem::no_account()));
             } else {
                 // The account can be back before the window goes, and then it stays.
                 self.stop_send(compose, SendBlocker::NotKept(Problem::no_account()));
@@ -945,6 +959,12 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             WritingCommand::SetAccount { compose, account } => {
+                if let Some(window) = self.windows.get_mut(&compose)
+                    && matches!(window.news, Some((_, SendBlocker::NotKept(_))))
+                {
+                    // Whoever chooses the account knows which one it is.
+                    window.news = None;
+                }
                 self.set_account(compose, account).await;
             }
             WritingCommand::SetSignature { compose, signature } => {
@@ -1547,6 +1567,7 @@ impl<M: Mailbox> Hub<M> {
             leaving: false,
             went_on: false,
             past: None,
+            news: None,
             widths: HashMap::new(),
             mention: None,
             told: None,
@@ -2681,8 +2702,36 @@ impl<M: Mailbox> Hub<M> {
         if after == After::Close && window.after.is_some() {
             return;
         }
+        if matches!(after, After::Send { .. })
+            && let Some((told_at, news)) = &window.news
+            && self.all_heard_at < *told_at + self.config.time_to_see
+        {
+            // Send was pressed before the user could know that.
+            let blocker = news.clone();
+            return self.emit(WritingEvent::Blocked { compose, blocker });
+        }
         window.after = Some(after);
         window.is_checked = false;
+    }
+
+    /// The user was told something that changes what Send does. It goes on by a press that comes after that.
+    fn has_to_see(&mut self, compose: ComposeId, news: SendBlocker) {
+        if let Some(window) = self.windows.get_mut(&compose) {
+            window.news = Some((Instant::now(), news));
+        }
+    }
+
+    /// The user was told that another device sent the draft `id`, which may be open here.
+    pub(super) fn sending_twice_is_told(&mut self, id: DraftId) {
+        for compose in self.window_ids() {
+            if self
+                .windows
+                .get(&compose)
+                .is_some_and(|window| window.id == Some(id))
+            {
+                self.has_to_see(compose, SendBlocker::SentElsewhere);
+            }
+        }
     }
 
     /// Send was pressed in this window, and does not go on: the user hears why, and presses it again.

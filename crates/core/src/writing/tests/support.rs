@@ -1312,6 +1312,8 @@ fn quick() -> WritingConfig {
         late_patience: Duration::from_millis(400),
         look_holds: my_mail_graph::CHECK_HOLDS,
         undo_second: Duration::from_secs(1),
+        // As it is: a busy machine draws out what the tests hear, and nobody is quicker.
+        time_to_see: Duration::from_secs(1),
         quit_patience: Duration::from_secs(2),
         outbox_gate: Arc::default(),
         copy_gate: Arc::default(),

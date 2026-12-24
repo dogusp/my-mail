@@ -517,14 +517,10 @@ impl<W: World> Desk<W> {
                     if still_draft || open.is_sending.is_none() {
                         continue;
                     }
-                    if open.sent_at.is_some_and(|at| at.elapsed() < CROSSING) {
-                        // Send was pressed just as this was said, and holds.
-                        letter.are_two = true;
-                    } else {
-                        open.is_stopped = true;
-                        open.is_closing = false;
-                        open.pressed = None;
-                    }
+                    // Also when Send was pressed just as this was said: nobody knew.
+                    open.is_stopped = true;
+                    open.is_closing = false;
+                    open.pressed = None;
                 }
             }
             WritingEvent::Notice(Notice::AlreadySent { .. } | Notice::DeletedElsewhere { .. }) => {
