@@ -25,6 +25,8 @@ RowLayout {
         implicitHeight: Theme.avatarMd
         radius: width / 2
         color: Theme.avatar
+        border.width: Theme.contrast ? Theme.borderWidth : 0
+        border.color: Theme.borderStrong
 
         Icon {
             anchors.centerIn: parent

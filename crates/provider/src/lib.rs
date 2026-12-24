@@ -23,6 +23,7 @@ pub mod post;
 pub mod putting;
 mod reading;
 mod replies;
+mod rules;
 pub mod sender_check;
 mod sync;
 
@@ -35,6 +36,7 @@ pub use reading::{
     SearchOn,
 };
 pub use replies::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
+pub use rules::{RuleObstacle, RuleOutcome, RulesAt, ServerRules, rule_obstacles};
 pub use sync::{
     FolderChanges, FolderRound, Heard, MessageNews, NewsError, NewsPage, PageOf, Placed,
     RenumberedPart, Roles, Whereabouts, is_elsewhere,

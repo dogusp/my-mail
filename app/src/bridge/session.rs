@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QColor, QString};
-use my_mail_core::{Appearance, Command, Density, Event, Rgb};
+use my_mail_core::{Appearance, Command, ContrastTheme, Density, Event, Rgb};
 
 use super::engine_policy::ffi::platform_name;
 use super::hub;
@@ -24,6 +24,7 @@ use crate::compositing;
 use crate::context;
 use crate::decorations;
 use crate::dispatch::Delivery;
+use crate::system;
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -43,6 +44,7 @@ pub mod qobject {
         #[qml_singleton]
         #[qproperty(QString, app_name, READ, CONSTANT)]
         #[qproperty(QString, version, READ, CONSTANT)]
+        #[qproperty(QString, system, READ, CONSTANT)]
         #[qproperty(QString, status_text, READ, NOTIFY)]
         #[qproperty(bool, ready, READ, NOTIFY)]
         #[qproperty(i32, account_count, READ, NOTIFY)]
@@ -64,6 +66,13 @@ pub mod qobject {
         #[qproperty(QColor, control_on, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, selection, READ, NOTIFY = accent_changed)]
         #[qproperty(QColor, paper_selection, READ, NOTIFY = accent_changed)]
+        #[qproperty(bool, contrast_theme, READ, NOTIFY)]
+        #[qproperty(QColor, contrast_window, READ, NOTIFY = contrast_theme_changed)]
+        #[qproperty(QColor, contrast_window_text, READ, NOTIFY = contrast_theme_changed)]
+        #[qproperty(QColor, contrast_highlight, READ, NOTIFY = contrast_theme_changed)]
+        #[qproperty(QColor, contrast_highlight_text, READ, NOTIFY = contrast_theme_changed)]
+        #[qproperty(QColor, contrast_hotlight, READ, NOTIFY = contrast_theme_changed)]
+        #[qproperty(QColor, contrast_gray_text, READ, NOTIFY = contrast_theme_changed)]
         type Session = super::SessionRust;
 
         /// The accent's colours are others.
@@ -74,6 +83,10 @@ pub mod qobject {
         /// signal).
         #[qsignal]
         fn quit_requested(self: Pin<&mut Session>);
+
+        /// These keys as this system writes them: "⇧⌘M" on a Mac.
+        #[qinvokable]
+        fn shown_keys(self: &Session, keys: &QString) -> QString;
 
         /// The window reports that the keyboard focus moved to the item named `item` (its
         /// `objectName`, empty when it has none) of the type `kind`; logged at debug level, so
@@ -93,6 +106,7 @@ pub mod qobject {
 pub struct SessionRust {
     app_name: QString,
     version: QString,
+    system: QString,
     status_text: QString,
     ready: bool,
     account_count: i32,
@@ -115,6 +129,14 @@ pub struct SessionRust {
     control_on: QColor,
     selection: QColor,
     paper_selection: QColor,
+    /// A contrast theme of Windows is on, and these are its colours.
+    contrast_theme: bool,
+    contrast_window: QColor,
+    contrast_window_text: QColor,
+    contrast_highlight: QColor,
+    contrast_highlight_text: QColor,
+    contrast_hotlight: QColor,
+    contrast_gray_text: QColor,
     view: SessionView,
     /// Follows X11 compositing while the window lives; dropping it stops its thread.
     x11: Option<compositing::CompositingWatch>,
@@ -127,6 +149,7 @@ impl Default for SessionRust {
         Self {
             app_name: QString::from(my_mail_core::APP_NAME),
             version: QString::from(my_mail_core::VERSION),
+            system: QString::from(system::name()),
             status_text: QString::from(view.status_text),
             ready: view.ready,
             account_count: view.account_count,
@@ -148,6 +171,13 @@ impl Default for SessionRust {
             control_on: colour(accent.control_on),
             selection: colour(accent.selection),
             paper_selection: colour(accent.paper_selection),
+            contrast_theme: false,
+            contrast_window: QColor::default(),
+            contrast_window_text: QColor::default(),
+            contrast_highlight: QColor::default(),
+            contrast_highlight_text: QColor::default(),
+            contrast_hotlight: QColor::default(),
+            contrast_gray_text: QColor::default(),
             view,
             x11: None,
         }
@@ -165,7 +195,7 @@ pub(crate) fn desktop_draws_title_bars() -> bool {
 }
 
 /// The setting "Use the desktop's title bar" counts only where the desktop can draw one.
-fn own_title_bar() -> bool {
+pub(crate) fn own_title_bar() -> bool {
     !(hub::settings().desktop_title_bar && desktop_draws_title_bars())
 }
 
@@ -175,6 +205,14 @@ fn text_scale() -> f64 {
 }
 
 impl qobject::Session {
+    fn shown_keys(&self, keys: &QString) -> QString {
+        if system::is_mac() {
+            QString::from(&my_mail_core::commands::signs(&keys.to_string()))
+        } else {
+            keys.clone()
+        }
+    }
+
     fn focus_moved(&self, item: &QString, kind: &QString) {
         tracing::debug!(item = %item, kind = %kind, "focus moved");
     }
@@ -256,6 +294,52 @@ impl qobject::Session {
         }
     }
 
+    /// Its colours first: whoever hears that it is on or off reads them then.
+    fn show_contrast_theme(mut self: Pin<&mut Self>, theme: Option<ContrastTheme>) {
+        let colours = theme.map(|theme| {
+            [
+                theme.window,
+                theme.window_text,
+                theme.highlight,
+                theme.highlight_text,
+                theme.hotlight,
+                theme.gray_text,
+            ]
+            .map(colour)
+        });
+        let shown = &*self;
+        let same = match &colours {
+            None => !shown.contrast_theme,
+            Some(colours) => {
+                shown.contrast_theme
+                    && [
+                        &shown.contrast_window,
+                        &shown.contrast_window_text,
+                        &shown.contrast_highlight,
+                        &shown.contrast_highlight_text,
+                        &shown.contrast_hotlight,
+                        &shown.contrast_gray_text,
+                    ] == colours.each_ref()
+            }
+        };
+        if same {
+            return;
+        }
+        let mut rust = self.as_mut().rust_mut();
+        rust.contrast_theme = colours.is_some();
+        if let Some(colours) = colours {
+            [
+                rust.contrast_window,
+                rust.contrast_window_text,
+                rust.contrast_highlight,
+                rust.contrast_highlight_text,
+                rust.contrast_hotlight,
+                rust.contrast_gray_text,
+            ] = colours;
+        }
+        self.contrast_theme_changed();
+    }
+
     /// Shows the core's resolved appearance; Theme follows these properties.
     fn show_appearance(mut self: Pin<&mut Self>, appearance: Appearance) {
         tracing::debug!(
@@ -276,6 +360,7 @@ impl qobject::Session {
             self.as_mut().rust_mut().reduce_motion = appearance.reduce_motion;
             self.as_mut().reduce_motion_changed();
         }
+        self.as_mut().show_contrast_theme(appearance.contrast_theme);
         let accent = appearance.accent;
         let colours = [
             accent.accent,

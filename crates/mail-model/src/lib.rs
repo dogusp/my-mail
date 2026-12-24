@@ -46,6 +46,7 @@ mod moving;
 mod permissions;
 mod remote;
 mod repeats;
+mod rule;
 mod servers;
 pub mod stored;
 mod text;
@@ -99,7 +100,7 @@ pub use identity::{
 };
 pub use ids::{
     CalendarId, ConversationId, DeltaCursor, DeltaLink, DraftId, EventId, FolderId, ItemChangeId,
-    MAX_DELTA_LINK_LEN, MAX_SERVER_ID_LEN, MessageId, ParseIdError, ServerId, StepId,
+    MAX_DELTA_LINK_LEN, MAX_SERVER_ID_LEN, MessageId, ParseIdError, RuleId, ServerId, StepId,
 };
 pub use internet::is_public_address;
 pub use internet_id::{
@@ -125,6 +126,10 @@ pub use remote::{
 pub use repeats::{
     RepeatEnd, RepeatOn, RepeatProblem, RepeatRule, Repeats, ShortMonths, Weekday, Weekdays,
     WhichWeek,
+};
+pub use rule::{
+    MAX_RULE_TEXT_CHARS, Rule, RuleAction, RuleFolder, RuleLine, RuleLock, RuleMailKind,
+    RulePerson, RulePrivacy, RuleTest, RuleToMe, rule_text,
 };
 pub use servers::{
     DavOrigin, DavServer, DavServers, Encryption, MAX_DAV_ADDRESS_LEN, MailServer, MailServers,

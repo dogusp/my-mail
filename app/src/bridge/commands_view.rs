@@ -110,7 +110,7 @@ pub(crate) fn offered() -> impl Iterator<Item = &'static Command> {
 
 /// One row of the model for each key of each command.
 pub(crate) fn rows() -> impl Iterator<Item = (&'static Command, &'static str)> {
-    offered().flat_map(|command| command.keys.iter().map(move |keys| (command, *keys)))
+    offered().flat_map(|command| command.own_keys().iter().map(move |keys| (command, *keys)))
 }
 
 /// Whether it can run now: nothing is done to a list that is not on screen.
@@ -279,13 +279,19 @@ mod tests {
         acting.agenda = false;
         acting.one_pane = true;
         assert_eq!(toggled(&acting), None);
-        for id in [
-            CommandId::MainMenu,
-            CommandId::AutomaticReplies,
-            CommandId::About,
-        ] {
+        for id in [CommandId::AutomaticReplies, CommandId::About] {
             assert_eq!(does(id, None, &acting), Some(Does::Window));
         }
+        let has_main_menu = !crate::system::is_mac();
+        assert_eq!(
+            does(CommandId::MainMenu, None, &acting),
+            has_main_menu.then_some(Does::Window)
+        );
+        assert_eq!(
+            offered().any(|command| command.id == CommandId::MainMenu),
+            has_main_menu,
+            "a Mac has its menu bar in its place"
+        );
         acting.in_window = true;
         assert_eq!(
             does(CommandId::MainMenu, None, &acting),

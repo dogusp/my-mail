@@ -189,8 +189,8 @@ Item {
         activeFocusOnPress: true
         wrapMode: TextEdit.Wrap
         color: Theme.textSoft
-        selectionColor: Theme.selection
-        selectedTextColor: Theme.text
+        selectionColor: Theme.textMarked
+        selectedTextColor: Theme.textMarkedOn
         font.family: Theme.fontFamily
         font.pixelSize: Math.round(Theme.textLg * body.zoom)
         onWidthChanged: placing.restart()

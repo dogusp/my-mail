@@ -5,13 +5,17 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use my_mail_compose::MailLink;
-use my_mail_model::Timestamp;
+use my_mail_model::{Day, Timestamp};
+use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::instance::{Arrived, Instance};
+use super::newest::{self, Ask, NewVersion};
 use super::note::Note;
-use super::view::{AppCommand, AppEvent, Started, Stopped};
+use super::package::Package;
+use super::view::{AppCommand, AppEvent, Started, Stopped, Task};
 use super::{Input, LateAppearance, Parts, details};
 use crate::accounts::{Bus, ParentWindow, portal};
 use crate::appearance::AppearanceReader;
@@ -49,6 +53,11 @@ pub(super) struct Hub {
     /// Links that wait for an account.
     waiting: Vec<(MailLink, Option<String>)>,
     asked: bool,
+    network: watch::Sender<Connectivity>,
+    newest: Ask,
+    /// GitHub is being asked for the newest version: one question or none.
+    asking: JoinSet<NewVersion>,
+    released: Option<Day>,
 }
 
 impl Hub {
@@ -60,6 +69,7 @@ impl Hub {
             portal: parts.portal,
             settings: parts.settings,
             kinds: parts.status.kinds(),
+            network: parts.status.network(),
             appearance: parts.appearance,
             events: parts.events,
             ready: false,
@@ -67,6 +77,9 @@ impl Hub {
             early: VecDeque::new(),
             waiting: Vec::new(),
             asked: false,
+            newest: parts.newest,
+            asking: JoinSet::new(),
+            released: parts.released,
         }
     }
 
@@ -92,8 +105,16 @@ impl Hub {
                     }
                 },
                 Ok(()) = self.kinds.changed() => self.accounts_changed(),
+                Some(answer) = self.asking.join_next() => {
+                    self.emit(AppEvent::NewVersion(answer.unwrap_or(NewVersion::NoAnswer)));
+                }
+                // A month can end while nothing happens.
+                () = tokio::time::sleep(LOOK_AGAIN), if self.ready && self.released.is_some() => {}
                 () = tokio::time::sleep_until(ask_at.unwrap_or_else(Instant::now)),
                     if ask_at.is_some() => self.ask(),
+            }
+            if self.ready {
+                self.tell_age();
             }
             self.save().await;
         }
@@ -163,11 +184,13 @@ impl Hub {
                     self.emit(AppEvent::KeysLearned);
                 }
             }
+            AppCommand::AskForNewVersion => self.ask_for_new_version(),
+            AppCommand::StopAsking => self.asking = JoinSet::new(),
             AppCommand::QueryDetails { qt, window_system } => {
                 let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
                 let look = self.appearance.get().map(AppearanceReader::current);
                 let facts = details::Facts {
-                    flatpak: std::path::Path::new("/.flatpak-info").exists(),
+                    package: Package::of_this_copy(),
                     qt: &qt,
                     window_system: &window_system,
                     dark: look.is_some_and(|look| look.dark),
@@ -187,11 +210,11 @@ impl Hub {
             return;
         }
         let link = self.started_with.take();
-        let readable = link
-            .as_deref()
-            .is_some_and(|link| MailLink::parse(link).is_ok());
+        let writes = link.as_deref().is_some_and(|link| {
+            Task::of(link) == Some(Task::NewMail) || MailLink::parse(link).is_ok()
+        });
         let started = Started {
-            only_writing: readable && self.has_accounts(),
+            only_writing: writes && self.has_accounts(),
             stopped: self.stopped.take(),
             teach_keys: self.note.teaches_keys(),
         };
@@ -208,6 +231,30 @@ impl Hub {
         }
     }
 
+    fn ask_for_new_version(&mut self) {
+        if !self.asking.is_empty() {
+            return;
+        }
+        if *self.network.borrow() == Connectivity::Offline {
+            self.emit(AppEvent::NewVersion(NewVersion::Offline));
+            return;
+        }
+        let answer = (self.newest)();
+        self.asking
+            .spawn(async move { newest::read(answer.await, crate::VERSION) });
+    }
+
+    /// Says how old this version is, when it is old and has not said so this month.
+    fn tell_age(&mut self) {
+        let Some(released) = self.released else {
+            return;
+        };
+        let months = newest::months_since(released, Timestamp::now(), &TimeZone::system());
+        if months >= newest::OLD && self.note.tells_age(crate::VERSION, months) {
+            self.emit(AppEvent::Old { months });
+        }
+    }
+
     fn has_accounts(&self) -> bool {
         self.kinds.borrow().any()
     }
@@ -217,6 +264,15 @@ impl Hub {
             self.emit(AppEvent::Raise { activation });
             return;
         };
+        if let Some(task) = Task::of(&link) {
+            // Without an account the window says what comes first.
+            self.emit(if self.has_accounts() {
+                AppEvent::Task { task, activation }
+            } else {
+                AppEvent::Raise { activation }
+            });
+            return;
+        }
         match MailLink::parse(&link) {
             Ok(link) => {
                 self.note.settle_mail_links();

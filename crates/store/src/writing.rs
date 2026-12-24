@@ -1790,15 +1790,8 @@ impl Store {
     ///
     /// The errors of [`Store::accounts`].
     pub async fn account_addresses(&self, id: AccountId) -> Result<Vec<String>, StoreError> {
-        self.call(move |connection, path| {
-            Db::new(connection, path).all(
-                "SELECT address_key FROM account_addresses WHERE account_id = ?1 \
-                 ORDER BY address_key",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-        })
-        .await
+        self.call(move |connection, path| addresses(Db::new(connection, path), id))
+            .await
     }
 
     /// The people in the user's mail, those written to most first, then those who wrote most: at most
@@ -1811,6 +1804,15 @@ impl Store {
         self.call(move |connection, path| people(Db::new(connection, path), limit))
             .await
     }
+}
+
+/// See [`Store::account_addresses`].
+pub(crate) fn addresses(db: Db<'_>, account: AccountId) -> Result<Vec<String>, StoreError> {
+    db.all(
+        "SELECT address_key FROM account_addresses WHERE account_id = ?1 ORDER BY address_key",
+        [account.to_string()],
+        |row| row.get(0),
+    )
 }
 
 fn people(db: Db<'_>, limit: u32) -> Result<Vec<KnownPerson>, StoreError> {

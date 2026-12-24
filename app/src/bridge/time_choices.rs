@@ -129,7 +129,7 @@ impl Default for TimeChoicesRust {
         let monday = Day::from_epoch_days(4);
         let week = (0..7).filter_map(|day| Some(Calendar::weekday(monday?.plus(day))));
         let short = week.map(|day| text(&day.chars().take(3).collect::<String>()));
-        let clear = command(CommandId::ToggleFlag).keys.first();
+        let clear = command(CommandId::ToggleFlag).shown_keys();
         Self {
             kind: QString::default(),
             choices: list([]),
@@ -146,7 +146,7 @@ impl Default for TimeChoicesRust {
             summary: QString::default(),
             ready: false,
             page: QString::default(),
-            clear_keys: QString::from(clear.copied().unwrap_or("")),
+            clear_keys: QString::from(clear),
             weekdays: list(short),
             face: Face::default(),
             view: TimesView::new(Timestamp::now(), &TimeZone::system()),

@@ -22,8 +22,8 @@ T.TextField {
     font.family: Theme.fontFamily
     font.pixelSize: Theme.textMd
     color: enabled ? Theme.text : Theme.faint
-    selectionColor: Theme.selection
-    selectedTextColor: Theme.text
+    selectionColor: Theme.textMarked
+    selectedTextColor: Theme.textMarkedOn
     placeholderTextColor: enabled ? Theme.muted : Theme.faint
 
     // The template draws no placeholder of its own.
@@ -82,6 +82,6 @@ T.TextField {
 
     Accessible.role: Accessible.EditableText
     Accessible.name: placeholderText
-    Accessible.description: keys.length > 0 ? "Shortcut: " + keys : ""
+    Accessible.description: keys.length > 0 ? "Shortcut: " + Session.shownKeys(keys) : ""
     Accessible.searchEdit: true
 }

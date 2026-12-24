@@ -30,6 +30,7 @@
     )
 )]
 mod carrier;
+mod copies;
 mod courier;
 mod fetching;
 mod hub;
@@ -87,6 +88,9 @@ pub struct WritingConfig {
     /// The pauses between attempts after other failures that pass, when the server does not say how
     /// long; the last one again and again.
     pub pauses: [Duration; 4],
+    /// The same after an outgoing server that ended the conversation before it had the mail. It is tried for as long as it takes, so
+    /// these grow further.
+    pub reached_pauses: [Duration; 6],
     /// How long a draft that was thrown away can be brought back: longer than its toast is shown.
     pub undo_discard: Duration,
     /// How long is looked for a message whose sending got no answer before the user is asked.
@@ -112,6 +116,9 @@ pub struct WritingConfig {
     /// The same for a mail that is about to be sealed.
     #[cfg(test)]
     pub(crate) seal_gate: std::sync::Arc<tests::WriteGate>,
+    /// Where a test lets the task die that hands a mail over: before or after the mark.
+    #[cfg(test)]
+    pub(crate) handing_dies: std::sync::Arc<tests::Death>,
     /// The same for a draft of this computer that is about to be opened.
     #[cfg(test)]
     pub(crate) open_gate: std::sync::Arc<tests::WriteGate>,
@@ -130,6 +137,14 @@ impl Default for WritingConfig {
                 Duration::from_mins(1),
                 Duration::from_mins(5),
             ],
+            reached_pauses: [
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+                Duration::from_mins(1),
+                Duration::from_mins(5),
+                Duration::from_mins(15),
+                Duration::from_hours(1),
+            ],
             undo_discard: Duration::from_secs(30),
             send_patience: my_mail_graph::SEND_PATIENCE,
             late_patience: Duration::from_mins(10),
@@ -146,6 +161,8 @@ impl Default for WritingConfig {
             seal_gate: std::sync::Arc::default(),
             #[cfg(test)]
             open_gate: std::sync::Arc::default(),
+            #[cfg(test)]
+            handing_dies: std::sync::Arc::default(),
         }
     }
 }

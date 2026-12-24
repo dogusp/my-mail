@@ -24,6 +24,15 @@ FocusScope {
     property Item resultsStart: null
 
     readonly property bool narrow: hostWindow.width < Theme.onePaneBelow
+    // The Mac's menu bar has it all.
+    readonly property bool hasMainMenu: Session.system !== "macos"
+    // Where the window's own buttons begin, or the edge without them.
+    readonly property real buttonsStart: width - (!Session.ownTitleBar || Session.system === "macos" ? Theme.titleCircleInset
+        : Session.system === "windows" ? 3 * Theme.captionButtonWidth + Theme.headerButtonsGap
+        : Theme.titleCircleInset + 3 * Theme.titleCircle + 2 * Theme.titleCircleGap + Theme.headerButtonsGap)
+    // Where the Mac's end; nowhere in full screen, where they leave.
+    readonly property real buttonsBefore: Session.system !== "macos" || hostWindow.visibility === Window.FullScreen ? 0
+        : (hostWindow.chrome?.buttonsEnd || Theme.macButtonsInset + Theme.macButtonsWidth) + Theme.space4
     // Where the main menu opens.
     readonly property alias menuButton: mainMenuButton
 
@@ -49,6 +58,7 @@ FocusScope {
     property bool searchOpened: false
     readonly property bool covered: cramped && (searchOpened || search.active)
 
+    onCoveredChanged: if (hostWindow.chrome) hostWindow.chrome.covered = covered
     onCrampedChanged: searchOpened = cramped && searchBox.activeFocus
 
     function focusSearch(reason: int) {
@@ -61,7 +71,7 @@ FocusScope {
         (covered ? closeSearch : toggleButton).forceActiveFocus(reason)
     }
 
-    implicitHeight: Theme.headerHeight
+    implicitHeight: Theme.titleArea
 
     WindowDragArea {
         anchors.fill: parent
@@ -75,7 +85,7 @@ FocusScope {
         objectName: "folderToggle"
         visible: !header.covered
         anchors.left: parent.left
-        anchors.leftMargin: Theme.space8
+        anchors.leftMargin: header.buttonsBefore + Theme.space8
         anchors.verticalCenter: parent.verticalCenter
         iconName: "sidebar"
         text: header.foldersShown ? "Hide the folder list" : "Show the folder list"
@@ -85,7 +95,7 @@ FocusScope {
 
     Label {
         objectName: "headerTitle"
-        visible: Session.ownTitleBar && !header.narrow && !header.covered
+        visible: Session.ownTitleBar && header.hasMainMenu && !header.narrow && !header.covered
         anchors.left: toggleButton.right
         anchors.leftMargin: Theme.space8
         anchors.verticalCenter: parent.verticalCenter
@@ -103,7 +113,7 @@ FocusScope {
         objectName: "closeSearch"
         visible: header.covered
         anchors.left: parent.left
-        anchors.leftMargin: Theme.space6
+        anchors.leftMargin: header.buttonsBefore + Theme.space6
         anchors.verticalCenter: parent.verticalCenter
         iconName: "chevron-left"
         text: "Close the search"
@@ -127,7 +137,7 @@ FocusScope {
                           : Math.round(header.zoneLeft + (header.searchRoom - wanted) / 2)
         width: header.covered ? header.width - coveredX - Theme.space6 : wanted
         search: header.search
-        keys: header.commands.keysOf("search").replace("+", " ")
+        keys: Session.system === "macos" ? header.commands.keysOf("search") : header.commands.keysOf("search").replace("+", " ")
         resultsStart: header.resultsStart
         onResultsRequested: header.resultsRequested()
         onBackRequested: {
@@ -152,7 +162,7 @@ FocusScope {
         objectName: "searchButton"
         visible: header.cramped && !header.covered
         anchors.right: mainMenuButton.left
-        anchors.rightMargin: Theme.space2
+        anchors.rightMargin: header.hasMainMenu ? Theme.space2 : 0
         anchors.verticalCenter: parent.verticalCenter
         iconName: "search"
         text: "Search"
@@ -164,7 +174,7 @@ FocusScope {
         objectName: "readingToggle"
         visible: header.hasReadingPane && !header.narrow && !header.covered
         anchors.right: mainMenuButton.left
-        anchors.rightMargin: Theme.space2
+        anchors.rightMargin: header.hasMainMenu ? Theme.space2 : 0
         anchors.verticalCenter: parent.verticalCenter
         iconName: "panes"
         text: header.readingShown ? "Hide the reading pane" : "Show the reading pane"
@@ -176,11 +186,9 @@ FocusScope {
         id: mainMenuButton
 
         objectName: "mainMenuButton"
-        visible: !header.covered
+        visible: header.hasMainMenu && !header.covered
         // Beside the circles, whose own room to be pressed begins right after the gap; without them at the edge.
-        x: (Session.ownTitleBar ? header.width - Theme.titleCircleInset - 3 * Theme.titleCircle
-                                    - 2 * Theme.titleCircleGap - Theme.headerButtonsGap
-                                  : header.width - Theme.titleCircleInset) - width
+        x: header.buttonsStart - (header.hasMainMenu ? width : 0)
         anchors.verticalCenter: parent.verticalCenter
         down: pressed || header.menuOpen
         iconName: "lines"

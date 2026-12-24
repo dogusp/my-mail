@@ -19,7 +19,7 @@
 //! **The interface hears what is.** After every input the state of each mail, the outbox and the toasts
 //! are worked out anew and told when they are different from what was told last.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -348,6 +348,8 @@ pub(super) enum Report<M> {
     PastDropped(Box<Leftover>, Result<Option<PastChange>, Trouble>),
     /// One of the parcels'.
     Ended(DraftId, End<M>),
+    /// The files of a mail whose copies are damaged or gone.
+    Damaged(DraftId, Vec<i64>),
     /// A message is out. Whether it has something else than what was compared right before, and its subject.
     Went(DraftId, Option<String>, bool),
 }
@@ -393,6 +395,8 @@ pub(super) struct Hub<M> {
     pub(super) stop_at: Option<Instant>,
     /// When nothing was waiting to be heard, the last time: what is heard now was said after that.
     all_heard_at: Instant,
+    /// The accounts whose outgoing server refused what they sign in with: it is not shown there again.
+    pub(super) refused_outlets: BTreeSet<AccountId>,
     /// The orders that are noted beside the database as ones that count no more.
     pub(super) withheld: Withheld,
     /// The copies made past the store that are a draft too many and could not be thrown away yet.
@@ -527,6 +531,7 @@ impl<M: Mailbox> Hub<M> {
             read_again_at: None,
             stop_at: None,
             all_heard_at: Instant::now(),
+            refused_outlets: BTreeSet::new(),
             withheld: Withheld::default(),
             leftovers: Vec::new(),
         }
@@ -599,6 +604,7 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         self.follow_accounts().await;
+        self.tidy().await;
         self.restore().await;
         let mut stopped: Vec<oneshot::Sender<()>> = Vec::new();
         let (mut accounts_change, mut network_changes, mut inputs_come) = (true, true, true);
@@ -671,9 +677,23 @@ impl<M: Mailbox> Hub<M> {
         for loose in self.windows.values().flat_map(|window| &window.loose) {
             loose.go_on.store(false, Ordering::Relaxed);
         }
-        self.tasks.shutdown().await;
+        self.end_tasks().await;
         for reply in stopped {
             let _ = reply.send(());
+        }
+    }
+
+    /// Ends whatever still runs. What came of a sending and was not heard yet is written down before my-mail is gone: otherwise it would
+    /// have to ask the user about a mail of which it knew.
+    async fn end_tasks(&mut self) {
+        self.tasks.abort_all();
+        while let Some(ended) = self.tasks.join_next_with_id().await {
+            if let Ok((id, report)) = ended
+                && let Report::Ended(_, End::Sent { .. } | End::Handed { .. }) = &report
+            {
+                self.report(id, report).await;
+                self.tasks.abort_all();
+            }
         }
     }
 
@@ -726,8 +746,8 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    /// What was not finished when my-mail ended.
-    async fn restore(&mut self) {
+    /// What is not needed any more goes. Only at the start: later on, a copy that no draft names yet is one that is being made.
+    async fn tidy(&mut self) {
         let week_ago = Timestamp::now().unix_millis() - KEPT_DAYS * 24 * 3600 * 1000;
         if let Err(error) = self
             .store
@@ -736,6 +756,10 @@ impl<M: Mailbox> Hub<M> {
         {
             tracing::warn!(%error, "old drafts could not be tidied up");
         }
+    }
+
+    /// What was not finished when my-mail ended. Again after a while, when it cannot be read.
+    async fn restore(&mut self) {
         // Without knowing which orders count no more, none is taken up.
         let found = match self.store.withheld().await {
             Ok(withheld) => self.store.drafts().await.map(|rows| (rows, withheld)),
@@ -753,6 +777,10 @@ impl<M: Mailbox> Hub<M> {
                 self.is_restored = true;
                 self.withhold_known(withheld).await;
                 self.leave_behind_known().await;
+                let ids: Vec<_> = self.parcels.keys().copied().collect();
+                for id in ids {
+                    self.look_for_damage(id);
+                }
             }
             Err(error) => {
                 tracing::error!(%error, "the drafts of this computer cannot be read");
@@ -3331,6 +3359,7 @@ impl<M: Mailbox> Hub<M> {
                 }));
             }
             Report::Went(..) => {}
+            Report::Damaged(draft, files) => self.damage_found(draft, files),
         }
     }
 
@@ -3500,6 +3529,7 @@ impl<M: Mailbox> Hub<M> {
             .chain(self.leftovers.iter().map(|leftover| leftover.at))
             .chain(self.read_again_at)
             .chain(self.stop_at)
+            .chain(self.sends_until())
             // What was due at `now` was done; what could not be waits for something else.
             .filter(|at| *at > now)
             .min()

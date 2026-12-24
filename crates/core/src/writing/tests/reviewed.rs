@@ -109,6 +109,73 @@ async fn it_goes_without_a_refused_file_after_a_restart() {
     bench.stop().await;
 }
 
+/// my-mail's copy of a file is changed, cut short or gone before it goes up: nothing of it goes, the user hears which one it was, after a
+/// restart too, and with the file attached again the mail goes.
+#[tokio::test]
+async fn a_damaged_copy_does_not_go_up_and_is_named() {
+    for bytes in [Some(&b"evil notes"[..]), Some(b"some"), None] {
+        let mut bench = Bench::new().await;
+        let compose = bench.written("mine").await;
+        bench.attach(compose, "there.txt", b"there");
+        bench.saved(compose).await;
+        bench.network.send_replace(Connectivity::Offline);
+        bench.attach(compose, "notes.txt", b"some notes");
+        let draft = bench.sends(compose).await;
+        let row = bench.store.draft(draft).await.unwrap().unwrap();
+        let notes = row
+            .files
+            .iter()
+            .find(|file| file.name.as_str() == "notes.txt");
+        let place = notes.unwrap().stored.clone().unwrap();
+        let place = bench.data().join("drafts").join(place);
+        match bytes {
+            Some(bytes) => std::fs::write(&place, bytes).unwrap(),
+            None => std::fs::remove_file(&place).unwrap(),
+        }
+        bench.network.send_replace(Connectivity::Online);
+        let is_named = |files: &[SafeFileName]| files == named(&["notes.txt"]);
+        bench
+            .notice(|told| {
+                matches!(told, Notice::Failed { reason: FailureReason::FileDamaged, files, .. }
+                    if is_named(files))
+            })
+            .await;
+        let told = (FailureReason::FileDamaged, vec!["notes.txt".to_owned()]);
+        assert_eq!(failed(&mut bench).await, told);
+        bench.stop().await;
+        bench.start();
+        bench
+            .outbox(|state| {
+                matches!(state, OutboxState::Failed { reason: FailureReason::FileDamaged, files }
+                    if is_named(files))
+            })
+            .await;
+        assert!(bench.graph.sent().is_empty());
+
+        let compose = bench.next_compose();
+        bench.send(WritingCommand::TakeBack { draft, compose });
+        let is_told = |file: &FileRow| {
+            file.name.as_str() == "notes.txt"
+                && file.progress == FileProgress::Failed(FileFault::Damaged)
+        };
+        let state = bench
+            .state(compose, |state| state.files.iter().any(is_told))
+            .await;
+        let file = state.files.iter().find(|file| is_told(file)).unwrap();
+        bench.send(WritingCommand::RemoveFile {
+            compose,
+            file: file.id,
+        });
+        bench.attach(compose, "notes.txt", b"some notes");
+        let draft = bench.sends(compose).await;
+        bench
+            .notice(|notice| *notice == Notice::Sent { draft })
+            .await;
+        assert_eq!(went_with(&bench).len(), 2);
+        bench.stop().await;
+    }
+}
+
 /// The message was refused as too large, with every file there: all of them are what it goes without.
 #[tokio::test]
 async fn it_goes_without_the_files_when_it_was_too_large_with_them() {

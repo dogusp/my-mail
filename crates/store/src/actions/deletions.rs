@@ -10,6 +10,10 @@
 //! folder the user saw them in. So whatever lay under Deleted Items or Junk Email (its *bin*) when the
 //! user was asked has to lie there still: here when the answer comes and on "Try again", and on the
 //! server right before it is deleted.
+//!
+//! **The user's own move can be on its way still**, and then the server has the message where it was before. That place counts
+//! too, but only the one it had when the user was asked: one it got after that is somebody else's doing, and
+//! no answer was about it. "Try again" is an answer to the old question, so there it never counts.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +31,8 @@ use crate::db::Db;
 pub struct Deletion {
     /// Each message, and the folder it was shown in.
     messages: Vec<(i64, i64)>,
+    /// Where the server had those that the user had moved to that folder and that were not moved there yet.
+    had_in: BTreeMap<i64, i64>,
     /// The folders, those inside others first.
     folders: Vec<i64>,
     /// The bin each of these folders lay under; those under none are left out.
@@ -51,8 +57,20 @@ impl Deletion {
                 bins.insert(folder, bin);
             }
         }
+        let mut had_in = BTreeMap::new();
+        if !messages.is_empty() {
+            let asked: BTreeSet<i64> = messages.iter().map(|(id, _)| *id).collect();
+            let elsewhere = db.all(
+                "SELECT s.message_id, s.folder_id FROM message_shadows AS s \
+                 JOIN messages AS m ON m.id = s.message_id WHERE s.folder_id <> m.folder_id",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            had_in.extend(elsewhere.into_iter().filter(|(id, _)| asked.contains(id)));
+        }
         Ok(Self {
             messages,
+            had_in,
             folders,
             bins,
             folder: None,
@@ -87,17 +105,19 @@ impl Deletion {
     }
 
     /// The messages that are still here, but not where the user saw them when they were asked: moved
-    /// since, also when only a page of another folder says so yet, or with a folder that left its bin.
+    /// since, also when only a page of another folder says so yet, elsewhere and then back here, or with a folder that left
+    /// its bin.
     pub(crate) fn moved(&self, db: Db<'_>) -> Result<Vec<i64>, StoreError> {
         let left = self.left(db)?;
         let mut moved = Vec::new();
         for (id, shown_in) in &self.messages {
             let now: Option<(i64, bool)> = db.first(
                 &format!(
-                    "SELECT folder_id, {} FROM messages AS m WHERE id = ?1",
-                    overlay::IS_DOUBTED
+                    "SELECT folder_id, {} OR {} FROM messages AS m WHERE id = ?1",
+                    overlay::IS_DOUBTED,
+                    is_elsewhere("?2")
                 ),
-                [id],
+                params![id, self.had_in.get(id)],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if now.is_some_and(|(now_in, is_doubted)| {
@@ -148,6 +168,25 @@ impl Deletion {
     pub fn whole_folder(&self) -> bool {
         self.whole_folder
     }
+}
+
+/// Whether the server has message `m` in another folder than it is shown in, and not in `had_in` either.
+fn is_elsewhere(had_in: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM message_shadows AS e WHERE e.message_id = m.id \
+         AND e.folder_id <> m.folder_id AND e.folder_id IS NOT {had_in})"
+    )
+}
+
+/// Whether message `id` is in `folder` here and, as far as is known, on the server.
+pub(crate) fn is_in(db: Db<'_>, id: i64, folder: i64) -> Result<bool, StoreError> {
+    db.exists(
+        &format!(
+            "SELECT 1 FROM messages AS m WHERE id = ?1 AND folder_id = ?2 AND NOT {}",
+            is_elsewhere("NULL")
+        ),
+        [id, folder],
+    )
 }
 
 /// Whether the user deleted `server_id` for good and the server has it, as it says, in `folder`,
@@ -236,7 +275,7 @@ pub(crate) fn delete(
     db.connection
         .execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS deleting (id INTEGER PRIMARY KEY, shown_in INTEGER, \
-             bin INTEGER) STRICT; DELETE FROM deleting;",
+             bin INTEGER, had_in INTEGER) STRICT; DELETE FROM deleting;",
         )
         .map_err(|error| StoreError::from_sqlite(db.path, error))?;
     let left = deletion.left(db)?;
@@ -246,8 +285,13 @@ pub(crate) fn delete(
     for (id, shown_in) in &deletion.messages {
         if !left.contains(shown_in) {
             db.run(
-                "INSERT OR IGNORE INTO deleting (id, shown_in, bin) VALUES (?1, ?2, ?3)",
-                params![id, shown_in, deletion.bins.get(shown_in)],
+                "INSERT OR IGNORE INTO deleting (id, shown_in, bin, had_in) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    id,
+                    shown_in,
+                    deletion.bins.get(shown_in),
+                    deletion.had_in.get(id)
+                ],
             )?;
         }
     }
@@ -255,8 +299,9 @@ pub(crate) fn delete(
     db.run(
         &format!(
             "DELETE FROM deleting WHERE NOT EXISTS (SELECT 1 FROM messages AS m \
-             WHERE m.id = deleting.id AND m.folder_id = deleting.shown_in AND NOT ({}))",
-            overlay::IS_DOUBTED
+             WHERE m.id = deleting.id AND m.folder_id = deleting.shown_in AND NOT ({}) AND NOT {})",
+            overlay::IS_DOUBTED,
+            is_elsewhere("deleting.had_in")
         ),
         [],
     )?;

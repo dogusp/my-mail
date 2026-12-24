@@ -41,6 +41,8 @@ Item {
         color: row.marked ? Theme.selection
              : row.available && press.pressed ? Theme.press
              : row.available && hover.hovered ? Theme.hover : Theme.none
+        border.width: Theme.contrast && row.marked ? Theme.contrastFrame : 0
+        border.color: Theme.accent
     }
 
     Item {
@@ -132,7 +134,7 @@ Item {
 
     Accessible.role: Accessible.ListItem
     Accessible.name: spokenName
-    Accessible.description: keys.length > 0 && keys !== "Enter" ? "Shortcut: " + keys : ""
+    Accessible.description: keys.length > 0 && keys !== "Enter" ? "Shortcut: " + Session.shownKeys(keys) : ""
     Accessible.selectable: available
     Accessible.selected: marked
     Accessible.onPressAction: if (available) activated()

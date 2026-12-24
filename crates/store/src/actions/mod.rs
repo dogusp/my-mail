@@ -12,7 +12,7 @@ use std::path::Path;
 use my_mail_model::{
     AccountId, ActionKind, CategoryColour, CategoryName, Classification, DraftId, FailureReason,
     FlagDates, FolderId, FolderName, FolderRole, Grouping, ListScope, ListView, MailAction,
-    MessageId, RemoteMessage, ServerId, StepId, Subject, Timestamp,
+    MessageId, RemoteMessage, RuleId, ServerId, StepId, Subject, Timestamp,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -651,6 +651,55 @@ pub(crate) fn act(
     let mut doing = Doing::begin(db, kind)?;
     do_to(&mut doing, &ids, action, now)?;
     doing.finish(true)
+}
+
+/// Does all of `actions` to `messages` as one step. With `rule` it is of a rule that ran by itself: it is not in the user's history, and what
+/// fails of it is said at the rule.
+pub(crate) fn rule_step(
+    db: Db<'_>,
+    messages: &[MessageId],
+    actions: &[MailAction],
+    rule: Option<RuleId>,
+    now: Timestamp,
+) -> Result<Acted, StoreError> {
+    let is_place =
+        |action: &&MailAction| matches!(action, MailAction::MoveTo(_) | MailAction::Delete);
+    // Where it went says more than that it was marked as read.
+    let Some(first) = actions.iter().find(is_place).or(actions.first()) else {
+        return Ok(Acted::default());
+    };
+    let kind = match first {
+        MailAction::MoveTo(folder) => ActionKind::Move {
+            folder: organise::folder(db, folder.raw())?
+                .map(|known| FolderName::new(&known.placed.name))
+                .unwrap_or_default(),
+        },
+        MailAction::Flag(change) => ActionKind::Flag(*change),
+        MailAction::Read(read) => ActionKind::Read(*read),
+        MailAction::Categories { add, remove } => ActionKind::Categories {
+            added: add.clone(),
+            removed: remove.clone(),
+        },
+        // The other actions are none a rule has.
+        _ => ActionKind::Delete,
+    };
+    let mut ids = Vec::with_capacity(messages.len());
+    for id in messages {
+        if overlay::identity(db, id.raw())?.is_some() {
+            ids.push(id.raw());
+        }
+    }
+    let mut doing = Doing::begin(db, kind)?;
+    for action in actions {
+        do_to(&mut doing, &ids, action, now)?;
+    }
+    // One message that is moved, flagged and read is one message.
+    let changed = doing.touched.messages.len() + doing.touched.removed.len();
+    doing.changed = u32::try_from(changed).unwrap_or(u32::MAX);
+    if let Some(rule) = rule {
+        crate::rules::made_step(db, doing.step, rule)?;
+    }
+    doing.finish(rule.is_none())
 }
 
 fn ask(db: Db<'_>, ids: &[i64]) -> Result<Acted, StoreError> {
@@ -1467,7 +1516,7 @@ pub fn can_try_again(reason: FailureReason) -> bool {
 
 /// Does again what failed of step `step`, each part of it whose own reason can pass; the others are
 /// told again. What was to be deleted for good is so only where the user saw it when they said yes: a
-/// message that is somewhere else by now, or whose folder was taken out of Deleted Items, was rescued.
+/// message that is somewhere else by now, here or on the server, or whose folder was taken out of Deleted Items, was rescued.
 pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acted, StoreError> {
     let Some(was) = steps::load(db, step.raw())? else {
         return Ok(Acted::default());
@@ -1494,10 +1543,9 @@ pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acte
         }
         let changed = match &done.became {
             Value::Gone => {
-                let shown_in = overlay::shown(db, id)?.and_then(|now| now.folder);
                 match done.seen {
                     Some((seen_in, bin))
-                        if shown_in == Some(seen_in)
+                        if deletions::is_in(db, id, seen_in)?
                             && (bin.is_none() || organise::bin(db, seen_in)? == bin) =>
                     {
                         to_delete.push((id, seen_in));

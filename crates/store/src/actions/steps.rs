@@ -472,6 +472,13 @@ pub(crate) fn failures(db: Db<'_>) -> Result<Vec<StepFailure>, StoreError> {
             (None, Some(common)) => common,
             (None, None) => continue,
         };
+        if let Some(rule) = crate::rules::of_step(db, id)? {
+            // Nobody did this a moment ago: it is said where the rule is shown.
+            let is_folder_gone = reason_from_column(&reason) == FailureReason::FolderGone;
+            crate::rules::step_failed(db, rule, is_folder_gone)?;
+            db.run("UPDATE action_steps SET told = 1 WHERE id = ?1", [id])?;
+            continue;
+        }
         let folders = db.all(
             "SELECT DISTINCT f.name FROM step_changes AS c \
              JOIN messages AS m ON m.id = c.message_id JOIN folders AS f ON f.id = m.folder_id \

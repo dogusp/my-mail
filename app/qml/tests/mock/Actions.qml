@@ -82,6 +82,7 @@ QtObject {
                 line(1, "automatic-replies", "Automatic replies…", "", "away", true),
                 line(2, "open-settings", "Settings", "Ctrl+,", "settings", true),
                 line(2, "shortcuts", "Keyboard shortcuts", "?", "keyboard", true),
+                line(3, "new-version", "Check for a new version…", "", "new-version", true),
                 line(3, "about", "About my-mail", "", "info", true)]
     }
 

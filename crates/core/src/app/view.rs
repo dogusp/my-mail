@@ -5,6 +5,7 @@ use std::fmt;
 use my_mail_compose::{MailLink, Recipient};
 use my_mail_model::{DraftId, MessageId, Timestamp};
 
+use super::newest::NewVersion;
 use crate::ParentWindow;
 
 /// A key the first days teach (DESIGN §3.23).
@@ -51,6 +52,8 @@ pub enum AppPage {
     Source,
     /// Where a problem is reported: an empty form.
     Report,
+    /// The newest version, to be downloaded.
+    Newest,
 }
 
 impl AppPage {
@@ -60,6 +63,7 @@ impl AppPage {
         match self {
             Self::Source => crate::REPOSITORY,
             Self::Report => concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"),
+            Self::Newest => concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"),
         }
     }
 }
@@ -103,6 +107,11 @@ pub enum AppCommand {
         /// `Wayland` or `X11`.
         window_system: String,
     },
+    /// The user wants to know whether there is a newer my-mail. The only command that has GitHub asked; answered with
+    /// [`AppEvent::NewVersion`], once however often it is sent meanwhile.
+    AskForNewVersion,
+    /// The user does not want to know any more: no answer comes.
+    StopAsking,
     /// Open a page about my-mail in the browser.
     OpenPage {
         /// Which.
@@ -131,6 +140,8 @@ impl fmt::Debug for AppCommand {
             Self::ShortcutUsed(_) => "ShortcutUsed",
             Self::GotIt => "GotIt",
             Self::QueryDetails { .. } => "QueryDetails",
+            Self::AskForNewVersion => "AskForNewVersion",
+            Self::StopAsking => "StopAsking",
             Self::OpenPage { .. } => "OpenPage",
             Self::OpenLink { .. } => "OpenLink",
         })
@@ -150,10 +161,43 @@ pub struct Stopped {
     pub messages: Vec<MessageId>,
 }
 
+/// What a start of my-mail can ask for beside a mail to a link's address: the lines of its icon's menu in Windows' taskbar
+/// (DESIGN §3.45).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    /// Write a new mail.
+    NewMail,
+    /// Look for a mail.
+    Search,
+}
+
+impl Task {
+    /// All of them, in their order in the menu.
+    pub const ALL: [Self; 2] = [Self::NewMail, Self::Search];
+
+    /// The option of the command line that asks for it. It also goes where the link does ([`AppConfig::link`]), on to the my-mail
+    /// that runs: no link looks like it.
+    ///
+    /// [`AppConfig::link`]: crate::AppConfig::link
+    #[must_use]
+    pub const fn option(self) -> &'static str {
+        match self {
+            Self::NewMail => "--new-mail",
+            Self::Search => "--search",
+        }
+    }
+
+    /// The task that this asks for.
+    #[must_use]
+    pub fn of(option: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|task| task.option() == option)
+    }
+}
+
 /// How this run starts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Started {
-    /// my-mail was started by a mail link and there is an account: only the writing window opens.
+    /// my-mail was started by a mail link, or to write a new mail, and there is an account: only the writing window opens.
     pub only_writing: bool,
     /// The last run ended unexpectedly.
     pub stopped: Option<Stopped>,
@@ -189,6 +233,13 @@ pub enum AppEvent {
         /// The XDG activation token to raise it with.
         activation: Option<String>,
     },
+    /// my-mail was started to do this. There is an account.
+    Task {
+        /// What.
+        task: Task,
+        /// The XDG activation token to raise a window with.
+        activation: Option<String>,
+    },
     /// Ask whether mail links are to open in my-mail.
     AskAboutMailLinks,
     /// The desktop could not be asked to open a link.
@@ -197,6 +248,13 @@ pub enum AppEvent {
     KeysLearned,
     /// The text of "Copy details".
     Details(String),
+    /// Whether there is a newer my-mail.
+    NewVersion(NewVersion),
+    /// This version is so many months old: said once a month from the third on.
+    Old {
+        /// Whole months since it was released.
+        months: u32,
+    },
     /// The browser could not be opened for this page.
     PageFailed(AppPage),
     /// A link of a mail being written could not be opened.
@@ -213,10 +271,13 @@ impl AppEvent {
             Self::LinkWaits { .. } => "App.LinkWaits",
             Self::BadLink { .. } => "App.BadLink",
             Self::Raise { .. } => "App.Raise",
+            Self::Task { .. } => "App.Task",
             Self::AskAboutMailLinks => "App.AskAboutMailLinks",
             Self::TryMailLinkFailed => "App.TryMailLinkFailed",
             Self::KeysLearned => "App.KeysLearned",
             Self::Details(_) => "App.Details",
+            Self::NewVersion(_) => "App.NewVersion",
+            Self::Old { .. } => "App.Old",
             Self::PageFailed(_) => "App.PageFailed",
             Self::LinkFailed => "App.LinkFailed",
         }

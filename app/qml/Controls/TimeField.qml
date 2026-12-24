@@ -33,8 +33,8 @@ T.TextField {
     font.family: Theme.fontFamily
     font.pixelSize: Theme.textMd
     color: enabled ? Theme.text : Theme.faint
-    selectionColor: Theme.selection
-    selectedTextColor: Theme.text
+    selectionColor: Theme.textMarked
+    selectedTextColor: Theme.textMarkedOn
 
     // A 12-hour clock needs more room ("12:30 PM").
     TextMetrics {

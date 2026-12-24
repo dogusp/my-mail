@@ -17,6 +17,9 @@ Rectangle {
     implicitHeight: size
     radius: size / 2
     color: Theme.avatar
+    // An outline in a contrast theme (§3.45), which has no colour for it.
+    border.width: Theme.contrast ? Theme.borderWidth : 0
+    border.color: Theme.borderStrong
 
     Text {
         anchors.centerIn: parent

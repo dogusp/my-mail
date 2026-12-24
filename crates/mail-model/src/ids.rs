@@ -189,6 +189,11 @@ local_id! {
 }
 
 local_id! {
+    /// my-mail's own id for a rule for new mail.
+    RuleId
+}
+
+local_id! {
     /// my-mail's own id for one step the user took: an action, or an undo.
     StepId
 }

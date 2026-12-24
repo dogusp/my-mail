@@ -20,6 +20,7 @@ use crate::mail;
 use crate::notify;
 use crate::reading;
 use crate::replies;
+use crate::rules;
 use crate::search;
 use crate::settings::Keeper;
 use crate::status::StatusCell;
@@ -76,13 +77,14 @@ pub(crate) struct AccountsLink {
     pub(crate) search: Option<mpsc::UnboundedSender<search::Input>>,
 }
 
-/// The hubs of the agenda, of the notifications, of what is kept here and of automatic replies.
+/// The hubs of the agenda, of the notifications, of what is kept here, of automatic replies and of rules.
 #[derive(Debug, Clone)]
 pub(crate) struct Daily {
     pub(crate) agenda: mpsc::UnboundedSender<agenda::Input>,
     pub(crate) notify: mpsc::UnboundedSender<notify::Input>,
     pub(crate) storage: mpsc::UnboundedSender<storage::Input>,
     pub(crate) replies: mpsc::UnboundedSender<replies::Input>,
+    pub(crate) rules: mpsc::UnboundedSender<rules::Input>,
 }
 
 impl Daily {
@@ -112,7 +114,9 @@ impl Daily {
         let _ = self.storage.send(storage::Input::Shutdown(reply));
         let (reply, replies) = oneshot::channel();
         let _ = self.replies.send(replies::Input::Shutdown(reply));
-        let _ = tokio::join!(agenda, notify, storage, replies);
+        let (reply, rules) = oneshot::channel();
+        let _ = self.rules.send(rules::Input::Shutdown(reply));
+        let _ = tokio::join!(agenda, notify, storage, replies, rules);
     }
 }
 
@@ -207,6 +211,27 @@ impl MailCore {
         self.settings = settings;
         self
     }
+
+    /// Opens the desktop's file chooser.
+    fn choose_file(
+        &self,
+        request: u64,
+        choice: crate::FileChoice,
+        window: crate::ParentWindow,
+        events: &EventSink,
+    ) -> Work {
+        let (bus, events) = (self.portal.clone(), events.clone());
+        let mut stopping = self.stopping.subscribe();
+        Box::pin(async move {
+            tokio::select! {
+                chosen = chooser::choose(&bus, &choice, &window) => {
+                    events.emit(Event::FileChosen { request, chosen });
+                }
+                // An open chooser does not keep the application from quitting.
+                _ = stopping.wait_for(|stopping| *stopping) => {}
+            }
+        })
+    }
 }
 
 /// Gives `command` to its hub, as `input` wraps it; without one, `alone` answers it.
@@ -267,17 +292,7 @@ impl Handler for MailCore {
                 choice,
                 window,
             } => {
-                let (bus, events) = (self.portal.clone(), events.clone());
-                let mut stopping = self.stopping.subscribe();
-                return Some(Box::pin(async move {
-                    tokio::select! {
-                        chosen = chooser::choose(&bus, &choice, &window) => {
-                            events.emit(Event::FileChosen { request, chosen });
-                        }
-                        // An open chooser does not keep the application from quitting.
-                        _ = stopping.wait_for(|stopping| *stopping) => {}
-                    }
-                }));
+                return Some(self.choose_file(request, choice, window, events));
             }
             Command::Mail(command) => {
                 let hub = self.accounts.as_ref().and_then(|link| link.mail.as_ref());
@@ -325,6 +340,12 @@ impl Handler for MailCore {
                 let hub = self.daily().map(|daily| &daily.replies);
                 route(hub, command, replies::Input::Command, |command| {
                     replies::answer_without_mail(command, events);
+                });
+            }
+            Command::Rules(command) => {
+                let hub = self.daily().map(|daily| &daily.rules);
+                route(hub, command, rules::Input::Command, |command| {
+                    rules::answer_without_mail(command, events);
                 });
             }
             // Without mail there is nothing to be told of.
@@ -871,12 +892,13 @@ mod tests {
 
     #[test]
     fn the_agenda_and_the_notifications_get_their_commands_and_stop_first() {
-        use crate::{AgendaCommand, NotifyCommand, RepliesCommand, StorageCommand};
+        use crate::{AgendaCommand, NotifyCommand, RepliesCommand, RulesCommand, StorageCommand};
         let (inputs, mut manager) = mpsc::unbounded_channel();
         let (agenda, mut agenda_hub) = mpsc::unbounded_channel();
         let (notify, mut notify_hub) = mpsc::unbounded_channel();
         let (storage, mut storage_hub) = mpsc::unbounded_channel();
         let (replies, mut replies_hub) = mpsc::unbounded_channel();
+        let (rules, mut rules_hub) = mpsc::unbounded_channel();
         let link = AccountsLink {
             inputs,
             initial: Vec::new(),
@@ -889,6 +911,7 @@ mod tests {
                 notify,
                 storage,
                 replies,
+                rules,
             }),
             search: None,
         };
@@ -902,6 +925,7 @@ mod tests {
             Command::Notify(active.clone()),
             Command::Storage(StorageCommand::FreeUp),
             Command::Replies(RepliesCommand::Close),
+            Command::Rules(RulesCommand::Close),
         ] {
             assert!(core.handle(command, &events).is_none());
         }
@@ -941,6 +965,14 @@ mod tests {
                 panic!("the automatic replies are told to stop");
             };
             reply.send(()).unwrap();
+            assert!(matches!(
+                rules_hub.recv().await,
+                Some(rules::Input::Command(RulesCommand::Close))
+            ));
+            let Some(rules::Input::Shutdown(reply)) = rules_hub.recv().await else {
+                panic!("the rules are told to stop");
+            };
+            reply.send(()).unwrap();
             // The other one is gone: that holds nothing up.
             assert!(manager.is_empty());
             drop(notify_hub);
@@ -951,18 +983,23 @@ mod tests {
             stopping.await.unwrap();
         });
         drop(agenda_hub);
-        for command in [
-            Command::Agenda(show.clone()),
-            Command::Notify(active.clone()),
-        ] {
+        for command in [Command::Agenda(show), Command::Notify(active)] {
             assert!(
                 core.handle(command, &events).is_none(),
                 "logged, not a failure"
             );
         }
-        // Without mail, commands are answered or ignored.
+    }
+
+    #[test]
+    fn without_mail_the_agenda_and_the_notifications_need_no_hub() {
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let events = EventSink::new(event_tx);
         let mut alone = MailCore::default();
-        for command in [Command::Agenda(show), Command::Notify(active)] {
+        for command in [
+            Command::Agenda(crate::AgendaCommand::Show { shown: true }),
+            Command::Notify(crate::NotifyCommand::WindowActive { active: true }),
+        ] {
             assert!(alone.handle(command, &events).is_none());
         }
     }

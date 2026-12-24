@@ -4,10 +4,13 @@
 //!
 //! Plain data and rules, without a task: the interface calls it on its own thread.
 
+mod mac;
+
 use std::fmt;
 
 use my_mail_model::{AccountId, Classification, FolderId, FolderName, FolderRole, ListScope};
 
+pub use self::mac::signs;
 use crate::mail::SelectionFacts;
 
 /// Where a command is listed among the shortcuts.
@@ -70,7 +73,7 @@ pub struct Command {
     pub id: CommandId,
     /// Its name; [`label`] is what it is called in a situation.
     pub name: &'static str,
-    /// Its keys, the one shown first.
+    /// Its keys on Linux and Windows, the one shown first.
     pub keys: &'static [&'static str],
     /// Its group.
     pub group: Group,
@@ -80,6 +83,58 @@ pub struct Command {
     pub icon: &'static str,
     /// Other words that find it.
     pub words: &'static [&'static str],
+}
+
+impl Command {
+    /// Its keys on the system my-mail runs on, the one shown first.
+    #[must_use]
+    pub const fn own_keys(&self) -> &'static [&'static str] {
+        self.keys_on(Keyboard::OWN)
+    }
+
+    /// Its keys on that system.
+    #[must_use]
+    pub const fn keys_on(&self, keyboard: Keyboard) -> &'static [&'static str] {
+        match mac::keys(self.id) {
+            Some(keys) if matches!(keyboard, Keyboard::Mac) => keys,
+            _ => self.keys,
+        }
+    }
+
+    const fn first_on(&self, keyboard: Keyboard) -> &'static str {
+        match self.keys_on(keyboard) {
+            [first, ..] => first,
+            [] => "",
+        }
+    }
+
+    /// The key that is shown, "" without one.
+    #[must_use]
+    pub const fn shown_keys(&self) -> &'static str {
+        self.first_on(Keyboard::OWN)
+    }
+}
+
+/// Whose keys: the systems have habits and keys of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keyboard {
+    /// Linux.
+    Linux,
+    /// The same, and what Windows itself has for a window.
+    Windows,
+    /// A Mac.
+    Mac,
+}
+
+impl Keyboard {
+    /// The one of the system my-mail runs on.
+    pub const OWN: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "macos") {
+        Self::Mac
+    } else {
+        Self::Linux
+    };
 }
 
 macro_rules! commands {
@@ -179,6 +234,7 @@ commands! {
     AutomaticReplies "automatic-replies" "Automatic replies…" Window Window "away" [] ["out of office", "vacation", "holiday", "away"];
     OpenSettings "open-settings" "Settings" Window Window "settings" ["Ctrl+,"] ["preferences", "options"];
     Shortcuts "shortcuts" "Keyboard shortcuts" Window Window "keyboard" ["?", "Ctrl+?", "F1"] ["keys", "help", "hotkeys"];
+    NewVersion "new-version" "Check for a new version…" Window Window "new-version" [] ["update", "upgrade", "newer"];
     About "about" "About my-mail" Window Window "info" [] ["version", "licence", "license", "help"];
     AddAccount "add-account" "Add an account" Window Window "person" [] ["sign in", "log in"];
     DarkTheme "dark-theme" "Use the dark theme" Window Window "appearance" [] ["night", "black", "appearance"];
@@ -555,7 +611,7 @@ fn lines(
                 },
                 keys: match id {
                     CommandId::DeleteFolder => "Delete",
-                    _ => command.keys.first().copied().unwrap_or(""),
+                    _ => command.shown_keys(),
                 },
                 icon: command.icon,
                 destructive,
@@ -693,7 +749,7 @@ pub fn main_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<Me
         &[C::SyncNow, C::CommandPalette],
         &[C::AutomaticReplies],
         &[C::OpenSettings, C::Shortcuts],
-        &[C::About],
+        &[C::NewVersion, C::About],
     ];
     let line = |group, id: CommandId| MenuLine {
         group,
@@ -702,7 +758,7 @@ pub fn main_menu(now: &Situation, offered: impl Fn(CommandId) -> bool) -> Vec<Me
             C::CommandPalette => "Command palette…".to_owned(),
             id => label(id, now),
         },
-        keys: command(id).keys.first().copied().unwrap_or(""),
+        keys: command(id).shown_keys(),
         icon: command(id).icon,
         destructive: false,
         available: availability(id, now).is_ok(),
@@ -771,7 +827,7 @@ impl PaneLine {
 
     fn of(group: usize, id: CommandId) -> Self {
         let command = command(id);
-        let keys = command.keys.first().copied().unwrap_or("");
+        let keys = command.shown_keys();
         Self::new(group, command.id.id(), command.name, keys)
     }
 
@@ -921,10 +977,16 @@ pub struct Shortcut {
 /// not in it.
 #[must_use]
 pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
+    shortcuts_on(Keyboard::OWN)
+}
+
+/// The same on that system. What has no key there is not in it.
+#[must_use]
+pub fn shortcuts_on(keyboard: Keyboard) -> Vec<(Group, Vec<Shortcut>)> {
     use CommandId as C;
     let named = |id: CommandId, name: &'static str| Shortcut {
         name,
-        keys: command(id).keys.first().copied().unwrap_or(""),
+        keys: command(id).first_on(keyboard),
     };
     let own = |ids: &[CommandId]| -> Vec<Shortcut> {
         ids.iter()
@@ -932,7 +994,12 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
             .collect()
     };
     let keys = |name, keys| Shortcut { name, keys };
-    vec![
+    // What is no command has its keys here, and others on a Mac.
+    let or = |name, everywhere, mac| match keyboard {
+        Keyboard::Mac => keys(name, mac),
+        _ => keys(name, everywhere),
+    };
+    let mut groups = vec![
         (Group::Messages, {
             let mut lines = own(&[C::Archive, C::Delete, C::DeleteForever, C::Move, C::Snooze]);
             lines.push(named(C::ToggleFlag, "Flag or clear the flag"));
@@ -955,7 +1022,7 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
                 C::ShowCalendar,
             ]));
             // From a message that stands in the list's place.
-            lines.push(keys("Back to the list", "Alt+Left"));
+            lines.push(or("Back to the list", "Alt+Left", "Ctrl+["));
             lines
         }),
         (
@@ -963,17 +1030,17 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
             vec![
                 named(C::NewFolder, "New folder"),
                 named(C::RenameFolder, "Rename"),
-                keys("Delete", "Delete"),
+                or("Delete", "Delete", "Backspace"),
             ],
         ),
         (
             Group::Selecting,
             vec![
                 keys("Add the next one", "Shift+Down"),
-                keys("This one on or off", "Ctrl+Space"),
+                or("This one on or off", "Ctrl+Space", "Ctrl+Return"),
                 keys("All", "Ctrl+A"),
                 keys("Open a conversation", "Right"),
-                keys("Menu", "Shift+F10"),
+                or("Menu", "Shift+F10", "Meta+Return"),
             ],
         ),
         (Group::Window, {
@@ -989,7 +1056,18 @@ pub fn shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
             lines.push(named(C::Shortcuts, "This list"));
             lines
         }),
-    ]
+    ];
+    for (group, lines) in &mut groups {
+        lines.retain(|line| !line.keys.is_empty());
+        if keyboard == Keyboard::Windows && *group == Group::Window {
+            lines.extend([
+                keys("Close", "Alt+F4"),
+                keys("Window menu", "Alt+Space"),
+                keys("Snap layouts", "Win+Z"),
+            ]);
+        }
+    }
+    groups
 }
 
 /// Whether the window of a single message has this command: what is done with a message, how large it
@@ -1013,21 +1091,30 @@ pub fn in_message_window(id: CommandId) -> bool {
 /// The shortcut list of the window of a single message: the keys that work there.
 #[must_use]
 pub fn message_window_shortcuts() -> Vec<(Group, Vec<Shortcut>)> {
-    let mut groups = shortcuts();
+    message_window_shortcuts_on(Keyboard::OWN)
+}
+
+/// The same on that system.
+#[must_use]
+pub fn message_window_shortcuts_on(keyboard: Keyboard) -> Vec<(Group, Vec<Shortcut>)> {
+    let mut groups = shortcuts_on(keyboard);
     groups.retain(|(group, _)| matches!(group, Group::Messages | Group::Writing | Group::Window));
     for (group, lines) in &mut groups {
         lines.retain(|line| {
             let mut owners = COMMANDS
                 .iter()
-                .filter(|command| command.keys.first() == Some(&line.keys));
+                .filter(|command| command.first_on(keyboard) == line.keys);
             // Zooming in and out share a line.
             owners.clone().next().is_none() || owners.any(|command| in_message_window(command.id))
         });
         if *group == Group::Window {
-            lines.push(Shortcut {
+            let close = Shortcut {
                 name: "Close this window",
                 keys: "Ctrl+W",
-            });
+            };
+            // Before Windows' own.
+            let at = lines.iter().position(|line| line.keys == "Alt+F4");
+            lines.insert(at.unwrap_or(lines.len()), close);
         }
     }
     groups
@@ -1045,8 +1132,9 @@ pub fn find_shortcuts(
     let found = |line: &Shortcut| {
         has(line.name)
             || has(line.keys)
+            || (Keyboard::OWN == Keyboard::Mac && has(&signs(line.keys)))
             || COMMANDS.iter().any(|command| {
-                command.keys.first() == Some(&line.keys)
+                command.own_keys().first() == Some(&line.keys)
                     && command.words.iter().any(|word| has(word))
             })
     };
@@ -1065,6 +1153,7 @@ mod tests {
 
     use my_mail_model::DraftId;
 
+    use super::Keyboard::{Linux, Mac, Windows};
     use super::*;
 
     fn folder(role: FolderRole, name: &str) -> FolderFacts {
@@ -1107,8 +1196,11 @@ mod tests {
 
     #[test]
     fn every_command_is_named_once_and_every_key_belongs_to_one() {
-        let (mut ids, mut keys) = (HashSet::new(), HashSet::new());
+        let (mut ids, mut keys, mut macs) = (HashSet::new(), HashSet::new(), HashSet::new());
         for (index, one) in COMMANDS.iter().enumerate() {
+            for key in one.keys_on(Mac) {
+                assert!(macs.insert(key), "{key} on a Mac");
+            }
             assert_eq!(one.id as usize, index);
             assert_eq!(command(one.id).id, one.id);
             assert!(ids.insert(one.id.id()), "{}", one.id.id());
@@ -1134,6 +1226,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_mac_s_keys_are_the_designs_too() {
+        let design = include_str!("../../../docs/DESIGN.md");
+        let part = |from: &str, to: &str| {
+            let start = design.find(from).unwrap();
+            &design[start..start + design[start..].find(to).unwrap()]
+        };
+        let (table, menu) = (part("### 4.7", "## 5."), part("### 3.46", "### 3.47"));
+        for command in COMMANDS {
+            let Some(first) = mac::keys(command.id) else {
+                continue;
+            };
+            if command.id == CommandId::PreviousTab {
+                // The design writes one of the two.
+                assert_eq!(first, ["Meta+Shift+Tab"]);
+                continue;
+            }
+            let own = first.first().map(|keys| signs(keys)).unwrap_or_default();
+            assert!(
+                table.contains(&own) || menu.contains(&own),
+                "{}: {own}",
+                command.id.id()
+            );
+        }
+        // The menu bar writes the same keys behind what it shares with the list.
+        for id in [
+            CommandId::Reply,
+            CommandId::Archive,
+            CommandId::Move,
+            CommandId::SyncNow,
+        ] {
+            let command = command(id);
+            let name = command.name.replace('…', "").to_lowercase();
+            let shown = format!("{} {}", name, signs(command.first_on(Mac)));
+            let menu = menu.replace('…', "").to_lowercase();
+            assert!(menu.contains(&shown.to_lowercase()), "{shown}");
+        }
+        // Apple's own come first: quit, hide, minimise, the services and the screenshots.
+        for command in COMMANDS {
+            for keys in command.keys_on(Mac) {
+                let taken = [
+                    "Ctrl+Q",
+                    "Ctrl+H",
+                    "Ctrl+M",
+                    "Ctrl+Alt+H",
+                    "Ctrl+Space",
+                    "Ctrl+Shift+Q",
+                    "Ctrl+?",
+                ];
+                assert!(!taken.contains(keys), "{keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_system_lists_its_own_keys() {
+        let find = |keyboard, name: &str| {
+            let groups = shortcuts_on(keyboard);
+            let mut lines = groups.into_iter().flat_map(|(_, lines)| lines);
+            lines.find(|line| line.name == name).map(|line| line.keys)
+        };
+        for (name, linux, windows, mac) in [
+            (
+                "Archive",
+                Some("Backspace"),
+                Some("Backspace"),
+                Some("Meta+E"),
+            ),
+            ("Main menu", Some("F10"), Some("F10"), None),
+            ("Snap layouts", None, Some("Win+Z"), None),
+            (
+                "Back to the list",
+                Some("Alt+Left"),
+                Some("Alt+Left"),
+                Some("Ctrl+["),
+            ),
+        ] {
+            assert_eq!(find(Linux, name), linux, "{name}");
+            assert_eq!(find(Windows, name), windows, "{name}");
+            assert_eq!(find(Mac, name), mac, "{name}");
+        }
+        let groups = message_window_shortcuts_on(Windows);
+        let window: Vec<&str> = groups[2].1.iter().map(|line| line.name).collect();
+        let end = ["Close this window", "Close", "Window menu", "Snap layouts"];
+        assert!(window.ends_with(&end), "{window:?}");
     }
 
     #[test]
@@ -1182,6 +1361,7 @@ mod tests {
                 (1, "Automatic replies…", "", "away"),
                 (2, "Settings", "Ctrl+,", "settings"),
                 (2, "Keyboard shortcuts", "?", "keyboard"),
+                (3, "Check for a new version…", "", "new-version"),
                 (3, "About my-mail", "", "info"),
             ]
         );
@@ -1362,7 +1542,7 @@ mod tests {
         );
         assert_eq!(
             (one[3].text.as_str(), one[3].keys),
-            ("Archive", "Backspace")
+            ("Archive", command(CommandId::Archive).shown_keys())
         );
         // What the interface does not have leaves no hole in the groups.
         let without = message_menu(&selected_in(1, FolderRole::Inbox), |id| {
@@ -1485,7 +1665,7 @@ mod tests {
         );
         let space = menu(PaneRow::Space(Some("Work")));
         assert_eq!(space[0].text, "New folder in Work…");
-        assert_eq!(space[0].keys, "Ctrl+Shift+E");
+        assert_eq!(space[0].keys, command(CommandId::NewFolder).shown_keys());
         assert_eq!(ids(&menu(PaneRow::Space(None))), [(0, "add-account", true)]);
     }
 
@@ -1578,7 +1758,7 @@ mod tests {
 
     #[test]
     fn the_shortcut_list_is_the_boards_and_can_be_searched() {
-        let all = shortcuts();
+        let all = shortcuts_on(Linux);
         let titles: Vec<_> = all
             .iter()
             .map(|(group, _)| (group.title(), group.column()))
@@ -1600,12 +1780,17 @@ mod tests {
                 .all(|line| !line.keys.is_empty())
         );
         let names = |text: &str| -> Vec<&str> {
-            find_shortcuts(shortcuts(), text)
+            find_shortcuts(shortcuts_on(Linux), text)
                 .iter()
                 .flat_map(|(_, lines)| lines.iter().map(|line| line.name))
                 .collect()
         };
-        assert_eq!(names("backsp"), ["Archive"]);
+        if Keyboard::OWN == Mac {
+            let groups = find_shortcuts(shortcuts(), "⌃E");
+            assert_eq!(groups[0].1[0].name, "Archive");
+        } else {
+            assert_eq!(names("backsp"), ["Archive"]);
+        }
         assert_eq!(names(" REPLY"), ["Reply", "Reply all"]);
         assert!(names("spam").is_empty(), "junk has no keys");
         assert!(names("trash").contains(&"Delete"));
@@ -1615,7 +1800,7 @@ mod tests {
 
     #[test]
     fn a_message_window_lists_the_keys_that_work_there_and_no_others() {
-        let groups = message_window_shortcuts();
+        let groups = message_window_shortcuts_on(Linux);
         let titles: Vec<_> = groups.iter().map(|(group, _)| group.title()).collect();
         assert_eq!(titles, ["Messages", "Writing", "Window"]);
         let listed: Vec<&str> = groups
@@ -1623,7 +1808,7 @@ mod tests {
             .flat_map(|(_, lines)| lines.iter().map(|line| line.keys))
             .collect();
         for command in COMMANDS {
-            let Some(keys) = command.keys.first() else {
+            let Some(keys) = command.keys_on(Linux).first() else {
                 continue;
             };
             let zoom = matches!(

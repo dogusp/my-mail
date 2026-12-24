@@ -60,6 +60,7 @@ T.Control {
                 CategoryDot {
                     anchors.centerIn: parent
                     size: Theme.swatch
+                    sample: true
                     colour: cell.modelData.colour
                 }
 

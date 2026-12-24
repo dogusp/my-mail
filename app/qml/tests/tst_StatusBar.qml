@@ -97,6 +97,21 @@ TestCase {
         compare(asked.count, 1)
     }
 
+    function test_the_age_leads_to_about_once() {
+        const h = createTemporaryObject(hostComponent, testCase)
+        const spy = createTemporaryObject(spyComponent, testCase, { target: h.bar, signalName: "ageRequested" })
+        const age = findChild(h.bar, "statusAge")
+        verify(!age.visible)
+        h.status.ageText = "my-mail is 3 months old"
+        verify(age.visible)
+        const folder = findChild(h.bar, "statusFolder")
+        verify(folder.x >= age.x + age.width, "beside each other")
+        verify(h.bar.Accessible.name.includes("my-mail is 3 months old"))
+        mouseClick(age)
+        compare(spy.count, 1)
+        verify(!age.visible, "seen")
+    }
+
     function test_no_state_yet_shows_no_dot() {
         const host = createTemporaryObject(hostComponent, testCase)
         host.status.text = ""

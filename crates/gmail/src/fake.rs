@@ -451,6 +451,21 @@ impl FakeGmail {
         assert!(self.state().remove(id.as_str()));
     }
 
+    /// A filter that is there already or that somebody makes elsewhere: Gmail's own `criteria` and `action`. Returns its id.
+    pub fn add_filter(&self, filter: &Value) -> String {
+        let mut state = self.state();
+        let id = format!("filter-{}", state.next());
+        let mut filter = filter.clone();
+        filter["id"] = json!(id);
+        state.filters.push(filter);
+        id
+    }
+
+    /// Somebody deletes a filter elsewhere.
+    pub fn remove_filter(&self, id: &str) {
+        self.state().filters.retain(|filter| filter["id"] != id);
+    }
+
     /// The user makes a label.
     pub fn add_label(&self, name: &str) -> LabelId {
         let mut state = self.state();

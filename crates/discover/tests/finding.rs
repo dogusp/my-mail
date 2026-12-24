@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use common::{Internet, Mail, Page, Tls, settings_file};
 use my_mail_discover::{
-    Address, Discoverer, Limits, Network, NotFound, Obstacle, Origin, Outcome, Provider, Settings,
-    TestNetwork, Way,
+    Address, Discoverer, Limits, Network, NoFile, NotFound, Obstacle, Origin, Outcome, Provider,
+    Settings, SmallFile, TestNetwork, Way,
 };
 
 const FILE: &str = "autoconfig.example.org/mail/config-v1.1.xml";
@@ -214,6 +214,28 @@ async fn redirects_are_followed_a_little() {
     );
     not_found(look_up(&internet).await);
     assert_private(&internet);
+}
+
+#[tokio::test]
+async fn one_file_that_my_mail_knows_is_fetched_by_the_same_rules() {
+    let internet = Internet::new().await;
+    let network = TestNetwork {
+        dns: internet.dns,
+        ports: internet.ports.clone(),
+        root: internet.root.der.clone(),
+    };
+    let file = SmallFile::for_tests(network, Duration::from_secs(60)).await;
+    let file = file.unwrap();
+    internet.here("example.org");
+    internet.page("example.org/newest", Page::File(b"{}".to_vec()));
+    internet.page("example.org/busy", Page::Status(403));
+    let at = |path: &str| format!("https://example.org/{path}");
+    assert_eq!(file.get(&at("newest")).await, Ok(b"{}".to_vec()));
+    for path in ["busy", "missing"] {
+        assert_eq!(file.get(&at(path)).await, Err(NoFile::NotThere), "{path}");
+    }
+    let plain = file.get("http://example.org/newest").await;
+    assert_eq!(plain, Err(NoFile::NotThere));
 }
 
 #[tokio::test]

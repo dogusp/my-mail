@@ -223,7 +223,7 @@ TestCase {
 
     // --- The main menu -----------------------------------------------------------------------------------
 
-    readonly property list<string> lines: ["sync-now", "command-palette", "automatic-replies", "open-settings", "shortcuts", "about"]
+    readonly property list<string> lines: ["sync-now", "command-palette", "automatic-replies", "open-settings", "shortcuts", "new-version", "about"]
 
     function chosenLine(host) {
         const menu = host.host.mainMenu
@@ -250,7 +250,8 @@ TestCase {
             texts.push(item.text)
             compare(findChild(item, "itemIcon").glyph, item.entry.icon)
         }
-        compare(texts, ["Sync now", "Command palette…", "Automatic replies…", "Settings", "Keyboard shortcuts", "About my-mail"])
+        compare(texts, ["Sync now", "Command palette…", "Automatic replies…", "Settings", "Keyboard shortcuts",
+                        "Check for a new version…", "About my-mail"])
         mouseClick(button)
         tryVerify(() => !menu.visible)
         verify(!button.down)
@@ -282,6 +283,8 @@ TestCase {
         compare(chosenLine(host), "sync-now")
         keyClick(Qt.Key_End)
         compare(chosenLine(host), "about")
+        keyClick(Qt.Key_Up)
+        compare(chosenLine(host), "new-version")
         keyClick(Qt.Key_Up)
         compare(chosenLine(host), "shortcuts")
         keyClick(Qt.Key_S)

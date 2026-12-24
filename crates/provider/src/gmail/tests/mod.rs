@@ -23,7 +23,7 @@ use crate::error::ErrorKind;
 use crate::sync::MessageNews;
 
 /// A new start of my-mail: nothing is in memory.
-pub(super) fn mailbox(gmail: &FakeGmail) -> GmailMailbox {
+pub(crate) fn mailbox(gmail: &FakeGmail) -> GmailMailbox {
     let config = GmailConfig::default()
         .with_endpoint(gmail.endpoint())
         .with_timeouts(Duration::from_secs(5), Duration::from_secs(5))

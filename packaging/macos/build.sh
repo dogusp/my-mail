@@ -124,7 +124,8 @@ for part in Contents/Frameworks/QtCore.framework "$engine/Helpers/QtWebEnginePro
   [[ -e $app/$part ]] || { echo "error: $part is not in the bundle" >&2; missing=1; }
 done
 for name in my-mail my-mail-pst my-mail-seal; do
-  if otool -L -l "$app/Contents/MacOS/$name" | grep -F "$HOME"; then
+  # otool names the file itself above each part, and that one is in this machine's folders.
+  if otool -L -l "$app/Contents/MacOS/$name" | grep -vF "$app/Contents/MacOS/$name (" | grep -F "$HOME"; then
     echo "error: $name looks for libraries in this machine's folders" >&2
     missing=1
   fi

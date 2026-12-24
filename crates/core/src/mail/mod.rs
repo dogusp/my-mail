@@ -24,6 +24,7 @@ use my_mail_model::{AccountId, EmailAddress, FolderRole};
 use my_mail_net::TlsClient;
 use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
+use my_mail_provider::post::Post;
 use my_mail_store::{Store, Touched};
 use my_mail_sync::{Connectivity, SyncConfig};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -103,6 +104,12 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
     /// Where the mail is.
     fn at(&self) -> At {
         At::Microsoft
+    }
+
+    /// The outgoing server by which mails leave the account; `None` where the provider itself is told to send, or for as long as nobody
+    /// knows where that server is.
+    fn outgoing(&self) -> Option<Post> {
+        None
     }
 
     /// How old mail gets into an account at Microsoft, which is by its mail server alone; `None` where that isn't allowed, or isn't

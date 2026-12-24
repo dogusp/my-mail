@@ -280,12 +280,13 @@ FocusScope {
                     rows.currentIndex = 0
                 else if (event.key === Qt.Key_End && rows.count > 0)
                     rows.currentIndex = rows.count - 1
-                else if (event.key === Qt.Key_Delete && event.modifiers === Qt.NoModifier
+                else if ((event.key === Qt.Key_Delete && event.modifiers === Qt.NoModifier || OwnKeys.deletes(event))
                          && rows.count > 0) {
                     // A key held down removes one account, not one after the other.
                     if (!event.isAutoRepeat)
                         accountsPage.removeAccount(current, Qt.TabFocusReason)
                 } else if (event.key === Qt.Key_Menu
+                         || OwnKeys.opensMenu(event)
                          || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))
                          || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
                     accountsPage.openMenu(current, null, true)

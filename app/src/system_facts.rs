@@ -4,8 +4,8 @@
 use std::sync::OnceLock;
 
 use my_mail_core::{
-    AccountsConfig, AppearanceSource, ColorScheme, Contrast, Motion, Reach, Rgb, SystemAppearance,
-    SystemNetwork, SystemTeller, system_facts,
+    AccountsConfig, AppearanceSource, ColorScheme, Contrast, ContrastTheme, Motion, Reach, Rgb,
+    SystemAppearance, SystemNetwork, SystemTeller, system_facts,
 };
 
 use crate::bridge::system_facts::ffi::{SystemReach, SystemScheme, follow_system};
@@ -44,7 +44,9 @@ pub(crate) fn tell_system_look(
     accent: u32,
 ) {
     if let Some(teller) = TELLER.get() {
-        teller.look(look(scheme, high_contrast, reduced_motion, accent));
+        let mut look = look(scheme, high_contrast, reduced_motion, accent);
+        look.contrast_theme = high_contrast.then(contrast_theme).flatten();
+        teller.look(look);
     }
 }
 
@@ -72,7 +74,33 @@ fn look(
             Motion::Normal
         },
         accent: Some(Rgb(red, green, blue)),
+        contrast_theme: None,
     }
+}
+
+/// The colours of the contrast theme that is on. Only Windows has such.
+#[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)] // the other systems have none
+fn contrast_theme() -> Option<ContrastTheme> {
+    use my_mail_system::contrast::{Colour, colour};
+    let one = |which| {
+        let [red, green, blue] = colour(which);
+        Rgb(red, green, blue)
+    };
+    Some(ContrastTheme {
+        window: one(Colour::Window),
+        window_text: one(Colour::WindowText),
+        highlight: one(Colour::Highlight),
+        highlight_text: one(Colour::HighlightText),
+        hotlight: one(Colour::Hotlight),
+        gray_text: one(Colour::GrayText),
+    })
+}
+
+/// The same.
+#[cfg(not(windows))]
+fn contrast_theme() -> Option<ContrastTheme> {
+    None
 }
 
 pub(crate) fn tell_system_network(reach: SystemReach, captive: bool, metered: bool) {
@@ -111,6 +139,7 @@ mod tests {
                 contrast: Contrast::High,
                 motion: Motion::Normal,
                 accent: Some(Rgb(0x12, 0x34, 0xab)),
+                contrast_theme: None,
             }
         );
         let plain = look(SystemScheme::Unknown, false, true, 0xff00_0000);

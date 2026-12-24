@@ -22,7 +22,7 @@ T.Button {
     // The keyboard shortcut for this action, e.g. "Ctrl+B"; empty when it has none.
     property string shortcut
 
-    readonly property string toolTipText: shortcut.length > 0 ? text + " (" + shortcut + ")" : text
+    readonly property string toolTipText: shortcut.length > 0 ? text + " (" + Session.shownKeys(shortcut) + ")" : text
     // Esc hides the tooltip until the pointer and the focus have both left (WCAG 1.4.13).
     property bool toolTipDismissed: false
     readonly property bool toolTipWanted: hovered || visualFocus
@@ -92,7 +92,7 @@ T.Button {
 
     Accessible.role: Accessible.Button
     Accessible.name: text
-    Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
+    Accessible.description: shortcut.length > 0 ? "Shortcut: " + Session.shownKeys(shortcut) : ""
     Accessible.focusable: true
     Accessible.onPressAction: control.click()
 }

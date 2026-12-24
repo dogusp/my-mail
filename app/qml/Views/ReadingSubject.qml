@@ -40,8 +40,8 @@ Item {
         selectByMouse: true
         wrapMode: TextEdit.Wrap
         color: Theme.text
-        selectionColor: Theme.selection
-        selectedTextColor: Theme.text
+        selectionColor: Theme.textMarked
+        selectedTextColor: Theme.textMarkedOn
         font.family: Theme.fontFamily
         font.pixelSize: Theme.titleLg
         font.weight: Theme.weightSemiBold

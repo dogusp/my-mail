@@ -17,11 +17,13 @@ ChoiceGroup {
         required property int index
         required property string modelData
         readonly property bool current: index === options.currentIndex
+        // In a contrast theme the pale fill and the accent's line are those of all the others.
+        readonly property bool lit: Theme.contrast && current && options.enabled
 
         implicitWidth: label.implicitWidth + 2 * Theme.space12
         implicitHeight: Theme.control
         radius: Theme.radiusControl
-        color: current ? (options.enabled ? Theme.selection : Theme.selectionInactive) : hover.hovered ? Theme.hover : Theme.none
+        color: lit ? Theme.accentFill : current ? (options.enabled ? Theme.selection : Theme.selectionInactive) : hover.hovered ? Theme.hover : Theme.none
         border.width: Theme.borderWidth
         border.color: current ? (options.enabled ? Theme.accent : Theme.selectionInactive) : Theme.border
 
@@ -31,7 +33,7 @@ ChoiceGroup {
             anchors.centerIn: parent
             textStyle: Label.Md
             weight: Theme.weightMedium
-            tone: option.current ? Label.Normal : Label.Muted
+            tone: option.lit ? Label.AccentOn : option.current ? Label.Normal : Label.Muted
             text: option.modelData
             Accessible.ignored: true
         }

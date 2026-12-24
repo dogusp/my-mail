@@ -60,6 +60,7 @@ pub mod palette;
 mod reading;
 mod removal;
 mod replies;
+mod rules;
 mod runtime;
 mod search;
 mod settings;
@@ -90,12 +91,12 @@ pub use agenda::{
     MeetingService, MonthDay, Participant, Place, RepeatPattern, Repeats, Trouble, Upcoming,
 };
 pub use app::{
-    AppCommand, AppConfig, AppEvent, AppPage, Started, Stopped, TaughtKey, crash_file,
-    default_state_directory,
+    AppCommand, AppConfig, AppEvent, AppPage, NewVersion, Package, Started, Stopped, Task,
+    TaughtKey, crash_file, default_state_directory, months_since, released,
 };
 pub use appearance::{
-    Appearance, AppearanceReader, AppearanceSource, ColorScheme, Contrast, Look, Motion,
-    SystemAppearance,
+    Appearance, AppearanceReader, AppearanceSource, ColorScheme, Contrast, ContrastTheme, Look,
+    Motion, SystemAppearance,
 };
 pub use chooser::{Chosen, FileChoice};
 pub use command::{Command, CommandSender};
@@ -131,6 +132,9 @@ pub use removal::{HELD_WHILE_IT_RUNS, made_in_the_folder};
 pub use replies::{
     LocalMinute, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm, RepliesMistake,
     RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone,
+};
+pub use rules::{
+    RuleChecked, RuleHome, RuleMistake, RuleRow, RulesCommand, RulesEvent, RulesPage, RulesState,
 };
 pub use runtime::{Core, CoreConfig, MAX_WORKER_THREADS};
 pub use search::{

@@ -7,6 +7,10 @@
 //!   because that is what has to be seen to work. So it runs only on a machine that is thrown away afterwards, which
 //!   `MY_MAIL_THROWAWAY_MACHINE=yes` says (`.github/workflows/ports.yml`).
 //!
+//! There it also looks at what only that system has (`tour/windows_own.rs`, `tour/macos_own.rs`): the title bar, the menu bar, the
+//! number on the icon, a contrast theme, and the names and roles a screen reader gets. All of it is looked at before the test
+//! fails, and `system.txt` beside the pictures has what was found.
+//!
 //! | Variable | |
 //! | --- | --- |
 //! | `MY_MAIL_TOUR_PROGRAM` | another program than the one just built: one that is installed. It has to be a test build |
@@ -45,6 +49,10 @@ trait Desktop {
     fn press(&self, name: &str);
     /// Takes a picture of the screen.
     fn picture(&self, name: &str);
+    /// Looks at what only this system has, and says what is not as it should be. `row` is a message in the list.
+    fn look_at_the_system(&self, row: &str) -> Vec<String>;
+    /// Has the app end, as a user does.
+    fn leave(&self);
 
     /// Waits until something shows with these words in its name.
     fn sees(&self, words: &str) {
@@ -106,7 +114,9 @@ fn signs_in_reads_a_message_and_closes() {
     stage.sees(WORDS);
     stage.picture("3-message");
 
-    stage.press("Close");
+    let faults = stage.look_at_the_system(SUBJECT);
+    stage.leave();
     stage.log().expect("closed cleanly");
     stage.ends();
+    assert!(faults.is_empty(), "{faults:#?}");
 }

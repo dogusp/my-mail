@@ -77,6 +77,11 @@ pub(super) enum Step {
     PastStore(Act, bool),
     /// The next two times a message is put in the outbox, the disk stands still for longer than [`LAST_MOMENT`].
     SlowOutbox,
+    /// The next conversation with an outgoing server ends at one of its steps before the whole message is there.
+    Cut(u8),
+    /// The disk takes one of the notes about a mail that goes through an outgoing server no more, until there is room.
+    Full(u8),
+    Room,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -349,6 +354,26 @@ fn scene() -> impl Strategy<Value = Vec<Step>> {
                     button,
                     pause,
                 ]
+            }
+        ),
+        // An outgoing server hangs up before it has the mail.
+        2 => (any::<u8>(), any::<bool>(), going(), pause()).prop_map(|(at, is_twice, going, pause)| {
+            let cuts = std::iter::repeat_n(Step::Cut(at), if is_twice { 2 } else { 1 });
+            cuts.chain(going).chain([pause]).collect()
+        }),
+        // It cannot be written down how a sending goes, and perhaps my-mail ends before that is mended.
+        2 => (any::<u8>(), end(), proptest::option::of(trouble()), pause(), pause()).prop_map(
+            |(what, end, how, first, then)| {
+                let trouble = how.map(|how| Step::Trouble(Moment::Send, how));
+                let end = end.map(|end| match end {
+                    End::Quit => Step::Quit,
+                    End::Kill => Step::Kill,
+                });
+                let mut steps = Vec::from_iter(trouble);
+                steps.extend([Step::Full(what), Step::Type, Step::Send, first]);
+                steps.extend(end);
+                steps.extend([Step::Room, then]);
+                steps
             }
         ),
         // From is changed while it is being saved.

@@ -48,8 +48,8 @@ Rectangle {
             font.family: Theme.monoFontFamily
             font.pixelSize: Theme.note
             color: Theme.textSoft
-            selectionColor: Theme.selection
-            selectedTextColor: Theme.text
+            selectionColor: Theme.textMarked
+            selectedTextColor: Theme.textMarkedOn
             onTextChanged: flick.contentY = 0
 
             // Read only: the keys scroll, and Tab goes on.

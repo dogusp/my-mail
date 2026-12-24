@@ -12,6 +12,7 @@ Item {
 
     signal signInRequested()
     signal outboxRequested()
+    signal ageRequested()
 
     readonly property color dotColor: {
         switch (status.state) {
@@ -113,11 +114,27 @@ Item {
             onClicked: bar.outboxRequested()
         }
 
+        LinkButton {
+            id: ageLink
+
+            objectName: "statusAge"
+            readonly property Item before: outboxLink.visible ? outboxLink : outboxLink.before
+            visible: bar.status.ageText.length > 0
+            x: before.x + before.width + Theme.space16
+            anchors.verticalCenter: parent.verticalCenter
+            small: true
+            text: bar.status.ageText
+            onClicked: {
+                bar.status.ageSeen()
+                bar.ageRequested()
+            }
+        }
+
         Label {
             id: folderText
 
             objectName: "statusFolder"
-            readonly property Item before: outboxLink.visible ? outboxLink : outboxLink.before
+            readonly property Item before: ageLink.visible ? ageLink : ageLink.before
             x: before.x + before.width + Theme.space16
             width: Math.max(0, Math.min(implicitWidth, parent.width - x))
             anchors.verticalCenter: parent.verticalCenter
@@ -150,5 +167,5 @@ Item {
     }
 
     Accessible.role: Accessible.StatusBar
-    Accessible.name: [status.text, status.waitingText, status.outboxText, status.folderText].filter(text => text.length > 0).join(". ")
+    Accessible.name: [status.text, status.waitingText, status.outboxText, status.ageText, status.folderText].filter(text => text.length > 0).join(". ")
 }

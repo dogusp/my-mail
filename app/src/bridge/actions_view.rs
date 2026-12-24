@@ -437,12 +437,7 @@ pub(crate) fn quick_actions(row: i32, acting: &Acting) -> Vec<Entry> {
             Entry {
                 icon: one.icon,
                 on: id == CommandId::ToggleFlag && flagged,
-                ..Entry::new(
-                    0,
-                    id.id(),
-                    label(id, &now),
-                    one.keys.first().copied().unwrap_or(""),
-                )
+                ..Entry::new(0, id.id(), label(id, &now), one.shown_keys())
             }
         })
         .collect()
@@ -554,6 +549,7 @@ mod tests {
                 ("automatic-replies", "away", true),
                 ("open-settings", "settings", true),
                 ("shortcuts", "keyboard", true),
+                ("new-version", "new-version", true),
                 ("about", "info", true),
             ]
         );
@@ -561,7 +557,7 @@ mod tests {
             acting.apply(&sync(account, activity(Activity::NeedsSignIn)));
         }
         assert_eq!(lines(&acting)[0], ("sync-now", "retry", false));
-        assert_eq!(lines(&acting).len(), 6);
+        assert_eq!(lines(&acting).len(), 7);
     }
 
     #[test]

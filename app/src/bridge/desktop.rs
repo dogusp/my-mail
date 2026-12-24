@@ -5,7 +5,7 @@
 use cxx_qt_lib::QString;
 use my_mail_core::ParentWindow;
 
-use crate::raise;
+use crate::{chrome, raise};
 
 #[cxx_qt::bridge]
 pub mod ffi {
@@ -50,6 +50,36 @@ pub mod ffi {
         /// The system's short time format, in Qt's letters.
         #[cxx_name = "systemTimeFormat"]
         fn system_time_format() -> QString;
+
+        /// Puts a number on the application's icon, none for 0.
+        #[allow(dead_code)] // on Windows alone
+        #[cxx_name = "setIconNumber"]
+        fn set_icon_number(number: i32);
+
+        /// The name of the window that has the keyboard, "window" for one without, empty for none of ours.
+        #[allow(dead_code)] // on a Mac alone
+        #[cxx_name = "frontWindow"]
+        fn front_window() -> QString;
+
+        /// Whether the main screen takes keys now.
+        #[allow(dead_code)] // on a Mac alone
+        #[cxx_name = "mainScreenListens"]
+        fn main_screen_listens() -> bool;
+
+        /// What the keyboard writes in: 0 nothing, 1 plain text, 2 the text of a mail.
+        #[allow(dead_code)] // on a Mac alone
+        #[cxx_name = "keyboardWritesIn"]
+        fn keyboard_writes_in() -> i32;
+
+        /// my-mail goes on without a window, and shows the main one when the user comes back.
+        #[allow(dead_code)] // on a Mac alone
+        #[cxx_name = "stayWithoutWindows"]
+        fn stay_without_windows();
+
+        /// Shows the main window again when it was closed.
+        #[allow(dead_code)] // on a Mac alone
+        #[cxx_name = "showMainWindow"]
+        fn show_main_window();
 
         /// Makes the drawing the picture of every window; false when it cannot be drawn.
         #[cxx_name = "setWindowIcon"]
@@ -101,6 +131,7 @@ pub(crate) fn allow_new_window(token: &str) {
 /// Brings the main window to the front because the user clicked a notification; `token` is the
 /// desktop's permission for that, empty for none.
 pub(crate) fn raise_window(token: &str) {
+    chrome::before_raise();
     let time = raise::click_time(token);
     let permission = QString::from(token);
     let window = ffi::raise_main_window(&permission, time.is_none());

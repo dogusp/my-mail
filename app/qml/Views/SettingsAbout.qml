@@ -72,6 +72,11 @@ SettingsPage {
         }
     }
 
+    NewVersion {
+        width: parent.width
+        about: page.about
+    }
+
     Rectangle {
         width: parent.width
         implicitHeight: promise.implicitHeight + 2 * Theme.space12
@@ -113,7 +118,7 @@ SettingsPage {
             textStyle: Label.Note
             tone: Label.Soft
             wrapMode: Text.Wrap
-            text: "my-mail has no server and sends no statistics or crash reports. It talks to Microsoft for your mail, and to a sender's server only for pictures you allow."
+            text: "my-mail has no server and sends no statistics or crash reports. It talks to your mail providers, and to others only for what you ask for: a sender's pictures, a key, a new version."
             // How wide the strong words are: known after the first layout, and new with another text size.
             readonly property real indent: strong.implicitWidth + Theme.space4
 
@@ -212,14 +217,5 @@ SettingsPage {
                 onClicked: page.licencesRequested(false, visualFocus)
             }
         }
-    }
-
-    Label {
-        topPadding: Theme.space16
-        width: parent.width
-        textStyle: Label.Note
-        tone: Label.Muted
-        wrapMode: Text.Wrap
-        text: "my-mail doesn't look for new versions by itself. They are on the project's page."
     }
 }

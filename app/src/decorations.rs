@@ -1,6 +1,7 @@
 //! Whether the desktop can draw a window's title bar, for "Use the desktop's title bar" (DESIGN §3.1).
 //!
-//! On X11 the window manager does, and so do Windows and macOS. A Wayland compositor has to be asked.
+//! On X11 the window manager does, and so does Windows. A Wayland compositor has to be asked. On a Mac the title bar is the
+//! system's anyway, and the switch is not offered (DESIGN §3.46).
 
 #[cfg(unix)]
 mod wayland;
@@ -11,8 +12,7 @@ pub(crate) fn offered(platform: &str) -> bool {
     if platform.starts_with("wayland") {
         return wayland::draws();
     }
-    let _ = platform;
-    true
+    platform != "cocoa"
 }
 
 #[cfg(test)]
@@ -20,9 +20,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn everything_but_wayland_always_draws_them() {
-        for platform in ["xcb", "windows", "cocoa"] {
+    fn a_window_manager_and_windows_always_draw_them() {
+        for platform in ["xcb", "windows"] {
             assert!(offered(platform), "{platform}");
         }
+        assert!(!offered("cocoa"), "it has one bar, which is both");
     }
 }

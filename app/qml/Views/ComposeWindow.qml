@@ -4,14 +4,11 @@ import MyMail
 // The writing window (DESIGN §3.2): the same frame as the main window's, the subject in its title
 // bar, and the writing view. Closing it keeps the draft and asks nothing, unless the core cannot keep
 // it anywhere: then it stays open and says what would be lost.
-Window {
+OwnWindow {
     id: window
 
     required property ComposeParts parts
     readonly property var draft: parts.draft
-    readonly property bool floating: Session.ownTitleBar && visibility !== Window.Maximized && visibility !== Window.FullScreen
-    readonly property bool rounded: floating && Session.compositing
-    readonly property int frameWidth: floating ? Theme.borderWidth : 0
     readonly property alias view: writing
     readonly property alias question: unsaved
     // The core has let the draft go, or the user has: the window may close.
@@ -39,14 +36,10 @@ Window {
                            item ? item.toString().replace(/[_(].*$/, "") : "")
     }
 
-    width: Theme.composeWidth
-    height: Theme.composeHeight
+    firstSize: Qt.size(Theme.composeWidth, Theme.composeHeight)
     minimumWidth: Theme.composeMinWidth
     minimumHeight: Theme.composeMinHeight
     title: draft.subject.length > 0 ? draft.subject : "New message"
-    // With the desktop's title bar the desktop draws the frame, the subject and the buttons.
-    flags: Session.ownTitleBar ? Qt.Window | Qt.FramelessWindowHint : Qt.Window
-    color: Theme.none
 
     onClosing: (close) => {
         if (released)
@@ -74,52 +67,17 @@ Window {
 
             objectName: "composeView"
             anchors.fill: parent
-            anchors.topMargin: Session.ownTitleBar ? Theme.headerHeight : 0
+            anchors.topMargin: Session.ownTitleBar ? Theme.titleArea : 0
             focus: true
             parts: window.parts
             onSignaturesRequested: window.signaturesRequested()
         }
 
-        Item {
-            id: header
-
-            visible: Session.ownTitleBar
+        WindowTitle {
             anchors.left: parent.left
             anchors.right: parent.right
-            height: Theme.headerHeight
-
-            WindowDragArea {
-                anchors.fill: parent
-                hostWindow: window
-                onDoubleTapped: buttons.toggleMaximized()
-            }
-
-            AnyScriptLabel {
-                objectName: "windowTitle"
-                anchors.fill: parent
-                anchors.leftMargin: Theme.titleButtonsZone + Theme.space12
-                anchors.rightMargin: Theme.titleButtonsZone + Theme.space12
-                horizontalAlignment: Text.AlignHCenter
-                textStyle: Label.Md
-                tone: Label.Soft
-                text: window.title
-                elide: Text.ElideRight
-                Accessible.role: Accessible.TitleBar
-            }
-
-            WindowButtons {
-                id: buttons
-
-                hostWindow: window
-                closeText: "Close and keep the draft"
-            }
-
-            Rectangle {
-                width: parent.width
-                height: Theme.borderWidth
-                anchors.bottom: parent.bottom
-                color: Theme.border
-            }
+            hostWindow: window
+            closeText: "Close and keep the draft"
         }
     }
 

@@ -31,6 +31,8 @@ Rectangle {
             topLeftRadius: tile.radius - Theme.borderWidth
             topRightRadius: topLeftRadius
             color: Theme.selection
+            border.width: Theme.contrast ? Theme.borderWidth : 0
+            border.color: Theme.borderStrong
 
             Label {
                 id: monthText

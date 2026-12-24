@@ -296,3 +296,42 @@ async fn only_an_invitation_of_the_mail_itself_is_read() {
         assert_eq!(count(&gmail, "/attachments/"), asked);
     }
 }
+
+#[tokio::test]
+async fn invitations_share_one_limit() {
+    let gmail = FakeGmail::start().await;
+    let mailbox = mailbox(&gmail);
+    let invitation =
+        "--alt\nContent-Type: text/calendar; method=REQUEST\n\nBEGIN:VCALENDAR\nEND:VCALENDAR\n";
+    let of = |name: &str, lines: usize| {
+        let filler = "X-A:b\n".repeat(lines);
+        format!(
+            "--alt\nContent-Type: text/calendar; method=REQUEST\n\nBEGIN:VCALENDAR\nX-NAME:{name}\n{filler}END:VCALENDAR\n"
+        )
+    };
+    // Seven bytes a line: 2.8 MB each of the large ones, of which only one fits in 4 MiB. A small one still does.
+    let parts = [of("one", 400_000), of("two", 400_000), of("three", 1)].concat();
+    assert!(FILES.contains(invitation));
+    let id = server(&gmail.deliver(&raw(&FILES.replace(invitation, &parts)), &["INBOX"]));
+    gmail.texts_apart_from(1);
+    let _ = gmail.take_asked();
+    let body = mailbox.body(&id).await.unwrap().unwrap();
+    let found = body.invitation.expect("those that fit");
+    let names: Vec<_> = ["one", "two", "three"]
+        .into_iter()
+        .filter(|name| {
+            let line = format!("X-NAME:{name}\r\n");
+            found.parts.iter().any(|part| part.text.contains(&line))
+        })
+        .collect();
+    assert_eq!(names, ["one", "three"]);
+    assert_eq!(found.parts.len(), 2);
+    // Whole or not at all: a text that is cut could lack another day, or who is invited.
+    for part in &found.parts {
+        assert!(part.text.trim_end().ends_with("END:VCALENDAR"));
+    }
+    // It could not be had, however often it is asked for, so the message is read to its end.
+    assert!(found.is_whole);
+    // The one that is too large was not asked for: the shown text and two calendars were.
+    assert_eq!(count(&gmail, "/attachments/"), 3);
+}

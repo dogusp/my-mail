@@ -164,8 +164,12 @@ T.TextArea {
     function keyAction(event: var): var {
         // Text that can only be read: selecting, copying and going on are all there is.
         if (readOnly && !event.matches(StandardKey.Copy)
-                && ![Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Menu, Qt.Key_F10].includes(event.key))
+                && ![Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Menu, Qt.Key_F10].includes(event.key) && !OwnKeys.opensMenu(event))
             return null
+        if (OwnKeys.opensMenu(event))
+            return () => menuHere()
+        if (OwnKeys.pastesPlain(event))
+            return () => pasteFrom(false, true)
         if (event.matches(StandardKey.Paste))
             return () => pasteFrom(false, false)
         if (event.matches(StandardKey.Copy))
@@ -196,18 +200,21 @@ T.TextArea {
         case Qt.Key_F10:
             if (event.key === Qt.Key_F10 && event.modifiers !== Qt.ShiftModifier)
                 return null
-            return () => {
-                const at = Editor.pictureAt(textDocument, picture >= 0 ? picture : cursorPosition)
-                if (at >= 0) {
-                    choosePicture(at)
-                    pictureMenuRequested()
-                    return
-                }
-                const cursor = cursorRectangle
-                openMenu(cursorPosition, Qt.point(cursor.x, cursor.y + cursor.height + Theme.space4), true)
-            }
+            return () => menuHere()
         }
         return null
+    }
+
+    // The menu of what the cursor is at, by the keyboard.
+    function menuHere() {
+        const at = Editor.pictureAt(textDocument, picture >= 0 ? picture : cursorPosition)
+        if (at >= 0) {
+            choosePicture(at)
+            pictureMenuRequested()
+            return
+        }
+        const cursor = cursorRectangle
+        openMenu(cursorPosition, Qt.point(cursor.x, cursor.y + cursor.height + Theme.space4), true)
     }
 
     implicitWidth: contentWidth + leftPadding + rightPadding
@@ -220,8 +227,8 @@ T.TextArea {
     font.family: Theme.fontFamily
     font.pixelSize: Theme.textLg
     color: Theme.text
-    selectionColor: Theme.selection
-    selectedTextColor: Theme.text
+    selectionColor: Theme.textMarked
+    selectedTextColor: Theme.textMarkedOn
 
     onCursorPositionChanged: {
         Editor.cursorMoved(textDocument, cursorPosition)

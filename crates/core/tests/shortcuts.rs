@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use my_mail_core::commands::{COMMANDS, message_window_shortcuts, shortcuts};
+use my_mail_core::commands::{COMMANDS, Keyboard, message_window_shortcuts_on, shortcuts_on};
 
 /// Keys of commands that are not in the list.
 const NOT_LISTED: &[(&str, &str)] = &[
@@ -32,6 +32,7 @@ use Key::{Listed, Own};
 const WRITING: &str = "for writing: DESIGN §4.2 and the tooltips there";
 const HERE: &str = "for what has the focus, as in every program";
 const MENU: &str = "in the menu of its row";
+const MAC: &str = "only on a Mac: DESIGN §4.7";
 const TESTED: &str = "asked for only to leave the key alone";
 
 /// The keys the QML files handle, but for the plain ones of [`EVERYWHERE`].
@@ -97,6 +98,10 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("RichTextArea", "Menu", Listed("Shift+F10")),
     ("RichTextArea", "Insert", Own("kept from overwriting")),
     ("RichTextArea", "StandardKey.Copy", Own(HERE)),
+    ("Main", "Ctrl+W", Own(MAC)),
+    ("MainScreen", "Ctrl+[", Own(MAC)),
+    ("OwnKeys", "Backspace", Own(MAC)),
+    ("OwnKeys", "V", Own(MAC)),
     ("RichTextArea", "StandardKey.Cut", Own(HERE)),
     ("RichTextArea", "StandardKey.Paste", Own(HERE)),
     ("RichTextArea", "StandardKey.Redo", Own(HERE)),
@@ -118,9 +123,9 @@ const EVERYWHERE: &[&str] = &[
 
 /// Every key of the two lists; a line can have two.
 fn listed() -> BTreeSet<&'static str> {
-    shortcuts()
+    shortcuts_on(Keyboard::Linux)
         .into_iter()
-        .chain(message_window_shortcuts())
+        .chain(message_window_shortcuts_on(Keyboard::Linux))
         .flat_map(|(_, lines)| lines)
         .flat_map(|line| line.keys.split(" / "))
         .collect()

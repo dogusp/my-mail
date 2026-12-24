@@ -67,6 +67,7 @@ use crate::mail::{self, MailConfig};
 use crate::notify;
 use crate::reading;
 use crate::replies;
+use crate::rules;
 use crate::search;
 use crate::status::StatusCell;
 use crate::storage;
@@ -213,7 +214,8 @@ pub(crate) async fn open(
     }
     .map_err(AccountsError::Store)?;
     let authenticator = Authenticator::new(&config.auth).map_err(AccountsError::Auth)?;
-    let (connectivity, network) = watch::channel(Connectivity::Unknown);
+    let connectivity = status.network();
+    let network = connectivity.subscribe();
     let (metered, is_metered) = watch::channel(false);
     let (told, told_receiver) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(
@@ -312,6 +314,15 @@ impl Around {
             self.network.clone(),
             self.events.clone(),
         );
+        let rules = rules::open(rules::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            mail: Some(mail.inputs.clone()),
+            pace: rules::Pace::default(),
+            events: self.events.clone(),
+        });
         let writing = writing::open(writing::Parts {
             config,
             store: self.store,
@@ -332,6 +343,7 @@ impl Around {
             notify: notify.inputs,
             storage: storage.inputs,
             replies: replies.inputs,
+            rules: rules.inputs,
         });
         vec![
             mail.run,
@@ -342,6 +354,7 @@ impl Around {
             notify.run,
             storage.run,
             replies.run,
+            rules.run,
         ]
     }
 

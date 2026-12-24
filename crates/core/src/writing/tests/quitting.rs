@@ -330,6 +330,26 @@ async fn a_waiting_message_opened_before_the_outbox_was_read_is_taken_back() {
     assert!(bench.graph.sent().is_empty(), "nobody pressed Send since");
 }
 
+/// The drafts are read again after a while. A file that is being copied just then has no row yet, and stays.
+#[tokio::test]
+async fn a_copy_that_is_being_made_outlasts_a_second_reading_of_the_drafts() {
+    let mut bench = Bench::new().await;
+    bench.network.send_replace(Connectivity::Offline);
+    let compose = bench.written("mine").await;
+    bench.sends(compose).await;
+    bench.stop().await;
+
+    bench.config.retry_after = Duration::from_millis(300);
+    bench.rename("drafts", "changed_at", "elsewhere");
+    bench.start();
+    bench.outbox_is_empty().await;
+    let (copy, file) = bench.store.begin_draft_copy().unwrap();
+    bench.rename("drafts", "elsewhere", "changed_at");
+    bench.outbox(|state| *state == OutboxState::Offline).await;
+    bench.store.seal_draft_file(copy, &file).unwrap();
+    bench.stop().await;
+}
+
 /// The clock was set back since a pause was written down: it does not last for days.
 #[tokio::test]
 async fn a_pause_from_before_the_start_ends_soon() {

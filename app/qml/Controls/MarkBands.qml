@@ -91,6 +91,8 @@ Item {
             width: modelData.right - modelData.x
             height: modelData.height
             color: Theme.selection
+            border.width: Theme.contrast ? Theme.borderWidth : 0
+            border.color: Theme.accent
         }
     }
 

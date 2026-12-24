@@ -156,6 +156,12 @@ FocusScope {
     // when its pictures are slow, after this.
     readonly property int patience: 120
     readonly property int longPatience: 1500
+    // How high the page was before its zoom changed, until it has another height. A lower one it tells only while its view
+    // is one pixel high, and on a busy computer it may not have come to its new zoom by then: it is measured again, each
+    // time after twice as long. A page that is as high in every zoom is left alone after that.
+    property real zoomedFrom: -1
+    property int zoomAsks: 0
+    readonly property int patientZoomAsks: 6
     property bool pageLoaded: false
 
     implicitHeight: mail.state === "failed" ? notice.implicitHeight
@@ -251,7 +257,28 @@ FocusScope {
             measuringAgain.restart()
         lastWidth = width
     }
-    onPageZoomChanged: if (shown) measuringAgain.restart()
+    onPageZoomChanged: {
+        if (!shown)
+            return
+        if (zoomedFrom < 0)
+            zoomedFrom = contentHeight
+        zoomAsks = 0
+        zoomingAgain.stop()
+        measuringAgain.restart()
+    }
+
+    // Measured: was it in the new zoom?
+    function lookAtZoom() {
+        if (zoomedFrom < 0)
+            return
+        if (Math.abs(contentHeight - zoomedFrom) >= 1 || zoomAsks === patientZoomAsks) {
+            zoomedFrom = -1
+            return
+        }
+        zoomingAgain.interval = measuringAgain.interval * Math.pow(2, zoomAsks)
+        ++zoomAsks
+        zoomingAgain.restart()
+    }
 
     MailBody {
         id: mail
@@ -261,6 +288,8 @@ FocusScope {
             view.selected = false
             view.marked = false
             view.wanted = -1
+            view.zoomedFrom = -1
+            zoomingAgain.stop()
             ++view.markRound
             view.asking = 0
         }
@@ -298,6 +327,12 @@ FocusScope {
     }
 
     Timer {
+        id: zoomingAgain
+
+        onTriggered: if (view.shown) view.measure()
+    }
+
+    Timer {
         id: nudging
 
         interval: 100
@@ -324,6 +359,7 @@ FocusScope {
             }
             view.sized = true
             view.measuring = false
+            view.lookAtZoom()
             view.fit()
             view.lookSoon()
         }

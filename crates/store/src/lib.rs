@@ -55,6 +55,7 @@ mod paths;
 mod providers;
 mod replies;
 mod roles;
+mod rules;
 mod schema;
 mod search;
 mod space;
@@ -109,6 +110,10 @@ pub use paths::{
     BESIDE_THE_DATABASE, DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, default_data_directory,
 };
 pub use replies::KeptReplies;
+pub use rules::{
+    KeptRule, RuleAccount, RuleDoes, RuleLook, RuleMail, RuleProblem, RuleRun, RuleSaved, RuleSent,
+    RuleStamp, RuleWork, ServerRule, mail_actions,
+};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 pub use search::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, MailQuery, SNIPPET_CHARS,

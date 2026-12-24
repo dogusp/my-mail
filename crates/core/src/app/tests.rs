@@ -1,9 +1,11 @@
 //! The hub over a real state directory, without a bus.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use my_mail_model::{AccountKind, DraftId, MessageId};
+use my_mail_sync::Connectivity;
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -21,10 +23,23 @@ struct Bench {
 
 impl Bench {
     async fn start(directory: &Path, link: Option<&str>, accounts: usize) -> Self {
+        // GitHub is asked by the tests about it alone.
+        Self::start_released(directory, link, accounts, None, silent()).await
+    }
+
+    async fn start_released(
+        directory: &Path,
+        link: Option<&str>,
+        accounts: usize,
+        released: Option<Day>,
+        newest: newest::Ask,
+    ) -> Self {
         let config = AppConfig::default()
             .with_state_directory(directory)
             .started_with(link.map(str::to_owned), None);
-        let application = Application::claim(config).await.unwrap();
+        let mut application = Application::claim(config).await.unwrap();
+        application.released = released;
+        application.newest = newest;
         let status = StatusCell::default();
         status.set_kinds(&vec![summary(AccountKind::WorkOrSchool); accounts]);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -97,6 +112,11 @@ impl Bench {
         self.hub.abort();
         let _ = self.hub.await;
     }
+}
+
+/// Nobody answers.
+fn silent() -> newest::Ask {
+    Arc::new(|| Box::pin(std::future::pending()))
 }
 
 fn to(event: &AppEvent) -> (&str, Option<&str>) {
@@ -271,7 +291,7 @@ async fn a_trial_without_a_desktop_says_so() {
         window: ParentWindow::none(),
     });
     assert_eq!(bench.event().await, AppEvent::TryMailLinkFailed);
-    for page in [AppPage::Source, AppPage::Report] {
+    for page in [AppPage::Source, AppPage::Report, AppPage::Newest] {
         assert!(page.url().starts_with("https://"), "{page:?}");
         bench.send(AppCommand::OpenPage {
             page,
@@ -300,6 +320,28 @@ async fn a_trial_without_a_desktop_says_so() {
     assert!(matches!(bench.event().await, AppEvent::Write { .. }));
 }
 
+#[tokio::test]
+async fn a_task_of_the_icons_menu_is_done_here_or_by_the_one_that_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    for (task, only_writing) in [(Task::NewMail, true), (Task::Search, false)] {
+        let mut bench = Bench::start(dir.path(), Some(task.option()), 1).await;
+        assert_eq!(bench.ready().await.only_writing, only_writing, "{task:?}");
+        let activation = None;
+        assert_eq!(bench.event().await, AppEvent::Task { task, activation });
+        bench.arrive(Some(task.option()), Some("token"));
+        let activation = Some("token".to_owned());
+        assert_eq!(bench.event().await, AppEvent::Task { task, activation });
+        bench.stop().await;
+    }
+    // There is nobody to write from yet.
+    let mut bench = Bench::start(dir.path(), Some(Task::NewMail.option()), 0).await;
+    assert!(!bench.ready().await.only_writing);
+    let activation = None;
+    assert_eq!(bench.event().await, AppEvent::Raise { activation });
+    bench.stop().await;
+    assert_eq!(Task::of("--new-mails"), None);
+}
+
 /// macOS gives a link to the running application, and one it was started for before the window is there.
 #[tokio::test]
 async fn a_link_from_the_system_is_one_of_another_start() {
@@ -320,6 +362,76 @@ async fn a_link_from_the_system_is_one_of_another_start() {
     let bad = bench.event().await;
     assert_eq!(bad, AppEvent::BadLink { activation: None });
     bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_version_is_asked_for_on_a_press_alone_and_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Arc::new(AtomicU32::new(0));
+    let (answer, wait) = watch::channel(false);
+    let ask: newest::Ask = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            let mut wait = wait.clone();
+            Box::pin(async move {
+                let _ = wait.wait_for(|now| *now).await;
+                Ok(br#"{"tag_name": "v999.0.0", "published_at": "2027-02-14T09:30:00Z"}"#.to_vec())
+            })
+        })
+    };
+    let mut bench = Bench::start_released(dir.path(), None, 1, None, ask).await;
+    bench.ready().await;
+    bench.quiet().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "by itself");
+    bench.send(AppCommand::AskForNewVersion);
+    bench.send(AppCommand::AskForNewVersion);
+    bench.quiet().await;
+    // Thought better of it: no answer comes, not even a late one.
+    bench.send(AppCommand::StopAsking);
+    answer.send_replace(true);
+    bench.quiet().await;
+    bench.send(AppCommand::AskForNewVersion);
+    let out = NewVersion::Out {
+        version: "999.0.0".to_owned(),
+        released: Day::new(2027, 2, 14),
+    };
+    assert_eq!(bench.event().await, AppEvent::NewVersion(out));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    bench.quiet().await;
+    // Offline nobody is asked.
+    bench.status.network().send_replace(Connectivity::Offline);
+    bench.send(AppCommand::AskForNewVersion);
+    let offline = AppEvent::NewVersion(NewVersion::Offline);
+    assert_eq!(bench.event().await, offline);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_old_version_says_so_once_a_month() {
+    let dir = tempfile::tempdir().unwrap();
+    let today = crate::times::today(Timestamp::now(), &jiff::tz::TimeZone::system());
+    let ago = |months: i32| Some(crate::times::plus_months(today, -months));
+    let start = async |released| {
+        let mut bench = Bench::start_released(dir.path(), None, 1, released, silent()).await;
+        bench.ready().await;
+        bench
+    };
+    for (released, told) in [
+        (None, None),
+        (ago(2), None),
+        (ago(3), Some(3)),
+        (ago(3), None),
+        (ago(4), Some(4)),
+        (ago(4), None),
+    ] {
+        let mut bench = start(released).await;
+        if let Some(months) = told {
+            assert_eq!(bench.event().await, AppEvent::Old { months });
+        }
+        bench.quiet().await;
+        bench.stop().await;
+    }
 }
 
 #[test]

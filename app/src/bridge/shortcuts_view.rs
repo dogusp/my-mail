@@ -91,7 +91,7 @@ pub(crate) fn sheet(text: &str, in_window: bool) -> Sheet {
     let works = |keys: &str| {
         let mut owners = COMMANDS
             .iter()
-            .filter(|command| command.keys.first() == Some(&keys));
+            .filter(|command| command.own_keys().first() == Some(&keys));
         owners.clone().next().is_none() || owners.any(|command| nothing.offered(command.id))
     };
     let mut sections = Vec::new();
@@ -148,7 +148,7 @@ pub(crate) fn sheet(text: &str, in_window: bool) -> Sheet {
 fn other_word(keys: &str, wanted: &str) -> String {
     COMMANDS
         .iter()
-        .filter(|command| command.keys.first() == Some(&keys))
+        .filter(|command| command.own_keys().first() == Some(&keys))
         .flat_map(|command| command.words)
         .find(|word| found(word, wanted).is_some())
         .map_or_else(String::new, |word| format!("also: {word}"))
@@ -156,6 +156,8 @@ fn other_word(keys: &str, wanted: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use my_mail_core::commands::{CommandId, command};
+
     use super::*;
 
     fn names(sheet: &Sheet) -> Vec<&'static str> {
@@ -183,7 +185,7 @@ mod tests {
         let other = sheet("trash", false);
         assert_eq!(names(&other)[0], "Delete");
         assert_eq!(other.sections[0].lines[0].note, "also: trash");
-        let keys = sheet("backspace", false);
+        let keys = sheet(command(CommandId::Archive).shown_keys(), false);
         assert_eq!(names(&keys), ["Archive"]);
         assert_eq!(keys.sections[0].lines[0].note, "");
         let none = sheet("xyz", false);

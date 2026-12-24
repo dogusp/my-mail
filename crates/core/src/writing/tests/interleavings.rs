@@ -70,7 +70,6 @@ async fn what_went_wrong_once_does_not_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the hub sends and saves only at Microsoft; steps 5 to 8 of the plan for parcels bring the rest"]
 async fn at_mail_servers_what_went_wrong_once_does_not_again() {
     for steps in cases() {
         run::<Office<false>>(steps).await;
@@ -111,7 +110,6 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "the hub sends and saves only at Microsoft; steps 5 to 8 of the plan for parcels bring the rest"]
     fn at_mail_servers_nothing_is_lost_or_sent_twice(steps in story()) {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

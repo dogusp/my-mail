@@ -6,7 +6,7 @@ use my_mail_core::commands::{CommandId, command};
 use my_mail_core::writing::{DraftId, WritingCommand, WritingEvent};
 use my_mail_core::{
     AccountId, AppCommand, AppEvent, Command, Event, MailLink, MessageId, Recipient, ReminderOf,
-    RepliesCommand, RepliesEvent, Started, Stopped, TaughtKey, Timestamp,
+    RepliesCommand, RepliesEvent, Started, Stopped, Task, TaughtKey, Timestamp,
 };
 
 use super::mail_data::MailData;
@@ -29,6 +29,10 @@ pub(crate) enum Effect {
     ShowReplies,
     /// A mail to what a link asks for, with the desktop's permission to put it in front.
     Write(Box<MailLink>, String),
+    /// A new mail, with the same permission.
+    New(String),
+    /// The main window does this command.
+    Run(CommandId),
     /// These were open when my-mail stopped, then.
     Drafts(Vec<DraftId>, Timestamp),
     Messages(Vec<MessageId>),
@@ -63,7 +67,14 @@ pub(crate) struct NoticesView {
 
 /// The keys of the first days, as drawn: what they do, and which.
 pub(crate) fn taught() -> [(&'static str, Vec<&'static str>); 5] {
-    let first = |id| command(id).keys.first().copied().into_iter().collect();
+    let first = |id| {
+        command(id)
+            .own_keys()
+            .first()
+            .copied()
+            .into_iter()
+            .collect()
+    };
     TaughtKey::ALL.map(|key| match key {
         // The list's own keys: a list is walked through with them everywhere.
         TaughtKey::Move => ("Next and previous message", vec!["Up", "Down"]),
@@ -204,6 +215,17 @@ impl NoticesView {
                 let activation = activation.clone().unwrap_or_default();
                 vec![Effect::Write(link.clone(), activation)]
             }
+            AppEvent::Task { task, activation } => match task {
+                Task::NewMail => {
+                    self.waiting = None;
+                    vec![Effect::New(activation.clone().unwrap_or_default())]
+                }
+                Task::Search => {
+                    let mut effects = raise(self, activation);
+                    effects.push(Effect::Run(CommandId::Search));
+                    effects
+                }
+            },
             AppEvent::LinkWaits { to } => {
                 self.waiting = Some(to.clone());
                 self.main_window = true;
@@ -522,6 +544,20 @@ mod tests {
     fn the_question_about_links_is_answered_once() {
         let (mut view, ..) = view();
         assert_eq!(view.answer_links(), [] as [Effect; 0]);
+        let task = |task| AppEvent::Task {
+            task,
+            activation: Some("token".to_owned()),
+        };
+        let new = told(&mut view, task(Task::NewMail));
+        assert_eq!(new, [Effect::New("token".to_owned())]);
+        let search = told(&mut view, task(Task::Search));
+        assert_eq!(
+            search,
+            [
+                Effect::Raise("token".to_owned()),
+                Effect::Run(CommandId::Search)
+            ]
+        );
         told(&mut view, AppEvent::AskAboutMailLinks);
         assert!(view.face(&calendar(NOW)).ask_mail_links);
         assert_eq!(view.answer_links(), [app(AppCommand::MailLinksAnswered)]);
@@ -541,9 +577,9 @@ mod tests {
             names.each_ref().map(|(name, keys)| (*name, keys.as_str())),
             [
                 ("Next and previous message", "Up Down"),
-                ("Archive", "Backspace"),
+                ("Archive", command(CommandId::Archive).shown_keys()),
                 ("Reply", "Ctrl+R"),
-                ("Search", "Ctrl+E"),
+                ("Search", command(CommandId::Search).shown_keys()),
                 ("Do anything, by name", "Ctrl+K"),
             ]
         );

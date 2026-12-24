@@ -51,6 +51,21 @@ fn main() -> Result<(), Failure> {
         fs::write(out.join(format!("licence-{number}.txt")), text)?;
     }
     fs::write(out.join("licences.rs"), list)?;
+    released(&root.join("CHANGELOG.md"))?;
+    Ok(())
+}
+
+/// The day this version was released, `YYYY-MM-DD` in the variable `RELEASED`, from its heading in the changelog; empty when
+/// it has none yet.
+fn released(changelog: &Path) -> Result<(), Failure> {
+    println!("cargo::rerun-if-changed={}", changelog.display());
+    let heading = format!("## [{}] - ", variable("CARGO_PKG_VERSION")?);
+    let text = fs::read_to_string(changelog)?;
+    let day = text.lines().find_map(|line| line.strip_prefix(&heading));
+    println!(
+        "cargo::rustc-env=RELEASED={}",
+        day.unwrap_or_default().trim()
+    );
     Ok(())
 }
 

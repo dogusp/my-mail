@@ -10,8 +10,13 @@ QtObject {
     property string outboxText
     property string hint
     property string signInAccount
+    property string ageText
 
     signal announcement(string text)
+
+    function ageSeen() {
+        ageText = ""
+    }
 
     function show(name: string) {
         const words = {

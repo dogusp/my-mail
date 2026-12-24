@@ -997,6 +997,7 @@ fn trouble_with_a_message_is_said_with_what_can_be_done() {
         subject: "Plan".to_owned(),
         account: bench.work.id,
         reason: FailureReason::TooLarge,
+        files: Vec::new(),
     }));
     let told = bench.told();
     assert_eq!(told.text, "Couldn't send “Plan”: it is too large for Work.");

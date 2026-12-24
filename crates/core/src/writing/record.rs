@@ -482,13 +482,14 @@ pub(super) fn graph_id(id: &ServerId) -> Option<my_mail_graph::MessageId> {
 }
 
 /// The words for why a message was not sent.
-const REASONS: [(FailureReason, &str); 11] = [
+const REASONS: [(FailureReason, &str); 12] = [
     (FailureReason::RecipientRefused, "recipient"),
     (FailureReason::TooLarge, "too_large"),
     (FailureReason::SendingNotAllowed, "not_allowed"),
     (FailureReason::FromRefused, "from"),
     (FailureReason::InternationalAddress, "international"),
     (FailureReason::AttachmentFailed, "attachment"),
+    (FailureReason::FileDamaged, "file_damaged"),
     (FailureReason::Refused, "refused"),
     (FailureReason::TriedTooOften, "too_often"),
     (FailureReason::SentElsewhere, "sent_elsewhere"),

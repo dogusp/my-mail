@@ -59,6 +59,7 @@ use listing::Listing;
 use meanwhile::Meanwhile;
 use pages::Reading;
 
+pub(crate) use rules::obstacles;
 pub use rules::{FilterDraft, FilterLock, FilterObstacle, FilterOutcome, FilterRule};
 pub(crate) use search::SearchRest;
 
@@ -237,4 +238,4 @@ fn of_item(error: GmailError) -> NewsError {
 
 #[cfg(test)]
 #[path = "tests/mod.rs"]
-mod tests;
+pub(crate) mod tests;

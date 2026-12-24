@@ -111,7 +111,7 @@ FocusScope {
         rightPadding: clear.visible ? clear.width + 2 * Theme.space6
                     : keys.length > 0 ? Theme.space48 + Theme.space8 : Theme.space10
         text: box.search.text
-        Accessible.description: box.keys.length > 0 ? "Shortcut: " + box.keys : ""
+        Accessible.description: box.keys.length > 0 ? "Shortcut: " + Session.shownKeys(box.keys) : ""
 
         onTextEdited: debounce.restart()
         onActiveFocusChanged: {
@@ -275,6 +275,8 @@ FocusScope {
             anchors.fill: parent
             radius: Theme.radiusControl
             color: press.pressed ? Theme.press : line.marked || hover.hovered ? Theme.hover : Theme.none
+            border.width: Theme.contrast && line.marked ? Theme.borderWidth : 0
+            border.color: Theme.text
         }
         Icon {
             id: lineIcon

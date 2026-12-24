@@ -48,7 +48,7 @@ Item {
         anchors.fill: parent
         radius: surface.dialog ? Theme.radiusLarge : Theme.radiusFloating
         color: surface.dialog ? Theme.pane : Theme.raised
-        border.width: Theme.borderWidth
+        border.width: Theme.floatingFrame
         border.color: Theme.borderStrong
     }
 }

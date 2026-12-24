@@ -20,6 +20,9 @@ Item {
     // The last of its group closes it with a line.
     property bool last: false
     property bool marked: false
+    // The 1 px line over it; none inside a box.
+    property bool ruled: true
+    property int noteStyle: Label.Note
     default property alias control: controlSlot.data
 
     readonly property Item controlItem: controlSlot.children.length > 0 ? controlSlot.children[0] : null
@@ -66,6 +69,7 @@ Item {
     }
 
     Rectangle {
+        visible: row.ruled
         width: parent.width
         height: Theme.borderWidth
         color: Theme.border
@@ -144,7 +148,7 @@ Item {
                 visible: text.length > 0
                 width: parent.width
                 horizontalAlignment: Text.AlignLeft
-                textStyle: Label.Note
+                textStyle: row.noteStyle
                 tone: Label.Muted
                 wrapMode: Text.Wrap
                 text: row.note

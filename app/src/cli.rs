@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::fmt;
 
-use my_mail_core::{ParseThemePreferenceError, ThemePreference};
+use my_mail_core::{ParseThemePreferenceError, Task, ThemePreference};
 
 /// The environment variable that sets the theme when `--theme` is not given.
 pub(crate) const THEME_ENV: &str = "MY_MAIL_THEME";
@@ -28,7 +28,7 @@ pub(crate) struct Options {
     /// The colour theme: from `--theme`, else from `MY_MAIL_THEME`, else as the settings say.
     pub theme: Option<ThemePreference>,
     /// A `mailto:` link to write to, as the desktop hands it over (`Exec=my-mail %u`). It is as it
-    /// came: the core reads it.
+    /// came: the core reads it. Or the option of a [`Task`], which goes the same way.
     pub link: Option<String>,
 }
 
@@ -80,6 +80,8 @@ pub(crate) fn usage() -> String {
          \n\
          Options:\n\
          \x20 --theme <system|light|dark>  Colour theme (default: as in the settings)\n\
+         \x20 --new-mail                   Write a new mail\n\
+         \x20 --search                     Look for a mail\n\
          \x20 -h, --help                   Print this help and exit\n\
          \x20 -V, --version                Print the version and exit\n\
          \n\
@@ -138,7 +140,7 @@ pub(crate) fn parse(
             _ => {
                 if let Some(value) = text.strip_prefix("--theme=") {
                     theme_arg = Some(value.to_owned());
-                } else if is_mail_link(text) {
+                } else if is_mail_link(text) || Task::of(text).is_some() {
                     // The desktop gives one (`%u`); of several, the first.
                     link.get_or_insert_with(|| text.to_owned());
                 }
@@ -227,6 +229,19 @@ mod tests {
         ] {
             assert_eq!(parse(args(&[other]), None), Ok(run(None)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_task_of_the_icons_menu_goes_where_a_link_goes() {
+        for task in ["--new-mail", "--search"] {
+            let Ok(Invocation::Run(options)) = parse(args(&["--theme=dark", task]), None) else {
+                panic!("{task} is not understood");
+            };
+            assert_eq!(options.link.as_deref(), Some(task));
+            assert_eq!(options.theme, Some(ThemePreference::Dark));
+            assert!(usage().contains(task), "{task}");
+        }
+        assert_eq!(parse(args(&["--new-mails"]), None), Ok(run(None)));
     }
 
     #[test]

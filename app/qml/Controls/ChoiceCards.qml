@@ -27,7 +27,8 @@ ChoiceGroup {
         implicitHeight: words.height + 2 * Theme.space12
         radius: Theme.radiusCard
         color: current ? Theme.selection : Theme.none
-        border.width: Theme.borderWidth
+        // A contrast theme has no pale fill and no accent.
+        border.width: Theme.contrast && current ? Theme.contrastFrame : Theme.borderWidth
         border.color: current ? Theme.accent : Theme.border
 
         Rectangle {

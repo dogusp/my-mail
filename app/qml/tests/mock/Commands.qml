@@ -10,7 +10,7 @@ ListModel {
     property list<string> available: []
     property var calls: []
     // The commands whose effect is in the window.
-    readonly property var windowCommands: ["toggle-folders", "main-menu", "automatic-replies", "about", "next-pane", "previous-pane", "open-settings",
+    readonly property var windowCommands: ["toggle-folders", "main-menu", "automatic-replies", "new-version", "about", "next-pane", "previous-pane", "open-settings",
                                            "show-mail", "show-calendar", "search"]
 
     signal requested(string commandId)

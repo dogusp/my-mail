@@ -40,6 +40,7 @@ use my_mail_model::{AccountId, Capabilities, EmailAddress, Identity, MailServer}
 use my_mail_net::{Credential, Host, Reach, TlsClient};
 use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
+use my_mail_provider::post::Post;
 use secrecy::{ExposeSecret as _, SecretString};
 use std::time::Duration;
 
@@ -373,6 +374,10 @@ pub(crate) struct Reached {
     pub(crate) tls: TlsClient,
     /// The same as it is kept: the password for it goes to no other.
     pub(crate) kept: MailServer,
+    /// Where its mails leave.
+    pub(crate) outgoing: my_mail_smtp::Server,
+    /// The same as it is kept: the password for sending goes to no other.
+    pub(crate) outgoing_kept: MailServer,
     /// What it could do when it was asked last.
     pub(crate) can: Capabilities,
 }
@@ -670,6 +675,25 @@ impl<V: Vault> TokenService<V> {
     /// The password for the mail server, read from the keyring once. One that was given for another server is not given out,
     /// however it came here.
     pub(crate) async fn password(&self) -> Result<SecretString, TokenError> {
+        let (secret, server) = self.secret().await?;
+        secret.for_incoming(&server.kept).cloned().ok_or_else(|| {
+            tracing::debug!("the keyring has no password for the account's server");
+            self.mark_needs_sign_in();
+            TokenError::SignInAgain
+        })
+    }
+
+    /// The same for the outgoing server. That there is none says nothing about reading: only what is to be sent waits for one.
+    async fn outgoing_password(&self) -> Result<SecretString, TokenError> {
+        let (secret, server) = self.secret().await?;
+        let password = secret.for_outgoing(&server.outgoing_kept).cloned();
+        password.ok_or_else(|| {
+            tracing::debug!("the keyring has no password for the account's outgoing server");
+            TokenError::SignInAgain
+        })
+    }
+
+    async fn secret(&self) -> Result<(&AccountSecret, &Reached), TokenError> {
         let Way::Password {
             identity,
             secret,
@@ -696,11 +720,7 @@ impl<V: Vault> TokenService<V> {
                 self.tell(Told::Unsettled(self.inner.account));
             }
         }
-        secret.for_incoming(&server.kept).cloned().ok_or_else(|| {
-            tracing::debug!("the keyring has no password for the account's server");
-            self.mark_needs_sign_in();
-            TokenError::SignInAgain
-        })
+        Ok((secret, server))
     }
 
     /// What the keyring gave; without a usable secret the account has to sign in again.
@@ -1019,6 +1039,20 @@ impl<V: Vault> Mailbox for TokenService<V> {
         }
     }
 
+    fn outgoing(&self) -> Option<Post> {
+        let Way::Password {
+            server: Some(server),
+            ..
+        } = &self.inner.way
+        else {
+            return None;
+        };
+        self.is_alive().then(|| {
+            let credentials = AnyCredentials::new(Sending(self.clone()));
+            Post::new(server.tls.clone(), server.outgoing.clone(), credentials)
+        })
+    }
+
     async fn imap_beside_graph(&self, address: &EmailAddress) -> Option<Beside> {
         let shared = &self.inner.shared;
         if !matches!(self.inner.way, Way::Browser { .. })
@@ -1126,6 +1160,31 @@ impl<V: Vault> Credentials for TokenService<V> {
 
     fn refused(&self, _: &Credential) -> impl Future<Output = bool> + Send {
         // Only the user knows another one. That the account needs it says the sync, which hears whether it was the password.
+        std::future::ready(false)
+    }
+}
+
+/// What the account signs in with at its outgoing server.
+struct Sending<V>(TokenService<V>);
+
+impl<V: Vault> Credentials for Sending<V> {
+    async fn credential(&self) -> Result<Credential, CredentialUnavailable> {
+        let Way::Password {
+            server: Some(server),
+            ..
+        } = &self.0.inner.way
+        else {
+            return Err(CredentialUnavailable::new(CredentialProblem::Other, None));
+        };
+        let password = self.0.outgoing_password().await.map_err(no_credential)?;
+        Credential::password(server.outgoing_kept.login(), password).map_err(|error| {
+            // Nothing else was ever saved.
+            CredentialUnavailable::new(CredentialProblem::Other, Some(Box::new(error)))
+        })
+    }
+
+    fn refused(&self, _: &Credential) -> impl Future<Output = bool> + Send {
+        // Only the user knows another one.
         std::future::ready(false)
     }
 }

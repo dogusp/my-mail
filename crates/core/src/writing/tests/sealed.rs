@@ -13,7 +13,8 @@ use my_mail_model::{AccountId, DraftId, EmailAddress, Timestamp};
 use my_mail_store::{Agreed, NewDraft, NewDraftFile, OutboxRow, Store};
 use proptest::prelude::*;
 
-use super::super::carrier::{Handed, Load, NotHanded, Verdict, hand_over};
+use super::super::WritingConfig;
+use super::super::carrier::{Handed, Load, NotHanded, Pauses, hand_over};
 use super::super::record::{Answered, Fields, Thread};
 use super::super::seal::{Bytes, NotSealed, Sealed, Then, look, seal};
 use super::office::Office;
@@ -397,7 +398,8 @@ async fn what_cannot_be_sealed_says_why_and_leaves_nothing() {
 async fn a_file_that_is_not_what_was_attached_does_not_go() {
     let desk = Desk::new().await;
     let id = desk.draft(&to_bo(), "<p>Hi</p>").await;
-    attach(&desk.store, id, "plan.pdf", None, b"The plan").await;
+    let plan = attach(&desk.store, id, "plan.pdf", None, b"The plan").await;
+    attach(&desk.store, id, "notes.txt", None, b"Notes").await;
     send(&desk.store, id).await;
     let place = {
         let row = desk.store.draft(id).await.unwrap().unwrap();
@@ -406,12 +408,7 @@ async fn a_file_that_is_not_what_was_attached_does_not_go() {
     let copies = desk.copies();
     let fails = async |why: &str| {
         let error = desk.seal(id).await.unwrap_err();
-        assert!(matches!(error, NotSealed::File), "{why}: {error:?}");
-        assert_eq!(
-            error.then(),
-            Then::Failed(FailureReason::AttachmentFailed),
-            "{why}"
-        );
+        assert_eq!(error.then(), Then::Damaged(vec![plan]), "{why}: {error:?}");
     };
     std::fs::write(&place, b"The plans").unwrap();
     fails("it is longer").await;
@@ -437,7 +434,7 @@ async fn a_file_that_is_not_what_was_attached_does_not_go() {
     desk.store.add_draft_file(id, far).await.unwrap();
     send(&desk.store, id).await;
     assert!(matches!(desk.seal(id).await, Err(NotSealed::File)));
-    assert_eq!(desk.copies().len(), 0);
+    assert_eq!(desk.copies().len(), 1, "only that of notes.txt");
 }
 
 /// Whoever seals can go at any time: the work ends, and what it wrote goes.
@@ -678,8 +675,12 @@ impl Counter {
     }
 }
 
-fn verdict(handed: &Handed, tries: usize) -> Verdict {
-    handed.verdict(tries, NOW, &PAUSES)
+fn outcome(handed: &Handed, tries: usize) -> Outcome {
+    let pauses = Pauses {
+        passing: &PAUSES,
+        reached: &WritingConfig::default().reached_pauses,
+    };
+    handed.outcome(tries, NOW, pauses)
 }
 
 fn after(seconds: i64) -> Timestamp {
@@ -696,7 +697,7 @@ async fn the_server_gets_the_sealed_bytes_and_everybody() {
     let counter = Counter::with(&fields, "ann@example.org", b"The plan").await;
     let handed = counter.hand().await;
     assert!(matches!(handed, Handed::Accepted), "{handed:?}");
-    assert_eq!(verdict(&handed, 0), Verdict::Ends(Outcome::Accepted));
+    assert_eq!(outcome(&handed, 0), Outcome::Accepted);
     assert_eq!(counter.marks(), 1);
     let taken = counter.post().taken();
     assert_eq!(taken.len(), 1);
@@ -711,16 +712,13 @@ async fn the_server_gets_the_sealed_bytes_and_everybody() {
 /// At every step of the conversation: what is told is what happened, and what waits, waits for the right thing.
 #[tokio::test]
 async fn every_trouble_ends_as_what_it_is() {
-    let later = Verdict::Ends(Outcome::NotAccepted(Wait::Until(after(5))));
-    let again = Verdict::Ends(Outcome::NotAccepted(Wait::Reached(after(5))));
-    let unknown = Verdict::Ends(Outcome::NoAnswer);
-    let refused = |reason| Verdict::Ends(Outcome::Refused(reason));
+    let later = Outcome::NotAccepted(Wait::Until(after(5)));
+    let again = Outcome::NotAccepted(Wait::Reached(after(5)));
+    let unknown = Outcome::NoAnswer;
+    let refused = |reason| Outcome::Refused(reason);
     let steps = [
         (Step::Greeting, refused(FailureReason::Refused)),
-        (
-            Step::SignIn,
-            Verdict::Ends(Outcome::NotAccepted(Wait::SignIn)),
-        ),
+        (Step::SignIn, Outcome::NotAccepted(Wait::SignIn)),
         (Step::Sender, refused(FailureReason::Refused)),
         (Step::Recipient(0), refused(FailureReason::RecipientRefused)),
         (Step::Data, refused(FailureReason::Refused)),
@@ -738,7 +736,7 @@ async fn every_trouble_ends_as_what_it_is() {
             let at = format!("{step:?} {trouble:?}: {handed:?}");
             let is_in_doubt = step == Step::End && trouble == Trouble::Cut;
             let expected = if is_in_doubt { unknown } else { expected };
-            assert_eq!(verdict(&handed, 0), expected, "{at}");
+            assert_eq!(outcome(&handed, 0), expected, "{at}");
             assert_eq!(counter.post().taken().len(), 0, "{at}");
             assert_eq!(counter.marks(), usize::from(step == Step::End), "{at}");
             assert_eq!(counter.post().end_troubles(), 0, "{at}");
@@ -746,7 +744,7 @@ async fn every_trouble_ends_as_what_it_is() {
     }
     counter.post().trouble(Step::End, Trouble::DoneAndCut);
     let handed = counter.hand().await;
-    assert_eq!(verdict(&handed, 0), unknown, "{handed:?}");
+    assert_eq!(outcome(&handed, 0), unknown, "{handed:?}");
     assert_eq!(counter.post().taken().len(), 1, "it was taken all the same");
 }
 
@@ -755,8 +753,8 @@ async fn what_the_server_cannot_take_is_said_by_its_reason() {
     let counter = Counter::new().await;
     counter.post().takes(100, true, true);
     let handed = counter.hand().await;
-    let reason = |reason| Verdict::Ends(Outcome::Refused(reason));
-    assert_eq!(verdict(&handed, 0), reason(FailureReason::TooLarge));
+    let reason = |reason| Outcome::Refused(reason);
+    assert_eq!(outcome(&handed, 0), reason(FailureReason::TooLarge));
 
     let jörg = Fields {
         to: texts(&["jörg@example.org"]),
@@ -767,7 +765,7 @@ async fn what_the_server_cannot_take_is_said_by_its_reason() {
     counter.post().takes(1_000_000, true, false);
     let handed = counter.hand().await;
     let expected = reason(FailureReason::InternationalAddress);
-    assert_eq!(verdict(&handed, 0), expected);
+    assert_eq!(outcome(&handed, 0), expected);
     assert_eq!(counter.marks(), 0);
     counter.post().takes(1_000_000, true, true);
     assert!(matches!(counter.hand().await, Handed::Accepted));
@@ -784,7 +782,11 @@ async fn what_the_server_cannot_take_is_said_by_its_reason() {
     };
     let counter = Counter { load, ..counter };
     let handed = counter.hand().await;
-    assert_eq!(verdict(&handed, 0), Verdict::Anew, "{handed:?}");
+    assert_eq!(
+        outcome(&handed, 0),
+        Outcome::Refused(FailureReason::Refused),
+        "{handed:?}"
+    );
     assert_eq!(counter.post().taken().len(), 0);
 }
 
@@ -816,7 +818,7 @@ async fn bytes_that_are_not_the_sealed_ones_stay_here() {
             "{handed:?}"
         );
         let expected = Outcome::Refused(FailureReason::NotAsAgreed);
-        assert_eq!(verdict(&handed, 0), Verdict::Ends(expected));
+        assert_eq!(outcome(&handed, 0), expected);
     }
     assert_eq!(asked(), before, "the server heard nothing");
     assert_eq!((counter.marks(), counter.post().taken().len()), (0, 0));
@@ -826,16 +828,16 @@ async fn bytes_that_are_not_the_sealed_ones_stay_here() {
 #[tokio::test]
 async fn stopping_and_a_disk_that_refuses_the_mark_send_nothing() {
     let counter = Counter::new().await;
-    let stopped = Verdict::Ends(Outcome::NotMade(Wait::Nothing));
+    let stopped = Outcome::NotMade(Wait::Nothing);
     // Before anything, and while the server is silent.
     let handed = counter.hand_until(ready(())).await;
-    assert_eq!(verdict(&handed, 0), stopped, "{handed:?}");
+    assert_eq!(outcome(&handed, 0), stopped, "{handed:?}");
     assert_eq!(counter.post().commands().len(), 0);
     for step in [Step::Greeting, Step::Sender, Step::Data] {
         counter.post().trouble(step, Trouble::Silence);
         let stop = tokio::time::sleep(Duration::from_millis(300));
         let handed = counter.hand_until(stop).await;
-        assert_eq!(verdict(&handed, 0), stopped, "{step:?}: {handed:?}");
+        assert_eq!(outcome(&handed, 0), stopped, "{step:?}: {handed:?}");
         assert_eq!(counter.post().end_troubles(), 0, "{step:?}: it came there");
     }
     // While the mark is being written, which never ends here.
@@ -850,12 +852,12 @@ async fn stopping_and_a_disk_that_refuses_the_mark_send_nothing() {
         is_reached.await.unwrap();
     };
     let handed = hand_over(store, &post, load, mark, stop).await;
-    assert_eq!(verdict(&handed, 0), stopped, "{handed:?}");
+    assert_eq!(outcome(&handed, 0), stopped, "{handed:?}");
     // The disk refuses it.
     let mark = || ready(Err("the disk is full".into()));
     let handed = hand_over(store, &post, load, mark, pending()).await;
-    let expected = Verdict::Ends(Outcome::NotMade(Wait::Until(after(15))));
-    assert_eq!(verdict(&handed, 1), expected, "{handed:?}");
+    let expected = Outcome::NotMade(Wait::Until(after(15)));
+    assert_eq!(outcome(&handed, 1), expected, "{handed:?}");
     assert_eq!(counter.post().taken().len(), 0);
 
     // After the mark nobody knows, also when my-mail stops waiting.
@@ -869,8 +871,8 @@ async fn stopping_and_a_disk_that_refuses_the_mark_send_nothing() {
 #[tokio::test]
 async fn the_pauses_grow_and_stay_at_the_last() {
     let counter = Counter::new().await;
-    let at = |handed: &Handed, tries| match verdict(handed, tries) {
-        Verdict::Ends(Outcome::NotAccepted(Wait::Until(at) | Wait::Reached(at))) => {
+    let at = |handed: &Handed, tries| match outcome(handed, tries) {
+        Outcome::NotAccepted(Wait::Until(at) | Wait::Reached(at)) => {
             (at.unix_millis() - NOW.unix_millis()) / 1000
         }
         other => panic!("{other:?}"),
@@ -899,5 +901,5 @@ async fn the_pauses_grow_and_stay_at_the_last() {
     let mark = || async { unreachable!("nothing left") };
     let handed = hand_over(&counter.bench.store, &post, &counter.load, mark, pending()).await;
     let expected = Outcome::NotAccepted(Wait::Connection);
-    assert_eq!(verdict(&handed, 0), Verdict::Ends(expected), "{handed:?}");
+    assert_eq!(outcome(&handed, 0), expected, "{handed:?}");
 }

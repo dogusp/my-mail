@@ -16,6 +16,7 @@ use crate::imap::{self, ImapMailbox};
 use crate::paths::FolderPaths;
 use crate::putting::{Hashed, Putting, Source};
 use crate::reading::{Body, DownloadError, DownloadProgress, Found, Search, SearchOn};
+use crate::rules::ServerRules;
 use crate::sync::{
     FolderChanges, FolderNews, FolderRound, Heard, NewsError, NewsPage, PageOf, Placed,
     RenumberedPart, Roles,
@@ -110,6 +111,16 @@ impl<T> Client<T> {
         match self {
             Self::Graph(client) => Some(client),
             Self::Gmail(_) | Self::Imap(_) => None,
+        }
+    }
+
+    /// The rules for new mail the server runs itself; `None` where it runs none that a mail program can reach.
+    #[must_use]
+    pub const fn rules(&self) -> Option<ServerRules<'_, T>> {
+        match self {
+            Self::Graph(client) => Some(ServerRules::graph(client)),
+            Self::Gmail(mailbox) => Some(ServerRules::gmail(mailbox)),
+            Self::Imap(_) => None,
         }
     }
 

@@ -8,13 +8,14 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use my_mail_core::writing::{OutboxMessage, WritingCommand, WritingEvent};
-use my_mail_core::{Activation, Command, Event, SettingChange};
+use my_mail_core::{Activation, Command, Event, MailEvent, SettingChange};
 
 use super::desktop::ffi::follow_active_window;
 use super::desktop::raise_window;
 use super::hub;
 use super::notifications_view::{Effect, NotificationsView, asked, level, level_name};
 use super::sign_in::send;
+use crate::chrome;
 use crate::context;
 use crate::dispatch::Delivery;
 
@@ -34,6 +35,8 @@ pub mod qobject {
         #[qproperty(bool, show_notifications, READ, NOTIFY)]
         #[qproperty(QString, level, READ, NOTIFY)]
         #[qproperty(bool, show_next_meeting, READ, NOTIFY)]
+        #[qproperty(bool, show_icon_number, READ, NOTIFY)]
+        #[qproperty(i32, unread, READ, NOTIFY)]
         type Notifications = super::NotificationsRust;
 
         /// Whether there are notifications at all.
@@ -43,6 +46,10 @@ pub mod qobject {
         /// Whether the next meeting has its card under the folders.
         #[qinvokable]
         fn set_show_next_meeting(self: &Notifications, show: bool);
+
+        /// Whether the number of unread mail is on my-mail's icon.
+        #[qinvokable]
+        fn set_show_icon_number(self: &Notifications, show: bool);
 
         /// How much a notification shows: `full`, `sender` or `hidden`; anything else does nothing.
         #[qinvokable]
@@ -58,6 +65,9 @@ pub struct NotificationsRust {
     show_notifications: bool,
     level: QString,
     show_next_meeting: bool,
+    show_icon_number: bool,
+    /// The unread mail in all inboxes.
+    unread: i32,
     view: NotificationsView,
 }
 
@@ -68,6 +78,8 @@ impl Default for NotificationsRust {
             show_notifications: settings.notifications,
             level: QString::from(level_name(settings.notification_content)),
             show_next_meeting: settings.next_meeting,
+            show_icon_number: settings.icon_number,
+            unread: 0,
             view: NotificationsView::default(),
         }
     }
@@ -93,6 +105,10 @@ impl cxx_qt::Initialize for qobject::Notifications {
                 Event::Writing(WritingEvent::Outbox(messages)) => {
                     let messages = messages.clone();
                     thread.queue(move |notifications| notifications.outbox(&messages))
+                }
+                Event::Mail(MailEvent::Favourites(favourites)) => {
+                    let unread = favourites.counts.all_inboxes_unread;
+                    thread.queue(move |notifications| notifications.unread_mail(unread))
                 }
                 _ => return Delivery::Delivered,
             };
@@ -134,6 +150,7 @@ fn run(effects: impl IntoIterator<Item = Effect>) {
 
 impl qobject::Notifications {
     fn window_active(mut self: Pin<&mut Self>, active: bool) {
+        hub::main_in_front(active);
         let told = self.as_mut().rust_mut().view.window_active(active);
         if told.is_some() {
             tracing::debug!(active, "main window active");
@@ -143,6 +160,24 @@ impl qobject::Notifications {
 
     fn outbox(mut self: Pin<&mut Self>, messages: &[OutboxMessage]) {
         run(self.as_mut().rust_mut().view.outbox(messages));
+    }
+
+    fn unread_mail(mut self: Pin<&mut Self>, unread: u32) {
+        let unread = i32::try_from(unread).unwrap_or(i32::MAX);
+        if self.unread != unread {
+            self.as_mut().rust_mut().unread = unread;
+            self.as_mut().unread_changed();
+            self.show_number();
+        }
+    }
+
+    /// Puts the number on the icon, or takes it away.
+    fn show_number(&self) {
+        chrome::icon_number(if self.show_icon_number {
+            self.unread
+        } else {
+            0
+        });
     }
 
     /// Shows the settings as they are now.
@@ -155,6 +190,11 @@ impl qobject::Notifications {
         if self.show_next_meeting != settings.next_meeting {
             self.as_mut().rust_mut().show_next_meeting = settings.next_meeting;
             self.as_mut().show_next_meeting_changed();
+        }
+        if self.show_icon_number != settings.icon_number {
+            self.as_mut().rust_mut().show_icon_number = settings.icon_number;
+            self.as_mut().show_icon_number_changed();
+            self.show_number();
         }
         let next = QString::from(level_name(settings.notification_content));
         if self.level != next {
@@ -169,6 +209,10 @@ impl qobject::Notifications {
 
     fn set_show_next_meeting(&self, show: bool) {
         hub::change_setting(SettingChange::NextMeeting(show));
+    }
+
+    fn set_show_icon_number(&self, show: bool) {
+        hub::change_setting(SettingChange::IconNumber(show));
     }
 
     fn set_level(&self, name: &QString) {

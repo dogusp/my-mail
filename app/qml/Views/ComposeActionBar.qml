@@ -141,7 +141,7 @@ Item {
             objectName: "discardButton"
             iconName: "delete"
             text: "Discard draft"
-            shortcut: "Ctrl+Shift+D"
+            shortcut: OwnKeys.mac ? "" : "Ctrl+Shift+D"
             onClicked: bar.draft.discard()
         }
     }

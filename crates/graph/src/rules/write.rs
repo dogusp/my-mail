@@ -242,14 +242,29 @@ impl<T: AccessTokens> GraphClient<T> {
         unreachable!("the last look ends it")
     }
 
-    /// Deletes a rule, whatever it says by now: that is what was asked. One that is gone already is a success.
+    /// Deletes a rule, if it is still as in `known`: nothing brings back what somebody wrote into it since. [`RuleOutcome::Gone`]: it is not
+    /// there, whoever deleted it.
     ///
     /// # Errors
     ///
-    /// Any [`GraphError`] but "not found"; [`GraphError::InvalidInput`] for a read-only rule.
-    pub async fn delete_rule(&self, rule: &RuleRecord) -> Result<(), GraphError> {
-        changeable(rule)?;
-        self.gone(&Call::delete(self.rule_url(&rule.id))).await
+    /// Any [`GraphError`], as [`GraphClient::change_rule`]; [`GraphError::InvalidInput`] for a read-only rule.
+    pub async fn delete_rule(&self, known: &RuleRecord) -> Result<RuleOutcome, GraphError> {
+        for look in 1.. {
+            let Some(now) = self.rule(&known.id).await? else {
+                return Ok(RuleOutcome::Gone);
+            };
+            changeable(&now)?;
+            if !now.says_the_same_as(known) || now.is_on != known.is_on {
+                return Ok(RuleOutcome::ChangedElsewhere(Box::new(now)));
+            }
+            let call = Call::delete_checked(self.rule_url(&known.id));
+            match self.gone(&call).await {
+                Ok(()) => return Ok(RuleOutcome::Gone),
+                Err(GraphError::CheckAgain) if look < LOOKS => {}
+                Err(error) => return Err(in_doubt(error)),
+            }
+        }
+        unreachable!("the last look ends it")
     }
 
     /// Puts the rules in this order and returns them as they are then, which the caller shows: when somebody else

@@ -351,6 +351,19 @@ system's browser at the tests' stand-in for Microsoft, opening a formatted messa
 through UI Automation on Windows and the accessibility API on macOS, and pictures are kept with the logs. The same test then runs on the installed
 packages (see "Packages"). It uses the user's real folders and credential store there, so it runs only with
 `MY_MAIL_THROWAWAY_MACHINE=yes`; on Linux it is an ordinary test with folders of its own.
+
+There it also tries what only that system has (`app/tests/tour/{windows,macos}_own.rs`): on Windows the maximised and the snapped
+window against the screen's room, what the title bar answers to the system, a contrast theme switched on and off, and the icon's
+tasks; on a Mac every line of the menu bar, the system's window buttons, full screen, the number in the Dock and the way back from
+there; on both, the names and roles their screen readers get. `system.txt`, `narrator.txt`, `voiceover.txt` and `menu-bar.txt` are
+kept beside the pictures.
+
+Those machines can't show everything. Before a release this is tried by hand:
+
+| Where | What |
+| --- | --- |
+| Windows 11 in a virtual machine | the snap layouts with `Win+Z` and choosing one; `Win+Up` and snapping with 125, 150 and 200 % scaling, and with two screens of different scaling; the taskbar at another edge and hiding itself; `Alt+Space`; the four contrast themes; the number on the icon after an installation; the icon's "New mail" and "Search" while my-mail runs and while it doesn't; a mail read and written with Narrator; keys with `Ctrl+Alt` on a keyboard with AltGr |
+| A Mac | how the buttons stand in the title area, and a double click there with each setting of macOS; every key of the menu bar in the main window, in a message's and in a draft's; Services and the input of accents in the writing window; the Dock's menu; ⌘Q with a mail in its undo time; a mail read and written with VoiceOver; notifications, and the keychain's question after an update |
 A new crate has to be added to one of its groups; its first step says when one is missing.
 
 ## Flatpak
@@ -420,7 +433,7 @@ and connection): `Cargo.lock` already has every crate's checksum. To update thos
 `test-endpoints` feature, which the app's own dev-dependencies turn on, so every `cargo test` and
 `cargo build --all-targets` binary has it. Such a binary reads test-only settings from the
 environment (`MY_MAIL_TEST_IDENTITY_PLATFORM`, a fake identity platform, sign-in address and
-Microsoft Graph; `MY_MAIL_TEST_PICTURE_SERVER`, a server for remote pictures), and a
+Microsoft Graph; `MY_MAIL_TEST_PICTURE_SERVER`, a server for remote pictures; `MY_MAIL_TEST_SYSTEM`, the system whose windows it draws), and a
 release must never ship one. `cargo build --release -p my-mail`, which the manifest runs, does not
 enable the feature, and `packaging/check-release-binary.sh` proves it on the binary itself: it exits
 0 when the binary is clean, 1 when it contains a test hook or the wrong OpenSSL (`my-mail-seal` has ours, nothing else has any), and 2 when the path is missing, empty,

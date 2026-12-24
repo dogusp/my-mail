@@ -37,6 +37,25 @@ pub struct Appearance {
     pub reduce_motion: bool,
     /// The colours of what is in the accent.
     pub accent: AccentTokens,
+    /// The colours that take the place of all of ours (`docs/DESIGN.md` §3.45).
+    pub contrast_theme: Option<ContrastTheme>,
+}
+
+/// The colours of a contrast theme of Windows, each named as there and to be used on its own ground only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContrastTheme {
+    /// The ground.
+    pub window: Rgb,
+    /// Text and lines on it.
+    pub window_text: Rgb,
+    /// What is chosen.
+    pub highlight: Rgb,
+    /// Text on that.
+    pub highlight_text: Rgb,
+    /// A link on the ground.
+    pub hotlight: Rgb,
+    /// What is disabled, on the ground.
+    pub gray_text: Rgb,
 }
 
 /// The user's choices about how it looks.
@@ -72,6 +91,10 @@ impl Appearance {
             ThemePreference::Dark => true,
             ThemePreference::System => system.color_scheme == ColorScheme::PreferDark,
         };
+        // Whether one is dark is in its ground, and what the user chose here doesn't count then.
+        let dark = system
+            .contrast_theme
+            .map_or(dark, |theme| theme.window.is_dark());
         Self {
             dark,
             high_contrast: system.contrast == Contrast::High,
@@ -89,6 +112,7 @@ impl Appearance {
                 },
                 dark,
             ),
+            contrast_theme: system.contrast_theme,
         }
     }
 }
@@ -136,6 +160,8 @@ pub struct SystemAppearance {
     pub motion: Motion,
     /// The accent colour, where the desktop has one (the portal's `accent-color`).
     pub accent: Option<Rgb>,
+    /// The contrast theme that is on, where the system has such.
+    pub contrast_theme: Option<ContrastTheme>,
 }
 
 /// Where the core reads the desktop's appearance preferences.
@@ -299,6 +325,7 @@ mod tests {
             contrast,
             motion,
             accent: None,
+            contrast_theme: None,
         }
     }
 
@@ -342,6 +369,40 @@ mod tests {
             Appearance::resolve(Look::default(), SystemAppearance::default()),
             Appearance::default()
         );
+    }
+
+    #[test]
+    fn a_contrast_theme_is_passed_on_and_says_itself_whether_it_is_dark() {
+        let night = ContrastTheme {
+            window: Rgb(0, 0, 0),
+            window_text: Rgb(255, 255, 255),
+            highlight: Rgb(0x8e, 0xe3, 0xf0),
+            highlight_text: Rgb(0x26, 0x3b, 0x50),
+            hotlight: Rgb(0x75, 0xe9, 0xfc),
+            gray_text: Rgb(0xa6, 0xa6, 0xa6),
+        };
+        let desert = ContrastTheme {
+            window: Rgb(0xff, 0xfa, 0xef),
+            window_text: Rgb(0x3d, 0x3d, 0x3d),
+            ..night
+        };
+        for (theme_there, dark) in [(night, true), (desert, false)] {
+            let there = SystemAppearance {
+                contrast_theme: Some(theme_there),
+                ..system(ColorScheme::NoPreference, Contrast::High, Motion::Normal)
+            };
+            for ours in [
+                ThemePreference::System,
+                ThemePreference::Light,
+                ThemePreference::Dark,
+            ] {
+                let resolved = Appearance::resolve(theme(ours), there);
+                assert_eq!(
+                    (resolved.dark, resolved.contrast_theme),
+                    (dark, Some(theme_there))
+                );
+            }
+        }
     }
 
     #[test]

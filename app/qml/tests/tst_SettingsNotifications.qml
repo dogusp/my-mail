@@ -46,6 +46,24 @@ TestCase {
         return group
     }
 
+    function cleanup() {
+        Session.reset()
+    }
+
+    function test_the_number_on_the_icon() {
+        const host = make()
+        const row = findChild(host, "iconNumberRow")
+        verify(!row.visible, "not on Linux")
+        Session.system = "windows"
+        verify(row.visible)
+        host.notifications.unread = 10
+        compare([row.name, row.note], ["Number on the taskbar icon", "Unread mail in the inboxes, 10 now."])
+        findChild(host, "showIconNumber").toggleRequested(false)
+        compare(host.notifications.calls, ["setShowIconNumber false"])
+        Session.system = "macos"
+        compare(row.name, "Number on the Dock icon")
+    }
+
     function test_the_choices() {
         const host = make()
         const group = options(host)

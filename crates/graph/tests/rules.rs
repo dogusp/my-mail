@@ -279,12 +279,41 @@ async fn a_rule_that_forwards_can_be_stopped_and_not_edited() {
     let outcome = client.switch_rule(forwards, false).await.unwrap();
     assert_eq!(outcome, RuleOutcome::Gone);
     assert_eq!(sent(&server, "PATCH").await.len(), 1);
-    answers(&server, "DELETE", &at, 404, missing).await;
-    client.delete_rule(forwards).await.unwrap();
+}
 
-    let mut read_only = forwards.clone();
-    read_only.is_read_only = true;
-    assert!(client.delete_rule(&read_only).await.is_err());
+#[tokio::test]
+async fn a_rule_is_deleted_only_as_it_was_seen() {
+    let server = MockServer::start().await;
+    let travel = listed(&server).await.remove(0);
+    let client = client(&server);
+    let missing = fixture("error-item-not-found.json", &server);
+    answers(&server, "DELETE", TRAVEL, 204, String::new()).await;
+    for other in [
+        value!({"conditions": {"senderContains": ["boss"]}}),
+        value!({"isEnabled": !travel.is_on}),
+    ] {
+        once(&server, "GET", TRAVEL, 200, changed(&server, &other)).await;
+        let outcome = client.delete_rule(&travel).await.unwrap();
+        assert!(
+            matches!(outcome, RuleOutcome::ChangedElsewhere(_)),
+            "{outcome:?}"
+        );
+    }
+    let read_only = changed(&server, &value!({"isReadOnly": true}));
+    once(&server, "GET", TRAVEL, 200, read_only).await;
+    assert!(client.delete_rule(&travel).await.is_err());
+    once(&server, "GET", TRAVEL, 404, missing).await;
+    assert_eq!(
+        client.delete_rule(&travel).await.unwrap(),
+        RuleOutcome::Gone
+    );
+    assert_eq!(sent(&server, "DELETE").await, [] as [Value; 0]);
+    let same = changed(&server, &value!({}));
+    once(&server, "GET", TRAVEL, 200, same).await;
+    assert_eq!(
+        client.delete_rule(&travel).await.unwrap(),
+        RuleOutcome::Gone
+    );
     assert_eq!(sent(&server, "DELETE").await.len(), 1);
 }
 

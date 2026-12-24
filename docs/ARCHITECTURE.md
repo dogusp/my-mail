@@ -788,25 +788,38 @@ nothing goes out from such an account). The way says when a file is where it has
   leave to try again (§8.1 allows that when it is proven; Graph proves it never). A state in the database that cannot be read
   counts as "may have been sent".
 
-*Sending through a mail server.* The hub has the message made (a **parcel**) as soon as the mail is in the outbox and its window is gone, with or without a connection. What
-follows then, the attempt, is not built yet, so nothing goes out that way.
+*Sending through a mail server.* The hub has the message made (a **parcel**) as soon as the mail is in the outbox and its window is gone, with or without a connection, and
+then hands it to the outgoing server. This way is for accounts at mail servers; Gmail's comes on top of it. Not built yet: looking for a mail of which nobody knows, my-mail's own copy in Sent, and drafts kept at a
+mail server (its window says until then that they are only here).
 
 - A parcel says what it was made of, and is the mail's only while that is what is agreed to. After any other agreement it is made anew; Undo and "Take back" delete it with its bytes.
 - The time to undo does not end before the parcel is there. What the disk refuses is tried again; what only the user can mend (a file that is cut short, a recipient that is none) is said at once.
 - No copy of the draft is saved at the server while the mail waits: another device could send it.
 - A file that only another message has is fetched first (`fetching.rs`). A draft no server knows of is thrown away without asking one.
 - After a restart a mail that was being sent is taken for one that may be out, unless it has parcels and none of them was marked: the mark is written right before the end of the message leaves.
+- **One attempt** (`parcels/handing.rs`): it is written that it begins, and only then a task connects, says whom it is for, gives the bytes, **writes the mark** and lets the end of the message leave. The task
+  writes nothing else. The hub writes what came of it, in one transaction with where the mail is in the outbox, and begins nothing else for the mail while the disk refuses that. What was refused for good is noted beside the
+  database too (`withheld/`): stored is an attempt without a mark, which would go again.
+- Before the mark every end means that nobody has the mail, and it goes again by itself. After it only the server's own no does. **Without an answer it never goes again by itself**: the user is asked. "Send again" sends
+  the same bytes with the same `Message-ID`, so that a program that has both can tell; such a mail may be out for good from then on, and can no longer be changed or sent without a file.
+- Refused for good after that, it is `NotSentAgain`: the first one may have arrived, so nobody says that it did not, and "It was sent" takes it out. When the sealed bytes turn out damaged, "Try again" makes them
+  anew from what was written, but only while nothing of the mail may be out: another one beside it would be a second mail.
+- An account sends one mail after the other. A refused password for sending is not tried again until the account's sign-in changes: servers lock an account after a few.
+- *Quitting*: what is in its time to undo is sent, as at Microsoft. After three quarters of the time quitting has (`quit_patience`) no mail begins, and one that is not marked is ended; the last quarter is for the answers.
+  A report that arrived while the tasks were ended is still read and written down.
 
 - `seal.rs` makes the message, whole, from exactly what the user agreed to: once without a word of Bcc, and, when there is Bcc, once more with it for Sent.
   Each sealing has a `Message-ID` nobody can guess; the Date is the moment of Send. The bytes are flushed, read again from the disk, checked as a server will
   check them, and known by their SHA-256. An attached file goes only while its copy has the bytes it was attached with (`draft_files.sha256`, taken while it is
-  copied, or read again from the disk when it came from a server); with others, as many or not, it is said as of a file that cannot be read. It can be dropped at any time and leaves no file then. What stands against it says what is done (`NotSealed::then`).
+  copied, or read again from the disk when it came from a server). With others, or none, it fails as `FileDamaged`, and `copies.rs` says which files those are, after a restart anew, as only the reason is stored:
+  the user has to attach them again. The same is asked before a file goes up to Microsoft. It can be dropped at any time and leaves no file then. What stands against it says what is done (`NotSealed::then`).
 - `carrier.rs` hands the bytes over once. It reads them whole and compares them before the server hears of them; the mark is written right before the message ends.
-  `Verdict` is what the end means for the outbox. A server that ends the conversation before it has the message is tried again after 5 s, 15 s, 1 min, 5 min, 15 min and
+  `Handed::outcome` is what the end means for the outbox. A server that ends the conversation before it has the message is tried again after 5 s, 15 s, 1 min, 5 min, 15 min and
   then every hour, and that is no try (`Wait::Reached`); neither is what this side stopped (`Outcome::NotMade`).
 - An answer names what it answers itself (`record::Thread`): from the original's header, or, when only its text is kept, by its own `Message-ID`.
 
-`tests/sealed.rs` holds both against a store and an outgoing server that does something wrong at each step; `tests/sealing.rs` holds what the hub does with the first. `tests/upgraded.rs`
+`tests/sealed.rs` holds both against a store and an outgoing server that does something wrong at each step; `tests/sealing.rs` holds what the hub does with the first,
+and `tests/handing.rs` what it does with the second. `tests/upgraded.rs`
 opens the outbox of an earlier version and proves that what waited there goes once.
 
 `tests/steps.rs` ends the hub, and fails a request, at each request of a sending in turn, whether the
@@ -1011,6 +1024,8 @@ server did it or not.
 - **A page of the folder a message was moved out of** (`overlay::stays`). When it still names the message there, the page can be older than the move, or the server said that it
   moved it and did not. The server is asked at once, and until it answers the message is shown where the user put it; when it was not moved, it goes back then and the user is told. A
   yes to deleting it for good, given before that page, no longer counts for it.
+- **Rules for new mail** (migration 28, 2026-12-24; §9.11): `rules` has what the user wants beside what the server said last, `rule_accounts` what is known of an account's rules as a whole,
+  `rule_mail` the messages that wait for the rules here, `rule_marks` those that had their turn, `rule_steps` which steps the rules did.
 - **A folder that is gone while others are in it** (`folders.leaving`). The server says that a folder is gone, in the list or as the answer to a change. Another device may have taken
   folders out of it before, which only a round of the list that begins afterwards is sure to say. So it stays with what is in it until that round has ended, which the engine
   asks for at once; what is still in it then goes with it. A folder with none in it goes at once.
@@ -1750,6 +1765,23 @@ focus (the item's `objectName` and type, never its text) and `Session` logs it a
 (`focus moved item=accountList kind=…`). It decides nothing; it makes a keyboard path readable in
 the log, and the end-to-end tests (`app/tests/accounts.rs`, `mail.rs`) wait on it instead of on timers.
 
+**`Session.system`** (constant: `linux`, `windows` or `macos`) is what QML asks where a system draws or does something in another way (§9.17), and
+`Session.shownKeys(keys)` writes keys as that system does: `Ctrl+Shift+M`, or `⇧⌘M`. `Session.contrastTheme` with `contrastWindow`, `contrastWindowText`,
+`contrastHighlight`, `contrastHighlightText`, `contrastHotlight` and `contrastGrayText` is a contrast theme of Windows; `Theme` then draws with these alone.
+
+**`WindowChrome`** (`QObject`, one in each `OwnWindow`): the system's part of a window that draws its own title bar.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `dress(window, own)` | invokable | The window shows, or its state is another: the system does its part, or takes it back with the desktop's title bar. |
+| `dressed()` | signal | It did. |
+| `corners` | `bool` property | The system cuts round corners. |
+| `buttonsEnd` | `real` property | Where the Mac's own buttons end; 0 elsewhere. |
+| `fitting(window, wanted)` | invokable | The size a window opens with: the `wanted` one, or as much of it as its screen has room for beside the taskbar and the like. |
+| `placeMaximise(place, scale)` | invokable | Where the maximise button is; an empty place where there is none. |
+| `maximiseHovered`, `maximisePressed`, `maximiseClicked()` | `bool` properties, signal | The pointer there, which Windows tells of itself. |
+| `showMenu()`, `titleDoubleClicked()` | invokable | Windows' menu of the window; what a double click does on a Mac. |
+
 **`SignIn`** (QObject, one per application). The sign-in in progress, for the first account and
 for every later one.
 
@@ -1924,6 +1956,7 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `message_changes`, `message_deletions`, `folder_changes`, `categories`, `sender_rules`, `action_steps` | `changes` | Steps on their way to the server, one for each thing the user did. Categories and rules without a step are on the server. |
 | `read_marks` | `changes` | "Mark all as read" waits for mail that is still to come in; nobody else knows that wish. |
 | `meeting_answers` | `changes` | An answer, its comment and the time it proposes, until the server has confirmed it; also when it was sent and nobody knows whether it arrived. |
+| `rules` | `changes`, those a server is to have and has not as they are here | A new rule, or a change to one, that was not sent yet. Rules that run on this computer, and those that are off at Google, are gone with the account they are for: they would sort nothing without it. |
 | `automatic_replies` | `changes`, when there is `unsaved` | What the user wrote and has not saved, or what could not be saved. `known` is the server's; `turned_off` only serves the Undo of "Turn off", which the user did on purpose. |
 | `drafts`, `draft_files`, `draft_answers` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
 | `drafts_to_list` | no | Which drafts' rows in Drafts are to be written again; the drafts themselves are counted above. |
@@ -1936,6 +1969,8 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `accounts`, `account_addresses` | no | From the sign-in. The name, colour, place and "Focused/Other" (`sorts_focused`) of an account are how it is shown. The keyring's token is replaced by signing in. |
 | `folders`, `messages`, `recipients`, `message_categories`, `message_shadows`, `message_arrivals`, `missing_messages` | no | The server's mail, or what it said last. |
 | `folder_list_sync`, `folder_numberings`, `message_sync`, `mailbox_sync`, `mailbox_missing`, `sync_passes` | no | How far the reading is. |
+| `rule_accounts` | no | When the rules were read, and whether the user saw Microsoft's warning. It is asked again. |
+| `rule_mail`, `rule_marks`, `rule_steps` | no | Which new messages wait for the rules on this computer, which had their turn, and which steps the rules did. |
 | `sending_pace` | no | Whose turn it is to be sent, and how much at once. |
 | `contents`, `loose_contents`, `message_bodies`, `message_attachments`, `space_freed` | no | Text and files kept for offline (with `bodies/`): the server has them. |
 | `agendas`, `agenda_events`, `agenda_series` | no | The server's calendar. |
@@ -1973,6 +2008,7 @@ stops the app with an error before anything starts: a test never falls back to M
 `MY_MAIL_TEST_PICTURE_SERVER` (`name@127.0.0.1:port@certificate file`) does the same for remote pictures: the
 fetcher then knows that one name, trusts that one certificate and may connect to that one loopback address; every other
 rule for pictures stays, and any other private address is refused as always.
+`MY_MAIL_TEST_SYSTEM` (`windows` or `macos`) has a test build draw its windows and write its keys as there (§9.17); it does nothing else.
 
 **Logging.** `MY_MAIL_DEBUG=1` turns on debug lines for my-mail's own code only (every `my_mail*`
 target) and keeps every other library at warnings, so their debug output (request headers and
@@ -2115,6 +2151,8 @@ read completely; until then its list is whole.
 | `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. While the agenda is shown: "Today · 5 meetings, next in 12 min". |
 | `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. |
 | `outboxText` | `QString` property | "2 messages waiting to send · 2 need you", empty for none: a link to the outbox (§9.7). |
+| `ageText` | `QString` property | "my-mail is 3 months old", once a month from three months after the release on (DESIGN §3.47); else empty. A click opens Settings → About. |
+| `ageSeen()` | invokable | It was clicked: it goes until next month. |
 | `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown, else empty. |
 | `signInAccount` | `QString` property | The account the "Sign in" link signs in; empty for no link. |
 | `announcement(text)` | signal | A state worth saying aloud, at most once in 10 s for the same one. |
@@ -3065,6 +3103,8 @@ wrote: untrusted, plain text, as in §9.5. Invokables given a row that does not 
 | `showNotifications`, `setShowNotifications(show)` | `bool` property, invokable | `Settings::notifications`. |
 | `level`, `setLevel(level)` | `QString` property, invokable | `full`, `sender` or `hidden`; kept while there are no notifications. |
 | `showNextMeeting`, `setShowNextMeeting(show)` | `bool` property, invokable | `Settings::next_meeting`; without it `NextMeeting.state` is `hidden`. |
+| `showIconNumber`, `setShowIconNumber(show)` | `bool` property, invokable | `Settings::icon_number`; the row is not there on Linux, which has no number. |
+| `unread` | `int` property | The unread mail of all inboxes, which the number is. |
 
 **`Search`** (`QAbstractListModel`): the results, people first. It is a window onto what was found, as
 `Messages` is (§9.3): the count is all of them, and a row that was not read yet has `loaded` false. Its
@@ -3259,6 +3299,61 @@ account does, its mail is under Focused.
 A form that comes back as `Page` after an `Edit` repeats what was edited: load a text into the editor only when `form` is of
 another account, or after `Discard` (`revision` is another number then).
 
+**Rules for new mail** (`Command::Rules(RulesCommand)`, `Event::Rules(RulesEvent)`, `crates/core/src/rules/`; 2026-12-24):
+
+| Command | Meaning |
+| --- | --- |
+| `Open { account }`, `Close`, `Reload { account }` | The page shows this account: its rules are read from the server, and `Page` comes now and whenever something changes. `Reload` is the page's "Try again". |
+| `Check { account, request, rule }` | At every change in the editor. Answered with `Checked`. |
+| `Find { account, request, rule }` | "Show them". Only texts that are on this computer are read. Answered with `Found`. |
+| `Save { account, id, rule, also_inbox }` | A new rule (`id: None`) or another wording; `id` comes with the `version` of the row the editor was opened with. `also_inbox` runs it on the Inbox after that. |
+| `UndoMade { id, step }` | Undo of the toast "Rule made. 18 messages moved to Travel": the rule goes, and what it did (`step`, from `Ran`) is taken back. |
+| `Switch { id, is_on }`, `Move { id, to }` | `to` is counted from 0 among the rules that run where this one runs. |
+| `Delete { id }`, `UndoDelete { id }` | The server hears of a deletion after 10 s. |
+| `RunNow { id }`, `Stop` | "Run now on the Inbox". All of it is one step at the end, so after `Stop` nothing was changed. |
+| `TryAgain { id }` | At a rule with a `problem`. |
+| `ConfirmWarning { account }` | "Change rules" in the question about Outlook's rules; then send the command again that was answered with `Warn`. |
+
+| Event | Meaning |
+| --- | --- |
+| `Page(RulesPage)` | `account`; `server`: `Microsoft`, `Google` or `None` (all rules run here); `state`: `Reading`, `Ready`, `Unavailable(Problem)` (those known before are shown); `is_offline`; `is_forbidden`; `rules: Vec<RuleRow>`, those at the server first, as they run first. |
+| `Checked { request, checked }` | `runs` (`Microsoft`, `Google`, `Here`; `None` while something is wrong), `obstacles` (why not at the server, each with its lines), `not_here` (lines this computer can do nothing with), `mistakes`, `sentence`. |
+| `Found { request, messages, unread }` | The messages it fits, the newest first; `unread`: how many nobody can tell without their text. |
+| `ChangedElsewhere { account, id }` | The answer to `Save` when the rule got another version since the editor was opened: nothing was kept, and the page shows what it says now, with that `problem`. |
+| `Warn { account }`, `Forbidden { account }`, `NotSaved { account, mistakes }`, `Gone`, `Failed(Problem)` | Nothing was done: the user has to be told first what changing rules can do; the organisation does not allow it; something has to be put right; the rule is not there any more or cannot be changed here; the database failed. |
+| `Saved { account, id, is_new }`, `Deleted { id, name }` | For the toasts. |
+| `Running { id, messages, percent }`, `Ran { id, messages, step, unread }`, `Stopped { id }` | "Sorting 1,240 messages… 38%"; done, with the step for Undo (`None`: nothing was changed); stopped. What a server refuses of it afterwards comes as for any step (§9.6). |
+
+`RuleRow`: `id`, `name` (empty at Google without one: the sentence takes its place), `sentence`, `runs`, `is_on`, `can_switch`, `can_delete`, `can_run_now`, `lock` (made elsewhere, with parts
+that cannot be changed here), `problem` (`Refused`, `FolderGone`, `ChangedElsewhere`, `TakenDifferently`, `ChangeRefused`, `TextUnread`, `FolderInBin`), `is_waiting` (the server has not heard of the last change), `version` (another number whenever it says something else), `rule` for the editor.
+
+- **One form** (`my-mail-model::Rule`) for every server and for this computer. It has no action that sends mail on or deletes it for good, so none can be made. What a
+  server's rule says beyond it is kept as text (`said`) and compared, never written: such a rule is locked.
+- **What is to be sent is worked out, not queued** (`store/src/rules.rs`): from what the user wants and what the server said last. So Undo is one more wish, nothing
+  is sent twice, and a restart changes nothing. Before a rule is made at Microsoft the ids there are noted, so a lost answer makes no second one.
+  A rule that is wanted again while its deletion is on its way is made anew; one that can't be written anew (made elsewhere, with a lock) is answered with `Gone`.
+- **A change is made only to what the user saw.** The rule is read first; if it says something else by now, nothing is written, what it says is shown, with `ChangedElsewhere`. That goes
+  for a deletion too, also when the rule is only to run on this computer from now on: it stays at the server then. For the time between, a change here compares the `version`.
+- **A server that could not answer is left alone** for `Pace::again`: also a deletion that is due, or something written meanwhile, waits that long. Only what the user does, or a connection that is back, asks before.
+- **No condition is made wider in silence.** A word of more than 255 characters is a mistake under its line (`TooLong`) and is never cut. What Gmail's search would pass over ("[urgent]", "$100") is no
+  condition Google can take, so the rule runs here. What a server made of a rule is compared with what was asked, and a condition it left out is said (`TakenDifferently`).
+- **A folder in the bin is gone.** A deleted folder lies in Deleted Items, at any depth, and what is put into it goes with it. A rule here does nothing then (`FolderGone`), and mail that fits it stays in the
+  Inbox: it is not left to the rules after it. A rule at Microsoft goes on putting mail there, which only a change of the rule ends, so it says something else (`FolderInBin`). When the folder is back, the rule works again.
+- **At Google "off" is a filter that is not there**, kept here. A locked filter can't be switched off: it could not be made again.
+- **Rules here act once for each message.** The page of the sync that brings a message into the Inbox notes it (`rule_mail`) in the same transaction, when a rule here is on and the message was received since the rule was
+  made or switched on, by the server's times. What the rules do, the end of the waiting and a mark (`rule_marks`) are one transaction as well. The mark is the server's id at Microsoft and Google, and at
+  mail servers a hash of Message-ID, time and size; it outlives the message's row by 400 days. So nothing comes round again after a restart, a folder that is numbered anew, or a message somebody puts back, and two computers with my-mail can't move a message in a circle. When an account becomes another mailbox (its server or login changed), the rules here stay and begin anew with what is received from then on.
+- **From top to bottom.** The first rule that moves or deletes a message settles where it goes; later ones still flag, mark or categorise it, until one says "Then no other rule".
+  When nobody can tell whether a rule fits, nothing is done from there on: that rule might have kept the message from those after it. A text is read only when it decides. While the server can't be asked, the
+  message waits; when it fails to give the text three times, or the text is longer than is looked at and what was read decides nothing, the message stays where it is and the rule says so.
+- **What sorts is what the rules say now.** The rules are compared with those that looked at the messages in the transaction that does something in their name: when one was changed, switched, moved, made or deleted
+  meanwhile, or its folder went, nothing is done and the messages are looked at again. "Run now" stops then.
+- **Nothing is done to a message on old knowledge** (`RuleLook`, `RuleRun`). Loading a text takes seconds, and meanwhile the user can give a category the rule excepts, or the server another importance. In that same
+  transaction everything a rule can ask about is read once more and compared with what was looked at: people, subject, files, importance, categories, size, flag, read or not, the text's revision, whether it is
+  in the Inbox, and the account's own addresses. A message that changed goes on waiting and is looked at again; one that was put away stays there. "Run now" is one step, so it does nothing before it has looked
+  again at those that changed.
+- **What the rules did is no step of the user's**: it isn't in Undo's history, and what fails of it is said at the rule. "Run now" and "Also for the messages in the Inbox" are the user's.
+
 **The application** (`Command::App(AppCommand)`, `Event::App(AppEvent)`, `crates/core/src/app/`):
 
 | Command | Meaning |
@@ -3391,10 +3486,11 @@ too late has only `TooLate`, which ends its opening too, and `UndoDiscard` with 
 names what was not done (another account, a pasted picture without room, a picture as a file, a file taken out or tried again), and the mail's state follows as it still is. A failed `SetAccount` or `RemoveFile` is no failed
 saving, and `SaveState::Error` is not used for it. `SignaturePictureRefused` is for a picture no signature can show. `tests/answered.rs` has each.
 
-Two states are about what another device did while the message waited, both among those that need the user:
+Three states have a sentence of their own, all among those that need the user. Two are about what another device did while the message waited:
 
 | `OutboxState` and `Notice` | What happened | What helps |
 | --- | --- | --- |
+| `NotSentAgain` | It was refused when it was sent again, and an attempt before that had no answer. | `SendAgain`, but not when its sealed bytes are damaged; `WasSent` ("It was sent, remove it") |
 | `AlreadySent` | It was sent there, perhaps with another text. Also when an attempt of ours had no answer and what went out is not what is written here. | `WasSent` ("It was sent, remove it"); `TakeBack` opens what is written here as a new draft. `SendAgain` does nothing: the recipients would have it twice. |
 | `DeletedElsewhere` | It was deleted there, so it was not sent. | `SendAgain` ("Send anyway"), `TakeBack`, `DeleteUnsent`. |
 
@@ -3454,7 +3550,8 @@ user last saw and agreed to: recipients, text, files and account. Among the thin
 longer than the sending, and another device's change to a copy that only Microsoft has. The stories (`tests/stories.rs`) and the promises (`tests/desk.rs`) name no provider; what they need of one is the trait `World`. Microsoft's
 is `tests/graph.rs`. `tests/office.rs` is an outgoing server with the mailbox behind it (`crates/provider/tests/post_office`), or one of those beside an account at
 Microsoft; every connection to it goes through `tests/wire.rs`, where a command can be lost, late, refused or held, and another device can act right before or after
-it. `tests/office_proof.rs` proves that it does what it is asked for. The stories run there too, and are left out by name until the hub can send that way. `tests/reviewed.rs` has what the review of 2026-12-23 found, each as a test of its own.
+it. `tests/office_proof.rs` proves that it does what it is asked for. The same stories run there, with connections that are cut at any step of an attempt and a disk that is full at any write of it; what they
+promise of drafts at the server is asked only of a `World` that keeps them (`SAVES_DRAFTS`), which the office does not yet. Moving a mail between both kinds is left out by name until then. `tests/reviewed.rs` has what the review of 2026-12-23 found, each as a test of its own.
 
 How much that test sees was measured on 2026-12-23 by putting back 22 defects that reviews had found: it caught 16. Six it cannot express. Five have tests
 of their own: a kept body that says "no files", files that change while a draft is being opened, the other version opened in two ways at once, a half-typed address when the disk is
@@ -3573,6 +3670,10 @@ in front, only the keys that work there.
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `versionText`, `sourceText`, `madeWithText` | `QString` properties | "Version 1.0.0 · Flatpak", or "Version 1.0.0" alone where how it was installed is not known; the address without "https://"; "Qt, SQLite, Ubuntu Sans and 214 Rust libraries". |
+| `newsSign`, `newsTitle`, `newsText`, `askText`, `urgent`, `pageText` | `QString`, `bool` properties | The row about new versions: its sign and words, those of its button, whether an old version is spoken of, and the button that leads to the new one's page. |
+| `ask()`, `cancel()`, `openNewest()` | invokable | GitHub is asked (`https://api.github.com/repos/dogusp/my-mail/releases/latest`) **on this press and at no other time**; nothing is sent but the request, and nothing is downloaded. How old a version is needs no question: the day of its release is built in (`RELEASED`). |
+| `announcement(text)` | signal | What came of it, for a screen reader. |
+| `enter()`, `leave()` | invokable | The page is shown, or left. |
 | `copyDetails()` | invokable | `AppCommand::QueryDetails`, onto the clipboard. |
 | `openSource()`, `openReport()` | invokables | In the browser; the report carries nothing but the empty form. |
 
@@ -3715,6 +3816,13 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
 | The database's files | `crates/store/src/system/` | modes, owner, `O_NOFOLLOW`, `statvfs` | the rights above, owner, links opened as themselves, `GetDiskFreeSpaceExW` | as Linux |
 | The window's title bar | `app/src/decorations.rs` | Wayland's compositor is asked | the system draws one | the same |
 | The engine's sandbox | `app/shims/mail_sandbox.h` | a user namespace | a restricted token in a job | Seatbelt |
+| A window with our title bar | `app/src/chrome/`, `my_mail_system::title_bar` | nothing: all of it is drawn (`OwnWindow.qml`) | a frame for the shadow, corners and snap layouts, and the window's menu | the system's buttons, over our title area |
+| Contrast themes | `app/src/system_facts.rs`, `my_mail_system::contrast` | higher contrast alone | the theme's own colours | higher contrast alone |
+| The number of unread mail | `app/src/chrome/` | none: no way that every desktop has | Qt, on the taskbar | `NSDockTile` |
+| Tasks at the icon | `app/src/chrome/`, `my_mail_system::{taskbar, menu_bar}` | none | a jump list, by options of the command line | the Dock's menu |
+| The menu bar | `my_mail_system::menu_bar`, `app/src/bridge/menu_bar_view.rs` | none | none | `NSMenu` |
+| The last window is closed | `app/shims/desktop.h` (`stayWithoutWindows`) | my-mail ends | my-mail ends | it goes on, and the Dock brings the window back |
+| Keys | `core/src/commands/mac.rs`, `OwnKeys.qml` | the list of §9.1 | the same, and Windows' own for its windows | the Mac's |
 
 - **What Linux does over D-Bus stays in `core`**: it is safe Rust and belongs to what uses it. `crates/system` has what needs `unsafe`, which the
   workspace forbids: it is refused there too, and allowed in the files that call Windows or Apple's frameworks, each with its reason. A build for Linux
@@ -3742,6 +3850,16 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
   Turkish letters, the order of the suggestions, up to four languages at once and the user's words, which are not taught to the system. They don't say with which letters a language
   is written, which is what tells a foreign word from a mistake: that comes from Unicode's lists (`icu_locale`, Unicode-3.0). `NSSpellChecker` is
   asked on the main thread, a word at a time, as `AppKit` promises nothing for others; my-mail's thread waits for it, and the main thread never waits for that one.
+- **Which system it is** is one word, `Session.system` (`linux`, `windows`, `macos`), for what QML draws in another way. A test build takes it from
+  `MY_MAIL_TEST_SYSTEM`, so that the two other looks can be seen and tested on Linux.
+- **Windows' title area.** The window has no frame for Qt. `title_bar` gives its style the frame back, for which Windows draws shadow and corners and runs
+  its animations, while Qt still answers that nothing of it takes room. Whatever answers `HTMAXBUTTON` gets the snap layouts, and then Windows tells of the
+  pointer there as of its own title bar: so the button's hover, press and click come from `WindowChrome` and not from Qt.
+- **The Mac's menu bar** is described in plain Rust, tested on every system against the table in DESIGN §3.46, and only put into `NSMenu` on a Mac. Its lines never
+  change, their words and whether they can be done do, when a menu opens. **Keys stay the windows'**: each key has one owner, and what it does depends on where the
+  keyboard is, which the bar can't know. So the bar shows the keys and answers them only while no window has the keyboard. "Copy", "Bold" and their like press
+  their own key. A command of the main window that is chosen while another one is in front waits until the main one has come to the front, five seconds at most.
+- **The tasks in Windows' taskbar** start `my-mail --new-mail` and `my-mail --search`. The option goes the way of a link: to the my-mail that runs, or into the start.
 - **What is not real yet, and in no package before it is**, is listed in the plan of the ports.
 
 ## 10. Packaging

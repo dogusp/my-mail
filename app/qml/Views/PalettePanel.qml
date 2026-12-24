@@ -129,8 +129,8 @@ PickerPopup {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textXl
                 color: Theme.text
-                selectionColor: Theme.selection
-                selectedTextColor: Theme.text
+                selectionColor: Theme.textMarked
+                selectedTextColor: Theme.textMarkedOn
                 onTextEdited: panel.commandPalette.search(text)
 
                 Text {

@@ -2,14 +2,15 @@
 //! my-mail is stopped between the keyring and the database, and when the keyring is locked.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use my_mail_auth::AccountSecret;
 use my_mail_model::{
     AccountId, AppRegistration, DavOrigin, DavServer, DavServers, DisplayName, Identity,
-    MailServers, MailboxLogin, NewAccount,
+    MailServer, MailServers, MailboxLogin, NewAccount,
 };
+use my_mail_provider::post::Next;
 use my_mail_store::{Store, StoreError};
 use my_mail_sync::Activity;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -20,8 +21,10 @@ use super::support::{Bench, Call, Door, FakeVault, Op, PATIENCE, Person, failed}
 use super::syncing::{
     HERE, Hub, add, at, end, kept, other, port_of, put_up, servers_card, work_of,
 };
-use crate::accounts::ports::Records;
+use crate::accounts::ports::{Records, Vault as _};
+use crate::accounts::tokens::TokenService;
 use crate::accounts::{AddingCommand, AddingState, LocalProblem, TypedServers};
+use crate::mail::Mailbox as _;
 use crate::{Command, Event};
 
 const NEW: &str = "for the new server alone";
@@ -484,6 +487,92 @@ async fn outgoing_mail_keeps_its_own_password() {
         "new at the provider"
     );
     assert_eq!(shown(secret.for_outgoing(servers.outgoing())), NEW);
+}
+
+/// An outgoing server at a port of its own, whose password can be changed.
+async fn outgoing_at(world: &World) -> (u16, Arc<Mutex<String>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let password = Arc::new(Mutex::new(PASSWORD.to_owned()));
+    let (smtp, wanted) = (world.smtp.clone(), Arc::clone(&password));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut smtp = smtp.clone();
+            smtp.password = wanted.lock().unwrap().clone().leak();
+            tokio::spawn(smtp.serve(stream));
+        }
+    });
+    (port, password)
+}
+
+/// Signs in where the mails of the account leave, and says what is to be done when that is refused.
+async fn signs_in(tokens: &TokenService<Arc<FakeVault>>) -> Result<(), Next> {
+    let outlet = tokens.outgoing().unwrap();
+    match outlet.connect().await {
+        Ok(connection) => {
+            connection.quit().await;
+            Ok(())
+        }
+        Err(error) => Err(error.next()),
+    }
+}
+
+#[tokio::test]
+async fn mails_leave_with_the_password_for_sending() {
+    let mut world = World::new().await;
+    let fake = Fake::with_mails(EVERYTHING, 1);
+    let port = put_up(&world, &fake).await;
+    let (outgoing, wanted) = outgoing_at(&world).await;
+    NEW.clone_into(&mut wanted.lock().unwrap());
+    let mut servers = at(port);
+    servers.outgoing.port = outgoing.to_string();
+    servers.outgoing_password = Some(typed(NEW));
+    by_hand(&mut world, ANN, servers).await;
+    let account = world.added().await.0.id;
+    let tokens = world.bench.tokens(account);
+    assert_eq!(signs_in(&tokens).await, Ok(()));
+
+    // Once it is refused there, reading goes on: no more is known than that nothing can leave.
+    "another one".clone_into(&mut wanted.lock().unwrap());
+    assert_eq!(signs_in(&tokens).await, Err(Next::SignIn));
+    assert!(!tokens.needs_sign_in());
+    tokens.retire();
+    assert!(tokens.outgoing().is_none(), "the account is somewhere else");
+}
+
+/// An entry that was changed by hand, or written by another version, can lack it.
+#[tokio::test]
+async fn without_a_password_for_sending_only_sending_waits() {
+    let mut world = World::new().await;
+    let fake = Fake::with_mails(EVERYTHING, 1);
+    let port = put_up(&world, &fake).await;
+    let (outgoing, _) = outgoing_at(&world).await;
+    let mut servers = at(port);
+    servers.outgoing.port = outgoing.to_string();
+    by_hand(&mut world, ANN, servers).await;
+    let account = world.added().await.0.id;
+    let servers = servers_of(&world, account).await;
+    let another = MailServer::new(
+        "smtp.example.com",
+        servers.outgoing().port().try_into().unwrap(),
+        servers.outgoing().encryption(),
+        ANN,
+    );
+    let elsewhere = MailServers::new(
+        servers.incoming().clone(),
+        another.unwrap(),
+        servers.origin(),
+    );
+    let secret = AccountSecret::of_mail(&elsewhere, SecretString::from(PASSWORD), None);
+    let identity: Identity = servers.mailbox().into();
+    let saved = world.bench.vault.save_secret(&identity, &secret).await;
+    saved.unwrap();
+    world.restart().await;
+    let tokens = world.bench.tokens(account);
+    let password = tokens.password().await.unwrap();
+    assert_eq!(password.expose_secret(), PASSWORD);
+    assert_eq!(signs_in(&tokens).await, Err(Next::SignIn));
+    assert!(!tokens.needs_sign_in());
 }
 
 #[tokio::test]

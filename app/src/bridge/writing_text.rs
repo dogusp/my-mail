@@ -263,7 +263,7 @@ pub(crate) fn card(file: &FileRow) -> Card {
         }
         FileProgress::Failed(fault) => {
             let note = match fault {
-                FileFault::Unreadable => "Couldn't read this file.",
+                FileFault::Unreadable | FileFault::Damaged => "Couldn't read this file.",
                 FileFault::DiskFull => "This computer has no room for it.",
                 FileFault::TooLarge => "Too large for this account.",
                 FileFault::Gone => "It isn't in the mailbox any more.",
@@ -444,6 +444,7 @@ fn why(reason: FailureReason, account: &str) -> String {
         FailureReason::SendingNotAllowed => format!("{account} may not send mail now"),
         FailureReason::FromRefused => format!("{account} may not send from this address"),
         FailureReason::AttachmentFailed => "a file couldn't be uploaded".to_owned(),
+        FailureReason::FileDamaged => damaged(&[]),
         FailureReason::Refused => "Microsoft refused it".to_owned(),
         FailureReason::TriedTooOften => "Microsoft didn't take it after many tries".to_owned(),
         FailureReason::SentElsewhere => "it was already sent from another device".to_owned(),
@@ -453,6 +454,21 @@ fn why(reason: FailureReason, account: &str) -> String {
             tracing::warn!("a message failed for a reason that has no words");
             "something unexpected went wrong".to_owned()
         }
+    }
+}
+
+/// What is wrong with my-mail's copies of the files `names`; without one, of a file nobody knows.
+fn damaged(names: &[SafeFileName]) -> String {
+    match names {
+        [] => "my-mail's copy of a file is damaged or gone".to_owned(),
+        [one] => format!(
+            "my-mail's copy of {} is damaged or gone",
+            clean(one.as_str())
+        ),
+        several => format!(
+            "my-mail's copies of {} files are damaged or gone",
+            several.len()
+        ),
     }
 }
 
@@ -539,13 +555,16 @@ pub(crate) fn notice(notice: &Notice, account: &str) -> String {
             upper(&named(subject))
         ),
         Notice::Failed {
-            subject, reason, ..
+            subject,
+            reason,
+            files,
+            ..
         } => {
-            format!(
-                "Couldn't send {}: {}.",
-                named(subject),
-                why(*reason, account)
-            )
+            let why = match reason {
+                FailureReason::FileDamaged => damaged(files),
+                reason => why(*reason, account),
+            };
+            format!("Couldn't send {}: {why}.", named(subject))
         }
         Notice::Unsure { subject, .. } => {
             format!("my-mail isn't sure {} was sent.", named(subject))
@@ -632,12 +651,14 @@ pub(crate) fn outbox_state(
 ) -> (&'static str, String) {
     match told_apart(state) {
         OutboxState::Unsure => ("unsure", "Not sure whether it was sent".to_owned()),
+        OutboxState::NotSentAgain { .. } => ("unsure", "Couldn't send it again".to_owned()),
         OutboxState::AlreadySent => ("unsure", "Already sent from another device".to_owned()),
         OutboxState::DeletedElsewhere => {
             ("unsure", "Deleted on another device, not sent".to_owned())
         }
-        OutboxState::Failed { reason, .. } => {
+        OutboxState::Failed { reason, files } => {
             let why = match reason {
+                FailureReason::FileDamaged => damaged(files),
                 FailureReason::TooLarge => format!("too large for {account}"),
                 reason => why(*reason, account),
             };
@@ -765,14 +786,18 @@ pub(crate) struct Explained {
     pub(crate) has_primary: bool,
 }
 
-pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar) -> Explained {
-    let say = |title: &str, text: &str, actions: &[(&'static str, &'static str)]| Explained {
+/// Words with nothing on its way; the first button, if there is one, is what my-mail advises.
+fn say(title: &str, text: &str, actions: &[(&'static str, &'static str)]) -> Explained {
+    Explained {
         title: title.to_owned(),
         text: text.to_owned(),
         progress: -1.0,
         actions: actions.to_vec(),
         has_primary: !actions.is_empty(),
-    };
+    }
+}
+
+pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar) -> Explained {
     match told_apart(state) {
         OutboxState::Unsure => say(
             "my-mail isn't sure this was sent",
@@ -784,6 +809,7 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
                 ("sent", "It was sent, remove it"),
             ],
         ),
+        OutboxState::NotSentAgain { reason } => refused_again(*reason),
         OutboxState::AlreadySent => say(
             "Already sent from another device",
             "It is in Sent Items, perhaps with another text. What is written here was not sent, so that \
@@ -797,6 +823,18 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
             "Deleted on another device, not sent",
             "It was deleted there while it waited here. Nobody has received it.",
             &[("again", "Send anyway"), ("edit", "Edit and send")],
+        ),
+        OutboxState::Failed {
+            reason: FailureReason::FileDamaged,
+            files: names,
+        } => say(
+            "Couldn't send this message",
+            &format!(
+                "{}, so the message wasn't sent. Attach the {} again.",
+                damaged(names),
+                if names.len() > 1 { "files" } else { "file" }
+            ),
+            &[("edit", "Edit and send"), ("again", "Try again")],
         ),
         OutboxState::Failed {
             reason,
@@ -856,6 +894,24 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
         OutboxState::Waiting => say("Waiting to be sent", "It goes by itself.", &[]),
         // `outbox_state` logs it.
         _ => say("Not sent yet", "It is still in the Outbox.", &[]),
+    }
+}
+
+/// It was refused when it was sent again, and the first one may have arrived.
+fn refused_again(reason: FailureReason) -> Explained {
+    let mut actions = vec![("sent", "It was sent, remove it")];
+    if reason != FailureReason::NotAsAgreed {
+        // Else what was sealed is damaged, and another one beside it could arrive twice.
+        actions.insert(0, ("again", "Send again"));
+    }
+    Explained {
+        title: "Couldn't send it again".to_owned(),
+        text: "The first one may have been sent. my-mail did not find it in Sent, but this server may not keep a copy."
+            .to_owned(),
+        progress: -1.0,
+        actions,
+        // Sending again could deliver it twice: no way stands out.
+        has_primary: false,
     }
 }
 

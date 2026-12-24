@@ -853,11 +853,17 @@ impl<const IS_MIXED: bool> Office<IS_MIXED> {
             client
         }));
         let port = 993.try_into().unwrap();
-        let kept = MailServer::new("imap.example.org", port, Encryption::Tls, "me").unwrap();
+        let kept = |host| MailServer::new(host, port, Encryption::Tls, "me").unwrap();
+        let outgoing = my_mail_smtp::Server {
+            port: at.outlet,
+            ..at.post.server()
+        };
         let reached = Reached {
             server,
             tls: at.tls.clone(),
-            kept,
+            kept: kept("imap.example.org"),
+            outgoing,
+            outgoing_kept: kept("smtp.example.org"),
             can: Capabilities::IMAP,
         };
         let paths = at.folders.iter().filter_map(|change| match change {
@@ -977,8 +983,12 @@ async fn accept(listener: TcpListener, target: u16, ear: Ear) {
 }
 
 impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
+    /// Step 8 of the plan for parcels saves them.
+    const SAVES_DRAFTS: bool = false;
+
+    /// The server puts a copy of what it takes into Sent by itself: my-mail puts none there before step 7 of the plan for parcels.
     async fn open() -> (Self, Bench) {
-        Self::with(EVERYTHING, Keeps::Nothing).await
+        Self::with(EVERYTHING, Keeps::AtOnce).await
     }
 
     fn mailbox(&self, owner: u8) -> Tokens {
@@ -1133,6 +1143,11 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
         if let Some(spot) = spots(what) {
             self.goes_wrong(spot, fate(spot, how));
         }
+    }
+
+    fn cut(&self, at: u8) {
+        let spots = [Spot::Sender, Spot::Recipient, Spot::Data, Spot::Inside];
+        self.goes_wrong(spots[usize::from(at) % spots.len()], Fate::NotDone);
     }
 
     fn fail_after(&self, first: Moment, what: Moment, how: Wrong) {

@@ -262,6 +262,7 @@ fn appearance(dark: bool, high_contrast: bool, reduce_motion: bool) -> Appearanc
         high_contrast,
         reduce_motion,
         accent: AccentTokens::of(AccentColour::Blue.base(), dark),
+        contrast_theme: None,
     }
 }
 

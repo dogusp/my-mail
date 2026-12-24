@@ -22,6 +22,7 @@ use my_mail_provider::post::{Envelope, EnvelopeError, MessageFacts};
 use my_mail_store::{Agreed, Copied, DraftRow, NewBytes, NewParcel, Store, StoreError};
 use sha2::{Digest as _, Sha256};
 
+use super::copies::damaged;
 use super::record::{Fields, revive};
 
 /// A mail, sealed. Nothing names its files yet: dropped, they are gone.
@@ -74,9 +75,12 @@ pub(super) enum NotSealed {
     /// The user agreed to these pictures, and the text shows them no more. They are taken out of the agreement first.
     #[error("{} pictures are not shown any more", .0.len())]
     Unused(Vec<i64>),
-    /// A file of it is not on this computer, or not as it was attached.
+    /// A file of it is not on this computer.
     #[error("a file of the mail is not here")]
     File,
+    /// The copies of these files are gone, or not as they were attached.
+    #[error("the copies of {} files are damaged or gone", .0.len())]
+    Damaged(Vec<i64>),
     /// What is typed as a recipient is no address, or nobody is, or the domain of one cannot exist.
     #[error("the mail cannot go to one of its recipients")]
     Recipient,
@@ -109,6 +113,8 @@ pub(super) enum Then {
     LookAgain,
     /// These files are taken out of the agreement, and it is sealed again.
     LeaveOut(Vec<i64>),
+    /// It needs the user, who has to attach these files again.
+    Damaged(Vec<i64>),
     /// It needs the user.
     Failed(FailureReason),
 }
@@ -119,6 +125,7 @@ impl NotSealed {
             Self::NotAgreed => Then::LookAgain,
             Self::Unused(files) => Then::LeaveOut(files.clone()),
             Self::File => Then::Failed(FailureReason::AttachmentFailed),
+            Self::Damaged(files) => Then::Damaged(files.clone()),
             Self::Recipient => Then::Failed(FailureReason::RecipientRefused),
             Self::Sender => Then::Failed(FailureReason::FromRefused),
             Self::Unreadable | Self::Fault(_) => Then::Failed(FailureReason::NotAsAgreed),
@@ -148,10 +155,25 @@ pub(super) async fn seal(store: &Store, draft: DraftId, from: Sender) -> Result<
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         let seed = Seed::random().map_err(refused)?;
-        make(&store, &row, &body, from, seed, &is_wanted)
+        match make(&store, &row, &body, from, seed, &is_wanted) {
+            // The writer does not say which file it was.
+            Err(NotSealed::Damaged(_)) => Err(which(&store, &row)),
+            made => made,
+        }
     })
     .await
     .map_err(|_| NotSealed::Stopped)?
+}
+
+/// A file could not be read, or was not what was attached: which one it was. Blocks.
+fn which(store: &Store, row: &DraftRow) -> NotSealed {
+    let files = damaged(store, &row.files);
+    if files.is_empty() {
+        // Whatever it was, it has passed.
+        NotSealed::Disk(io::Error::other("a file could not be read for a moment"))
+    } else {
+        NotSealed::Damaged(files)
+    }
 }
 
 /// Seals the mail `draft` and keeps what it was sealed as, unless something else is agreed to by then: then nothing of it is kept.
@@ -288,7 +310,7 @@ fn message_of(
         let place = store.draft_file_place(stored).map_err(|error| {
             if matches!(&error, StoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
             {
-                NotSealed::File
+                NotSealed::Damaged(Vec::new())
             } else {
                 error.into()
             }
@@ -369,9 +391,10 @@ fn refused(error: WriteError) -> NotSealed {
         WriteError::Random(error) => NotSealed::Disk(io::Error::other(error)),
         WriteError::File(error) => {
             tracing::warn!(kind = ?error.kind(), "a file of a mail cannot be read");
-            NotSealed::File
+            NotSealed::Damaged(Vec::new())
         }
-        WriteError::FileChanged | WriteError::MissingPictures(_) => NotSealed::File,
+        WriteError::FileChanged => NotSealed::Damaged(Vec::new()),
+        WriteError::MissingPictures(_) => NotSealed::File,
         WriteError::ImpossibleDomain => NotSealed::Recipient,
         error => {
             tracing::error!(%error, "a mail could not be written");

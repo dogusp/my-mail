@@ -47,6 +47,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 
+use super::carrier::Handed;
+use super::copies::{HashWriter, is_damaged};
 use super::fetching::Sources;
 use super::record::{AnswerWord, Fields, graph_id, read_outbox, seen, words_sent, words_there};
 use super::seal::NotSealed;
@@ -131,6 +133,7 @@ impl Trouble {
             | Self::Provider(_)
             | Self::Partial => Remedy::Later(None),
             Self::File(FileFault::TooLarge) => Remedy::None(FailureReason::TooLarge),
+            Self::File(FileFault::Damaged) => Remedy::None(FailureReason::FileDamaged),
             Self::File(_) => Remedy::None(FailureReason::AttachmentFailed),
         }
     }
@@ -305,6 +308,11 @@ pub(super) enum End<M> {
         /// The message, and what it had right before.
         message: MessageId,
         contents: Contents,
+    },
+    /// The same of one that was sealed here.
+    Handed {
+        attempt: my_mail_compose::AttemptId,
+        handed: Handed,
     },
     Looked(Result<Found, Trouble>),
     /// It is whole, in a file of its own, and stored so.
@@ -1135,11 +1143,9 @@ impl<M: Mailbox> Courier<M> {
             let store = self.store.clone();
             blocking(move || {
                 let mut hash = Sha256::new();
-                io::copy(
-                    &mut store.open_draft_file(&stored)?,
-                    &mut HashWriter(&mut hash),
-                )
-                .map_err(|_| Trouble::File(FileFault::Unreadable))?;
+                let damaged = || Trouble::File(FileFault::Damaged);
+                let mut copy = store.open_draft_file(&stored).map_err(|_| damaged())?;
+                io::copy(&mut copy, &mut HashWriter(&mut hash)).map_err(|_| damaged())?;
                 Ok::<[u8; 32], Trouble>(hash.finalize().into())
             })
             .await
@@ -1267,14 +1273,16 @@ impl<M: Mailbox> Courier<M> {
             file = self.sources.fetch(self.draft, file).await?;
         }
         let store = self.store.clone();
-        let stored = file.stored.clone().unwrap_or_default();
-        let source = tokio::task::spawn_blocking(move || store.open_draft_file(&stored))
-            .await
-            .map_err(|_| Trouble::File(FileFault::Unreadable))?
-            .map_err(|error| {
-                tracing::error!(%error, "the copy of an attached file cannot be opened");
-                Trouble::File(FileFault::Unreadable)
-            })?;
+        let (copy, is_new) = (file.clone(), upload.is_none());
+        let source = blocking(move || {
+            // Other bytes in the place of what was attached do not go. What goes on was compared when it began.
+            if is_new && is_damaged(&store, &copy) {
+                return None;
+            }
+            store.open_draft_file(&copy.stored.unwrap_or_default()).ok()
+        })
+        .await?;
+        let source = source.ok_or(Trouble::File(FileFault::Damaged))?;
         let mut source = tokio::fs::File::from_std(source);
         let going = match upload {
             Some(upload) => upload,
@@ -1319,7 +1327,7 @@ impl<M: Mailbox> Courier<M> {
                     Err(GraphError::Stalled.into())
                 }
             }
-            Err(GraphError::AttachmentRead(_)) => Err(Trouble::File(FileFault::Unreadable)),
+            Err(GraphError::AttachmentRead(_)) => Err(Trouble::File(FileFault::Damaged)),
             Err(error) => Err(match error.kind() {
                 ErrorKind::TooLarge => Trouble::File(FileFault::TooLarge),
                 _ => error.into(),
@@ -1677,20 +1685,6 @@ impl AsyncWrite for HashSink {
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
-    }
-}
-
-/// The same for a blocking copy.
-struct HashWriter<'a>(&'a mut Sha256);
-
-impl io::Write for HashWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 

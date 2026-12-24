@@ -13,7 +13,7 @@ use crate::providers::tests::{mailbox, some_servers};
 use crate::testing::path;
 
 /// The tables of an account that stay.
-const STAYS: [&str; 24] = [
+const STAYS: [&str; 26] = [
     "account_addresses",
     "account_capabilities",
     "account_dav_hosts",
@@ -36,6 +36,9 @@ const STAYS: [&str; 24] = [
     "parcels",
     "picture_senders",
     "recent_searches",
+    // Those that run here; the ones of the old server go.
+    "rule_steps",
+    "rules",
     "signature_choices",
     "signatures",
     "sync_passes",

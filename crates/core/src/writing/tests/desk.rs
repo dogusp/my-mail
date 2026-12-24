@@ -12,7 +12,7 @@ use my_mail_sync::Connectivity;
 use super::super::*;
 use super::office::Office;
 use super::stories::{End, Step};
-use super::support::{Act, Bench, Mail};
+use super::support::{Act, Bench, Mail, Refusal};
 use super::world::{Moment, World, Wrong};
 use crate::Event as CoreEvent;
 
@@ -140,6 +140,8 @@ pub(super) struct Desk<W: World> {
     is_mute: bool,
     /// The disk takes nothing about files and the outbox.
     is_full: bool,
+    /// What it takes no more of how a sending goes.
+    refused: Vec<Refusal>,
     /// The next mail answers a message; the second: it forwards it.
     answers: Option<bool>,
     /// The message that is answered or forwarded, once there was one.
@@ -272,6 +274,7 @@ impl<W: World> Desk<W> {
             aside: None,
             is_mute: false,
             is_full: false,
+            refused: Vec::new(),
             answers: None,
             received: None,
             shown: BTreeMap::new(),
@@ -941,11 +944,15 @@ impl<W: World> Desk<W> {
                         state,
                         OutboxState::Failed { .. }
                             | OutboxState::Unsure
+                            | OutboxState::NotSentAgain { .. }
                             | OutboxState::DeletedElsewhere
                     )
                 {
                     let letter = &mut self.letters[letter];
-                    if state == OutboxState::Unsure {
+                    if matches!(
+                        state,
+                        OutboxState::Unsure | OutboxState::NotSentAgain { .. }
+                    ) {
                         // It says that the recipients may have it twice.
                         letter.is_doubled = true;
                         letter.sendings.extend(letter.sendings.last().cloned());
@@ -1039,7 +1046,7 @@ impl<W: World> Desk<W> {
                     let open = desk.window.as_ref();
                     open.is_some_and(|open| !desk.letters[open.letter].words.is_empty())
                 };
-                while has_words(self) && self.world.drafts().is_empty() {
+                while W::SAVES_DRAFTS && has_words(self) && self.world.drafts().is_empty() {
                     assert!(tokio::time::Instant::now() < end, "it is not saved");
                     self.hear(Duration::from_millis(5)).await;
                 }
@@ -1066,9 +1073,25 @@ impl<W: World> Desk<W> {
             }
             Step::PastStore(act, is_discarded) => self.past_store(act, is_discarded).await,
             Step::SlowOutbox => self.bench.slow_outbox(2, LAST_MOMENT + LAST_MOMENT / 2),
+            Step::Cut(at) => self.world.cut(at),
+            Step::Full(what) => {
+                let all = [Refusal::Begin, Refusal::Mark, Refusal::Settle];
+                let what = all[usize::from(what) % all.len()];
+                if !self.refused.contains(&what) {
+                    self.bench.refuse(what);
+                    self.refused.push(what);
+                }
+            }
+            Step::Room => self.allow_all(),
             Step::Run(millis) => self.hear(Duration::from_millis(millis.into())).await,
         }
         self.hear(Duration::from_millis(1)).await;
+    }
+
+    fn allow_all(&mut self) {
+        for what in self.refused.drain(..) {
+            self.bench.allow(what);
+        }
     }
 
     /// The letter that waits in the outbox, and how it is shown there.
@@ -1141,7 +1164,7 @@ impl<W: World> Desk<W> {
 
     /// Only for the first mail: nothing else can be read meanwhile either.
     async fn past_store(&mut self, act: Act, is_discarded: bool) {
-        if !self.letters.is_empty() || !self.coming.is_empty() {
+        if !W::SAVES_DRAFTS || !self.letters.is_empty() || !self.coming.is_empty() {
             return;
         }
         self.open_new().await;
@@ -1373,6 +1396,7 @@ impl<W: World> Desk<W> {
     pub(super) async fn rest(&mut self) {
         self.log.push("rest".to_owned());
         self.world.heal();
+        self.allow_all();
         self.bench.network.send_replace(Connectivity::Online);
         self.account_is_back();
         self.slow_tokens(Duration::ZERO);
@@ -1414,6 +1438,7 @@ impl<W: World> Desk<W> {
                     !(is_over || is_later && is_put_off(&item.state))
                 });
                 let is_saved = row.outbox.is_some()
+                    || !W::SAVES_DRAFTS
                     || (row.saved_revision == row.revision
                         && row.files.iter().all(|file| {
                             !file.dropped

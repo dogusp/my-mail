@@ -813,6 +813,7 @@ pub(crate) fn write_whole<'a>(
     }
     if let Written::Added(id) = &written {
         snooze::claim(db, id.raw())?;
+        crate::rules::note_new(db, at.folder, *id)?;
     }
     Ok(written)
 }

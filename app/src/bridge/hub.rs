@@ -11,6 +11,7 @@
 
 use core::pin::Pin;
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtThread, Threading};
 use cxx_qt_lib::QString;
@@ -181,6 +182,10 @@ struct Hub {
     draft_notes: Vec<CxxQtThread<DraftNotes>>,
     /// The message of the window in front, when that is one of those.
     front: Option<MessageId>,
+    /// What the main window does when it comes to the front, and since when that waits.
+    next_in_main: Option<(CommandId, Instant)>,
+    /// The main window is in front.
+    main_in_front: bool,
     /// The messages that have a window, and what the core was told last of the open windows.
     windowed: Vec<MessageId>,
     windows_told: (Vec<DraftId>, Vec<MessageId>),
@@ -294,6 +299,31 @@ pub(crate) fn reading_in_front(call: impl FnOnce(Pin<&mut Reading>) + Clone + Se
 /// Calls the `Reading`s of the windows of single messages after the current call.
 pub(crate) fn window_readings(call: impl FnOnce(Pin<&mut Reading>) + Clone + Send + 'static) {
     post(|hub| &mut hub.window_readings, call);
+}
+
+/// The longest a command waits for the main window: if the system leaves another one in front, it is not done much later.
+const COMES_TO_FRONT: Duration = Duration::from_secs(5);
+
+/// Does a command in the main window, which has just been asked to the front.
+pub(crate) fn run_in_main(id: CommandId) {
+    if with(|hub| hub.main_in_front) {
+        super::commands::perform(id, None);
+    } else {
+        with(|hub| hub.next_in_main = Some((id, Instant::now())));
+    }
+}
+
+/// The main window came to the front, or left it.
+pub(crate) fn main_in_front(is: bool) {
+    let next = with(|hub| {
+        hub.main_in_front = is;
+        hub.next_in_main.take_if(|_| is)
+    });
+    if let Some((id, since)) = next
+        && since.elapsed() < COMES_TO_FRONT
+    {
+        super::commands::perform(id, None);
+    }
 }
 
 /// The message of the window in front; none when that is the main window.

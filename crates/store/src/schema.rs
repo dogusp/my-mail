@@ -687,10 +687,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         pass = (SELECT last FROM sync_passes);",
     // 27: mail that goes out through a server of its own, sealed, and what became of it; and what a draft is for (`parcels.rs`).
     crate::parcels::SCHEMA,
+    // 28: rules for new mail (`rules.rs`).
+    crate::rules::SCHEMA,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 27;
+pub const SCHEMA_VERSION: u32 = 28;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -999,6 +1001,11 @@ pub(crate) mod tests {
                 "recent_folders",
                 "recent_searches",
                 "recipients",
+                "rule_accounts",
+                "rule_mail",
+                "rule_marks",
+                "rule_steps",
+                "rules",
                 "search_categories",
                 "search_documents",
                 "search_index",
@@ -1060,7 +1067,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 27] = [
+    pub(crate) const ROWS: [&str; 28] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1185,6 +1192,11 @@ pub(crate) mod tests {
              INSERT INTO account_sending SELECT id, NULL, 1, 0, 5, 0, NULL FROM accounts;
              INSERT INTO draft_copies SELECT 1, 4, id, 'd', 'three@example.com', 9, 1, 1, 'there', 5 FROM accounts;
              UPDATE drafts SET purpose = 'meeting', meeting = '{}';",
+            "INSERT INTO rules (id, account_id, at_server, place, name, rule, is_on) SELECT 1, id, 0, 0, 'Travel', '{}', 1 FROM accounts;
+            INSERT INTO rule_accounts (account_id, is_warned) SELECT id, 1 FROM accounts;
+            INSERT INTO rule_mail (message_id) VALUES (9);
+            INSERT INTO rule_marks SELECT id, zeroblob(16), 5 FROM accounts;
+            INSERT INTO rule_steps SELECT id, 1 FROM action_steps LIMIT 1;",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
@@ -1361,7 +1373,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 64);
+        assert_eq!(tables.len(), 69);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

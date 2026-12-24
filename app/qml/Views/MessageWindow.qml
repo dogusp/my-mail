@@ -7,7 +7,7 @@ import MyMail
 // subject in its title bar. It has its own `Reading` and commands, so nothing here follows the list. It
 // closes when its message is archived, deleted or moved here (the core takes it from the open windows), and
 // stays when that happened elsewhere, saying so.
-Window {
+OwnWindow {
     id: window
 
     // What the window shows and does (ARCHITECTURE §9.13).
@@ -21,9 +21,6 @@ Window {
     property string replyDraft
     property var partsOf: null
 
-    readonly property bool floating: Session.ownTitleBar && visibility !== Window.Maximized && visibility !== Window.FullScreen
-    readonly property bool rounded: floating && Session.compositing
-    readonly property int frameWidth: floating ? Theme.borderWidth : 0
     readonly property alias pane: readingPane
     // The core has let it go: the window may close.
     property bool released: false
@@ -75,14 +72,10 @@ Window {
             readingPane.focusReading(Qt.OtherFocusReason)
     }
 
-    width: Theme.messageWindowWidth
-    height: Theme.messageWindowHeight
+    firstSize: Qt.size(Theme.messageWindowWidth, Theme.messageWindowHeight)
     minimumWidth: Theme.messageWindowMinWidth
     minimumHeight: Theme.messageWindowMinHeight
     title: reading.subject
-    // With the desktop's title bar the desktop draws the frame, the subject and the buttons.
-    flags: Session.ownTitleBar ? Qt.Window | Qt.FramelessWindowHint : Qt.Window
-    color: Theme.none
 
     onClosing: (close) => {
         if (released)
@@ -123,7 +116,7 @@ Window {
 
             objectName: "windowReading"
             anchors.fill: parent
-            anchors.topMargin: Session.ownTitleBar ? Theme.headerHeight : 0
+            anchors.topMargin: Session.ownTitleBar ? Theme.titleArea : 0
             focus: true
             reading: window.reading
             commands: window.commands
@@ -140,44 +133,10 @@ Window {
                 (overlay.item as ActionsHost)?.openProposal(window.reading, row, button, byKeyboard)
         }
 
-        Item {
-            visible: Session.ownTitleBar
+        WindowTitle {
             anchors.left: parent.left
             anchors.right: parent.right
-            height: Theme.headerHeight
-
-            WindowDragArea {
-                anchors.fill: parent
-                hostWindow: window
-                onDoubleTapped: buttons.toggleMaximized()
-            }
-
-            AnyScriptLabel {
-                objectName: "windowTitle"
-                anchors.fill: parent
-                anchors.leftMargin: Theme.titleButtonsZone + Theme.space12
-                anchors.rightMargin: Theme.titleButtonsZone + Theme.space12
-                horizontalAlignment: Text.AlignHCenter
-                textStyle: Label.Md
-                tone: Label.Soft
-                text: window.title
-                elide: Text.ElideRight
-                Accessible.role: Accessible.TitleBar
-            }
-
-            WindowButtons {
-                id: buttons
-
-                hostWindow: window
-                closeText: "Close"
-            }
-
-            Rectangle {
-                width: parent.width
-                height: Theme.borderWidth
-                anchors.bottom: parent.bottom
-                color: Theme.border
-            }
+            hostWindow: window
         }
     }
 

@@ -39,6 +39,7 @@ const QML_FILES: &[(&str, bool)] = &[
     ("qml/Views/RepliesDates.qml", false),
     ("qml/Views/SettingsKeyboard.qml", false),
     ("qml/Views/SettingsAbout.qml", false),
+    ("qml/Views/NewVersion.qml", false),
     ("qml/Views/SettingsLicences.qml", false),
     ("qml/Views/SettingsReplies.qml", false),
     ("qml/Views/RepliesZonePicker.qml", false),
@@ -223,6 +224,12 @@ const QML_FILES: &[(&str, bool)] = &[
     ("qml/Views/ToastHost.qml", false),
     ("qml/Views/ToolbarPlace.qml", false),
     ("qml/Views/WindowButtons.qml", false),
+    ("qml/Views/RoundButtons.qml", false),
+    ("qml/Views/CaptionButtons.qml", false),
+    ("qml/Views/OwnWindow.qml", false),
+    ("qml/Views/WindowTitle.qml", false),
+    ("qml/Controls/CaptionButton.qml", false),
+    ("qml/Controls/OwnKeys.qml", true),
     ("qml/Views/WindowDragArea.qml", false),
 ];
 
@@ -366,6 +373,7 @@ const BRIDGE_FILES: &[&str] = &[
     "src/bridge/search.rs",
     "src/bridge/search_dates.rs",
     "src/bridge/session.rs",
+    "src/bridge/window_chrome.rs",
     "src/bridge/settings.rs",
     "src/bridge/shortcuts.rs",
     "src/bridge/sign_in.rs",

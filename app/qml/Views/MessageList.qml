@@ -679,7 +679,7 @@ FocusScope {
                     }
                     const none = rows.currentRow < 0
                     const row = rows.currentRow
-                    if ((event.key === Qt.Key_Menu && event.modifiers === Qt.NoModifier)
+                    if (OwnKeys.opensMenu(event) || (event.key === Qt.Key_Menu && event.modifiers === Qt.NoModifier)
                             || (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier)) {
                         if (!none) {
                             rows.reveal(row)
@@ -690,7 +690,7 @@ FocusScope {
                         event.accepted = true
                         return
                     }
-                    if (event.key === Qt.Key_Space && event.modifiers === Qt.ControlModifier) {
+                    if (event.key === Qt.Key_Space && event.modifiers === Qt.ControlModifier || OwnKeys.chooses(event)) {
                         pane.actions.toggleRow(listControl.focusRow)
                         event.accepted = true
                         return

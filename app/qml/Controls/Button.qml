@@ -154,7 +154,7 @@ T.Button {
 
     Accessible.role: Accessible.Button
     Accessible.name: text
-    Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
+    Accessible.description: shortcut.length > 0 ? "Shortcut: " + Session.shownKeys(shortcut) : ""
     Accessible.focusable: true
     Accessible.onPressAction: control.click()
 }

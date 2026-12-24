@@ -10,11 +10,11 @@ use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 
 pub(super) struct Hands {
-    app: CFRetained<AXUIElement>,
+    pub(super) app: CFRetained<AXUIElement>,
 }
 
 /// An attribute of an element; `None` when it has none, or is gone.
-fn attribute(of: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
+pub(super) fn attribute(of: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
     let mut value: *const CFType = ptr::null();
     // SAFETY: `value` is there for the answer, which is ours to release when the call succeeded.
     unsafe {
@@ -24,6 +24,30 @@ fn attribute(of: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
         }
         NonNull::new(value.cast_mut()).map(|value| CFRetained::from_raw(value))
     }
+}
+
+/// A text of an element; nothing when it has none.
+pub(super) fn text(of: &AXUIElement, name: &str) -> String {
+    attribute(of, name)
+        .and_then(|value| value.downcast::<CFString>().ok())
+        .map(|value| value.to_string())
+        .unwrap_or_default()
+}
+
+/// Qt gives a control's name as its title, a text's words as its value, and the engine some as descriptions.
+fn name(of: &AXUIElement) -> String {
+    ["AXTitle", "AXDescription", "AXValue"]
+        .into_iter()
+        .map(|name| text(of, name))
+        .find(|name| !name.is_empty())
+        .unwrap_or_default()
+}
+
+/// `false` when it can't be pressed.
+pub(super) fn press(element: &AXUIElement) -> bool {
+    let press = CFString::from_static_str("AXPress");
+    // SAFETY: a plain call on an element that is held.
+    unsafe { element.perform_action(&press) == AXError::Success }
 }
 
 impl Hands {
@@ -39,21 +63,20 @@ impl Hands {
     }
 
     /// Everything in the app's windows, with its name. Something may go while it is looked at: the next look tells.
-    fn look(&self) -> Vec<(String, CFRetained<AXUIElement>)> {
+    pub(super) fn everything(&self) -> Vec<(String, CFRetained<AXUIElement>)> {
         let mut seen = Vec::new();
         let mut left = inside(&self.app, "AXWindows");
         while let Some(element) = left.pop() {
-            // Qt gives a control's name as its title, a text's words as its value, and the engine some as descriptions.
-            let name = ["AXTitle", "AXDescription", "AXValue"]
-                .into_iter()
-                .filter_map(|name| attribute(&element, name)?.downcast::<CFString>().ok())
-                .map(|name| name.to_string())
-                .find(|name| !name.is_empty());
             left.extend(inside(&element, "AXChildren"));
-            if let Some(name) = name {
-                seen.push((name, element));
-            }
+            seen.push((name(&element), element));
         }
+        seen
+    }
+
+    /// The same without what has no name.
+    fn look(&self) -> Vec<(String, CFRetained<AXUIElement>)> {
+        let mut seen = self.everything();
+        seen.retain(|(name, _)| !name.is_empty());
         seen
     }
 
@@ -68,11 +91,7 @@ impl Hands {
         let part = seen
             .iter()
             .filter(|(name, _)| name != wanted && name.contains(wanted));
-        let press = CFString::from_static_str("AXPress");
-        whole
-            .chain(part)
-            // SAFETY: a plain call on an element that is held.
-            .any(|(_, element)| unsafe { element.perform_action(&press) } == AXError::Success)
+        whole.chain(part).any(|(_, element)| press(element))
     }
 
     pub(super) fn come_to_the_front(&self) {
@@ -86,12 +105,12 @@ impl Hands {
 }
 
 /// The elements in a list of an element.
-fn inside(element: &AXUIElement, list: &str) -> Vec<CFRetained<AXUIElement>> {
+pub(super) fn inside(element: &AXUIElement, list: &str) -> Vec<CFRetained<AXUIElement>> {
     let Some(list) = attribute(element, list).and_then(|list| list.downcast::<CFArray>().ok())
     else {
         return Vec::new();
     };
-    // SAFETY: these two attributes are arrays of elements, by Apple's documentation.
+    // SAFETY: the attributes asked for here are arrays of elements, by Apple's documentation.
     let list = unsafe { CFRetained::cast_unchecked::<CFArray<AXUIElement>>(list) };
     list.iter().collect()
 }

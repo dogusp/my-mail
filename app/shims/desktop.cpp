@@ -2,14 +2,19 @@
 
 #include <QtCore/QBuffer>
 #include <QtCore/QByteArray>
+#include <QtCore/QCoreApplication>
+#include <QtCore/QEvent>
 #include <QtCore/QLocale>
+#include <QtCore/QMetaObject>
 #include <QtCore/QObject>
 #include <QtGui/QAccessible>
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QIcon>
 #include <QtGui/QImageReader>
+#include <QtGui/QInputMethodQueryEvent>
 #include <QtGui/QPixmap>
+#include <QtGui/QScreen>
 #include <QtGui/QWindow>
 
 namespace mymail {
@@ -80,6 +85,13 @@ void followScreenReader(rust::Fn<void(bool)> changed)
     QAccessible::installActivationObserver(&observer);
 }
 
+QSizeF windowRoom(QObject* object)
+{
+    const auto* window = qobject_cast<QWindow*>(object);
+    const QScreen* screen = window && window->screen() ? window->screen() : QGuiApplication::primaryScreen();
+    return screen ? QSizeF(screen->availableGeometry().size()) : QSizeF();
+}
+
 std::uint64_t raiseMainWindow(const QString& token, bool activate)
 {
     QWindow* window = mainWindow();
@@ -115,6 +127,90 @@ QString systemDateFormat()
 QString systemTimeFormat()
 {
     return QLocale::system().timeFormat(QLocale::ShortFormat);
+}
+
+void setIconNumber(int number)
+{
+    qGuiApp->setBadgeNumber(number);
+}
+
+std::uint64_t windowHandle(QObject* window)
+{
+    auto* one = qobject_cast<QWindow*>(window);
+    return one ? static_cast<std::uint64_t>(one->winId()) : 0;
+}
+
+QString frontWindow()
+{
+    const QWindow* window = QGuiApplication::focusWindow();
+    if (!window)
+        return {};
+    return window->objectName().isEmpty() ? QStringLiteral("window") : window->objectName();
+}
+
+bool mainScreenListens()
+{
+    const QWindow* window = mainWindow();
+    return window && window->property("mainScreenListens").toBool();
+}
+
+std::int32_t keyboardWritesIn()
+{
+    QObject* object = QGuiApplication::focusObject();
+    if (!object)
+        return 0;
+    QInputMethodQueryEvent query(Qt::ImEnabled | Qt::ImReadOnly);
+    QCoreApplication::sendEvent(object, &query);
+    if (!query.value(Qt::ImEnabled).toBool() || query.value(Qt::ImReadOnly).toBool())
+        return 0;
+    const QString name = object->objectName();
+    return name == QLatin1String("bodyArea") || name == QLatin1String("signatureArea") ? 2 : 1;
+}
+
+void showMainWindow()
+{
+    if (QWindow* window = mainWindow(); window && !window->isVisible())
+        window->show();
+}
+
+void stayWithoutWindows()
+{
+    class Keeper final : public QObject {
+    public:
+        using QObject::QObject;
+
+        // Qt then asks every window to close, and goes on only when all do.
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == qGuiApp && event->type() == QEvent::Quit) {
+                if (QWindow* window = mainWindow())
+                    QMetaObject::invokeMethod(window, "settleForQuit", Qt::DirectConnection);
+            }
+            return QObject::eventFilter(watched, event);
+        }
+    };
+    QGuiApplication::setQuitOnLastWindowClosed(false);
+    auto* keeper = new Keeper(qGuiApp);
+    qGuiApp->installEventFilter(keeper);
+    // At the start the windows are only being made: this counts from when there was one. Qt also says it when the icon in the
+    // Dock is pressed while my-mail is the active program (`applicationShouldHandleReopen` in qcocoaapplicationdelegate.mm).
+    auto* seen = new bool(false);
+    QObject::connect(keeper, &QObject::destroyed, [seen] { delete seen; });
+    QObject::connect(qGuiApp, &QGuiApplication::focusWindowChanged, keeper, [seen](const QWindow* window) {
+        *seen = *seen || window;
+    });
+    QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, keeper, [seen](Qt::ApplicationState state) {
+        if (state != Qt::ApplicationActive || !*seen)
+            return;
+        const auto windows = QGuiApplication::topLevelWindows();
+        for (const QWindow* window : windows) {
+            if (window->isVisible())
+                return;
+        }
+        showMainWindow();
+        if (QWindow* window = mainWindow())
+            window->requestActivate();
+    });
 }
 
 bool setWindowIcon(rust::Slice<const std::uint8_t> svg)

@@ -48,7 +48,9 @@ Item {
     readonly property bool account: kind === "account"
     readonly property bool loading: kind === "loading"
     readonly property real gapAbove: account ? Theme.accountGap : 0
-    readonly property color inkColor: account || current ? Theme.text : Theme.textSoft
+    // In a contrast theme a folder has the whole fill, as every selected row there (§3.45).
+    readonly property bool lit: Theme.contrast && current && windowActive
+    readonly property color inkColor: lit ? Theme.accentOn : account || current ? Theme.text : Theme.textSoft
     // Where the chevron, or the name of a row without one, starts.
     readonly property real indent: kind === "folder"
         ? (expandable ? Theme.folderChevronIndent : Theme.folderIndent) + depth * Theme.folderIndentStep
@@ -73,6 +75,7 @@ Item {
             anchors.fill: parent
             visible: row.current
             windowActive: row.windowActive
+            content: row.lit
         }
 
         Rectangle {
@@ -107,7 +110,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             glyph: row.needsSignIn ? "warning" : ""
             size: Theme.iconRow
-            color: Theme.warning
+            color: row.lit ? Theme.accentOn : Theme.warning
         }
 
         Text {
@@ -150,7 +153,8 @@ Item {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textSm
                 font.weight: row.countUnread ? Theme.weightSemiBold : Theme.weightRegular
-                color: row.countUnread ? (row.current ? Theme.text : Theme.accent)
+                color: row.lit ? Theme.accentOn
+                     : row.countUnread ? (row.current ? Theme.text : Theme.accent)
                                        : (row.current ? Theme.textSoft : Theme.muted)
             }
 
@@ -162,7 +166,7 @@ Item {
                 textFormat: Text.PlainText
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textXs
-                color: Theme.muted
+                color: row.lit ? Theme.accentOn : Theme.muted
             }
 
             LinkButton {

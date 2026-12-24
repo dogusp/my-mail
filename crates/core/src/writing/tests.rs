@@ -5,6 +5,7 @@ mod answered;
 mod desk;
 mod elsewhere;
 mod graph;
+mod handing;
 mod heard_again;
 mod interleavings;
 mod leaving;
@@ -33,4 +34,4 @@ mod windows;
 mod wire;
 mod world;
 
-pub(super) use support::WriteGate;
+pub(super) use support::{Death, WriteGate};

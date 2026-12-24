@@ -29,6 +29,11 @@ impl Rgb {
         Some(Self(channel(red)?, channel(green)?, channel(blue)?))
     }
 
+    /// Whether white is easier to read on it than black.
+    pub(crate) fn is_dark(self) -> bool {
+        self.contrast(Self::WHITE) > self.contrast(Self::BLACK)
+    }
+
     /// `self` with `t` of `other` in it, channel by channel.
     fn mix(self, other: Self, t: f64) -> Self {
         let one = |a: u8, b: u8| to_channel(f64::from(a) + (f64::from(b) - f64::from(a)) * t);

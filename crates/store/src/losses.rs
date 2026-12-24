@@ -9,6 +9,7 @@ use my_mail_model::{AccountId, DraftId};
 
 use crate::actions::steps;
 use crate::db::Db;
+use crate::rules;
 use crate::sync;
 use crate::writing::drafts_not_on_server;
 use crate::{Store, StoreError};
@@ -18,7 +19,7 @@ use crate::{Store, StoreError};
 pub struct NotOnServer {
     /// How many things the user did are not on the server yet: steps, counted as in
     /// [`Store::waiting_steps`]; answers to invitations on their way; and automatic replies that were
-    /// changed and not saved.
+    /// changed and not saved; and rules the server does not have as they are here.
     pub changes: u32,
     /// The drafts the server does not have as they are here (never saved, or with words, files or their
     /// deletion still to come), but for those in the outbox.
@@ -54,7 +55,8 @@ pub(crate) fn of(db: Db<'_>, account: &str) -> Result<NotOnServer, StoreError> {
     Ok(NotOnServer {
         changes: steps::waiting_of(db, account)?
             .saturating_add(answers)
-            .saturating_add(replies),
+            .saturating_add(replies)
+            .saturating_add(rules::waiting(db, account)?),
         drafts: drafts_not_on_server(db, account)?,
         unsent: db.count(
             "SELECT count(*) FROM outbox AS o JOIN drafts AS d ON d.id = o.draft_id \
@@ -111,7 +113,7 @@ mod tests {
 
     /// Every table. One that is new belongs here and in ARCHITECTURE §9.2, once it is decided whether
     /// the question before an account is removed has to count it.
-    const TABLES: [(&str, Fate); 61] = [
+    const TABLES: [(&str, Fate); 64] = [
         ("account_addresses", Elsewhere),
         ("account_capabilities", Elsewhere),
         ("account_dav_hosts", Taste),
@@ -162,6 +164,9 @@ mod tests {
         ("recent_folders", Taste),
         ("recent_searches", Stays),
         ("recipients", Elsewhere),
+        ("rule_accounts", Taste),
+        ("rule_mail", Elsewhere),
+        ("rules", Counted),
         ("search_categories", Elsewhere),
         ("search_documents", Elsewhere),
         ("search_index", Elsewhere),
@@ -175,8 +180,10 @@ mod tests {
         ("snoozes", Counted),
     ];
     /// The rest: how far things are, and what "Undo" and "Try again" go by.
-    const OURS: [(&str, Fate); 4] = [
+    const OURS: [(&str, Fate); 6] = [
         ("entries_to_remove", Stays),
+        ("rule_marks", Taste),
+        ("rule_steps", Taste),
         ("space_freed", Stays),
         ("step_changes", Taste),
         ("sync_passes", Stays),

@@ -24,8 +24,8 @@ T.TextField {
     font.family: Theme.fontFamily
     font.pixelSize: small ? Theme.textMd : Theme.textBase
     color: enabled ? Theme.text : Theme.faint
-    selectionColor: Theme.selection
-    selectedTextColor: Theme.text
+    selectionColor: Theme.textMarked
+    selectedTextColor: Theme.textMarkedOn
     placeholderTextColor: enabled ? Theme.muted : Theme.faint
 
     Text {

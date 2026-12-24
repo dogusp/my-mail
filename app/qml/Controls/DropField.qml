@@ -9,7 +9,8 @@ Item {
     property string text: "Drop the file here"
     property string buttonText: "Choose the file…"
     readonly property alias button: choose
-    readonly property bool taking: drop.containsDrag
+    // A file is over it. The tests set it: they can hold none.
+    property bool taking: drop.containsDrag
 
     signal dropped(string url)
     signal chooseRequested()
@@ -24,8 +25,10 @@ Item {
     }
 
     DashedFrame {
+        objectName: "dropFrame"
         anchors.fill: parent
-        line: Theme.borderWidth
+        // A contrast theme has no pale fill.
+        line: Theme.contrast && field.taking ? Theme.contrastFrame : Theme.borderWidth
         dash: Theme.space4
     }
 

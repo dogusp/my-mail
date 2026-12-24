@@ -116,7 +116,7 @@ async fn undone_and_changed_it_is_another_message() {
 /// The time to undo does not end before there is something that can go.
 #[tokio::test]
 async fn a_disk_that_refuses_it_leaves_undo_until_it_is_sealed() {
-    let (_office, mut bench) = with_undo(Duration::from_millis(20)).await;
+    let (office, mut bench) = with_undo(Duration::from_millis(20)).await;
     bench.refuse(Refusal::Seal);
     let compose = bench.written(WORDS).await;
     let draft = bench.sends(compose).await;
@@ -135,13 +135,9 @@ async fn a_disk_that_refuses_it_leaves_undo_until_it_is_sealed() {
         })
         .await;
     bench.allow(Refusal::Seal);
-    sealed(&bench, draft).await;
-    bench
-        .until("the time to undo is over", async || {
-            let item = row(&bench, draft).await.outbox.unwrap();
-            item.state.starts_with("queued")
-        })
-        .await;
+    // Then the time to undo is over, and it goes.
+    bench.outbox_is_empty().await;
+    assert_eq!(office.post(1).taken().len(), 1);
     bench.stop().await;
 }
 
@@ -241,7 +237,7 @@ async fn taken_back_while_it_is_sealed_it_is_a_draft_at_once() {
     bench.stop().await;
 }
 
-/// Its size is what it was. The user hears of it as of any other file that cannot go.
+/// Its size is what it was. The user hears that it has to be attached again.
 #[tokio::test]
 async fn a_file_that_changed_on_the_disk_does_not_go() {
     let (_office, mut bench) = with_undo(Duration::from_secs(60)).await;
@@ -257,7 +253,7 @@ async fn a_file_that_changed_on_the_disk_does_not_go() {
             matches!(
                 told,
                 Notice::Failed {
-                    reason: FailureReason::AttachmentFailed,
+                    reason: FailureReason::FileDamaged,
                     ..
                 }
             )
@@ -282,7 +278,7 @@ async fn a_file_that_is_cut_short_is_said_at_once() {
         matches!(
             notice,
             Notice::Failed {
-                reason: FailureReason::AttachmentFailed,
+                reason: FailureReason::FileDamaged,
                 ..
             }
         )
@@ -291,6 +287,38 @@ async fn a_file_that_is_cut_short_is_said_at_once() {
     bench.notice(is_it).await;
     bench.allow(Refusal::Seal);
     assert_eq!(row(&bench, draft).await.parcels, []);
+    bench.stop().await;
+}
+
+/// Which file it was is found out again, and "Send without the files" leaves out that one,
+/// and not the other one of the same name.
+#[tokio::test]
+async fn after_a_restart_it_is_still_known_which_file_is_damaged() {
+    let (_office, mut bench) = offline().await;
+    bench.refuse(Refusal::Seal);
+    let compose = bench.written(WORDS).await;
+    bench.attach(compose, "notes.txt", b"some notes");
+    bench.attach(compose, "notes.txt", b"other notes");
+    let draft = bench.sends(compose).await;
+    let files = row(&bench, draft).await.files;
+    let place = files[1].stored.clone().unwrap();
+    std::fs::remove_file(bench.data().join("drafts").join(place)).unwrap();
+    let is_named = |state: &OutboxState| {
+        matches!(state, OutboxState::Failed { reason: FailureReason::FileDamaged, files }
+            if files.len() == 1 && files[0].as_str() == "notes.txt")
+    };
+    bench.outbox(is_named).await;
+    bench.allow(Refusal::Seal);
+    bench.stop().await;
+    bench.start();
+    let message = bench.outbox(is_named).await;
+    bench.send(WritingCommand::SendWithoutFiles {
+        draft,
+        files: message.state.named_files().to_vec(),
+    });
+    let (_, mail) = sealed(&bench, draft).await;
+    assert_eq!(mail.files.len(), 1);
+    assert_eq!(row(&bench, draft).await.files[0].id, files[0].id);
     bench.stop().await;
 }
 
@@ -377,7 +405,9 @@ async fn cut_off_without_a_parcel_nobody_knows() {
 
 #[tokio::test]
 async fn a_file_is_fetched_or_taken_out_or_said_to_be_missing() {
-    let bench = Bench::new().await;
+    let mut bench = Bench::new().await;
+    // What starts sweeps away the copies that are not in a draft yet: here nobody else is at work.
+    bench.stop().await;
     let id = bench
         .store
         .add_draft(NewDraft {

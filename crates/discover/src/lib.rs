@@ -72,4 +72,4 @@ pub use settings::{Confirm, Encryption, Origin, Ready, Server, Settings, Side, U
 #[cfg(feature = "table-tool")]
 #[doc(hidden)]
 pub use table::tool as table_tool;
-pub use web::NoWebClient;
+pub use web::{NoFile, NoWebClient, SmallFile};

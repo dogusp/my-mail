@@ -19,45 +19,48 @@ QtObject {
     readonly property bool highContrast: Session.highContrast
     readonly property bool reduceMotion: Session.reduceMotion
     readonly property bool compact: Session.compactDensity
+    // A contrast theme of Windows (§3.45): its colours take the place of all of ours, each on the one it belongs to. What is
+    // written on a message of its own colours stays as it was sent.
+    readonly property bool contrast: Session.contrastTheme
 
     // --- Colours by role (§2.1) ----------------------------------------------------------------
 
     // Surfaces: what is read stands on `pane`, what surrounds it on `window`. A card or field is
     // filled with the other of the two, so it always differs from what is round it.
-    readonly property color window: dark ? "#323232" : "#ececec"
-    readonly property color pane: dark ? "#1e1e1e" : "#ffffff"
-    readonly property color raised: dark ? "#383838" : "#fafafa"
+    readonly property color window: contrast ? Session.contrastWindow : (dark ? "#323232" : "#ececec")
+    readonly property color pane: contrast ? Session.contrastWindow : (dark ? "#1e1e1e" : "#ffffff")
+    readonly property color raised: contrast ? Session.contrastWindow : (dark ? "#383838" : "#fafafa")
 
     // Lines. Higher contrast draws every border strong.
-    readonly property color borderStrong: dark ? "#656565" : "#b2b2b2"
-    readonly property color border: highContrast ? borderStrong : (dark ? "#464646" : "#d5d5d5")
+    readonly property color borderStrong: contrast ? Session.contrastWindowText : (dark ? "#656565" : "#b2b2b2")
+    readonly property color border: highContrast || contrast ? borderStrong : (dark ? "#464646" : "#d5d5d5")
 
     // Text. `faint` is for disabled text and icons only: it never carries information.
-    readonly property color text: dark ? "#e0e0e0" : "#242424"
-    readonly property color textSoft: dark ? "#d0d0d0" : "#3b3b3b"
-    readonly property color muted: highContrast ? textSoft : (dark ? "#b4b4b4" : "#636363")
-    readonly property color faint: dark ? "#8a8a8a" : "#8a8a8a"
+    readonly property color text: contrast ? Session.contrastWindowText : (dark ? "#e0e0e0" : "#242424")
+    readonly property color textSoft: contrast ? Session.contrastWindowText : (dark ? "#d0d0d0" : "#3b3b3b")
+    readonly property color muted: highContrast || contrast ? textSoft : (dark ? "#b4b4b4" : "#636363")
+    readonly property color faint: contrast ? Session.contrastGrayText : (dark ? "#8a8a8a" : "#8a8a8a")
 
     // The accent, worked out by the core from the one chosen (§2.3). `accent` is for text, lines and
     // marks; words on a fill stand on `accentFill`, and only marks stand on `controlOn`.
-    readonly property color accent: Session.accent
-    readonly property color accentHover: Session.accentHover
-    readonly property color accentFill: Session.accentFill
-    readonly property color accentFillHover: Session.accentFillHover
-    readonly property color accentFillPress: Session.accentFillPress
-    readonly property color accentOn: Session.accentOn
-    readonly property color controlOn: Session.controlOn
+    readonly property color accent: contrast ? Session.contrastWindowText : Session.accent
+    readonly property color accentHover: contrast ? Session.contrastWindowText : Session.accentHover
+    readonly property color accentFill: contrast ? Session.contrastHighlight : Session.accentFill
+    readonly property color accentFillHover: contrast ? Session.contrastHighlight : Session.accentFillHover
+    readonly property color accentFillPress: contrast ? Session.contrastHighlight : Session.accentFillPress
+    readonly property color accentOn: contrast ? Session.contrastHighlightText : Session.accentOn
+    readonly property color controlOn: contrast ? Session.contrastHighlight : Session.controlOn
     // The envelope of the app mark: halfway between its tile and its letter, whatever the accent (§2.11).
     readonly property color appMarkEnvelope: Qt.rgba((accentFill.r + accentOn.r) / 2,
                                                      (accentFill.g + accentOn.g) / 2,
                                                      (accentFill.b + accentOn.b) / 2, 1)
-    readonly property color link: accent
+    readonly property color link: contrast ? Session.contrastHotlight : accent
 
     // The quiet selection (what is chosen in a list of content is `accentFill`), and the neutral fills that sit at the same level. A disabled primary button is
     // filled with `selectionInactive` (§2.1, disabled controls).
-    readonly property color selection: Session.selection
-    readonly property color selectionInactive: dark ? "#464646" : "#dcdcdc"
-    readonly property color avatar: dark ? "#3c3c3c" : "#e0e0e0"
+    readonly property color selection: contrast ? Session.contrastWindow : Session.selection
+    readonly property color selectionInactive: contrast ? Session.contrastWindow : (dark ? "#464646" : "#dcdcdc")
+    readonly property color avatar: contrast ? Session.contrastWindow : (dark ? "#3c3c3c" : "#e0e0e0")
     // What a message with colours of its own is shown on, in both themes.
     readonly property color paper: "#ffffff"
     readonly property color paperText: "#232831"
@@ -67,31 +70,34 @@ QtObject {
 
     // State overlays, drawn over whatever is underneath (§2.12 opacities). A primary button has
     // fills of its own instead (§2.1).
-    readonly property real hoverOpacity: dark ? 0.07 : 0.06
-    readonly property real pressOpacity: dark ? 0.11 : 0.10
+    readonly property real hoverOpacity: contrast ? 0 : dark ? 0.07 : 0.06
+    readonly property real pressOpacity: contrast ? 0 : dark ? 0.11 : 0.10
     readonly property color hover: Qt.rgba(text.r, text.g, text.b, hoverOpacity)
     readonly property color press: Qt.rgba(text.r, text.g, text.b, pressOpacity)
     // The circle of a window button, and the one round a chip's ×.
-    readonly property color titleButton: Qt.rgba(text.r, text.g, text.b, 0.09)
-    readonly property color titleButtonHover: Qt.rgba(text.r, text.g, text.b, 0.16)
-    readonly property color titleButtonPress: Qt.rgba(text.r, text.g, text.b, 0.20)
+    readonly property color titleButton: contrast ? Session.contrastWindow : Qt.rgba(text.r, text.g, text.b, 0.09)
+    readonly property color titleButtonHover: contrast ? Session.contrastWindow : Qt.rgba(text.r, text.g, text.b, 0.16)
+    readonly property color titleButtonPress: contrast ? Session.contrastWindow : Qt.rgba(text.r, text.g, text.b, 0.20)
 
     readonly property color focusRing: accent
+    // Words that are marked in a field or a text.
+    readonly property color textMarked: contrast ? Session.contrastHighlight : selection
+    readonly property color textMarkedOn: contrast ? Session.contrastHighlightText : text
 
     // No fill at all: the only way to write "transparent".
     readonly property color none: "transparent"
 
     // States. `warning` is text only in the account warning line (§2.1).
-    readonly property color positive: dark ? "#55d976" : "#207a37"
-    readonly property color warning: dark ? "#ffde33" : "#685200"
-    readonly property color negative: dark ? "#ff7577" : "#7d1b1e"
+    readonly property color positive: contrast ? Session.contrastWindowText : (dark ? "#55d976" : "#207a37")
+    readonly property color warning: contrast ? Session.contrastWindowText : (dark ? "#ffde33" : "#685200")
+    readonly property color negative: contrast ? Session.contrastWindowText : (dark ? "#ff7577" : "#7d1b1e")
     // A destructive menu item under the pointer.
-    readonly property color negativeHover: dark ? "#ff9ea0" : "#7d1b1e"
+    readonly property color negativeHover: contrast ? Session.contrastWindowText : (dark ? "#ff9ea0" : "#7d1b1e")
 
     // Behind a modal dialog, in two layers: the window's own ground first, then `scrim`.
     readonly property real scrimTintOpacity: 0.45
     readonly property color scrimTint: Qt.rgba(window.r, window.g, window.b, scrimTintOpacity)
-    readonly property color scrim: dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(36 / 255, 36 / 255, 36 / 255, 0.20)
+    readonly property color scrim: contrast ? none : dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(36 / 255, 36 / 255, 36 / 255, 0.20)
 
     // --- Elevation (§2.9) ----------------------------------------------------------------------
 
@@ -99,11 +105,11 @@ QtObject {
     readonly property int shadowPopupOffsetX: 0
     readonly property int shadowPopupOffsetY: 8
     readonly property int shadowPopupBlur: 24
-    readonly property color shadowPopupColor: dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(0, 0, 0, 0.15)
+    readonly property color shadowPopupColor: contrast ? none : dark ? Qt.rgba(0, 0, 0, 0.40) : Qt.rgba(0, 0, 0, 0.15)
     readonly property int shadowDialogOffsetX: 0
     readonly property int shadowDialogOffsetY: 16
     readonly property int shadowDialogBlur: 48
-    readonly property color shadowDialogColor: dark ? Qt.rgba(0, 0, 0, 0.45) : Qt.rgba(0, 0, 0, 0.17)
+    readonly property color shadowDialogColor: contrast ? none : dark ? Qt.rgba(0, 0, 0, 0.45) : Qt.rgba(0, 0, 0, 0.17)
     readonly property int shadowBlurMax: 64
 
     // --- Text size (§2.7) ----------------------------------------------------------------------
@@ -220,6 +226,9 @@ QtObject {
     readonly property int controlLg: scaled(36)
     readonly property int controlXl: scaled(44)
     readonly property int headerHeight: 44
+    // The title area of a window, which Windows has a little higher (§3.45).
+    readonly property int headerHeightWindows: 48
+    readonly property int titleArea: Session.system === "windows" ? headerHeightWindows : headerHeight
     readonly property int toolbarHeight: 48
     readonly property int actionBarHeight: 52
     readonly property int statusBarHeight: 28
@@ -290,7 +299,11 @@ QtObject {
     // Not in DESIGN's tables but in its words: borders are 1 px, and the focus ring is drawn
     // 1 px outside the control.
     readonly property int borderWidth: 1
-    readonly property int focusRingOffset: 1
+    readonly property int focusRingOffset: contrast ? contrastFocusGap : 1
+    // What floats has no shadow in a contrast theme, but a stronger frame (§3.45).
+    readonly property int contrastFrame: 2
+    readonly property int contrastFocusGap: 2
+    readonly property int floatingFrame: contrast ? contrastFrame : borderWidth
 
     // Panes and windows.
     readonly property int folderPaneWidth: 240
@@ -371,6 +384,14 @@ QtObject {
     readonly property int titleCircle: 24
     readonly property int titleCircleGap: 3
     readonly property int titleCircleInset: 10
+    // Windows' three (§3.45), to the corner.
+    readonly property int captionButtonWidth: 46
+    readonly property int captionButtonHeight: 47
+    readonly property color captionClose: "#c42b1c"
+    readonly property color captionCloseOn: "#ffffff"
+    // From the left edge to the Mac's own three, when the system hasn't said yet where they end (§3.46).
+    readonly property int macButtonsInset: 16
+    readonly property int macButtonsWidth: 52
     readonly property int headerButtonsGap: 10
     readonly property int mainMenuWidth: 276
     readonly property int paletteWidth: 560

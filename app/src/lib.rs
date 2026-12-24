@@ -6,6 +6,7 @@
 //! bridge objects the application does.
 
 mod bridge;
+mod chrome;
 mod cli;
 mod compositing;
 mod context;
@@ -14,6 +15,7 @@ mod decorations;
 mod dispatch;
 mod made;
 mod raise;
+mod system;
 mod system_facts;
 #[cfg(test)]
 mod test_names;
@@ -398,6 +400,7 @@ fn run_qt(ready: impl FnOnce()) -> Result<(), RunError> {
         .as_mut()
         .set_application_version(&QString::from(my_mail_core::VERSION));
     QGuiApplication::set_desktop_file_name(&QString::from(APP_ID));
+    chrome::name_program();
     bridge::desktop::set_window_icon();
     tracing::debug!(
         platform = %engine_policy::platform_name(),
@@ -418,6 +421,8 @@ fn run_qt(ready: impl FnOnce()) -> Result<(), RunError> {
         return Err(RunError::WindowNotCreated);
     }
     tracing::info!(version = my_mail_core::VERSION, "window created");
+
+    chrome::started();
 
     let code = app_ref.exec();
     drop(engine);

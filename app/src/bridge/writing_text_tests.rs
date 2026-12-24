@@ -141,6 +141,7 @@ fn cards_say_how_a_file_does() {
         (FileFault::Gone, "failed"),
         (FileFault::Refused, "failed"),
         (FileFault::CutOff, "failed"),
+        (FileFault::Damaged, "failed"),
         // Trying again would not help.
         (FileFault::TooLarge, "refused"),
     ] {
@@ -258,6 +259,7 @@ fn every_reason_has_words_on_all_three_places() {
             subject: String::new(),
             account: AccountId::random(),
             reason,
+            files: Vec::new(),
         };
         assert!(notice(&failed, "Work").starts_with("Couldn't send your message: "));
         let state = OutboxState::Failed {
@@ -278,6 +280,46 @@ fn every_reason_has_words_on_all_three_places() {
         explained(&file, "Work", &calendar(NOW)).text,
         "2 files couldn't be uploaded. Nobody has received it yet. Try again, or remove the files."
     );
+}
+
+/// The owner's words of 2026-12-24.
+#[test]
+fn a_damaged_copy_is_named_and_has_to_be_attached_again() {
+    let plan = || vec![SafeFileName::new("plan.pdf")];
+    for (files, card, toast) in [
+        (
+            plan(),
+            "my-mail's copy of plan.pdf is damaged or gone, so the message wasn't sent. Attach the file again.",
+            "Couldn't send “Plan”: my-mail's copy of plan.pdf is damaged or gone.",
+        ),
+        (
+            [plan(), plan()].concat(),
+            "my-mail's copies of 2 files are damaged or gone, so the message wasn't sent. Attach the files again.",
+            "Couldn't send “Plan”: my-mail's copies of 2 files are damaged or gone.",
+        ),
+        (
+            Vec::new(),
+            "my-mail's copy of a file is damaged or gone, so the message wasn't sent. Attach the file again.",
+            "Couldn't send “Plan”: my-mail's copy of a file is damaged or gone.",
+        ),
+    ] {
+        let reason = FailureReason::FileDamaged;
+        let failed = Notice::Failed {
+            draft: draft(),
+            subject: "Plan".to_owned(),
+            account: AccountId::random(),
+            reason,
+            files: files.clone(),
+        };
+        assert_eq!(notice(&failed, "Work"), toast);
+        let state = OutboxState::Failed { reason, files };
+        let shown = explained(&state, "Work", &calendar(NOW));
+        assert_eq!(shown.text, card);
+        assert_eq!(shown.actions[0], ("edit", "Edit and send"));
+        let (kind, row) = outbox_state(&state, "Work", &calendar(NOW));
+        assert_eq!(kind, "failed");
+        assert!(row.starts_with("Couldn't send: my-mail's cop"), "{row}");
+    }
 }
 
 #[test]
@@ -375,6 +417,25 @@ fn what_another_device_did_is_said_and_nothing_goes_twice() {
             files: Vec::new(),
         };
         assert_eq!(of(failed), of(state));
+    }
+}
+
+/// Nobody knows whether the first one came through, so it isn't said that nobody received it, and only what can work is offered.
+#[test]
+fn refused_when_it_was_sent_again_it_can_be_taken_as_sent() {
+    for (reason, actions) in [
+        (FailureReason::RecipientRefused, &["again", "sent"][..]),
+        (FailureReason::NotAsAgreed, &["sent"]),
+    ] {
+        let state = OutboxState::NotSentAgain { reason };
+        let card = explained(&state, "Work", &calendar(NOW));
+        assert_eq!(card.title, "Couldn't send it again");
+        assert!(!card.has_primary, "it could arrive twice");
+        assert!(card.text.starts_with("The first one may have been sent."));
+        let offered: Vec<_> = card.actions.iter().map(|(action, _)| *action).collect();
+        assert_eq!(offered, actions);
+        let row = outbox_state(&state, "Work", &calendar(NOW));
+        assert_eq!(row, ("unsure", "Couldn't send it again".to_owned()));
     }
 }
 

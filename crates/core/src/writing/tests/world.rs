@@ -48,6 +48,9 @@ pub(super) enum Wrong {
 }
 
 pub(super) trait World: Sized {
+    /// Whether a mail that is written is saved as a draft there, too.
+    const SAVES_DRAFTS: bool;
+
     /// The world, and a bench at it with one account.
     async fn open() -> (Self, Bench);
 
@@ -100,6 +103,9 @@ pub(super) trait World: Sized {
 
     /// The next such moment goes wrong.
     fn fail(&self, what: Moment, how: Wrong);
+
+    /// The next sending is cut off at one of the steps before the whole message is there. Nothing where a provider sends by itself.
+    fn cut(&self, _at: u8) {}
 
     /// Once there was a moment like `first`, the next one like `what` goes wrong, however often it is tried.
     fn fail_after(&self, first: Moment, what: Moment, how: Wrong);

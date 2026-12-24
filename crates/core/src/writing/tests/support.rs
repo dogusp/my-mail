@@ -20,6 +20,7 @@ use my_mail_model::{
 };
 use my_mail_provider::Client;
 use my_mail_provider::imap::AnyCredentials;
+use my_mail_provider::post::Post;
 use my_mail_store::{FolderChange, FolderPage, MessageChange, MessagePage, Store};
 use my_mail_sync::Connectivity;
 use serde_json::{Value, json};
@@ -1002,6 +1003,7 @@ pub(super) struct Tokens {
 struct MailServerAt {
     reached: Reached,
     credentials: AnyCredentials,
+    outlet: Post,
     paths: HashMap<my_mail_model::ServerId, String>,
 }
 
@@ -1035,6 +1037,21 @@ impl WriteGate {
             self.reached.notify_one();
             self.opened.notified().await;
         }
+    }
+}
+
+/// Lets the next task that comes to this place die, as a fault of ours would.
+#[derive(Debug, Default)]
+pub(crate) struct Death(Mutex<Option<bool>>);
+
+impl Death {
+    pub(super) fn comes(&self, is_after: bool) {
+        *self.0.lock().unwrap() = Some(is_after);
+    }
+
+    pub(crate) fn at(&self, is_after: bool) {
+        let is_here = self.0.lock().unwrap().take_if(|at| *at == is_after);
+        assert!(is_here.is_none(), "it dies here, as the test wants it to");
     }
 }
 
@@ -1079,7 +1096,9 @@ impl Tokens {
         credentials: impl FnOnce(Self) -> AnyCredentials,
     ) -> Self {
         let credentials = credentials(self.clone());
+        let (tls, outgoing) = (reached.tls.clone(), reached.outgoing.clone());
         self.server = Some(Arc::new(MailServerAt {
+            outlet: Post::new(tls, outgoing, credentials.clone()),
             reached,
             credentials,
             paths,
@@ -1155,6 +1174,10 @@ impl Mailbox for Tokens {
         self.server.as_ref().map_or(At::Microsoft, |server| {
             At::Server(Box::new(server.reached.clone()), server.credentials.clone())
         })
+    }
+
+    fn outgoing(&self) -> Option<Post> {
+        self.server.as_ref().map(|server| server.outlet.clone())
     }
 }
 
@@ -1307,6 +1330,7 @@ fn quick() -> WritingConfig {
         text_patience: Duration::from_millis(500),
         retry_after: Duration::from_millis(100),
         pauses: [Duration::from_millis(50); 4],
+        reached_pauses: [Duration::from_millis(50); 6],
         undo_discard: Duration::from_millis(300),
         send_patience: Duration::from_millis(100),
         late_patience: Duration::from_millis(400),
@@ -1319,6 +1343,7 @@ fn quick() -> WritingConfig {
         copy_gate: Arc::default(),
         seal_gate: Arc::default(),
         open_gate: Arc::default(),
+        handing_dies: Arc::default(),
     }
 }
 

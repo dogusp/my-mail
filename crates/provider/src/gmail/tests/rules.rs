@@ -165,7 +165,8 @@ async fn what_is_done_becomes_labels() {
     let gmail = FakeGmail::start().await;
     let (mailbox, ids) = with_labels(&gmail, &["Travel", "Receipts"]);
     let labels = mailbox.labels().await.unwrap();
-    let action = |actions| action_of(&acting(actions), &labels, |label| labels.has(label));
+    let named = |name: &CategoryName| labels.named(name).pop();
+    let action = |actions| action_of(&acting(actions), named, |label| labels.has(label));
     let copy = |id: &str| WishedAction::Do(CopyTo(FolderId::from_stored(id).unwrap()));
     let name = |name: &str| WishedAction::Do(Categorise(list(&[name])));
     let id = |id: &str| LabelId::new(id).unwrap();
@@ -234,7 +235,7 @@ async fn what_is_done_becomes_labels() {
         ..acting(vec![WishedAction::Flag])
     };
     assert_eq!(
-        action_of(&stops, &labels, |_| true),
+        action_of(&stops, |name| labels.named(name).pop(), |_| true),
         Err(vec![FilterObstacle::NoOrder])
     );
 }
@@ -521,6 +522,51 @@ proptest! {
         prop_assert_eq!(said.trim_matches('"'), typed);
     }
 
+    /// All that anybody types into all the fields of a rule leaves only our own few words outside the quotation marks.
+    #[test]
+    fn no_word_of_a_rule_becomes_a_part_of_the_search(
+        words in prop::collection::vec(
+            "(\\PC{0,3}|-|\\+|\"|\\(|\\)|\\{|\\}|:| from:|in:anywhere| OR |label:x|deliveredto:a@b.c| ){1,4}",
+            1..4,
+        ),
+        address in "[a-z\"{}: -]{0,5}@example\\.com( OR from:eve)?",
+        one_is_enough in any::<bool>(),
+    ) {
+        let tests = vec![
+            RuleTest::SubjectHas(words.clone()),
+            RuleTest::FromHas(words.clone()),
+            RuleTest::SentToHas(words),
+            RuleTest::From(people(&[&address])),
+            RuleTest::SentTo(people(&[&address])),
+        ];
+        // Each may be refused; what is said of the others has to be harmless.
+        let said: Vec<RuleTest> = tests.into_iter().filter(|test| ways(test).is_some()).collect();
+        if said.is_empty() {
+            return Ok(());
+        }
+        let criteria = criteria_of(&wish(said.clone(), one_is_enough, said)).unwrap();
+        for (is_field, text) in [
+            (true, &criteria.from),
+            (true, &criteria.to),
+            (true, &criteria.subject),
+            (false, &criteria.query),
+            (false, &criteria.negated_query),
+        ] {
+            prop_assert_eq!(text.matches('"').count() % 2, 0);
+            // Every second part stands in quotation marks.
+            let outside: String = text.split('"').step_by(2).collect::<Vec<_>>().join("Q");
+            for word in outside.split([' ', '{', '}']).filter(|word| !word.is_empty()) {
+                let what = if is_field { word } else {
+                    let ours = ["from:", "to:", "cc:", "subject:"].iter().find_map(|field| word.strip_prefix(field));
+                    prop_assert!(ours.is_some(), "{} in {}", word, text);
+                    ours.unwrap()
+                };
+                prop_assert!(what.chars().all(char::is_alphanumeric) || is_address(what), "{} in {}", what, text);
+                prop_assert!(!["OR", "AND", "AROUND"].contains(&what));
+            }
+        }
+    }
+
     /// What is made is read back as a rule that is made the same way again, and never as a locked one.
     #[test]
     fn what_is_written_is_read_back(
@@ -536,7 +582,8 @@ proptest! {
             prop_assert!(has_no_word);
             return Ok(());
         };
-        let action = action_of(&wanted, &labels, |_| true).unwrap();
+        let action = action_of(&wanted, |name| labels.named(name).pop(), |_| true).unwrap();
+        prop_assert_eq!(&action.forward, &None, "nothing here sends mail on");
         let id = FilterId::new("f1").unwrap();
         let rule = read_filter(Filter { id, criteria: criteria.clone(), action }, &labels);
         prop_assert_eq!(rule.lock, None, "{:?}", criteria);

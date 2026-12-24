@@ -198,6 +198,11 @@ impl qobject::Notices {
                     allow_new_window(&token);
                     compose::run(|desk| desk.write_to(*link));
                 }
+                Effect::New(token) => {
+                    allow_new_window(&token);
+                    compose::run(|desk| desk.write(None));
+                }
+                Effect::Run(command) => hub::run_in_main(command),
                 Effect::Drafts(drafts, at) => {
                     compose::run(|desk| desk.open_again(drafts, at));
                 }

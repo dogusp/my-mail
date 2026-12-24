@@ -112,12 +112,23 @@ T.MenuItem {
         color: control.enabled && control.down ? Theme.press
              : control.enabled && control.highlighted ? Theme.hover
              : Theme.none
+        // A contrast theme has no colour between its ground and what is chosen.
+        border.width: Theme.contrast && control.enabled && control.highlighted ? Theme.borderWidth : 0
+        border.color: Theme.text
 
         FocusRing {
             shown: control.visualFocus
             inside: true
             targetRadius: Theme.radiusControl
         }
+    }
+
+    // One that fades away after a choice takes no second one.
+    MouseArea {
+        parent: control
+        anchors.fill: parent
+        enabled: (control.menu as Menu)?.keeper.leaving ?? false
+        visible: enabled
     }
 
     // The keyboard is back where it was before the line does what it says.
@@ -139,5 +150,5 @@ T.MenuItem {
 
     Accessible.role: Accessible.MenuItem
     Accessible.name: note.length > 0 ? text + ", " + note : text
-    Accessible.description: shortcut.length > 0 ? "Shortcut: " + shortcut : ""
+    Accessible.description: shortcut.length > 0 ? "Shortcut: " + Session.shownKeys(shortcut) : ""
 }

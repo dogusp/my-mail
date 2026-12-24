@@ -46,6 +46,8 @@ my-mail-google.workspace = true
 my-mail-dav.workspace = true
 # The mailbox of an account, whoever keeps it.
 my-mail-provider.workspace = true
+# Where the mails of an account at a mail server leave.
+my-mail-smtp.workspace = true
 # Folders, private files, and what Windows and macOS do by themselves.
 my-mail-system.workspace = true
 # One sync engine per account.

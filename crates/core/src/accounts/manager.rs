@@ -715,10 +715,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             .ok_or(Unreached::None)?;
         let can = self.records.capabilities(id).await?;
         let tls = self.shared.tls.get_or_try_init(TlsClient::load).await?;
+        let ready = Ready::of_kept(&servers)?;
         Ok(Reached {
-            server: Ready::of_kept(&servers)?.imap_server(),
+            server: ready.imap_server(),
             tls: tls.clone(),
             kept: servers.incoming().clone(),
+            outgoing: ready.smtp_server(),
+            outgoing_kept: servers.outgoing().clone(),
             can,
         })
     }
@@ -994,6 +997,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             | Command::Search(_)
             | Command::Storage(_)
             | Command::Replies(_)
+            | Command::Rules(_)
             | Command::Notify(_) => {}
         }
     }

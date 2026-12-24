@@ -147,6 +147,7 @@ mod tests {
             contrast,
             motion,
             accent: None,
+            contrast_theme: None,
         }
     }
 

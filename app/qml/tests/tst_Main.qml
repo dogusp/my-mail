@@ -609,8 +609,8 @@ TestCase {
         const moves = handlers(drag, "xAxis")
         compare(moves.length, 1, "one drag handler")
         compare(moves[0].target, null, "the header itself never moves")
-        const taps = handlers(drag, "tapCount")
-        compare(taps.length, 1, "one tap handler")
+        const taps = handlers(drag, "tapCount").filter(handler => handler.enabled)
+        compare(taps.length, 1, "one tap handler; the one for the system's menu is Windows' own")
         compare(taps[0].acceptedButtons, Qt.LeftButton)
         compare(taps[0].gesturePolicy, TapHandler.DragThreshold)
 
@@ -863,19 +863,30 @@ TestCase {
                 hidden.push(window.activeFocusItem.objectName)
         }
         window.activeFocusItemChanged.connect(record)
+        // What comes first, and not how long it takes: on a busy computer the fade can be over at the next look.
+        const order = []
+        const goal = data.waits ? findChild(window.mainScreen, "filterChips") : list
+        const arrived = () => { if (goal.activeFocus) order.push("keyboard") }
+        const faded = () => { if (!dialog.visible) order.push("faded") }
+        goal.activeFocusChanged.connect(arrived)
+        dialog.visibleChanged.connect(faded)
+        const leave = () => Qt.callLater(Search.close)
+        if (data.late)
+            dialog.aboutToHide.connect(leave)
         if (data.pointer)
             mouseClick(dialog.closeButton)
         else
             keyClick(Qt.Key_Escape)
-        if (data.late)
-            Search.close()
-        verify(dialog.visible, "it still fades")
         if (data.waits) {
-            tryVerify(() => findChild(window.mainScreen, "filterChips").activeFocus)
+            tryVerify(() => goal.activeFocus)
             Messages.state = "rows"
         }
         tryVerify(() => list.activeFocus)
         tryVerify(() => !dialog.visible)
+        compare(order, ["keyboard", "faded"])
+        goal.activeFocusChanged.disconnect(arrived)
+        dialog.visibleChanged.disconnect(faded)
+        dialog.aboutToHide.disconnect(leave)
         wait(0)
         verify(list.activeFocus, "the end of the fade moves nothing")
         window.activeFocusItemChanged.disconnect(record)

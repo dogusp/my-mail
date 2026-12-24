@@ -161,12 +161,14 @@ Window {
     }
 
     // DESIGN §2.12: a colour of text is shown in a shade that reads on this theme; the text keeps the one
-    // that is sent, whatever is done to it. The bars of "▮" are filled, so their colour is on the screen.
+    // that is sent, whatever is done to it. "•" is in our own font, and large enough its colour is on the screen.
     function shades() {
         const dark = { sent: Theme.inkGrey, shown: "#939aa5" }
         const inTheme = Theme.inkShown(Theme.inkGrey)
         check("the theme shows another shade", !Qt.colorEqual(inTheme, Theme.inkGrey))
-        load("<p>\u25ae\u25ae\u25ae two</p>")
+        const usual = area.font.pixelSize
+        area.font.pixelSize = 40
+        load("<p>\u2022\u2022\u2022 two</p>")
         area.select(0, 3)
         area.setColour(Theme.inkGrey)
         area.deselect()
@@ -204,10 +206,11 @@ Window {
         test.wait(50)
         check("and shown so again", pixelsOf(dark.shown) > 20)
         // A colour that is none of the ten is shown as it is.
-        load("<p><span style=\"color:#123456\">\u25ae\u25ae\u25ae</span></p>")
+        load("<p><span style=\"color:#123456\">\u2022\u2022\u2022</span></p>")
         test.wait(50)
         check("somebody else's colour stays", pixelsOf("#123456") > 20)
         area.takeLook()
+        area.font.pixelSize = usual
     }
 
     function typing() {

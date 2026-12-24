@@ -49,4 +49,13 @@ impl Desktop for Stage {
 
     /// Nobody looks at a display of the tests' own.
     fn picture(&self, _name: &str) {}
+
+    /// Every other end-to-end test looks at Linux.
+    fn look_at_the_system(&self, _row: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn leave(&self) {
+        self.press("Close");
+    }
 }

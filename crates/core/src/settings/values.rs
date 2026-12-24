@@ -252,6 +252,8 @@ pub struct Settings {
     pub notification_content: NotificationContent,
     /// Whether the next meeting is shown under the folders.
     pub next_meeting: bool,
+    /// Whether the number of unread mail in the inboxes is on my-mail's icon (Windows, macOS).
+    pub icon_number: bool,
     /// Light or dark.
     pub theme: ThemePreference,
     /// The accent colour.
@@ -293,6 +295,7 @@ impl Default for Settings {
             notifications: true,
             notification_content: NotificationContent::Everything,
             next_meeting: true,
+            icon_number: true,
             theme: ThemePreference::default(),
             accent: AccentPreference::default(),
             text_size: 100,
@@ -334,6 +337,8 @@ pub enum SettingChange {
     NotificationContent(NotificationContent),
     /// [`Settings::next_meeting`].
     NextMeeting(bool),
+    /// [`Settings::icon_number`].
+    IconNumber(bool),
     /// [`Settings::theme`].
     Theme(ThemePreference),
     /// [`Settings::accent`].
@@ -372,6 +377,7 @@ const CONVERSATIONS: &str = "conversations";
 const NOTIFICATIONS: &str = "notifications";
 const NOTIFICATION_CONTENT: &str = "notification_content";
 const NEXT_MEETING: &str = "next_meeting";
+const ICON_NUMBER: &str = "icon_number";
 const THEME: &str = "theme";
 const ACCENT: &str = "accent";
 const TEXT_SIZE: &str = "text_size";
@@ -421,6 +427,7 @@ impl Settings {
                 })
                 .unwrap_or(default.notification_content),
             next_meeting: switch(NEXT_MEETING, default.next_meeting),
+            icon_number: switch(ICON_NUMBER, default.icon_number),
             theme: word(THEME)
                 .and_then(|word| {
                     ThemePreference::ALL
@@ -518,6 +525,7 @@ impl Settings {
                 self.notification_content.as_str().into(),
             ),
             (NEXT_MEETING, self.next_meeting.into()),
+            (ICON_NUMBER, self.icon_number.into()),
             (THEME, self.theme.as_str().into()),
             (ACCENT, self.accent.as_str().into()),
             (TEXT_SIZE, self.text_size.into()),
@@ -551,6 +559,7 @@ impl Settings {
             SettingChange::Notifications(on) => self.notifications = on,
             SettingChange::NotificationContent(content) => self.notification_content = content,
             SettingChange::NextMeeting(shown) => self.next_meeting = shown,
+            SettingChange::IconNumber(shown) => self.icon_number = shown,
             SettingChange::Theme(theme) => self.theme = theme,
             SettingChange::Accent(accent) => self.accent = accent,
             SettingChange::TextSize(percent) if is_text_size(percent) => self.text_size = percent,
@@ -603,6 +612,7 @@ mod tests {
             "reading_pane_shown": "no",
             "density": "tiny", "previews": false, "conversations": null,
             "notifications": "off", "notification_content": "all of it", "next_meeting": 0,
+            "icon_number": "on",
             "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
             "desktop_title_bar": "yes", "mark_read": 3, "after_removing": "", "keep_offline": 12,
             "body_zoom": 49, "undo_send_seconds": 7, "message_window": { "width": 0, "height": 700 },
@@ -641,6 +651,7 @@ mod tests {
             SettingChange::NotificationContent(NotificationContent::SenderOnly),
             SettingChange::NotificationContent(NotificationContent::NewMailOnly),
             SettingChange::NextMeeting(false),
+            SettingChange::IconNumber(false),
             SettingChange::Theme(ThemePreference::Dark),
             SettingChange::Accent(AccentPreference::Colour(AccentColour::Graphite)),
             SettingChange::TextSize(130),
@@ -675,6 +686,7 @@ mod tests {
             notifications: false,
             notification_content: NotificationContent::NewMailOnly,
             next_meeting: false,
+            icon_number: false,
             theme: ThemePreference::Dark,
             accent: AccentPreference::Colour(AccentColour::Graphite),
             text_size: 130,
@@ -772,7 +784,7 @@ mod tests {
             .prop_map(SpellingLanguages::new);
         (
             widths,
-            any::<[bool; 9]>(),
+            any::<[bool; 10]>(),
             content,
             BODY_ZOOMS,
             look,
@@ -795,6 +807,7 @@ mod tests {
                     notifications: on[4],
                     notification_content: content,
                     next_meeting: on[5],
+                    icon_number: on[9],
                     body_zoom: zoom,
                     theme: look.0,
                     accent: look.1,

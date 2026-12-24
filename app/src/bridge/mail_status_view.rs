@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use my_mail_core::{AccountId, Activity, Event, ProblemKind, Timestamp};
 
 use super::mail_data::MailData;
+use super::new_version_view::age;
 use super::writing_text as words;
 
 /// How long the same state is not said aloud again.
@@ -26,6 +27,8 @@ pub(crate) struct Face {
     /// What a key does here now.
     pub(crate) hint: String,
     pub(crate) sign_in_account: String,
+    /// "my-mail is 3 months old", once a month until it is looked at.
+    pub(crate) age_text: String,
 }
 
 /// The status bar.
@@ -44,6 +47,8 @@ pub(crate) struct StatusView {
     outbox: (usize, usize),
     /// The outbox is shown in place of the folder.
     outbox_shown: bool,
+    /// How old my-mail is, when that is told.
+    age: Option<u32>,
     /// A link's address, in place of the folder's counts while it is pointed at.
     link: String,
     /// The state shown last, and which account it was about.
@@ -94,6 +99,11 @@ impl StatusView {
         self.outbox_shown = shown;
     }
 
+    /// my-mail is so many months old; `None` once the user has seen it.
+    pub(crate) fn set_age(&mut self, months: Option<u32>) {
+        self.age = months;
+    }
+
     pub(crate) fn set_link(&mut self, link: &str) {
         link.clone_into(&mut self.link);
     }
@@ -122,9 +132,14 @@ impl StatusView {
             .iter()
             .filter_map(|account| Some((self.standing(account.id)?, account.id)))
             .min_by_key(|(standing, _)| *standing);
+        let age_text = self.age.map(age).unwrap_or_default();
         let Some((standing, account)) = worst else {
             self.shown = None;
-            return (Face::default(), None);
+            let face = Face {
+                age_text,
+                ..Face::default()
+            };
+            return (face, None);
         };
         let (state, text) = self.words(standing, account, now);
         let about = match standing {
@@ -162,6 +177,7 @@ impl StatusView {
             } else {
                 String::new()
             },
+            age_text,
         };
         let before = self.shown.replace((state, about));
         let changed = before != Some((state, about));

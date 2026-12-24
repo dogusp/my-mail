@@ -21,11 +21,13 @@ const MAX_REDIRECTS: usize = 3;
 const USER_AGENT: &str = "my-mail";
 
 /// Why there is no file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NoFile {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NoFile {
     /// The server answered, and there is none that can be used.
+    #[error("the server has no such file")]
     NotThere,
     /// No server, no connection, or none that is secure.
+    #[error("no secure answer")]
     NoAnswer,
 }
 
@@ -42,6 +44,51 @@ pub(crate) struct Web {
 #[derive(Debug, thiserror::Error)]
 #[error("the web client could not be started")]
 pub struct NoWebClient;
+
+/// One small file at an address that my-mail itself knows: over HTTPS, with the limits and the checks a settings file has.
+/// The request says "my-mail" and nothing else.
+#[derive(Debug, Clone)]
+pub struct SmallFile(Web);
+
+impl SmallFile {
+    /// Reads the system's certificates. `limit` is for the whole file, redirects and all.
+    ///
+    /// # Errors
+    ///
+    /// [`NoWebClient`] when no client can be made.
+    pub async fn load(limit: Duration) -> Result<Self, NoWebClient> {
+        Self::with(Net::default(), limit, None).await
+    }
+
+    /// One that sees only the network a test made.
+    ///
+    /// # Errors
+    ///
+    /// [`NoWebClient`] when the test's certificate is none.
+    #[cfg(feature = "test-endpoints")]
+    pub async fn for_tests(
+        network: crate::net::TestNetwork,
+        limit: Duration,
+    ) -> Result<Self, NoWebClient> {
+        let root = network.root.clone();
+        Self::with(Net::for_tests(network), limit, Some(root)).await
+    }
+
+    async fn with(net: Net, limit: Duration, root: Option<Vec<u8>>) -> Result<Self, NoWebClient> {
+        tokio::task::spawn_blocking(move || Web::new(net, limit, root.as_deref()).map(Self))
+            .await
+            .unwrap_or(Err(NoWebClient))
+    }
+
+    /// The file at `url`.
+    ///
+    /// # Errors
+    ///
+    /// [`NoFile`]: there is none, or nobody answered.
+    pub async fn get(&self, url: &str) -> Result<Vec<u8>, NoFile> {
+        self.0.fetch(url).await
+    }
+}
 
 impl Web {
     /// `root` is the one authority a test believes. It reads the system's certificates, so it is

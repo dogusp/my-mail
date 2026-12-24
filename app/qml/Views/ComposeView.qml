@@ -295,8 +295,8 @@ FocusScope {
                     font.pixelSize: Theme.textLg
                     font.weight: Theme.weightSemiBold
                     color: Theme.text
-                    selectionColor: Theme.selection
-                    selectedTextColor: Theme.text
+                    selectionColor: Theme.textMarked
+                    selectedTextColor: Theme.textMarkedOn
                     background: null
                     text: view.draft.subject
                     readOnly: view.draft.held
@@ -564,7 +564,8 @@ FocusScope {
     }
     Shortcut {
         sequence: "Ctrl+Shift+D"
-        enabled: view.listening
+        // A Mac's program for mail sends with it (DESIGN §4.7).
+        enabled: view.listening && !OwnKeys.mac
         onActivated: view.draft.discard()
     }
     Shortcut {

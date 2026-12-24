@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MyMail
 
-// The main window. It draws its own title bar on every desktop (client-side decorations,
+// The main window. It draws its own title bar on every desktop (`OwnWindow`,
 // docs/DESIGN.md §3.1) on the `window` surface and shows what `Session.screen` says
 // (ARCHITECTURE §9.2):
 // - "accounts": the main screen, with its own header (`MainScreen`); Settings and the sign-in
@@ -12,22 +12,14 @@ import MyMail
 // - "" while the core starts: the plain header alone ("my-mail" and the window buttons).
 // The toast (§3.8) floats over all of it.
 //
-// A plain `Window`, not an ApplicationWindow: that one hands the keyboard to its content whenever a popup
+// A `Window`, not an ApplicationWindow: that one hands the keyboard to its content whenever a popup
 // that a press outside ended is gone, also from behind a dialog that is still open (qquickpopup.cpp,
 // `finalizeExitTransition`). Fonts come from `Theme`, so it gave us nothing else.
-Window {
+OwnWindow {
     id: window
 
     // The bridge finds the main window by it (app/shims/desktop.cpp).
     objectName: "mainWindow"
-
-    // Floating windows have a frame line, and rounded corners where a compositor can draw them
-    // (DESIGN §3.1); maximised and full-screen ones touch the screen edges and have neither.
-    // With the desktop's title bar the desktop draws all of that.
-    readonly property bool floating: Session.ownTitleBar && visibility !== Window.Maximized
-                                     && visibility !== Window.FullScreen
-    readonly property bool rounded: floating && Session.compositing
-    readonly property int frameWidth: floating ? Theme.borderWidth : 0
 
     // Where the keyboard focus goes, for the debug log (Session.focusMoved): names, no text.
     onActiveFocusItemChanged: {
@@ -36,19 +28,12 @@ Window {
                            item ? item.toString().replace(/[_(].*$/, "") : "")
     }
 
-    width: Theme.windowWidth
-    height: Theme.windowHeight
+    firstSize: Qt.size(Theme.windowWidth, Theme.windowHeight)
     minimumWidth: Theme.windowMinWidth
     minimumHeight: Theme.windowMinHeight
     // Not when a link to an address started my-mail: only the writing window is wanted then.
     visible: window.notices.mainWindow
     title: Session.appName
-    flags: Session.ownTitleBar ? Qt.Window | Qt.FramelessWindowHint : Qt.Window
-    // The window always has an alpha channel (a window cannot gain one after it was created, and
-    // an X11 compositor may start at any time); the frame below fills it and draws its shape.
-    // With a compositor the corners outside the frame are see-through. Without one (X11) they
-    // would show black, so the frame is square and covers every pixel.
-    color: Theme.none
 
     // The core's objects; tests hand in stand-ins.
     property var signIn: SignIn
@@ -101,7 +86,7 @@ Window {
     readonly property alias folderRolesDialog: folderRolesPopup
     readonly property alias signInCard: firstStartCard
     readonly property alias mailLinkHelp: mailLinkDialog
-    readonly property alias writingWindows: writingWindows
+    readonly property alias writingWindows: draftWindows
     // The main screen's keys, F6 round the toast included, are off under a dialog.
     readonly property bool mainScreenListens: window.shownScreen === "accounts"
                                               && !settingsPopup.engaged && !signInPopup.engaged
@@ -122,6 +107,25 @@ Window {
         window.requestActivate()
         window.openSettings()
         settingsPopup.showSetting(section, setting ?? "")
+    }
+
+    // my-mail quits: everything that is written is kept as it is now, and nothing is asked. Also called where the system ends
+    // it (app/shims/desktop.cpp).
+    function settleForQuit() {
+        draftWindows.closeForQuit()
+        openedMessages.closeForQuit()
+        if (window.mainScreen)
+            window.mainScreen.settleReply()
+        window.released = true
+    }
+
+    // On a Mac my-mail goes on without a window, and this one comes back.
+    onVisibleChanged: if (window.visible) window.released = false
+
+    Shortcut {
+        sequence: "Ctrl+W"
+        enabled: OwnKeys.mac
+        onActivated: window.close()
     }
 
     // The core's objects of a draft, which live as long as `owner`.
@@ -151,14 +155,12 @@ Window {
     Connections {
         target: Session
 
-        // Everything that is written is kept as it is now, and nothing is asked.
         function onQuitRequested() {
-            writingWindows.closeForQuit()
-            messageWindows.closeForQuit()
-            if (window.mainScreen)
-                window.mainScreen.settleReply()
-            window.released = true
+            window.settleForQuit()
             window.close()
+            // There it does not end with its last window.
+            if (OwnKeys.mac)
+                Qt.quit()
         }
     }
 
@@ -190,7 +192,7 @@ Window {
     }
 
     ComposeWindows {
-        id: writingWindows
+        id: draftWindows
 
         compose: window.compose
         partsOf: window.partsOf
@@ -198,7 +200,7 @@ Window {
     }
 
     MessageWindows {
-        id: messageWindows
+        id: openedMessages
 
         messageWindows: window.messageWindows
         commands: window.commands
@@ -278,7 +280,7 @@ Window {
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.margins: window.frameWidth
-            height: Theme.headerHeight
+            height: Theme.titleArea
             visible: window.shownScreen !== "accounts"
 
             WindowDragArea {
@@ -364,7 +366,7 @@ Window {
             outbox: window.outbox
             partsOf: window.partsOf
             notices: window.notices
-            commandsElsewhere: messageWindows.front.length > 0
+            commandsElsewhere: openedMessages.front.length > 0
             toastHost: toastLayer
             onMailLinkHelpRequested: mailLinkDialog.openFromKeyboard()
             listening: window.mainScreenListens
@@ -397,7 +399,7 @@ Window {
 
         objectName: "firstStartPage"
         x: window.frameWidth
-        y: window.frameWidth + Theme.headerHeight
+        y: window.frameWidth + Theme.titleArea
         width: window.width - 2 * window.frameWidth
         height: window.height - y - window.frameWidth
         visible: window.shownScreen === "first-start"

@@ -23,7 +23,7 @@ SettingsPage {
         settingId: "notifications"
         name: "Show notifications"
         note: "For new mail, and for a message that couldn't be sent."
-        last: true
+        last: !iconNumber.visible
 
         Switch {
             objectName: "showNotifications"
@@ -31,6 +31,30 @@ SettingsPage {
             note: "For new mail, and for a message that couldn't be sent."
             on: page.notifications.showNotifications
             onToggleRequested: (on) => page.notifications.setShowNotifications(on)
+        }
+    }
+
+    SettingRow {
+        id: iconNumber
+
+        readonly property string words: Session.system === "macos" ? "Number on the Dock icon" : "Number on the taskbar icon"
+        readonly property string said: "Unread mail in the inboxes, " + page.notifications.unread + " now."
+
+        objectName: "iconNumberRow"
+        width: parent.width
+        // No Linux desktop has one that every other has too.
+        visible: Session.system !== "linux"
+        settingId: "icon-number"
+        name: words
+        note: said
+        last: true
+
+        Switch {
+            objectName: "showIconNumber"
+            text: iconNumber.words
+            note: iconNumber.said
+            on: page.notifications.showIconNumber
+            onToggleRequested: (on) => page.notifications.setShowIconNumber(on)
         }
     }
 

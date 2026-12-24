@@ -162,7 +162,7 @@ const OTHERS: [(&str, &str); 15] = [
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 148] = [
+const NO_IDS: [&str; 155] = [
     "account_addresses.address_key",
     "account_capabilities.sending",
     "account_capabilities.sent_copy",
@@ -302,6 +302,15 @@ const NO_IDS: [&str; 148] = [
     "recipients.address",
     "recipients.address_key",
     "recipients.name",
+    // Of a message at Gmail or Microsoft, whose ids do not change; elsewhere of its Message-ID, time and size.
+    "rule_marks.mark",
+    // Ids of rules, and of folders at Gmail and Microsoft.
+    "rules.before",
+    "rules.name",
+    "rules.problem",
+    "rules.rule",
+    "rules.said",
+    "rules.server_id",
     "search_categories.name",
     "search_prints.print",
     "sender_rules.address",

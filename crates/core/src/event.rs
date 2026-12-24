@@ -14,6 +14,7 @@ use crate::mail::MailEvent;
 use crate::notify::NotifyEvent;
 use crate::reading::ReadingEvent;
 use crate::replies::RepliesEvent;
+use crate::rules::RulesEvent;
 use crate::search::SearchEvent;
 use crate::storage::StorageEvent;
 use crate::writing::WritingEvent;
@@ -103,6 +104,8 @@ pub enum Event {
     Storage(StorageEvent),
     /// The accounts' automatic replies.
     Replies(RepliesEvent),
+    /// The rules for new mail.
+    Rules(RulesEvent),
     /// Something about the mails being written, the outbox or the signatures.
     Writing(WritingEvent),
     /// The user did something with a notification.
@@ -139,6 +142,7 @@ impl Event {
             Self::App(event) => event.kind(),
             Self::Storage(event) => event.kind(),
             Self::Replies(event) => event.kind(),
+            Self::Rules(event) => event.kind(),
             Self::Writing(event) => event.kind(),
             Self::Notify(event) => event.kind(),
             Self::Search(event) => event.kind(),

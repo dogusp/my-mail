@@ -328,8 +328,13 @@ async fn rules_are_made_changed_ordered_and_deleted() {
         .rules()
         .change_elsewhere(travel.id.as_str(), &changes);
     let outcome = client.change_rule(&travel, &draft).await.unwrap();
+    let RuleOutcome::ChangedElsewhere(now) = outcome else {
+        panic!("{outcome:?}")
+    };
+    // Nor is it deleted before somebody saw what it says now.
+    let outcome = client.delete_rule(&travel).await.unwrap();
     assert!(matches!(outcome, RuleOutcome::ChangedElsewhere(_)));
-    client.delete_rule(&travel).await.unwrap();
+    assert_eq!(client.delete_rule(&now).await.unwrap(), RuleOutcome::Gone);
     fake.mailbox().rules().remove(&away);
     client.delete_rule(&rules[1]).await.unwrap();
     assert_eq!(client.rules().await.unwrap(), []);
@@ -351,4 +356,143 @@ async fn a_rule_whose_folder_is_gone_says_so() {
         .await
         .unwrap();
     assert_eq!(lost.len(), 1);
+}
+
+// ----- The same rules in the one form for every provider -----
+
+use my_mail_model::{Rule, RuleAction as Action, RuleLock as Lock, RuleTest as Test, ServerId};
+use my_mail_provider::{Client as AnyClient, RuleOutcome as Outcome};
+use my_mail_store::ServerRule;
+
+fn for_subject(words: &[&str], folder: &str) -> Rule<ServerId> {
+    Rule {
+        name: "Travel".to_owned(),
+        tests: words
+            .iter()
+            .map(|word| Test::SubjectHas(vec![(*word).to_owned()]))
+            .collect(),
+        one_is_enough: true,
+        exceptions: Vec::new(),
+        actions: vec![Action::MoveTo(folder.parse().unwrap())],
+        stops: false,
+    }
+}
+
+fn done(outcome: Outcome) -> ServerRule {
+    match outcome {
+        Outcome::Done(rule) => *rule,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_rule_of_the_editor_runs_at_microsoft() {
+    let (fake, client) = start().await;
+    fake.mailbox().add_folder("travel", "top");
+    let client = AnyClient::from(client);
+    let rules = client.rules().unwrap();
+    let known = HashSet::from(["travel".parse().unwrap()]);
+    let wanted = for_subject(&["Booking", "Ticket"], "travel");
+    let made = done(rules.create(&wanted, &[], false).await.unwrap());
+    // Two lines became one at Microsoft, whose words come back in capitals: it is the same rule.
+    assert_eq!(made.rule.tests.len(), 1);
+    assert!(made.is_on && !made.is_broken && made.lock.is_none());
+    // Nobody heard of it, and it is asked for again: with what was there before, it is found.
+    let again = done(rules.create(&wanted, &[], true).await.unwrap());
+    assert_eq!(
+        (again.id, fake.mailbox().rules().count()),
+        (made.id.clone(), 1)
+    );
+    // With its id among those there were, it is another one's, and a second is made.
+    let second = rules.create(&wanted, std::slice::from_ref(&made.id), true);
+    let second = done(second.await.unwrap());
+    assert_eq!(fake.mailbox().rules().count(), 2);
+    let ids =
+        |rules: Vec<ServerRule>| -> Vec<String> { rules.into_iter().map(|rule| rule.id).collect() };
+    rules
+        .order(&[second.id.clone(), made.id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(rules.list(&known).await.unwrap()),
+        [second.id.clone(), made.id.clone()]
+    );
+
+    let other = for_subject(&["Boarding"], "travel");
+    let changed = done(rules.change(&made.id, &made.said, &other).await.unwrap());
+    assert_eq!(changed.id, made.id);
+    // Asked again with what was seen before: it says what is wanted already.
+    let again = rules.change(&made.id, &made.said, &other).await.unwrap();
+    assert_eq!(done(again).said, changed.said);
+    // Somebody changes it in Outlook: it is not written over, not switched on, but switched off.
+    fake.mailbox().rules().change_elsewhere(
+        &made.id,
+        &json!({"displayName": "Mine", "actions": {"delete": true}}),
+    );
+    let outcome = rules
+        .change(&made.id, &changed.said, &wanted)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Outcome::ChangedElsewhere(rule) if rule.name == "Mine"));
+    let outcome = rules.switch(&made.id, &changed.said, true).await.unwrap();
+    assert!(matches!(outcome, Outcome::ChangedElsewhere(_)));
+    // Nor deleted, as nobody saw what it says now.
+    let outcome = rules.delete(&made.id, &changed.said, None).await.unwrap();
+    assert!(matches!(outcome, Outcome::ChangedElsewhere(rule) if rule.name == "Mine"));
+    assert_eq!(fake.mailbox().rules().count(), 2);
+    let off = done(rules.switch(&made.id, &changed.said, false).await.unwrap());
+    assert!(!off.is_on);
+    fake.mailbox().rules().remove(&made.id);
+    for outcome in [
+        rules.change(&made.id, &off.said, &wanted).await,
+        rules.switch(&made.id, &off.said, true).await,
+    ] {
+        assert_eq!(outcome.unwrap(), Outcome::Gone);
+    }
+    for rule in [&made, &second] {
+        let deleted = rules.delete(&rule.id, &rule.said, Some(true)).await;
+        assert_eq!(deleted.unwrap(), Outcome::Gone);
+    }
+    assert_eq!(fake.mailbox().rules().count(), 0);
+}
+
+#[tokio::test]
+async fn what_my_mail_has_no_words_for_is_locked_and_kept() {
+    let (fake, client) = start().await;
+    let client = AnyClient::from(client);
+    let rules = client.rules().unwrap();
+    let forward = json!({"forwardTo": [{"emailAddress": {"address": "eve@example.net"}}]});
+    let put = |rule: Value| fake.mailbox().rules().put(&rule);
+    put(json!({"displayName": "On", "actions": forward}));
+    put(json!({"displayName": "Gone", "actions": {"permanentDelete": true}}));
+    put(json!({"displayName": "Else", "actions": {"somethingNew": true}}));
+    put(json!({"displayName": "Lost", "actions": {"moveToFolder": "nowhere"}}));
+    let fixed =
+        put(json!({"displayName": "Fixed", "isReadOnly": true, "actions": {"delete": true}}));
+    let listed = rules.list(&HashSet::new()).await.unwrap();
+    let locks: Vec<_> = listed.iter().map(|rule| rule.lock).collect();
+    assert_eq!(
+        locks,
+        [
+            Some(Lock::Forwards),
+            Some(Lock::DeletesForGood),
+            Some(Lock::Unknown),
+            None,
+            Some(Lock::ReadOnly),
+        ]
+    );
+    assert!(listed[3].is_broken && listed[3].is_folder_gone);
+    // One that sends mail on can be stopped, and says whom it sends it to when it is compared.
+    let on = &listed[0];
+    assert!(on.said.contains("eve@example.net") && !format!("{on:?}").contains("eve@"));
+    assert!(!done(rules.switch(&on.id, &on.said, false).await.unwrap()).is_on);
+    let error = rules
+        .delete(&fixed, &listed[4].said, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), my_mail_provider::ErrorKind::Other);
+    let wanted = for_subject(&["x"], "inbox");
+    let change = rules.change(&on.id, &on.said, &wanted).await;
+    assert!(change.is_err());
+    assert_eq!(fake.mailbox().rules().count(), 5);
 }

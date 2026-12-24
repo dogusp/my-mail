@@ -279,7 +279,7 @@ impl qobject::Commands {
 
     fn keys_of(&self, command_id: &QString) -> QString {
         find(&command_id.to_string())
-            .and_then(|command| command.keys.first())
+            .and_then(|command| command.own_keys().first())
             .map_or_else(QString::default, |keys| QString::from(*keys))
     }
 

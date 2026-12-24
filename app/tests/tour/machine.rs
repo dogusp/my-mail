@@ -12,6 +12,9 @@ mod log;
 #[path = "../desk/microsoft.rs"]
 #[allow(dead_code, reason = "the desk of Linux uses the rest")]
 mod microsoft;
+#[cfg_attr(target_os = "macos", path = "macos_own.rs")]
+#[cfg_attr(windows, path = "windows_own.rs")]
+mod own;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,6 +29,45 @@ use crate::Desktop;
 
 /// A debug build that is started for the first time, and a browser that is too, on a machine with a few processors.
 const PATIENCE: Duration = Duration::from_secs(180);
+
+/// What was found on this system.
+#[derive(Default)]
+struct Findings {
+    all: Vec<String>,
+    faults: Vec<String>,
+}
+
+impl Findings {
+    fn note(&mut self, words: impl Into<String>) {
+        self.all.push(words.into());
+    }
+
+    /// Keeps what was found, as a fault unless it `is_right`.
+    fn check(&mut self, is_right: bool, words: impl Into<String>) {
+        let words = words.into();
+        self.all.push(format!(
+            "{} {words}",
+            if is_right { "ok   " } else { "FAULT" }
+        ));
+        if !is_right {
+            self.faults.push(words);
+        }
+    }
+}
+
+/// Waits until it is so. `false` when it never was.
+fn comes_true(is_so: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !is_so() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // What moves is there at once, and settles.
+    std::thread::sleep(Duration::from_millis(500));
+    is_so()
+}
 
 pub(crate) struct Stage {
     child: Child,
@@ -134,6 +176,19 @@ impl Desktop for Stage {
         let file = self.folder.join(format!("{name}.png"));
         let status = hands::picture(&file).status().unwrap();
         assert!(status.success() && file.exists(), "no picture: {status}");
+    }
+
+    fn look_at_the_system(&self, row: &str) -> Vec<String> {
+        let mut found = Findings::default();
+        own::look(self, row, &mut found);
+        let all = found.all.join("\n");
+        eprintln!("{all}");
+        std::fs::write(self.folder.join("system.txt"), all).unwrap();
+        found.faults
+    }
+
+    fn leave(&self) {
+        own::leave(self);
     }
 }
 

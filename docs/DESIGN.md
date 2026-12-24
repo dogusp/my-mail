@@ -383,7 +383,7 @@ new pill height gets its own token here, rather than computing it in QML.
 | `listPaneWidth` / `listPaneMin` / `listPaneMax` | 384 / 320 / 560 | message list |
 | `readingPaneMin` | 420 | the reading pane takes the rest |
 | `folderPaneAutoHide` | 1044 | below this window width (`folderPaneWidth` + `listPaneWidth` + `readingPaneMin`) the folder pane hides itself |
-| `windowWidth` / `windowHeight` | 1280 / 800 | main window at first start |
+| `windowWidth` / `windowHeight` | 1280 / 800 | main window at first start; as every window, no larger than the screen has room for beside the taskbar |
 | `windowMinWidth` / `windowMinHeight` | 800 / 560 | what `Theme` has until one pane at a time (§3.44) is built. The approved smallest width is **500**: the two change together, here and in `Theme` |
 | `composeWidth` / `composeHeight` | 1000 / 760 | writing window, when opened |
 | `composeMinWidth` / `composeMinHeight` | 640 / 480 | |
@@ -794,15 +794,15 @@ The ghost of a dragged event is exempt. `theme_contrast` gets all of these with 
 | --- | --- | --- |
 | `onePaneBelow` | 740 | the width under which there is one pane at a time: `listPaneMin` + `readingPaneMin` |
 | `searchWidthNarrow` | 300 | the search field then |
-
-| New token | Value | |
-| --- | --- | --- |
-| `dialogMarginNarrow` | 12 | the gap between a dialog and the window edge then |
 | `headerHeightWindows` | 48 | the title area on Windows |
 | `captionButtonWidth` / `captionButtonHeight` | 46 / 47 | its three buttons, to the corner |
 | `captionClose` / `captionCloseOn` | `#c42b1c` / `#ffffff` | Close under the pointer on Windows, in both themes |
 | `macButtonsInset` | 16 | from the window's left edge to the Mac's own buttons |
 | `contrastFrame` / `contrastFocusGap` | 2 / 2 | frames and the focus in a contrast theme |
+
+| New token | Value | |
+| --- | --- | --- |
+| `dialogMarginNarrow` | 12 | the gap between a dialog and the window edge then |
 
 **Controls that are new**, all of approved parts and colours:
 - **A numbered step**: `stepMark`, 10 px, then what to do (14 `text`; what has to be typed or pressed there in 600), under it a line 12 `muted`, and at the right **Open**
@@ -3849,7 +3849,8 @@ opens the message's menu, `Delete` deletes it. `Esc` closes the search from both
 searches `Up`/`Down` move, `Enter` searches, `Delete` removes one; the focus stays in the box.
 
 **In menus and the palette**: `Up`/`Down`, `Enter`, `Esc`. In menus only: `Home`/`End` go to the ends,
-`Tab`/`Shift+Tab` go on and back like the arrows, first letters jump.
+`Tab`/`Shift+Tab` go on and back like the arrows, first letters jump. A choice counts once: while the menu fades, a second press
+on it does nothing.
 
 **In Settings** (§3.9):
 - `Esc` closes it; inside an open menu, the first `Esc` closes the menu.

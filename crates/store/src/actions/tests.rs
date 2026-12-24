@@ -780,6 +780,52 @@ fn deleting_in_deleted_items_asks_and_a_refusal_brings_it_back() {
     assert!(bench.find("b").is_none());
 }
 
+/// Another device moves "b" out of Deleted Items, and the user deletes it here again, which waits to be sent.
+fn rescued_and_deleted_again(bench: &mut Bench) {
+    let work = bench.work;
+    add_messages(&mut bench.connection, work, vec![remote_message("b", 2)]);
+    assert_eq!(bench.message("b").folder, work);
+    bench.act(&["b"], &MailAction::Delete);
+    assert_eq!(bench.message("b").folder, bench.trash);
+}
+
+/// Nothing is deleted for good, and the move goes on and can be undone.
+fn stays_with_its_move(bench: &mut Bench) {
+    assert!(!bench.db(|db| db.exists("SELECT 1 FROM message_deletions", [])));
+    assert_eq!(bench.message("b").folder, bench.trash);
+    assert_eq!(bench.failures()[0].reason, FailureReason::MovedElsewhere);
+    bench.undo();
+    assert_eq!(bench.message("b").folder, bench.work);
+}
+
+/// The server had it in Deleted Items when the user said yes. The folder it has it in now is not one they said that
+/// about.
+#[test]
+fn trying_again_deletes_nothing_where_somebody_put_it_since() {
+    let mut bench = Bench::new();
+    bench.act(&["b"], &MailAction::Delete);
+    while bench.send_all(&Sent::Done) > 0 {}
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    let refused = DeletionResult::Refused(FailureReason::NotAllowed, None, there("b", "trash"));
+    bench.deleted("b", &refused);
+    let failure = bench.failures().remove(0);
+    rescued_and_deleted_again(&mut bench);
+    bench.db(|db| try_again(db, failure.step, NOW));
+    stays_with_its_move(&mut bench);
+}
+
+#[test]
+fn a_late_yes_deletes_nothing_where_somebody_put_it_since() {
+    let mut bench = Bench::new();
+    bench.act(&["b"], &MailAction::Delete);
+    while bench.send_all(&Sent::Done) > 0 {}
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    rescued_and_deleted_again(&mut bench);
+    bench.db(|db| delete_forever(db, &asked));
+    stays_with_its_move(&mut bench);
+}
+
 /// Everything the question was about was moved before the answer: nothing is deleted, and that is said.
 #[test]
 fn a_yes_about_what_has_been_moved_is_answered() {

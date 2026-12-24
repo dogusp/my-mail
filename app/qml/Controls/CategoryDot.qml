@@ -25,12 +25,15 @@ Rectangle {
     })
     // On the `accentFill` of a chosen message: with a 1 px ring in `accentOn` round it.
     property bool onAccent: false
+    // It stands for the colour itself, where one is chosen.
+    property bool sample: false
     readonly property bool known: shades[colour] !== undefined
 
     implicitWidth: size
     implicitHeight: size
     radius: width / 2
-    color: known ? shades[colour] : Theme.none
+    // The name beside it says it in a contrast theme; only where a colour is chosen it is shown there too.
+    color: !known ? Theme.none : Theme.contrast && !sample ? onAccent ? Theme.accentOn : Theme.text : shades[colour]
     border.width: known ? 0 : Theme.checkBoxLine
     border.color: onAccent ? Theme.accentOn : Theme.muted
 

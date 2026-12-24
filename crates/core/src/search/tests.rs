@@ -195,16 +195,22 @@ impl Spot {
             tokio::spawn(pipes.clone().serve(server));
             client
         }));
+        let kept = |host: &str, port: u16| {
+            let port = port.try_into().unwrap();
+            MailServer::new(host, port, Encryption::Tls, imap_server::USER).unwrap()
+        };
         let reached = Reached {
             server,
             tls: TlsClient::load().await.unwrap(),
-            kept: MailServer::new(
-                "imap.example.org",
-                std::num::NonZeroU16::new(993).unwrap(),
-                Encryption::Tls,
-                imap_server::USER,
-            )
-            .unwrap(),
+            kept: kept("imap.example.org", 993),
+            outgoing: my_mail_smtp::Server {
+                host: my_mail_net::Host::new("smtp.example.org").unwrap(),
+                port: 465,
+                security: my_mail_smtp::Security::Tls,
+                reach: my_mail_net::Reach::Internet,
+                trust: my_mail_net::Trust::default(),
+            },
+            outgoing_kept: kept("smtp.example.org", 465),
             can: Capabilities::IMAP,
         };
         let passwords = imap_server::Passwords::new(&[imap_server::PASSWORD]);

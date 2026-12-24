@@ -75,8 +75,8 @@ FocusScope {
             font.family: field.mono ? Theme.monoFontFamily : Theme.fontFamily
             font.pixelSize: field.mono ? Theme.mono : Theme.textBase
             color: enabled ? Theme.text : Theme.faint
-            selectionColor: Theme.selection
-            selectedTextColor: Theme.text
+            selectionColor: Theme.textMarked
+            selectedTextColor: Theme.textMarkedOn
             placeholderText: field.placeholder
             placeholderTextColor: enabled ? Theme.muted : Theme.faint
             echoMode: field.secret && !field.revealed ? TextInput.Password : TextInput.Normal

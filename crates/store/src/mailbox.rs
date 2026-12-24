@@ -2,17 +2,17 @@
 //!
 //! What is here of the old mailbox is only a copy of what a server has, and mixed with the new one's it would be wrong everywhere: a cursor
 //! of the old one skips mail of the new, and an id can mean another message. So all of it goes, in the transaction that changes the
-//! servers, and the new mailbox is read from the start. **What only this computer has stays**: the drafts, the Outbox, the signatures and the
-//! settings. A draft with a copy at the old server becomes one of this computer, and is saved to the new one. A sealed mail
+//! servers, and the new mailbox is read from the start. **What only this computer has stays**: the drafts, the Outbox, the signatures, the
+//! rules that run here and the settings. A draft with a copy at the old server becomes one of this computer, and is saved to the new one. A sealed mail
 //! goes as it is; only what was noted of the old server with it is forgotten.
 //!
 //! What would be lost is counted first, and nothing is changed until somebody said to go on. Folders that were only collapsed are named with
 //! the rest, and nobody is asked about them alone.
 
-use my_mail_model::{AccountId, DraftId};
+use my_mail_model::{AccountId, DraftId, Timestamp};
 
 use crate::db::Db;
-use crate::{StoreError, losses, parcels, writing};
+use crate::{StoreError, losses, parcels, rules, writing};
 
 /// The tables with nothing but copies from the server, and with what the user did to them that is not there yet, which is counted
 /// first. What hangs on their rows goes with them. A test knows the tables that stay, and fails for one that is in neither list.
@@ -133,6 +133,7 @@ pub(crate) fn leave(db: Db<'_>, account: AccountId, anyway: bool) -> Result<(), 
         writing::part_with_new_key(db, draft)?;
     }
     parcels::of_another_mailbox(db, &key)?;
+    rules::of_another_mailbox(db, &key, Timestamp::now())?;
     for table in COPIES {
         db.run(
             &format!("DELETE FROM {table} WHERE account_id = ?1"),

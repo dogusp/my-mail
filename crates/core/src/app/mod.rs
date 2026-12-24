@@ -6,24 +6,29 @@
 //! - **one instance** ([`instance`]): the name on the session bus, and handing over to its owner;
 //! - **the memory of runs** ([`note`]): the state file, its lock, and what a signal handler wrote;
 //! - **the details** ([`details`]) for a report;
+//! - **the package** ([`package`]) this copy came with, and **the newest version** ([`newest`]), asked for only on a press;
 //! - **the values** the interface sends and receives ([`view`]).
 
 mod crash_names;
 mod details;
 mod hub;
 mod instance;
+mod newest;
 mod note;
+mod package;
 mod view;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use my_mail_model::Timestamp;
+use my_mail_model::{Day, Timestamp};
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub use newest::{NewVersion, months_since, released};
 pub(crate) use note::Remembered;
 pub use note::{crash_file, default_state_directory};
-pub use view::{AppCommand, AppEvent, AppPage, Started, Stopped, TaughtKey};
+pub use package::Package;
+pub use view::{AppCommand, AppEvent, AppPage, Started, Stopped, Task, TaughtKey};
 
 use self::instance::{Arrived, Claimed, Instance};
 use self::note::Note;
@@ -131,6 +136,8 @@ pub(crate) struct Application {
     instance: Option<Instance>,
     link: Option<String>,
     state_directory: Option<PathBuf>,
+    newest: newest::Ask,
+    released: Option<Day>,
 }
 
 /// What the hub works with.
@@ -144,6 +151,9 @@ struct Parts {
     status: StatusCell,
     appearance: LateAppearance,
     events: EventSink,
+    newest: newest::Ask,
+    /// The day this version was released.
+    released: Option<Day>,
 }
 
 impl Application {
@@ -178,6 +188,8 @@ impl Application {
             instance,
             link: started_with.link,
             state_directory: config.state_directory,
+            newest: newest::github(),
+            released: released(),
         })
     }
 
@@ -207,6 +219,8 @@ impl Application {
             status,
             appearance,
             events,
+            newest: self.newest,
+            released: self.released,
         });
         (self.inputs, Box::pin(hub.run(self.receiver)))
     }

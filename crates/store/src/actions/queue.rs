@@ -725,6 +725,8 @@ pub(crate) fn learn(
                 };
                 let written = messages::upsert(db.connection, db.path, &key, at, message, mark)?;
                 if let messages::Written::Added(id) = written {
+                    // No page will call it new after this.
+                    crate::rules::note_new(db, &folder, id)?;
                     touched.message(db, id.raw())?;
                 }
                 if let Some(id) = overlay::find(db, &key, server_id.as_str())? {

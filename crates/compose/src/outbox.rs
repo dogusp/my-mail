@@ -128,6 +128,9 @@ pub enum FailureReason {
     /// A file could not be read or uploaded.
     #[error("a file could not be uploaded")]
     AttachmentFailed,
+    /// The copy of a file that was made when it was attached is gone, or has other bytes. It has to be attached again.
+    #[error("the copy of a file is damaged or gone")]
+    FileDamaged,
     /// The server refused it for another reason.
     #[error("the server refused the message")]
     Refused,
@@ -521,16 +524,19 @@ impl OutboxItem {
     }
 
     /// The user found it among the sent messages themselves, or no longer wants to be asked about a
-    /// message that may have been sent, or was sent from another device.
+    /// message that may have been sent, or was sent from another device. Also when a later attempt was refused: that says nothing of the one
+    /// before it that had no answer.
     ///
     /// # Errors
     /// When there is no such question.
     pub fn dismiss(&mut self) -> Result<(), NotNow> {
-        if self.state == State::Failed(FailureReason::SentElsewhere) {
-            self.state = State::Sent;
-            return Ok(());
+        match self.state {
+            State::Failed(reason) if reason == FailureReason::SentElsewhere || self.unanswered => {
+                self.state = State::Sent;
+                Ok(())
+            }
+            _ => self.verified(Evidence::Sent),
         }
-        self.verified(Evidence::Sent)
     }
 }
 
@@ -977,6 +983,24 @@ mod tests {
         assert!(item.can_take_back(), "its text is still the user's");
         item.dismiss().unwrap();
         assert_eq!(item.state(), State::Sent);
+    }
+
+    /// What became of the attempt without an answer is not known by the "no" to a later one.
+    #[test]
+    fn refused_after_a_doubt_the_user_can_say_that_it_was_sent() {
+        let (mut item, attempt) = sending();
+        item.finish(attempt, Outcome::NoAnswer).unwrap();
+        item.send_again().unwrap();
+        let attempt = item.begin(NOW).unwrap();
+        item.finish(attempt, Outcome::Refused(FailureReason::Refused))
+            .unwrap();
+        item.dismiss().unwrap();
+        assert_eq!(item.state(), State::Sent);
+
+        let (mut item, attempt) = sending();
+        item.finish(attempt, Outcome::Refused(FailureReason::Refused))
+            .unwrap();
+        assert!(item.dismiss().is_err(), "nobody has it");
     }
 
     #[test]

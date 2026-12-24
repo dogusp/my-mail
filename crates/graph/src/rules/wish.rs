@@ -385,6 +385,19 @@ impl RuleDraft {
         Ok(json)
     }
 
+    /// The same as it would stand in the editor, its lines joined as Microsoft has them.
+    #[must_use]
+    pub fn to_wish(&self) -> RuleWish {
+        RuleWish {
+            name: self.name.clone(),
+            tests: self.tests.clone(),
+            one_is_enough: false,
+            exceptions: self.exceptions.clone(),
+            actions: self.actions.iter().cloned().map(WishedAction::Do).collect(),
+            stops: self.stops,
+        }
+    }
+
     /// The folders of this draft beside those `rule` has in their place.
     pub(super) fn folder_pairs<'a>(
         &'a self,

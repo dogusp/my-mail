@@ -134,6 +134,7 @@ serde_json.workspace = true
 # The same there: a file that tells when it is opened, and what a page's process may do. And what a screen reader sees.
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -145,12 +146,15 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # What a screen reader sees there, for `tests/tour.rs`.
-objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXError", "AXUIElement", "libc"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFNumber", "CFString"] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXError", "AXUIElement", "AXValue", "libc"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFCGTypes", "CFNumber", "CFString"] }
 
 [build-dependencies]
 cxx-qt-build.workspace = true

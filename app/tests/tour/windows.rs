@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
@@ -33,9 +34,16 @@ impl Hands {
         }
     }
 
-    /// Everything that shows in the app's windows, with its name. Something may go while it is looked at: the next look
+    /// Everything that shows in the app's windows and has a name. Something may go while it is looked at: the next look
     /// tells.
     fn look(&self) -> Result<Vec<(String, IUIAutomationElement)>> {
+        let mut seen = self.everything()?;
+        seen.retain(|(name, _)| !name.is_empty());
+        Ok(seen)
+    }
+
+    /// The same, with what has no name.
+    pub(super) fn everything(&self) -> Result<Vec<(String, IUIAutomationElement)>> {
         let mut seen = Vec::new();
         // SAFETY: calls to objects that these variables hold.
         unsafe {
@@ -43,10 +51,8 @@ impl Hands {
                 .automation
                 .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(self.process))?;
             let all = self.automation.CreateTrueCondition()?;
-            let windows = self
-                .automation
-                .GetRootElement()?
-                .FindAll(TreeScope_Children, &ours)?;
+            let root = self.automation.GetRootElement()?;
+            let windows = root.FindAll(TreeScope_Children, &ours)?;
             for window in 0..windows.Length()? {
                 let inside = windows
                     .GetElement(window)?
@@ -58,13 +64,26 @@ impl Hands {
                     else {
                         continue;
                     };
-                    if !hidden.as_bool() && !name.is_empty() {
+                    if !hidden.as_bool() {
                         seen.push((name.display().to_string(), element));
                     }
                 }
             }
         }
         Ok(seen)
+    }
+
+    /// The first window of the app, as Windows knows it.
+    pub(super) fn window(&self) -> Result<HWND> {
+        // SAFETY: as above.
+        unsafe {
+            let ours = self
+                .automation
+                .CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(self.process))?;
+            let root = self.automation.GetRootElement()?;
+            root.FindFirst(TreeScope_Children, &ours)?
+                .CurrentNativeWindowHandle()
+        }
     }
 
     pub(super) fn names(&self) -> Vec<String> {

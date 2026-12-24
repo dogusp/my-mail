@@ -161,6 +161,24 @@ TestCase {
         tryVerify(() => !h.menu.visible)
     }
 
+    // The menu only fades then: the second press of a double click must not delete a second message.
+    function test_a_double_click_runs_once() {
+        const h = make()
+        h.menu.open()
+        tryVerify(() => h.menu.opened)
+        const keys = item(h, "keys")
+        mouseClick(keys)
+        verify(h.menu.visible)
+        mouseClick(keys)
+        mouseClick(item(h, "first"))
+        compare(h.ran, 1)
+        tryVerify(() => !h.menu.visible)
+        h.menu.open()
+        tryVerify(() => h.menu.opened)
+        mouseClick(item(h, "first"))
+        compare(h.ran, 2)
+    }
+
     function test_a_disabled_item_does_nothing() {
         const h = make()
         h.menu.open()

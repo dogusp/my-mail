@@ -1,6 +1,6 @@
 //! Handing over a sealed mail to the outgoing server of its account (SMTP), once.
 //!
-//! What came of it is one of three things ([`Handed`]), and [`Handed::verdict`] says what each means for the mail. The hub
+//! What came of it is one of three things ([`Handed`]), and [`Handed::outcome`] says what each means for the mail. The hub
 //! writes that down; nothing here does, and nothing here tries again.
 //!
 //! - **What goes is what was sealed**: the bytes are read whole and compared before the server hears of them.
@@ -20,15 +20,14 @@ use my_mail_store::{Store, StoreError};
 
 use super::seal::{Look, NotSealed, look};
 
-/// The pauses after a server that ended the conversation before it had the mail; the last one again and again.
-const REACHED_PAUSES: [Duration; 6] = [
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-    Duration::from_mins(1),
-    Duration::from_mins(5),
-    Duration::from_mins(15),
-    Duration::from_hours(1),
-];
+/// How long is waited before the next attempt, each time longer; the last one again and again.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pauses<'a> {
+    /// After an answer that passes.
+    pub(super) passing: &'a [Duration],
+    /// After a server that ended the conversation before it had the mail.
+    pub(super) reached: &'a [Duration],
+}
 
 /// A sealed mail as it is stored.
 #[derive(Clone)]
@@ -152,55 +151,81 @@ async fn whole(store: &Store, load: &Load) -> Result<tokio::fs::File, NotHanded>
     }
 }
 
-/// What a mail that was not handed over waits for or needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Verdict {
-    /// The attempt ends like this.
-    Ends(Outcome),
-    /// Its bytes are of no use for this server, but the mail can be sealed in another form: a message attached to it goes as a
-    /// file. The attempt is not counted, since the server was not asked for this mail.
-    Anew,
-}
-
 impl NotHanded {
-    /// What is done. `tries` is how often in a row it was not handed over, `now` when that was the last time, and `pauses` are those
-    /// after an answer that passes.
-    pub(super) fn verdict(&self, tries: usize, now: Timestamp, pauses: &[Duration]) -> Verdict {
+    /// How the attempt ends. `tries` is how often in a row it was not handed over, and `now` when that was the last time.
+    pub(super) fn outcome(&self, tries: usize, now: Timestamp, pauses: Pauses<'_>) -> Outcome {
         let pause = |pauses: &[Duration]| {
             let pause = pauses.get(tries).or(pauses.last());
             super::server_draft::later(now, Some(pause.copied().unwrap_or_default()))
         };
         let next = match self {
             // The next start, or whoever stopped it, says when.
-            Self::Stopped => return Verdict::Ends(Outcome::NotMade(Wait::Nothing)),
-            Self::Unread(_) => return Verdict::Ends(Outcome::NotMade(Wait::Until(pause(pauses)))),
-            Self::Damaged => {
-                return Verdict::Ends(Outcome::Refused(FailureReason::NotAsAgreed));
-            }
+            Self::Stopped => return Outcome::NotMade(Wait::Nothing),
+            Self::Unread(_) => return Outcome::NotMade(Wait::Until(pause(pauses.passing))),
+            Self::Damaged => return Outcome::Refused(FailureReason::NotAsAgreed),
             // The disk did not take the mark.
             Self::Post(error) if error.is_not_marked() => {
-                return Verdict::Ends(Outcome::NotMade(Wait::Until(pause(pauses))));
+                return Outcome::NotMade(Wait::Until(pause(pauses.passing)));
             }
             Self::Post(error) => error.next(),
         };
-        Verdict::Ends(match next {
-            Next::Later => Outcome::NotAccepted(Wait::Until(pause(pauses))),
+        match next {
+            Next::Later => Outcome::NotAccepted(Wait::Until(pause(pauses.passing))),
             Next::WhenOnline => Outcome::NotAccepted(Wait::Connection),
-            Next::Again => Outcome::NotAccepted(Wait::Reached(pause(&REACHED_PAUSES))),
+            Next::Again => Outcome::NotAccepted(Wait::Reached(pause(pauses.reached))),
             Next::SignIn => Outcome::NotAccepted(Wait::SignIn),
-            Next::Never(Refusal::EightBit) => return Verdict::Anew,
             Next::Never(refusal) => Outcome::Refused(reason(refusal)),
-        })
+        }
+    }
+
+    /// What the server said against the mail, for the user, as it is stored: it names people, and is never logged.
+    pub(super) fn said(&self) -> Option<String> {
+        #[derive(serde::Serialize)]
+        struct Person<'a> {
+            address: &'a str,
+            said: String,
+        }
+        #[derive(serde::Serialize)]
+        struct Said<'a> {
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            people: Vec<Person<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            said: Option<String>,
+        }
+        let Self::Post(error) = self else {
+            return None;
+        };
+        let people = error.refused_recipients().into_iter().map(|one| Person {
+            address: one.address.as_str(),
+            said: one.reply.text().for_user().to_owned(),
+        });
+        let said = Said {
+            people: people.collect(),
+            said: error.server_text().map(|text| text.for_user().to_owned()),
+        };
+        let is_empty = said.people.is_empty() && said.said.is_none();
+        // Texts alone cannot fail to be written.
+        (!is_empty)
+            .then(|| serde_json::to_string(&said).ok())
+            .flatten()
     }
 }
 
 impl Handed {
     /// The same of every end.
-    pub(super) fn verdict(&self, tries: usize, now: Timestamp, pauses: &[Duration]) -> Verdict {
+    pub(super) fn outcome(&self, tries: usize, now: Timestamp, pauses: Pauses<'_>) -> Outcome {
         match self {
-            Self::Accepted => Verdict::Ends(Outcome::Accepted),
-            Self::Unknown => Verdict::Ends(Outcome::NoAnswer),
-            Self::Not(error) => error.verdict(tries, now, pauses),
+            Self::Accepted => Outcome::Accepted,
+            Self::Unknown => Outcome::NoAnswer,
+            Self::Not(error) => error.outcome(tries, now, pauses),
+        }
+    }
+
+    /// The same as [`NotHanded::said`].
+    pub(super) fn said(&self) -> Option<String> {
+        match self {
+            Self::Not(error) => error.said(),
+            Self::Accepted | Self::Unknown => None,
         }
     }
 }
@@ -215,7 +240,8 @@ const fn reason(refusal: Refusal) -> FailureReason {
         Refusal::International => FailureReason::InternationalAddress,
         Refusal::TooSlow => FailureReason::TriedTooOften,
         Refusal::Damaged => FailureReason::NotAsAgreed,
-        // The first is sealed anew before anybody is told.
+        // The first cannot be about what is sealed here: a message attached to it that is not plain goes as a file
+        // (`crates/mime`), so another sealing would be the same.
         Refusal::EightBit | Refusal::Other => FailureReason::Refused,
     }
 }

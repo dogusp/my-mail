@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use my_mail_model::AccountKind;
+use my_mail_sync::Connectivity;
 use tokio::sync::watch;
 
 use crate::Event;
@@ -89,9 +90,16 @@ impl AccountKinds {
 pub(crate) struct StatusCell {
     status: Arc<Mutex<Status>>,
     kinds: watch::Sender<AccountKinds>,
+    network: watch::Sender<Connectivity>,
 }
 
 impl StatusCell {
+    /// Whether the computer is online: where it is said, and where it is read. Nobody says it before there are accounts to
+    /// follow it for.
+    pub(crate) fn network(&self) -> watch::Sender<Connectivity> {
+        self.network.clone()
+    }
+
     /// The status now.
     pub(crate) fn get(&self) -> Status {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner)

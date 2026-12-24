@@ -1,7 +1,7 @@
 import QtQuick
 import MyMail
 
-// A keyboard hint, as menus and the search field show them ("Alt+Up"): 11/500 `muted` text in a
+// A keyboard hint, as menus and the search field show them ("Alt+Up", on a Mac "⌥↑"): 11/500 `muted` text in a
 // 1 px `border` outline with radius 4. Decorative for screen readers: the control it belongs to
 // carries the shortcut in its accessible description.
 Rectangle {
@@ -23,7 +23,7 @@ Rectangle {
         id: label
 
         anchors.centerIn: parent
-        text: kbd.keys
+        text: Session.shownKeys(kbd.keys)
         textFormat: Text.PlainText
         font.family: Theme.fontFamily
         font.pixelSize: Theme.textXs

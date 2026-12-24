@@ -12,6 +12,8 @@
 //!   nothing twice that counts. Each step looks first, so asking again after any error goes on where it ended.
 //! - **A filter has no name and cannot be switched off.** Both are for whoever keeps rules on this computer.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use my_mail_gmail::{
     Filter, FilterAction, FilterCriteria, FilterId, FilterSize, GmailError, LabelId, SystemLabel,
 };
@@ -84,6 +86,36 @@ impl FilterRule {
     pub const fn id(&self) -> &FilterId {
         &self.filter.id
     }
+
+    /// Everything the filter says, as a text to compare it with later. Nothing in it is for anybody to read.
+    #[must_use]
+    pub fn said(&self) -> String {
+        let (criteria, action) = (&self.filter.criteria, &self.filter.action);
+        let labels = |labels: &[LabelId]| {
+            let mut labels: Vec<&str> = labels.iter().map(LabelId::as_str).collect();
+            labels.sort_unstable();
+            labels.join(" ")
+        };
+        let size = match criteria.size {
+            None => String::new(),
+            Some(FilterSize::Larger(bytes)) => format!(">{bytes}"),
+            Some(FilterSize::Smaller(bytes)) => format!("<{bytes}"),
+        };
+        let parts = [
+            criteria.from.as_str(),
+            &criteria.to,
+            &criteria.subject,
+            &criteria.query,
+            &criteria.negated_query,
+            if criteria.has_attachment { "files" } else { "" },
+            &size,
+            &labels(&action.add),
+            &labels(&action.remove),
+            action.forward.as_deref().unwrap_or_default(),
+        ];
+        // No part can have a line's end in it that makes two filters look the same: it is written as one of JSON's.
+        serde_json::Value::from(parts.to_vec()).to_string()
+    }
 }
 
 /// What became of a change.
@@ -117,6 +149,44 @@ fn said(word: &str) -> Option<String> {
     } else {
         format!("\"{word}\"")
     })
+}
+
+/// Whether Gmail finds all of `word`, and not something shorter. Its search passes over brackets, signs of money, stars and their like, as its
+/// help says: "[urgent]" finds every "urgent", and "$100" every "100". Marks inside a word only part it in two that stand side by side.
+fn is_found_whole(word: &str) -> bool {
+    let letters: Vec<char> = word.trim().chars().collect();
+    let is_text = |at: Option<usize>| {
+        at.and_then(|at| letters.get(at))
+            .is_some_and(|letter| letter.is_alphanumeric())
+    };
+    letters.iter().enumerate().all(|(at, letter)| {
+        letter.is_alphanumeric()
+            || letter.is_whitespace()
+            || *letter == '@'
+            || (is_text(at.checked_sub(1)) && is_text(Some(at + 1)))
+    })
+}
+
+/// The conditions Gmail would take for wider ones.
+fn too_wide(wish: &RuleWish) -> Vec<FilterObstacle> {
+    let is_wide = |test: &RuleTest| match test {
+        RuleTest::FromHas(words) | RuleTest::SentToHas(words) | RuleTest::SubjectHas(words) => {
+            !words.iter().all(|word| is_found_whole(word))
+        }
+        _ => false,
+    };
+    let lines = |tests: &[RuleTest], line: fn(usize) -> RuleLine| -> Vec<FilterObstacle> {
+        // One that Gmail has no words for is named already.
+        let wide = tests
+            .iter()
+            .enumerate()
+            .filter(|(_, test)| is_wide(test) && ways(test).is_some());
+        wide.map(|(at, _)| FilterObstacle::NoSuchTest(line(at)))
+            .collect()
+    };
+    let mut wide = lines(&wish.tests, RuleLine::Test);
+    wide.extend(lines(&wish.exceptions, RuleLine::Exception));
+    wide
 }
 
 /// Whether it is an address of plain letters and marks, as it can be written with or without quotation marks.
@@ -288,7 +358,7 @@ fn criteria_of(wish: &RuleWish) -> Result<FilterCriteria, Vec<FilterObstacle>> {
 /// What a filter has to do to be `wish`, or what prevents it.
 fn action_of(
     wish: &RuleWish,
-    labels: &Labels,
+    named: impl Fn(&CategoryName) -> Option<LabelId>,
     is_there: impl Fn(&LabelId) -> bool,
 ) -> Result<FilterAction, Vec<FilterObstacle>> {
     let mut obstacles = Vec::new();
@@ -339,9 +409,9 @@ fn action_of(
                     _ => obstacles.push(FilterObstacle::NoSuchAction(line)),
                 }
             }
-            RuleAction::Categorise(names) => {
-                for name in names {
-                    let label = CategoryName::new(name).and_then(|name| labels.named(&name).pop());
+            RuleAction::Categorise(categories) => {
+                for name in categories {
+                    let label = CategoryName::new(name).and_then(|name| named(&name));
                     match label {
                         Some(label) => give(label, line),
                         None => obstacles.push(FilterObstacle::LabelIsGone(line)),
@@ -605,7 +675,7 @@ fn read_filter(filter: Filter, labels: &Labels) -> FilterRule {
     let is_whole = criteria_of(&wish)
         .is_ok_and(|criteria| is_same_criteria(&criteria, &filter.criteria))
         // A label that is gone is told by itself.
-        && action_of(&wish, labels, |_| true)
+        && action_of(&wish, |name| labels.named(name).pop(), |_| true)
             .is_ok_and(|action| is_same_action(&action, &filter.action));
     if is_whole {
         FilterRule {
@@ -619,6 +689,20 @@ fn read_filter(filter: Filter, labels: &Labels) -> FilterRule {
     }
 }
 
+/// What prevents the rule from running at Google, as far as it can be said without asking: every label is taken to be there, and one that a
+/// folder and a category both name counts as two.
+pub(crate) fn obstacles(wish: &RuleWish) -> Vec<FilterObstacle> {
+    let named = |name: &CategoryName| {
+        let mut hasher = DefaultHasher::new();
+        name.key().hash(&mut hasher);
+        LabelId::new(&format!("category-{:x}", hasher.finish()))
+    };
+    let mut obstacles = criteria_of(wish).err().unwrap_or_default();
+    obstacles.extend(too_wide(wish));
+    obstacles.extend(action_of(wish, named, |_| true).err().unwrap_or_default());
+    obstacles
+}
+
 /// A rule Google can run, made with [`GmailMailbox::rule_for_google`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterDraft {
@@ -627,6 +711,11 @@ pub struct FilterDraft {
 }
 
 impl FilterDraft {
+    /// Whether `rule` says all of this and nothing else.
+    pub(crate) fn is_kept_in(&self, rule: &FilterRule) -> bool {
+        self.is_in(&rule.filter)
+    }
+
     fn is_in(&self, filter: &Filter) -> bool {
         is_same_criteria(&self.criteria, &filter.criteria)
             && is_same_action(&self.action, &filter.action)
@@ -663,7 +752,14 @@ impl GmailMailbox {
         wish: &RuleWish,
     ) -> Result<Result<FilterDraft, Vec<FilterObstacle>>, ProviderError> {
         let labels = self.labels().await?;
-        let mut action = action_of(wish, &labels, |label| labels.has(label));
+        let made = |labels: &Labels| {
+            action_of(
+                wish,
+                |name| labels.named(name).pop(),
+                |label| labels.has(label),
+            )
+        };
+        let mut action = made(&labels);
         let is_gone =
             |obstacle: &FilterObstacle| matches!(obstacle, FilterObstacle::LabelIsGone(_));
         if action
@@ -671,12 +767,14 @@ impl GmailMailbox {
             .is_err_and(|obstacles| obstacles.iter().any(is_gone))
         {
             let labels = self.labels_now().await?;
-            action = action_of(wish, &labels, |label| labels.has(label));
+            action = made(&labels);
         }
+        let wide = too_wide(wish);
         Ok(match (criteria_of(wish), action) {
-            (Ok(criteria), Ok(action)) => Ok(FilterDraft { criteria, action }),
+            (Ok(criteria), Ok(action)) if wide.is_empty() => Ok(FilterDraft { criteria, action }),
             (criteria, action) => {
                 let mut obstacles = criteria.err().unwrap_or_default();
+                obstacles.extend(wide);
                 obstacles.extend(action.err().unwrap_or_default());
                 Err(obstacles)
             }

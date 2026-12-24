@@ -97,6 +97,8 @@ struct Content {
     /// The taught keys that were used.
     taught: BTreeSet<String>,
     keys_learned: bool,
+    /// The version whose age was told, and its months then.
+    told_age: Option<(String, u32)>,
 }
 
 /// What is remembered, and the hold on it.
@@ -228,6 +230,16 @@ impl Note {
 
     pub(super) fn settle_mail_links(&mut self) {
         self.change(|content| content.mail_links_settled = true);
+    }
+
+    /// Whether it is news that `version` is `months` old: it is told once for each month.
+    pub(super) fn tells_age(&mut self, version: &str, months: u32) -> bool {
+        let told = self.content.told_age.as_ref();
+        let news = told.is_none_or(|(told, then)| told != version || *then < months);
+        if news {
+            self.change(|content| content.told_age = Some((version.to_owned(), months)));
+        }
+        news
     }
 
     pub(super) fn teaches_keys(&self) -> bool {

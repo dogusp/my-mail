@@ -180,6 +180,8 @@ fn build_test_import_tree() -> io::Result<PathBuf> {
     }
     // The page's part of `MailBodyView`, which the application's window makes.
     qmldir.push_str("MailBody 1.0 qml/tests/mock/MailBody.qml\n");
+    // The system's part of a window, which each has its own of.
+    qmldir.push_str("WindowChrome 1.0 qml/tests/mock/WindowChrome.qml\n");
     // The objects of a mail that is written, which `Main` makes for each.
     for name in [
         "Draft",
@@ -447,6 +449,8 @@ fn qml_type(cpp: &str) -> &'static str {
         "QList_QColor" | "list<color>" => "list<color>",
         "QUrl" | "url" => "url",
         "QPointF" | "point" => "point",
+        "QRectF" | "rect" => "rect",
+        "QSizeF" | "size" => "size",
         "QQuickTextDocument" | "TextDocument" => "TextDocument",
         // JavaScript's ArrayBuffer; an array or an object; a model inside an object, and an item or a
         // profile handed on.
@@ -455,6 +459,7 @@ fn qml_type(cpp: &str) -> &'static str {
         | "QMap_QString_QVariant"
         | "QAbstractListModel"
         | "QObject"
+        | "QtObject"
         | "var" => "var",
         other => panic!("no QML type known for {other}; add it here"),
     }
@@ -607,7 +612,7 @@ fn the_stand_ins_match_the_real_objects() {
         .expect("the built module has plugin.qmltypes");
     // What each stand-in adds for the tests, and what its base type brings (a ListModel has
     // `count`).
-    let cases: [(&str, &[&str], &[Member]); 12] = [
+    let cases: [(&str, &[&str], &[Member]); 13] = [
         (
             "AddAccount",
             &[
@@ -651,7 +656,7 @@ fn the_stand_ins_match_the_real_objects() {
             &[],
         ),
         ("BodyText", &["calls", "titles"], &[]),
-        ("Session", &["reset", "focusReports"], &[]),
+        ("Session", &["reset", "focusReports", "room"], &[]),
         (
             "SignIn",
             &[
@@ -694,6 +699,11 @@ fn the_stand_ins_match_the_real_objects() {
         ("Settings", &["calls"], &[]),
         ("Reading", &READING_HELPERS, &[]),
         ("MailBody", &[], &[]),
+        (
+            "WindowChrome",
+            &["dresses", "places", "menus", "doubleClicks"],
+            &[],
+        ),
     ];
     let mut problems = Vec::new();
     let main_window = MAIN_WINDOW.map(|(name, helpers, _)| (name, helpers, &[] as &[Member]));
@@ -1154,7 +1164,7 @@ const SETTINGS: [(&str, &[&str], &str, &str); 12] = [
         "delegate: Item {",
     ),
     ("Shortcuts", &["calls", "all", "group"], "", ""),
-    ("About", &["calls"], "", ""),
+    ("About", &["calls", "show"], "", ""),
     (
         "Licences",
         &["calls"],
@@ -1328,6 +1338,7 @@ const ACCENT_FILLED: &[(&str, &str)] = &[
     ("qml/Views/MessageRow.qml", "the unread dot"),
     ("qml/Views/SearchRow.qml", "the unread dot"),
     ("qml/Views/ConversationListMore.qml", "words"),
+    ("qml/Views/NewVersion.qml", "the sign of a newer version"),
     ("qml/Controls/DatePicker.qml", "today's number, a word"),
     (
         "qml/Views/AccountsPage.qml",
@@ -2076,6 +2087,20 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
         "§2.11: halfway between accentFill and accentOn",
     ),
     (
+        "textMarked",
+        "§3.45: text that is chosen, in a contrast theme",
+    ),
+    (
+        "textMarkedOn",
+        "§3.45: text that is chosen, in a contrast theme",
+    ),
+    ("floatingFrame", "§3.45: contrastFrame, or borderWidth"),
+    ("titleArea", "§3.45: headerHeightWindows, or headerHeight"),
+    (
+        "macButtonsWidth",
+        "§3.46: what the Mac's own three buttons need, until it says where they end",
+    ),
+    (
         "monoWrapLine",
         "§3.3 state 8: the Details lines in `mono` 13, line height 1.5",
     ),
@@ -2095,7 +2120,7 @@ const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
     ("2.13", 83),
     ("2.14", 14),
     ("2.15", 54),
-    ("2.16", 10),
+    ("2.16", 18),
 ];
 
 #[test]

@@ -171,8 +171,56 @@ TestCase {
         keyClick(Qt.Key_Space)
         tabTo(find(h, "openReport"))
         keyClick(Qt.Key_Space)
-        compare(h.about.calls, ["copyDetails", "openSource", "openReport"])
+        compare(h.about.calls, ["enter", "copyDetails", "openSource", "openReport"])
         verify(find(h, "openSource").Accessible.name !== find(h, "openReport").Accessible.name)
+    }
+
+    // Nobody is asked before the button is pressed, and the keyboard stays on it through all of it.
+    function test_a_new_version_by_keyboard() {
+        const h = make("About")
+        const ask = find(h, "askNewest")
+        tabTo(ask)
+        compare(ask.text, "Check for a new version")
+        compare(h.about.calls, ["enter"])
+        keyClick(Qt.Key_Space)
+        compare(ask.text, "Cancel")
+        verify(ask.activeFocus)
+        keyClick(Qt.Key_Escape)
+        compare(h.about.calls, ["enter", "ask", "cancel"])
+        verify(h.dialog.opened, "Esc gives up asking, not the settings")
+        verify(ask.activeFocus)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.visible)
+        tryVerify(() => h.about.calls.includes("leave"))
+    }
+
+    function test_a_newer_version_is_a_box_with_its_page() {
+        const h = make("About")
+        const [open, box, sign] = [find(h, "openNewest"), find(h, "newsBox"), find(h, "newsSign")]
+        verify(!open.visible && !box.visible && !sign.visible)
+        mouseClick(find(h, "askNewest"))
+        compare(h.about.calls, ["enter", "ask"])
+        h.about.show("news", "my-mail 1.1.0 is out, released on 14 February 2027",
+                     "Download the .deb there and open it with your software app. Your accounts and mail stay.",
+                     "Check again", "Open its page")
+        verify(open.visible && box.visible && sign.visible)
+        verify(open.primary && !find(h, "askNewest").primary)
+        tryVerify(() => find(h, "askNewest").x > open.x, 1000, "they stand beside each other")
+        mouseClick(open)
+        compare(h.about.calls, ["enter", "ask", "openNewest"])
+        h.about.show("warning", "This version is 3 months old", "Newer ones repair security faults.",
+                     "Check for a new version", "")
+        h.about.urgent = true
+        verify(find(h, "askNewest").primary && !open.visible && !box.visible)
+        compare(sign.glyph, "warning")
+    }
+
+    // The main menu and the foot of the window lead to the row, not to an answer.
+    function test_the_menu_leads_to_the_button() {
+        const h = make("Keyboard")
+        h.dialog.showSetting("About", "version")
+        tryVerify(() => find(h, "askNewest").activeFocus)
+        verify(!h.about.calls.includes("ask"))
     }
 
     function test_licences_there_and_back_data() {
@@ -240,7 +288,7 @@ TestCase {
         window.width = data.width
         const h = make(data.section)
         const page = h.dialog.page
-        const names = data.section === "Keyboard" ? ["keyField"] : ["copyDetails", "ownLicence", "openSource", "showLicences"]
+        const names = data.section === "Keyboard" ? ["keyField"] : ["copyDetails", "askNewest", "ownLicence", "openSource", "showLicences"]
         for (const name of names) {
             const control = find(h, name)
             const left = control.mapToItem(page, 0, 0).x

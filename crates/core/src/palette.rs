@@ -354,7 +354,7 @@ impl Palette {
                 marks: Vec::new(),
                 also: None,
                 place: String::new(),
-                keys: commands::command(CommandId::Search).keys[0],
+                keys: commands::command(CommandId::Search).shown_keys(),
                 icon: "search",
                 unavailable: None,
             });
@@ -482,7 +482,7 @@ impl Palette {
                         .unwrap_or_default(),
                     On::Window => String::new(),
                 },
-                keys: command.keys.first().copied().unwrap_or(""),
+                keys: command.shown_keys(),
                 icon: command.icon,
                 unavailable: availability(command.id, now).err(),
                 kind: 0,
@@ -1033,7 +1033,10 @@ mod tests {
         assert_eq!(names(&hits), ["Search mail for “xyz”"]);
         assert_eq!(
             (hits[0].target.clone(), hits[0].keys),
-            (Target::SearchMail, "Ctrl+E")
+            (
+                Target::SearchMail,
+                commands::command(CommandId::Search).shown_keys()
+            )
         );
         let without = Palette::new(selected(0), places(), Recents::default(), Vec::new());
         assert_eq!(without.search("xyz", 9), []);

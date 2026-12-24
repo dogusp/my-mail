@@ -327,7 +327,12 @@ impl Store {
             let pass = sync::read(&transaction, path, Scope::Messages, &folder.id.raw())?
                 .map_or(0, |row| row.pass);
             let id = match messages::upsert(&transaction, path, &key, &folder, &message, pass)? {
-                Written::Added(id) | Written::Changed(id, _) => Some(id),
+                Written::Added(id) => {
+                    // The page of its folder will find it here, and not call it new.
+                    crate::rules::note_new(db, &folder, id)?;
+                    Some(id)
+                }
+                Written::Changed(id, _) => Some(id),
                 Written::Deleted => None,
             };
             transaction

@@ -34,6 +34,8 @@ const fn answer(how: Wrong) -> Fault {
 }
 
 impl World for Graph {
+    const SAVES_DRAFTS: bool = true;
+
     async fn open() -> (Self, Bench) {
         let bench = Bench::new().await;
         (bench.graph.clone(), bench)

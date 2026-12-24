@@ -12,8 +12,8 @@ TextEdit {
     font.family: mono ? Theme.monoFontFamily : Theme.fontFamily
     font.pixelSize: Theme.note
     color: Theme.textSoft
-    selectionColor: Theme.selection
-    selectedTextColor: Theme.text
+    selectionColor: Theme.textMarked
+    selectedTextColor: Theme.textMarkedOn
     activeFocusOnPress: false
     Accessible.role: Accessible.StaticText
     Accessible.name: text

@@ -52,12 +52,12 @@ pub struct ShortcutsRust {
 impl Default for ShortcutsRust {
     fn default() -> Self {
         let all = sheet("", false);
-        let keys = command(CommandId::CommandPalette).keys.first();
+        let keys = command(CommandId::CommandPalette).shown_keys();
         Self {
             groups: groups(&all),
             empty_text: QString::default(),
             count_text: QString::default(),
-            palette_keys: QString::from(keys.copied().unwrap_or("")),
+            palette_keys: QString::from(keys),
             sheet: all,
         }
     }

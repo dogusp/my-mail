@@ -322,7 +322,7 @@ FocusScope {
         }
 
         Keys.onPressed: (event) => {
-            if ((event.key === Qt.Key_Menu && event.modifiers === Qt.NoModifier)
+            if (OwnKeys.opensMenu(event) || (event.key === Qt.Key_Menu && event.modifiers === Qt.NoModifier)
                     || (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier)) {
                 const row = pane.search.currentRow
                 if (row >= 0) {

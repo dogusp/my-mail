@@ -4,6 +4,8 @@
 
 #include <cstdint>
 
+#include <QtCore/QObject>
+#include <QtCore/QSizeF>
 #include <QtCore/QString>
 
 #include "rust/cxx.h"
@@ -39,6 +41,32 @@ void allowNewWindow(const QString& token);
 // How the system writes dates and times (LC_TIME), as Qt's format strings: "dd/MM/yyyy", "h:mm AP".
 QString systemDateFormat();
 QString systemTimeFormat();
+
+// How large a window can be on the screen that `window` opens on, beside the taskbar and the like, in its own pixels; an empty
+// size where there is no screen.
+QSizeF windowRoom(QObject* window);
+
+// Puts `number` on the application's icon where the system shows its windows; 0 takes it away.
+void setIconNumber(int number);
+
+// The name of the window that has the keyboard; "window" for one without, empty when none of ours has it.
+QString frontWindow();
+
+// Whether the main screen takes keys: no dialog is over it, and somebody is signed in.
+bool mainScreenListens();
+
+// What the keyboard writes in: 0 nothing, 1 plain text, 2 the text of a mail.
+std::int32_t keyboardWritesIn();
+
+// my-mail goes on when its last window is closed, and the main one comes back when the user turns to my-mail: what a Mac's
+// programs do. Whoever ends it (⌘Q, logging out) then finds what is written kept (`settleForQuit` in Main.qml). To be called once.
+void stayWithoutWindows();
+
+// Shows the main window again when it was closed.
+void showMainWindow();
+
+// The system's handle of `window` (an HWND, an NSView*), which is made if there is none yet; 0 for what is no window.
+std::uint64_t windowHandle(QObject* window);
 
 // Makes `svg` the picture of every window, for a desktop that finds no icon of ours in its theme (we are
 // not installed, or it asks the window: X11). False when it cannot be drawn.

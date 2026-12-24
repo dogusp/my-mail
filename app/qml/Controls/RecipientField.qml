@@ -258,8 +258,8 @@ FocusScope {
             font.family: Theme.fontFamily
             font.pixelSize: Theme.textBase
             color: Theme.text
-            selectionColor: Theme.selection
-            selectedTextColor: Theme.text
+            selectionColor: Theme.textMarked
+            selectedTextColor: Theme.textMarkedOn
             background: null
 
             onTextEdited: {
@@ -376,6 +376,8 @@ FocusScope {
                         anchors.fill: parent
                         radius: Theme.radiusControl
                         color: person.marked ? Theme.selection : pointer.hovered ? Theme.hover : Theme.none
+                        border.width: Theme.contrast && person.marked ? Theme.contrastFrame : 0
+                        border.color: Theme.accent
                     }
 
                     Avatar {

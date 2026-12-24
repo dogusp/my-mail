@@ -95,7 +95,7 @@ Item {
 
     Keys.onPressed: (event) => {
         const wanted = event.key === Qt.Key_Menu && event.modifiers === Qt.NoModifier
-            || event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier
+            || event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier || OwnKeys.opensMenu(event)
         event.accepted = wanted
         if (!wanted)
             return

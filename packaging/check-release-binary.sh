@@ -26,9 +26,9 @@
 set -eu
 
 # Every environment variable that only test builds read. Keep in step with the `test-endpoints`
-# code in app/src/lib.rs and crates/auth/src/guard.rs.
+# code in app/src/lib.rs, app/src/system.rs and crates/auth/src/guard.rs.
 # A name that starts with MY_MAIL_TEST_ is refused in a release whether it is listed or not.
-FORBIDDEN='MY_MAIL_TEST_IDENTITY_PLATFORM MY_MAIL_TEST_PICTURE_SERVER MY_MAIL_LIVE'
+FORBIDDEN='MY_MAIL_TEST_IDENTITY_PLATFORM MY_MAIL_TEST_PICTURE_SERVER MY_MAIL_TEST_SYSTEM MY_MAIL_LIVE'
 
 test_build=0
 if [ "${1-}" = --test-build ]; then

@@ -21,6 +21,8 @@ QtObject {
     property bool compositing: true
     property bool compactDensity: false
     property bool ownTitleBar: true
+    // "linux", "windows" or "macos".
+    property string system: "linux"
     property real textScale: 1.0
     // The default accent, blue.
     property color accent: dark ? "#47b0ff" : "#0062b8"
@@ -32,14 +34,30 @@ QtObject {
     property color selection: dark ? "#2a4a62" : "#d1e3f2"
     property color accentOn: "#ffffff"
     property color paperSelection: "#d1e3f2"
+    // A contrast theme of Windows; these are "Aquatic"'s colours.
+    property bool contrastTheme: false
+    property color contrastWindow: "#202020"
+    property color contrastWindowText: "#ffffff"
+    property color contrastHighlight: "#8ee3f0"
+    property color contrastHighlightText: "#263b50"
+    property color contrastHotlight: "#75e9fc"
+    property color contrastGrayText: "#a6a6a6"
 
     signal quitRequested()
+
+    // As the real one does on Linux and Windows.
+    function shownKeys(keys: string): string {
+        return keys
+    }
 
     // The focus reports the window sends (the real object logs them).
     property var focusReports: []
     function focusMoved(item: string, kind: string) {
         focusReports = focusReports.concat([item + " " + kind])
     }
+
+    // What a screen has room for (the stand-in `WindowChrome`).
+    property size room: Qt.size(1920, 1032)
 
     // Back to the values above; every test's cleanup() calls it.
     function reset() {
@@ -56,6 +74,7 @@ QtObject {
         compositing = true
         compactDensity = false
         focusReports = []
+        room = Qt.size(1920, 1032)
         textScale = 1.0
         ownTitleBar = true
         accent = Qt.binding(() => dark ? "#47b0ff" : "#0062b8")
@@ -67,5 +86,7 @@ QtObject {
         selection = Qt.binding(() => dark ? "#2a4a62" : "#d1e3f2")
         accentOn = "#ffffff"
         paperSelection = "#d1e3f2"
+        contrastTheme = false
+        system = "linux"
     }
 }

@@ -292,8 +292,8 @@ Flickable {
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.textBase
                         color: Theme.text
-                        selectionColor: Theme.selection
-                        selectedTextColor: Theme.text
+                        selectionColor: Theme.textMarked
+                        selectedTextColor: Theme.textMarkedOn
                         background: Item {
                             FocusRing {
                                 shown: nameField.activeFocus

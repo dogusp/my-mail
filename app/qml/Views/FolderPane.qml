@@ -69,7 +69,7 @@ FocusScope {
         const none = event.modifiers === Qt.NoModifier || event.modifiers === Qt.KeypadModifier
         const alt = event.modifiers === Qt.AltModifier
         return none && event.key === Qt.Key_F2 ? "rename-folder"
-             : none && event.key === Qt.Key_Delete ? "delete-folder"
+             : none && event.key === Qt.Key_Delete || OwnKeys.deletes(event) ? "delete-folder"
              : alt && event.key === Qt.Key_Up ? "move-up"
              : alt && event.key === Qt.Key_Down ? "move-down" : ""
     }
@@ -290,7 +290,7 @@ FocusScope {
             Keys.onPressed: (event) => {
                 const row = rows.currentIndex
                 const item = pane.rowItem(row)
-                if (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier) {
+                if (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier || OwnKeys.opensMenu(event)) {
                     pane.openMenu(row, null, true)
                     event.accepted = true
                     return

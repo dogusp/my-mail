@@ -435,6 +435,8 @@ impl Acting {
         match id {
             // Messages of several accounts have no one Inbox to go to.
             CommandId::MoveToInbox => self.facts.account.is_some(),
+            // A Mac has its menu bar in its place (DESIGN §3.46).
+            CommandId::MainMenu => !crate::system::is_mac(),
             _ => true,
         }
     }

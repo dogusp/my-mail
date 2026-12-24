@@ -13,6 +13,7 @@ use crate::mail::MailCommand;
 use crate::notify::NotifyCommand;
 use crate::reading::ReadingCommand;
 use crate::replies::RepliesCommand;
+use crate::rules::RulesCommand;
 use crate::search::SearchCommand;
 use crate::settings::SettingChange;
 use crate::storage::StorageCommand;
@@ -182,6 +183,9 @@ pub enum Command {
     /// About the accounts' automatic replies; answered with
     /// [`Event::Replies`](crate::Event::Replies).
     Replies(RepliesCommand),
+
+    /// About the rules for new mail; answered with [`Event::Rules`](crate::Event::Rules).
+    Rules(RulesCommand),
 
     /// What the notifications have to know of the interface. What the user does with one comes as
     /// [`Event::Notify`](crate::Event::Notify).

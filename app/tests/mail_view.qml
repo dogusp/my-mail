@@ -208,6 +208,26 @@ Window {
         until("and further", () => Math.abs(view.contentHeight - 1750) < 2)
         view.zoom = 1
         until("zoomed out again", () => Math.abs(view.contentHeight - 700) < 2)
+        // On a busy computer the page comes to its new zoom long after it was given.
+        view.engine.wantedZoom = 2
+        until("zoomed in, once more", () => Math.abs(view.contentHeight - 1400) < 2)
+        test.wait(600)
+        view.zoom = 0.5
+        // It was measured before that.
+        test.wait(700)
+        check("as high as before until then", Math.abs(view.contentHeight - 1400) < 2, view.contentHeight)
+        view.engine.wantedZoom = 1
+        until("zoomed out, late", () => Math.abs(view.contentHeight - 700) < 2)
+        view.zoom = 1
+        test.wait(600)
+        // One that has the same height in every zoom is not asked for ever.
+        view.engine.wantedZoom = 1
+        view.zoom = 2
+        until("left alone", () => view.zoomedFrom < 0)
+        check("and as high as it is", Math.abs(view.contentHeight - 700) < 2, view.contentHeight)
+        view.zoom = 1
+        test.wait(600)
+        view.engine.wantedZoom = Qt.binding(() => view.pageZoom)
         show("long")
         const narrow = view.contentHeight
         view.width = 100

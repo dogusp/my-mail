@@ -61,8 +61,10 @@ Instantiator {
         // Once: a window that is there keeps its size when another one is changed.
         Component.onCompleted: {
             if (windows.messageWindows.windowWidth > 0 && windows.messageWindows.windowHeight > 0) {
-                width = windows.messageWindows.windowWidth
-                height = windows.messageWindows.windowHeight
+                const kept = Qt.size(windows.messageWindows.windowWidth, windows.messageWindows.windowHeight)
+                const fitting = window.chrome.fitting(window, kept)
+                width = fitting.width
+                height = fitting.height
             }
         }
 

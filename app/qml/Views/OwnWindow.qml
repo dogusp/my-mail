@@ -1,0 +1,65 @@
+import QtQuick
+import MyMail
+
+// What the main window, a message's and a draft's have in common: the frame round a window that draws its own title bar, as
+// each system has it (DESIGN §3.1, §3.45, §3.46). With the desktop's title bar the desktop draws all of that.
+//
+// On Linux the window has no frame of the system and draws a line and, where a compositor can show them, round corners. On
+// Windows the line is ours, corners and shadow are the system's (`WindowChrome`). On a Mac all of it is the system's, its
+// buttons included: the window only reaches under them.
+Window {
+    id: window
+
+    // Floating windows have a frame line; maximised and full-screen ones touch the screen's edges and have none.
+    readonly property bool floating: Session.ownTitleBar && Session.system !== "macos"
+                                     && visibility !== Window.Maximized && visibility !== Window.FullScreen
+    readonly property bool rounded: floating && (Session.system === "windows" ? systemChrome.corners : Session.compositing)
+    readonly property int frameWidth: floating ? Theme.borderWidth : 0
+    // The size it opens with; less where the screen has no room for it.
+    required property size firstSize
+    readonly property size fittingSize: systemChrome.fitting(window, firstSize)
+    // What the system does for it.
+    readonly property alias chrome: systemChrome
+    // Where Windows finds the maximise button, in pixels of the window.
+    readonly property rect maximiseRect: Session.system === "windows" && Session.ownTitleBar && !systemChrome.covered
+        ? Qt.rect(width - frameWidth - 2 * Theme.captionButtonWidth, frameWidth, Theme.captionButtonWidth, Theme.captionButtonHeight)
+        : Qt.rect(0, 0, 0, 0)
+    // The screen's pixels in one of the window's. The window's own, which also changes when its screen gets another scaling;
+    // `Screen.devicePixelRatio` tells only of another screen. The tests set it.
+    property real scaling: window.devicePixelRatio
+
+    // Windows has the button's place in the screen's pixels, so it changes with either.
+    function placeMaximise() {
+        systemChrome.placeMaximise(maximiseRect, scaling)
+    }
+
+    width: fittingSize.width
+    height: fittingSize.height
+    flags: !Session.ownTitleBar ? Qt.Window
+         : Session.system === "macos" ? Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
+         : Session.system === "windows" ? Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint
+                                          | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
+         : Qt.Window | Qt.FramelessWindowHint
+    // On Linux the window always has an alpha channel (a window cannot gain one after it was created, and an X11 compositor may
+    // start at any time); its frame fills it and draws its shape. With a compositor the corners outside the frame are
+    // see-through. Without one (X11) they would show black, so the frame is square and covers every pixel. Elsewhere the
+    // system cuts the corners itself.
+    color: Session.system === "linux" ? Theme.none : Theme.window
+
+    // A window's handle is there once it shows; the system's part of it is looked at again when its state changes.
+    onVisibilityChanged: if (window.visible) systemChrome.dress(window, Session.ownTitleBar)
+    onMaximiseRectChanged: placeMaximise()
+    onScalingChanged: placeMaximise()
+
+    WindowChrome {
+        id: systemChrome
+
+        // The handle is another one after the flags have changed, or its frame is.
+        readonly property bool wanted: Session.ownTitleBar
+        // Something else stands where the window's buttons are.
+        property bool covered: false
+
+        onWantedChanged: Qt.callLater(() => { if (window.visible) systemChrome.dress(window, systemChrome.wanted) })
+        onDressed: window.placeMaximise()
+    }
+}

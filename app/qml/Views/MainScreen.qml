@@ -222,6 +222,13 @@ FocusScope {
         onActivated: screen.leaveMessage(Qt.ShortcutFocusReason)
     }
 
+    // The Mac's way back (DESIGN §4.7).
+    Shortcut {
+        sequence: "Ctrl+["
+        enabled: OwnKeys.mac && screen.messageOpened && screen.visible && screen.listening && !screen.commandsElsewhere
+        onActivated: screen.leaveMessage(Qt.ShortcutFocusReason)
+    }
+
     // --- Mail and calendar -------------------------------------------------------------------------
 
     // The keys go to what is shown; without a ring until one is pressed.
@@ -402,6 +409,7 @@ FocusScope {
             case "open-settings": screen.settingsRequested(); break
             case "main-menu": screen.toggleMainMenu(true); break
             case "automatic-replies": screen.settingRequested("Automatic replies"); break
+            case "new-version": screen.settingRequested("About/version"); break
             case "about": screen.settingRequested("About"); break
             case "add-account": screen.addAccount(); break
             case "search": header.focusSearch(Qt.ShortcutFocusReason); break
@@ -815,6 +823,7 @@ FocusScope {
         signIn: screen.signIn
         onSignInRequested: screen.signInRequested(false)
         onOutboxRequested: screen.outbox.open()
+        onAgeRequested: screen.settingRequested("About/version")
     }
 
     Component {

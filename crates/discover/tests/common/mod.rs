@@ -436,7 +436,7 @@ impl Mail {
         self.heard.lock().unwrap().sign_ins.clone()
     }
 
-    async fn serve(self, mut stream: TcpStream) {
+    pub async fn serve(self, mut stream: TcpStream) {
         match &self.tls {
             Tls::First(acceptor) => {
                 if let Ok(stream) = acceptor.accept(stream).await {

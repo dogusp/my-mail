@@ -19,6 +19,9 @@ pub(crate) const SECTIONS: &[&str] = &[
     "About",
 ];
 
+/// The setting that no Linux desktop has (DESIGN §3.17).
+const ICON_NUMBER: &str = "icon-number";
+
 /// The settings the palette finds: their section, their id there (the `settingId` of the row in the
 /// view), what they are, and other words for them.
 const PLACES: &[(&str, &str, &str, &[&str])] = &[
@@ -97,6 +100,12 @@ const PLACES: &[(&str, &str, &str, &[&str])] = &[
         "show the next meeting",
         &["calendar", "card"],
     ),
+    (
+        "Notifications",
+        ICON_NUMBER,
+        "number of unread mail on the icon",
+        &["badge", "taskbar", "dock"],
+    ),
     ("About", "licences", "licences", &["license", "open source"]),
     ("About", "report", "report a problem", &["bug", "issue"]),
 ];
@@ -135,6 +144,7 @@ pub(crate) fn places() -> Vec<SettingPlace> {
     });
     let settings = PLACES
         .iter()
+        .filter(|(_, id, ..)| *id != ICON_NUMBER || crate::system::name() != "linux")
         .map(|(section, id, name, words)| place(format!("{section}/{id}"), name, section, words));
     sections.chain(settings).collect()
 }
@@ -213,7 +223,15 @@ mod tests {
     #[test]
     fn the_palette_finds_every_section_and_every_setting() {
         let places = places();
-        assert_eq!(places.len(), SECTIONS.len() + PLACES.len());
+        // The switch of the icon's number is only where the icon has one.
+        let left_out = usize::from(crate::system::name() == "linux");
+        assert_eq!(places.len(), SECTIONS.len() + PLACES.len() - left_out);
+        assert_eq!(
+            places
+                .iter()
+                .any(|place| place.id == format!("Notifications/{ICON_NUMBER}")),
+            left_out == 0
+        );
         assert_eq!(places[0].name, "Settings: Accounts");
         assert_eq!(places[0].id, SECTIONS[0]);
         assert!(places.iter().all(|place| !place.words.is_empty()));

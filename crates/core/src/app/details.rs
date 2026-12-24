@@ -5,6 +5,7 @@ use jiff::tz::TimeZone;
 use my_mail_model::Timestamp;
 
 use super::note::LastProblem;
+use super::package::Package;
 use crate::status::AccountKinds;
 use crate::times;
 
@@ -17,7 +18,7 @@ const LONGEST: usize = 60;
 
 /// What the text is made from.
 pub(super) struct Facts<'a> {
-    pub(super) flatpak: bool,
+    pub(super) package: Option<Package>,
     pub(super) qt: &'a str,
     pub(super) window_system: &'a str,
     pub(super) dark: bool,
@@ -63,10 +64,13 @@ pub(super) fn text(facts: &Facts<'_>, now: Timestamp, zone: &TimeZone) -> String
             format!("stopped unexpectedly, {at}{signal}")
         },
     );
+    let package = facts
+        .package
+        .map_or_else(String::new, |package| format!(" ({})", package.name()));
     format!(
         "my-mail {}{}\nQt {} \u{b7} {} \u{b7} {}, {}% text\nDesktop: {}\nAccounts: {accounts}\nLast problem: {problem}\n",
         crate::VERSION,
-        if facts.flatpak { " (Flatpak)" } else { "" },
+        package,
         word(facts.qt),
         word(facts.window_system),
         if facts.dark { "dark" } else { "light" },
@@ -104,7 +108,7 @@ mod tests {
 
     fn facts() -> Facts<'static> {
         Facts {
-            flatpak: true,
+            package: Some(Package::Flatpak),
             qt: "6.12.0",
             window_system: "Wayland",
             dark: true,
@@ -154,7 +158,7 @@ mod tests {
     #[test]
     fn what_is_missing_or_strange_does_not_break_a_line() {
         let facts = Facts {
-            flatpak: false,
+            package: None,
             window_system: " \n",
             desktop: None,
             qt: "6\n7",

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use my_mail_core::{Command, Event, MailCommand, MailEvent, Timestamp};
+use my_mail_core::{AppEvent, Command, Event, MailCommand, MailEvent, Timestamp};
 
 use super::mail_status_view::{Face, StatusView};
 use super::sign_in::send;
@@ -34,7 +34,12 @@ pub mod qobject {
         #[qproperty(QString, outbox_text, READ, NOTIFY)]
         #[qproperty(QString, hint, READ, NOTIFY)]
         #[qproperty(QString, sign_in_account, READ, NOTIFY)]
+        #[qproperty(QString, age_text, READ, NOTIFY)]
         type MailStatus = super::MailStatusRust;
+
+        /// The user looks at how old my-mail is.
+        #[qinvokable]
+        fn age_seen(self: Pin<&mut MailStatus>);
 
         /// A state worth saying aloud.
         #[qsignal]
@@ -56,6 +61,7 @@ pub struct MailStatusRust {
     /// "Esc goes back to Inbox" while a search is shown, else empty.
     hint: QString,
     sign_in_account: QString,
+    age_text: QString,
     shown: Face,
     view: StatusView,
 }
@@ -73,6 +79,13 @@ impl cxx_qt::Initialize for qobject::MailStatus {
             tracing::warn!(%error, "no clock: times are only as new as the last event");
         }
         context.dispatcher.attach(Box::new(move |event: &Event| {
+            if let Event::App(AppEvent::Old { months }) = event {
+                let months = *months;
+                return match thread.queue(move |status| status.show_age(Some(months))) {
+                    Ok(()) => Delivery::Delivered,
+                    Err(_) => Delivery::Gone,
+                };
+            }
             if !matches!(event, Event::Accounts(_) | Event::Mail(MailEvent::Sync(_))) {
                 return Delivery::Delivered;
             }
@@ -140,6 +153,15 @@ impl qobject::MailStatus {
         self.show();
     }
 
+    fn age_seen(self: Pin<&mut Self>) {
+        self.show_age(None);
+    }
+
+    fn show_age(mut self: Pin<&mut Self>, months: Option<u32>) {
+        self.as_mut().rust_mut().view.set_age(months);
+        self.show();
+    }
+
     /// Where the link under the pointer or the keyboard goes; empty when there is none.
     pub(crate) fn point_at(mut self: Pin<&mut Self>, link: &str) {
         self.as_mut().rust_mut().view.set_link(link);
@@ -176,6 +198,10 @@ impl qobject::MailStatus {
         if before.sign_in_account != next.sign_in_account {
             self.as_mut().rust_mut().sign_in_account = QString::from(&next.sign_in_account);
             self.as_mut().sign_in_account_changed();
+        }
+        if before.age_text != next.age_text {
+            self.as_mut().rust_mut().age_text = QString::from(&next.age_text);
+            self.as_mut().age_text_changed();
         }
         if before.state != next.state {
             tracing::debug!(state = next.state, "sync state shown");

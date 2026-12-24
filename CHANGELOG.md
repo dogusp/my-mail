@@ -81,8 +81,14 @@ servers. Nothing has run against real Microsoft accounts yet, so it is not for d
 - Neutral greys and eight accent colours, or your desktop's own. The chosen message stands out in the full
   accent colour.
 - Everything can be reached from the keyboard, with a visible focus ring, and has a name for screen readers.
+- "Check for a new version" under About asks GitHub when you press it, and only then. my-mail downloads and
+  installs nothing by itself. A version that is three months old says so once a month.
+- On Windows: the title bar of Windows 11 with its snap layouts, contrast themes, the number of unread mail on
+  the icon, and "New mail" and "Search" in the icon's menu.
+- On a Mac: the Mac's own window buttons, the menu bar, the Mac's keys, the number of unread mail in the Dock, and
+  my-mail stays open when its last window is closed.
 - No telemetry and no server of ours.
-- `--help` and `--version` on the command line.
+- `--help` and `--version` on the command line, and `--new-mail` and `--search` to start with one of them.
 - A recipe for a Flatpak package (`io.github.dogusp.my-mail`) that needs only the display, the GPU and the network;
   everything else goes through portals.
 - A user guide: `docs/GUIDE.md`.

@@ -450,6 +450,17 @@ impl Calendar {
         )
     }
 
+    /// A date without its weekday: "20 January 2027".
+    pub(crate) fn plain(&self, day: Day) -> String {
+        let (year, month, date) = day.date();
+        let day = self.day_of_the_year(month, date);
+        if self.style.month_first {
+            format!("{day}, {year}")
+        } else {
+            format!("{day} {year}")
+        }
+    }
+
     /// A date with everything: "Fri 18 December 2026".
     pub(crate) fn whole(&self, day: Day) -> String {
         let day = Local::on(day);

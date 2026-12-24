@@ -881,6 +881,8 @@ pub enum FileFault {
     Refused,
     /// my-mail was closed before it was copied: it has to be attached again.
     CutOff,
+    /// my-mail's copy of it is gone, or has other bytes than when it was attached: it has to be attached again.
+    Damaged,
 }
 
 /// What stops the sending.
@@ -1004,6 +1006,7 @@ impl OutboxMessage {
             self.state,
             OutboxState::Unsure
                 | OutboxState::Failed { .. }
+                | OutboxState::NotSentAgain { .. }
                 | OutboxState::SignIn
                 | OutboxState::AlreadySent
                 | OutboxState::DeletedElsewhere
@@ -1055,9 +1058,16 @@ pub enum OutboxState {
         /// Why. [`FailureReason::SentElsewhere`] and [`FailureReason::DeletedElsewhere`] are states of
         /// their own below.
         reason: FailureReason,
-        /// The files that are not with Microsoft, or that the user did not want to go along any more: what
+        /// With [`FailureReason::FileDamaged`] the damaged ones, as far as they are known. Else those that are not with Microsoft, or that the user did not want to go along any more: what
         /// [`WritingCommand::SendWithoutFiles`] leaves out.
         files: Vec<SafeFileName>,
+    },
+    /// It was refused when it was sent again, and nobody knows whether an earlier attempt came through. Needs the user:
+    /// [`WritingCommand::SendAgain`] tries it once more, unless what was sealed is damaged ([`FailureReason::NotAsAgreed`]), and
+    /// [`WritingCommand::WasSent`] takes it out.
+    NotSentAgain {
+        /// Why it was refused.
+        reason: FailureReason,
     },
     /// It was sent from another device before this one came to it, perhaps with another text. Needs the
     /// user: [`WritingCommand::WasSent`] takes it out, [`WritingCommand::TakeBack`] opens what is
@@ -1117,6 +1127,8 @@ pub enum Notice {
         account: AccountId,
         /// Why.
         reason: FailureReason,
+        /// The same as in [`OutboxState::Failed`].
+        files: Vec<SafeFileName>,
     },
     /// "my-mail isn't sure “…” was sent."
     Unsure {

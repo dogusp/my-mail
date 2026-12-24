@@ -12,7 +12,8 @@ use std::time::Duration;
 use common::fake::{Addresses, Look, Mentions, Trouble, error};
 use common::{Bench, messages_if_there};
 use my_mail_model::{
-    CategoryName, Classification, FlagChange, FolderId, FolderRole, MailAction, Timestamp,
+    CategoryName, Classification, FlagChange, FolderId, FolderRole, MailAction, MessageId,
+    Timestamp,
 };
 use my_mail_store::{Acted, Chosen, Deletion, StepFailure, StoreError, can_try_again};
 use proptest::prelude::*;
@@ -227,7 +228,7 @@ struct Confirmed {
     seen_in: FolderId,
     /// The Deleted Items or Junk Email that lay in.
     bin: Option<String>,
-    /// Where the server had the message, when it did not know yet that the user had moved it.
+    /// Where the server had the message when the user was asked, when it did not know yet that they had moved it.
     or_in: BTreeSet<String>,
 }
 
@@ -235,6 +236,8 @@ struct Confirmed {
 #[derive(Debug, Default)]
 struct User {
     question: Option<Deletion>,
+    /// Where the server has had the messages it is about that the user had moved here, but not there yet.
+    asked_about: HashMap<MessageId, BTreeSet<String>>,
     confirmed: Vec<Confirmed>,
     failures: Vec<StepFailure>,
     /// The server's ids of the folders, by ours, gone ones too.
@@ -245,10 +248,7 @@ struct User {
 
 impl User {
     /// Every message shown, and where.
-    async fn look(
-        &mut self,
-        bench: &Bench,
-    ) -> BTreeMap<String, (my_mail_model::MessageId, FolderId)> {
+    async fn look(&mut self, bench: &Bench) -> BTreeMap<String, (MessageId, FolderId)> {
         let mut shown = BTreeMap::new();
         for (server, folder) in &bench.folders().await {
             self.folders.insert(folder.id, server.clone());
@@ -268,7 +268,7 @@ impl User {
     async fn note_moves(
         &mut self,
         bench: &Bench,
-        before: &BTreeMap<String, (my_mail_model::MessageId, FolderId)>,
+        before: &BTreeMap<String, (MessageId, FolderId)>,
     ) {
         let asked = bench.fake.mailbox().writes.len();
         for (id, (_, folder)) in self.look(bench).await {
@@ -279,17 +279,40 @@ impl User {
     }
 
     /// A step was done, or could not be because its folder has just gone.
-    fn heard(&mut self, bench: &Bench, acted: Result<Acted, StoreError>) {
+    async fn heard(&mut self, bench: &Bench, acted: Result<Acted, StoreError>) {
         match acted {
             Ok(acted) => {
-                if acted.ask.is_some() {
-                    self.question = acted.ask;
+                if let Some(question) = acted.ask {
+                    self.asked(bench, &question).await;
+                    self.question = Some(question);
                 }
             }
             Err(StoreError::FolderNotFound { id }) => assert_deleted(bench, &self.folders[&id]),
             Err(error) => panic!("{error}"),
         }
         bench.changed();
+    }
+
+    /// Notes where the messages were that the user is asked about. What somebody else does with them after that is no
+    /// part of the question.
+    async fn asked(&mut self, bench: &Bench, question: &Deletion) {
+        self.asked_about.clear();
+        for (id, ..) in question.seen() {
+            let Some(message) = bench.store.message(id).await.unwrap() else {
+                continue;
+            };
+            let server = message.server_id.to_string();
+            let mailbox = bench.fake.mailbox();
+            let part = format!("/messages/{server}/move");
+            let unsent = self.moved.get(&server).is_some_and(|&since| {
+                !mailbox.writes[since..]
+                    .iter()
+                    .any(|one| one.contains(&part))
+            });
+            if let Some(been) = mailbox.been.get(&server).filter(|_| unsent) {
+                self.asked_about.insert(id, been.clone());
+            }
+        }
     }
 
     /// Does something to messages.
@@ -326,7 +349,7 @@ impl User {
             .store
             .act(Chosen::Messages(chosen.to_vec()), action)
             .await;
-        self.heard(bench, acted);
+        self.heard(bench, acted).await;
         self.note_moves(bench, &before).await;
     }
 
@@ -353,7 +376,7 @@ impl User {
             _ => store.delete_folder(folder).await,
         };
         if let Some(acted) = answer.map(Result::ok).transpose() {
-            self.heard(bench, acted);
+            self.heard(bench, acted).await;
         }
     }
 
@@ -382,7 +405,7 @@ impl User {
         };
         let answer = bench.store.delete_folder(folder.id).await;
         if let Some(acted) = answer.map(Result::ok).transpose() {
-            self.heard(bench, acted);
+            self.heard(bench, acted).await;
         }
     }
 
@@ -397,7 +420,7 @@ impl User {
         };
         if let Some(folder) = folder {
             let acted = bench.store.empty_folder(folder.id).await;
-            self.heard(bench, acted);
+            self.heard(bench, acted).await;
             self.note_moves(bench, &before).await;
         }
     }
@@ -415,18 +438,9 @@ impl User {
             let Some(message) = bench.store.message(id).await.unwrap() else {
                 continue;
             };
-            let server = message.server_id.to_string();
-            let mailbox = bench.fake.mailbox();
-            let part = format!("/messages/{server}/move");
-            let unsent = self.moved.get(&server).is_some_and(|&since| {
-                !mailbox.writes[since..]
-                    .iter()
-                    .any(|one| one.contains(&part))
-            });
-            let been = mailbox.been.get(&server).filter(|_| unsent);
             confirmed.push(Confirmed {
-                or_in: been.cloned().unwrap_or_default(),
-                what: Ok(server),
+                or_in: self.asked_about.get(&id).cloned().unwrap_or_default(),
+                what: Ok(message.server_id.to_string()),
                 seen_in,
                 bin: name(bin),
             });
@@ -441,7 +455,7 @@ impl User {
         }
         self.confirmed.extend(confirmed);
         let acted = bench.store.delete_forever(question).await;
-        self.heard(bench, acted);
+        self.heard(bench, acted).await;
     }
 
     async fn try_again(&mut self, bench: &Bench) {
@@ -451,7 +465,7 @@ impl User {
         for failure in std::mem::take(&mut self.failures) {
             if can_try_again(failure.reason) {
                 let acted = bench.store.try_again(failure.step).await;
-                self.heard(bench, acted);
+                self.heard(bench, acted).await;
             }
         }
         self.note_moves(bench, &before).await;
@@ -1066,6 +1080,60 @@ fn a_flag_from_the_phone_outlives_our_move() {
         addresses: Addresses::ByPlace,
     };
     run(server, MOVED_BEFORE.into(), MOVED_AFTER.into());
+}
+
+/// What happened when an old answer destroyed a draft.
+const RESCUED_AFTER: [Event; 35] = [
+    Event::Act(7, 0, 0),
+    Event::Settle,
+    Event::Empty(0),
+    Event::Refuse(2),
+    Event::Confirm,
+    Event::Settle,
+    Event::Rescue(0, 0),
+    Event::RescueFolder(0),
+    Event::Refresh,
+    Event::TimePasses,
+    Event::Settle,
+    Event::TryAgain,
+    Event::Settle,
+    Event::Pair,
+    Event::Refresh,
+    Event::Arrived,
+    Event::Empty(0),
+    Event::Confirm,
+    Event::Settle,
+    Event::Move(28, 8),
+    Event::Pair,
+    Event::Refresh,
+    Event::Arrived,
+    Event::Empty(0),
+    Event::Slow(true),
+    Event::Confirm,
+    Event::Settle,
+    Event::Act(7, 0, 103),
+    Event::TryAgain,
+    Event::Nest,
+    Event::Refresh,
+    Event::Arrived,
+    Event::DeleteInner,
+    Event::Confirm,
+    Event::Settle,
+];
+
+/// Found on 2026-12-24: the server refused to delete a message for good, another device moved it from Deleted Items to
+/// Drafts, and it was deleted here again. "Try again" then destroyed it in Drafts, before that move was sent: the user had
+/// said yes to it in Deleted Items, and could have undone the second deletion. The slow look keeps the move waiting.
+#[test]
+fn a_draft_rescued_elsewhere_outlives_the_old_yes() {
+    let server = Server {
+        page: 3,
+        partial: true,
+        bare_arrivals: true,
+        mentions: Mentions::Once,
+        addresses: Addresses::ById,
+    };
+    run(server, vec![Event::Arrive(166)], RESCUED_AFTER.into());
 }
 
 proptest! {
