@@ -57,7 +57,7 @@ install -m644 /build/openssl/built/LICENSE.txt "$licences/OpenSSL.txt"
 for list in "$QT"/sbom/*.spdx; do
   [[ $list == *.source.spdx ]] || install -m644 "$list" "$licences/qt/"
 done
-python3 /packaging/bundle/licences.py "$licences/qt" /packaging/bundle/licences/spdx "$licences/qt/texts"
+python3 /packaging/bundle/licences.py linux "$licences/qt" "$licences/qt/texts"
 install -m644 /packaging/bundle/SOURCES.txt "$licences/SOURCES.txt"
 
 # What only the AppImage carries.

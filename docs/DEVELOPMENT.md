@@ -582,7 +582,9 @@ itself asks nobody whether there is a new one; the AppImage's update address is 
 **Licences and source.** The licence texts of everything in the `.deb` and the AppImage are in `/opt/my-mail/licences`
 (`usr/licences` in the AppImage), except those of the Rust libraries, which the program shows itself (Settings, About). Qt's
 are its own lists of its parts and their authors (SPDX), Chromium's included, and in `qt/texts` the texts those lists only
-name; the build stops when one is missing (`bundle/licences.py`). `runtime` has those of the program at the start of the
+name. Which texts each system needs is noted in `bundle/licences/needed.txt`; CI checks at every push that they are all
+there and that the note was made with the Qt in use (`packaging/tests/licences.sh`), and the build stops when Qt's lists say
+otherwise. After a new Qt: `bundle/licences.py --note <system> <folder sbom>`, for all three. `runtime` has those of the program at the start of the
 AppImage and of the libraries linked into it, libfuse (LGPL) among them; when its version changes in
 `Containerfile.wrap`, they and `sources.txt` are to be looked at again by hand.
 

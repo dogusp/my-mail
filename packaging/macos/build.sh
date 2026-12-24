@@ -57,6 +57,20 @@ join() {
   lipo -create "$1/aarch64-apple-darwin/release/$2" "$1/x86_64-apple-darwin/release/$2" -output "$3"
 }
 
+echo "== licences"
+# First, as it takes a second and the rest half an hour.
+licences=$app/Contents/Resources/licences
+mkdir -p "$licences/qt"
+cp LICENSE "$licences/my-mail.txt"
+cp app/resources/fonts/LICENCE.txt "$licences/Ubuntu-Sans.txt"
+cp packaging/bundle/licences/ICU.txt "$licences/ICU.txt"
+cp "$OPENSSL/arm64/LICENSE.txt" "$licences/OpenSSL.txt"
+cp "$here/SOURCES.txt" "$licences/SOURCES.txt"
+for list in "$QT"/sbom/*.spdx; do
+  [[ $list == *.source.spdx ]] || cp "$list" "$licences/qt/"
+done
+"$python" packaging/bundle/licences.py macos "$licences/qt" "$licences/qt/texts"
+
 echo "== the programs"
 export CARGO_TARGET_DIR=$root/target
 for processor in arm64 x86_64; do
@@ -74,17 +88,6 @@ echo "== the bundle"
 sed "s/@VERSION@/$VERSION/" "$here/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 cp "$here/my-mail.icns" "$app/Contents/Resources/"
-licences=$app/Contents/Resources/licences
-mkdir -p "$licences/qt"
-cp LICENSE "$licences/my-mail.txt"
-cp app/resources/fonts/LICENCE.txt "$licences/Ubuntu-Sans.txt"
-cp packaging/bundle/licences/ICU.txt "$licences/ICU.txt"
-cp "$OPENSSL/arm64/LICENSE.txt" "$licences/OpenSSL.txt"
-cp "$here/SOURCES.txt" "$licences/SOURCES.txt"
-for list in "$QT"/sbom/*.spdx; do
-  [[ $list == *.source.spdx ]] || cp "$list" "$licences/qt/"
-done
-"$python" packaging/bundle/licences.py --some "$licences/qt" packaging/bundle/licences/spdx "$licences/qt/texts"
 
 echo "== Qt"
 # It copies, corrects the places the libraries look for each other, and strips.

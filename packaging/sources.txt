@@ -2,6 +2,9 @@
 # (packaging/collect-sources.sh). Kept in step with bundle/qt.txt, Containerfile.wrap and
 # openssl/source.txt.
 #
+# The texts in bundle/licences/spdx are from the folder LICENSES of Qt's, those of the FreeType and zlib that Qt brings
+# on Windows and macOS (MIT-open-group, Zlib) from qtbase's.
+#
 # <SHA-256> <address> [<name of the file, where the address has none that says what it is>]
 cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53 https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz
 91853e52d7ba958bfd85ea46b5efcf4a3b28b02e7bcd0e7c97a7b797ed6d1ecc https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtdeclarative-everywhere-src-6.12.1.tar.xz

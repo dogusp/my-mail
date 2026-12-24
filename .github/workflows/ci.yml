@@ -71,6 +71,10 @@ jobs:
       - name: Flatpak cargo sources match Cargo.lock
         run: packaging/flatpak/update-cargo-sources.sh --check
 
+      # A text that is missing would otherwise show only when a package is built, on three systems.
+      - name: The packages have the licence texts Qt's lists name
+        run: packaging/tests/licences.sh
+
       - name: The check for OpenSSL's repairs works
         run: packaging/openssl/test-check.sh
 

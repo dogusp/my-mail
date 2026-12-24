@@ -26,9 +26,15 @@ fn went<T>(attempt: io::Result<T>) -> Say {
     }
 }
 
-/// Takes memory and writes into all of it.
+/// Far more than a test allows. Where a limit doesn't hold, the test says so, and the machine isn't used up.
+const TOO_MUCH: u64 = 4 << 30;
+
+/// Takes memory and writes into all of it, unless it is [`TOO_MUCH`].
 fn take(bytes: u64) -> Vec<u8> {
     let mut memory = vec![0_u8; usize::try_from(bytes).unwrap()];
+    if bytes >= TOO_MUCH {
+        return std::hint::black_box(memory);
+    }
     for page in memory.chunks_mut(4096) {
         page[0] = 1;
     }
@@ -131,10 +137,10 @@ impl Serve for Prisoner {
                 Say::Allowed
             }
             Do::TakeForever => {
-                let mut all = Vec::new();
-                loop {
-                    all.push(take(16 * 1024 * 1024));
-                }
+                const PIECE: u64 = 16 << 20;
+                let all: Vec<_> = (0..TOO_MUCH / PIECE).map(|_| take(PIECE)).collect();
+                std::hint::black_box(all);
+                Say::Allowed
             }
             Do::Spin => loop {
                 std::hint::spin_loop();

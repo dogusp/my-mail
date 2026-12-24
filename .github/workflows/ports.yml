@@ -265,13 +265,6 @@ jobs:
       - *checkout
       - *prepare
 
-      # Where a system's lock is not written yet, the right answer is that no helper starts: the test
-      # `nothing_runs_without_a_lock` says so.
-      - name: Lock a helper in
-        timeout-minutes: 40
-        run: |
-          "$PYTHON" .github/ports/ports.py crates confine my-mail-confine
-
       - name: Build our own OpenSSL
         id: openssl
         if: ${{ !cancelled() }}
@@ -324,6 +317,56 @@ jobs:
           echo "OpenSSL: ${OPENSSL_DIR:-$OPENSSL_LIB_DIR}"
           "$PYTHON" .github/ports/ports.py crates encryption --features my-mail-seal-helper/program \
             my-mail-openssl-cms my-mail-seal-helper
+
+      # The tests of the lock, crates/confine. Twice the Intel Mac was gone in the middle of them, and all its logs with it: a
+      # step for each kind still tells by its name how far it came, and what can use up a machine comes last.
+      - name: "Lock: build its tests"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          "$PYTHON" .github/ports/ports.py crates lock-build --no-run my-mail-confine
+      - name: "Lock: the channel, one job after another"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-jobs --
+          cargo test --locked --no-fail-fast -p my-mail-confine --lib --test channel --test jobs --test silence
+      - name: "Lock: how helpers end"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-ends --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- --skip processor_time
+      - name: "Lock: breaking out"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-breakout --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test 'breakout*' -- --skip more_time --skip more_memory --skip no_report
+      - name: "Lock: reports of crashes"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-reports --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test 'breakout*' -- no_report
+      - name: "Lock: processor time"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-processor-time --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test ends -- processor_time
+      - name: "Lock: time"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-time --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test 'breakout*' -- more_time
+      - name: "Lock: memory"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: >-
+          "$PYTHON" .github/ports/ports.py run lock-memory --
+          cargo test --locked --no-fail-fast -p my-mail-confine --test 'breakout*' -- more_memory
 
       - *summary
       - *logs

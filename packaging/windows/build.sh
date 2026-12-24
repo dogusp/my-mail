@@ -38,6 +38,20 @@ work=$out/work
 bundle=$work/bundle
 mkdir -p "$bundle"
 
+echo "== licences"
+# First, as it takes a second and the rest half an hour.
+licences=$bundle/licences
+mkdir -p "$licences/qt"
+cp LICENSE "$licences/my-mail.txt"
+cp app/resources/fonts/LICENCE.txt "$licences/Ubuntu-Sans.txt"
+cp packaging/bundle/licences/ICU.txt "$licences/ICU.txt"
+cp "$openssl/LICENSE.txt" "$licences/OpenSSL.txt"
+cp "$here/SOURCES.txt" "$licences/SOURCES.txt"
+for list in "$qt"/sbom/*.spdx; do
+  [[ $list == *.source.spdx ]] || cp "$list" "$licences/qt/"
+done
+"$python" packaging/bundle/licences.py windows "$(windows "$licences/qt")" "$(windows "$licences/qt/texts")"
+
 echo "== my-mail.exe's icon and version"
 "$python" packaging/icons.py --check
 kits=("$programs/Windows Kits/10/bin/"10.*/x64/rc.exe)
@@ -76,19 +90,6 @@ studio=$("$programs/Microsoft Visual Studio/Installer/vswhere.exe" -latest -prod
 runtimes=("$(cygpath -u "$studio")"/VC/Redist/MSVC/14.*/x64/Microsoft.VC*.CRT)
 cp "${runtimes[${#runtimes[@]} - 1]}"/*.dll "$bundle/"
 
-echo "== licences"
-licences=$bundle/licences
-mkdir -p "$licences/qt"
-cp LICENSE "$licences/my-mail.txt"
-cp app/resources/fonts/LICENCE.txt "$licences/Ubuntu-Sans.txt"
-cp packaging/bundle/licences/ICU.txt "$licences/ICU.txt"
-cp "$openssl/LICENSE.txt" "$licences/OpenSSL.txt"
-cp "$here/SOURCES.txt" "$licences/SOURCES.txt"
-for list in "$qt"/sbom/*.spdx; do
-  [[ $list == *.source.spdx ]] || cp "$list" "$licences/qt/"
-done
-"$python" packaging/bundle/licences.py --some "$(windows "$licences/qt")" \
-  "$(windows "$root/packaging/bundle/licences/spdx")" "$(windows "$licences/qt/texts")"
 cp "$here/my-mail.png" "$bundle/"
 
 # A part that is missing gives no error before it is needed.
