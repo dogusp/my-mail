@@ -430,6 +430,10 @@ impl Thread {
     }
 }
 
+fn minimal_query(url: &mut url::Url) {
+    url.query_pairs_mut().append_pair("format", "minimal");
+}
+
 /// `format=metadata` with the headers of a list.
 fn metadata_query(url: &mut url::Url) {
     let mut query = url.query_pairs_mut();
@@ -464,10 +468,31 @@ impl<T: AccessTokens> GmailClient<T> {
         &self,
         ids: &[MessageId],
     ) -> Result<Vec<Option<Message>>, GmailError> {
-        self.many(ids, |url| {
-            url.query_pairs_mut().append_pair("format", "minimal");
-        })
-        .await
+        self.many(ids, minimal_query).await
+    }
+
+    /// As [`GmailClient::message_summaries`], but Gmail's failure at one message is that one's answer, and hides no other.
+    ///
+    /// # Errors
+    ///
+    /// A failure of a request as a whole.
+    pub async fn message_summaries_each(
+        &self,
+        ids: &[MessageId],
+    ) -> Result<Vec<Result<Option<Message>, GmailError>>, GmailError> {
+        self.many_each(ids, metadata_query).await
+    }
+
+    /// As [`GmailClient::message_labels`], but Gmail's failure at one message is that one's answer, and hides no other.
+    ///
+    /// # Errors
+    ///
+    /// A failure of a request as a whole.
+    pub async fn message_labels_each(
+        &self,
+        ids: &[MessageId],
+    ) -> Result<Vec<Result<Option<Message>, GmailError>>, GmailError> {
+        self.many_each(ids, minimal_query).await
     }
 
     async fn many(
@@ -475,6 +500,14 @@ impl<T: AccessTokens> GmailClient<T> {
         ids: &[MessageId],
         query: impl Fn(&mut url::Url),
     ) -> Result<Vec<Option<Message>>, GmailError> {
+        self.many_each(ids, query).await?.into_iter().collect()
+    }
+
+    async fn many_each(
+        &self,
+        ids: &[MessageId],
+        query: impl Fn(&mut url::Url),
+    ) -> Result<Vec<Result<Option<Message>, GmailError>>, GmailError> {
         let requests: Vec<BatchRequest> = ids
             .iter()
             .map(|id| {
@@ -487,8 +520,8 @@ impl<T: AccessTokens> GmailClient<T> {
                 }
             })
             .collect();
-        self.batch(&requests, UNITS_SMALL)
-            .await?
+        let answers = self.batch(&requests, UNITS_SMALL).await?;
+        Ok(answers
             .into_iter()
             .zip(ids)
             .map(|(answer, id)| match answer {
@@ -498,7 +531,7 @@ impl<T: AccessTokens> GmailClient<T> {
                 Err(error) if error.is_not_found() => Ok(None),
                 Err(error) => Err(error),
             })
-            .collect()
+            .collect())
     }
 
     /// One message with its content, files apart; `None` when it is gone. Sixty quota units.

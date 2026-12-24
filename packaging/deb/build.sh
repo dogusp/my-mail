@@ -42,7 +42,7 @@ CHANGES
 
 desktop-file-validate "$root/usr/share/applications/$APP_ID.desktop"
 appstreamcli validate --no-net "$root/usr/share/metainfo/$APP_ID.metainfo.xml"
-/packaging/check-release-binary.sh "$root/opt/my-mail/bin/my-mail"
+/packaging/check-release-binary.sh "$root"/opt/my-mail/bin/*
 
 find "$root/usr" "$root/opt" -type d -exec chmod 755 {} +
 size=$(du --apparent-size -sk "$root/usr" "$root/opt" | awk '{ sum += $1 } END { print sum }')
@@ -80,7 +80,7 @@ dpkg-deb --root-owner-group -Zxz --build "$root" "$package"
 # What is inside is what was checked.
 unpacked=$(mktemp -d)
 dpkg-deb --extract "$package" "$unpacked"
-/packaging/check-release-binary.sh "$unpacked/opt/my-mail/bin/my-mail"
+/packaging/check-release-binary.sh "$unpacked"/opt/my-mail/bin/*
 rm -rf "$unpacked"
 
 # Not ours to change: what lintian says of a package that keeps its libraries in /opt.

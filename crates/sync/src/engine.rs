@@ -542,7 +542,8 @@ impl<T: AccessTokens> Worker<T> {
     /// from the start: what the user did to them, and what they wait for, stays with them. Does one part; `false` when there is
     /// nothing (more) to look for.
     ///
-    /// An earlier run may have been stopped before it was through, so a folder that has messages and no cursor is looked at too.
+    /// An earlier run may have been stopped before it was through, so a folder that has no cursor is looked at too, when messages of it are here or wait to be
+    /// deleted for good.
     async fn match_renumbered(
         &mut self,
         folder: FolderId,
@@ -558,7 +559,7 @@ impl<T: AccessTokens> Worker<T> {
                 .await?
                 .cursor
                 .is_none();
-            if is_new && folders::held(&self.store, folder).await? > 0 {
+            if is_new && self.store.has_ids_of(folder).await? {
                 self.matching.entry(folder).or_insert(None);
             }
             self.begun.insert(folder);
@@ -571,7 +572,7 @@ impl<T: AccessTokens> Worker<T> {
         if !part.found.is_empty() {
             let touched = self
                 .store
-                .match_renumbered(folder, part.numbering, part.found)
+                .match_renumbered(folder, part.numbering.clone(), part.found)
                 .await?;
             if !touched.is_empty() {
                 self.tell(Notice::Sent(touched));
@@ -584,6 +585,16 @@ impl<T: AccessTokens> Worker<T> {
         if next.is_some() {
             self.matching.insert(folder, next);
         } else {
+            // A folder that holds no messages has no numbers.
+            if !part.numbering.is_empty() {
+                let touched = self
+                    .store
+                    .numbered_anew(folder, part.every, part.numbering)
+                    .await?;
+                if !touched.is_empty() {
+                    self.tell(Notice::Sent(touched));
+                }
+            }
             self.matching.remove(&folder);
         }
         Ok(true)
@@ -713,8 +724,9 @@ impl<T: AccessTokens> Worker<T> {
     /// network changed, my-mail stopped) the store asks before it sends that again.
     async fn changes(&mut self) -> Result<Outcome, StepError> {
         let account = self.account;
-        let Some(work) = self.store.next_work(account, Timestamp::now()).await? else {
-            let next = self.store.next_retry(account).await?;
+        let now = Timestamp::now();
+        let Some(work) = self.store.next_work(account, now).await? else {
+            let next = self.store.next_retry(account, now).await?;
             return Ok(Outcome::NothingToSend(next));
         };
         let mut folders = false;

@@ -33,7 +33,7 @@ use tracing::debug;
 
 use crate::StoreError;
 use crate::actions::value::{Flag, State, Value};
-use crate::actions::{self, overlay};
+use crate::actions::{self, overlay, pace};
 use crate::actions::{deletions, snooze};
 use crate::db::Db;
 use crate::folders;
@@ -647,6 +647,7 @@ pub(crate) fn apply(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite)?;
     let folder = folders::require(&transaction, path, folder_id)?;
+    pace::heard(Db::new(&transaction, path), &folder.account.to_string())?;
     let state = sync::begin_page(&transaction, path, Scope::Messages, &folder_id.raw())?;
     let pass = state.pass;
     let mut applied = MessagesApplied {

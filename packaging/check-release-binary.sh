@@ -1,6 +1,7 @@
 #!/bin/sh
-# Refuses a my-mail binary that carries a test-only hook (docs/DEVELOPMENT.md, "The release
-# binary has no test hooks").
+# Refuses a program of a package that carries a test-only hook (docs/DEVELOPMENT.md, "The release
+# binary has no test hooks"), and one with the wrong OpenSSL: my-mail-seal has our own (packaging/openssl),
+# and no other program has any.
 #
 # Test builds of the app (anything built with the `test-endpoints` feature, which the app's
 # dev-dependencies turn on: `cargo test`, `cargo build --all-targets`) read test-only settings from
@@ -8,11 +9,11 @@
 # Flatpak manifest runs this on the binary it is about to install, and CI runs it again on the
 # binary inside the bundle that a release ships.
 #
-#   packaging/check-release-binary.sh <path to my-mail>
+#   packaging/check-release-binary.sh <path to my-mail, my-mail-seal or my-mail-pst>...
 #   packaging/check-release-binary.sh --test-build <path to my-mail>
 #
-# The first form is for what ships. Exit status: 0 the binary is clean; 1 it contains a test hook;
-# 2 the binary is missing, empty or not an ELF file, or it could not be read (so a wrong path never
+# The first form is for what ships, and goes by the name of the file. Exit status: 0 every one is clean; 1 one
+# contains a test hook or the wrong OpenSSL; 2 one is missing, empty or not an ELF file, or it could not be read (so a wrong path never
 # passes).
 #
 # The second form is for a test build, and proves that the list below is right: 0 every hook of the
@@ -34,20 +35,28 @@ if [ "${1-}" = --test-build ]; then
     test_build=1
     shift
 fi
-if [ "$#" -ne 1 ]; then
-    echo "usage: $0 [--test-build] <path to the my-mail binary>" >&2
+if [ "$#" -eq 0 ] || { [ "$test_build" -eq 1 ] && [ "$#" -ne 1 ]; }; then
+    echo "usage: $0 <path to a program of the package>...
+       $0 --test-build <path to the my-mail binary>" >&2
     exit 2
 fi
-binary=$1
+source=$(dirname "$0")/openssl/source.txt
+openssl=$(sed -n 's|^[^#].*/openssl-\([0-9.]*\)\.tar\.gz$|\1|p' "$source")
+if [ -z "$openssl" ]; then
+    echo "error: $source names no OpenSSL" >&2
+    exit 2
+fi
 
-if [ ! -f "$binary" ] || [ ! -s "$binary" ]; then
-    echo "error: $binary is missing or empty" >&2
-    exit 2
-fi
-if [ "$(head -c 4 "$binary" | od -An -c | tr -d ' ')" != '177ELF' ]; then
-    echo "error: $binary is not an ELF binary" >&2
-    exit 2
-fi
+for binary; do
+    if [ ! -f "$binary" ] || [ ! -s "$binary" ]; then
+        echo "error: $binary is missing or empty" >&2
+        exit 2
+    fi
+    if [ "$(head -c 4 "$binary" | od -An -c | tr -d ' ')" != '177ELF' ]; then
+        echo "error: $binary is not an ELF binary" >&2
+        exit 2
+    fi
+done
 
 # Whether the binary contains the text: 0 yes, 1 no. Anything else ends the script.
 contains() {
@@ -62,6 +71,7 @@ contains() {
 
 status=0
 if [ "$test_build" -eq 1 ]; then
+    binary=$1
     for hook in $FORBIDDEN; do
         if ! contains "$hook"; then
             echo "error: the test build $binary has no $hook: was it renamed? Correct the list in $0" >&2
@@ -74,13 +84,36 @@ if [ "$test_build" -eq 1 ]; then
     exit "$status"
 fi
 
-for hook in $FORBIDDEN MY_MAIL_TEST_; do
-    if contains "$hook"; then
-        echo "error: $binary contains the test hook $hook: it was built with test-endpoints" >&2
+for binary; do
+    clean=1
+    for hook in $FORBIDDEN MY_MAIL_TEST_; do
+        if contains "$hook"; then
+            echo "error: $binary contains the test hook $hook: it was built with test-endpoints" >&2
+            clean=0
+        fi
+    done
+    # OpenSSL has providers since version 3, which name themselves; aws-lc, in my-mail, has none. Its whole name with the
+    # version and the date is not linked in when nothing asks for it, but the providers have the version by itself.
+    has=0
+    ! contains "OpenSSL Base Provider" || has=1
+    case ${binary##*/} in
+        my-mail-seal)
+            if [ "$has" -eq 0 ] || ! contains "$openssl"; then
+                echo "error: $binary does not contain OpenSSL $openssl (packaging/openssl/README.md)" >&2
+                clean=0
+            fi
+            ;;
+        *)
+            if [ "$has" -eq 1 ]; then
+                echo "error: $binary contains OpenSSL, which belongs into my-mail-seal alone (packaging/openssl/README.md)" >&2
+                clean=0
+            fi
+            ;;
+    esac
+    if [ "$clean" -eq 1 ]; then
+        echo "$binary has no test hooks"
+    else
         status=1
     fi
 done
-if [ "$status" -eq 0 ]; then
-    echo "$binary has no test hooks"
-fi
 exit "$status"

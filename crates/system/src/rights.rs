@@ -6,11 +6,12 @@ use std::io;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    DACL_SECURITY_INFORMATION, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PWSTR};
@@ -66,6 +67,28 @@ pub(crate) unsafe fn text_of(sid: PSID) -> io::Result<String> {
     let mut text = PWSTR::null();
     // SAFETY: the caller's word for `sid`; the pointer outlives the call.
     unsafe { ConvertSidToStringSidW(sid, &raw mut text) }?;
+    let _freed = Freed(text.0.cast());
+    // SAFETY: Windows gave a text that ends with a zero, freed only after this.
+    unsafe { text.to_string() }.map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// Who may do what by `descriptor`, in the short form.
+///
+/// # Safety
+///
+/// `descriptor` must be whole.
+pub(crate) unsafe fn told(descriptor: PSECURITY_DESCRIPTOR) -> io::Result<String> {
+    let mut text = PWSTR::null();
+    // SAFETY: the caller's word for the descriptor; the place outlives the call.
+    unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &raw mut text,
+            None,
+        )
+    }?;
     let _freed = Freed(text.0.cast());
     // SAFETY: Windows gave a text that ends with a zero, freed only after this.
     unsafe { text.to_string() }.map_err(|_| io::ErrorKind::InvalidData.into())

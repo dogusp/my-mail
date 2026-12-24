@@ -14,6 +14,8 @@ mod decorations;
 mod dispatch;
 mod raise;
 mod system_facts;
+#[cfg(test)]
+mod test_names;
 mod web_engine;
 
 use std::ffi::OsString;
@@ -228,7 +230,11 @@ fn print(text: &str) -> ExitCode {
 }
 
 fn run_app(options: &Options) -> Result<(), RunError> {
-    let application = AppConfig::system().started_with(options.link.clone(), activation());
+    let mut application = AppConfig::system().started_with(options.link.clone(), activation());
+    if application.awaits_link() {
+        application.link = bridge::links::link_of_this_start(|| {});
+    }
+    let by_link = application.link.is_some();
     let crash_file = application
         .state_directory
         .as_deref()
@@ -261,7 +267,7 @@ fn run_app(options: &Options) -> Result<(), RunError> {
         dispatcher,
         appearance: core.appearance(),
         settings: core.settings(),
-        by_link: options.link.is_some(),
+        by_link,
     })
     .map_err(|_| RunError::ContextInstalled)?;
 
@@ -550,6 +556,16 @@ pub mod test_support {
         pub to: Vec<String>,
     }
 
+    /// What a start that is about to hand over learns of its link when the system tells `link`, or nothing.
+    #[must_use]
+    pub fn link_of_this_start(link: Option<&str>) -> Option<String> {
+        crate::bridge::links::link_of_this_start(|| {
+            if let Some(link) = link {
+                links::post_link(&QString::from(link));
+            }
+        })
+    }
+
     /// Runs a core that learns from Qt what other systems say over D-Bus: how the system looks, before and after its
     /// accent colour became `accent` (`0xAARRGGBB`), and that `link` was opened.
     #[must_use]
@@ -767,7 +783,7 @@ mod tests {
         // Not UTF-8.
         let config = super::test_platform(
             my_mail_core::AccountsConfig::system(),
-            Some(std::os::unix::ffi::OsStringExt::from_vec(vec![0xff, 0xfe])),
+            Some(crate::test_names::not_text_from(vec![0xff, 0xfe])),
         );
         assert!(matches!(config, Err(super::RunError::TestPlatform)));
     }

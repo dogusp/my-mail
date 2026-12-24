@@ -242,6 +242,28 @@ impl ProviderError {
         }
     }
 
+    /// Whether the server may have done what ended with this error: it was reached, and no answer says that it turned the
+    /// request away. For changes that do no harm when they are repeated, and that are looked at before the user is told.
+    #[must_use]
+    pub fn may_have_arrived(&self) -> bool {
+        let Self::Graph(error) = self else {
+            return self.kind() == ErrorKind::OutcomeUnknown;
+        };
+        if let Some(answer) = error.service_error() {
+            // 509 is throttling.
+            return matches!(answer.status(), 408 | 500..=508 | 510..=599);
+        }
+        matches!(
+            error,
+            GraphError::Network(_)
+                | GraphError::Timeout(_)
+                | GraphError::Stalled
+                | GraphError::Decode(_)
+                | GraphError::UnexpectedResponse { .. }
+                | GraphError::OutcomeUnknown(_)
+        )
+    }
+
     /// Whether the server's list of what is new goes on for ever.
     #[must_use]
     pub fn is_endless(&self) -> bool {

@@ -28,47 +28,18 @@ libclang (`clang-libs` on Fedora and Rocky Linux; the Flatpak's SDK has it), whi
 
 ## In the packages
 
-Tried on 2026-12-23, x86-64, building without network and running the tests of `crates/openssl-cms`: Rocky Linux 9 (`.deb`,
-AppImage) and Fedora 45 (`.rpm`). In the Flatpak's SDK the library was built, and in its runtime the tests were run. The lines below are **not in the packages yet**: no program that ships
-links OpenSSL before `my-mail-seal` is there. They go in with it, and with
-`helper.sh`; the program belongs into the same folder as `my-mail`.
+`my-mail-seal` is in every package, in the same folder as `my-mail`, which looks for it there. The archive is fetched beforehand and the
+builds have no network.
 
-**`.deb` and AppImage**, `bundle/Containerfile`: `perl-interpreter perl-lib perl-FindBin perl-IPC-Cmd perl-Time-Piece
-perl-File-Compare perl-File-Copy`. `bundle/build.sh`, before `cargo build`:
+| Package | Where it is built | Its licence |
+| --- | --- | --- |
+| `.deb`, AppImage | `bundle/build.sh` | `licences/OpenSSL.txt` |
+| `.rpm` | `rpm/build.sh`, before `rpmbuild`; the package says `bundled(openssl)` | `OPENSSL-LICENCE.txt`, with the others |
+| Flatpak | the module `openssl` of the manifest, of which nothing is left in the package | `OPENSSL-LICENCE.txt`, with the others |
 
-```bash
-archive=$(/packaging/openssl/fetch.sh /build/openssl)
-rm -rf /build/openssl/built
-/packaging/openssl/build.sh "$archive" /build/openssl/built
-export OPENSSL_DIR=/build/openssl/built OPENSSL_STATIC=1 OPENSSL_NO_VENDOR=1
-install -Dm644 /build/openssl/built/LICENSE.txt "$licences/OpenSSL.txt"   # where the other licences are laid out
-```
-
-**`.rpm`**: the same Perl packages in `rpm/Containerfile`; the same lines in `rpm/build.sh` before `rpmbuild`, as `%build`
-has no network. The licence goes into `%files` with `%license`.
-
-**Flatpak**, before the module `my-mail`; the SDK has all of the Perl:
-
-```yaml
-  - name: openssl
-    buildsystem: simple
-    build-commands:
-      - bash openssl/build.sh openssl-3.5.10.tar.gz ${FLATPAK_DEST}/openssl
-    # Linked into the helper: nothing of it is needed at run time.
-    cleanup: ['*']
-    sources:
-      - type: file
-        url: https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
-        sha256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
-      - {type: file, path: ../openssl/build.sh, dest: openssl}
-      - {type: file, path: ../openssl/source.txt, dest: openssl}
-```
-
-and in the module `my-mail`, `env`: `OPENSSL_DIR: /app/openssl`, `OPENSSL_STATIC: '1'`, `OPENSSL_NO_VENDOR: '1'`, with a command
-that installs `/app/openssl/LICENSE.txt` beside the other licences. The module itself was not run by `flatpak-builder` yet.
-
-**Everywhere**: the line of `source.txt` also goes into `packaging/sources.txt` (what is linked in is part of the program's source,
-GPL-3.0 section 6), and `check-release-binary.sh` should ask that the helper contains `OpenSSL 3.5.10` and my-mail does not.
+A new version is changed in three places: `source.txt`, `packaging/sources.txt` (what is linked in is part of the program's source,
+GPL-3.0 section 6) and the Flatpak's manifest. `packaging/tests/openssl.sh` says when they differ. `check-release-binary.sh`
+refuses a `my-mail-seal` without this version and any other program with OpenSSL in it.
 
 **Windows and macOS** are not written: they need the same archive with their own compiler and have not been tried. On
 Windows the target has to be `VC-WIN64A-ONECORE`: it is `VC-WIN64A` without the window system, which a helper is not

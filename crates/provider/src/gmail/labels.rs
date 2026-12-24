@@ -20,7 +20,7 @@ use crate::error::ProviderError;
 use crate::sync::{FolderChanges, Roles};
 
 /// The id of All Mail, which has none at Gmail. No label has it: Gmail's own are in capitals, and the user's begin with `Label_`.
-const ALL_MAIL: &str = "all-mail";
+pub(super) const ALL_MAIL: &str = "all-mail";
 /// The folder list is read whole each time.
 const LIST: &str = "labels";
 
@@ -126,6 +126,11 @@ impl Labels {
     /// Whether the label is one of these, or one of those that every mailbox has.
     pub(super) fn knows(&self, label: &LabelId) -> bool {
         label.system().is_some() || self.own.contains_key(label) || self.others.contains(label)
+    }
+
+    /// Whether it is one of the user's own.
+    pub(super) fn has(&self, label: &LabelId) -> bool {
+        self.own.contains_key(label)
     }
 
     /// The list of categories.

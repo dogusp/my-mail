@@ -2,6 +2,8 @@
 //! Microsoft Graph and the keyboard only. What it is about: nothing that was written is lost, and
 //! nothing is sent twice, also when the sending is undone or my-mail quits meanwhile.
 
+// The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 #[path = "writing/aloud.rs"]

@@ -616,6 +616,7 @@ mod tests {
                 reply_to: Vec::new(),
                 bcc: Vec::new(),
                 web_link: None,
+                meeting: None,
                 is_whole,
             };
             to_show(answer, Vec::new()).content

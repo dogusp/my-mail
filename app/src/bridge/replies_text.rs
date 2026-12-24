@@ -222,7 +222,10 @@ mod tests {
         assert_eq!(state(RepliesOn::On { since }), "On since Monday 08:00");
         let (from, until) = (at(31), at(18 * 24 - 2));
         assert_eq!(
-            state(RepliesOn::Scheduled { from, until }),
+            state(RepliesOn::Scheduled {
+                from,
+                until: Some(until)
+            }),
             "They start tomorrow 17:00"
         );
         assert_eq!(

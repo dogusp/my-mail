@@ -11,8 +11,8 @@
 //! Nothing is called saved, on or off unless an answer or a reading proves it, against all that is open.
 
 use jiff::tz::TimeZone;
-use my_mail_graph::AutomaticRepliesChange;
 use my_mail_model::{AccountId, Timestamp};
+use my_mail_provider::AutomaticRepliesChange;
 use serde::{Deserialize, Serialize};
 
 use super::form::{self, Known, Outcome, Parts, Period, Refused};
@@ -172,7 +172,7 @@ enum Seen {
 /// The automatic replies of an account.
 #[derive(Clone)]
 pub(super) struct Course {
-    /// A personal account has one text for all.
+    /// A personal account has one text for all, and so has every one at Gmail.
     one_text: bool,
     // ----- What the server has -----
     /// What was proved last, and when.

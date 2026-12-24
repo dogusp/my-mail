@@ -10,7 +10,12 @@ namespace mymail {
 // application object exists and before the event loop runs, which brings the one my-mail was started for.
 void hearLinks();
 
-// The same event as the system's. For the tests.
+// Runs the event loop until a link arrives, for at most so many milliseconds, and gives the link, or nothing. For a start
+// that has no window and hands over to a running my-mail. Call it when the application object exists.
+QString waitForLink(int longest);
+
+// The same event as the system's, at once, or when the event loop runs. For the tests.
 void sendLink(const QString& link);
+void postLink(const QString& link);
 
 } // namespace mymail

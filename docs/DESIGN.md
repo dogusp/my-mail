@@ -1672,6 +1672,10 @@ The agenda is the calendar's fifth view since 2026-12-23 (§3.27): the view bar 
 done with an event is as in the quick look (§3.28). The agenda stands in the message list's place, the chosen event in the reading
 pane's. Every time and countdown is the core's; the interface has no clock of its own.
 
+**Eight days, moved by seven** (2026-12-24; not drawn, written by the same rules, waiting for approval). The agenda shows eight days from the chosen
+one, "Today" the present day and the next seven. Earlier and Later go by seven, so the last day of one page is the first of the next and nothing is
+skipped.
+
 **The list** (384, `pane`): today and the next 7 days. Its own title line is gone, the view bar says "Agenda" and "From Tuesday 15 December":
 - **A day** (12/500 `muted`): "Today", "Tomorrow", "Thursday". Days without anything are left out, but today
   is always there: "Nothing today" and when the next meeting is.
@@ -1716,6 +1720,26 @@ and the count, "Sort and view" (Newest first, Best match first, Show previews), 
 - at the end what was searched ("Searched the mail on this computer, back to 15 September.") and "Search on the server"
   (secondary, 32). What was found stays while it is searched ("Searching Microsoft…"); the rest comes under
   "On the server · 12". Offline there is no button, and the line says so.
+
+**Servers of several accounts** (2026-12-24; not drawn, written by the same rules, waiting for approval). The approved "Searching Microsoft…" stays
+the form: who is searched stands in it, never "the server".
+- **Who**: the accounts that are asked, not all there are. All of them at Microsoft, or all at Google: "Searching Microsoft…", "Searching Google…".
+  Otherwise by the accounts' names: "Searching Work…", "Searching Work and Personal…"; from three on "Searching 3 accounts…".
+- **Afterwards** the line has one sentence for each thing that is so, in this order, each with the names of its accounts; from three on "3 accounts":
+
+| When | The line |
+| --- | --- |
+| a server didn't answer | "Couldn't search the server of Personal."; several: "Couldn't search the servers of Work and Personal." (Try again) |
+| it needs a new sign-in | "Personal needs you to sign in again before its server is searched."; several: "Work and Personal need you to sign in again before their servers are searched." (Try again) |
+| a server can't look for what was asked | "The server of Work can't search for this. Only its mail on this computer was searched."; several: "The servers of Work and Personal can't search for this. Only their mail on this computer was searched." No button: asking again changes nothing |
+| a server has more and doesn't give it | "Work gave only a part of what it found. Another word or a filter narrows it down."; several: "Work and Personal gave only a part of what they found. Another word or a filter narrows it down." |
+| none of these | "Searched the mail on this computer and on the server."; several: "Searched the mail on this computer and on the servers." |
+
+- **Together**: "Couldn't search the server of Personal. Work gave only a part of what it found. Another word or a filter narrows it down." with "Try
+  again".
+- **More that can still be had** comes by itself while one scrolls, so "only a part" isn't said for it; while it is fetched the line is "Searching
+  Work…". Only when there is no row to scroll to is it said here too.
+- **Nothing found**: these sentences take the place of the advice, but the last one doesn't: then "Check the spelling…" stays.
 
 **Filters** (26 px pills like the list's chips, wrapping): From, Date and Folder open their choices, Unread, Flagged
 and Has files go on and off. One that is set shows its value ("From Nadia Torres") on `selection` with a ×; a click on it clears it.
@@ -1950,6 +1974,18 @@ date…" (`Ctrl+G`) · "Taller hours" (`Ctrl` `+`), "Lower hours" (`Ctrl` `-`) �
 - **A second time zone** is a second column of hours at the left of the first, `muted`, with the names of both places over them ("New York", "Berlin"
   11 `muted`). Not more than two.
 
+**When the clocks change** (2026-12-24; not drawn, written by the same rules, waiting for approval). Every day is drawn with 24 hours, so the hours of
+a week stay on one line. Only the day itself differs:
+- **The missing hour** (in Berlin 02:00 to 03:00 on Sunday 28 March 2027) is there, empty, on `window`, with "Clocks go forward" (12 `muted`, cut at
+  its end) in it. An event that goes on across it is drawn over it; its times are right, it only looks an hour longer. What is dropped or typed there
+  becomes an hour later, and the form says so before saving: "02:30 doesn't exist on this day, as the clocks go forward. It becomes 03:30."
+- **The double hour** (02:00 to 03:00 on Sunday 31 October 2027) is one row for both. "Clocks go back, this hour comes twice" (12 `muted`) stands in
+  it while it is free. Events of the first and the second hour stand side by side where they would overlap, and their times name the zone: "02:30
+  CEST", "02:30 CET". One that would end above its start is drawn as half an hour. The line of now goes through the row twice, with the zone beside
+  its time. A time typed there is the first of the two, and the form says it: "02:30 comes twice on this day. This is the first one, CEST."
+- *Heard as*: the day's heading ends with "Clocks go forward at 02:00" or "Clocks go back at 03:00"; an event in the double hour is read with its
+  zone.
+
 **Month.** Five or six weeks fill the height. Each day has its number (13/500; today `accent` and 600 with the 2 px line; "30 Nov", "1 Jan" where a
 month begins or ends), bars for all-day events, then a line of 20 for each event: shape, time 12 `muted`, title 12. What doesn't fit is "+3 more"
 (12/500 `accent`). Weekends and other months stand on `window`, the rest on `pane`. A click on the number opens the day, one on free room a new event.
@@ -2015,6 +2051,16 @@ change?" (after a drag "Move which ones to 11:00?"), then in rows of 44 **"Only 
 later ones" ("From 15 December on; the earlier ones stay") and "The whole series" ("Every second Tuesday since 6 October"); after a drag also "Leave
 it where it was" (`Esc`).
 
+**Series my-mail can't show in full** (2026-12-24; not drawn, written by the same rules, waiting for approval).
+- **Very many meetings** (more than 5,000 in the time that is kept here): my-mail shows them up to a day. In the quick look and in the event's window
+  under how it repeats, with the info sign: "This repeats very often. my-mail shows it only up to Tue 9 March." When days after that are on screen,
+  also a bar under the view bar, like the one for signing in: "“Backup check” isn't shown after Tue 9 March, because it repeats very often." with
+  "Show event"; several: "3 series aren't shown in full, because they repeat very often." with "Show which", a menu of their titles.
+- **Only the first day is known**: my-mail can't work out how it repeats. In place of how it repeats, with the `warning` sign: "This repeats in a way
+  my-mail can't work out. Only the first day is shown, and there are no reminders for the others." In the grid it has the sign for repeating. *Heard
+  as*: "Repeats, only the first day is known." In the form the row Repeat says "Stays as it is" (`muted`) and can't be changed; the question which
+  ones are meant offers only "The whole series".
+
 **Another time proposed** (over the event, in its window and in the mail; a card, padding 14 16): "Priya Raman proposes another time", "Wednesday 16
 December, 10:30–11:30", "instead of Today, 13:00–14:00", "You and 3 others are free then", "Moving it tells all 5 people.", **Move it** (primary),
 Keep the time.
@@ -2028,6 +2074,8 @@ Keep the time.
 - *After a start* there is one list (372, floating at the lower left, never several notifications): "3 reminders came while my-mail was closed"
   (16/600), a row for each with shape, title and time ("Now, until 10:15", "All day, until Friday"), Join where it is time, "Show the day" and **Got
   it**. What is over is left out.
+- **Hidden calendars** (2026-12-24; not drawn, written by the same rules, waiting for approval): one's own reminds also while it is hidden, as hiding
+  only clears the view. A colleague's calendar or one that is subscribed to never reminds, hidden or not.
 - At Microsoft snoozing and dismissing hold on every device; elsewhere on this computer.
 
 ### 3.29 Creating and changing events (drawn and approved on 2026-12-23, board Cal3Editing)
@@ -2156,6 +2204,22 @@ because they could be told twice.
 - **Keys**: `Tab` reaches the two buttons before the rows; no key of their own. *Heard as*: the toast politely, the notice when the window opens, and
   the event in the grid as "Not sure the others were told. Offsite. …", its state first.
 - **Below 740** the buttons stand under the words.
+
+**"The whole series" at Microsoft** (2026-12-24; not drawn, written by the same rules, waiting for approval). When the time of a series or how it
+repeats is changed, Microsoft puts back every meeting that differs from the others. So my-mail counts them and asks first, in the dialog of "This one
+and all later ones" below, also when that was chosen from the first meeting on, which changes the whole series. When none differs, or only the title,
+the place or the words are changed, nothing is asked. Google and CalDAV servers keep what differs, so they never ask.
+- **Words**: "Change the whole series?" (16/600) · "When the time of a series or how it repeats changes, Microsoft sets all its meetings back to the
+  same. This goes:" · the lines · **Change them**, **Go back**.
+- **The lines**, in the form of those below:
+
+| Icon | Title | Words |
+| --- | --- | --- |
+| pencil | "3 meetings lose what is different in them"; one: "1 meeting loses what is different in it" | a row for each day, as below; past days count too and stand last, `muted` |
+| `warning` | "2 called-off meetings may come back"; one: "1 called-off meeting may come back" | "Tue 12 January and Tue 26 January. The people in them could be invited again." Only until a live run shows what Microsoft does; if they never come back, the line goes |
+
+- *How many can't be found out* (offline, or Microsoft doesn't answer): nothing is changed, and the form stays open with "my-mail can't see yet which
+  meetings differ, so nothing was changed. Try again when you're online."
 
 **"This one and all later ones"** ends the series and starts another, at every provider. **Something can be lost by that**, and then a question comes
 first (drawn and approved on 2026-12-23, board Last1Questions, there for Google; the same dialog at every provider since the model was settled that
@@ -3210,6 +3274,90 @@ list is plain text; what isn't a loss stands at its end under "Not missing, only
   counted among those that are in. In the list, among what is missing and not under "Not missing, only noticed": "Inbox · 3 March 2014 · not certain
   whether it arrived".
 
+**The words for each loss** (2026-12-24; not drawn, written by the same rules, waiting for approval), in the result's list and in the saved one. A row
+is the folder, the date, the name and the sentence, as far as they are known: "Inbox · 3 March 2014 · text missing". No full stop; with nothing before
+it the sentence begins with a capital. No number in brackets: it stands in the sentence. In place of "Google" the provider's own name, "the server"
+where it has none. The left column has the names of the code. Without a name before it, "this file" and
+"this attached file" become "a file" and "an attached file".
+
+*What the file as a whole lost.* When nobody can say how many, the last column, with ", my-mail can't tell how many" behind it, except in the last
+four.
+
+| Loss | One | Several | Unknown how many |
+| --- | --- | --- | --- |
+| Calendar | "1 event wasn't brought in" | "12 events weren't brought in" | "events weren't brought in" |
+| Contacts | "1 contact wasn't brought in" | "12 contacts weren't brought in" | "contacts weren't brought in" |
+| Tasks | "1 task wasn't brought in" | "12 tasks weren't brought in" | "tasks weren't brought in" |
+| Notes | "1 note wasn't brought in" | "12 notes weren't brought in" | "notes weren't brought in" |
+| Journal | "1 journal entry wasn't brought in" | "12 journal entries weren't brought in" | "journal entries weren't brought in" |
+| OtherItems | "1 item that isn't mail wasn't brought in" | "12 items that aren't mail weren't brought in" | "items that aren't mail weren't brought in" |
+| Files | "this file isn't mail" | "12 files aren't mail" | "some files aren't mail" |
+| OutlookFiles | "bring in this Outlook file by itself" | "bring in these 12 Outlook files one by one" | "bring in the Outlook files one by one" |
+| Links | "1 link to another place wasn't followed" | "12 links to other places weren't followed" | "links to other places weren't followed" |
+| Unreadable | "this file couldn't be opened" | "12 files couldn't be opened" | "some files couldn't be opened" |
+| DeletedBefore | "1 message had been deleted before" | "12 messages had been deleted before" | "some messages had been deleted before" |
+| NotCounted | "my-mail can't say what became of 1 message" | "my-mail can't say what became of 12 messages" | – |
+| Fewer | "Google shows 1 message fewer than was sent" | "Google shows 9 messages fewer than were sent" | – |
+| MoreFolders | "1 folder too many: its messages are in the folder above it" | "12 folders too many: their messages are in the folder above them" | "too many folders: their messages are in the folder above them" |
+| DamagedPart | "damaged here, there may have been more messages" | "damaged in 3 places, there may have been more messages" | "damaged here, there may have been more messages" |
+| CutFolder | "breaks off here, there may have been more messages" | "breaks off in 3 places, there may have been more messages" | "breaks off here, there may have been more messages" |
+| Rest | "the rest couldn't be read" | "the rest couldn't be read" | "the rest couldn't be read" |
+| Something | "something is missing" | "12 things are missing" | "something is missing" |
+
+*A message that didn't come in, or perhaps didn't:*
+
+| Loss | Words |
+| --- | --- |
+| Damaged, Stopped | "couldn't be read, the file is damaged here" |
+| NotMail | "this isn't a message" |
+| TooLarge | "too large for this account" |
+| TooMuch | "left out, the file gives more than it can hold" |
+| TooSlow | "the connection was too slow for it" |
+| Refused | "Google didn't accept it" |
+| NoAnswer | "Google didn't answer, and it isn't there" |
+| Unsure | "not certain whether it arrived" |
+| Vanished | "Google accepted it but doesn't show it" |
+
+*A message that is in, but not whole or not the same:*
+
+| Loss | Words |
+| --- | --- |
+| Date | "date missing, it has the date of the file" |
+| End | "not certain where it begins or ends" |
+| Hole | "a part in the middle is missing" |
+| CutMessage | "the end is missing" |
+| Text | "text missing" |
+| Look | "only the plain text is left, without its look" |
+| Details | "sender, recipients, date or subject missing" |
+| People | "a recipient is missing" |
+| Address | "only the name is left, the address is missing" |
+| File | "this attached file is missing" |
+| FileEnd | "the end of this attached file is missing" |
+| LinkedFile | "this file was only linked, it never was in the message" |
+| AttachedMessage | "an attached message is missing" |
+| Meeting | "details of the meeting are missing" |
+| Doubtful | "may read a little differently than it did" |
+| OtherDate | "has another date at Google" |
+| NotRead | "shows as not read at Google" |
+| Flag | "came in without its flag" |
+| Labels | "came in without some of its labels" |
+| Twice | "is in twice" |
+
+*Under "Not missing, only noticed", with the number always:*
+
+| Loss | One | Several |
+| --- | --- | --- |
+| Index | "1 list a mail program makes for itself" | "3 lists a mail program makes for itself" |
+| ProgramSettings | "1 file with a mail program's settings" | "3 files with a mail program's settings" |
+| SearchCopy | "1 copy that Windows makes for its search" | "3 copies that Windows makes for its search" |
+| Hidden | "1 hidden file without mail in it" | "3 hidden files without mail in them" |
+| OpenHeader, OpenLine, OpenParts, Short, NoEmptyLine | "the last message of 1 file ends in an unusual way, and may still be complete" | "the last messages of 3 files end in an unusual way, and may still be complete" |
+| UnclearEnd | "1 line inside a message could be the start of another message" | "3 lines inside messages could be the start of other messages" |
+| NearlyBegins | "1 line looks a little like the start of a message" | "3 lines look a little like the start of a message" |
+
+*The saved list* begins "What is missing from old-mail.pst, brought in with my-mail". When there are more than it holds, it ends: "1 more is missing
+and isn't in this list", "1,204 more are missing and aren't in this list".
+
 **Removing it all again**: a finished or stopped import has "Details" in its row, which opens its result. For 30 days it says there "Until 23 January
 you can take out what came in." with "Remove them…". It asks, as nothing brings the messages back: "Remove what came in?" "48,210 messages from
 old-mail.mbox are deleted in Personal for good. Your file isn't changed." "What you moved to other folders stays." **Keep them** (primary, focused),
@@ -3815,6 +3963,7 @@ The agenda, search and notifications (D1, M6):
 | An event (§3.15) | "Mail everyone", "Open in Outlook on the web", "Today, 10:00–10:15 · in 12 min", "Online, Microsoft Teams", "Every weekday", "Copy the link", "Copied", "Mara Lindqvist invited 4 people", "You", "Organiser", "Accepted", "Maybe", "Declined", "No answer yet" |
 | The card (§3.15) | "Next · in 12 min", "Next · 11:30", "Now · ends in 9 min", "Supplier call overlaps", "All day · Release week 2.4", "Nothing else today", "Nothing today", "Tomorrow 09:30 · Online", "As of 08:30, you're offline" |
 | Search (§3.16) | "Recent searches", "Clear recent searches", "Clear the search", "Results for “budget”", "People", "Messages", "Mail from Mara", "From", "Date", "Folder", "Unread", "Flagged", "Has files", "From Nadia Torres", "Today", "Last 7 days", "Last 30 days", "This year", "Between two dates…", "Searched the mail on this computer, back to 15 September.", "Search on the server", "Searching Microsoft…", "On the server · 12", "You're offline, so only the mail on this computer was searched.", "No results for “bugdet”", "Check the spelling, try fewer words, or look further back.", "5 results for “budget”", "Esc goes back to Inbox" |
+| Not drawn: search at several servers (2026-12-24; not drawn, written by the same rules, waiting for approval; the forms for several accounts in §3.16) | "Searching Google…", "Searching Work and Personal…", "Searching 3 accounts…", "Couldn't search the server of Personal.", "Personal needs you to sign in again before its server is searched.", "The server of Work can't search for this. Only its mail on this computer was searched.", "Work gave only a part of what it found. Another word or a filter narrows it down.", "Searched the mail on this computer and on the server." |
 | Notifications (§3.17) | "What notifications show", "Sender, subject and first line", "The most useful on your own desk", "Sender only", "For a shared screen", "Only that there is new mail", "Nothing about the message or the account" |
 | Not drawn, written by the same rules | "Select a meeting to see its details", "This meeting isn't in your calendar any more.", "Loading your agenda…", "Couldn't load your agenda", "No calendar", "Newest first", "Best match first", "Nobody in these results", "No folder in these results", "Between two dates", "Show results", "Remove budget" |
 
@@ -3846,6 +3995,7 @@ The screens of 2026-12-23. The drawn words are quoted in §3.27 to §3.48 and in
 | --- | --- |
 | Not drawn: the calendar's dates and states (§3.27, §3.30) | "Nothing this month", "Couldn't load January 2027. Try again", "No date matches “xyz”", "3 more on Saturday" |
 | Not drawn: events (§3.28, §3.29) | "New event", "Edit “Design review”", "Give the event a calendar.", "Send changes to 5 people", "Save", "Invite people…", "At the start", "No reminder", "Discarded “Release retrospective”" (Undo), "Your changes from 09:41 aren't sent yet." (Go on, Discard), "Never ends", "After 10 times", "The second Wednesday of every month", "Changed from the series" |
+| Not drawn: the calendar's core (2026-12-24; not drawn, written by the same rules, waiting for approval; whole sentences in §3.27 to §3.29) | "Clocks go forward", "Clocks go back, this hour comes twice", "It becomes 03:30.", "This is the first one, CEST.", "This repeats very often. my-mail shows it only up to Tue 9 March.", "Show event", "3 series aren't shown in full, because they repeat very often.", "Show which", "This repeats in a way my-mail can't work out. Only the first day is shown, and there are no reminders for the others.", "Stays as it is", "Change the whole series?", "3 meetings lose what is different in them", "2 called-off meetings may come back" |
 | Not drawn: the calendar's toasts | "Saved “Lunch with Sam” for Fri 18 December, 12:30" (Undo), "Invitation sent", "Couldn't cancel “Design review”. It is still in the calendar.", "my-mail isn't sure the invitation “Offsite” was sent." (Show), "Copied to Work · Calendar" (Undo) |
 | Not drawn: who tells the others (§3.29, §3.35), labels from Google Takeout (§3.43), signatures for others and hidden recipients (§3.39) | quoted there, exact |
 | Not drawn: calendars | "Deleted calendar", "Delete “Team events”? Its events are deleted too. This can't be undone.", "No access to this calendar any more", "Open a shared calendar…" |
@@ -3862,6 +4012,7 @@ The screens of 2026-12-23. The drawn words are quoted in §3.27 to §3.48 and in
 | Board Small4 (drawn 2026-12-24, waiting for approval, board Small4; whole sentences in §3.43) | "Choose a folder…", "Save…", "Compare the numbers with your old program.", "Close Outlook first", "This takes about 100 days", "Choose fewer folders", "old-mail.pst has a password", "This file is packed. Unpack it, then choose the folder.", "Allow…", "Enter password…", "Look through it again", "New folder for the rest", "Comes after old-mail.pst", "Not missing, only noticed", "Remove them…", "Remove what came in?", "Keep them" |
 | Old mail to Microsoft (2026-12-24; not drawn, written by the same rules, waiting for approval; whole sentences in §3.43) | "Outlook.com has to allow this first", "Open Outlook.com's page “Forwarding and IMAP”", "Nothing has been brought in yet.", "Outlook.com still doesn't let my-mail in", "Your organisation doesn't allow bringing in old mail", "Send this to your IT team:", "Copy message", "Try again", "Choose another account", "Show me how" |
 | Bringing in: too slow, not certain (2026-12-24; not drawn, written by the same rules, waiting for approval; whole sentences in §3.43) | "The connection was too slow for it.", "my-mail isn't sure whether 5 messages arrived.", "Keep your file until you have looked.", "5 messages stay, as my-mail isn't sure that they came from this file." |
+| What is missing after an import (2026-12-24; not drawn, written by the same rules, waiting for approval) | the tables of §3.43, exact |
 | Not drawn: rules, import and export (§3.42, §3.43) | "Rule saved", "This rule never fits: the sender is both wanted and excluded.", "Another rule, Build reports, already takes this mail.", "The folder Travel is new and is made when you save.", "Run now on the Inbox…", "Paused", "Waiting for a connection", "Stopped. 18,204 messages are in; they stay." (Remove them), "old-mail.pst was moved or deleted. Choose it again to go on.", "old-mail.pst is open in another program.", "Rules are off for Club until you sign in again." |
 | Not drawn: a signed `.eml` with hidden recipients (§3.2) | "It is signed, so they can't be taken out without breaking the signature.", "Leave them in", "Remove the file", "Send as it is" |
 
@@ -4127,3 +4278,9 @@ The whole product, on 2026-12-23, approved by the owner on the same day. Where a
 | Whether Microsoft takes old mail is tried before the first message, and the way to switch it on is shown step by step (2026-12-24; not drawn, written by the same rules, waiting for approval) | At Outlook.com IMAP is off until the user switches it on, and at a company only an administrator can. Found out halfway, it would leave half an import and no reason. |
 | The question before a calendar is deleted names the number of events, and "at least" where my-mail has only a part (2026-12-24; not drawn, written by the same rules, waiting for approval) | A number shows what is at stake better than "its events". A number that is too small, or "no events" where there are some, would make deleting look safer than it is. |
 | A message that may have arrived is named, neither sent again nor removed (2026-12-24; not drawn, written by the same rules, waiting for approval) | Only the same bytes prove that it is ours. Sent again it could be in twice; removed, it could be somebody else's message that is lost. |
+| The line under the search results names the accounts, with one sentence for each thing that is so (2026-12-24; not drawn, written by the same rules, waiting for approval) | With several accounts "the server" doesn't say whose mail is missing. One sentence for all would hide that Work was cut short while Personal couldn't be reached. |
+| Every day has 24 hours in the grid, also when the clocks change (2026-12-24; not drawn, written by the same rules, waiting for approval) | With 23 or 25 the hours of a week would no longer stand on one line. The day itself says what is different. |
+| The agenda shows eight days and moves by seven (2026-12-24; not drawn, written by the same rules, waiting for approval) | One day is seen twice, so one keeps one's place and no day is missed. |
+| A hidden calendar of one's own reminds, a colleague's or a subscribed one never (2026-12-24; not drawn, written by the same rules, waiting for approval) | One hides a calendar to see less, not to miss a meeting. Other people's meetings are not one's own to be reminded of. |
+| Changing the whole series at Microsoft asks when meetings differ (2026-12-24; not drawn, written by the same rules, waiting for approval) | Microsoft puts them back without a word, and Undo ends after some seconds. |
+| Each loss has its own words, with the number inside the sentence, and none explains how a file is built (2026-12-24; not drawn, written by the same rules, waiting for approval) | One wants to know which message to look for, not what is wrong with a header. Five signs about the end of a file say the same to the user, so they share a sentence. |

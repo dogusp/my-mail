@@ -55,6 +55,36 @@ pub fn close_folder(folder: &Path) -> io::Result<()> {
     here::close_folder(folder)
 }
 
+/// Whether the open file or folder belongs to the user, or to the administrators, among whom the user then is.
+///
+/// # Errors
+///
+/// When the system doesn't say.
+#[cfg(windows)]
+pub fn is_the_users(file: &File) -> io::Result<bool> {
+    here::is_the_users(file)
+}
+
+/// Whether nobody but the user and the system itself may do anything with the open file or folder.
+///
+/// # Errors
+///
+/// When the system doesn't say.
+#[cfg(windows)]
+pub fn is_closed(file: &File) -> io::Result<bool> {
+    here::is_closed(file)
+}
+
+/// Takes the open file or folder away from everybody but the user, and all in a folder that has no rights of its own.
+///
+/// # Errors
+///
+/// When it is not the user's.
+#[cfg(windows)]
+pub fn close(file: &File) -> io::Result<()> {
+    here::close(file)
+}
+
 /// Opens a file with `options`; if that makes it, it is for `readers`.
 ///
 /// # Errors

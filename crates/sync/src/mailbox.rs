@@ -92,10 +92,12 @@ pub(crate) async fn read(
         .try_collect()
         .await?;
     storing.store(true, Ordering::SeqCst);
-    let cursor = page.cursor;
-    let applied = store
+    let (cursor, is_live) = (page.cursor, page.is_live);
+    let mut applied = store
         .apply_mailbox_page(account, MailboxPage { changes, cursor })
         .await?;
+    // What just came in is new mail, also while the old is still being read.
+    applied.in_full_pass &= !is_live;
     Ok(PageRead::Stored { applied, next })
 }
 

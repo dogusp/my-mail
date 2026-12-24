@@ -58,6 +58,7 @@ impl ImapMailbox {
             })
             .collect();
         Ok(RenumberedPart {
+            every: ids::every(folder),
             numbering: ids::numbering(folder, validity),
             found,
             next,

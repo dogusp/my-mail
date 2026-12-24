@@ -92,8 +92,13 @@ async fn links_and_strange_things_in_a_folder_are_left_out() {
     let closed = root.join("Closed");
     std::fs::create_dir(&closed).unwrap();
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o0)).unwrap();
-    // From a time before UTF-8.
-    let old = root.join(std::ffi::OsStr::from_bytes(b"B\xfcro"));
+    // From a time before UTF-8. A Mac's disk takes no such name.
+    let name: &[u8] = if cfg!(target_os = "macos") {
+        "Büro".as_bytes()
+    } else {
+        b"B\xfcro"
+    };
+    let old = root.join(std::ffi::OsStr::from_bytes(name));
     std::fs::write(&old, mails(1)).unwrap();
     put(&root, "archive.pst", b"!BDN");
 

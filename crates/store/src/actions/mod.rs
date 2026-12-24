@@ -26,11 +26,13 @@ use crate::sync;
 
 mod bulk;
 pub(crate) mod deletions;
+mod folder_order;
 mod kind;
 #[cfg(test)]
 mod model;
 pub(crate) mod organise;
 pub(crate) mod overlay;
+pub(crate) mod pace;
 pub(crate) mod queue;
 pub(crate) mod snooze;
 pub(crate) mod steps;

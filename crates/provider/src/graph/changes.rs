@@ -83,6 +83,12 @@ fn is_of_the_service(error: &GraphError) -> bool {
             .is_none_or(|error| error.status() != 500 || error.is_busy())
 }
 
+/// Whether the server failed at this one item. A look before something is deleted counts as a try of it only then.
+fn fails_at_this(error: &GraphError) -> bool {
+    let is_away = error.kind() == ErrorKind::ServiceUnavailable && is_of_the_service(error);
+    is_of_one_item(error) && !is_away
+}
+
 fn verdict(error: GraphError) -> Verdict {
     match error.kind() {
         ErrorKind::SignInAgain
@@ -121,11 +127,20 @@ pub(crate) async fn look<T: AccessTokens>(
     graph: &GraphClient<T>,
     id: &ServerId,
 ) -> Result<Option<Answer>, ProviderError> {
+    look_unless(graph, id, is_of_one_item).await
+}
+
+/// How the server has a message now; `None` when it fails to say, with an error that `fails` says is this message's.
+async fn look_unless<T: AccessTokens>(
+    graph: &GraphClient<T>,
+    id: &ServerId,
+    fails: impl Fn(&GraphError) -> bool,
+) -> Result<Option<Answer>, ProviderError> {
     let record = match graph.fetch_message(&message_id(id)?).await {
         Ok(Some(record)) => record,
         Ok(None) => return Ok(Some(Answer::Gone)),
         Err(error) => {
-            return if is_of_one_item(&error) {
+            return if fails(&error) {
                 Ok(None)
             } else {
                 Err(error.into())
@@ -212,17 +227,19 @@ pub(crate) async fn send_messages<T: AccessTokens>(
 ) -> Result<MessagesSent, ProviderError> {
     let zone = TimeZone::system();
     let mut requests = Vec::new();
-    // For each change, how many requests it takes.
-    let mut counts: Vec<Vec<usize>> = Vec::with_capacity(work.len());
+    // For each change, how many requests it takes. `None` for a message with one that cannot even be asked for.
+    let mut counts: Vec<Option<Vec<usize>>> = Vec::with_capacity(work.len());
     for one in &work {
-        let id = message_id(&one.server_id)?;
-        let mut of_message = Vec::with_capacity(one.sends.len());
-        for send in &one.sends {
-            let actions = actions(send, &zone)?;
-            of_message.push(actions.len());
-            requests.extend(actions.into_iter().map(|action| (id.clone(), action)));
-        }
-        counts.push(of_message);
+        counts.push(match requests_of(one, &zone) {
+            Ok((of_message, numbers)) => {
+                requests.extend(of_message);
+                Some(numbers)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "a change that cannot be sent");
+                None
+            }
+        });
     }
     let report = graph.act(&requests).await;
     let mut outcomes = report.outcomes.into_iter();
@@ -231,6 +248,12 @@ pub(crate) async fn send_messages<T: AccessTokens>(
         ..MessagesSent::default()
     };
     for (one, counts) in work.into_iter().zip(counts) {
+        let Some(counts) = counts else {
+            let refused = Sent::Refused(FailureReason::Refused, None);
+            let results = vec![refused; one.sends.len()];
+            sent.report.push((one, results));
+            continue;
+        };
         let mut results = Vec::with_capacity(counts.len());
         let mut is_there = None;
         for (send, count) in one.sends.iter().zip(counts) {
@@ -270,12 +293,39 @@ pub(crate) async fn send_messages<T: AccessTokens>(
     Ok(sent)
 }
 
+/// The requests of a message's changes, and how many each change takes.
+type Requests = (Vec<(graph::MessageId, MessageAction)>, Vec<usize>);
+
+fn requests_of(one: &MessageWork, zone: &TimeZone) -> Result<Requests, ProviderError> {
+    let id = message_id(&one.server_id)?;
+    let mut requests = Vec::new();
+    let mut numbers = Vec::with_capacity(one.sends.len());
+    for send in &one.sends {
+        let actions = actions(send, zone)?;
+        numbers.push(actions.len());
+        requests.extend(actions.into_iter().map(|action| (id.clone(), action)));
+    }
+    Ok((requests, numbers))
+}
+
+/// Whether trouble with one thing can be that thing's own, although it looks like the service's: no time and no word until when, or no
+/// answer within an answer. Then the others are still sent. **It is never a try of the change**: a service without time ends none, and the
+/// store lets the others go past it.
+fn may_be_its_own(error: &GraphError) -> bool {
+    error.retry_after().is_none()
+        && (matches!(
+            error.kind(),
+            ErrorKind::ServiceUnavailable | ErrorKind::OutcomeUnknown
+        ) || matches!(error, GraphError::CheckAgain))
+}
+
 fn outcome_of(outcome: ActionOutcome, stopped: &mut Option<ProviderError>) -> Sent {
     match outcome {
         ActionOutcome::Done | ActionOutcome::Copied(_) => Sent::Done,
         ActionOutcome::Failed(error) => match verdict(error) {
             Verdict::Refused(reason, details) => Sent::Refused(reason, details),
             Verdict::Failing => Sent::Failing,
+            // No time or no answer ends no change, also when others were answered.
             Verdict::Trouble(error) => {
                 stopped.get_or_insert(ProviderError::Graph(error));
                 Sent::Unknown
@@ -314,7 +364,7 @@ async fn lies<T: AccessTokens>(
             // just gone, and then nothing in it is left to delete.)
             Ok(None) => None,
             Err(error) => {
-                return if is_of_one_item(&error) {
+                return if fails_at_this(&error) {
                     Ok(Lies::Unclear)
                 } else {
                     Err(error.into())
@@ -352,7 +402,7 @@ async fn see_message<T: AccessTokens>(
         };
         places.push((folder, lies));
     }
-    let there = match look(graph, &work.server_id).await? {
+    let there = match look_unless(graph, &work.server_id, fails_at_this).await? {
         Some(there @ Answer::There(..)) => there,
         Some(Answer::Gone) => return Ok((Seen::Settled(DeletionResult::Gone), None)),
         // The server fails to say where it is: not now.
@@ -414,13 +464,17 @@ async fn delete_one<T: AccessTokens>(
     }
 }
 
+fn is_maybe_its_own(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::Graph(error) if may_be_its_own(error))
+}
+
 /// Deletes messages for good, those that are still where the user saw them; each by itself.
 pub(crate) async fn delete<T: AccessTokens>(
     graph: &GraphClient<T>,
     work: Vec<DeletionWork>,
 ) -> Deleted {
     // Once the connection, the mailbox or the sign-in is in trouble no other is begun. Those on their
-    // way are waited for: what became of them has to be kept.
+    // way are waited for: what became of them has to be kept. Trouble that may be one message's holds up no other.
     let trouble = AtomicBool::new(false);
     let outcomes: Vec<_> = futures_util::stream::iter(work)
         .map(|one| {
@@ -430,7 +484,7 @@ pub(crate) async fn delete<T: AccessTokens>(
                     return None;
                 }
                 let result = delete_one(graph, &one).await;
-                if result.is_err() {
+                if result.as_ref().is_err_and(|error| !is_maybe_its_own(error)) {
                     trouble.store(true, Ordering::Relaxed);
                 }
                 Some((one.server_id, result))
@@ -443,6 +497,7 @@ pub(crate) async fn delete<T: AccessTokens>(
     for (id, result) in outcomes.into_iter().flatten() {
         match result {
             Ok(result) => done.results.push((id, result)),
+            // It is looked for before it is tried again.
             Err(error) => {
                 done.stopped.get_or_insert(error);
             }

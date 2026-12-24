@@ -1,10 +1,12 @@
 //! Opening messages: what Gmail says of one in parts has to give what the whole message gives.
 
 use my_mail_mime::Mime;
+use my_mail_model::MeetingMessage;
 use my_mail_store::{AttachmentKind, AttachmentRecord, BodyKind};
 
+use super::super::reading::body_and_meeting;
 use super::*;
-use crate::imap::tests::reading::{as_a_whole, kinds};
+use crate::imap::tests::reading::kinds;
 use crate::reading::DownloadError;
 
 const FILES: &str = "From: ada@example.com\nTo: bob@example.com\nSubject: Files\nMIME-Version: 1.0
@@ -47,6 +49,10 @@ Subject: The other one
 Inside
 --out--
 ";
+
+fn as_a_whole(raw: &[u8]) -> crate::reading::Body {
+    body_and_meeting(&Mime::read(raw.to_vec()).unwrap())
+}
 
 fn raw(text: &str) -> Vec<u8> {
     text.replace('\n', "\r\n").into_bytes()
@@ -103,6 +109,8 @@ async fn only_what_is_shown_is_fetched() {
         (BodyKind::Html, "<p>Shown words</p>")
     );
     assert_eq!(gmail.take_asked().len(), 1);
+    // The list cannot say that it is an invitation; the text does, at no further question.
+    assert_eq!(body.meeting, Some(MeetingMessage::Request));
 
     // A long text is asked for, and the plain one beside it is not.
     gmail.texts_apart_from(1);
@@ -229,4 +237,35 @@ async fn what_is_gone_and_what_cannot_be_written_is_said() {
     gmail.fail("GET messages", 9, Fault::status(500, "backendError"));
     let error = mailbox.body(&there).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ServiceUnavailable);
+}
+
+#[tokio::test]
+async fn what_a_calendar_makes_of_a_mail_is_known_once_it_is_read() {
+    let gmail = FakeGmail::start().await;
+    let mailbox = mailbox(&gmail);
+    for (kind, meeting) in [
+        (
+            "text/calendar; method=REQUEST",
+            Some(MeetingMessage::Request),
+        ),
+        (
+            "text/calendar; charset=utf-8; method=\"reply\"",
+            Some(MeetingMessage::Response),
+        ),
+        ("text/calendar; method=CANCEL", Some(MeetingMessage::Notice)),
+        // A calendar somebody sends along is a file.
+        ("text/calendar; method=PUBLISH", None),
+        ("text/calendar", None),
+        ("application/ics; method=REQUEST", None),
+        ("text/html", None),
+    ] {
+        let id = server(&gmail.deliver(
+            &raw(&FILES.replace("text/calendar; method=REQUEST", kind)),
+            &["INBOX"],
+        ));
+        let listed = mailbox.message(&id).await.unwrap().unwrap();
+        assert_eq!(listed.message.meeting, None);
+        let body = mailbox.body(&id).await.unwrap().unwrap();
+        assert_eq!(body.meeting, meeting, "{kind}");
+    }
 }

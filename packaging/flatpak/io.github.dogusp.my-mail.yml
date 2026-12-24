@@ -52,6 +52,25 @@ finish-args:
   - --nofilesystem=xdg-config/kdeglobals
 
 modules:
+  # Linked into my-mail-seal, and into nothing else (packaging/openssl/README.md). Nothing of it stays.
+  - name: openssl
+    buildsystem: simple
+    build-commands:
+      - JOBS=${FLATPAK_BUILDER_N_JOBS} bash openssl/build.sh openssl-3.5.10.tar.gz ${FLATPAK_DEST}/openssl
+    cleanup:
+      - '*'
+    sources:
+      # The same as in packaging/openssl/source.txt; build.sh refuses another one.
+      - type: file
+        url: https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+        sha256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+      - type: file
+        path: ../openssl/build.sh
+        dest: openssl
+      - type: file
+        path: ../openssl/source.txt
+        dest: openssl
+
   - name: my-mail
     buildsystem: simple
     build-options:
@@ -68,10 +87,16 @@ modules:
     build-commands:
       - cargo --offline fetch --manifest-path Cargo.toml --locked --verbose
       - cargo --offline build --release --locked -p my-mail
+      # The two programs without rights that my-mail starts for signed and encrypted mail and for Outlook's files.
+      # Each by itself: what one of them needs is not switched on in another.
+      - cargo --offline build --release --locked -p my-mail-pst-helper --bin my-mail-pst
+      - packaging/openssl/helper.sh ${FLATPAK_DEST}/openssl build --release --locked --bin my-mail-seal
       # A test build (`test-endpoints`) takes a sign-in address from the environment; refuse to
-      # package one. Fails on a missing binary too (docs/DEVELOPMENT.md, "Flatpak").
-      - packaging/check-release-binary.sh target/release/my-mail
-      - install -Dm755 target/release/my-mail ${FLATPAK_DEST}/bin/my-mail
+      # package one. Fails on a missing binary too (docs/DEVELOPMENT.md, "Flatpak"), and when OpenSSL is not
+      # where it belongs.
+      - packaging/check-release-binary.sh target/release/my-mail target/release/my-mail-pst target/release/my-mail-seal
+      # my-mail looks for the other two in its own folder.
+      - install -Dm755 -t ${FLATPAK_DEST}/bin target/release/my-mail target/release/my-mail-pst target/release/my-mail-seal
       - install -Dm644 packaging/flatpak/${FLATPAK_ID}.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
       - install -Dm644 packaging/flatpak/${FLATPAK_ID}.metainfo.xml ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.metainfo.xml
       - install -Dm644 packaging/flatpak/${FLATPAK_ID}.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
@@ -81,6 +106,7 @@ modules:
       # The licence of the fonts compiled into the binary. (flatpak-builder installs my-mail's own
       # LICENSE by itself, to share/licenses/${FLATPAK_ID}/my-mail/.)
       - install -Dm644 app/resources/fonts/LICENCE.txt ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/UBUNTU-FONT-LICENCE.txt
+      - install -Dm644 ${FLATPAK_DEST}/openssl/LICENSE.txt ${FLATPAK_DEST}/share/licenses/${FLATPAK_ID}/OPENSSL-LICENCE.txt
     sources:
       # The working tree this manifest lives in. The Flathub manifest (R1) replaces this with a
       # `git` source pinned to the release tag and its commit.

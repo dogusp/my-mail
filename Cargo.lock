@@ -1166,16 +1166,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs4"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a"
-dependencies = [
- "rustix",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2259,6 +2249,7 @@ dependencies = [
  "getrandom 0.4.4",
  "my-mail-auth",
  "my-mail-model",
+ "my-mail-system",
  "my-mail-web",
  "oo7",
  "proptest",
@@ -2812,10 +2803,12 @@ name = "my-mail-seal-helper"
 version = "0.1.0"
 dependencies = [
  "my-mail-cms-envelope",
+ "my-mail-compose",
  "my-mail-confine",
  "my-mail-key-lookup",
  "my-mail-layers",
  "my-mail-mime",
+ "my-mail-model",
  "my-mail-openssl-cms",
  "my-mail-seal",
  "my-mail-trust",
@@ -2883,11 +2876,11 @@ dependencies = [
 name = "my-mail-store"
 version = "0.1.0"
 dependencies = [
- "fs4",
  "libc",
  "my-mail-model",
  "my-mail-sanitize",
  "my-mail-search",
+ "my-mail-system",
  "proptest",
  "rusqlite",
  "rustix",
@@ -2958,7 +2951,9 @@ dependencies = [
  "base64 0.23.1",
  "my-mail-auth",
  "my-mail-cms-envelope",
+ "my-mail-compose",
  "my-mail-mime",
+ "my-mail-model",
  "my-mail-seal",
  "my-mail-trust",
  "proptest",
@@ -5232,15 +5227,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
-dependencies = [
- "windows-link 0.101.0",
 ]
 
 [[package]]

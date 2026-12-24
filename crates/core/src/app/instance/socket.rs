@@ -59,11 +59,7 @@ pub(crate) async fn claim(
     inputs: &mpsc::UnboundedSender<Input>,
     started_with: &Arrived,
 ) -> Claimed<Instance> {
-    let folder = match bus {
-        Bus::Session => folders::state(),
-        Bus::Address(folder) => Some(PathBuf::from(folder)),
-    };
-    let Some(folder) = folder else {
+    let Some(folder) = place(bus) else {
         tracing::warn!("there is no folder for it; a second start is not noticed");
         return Claimed::NoBus;
     };
@@ -95,6 +91,18 @@ pub(crate) async fn claim(
         tokio::time::sleep(PAUSE).await;
     }
     Claimed::NotAnswering
+}
+
+/// Whether another one has the place. It can go away or come right afterwards, so only [`claim`] decides.
+pub(crate) fn another_runs(bus: &Bus) -> bool {
+    place(bus).is_some_and(|folder| matches!(lock(&folder), Ok(None)))
+}
+
+fn place(bus: &Bus) -> Option<PathBuf> {
+    match bus {
+        Bus::Session => folders::state(),
+        Bus::Address(folder) => Some(PathBuf::from(folder)),
+    }
 }
 
 /// The lock, or `None` when another one has it.
@@ -196,6 +204,28 @@ mod tests {
         running.release().await;
         assert!(!folder.path().join("state").join(SOCKET).exists());
         first(&place, &inputs).await;
+    }
+
+    /// The order a start by a link on macOS needs: it sees that it will hand over, gets its link, and then hands over once.
+    #[tokio::test]
+    async fn a_link_that_comes_late_is_handed_over_with_the_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = at(&folder.path().join("state"));
+        // The first one starts at once, and looking took nothing from it.
+        assert!(!another_runs(&place));
+        let (inputs, mut heard) = mpsc::unbounded_channel();
+        let running = first(&place, &inputs).await;
+        assert!(another_runs(&place));
+        assert!(heard.try_recv().is_err(), "nothing was said yet");
+        let started_with = with(Some("mailto:ann@example.com"));
+        let second = claim(&place, &inputs, &started_with).await;
+        assert!(matches!(second, Claimed::HandedOver));
+        assert!(
+            matches!(heard.recv().await, Some(Input::Arrived(arrived)) if arrived == started_with)
+        );
+        assert!(heard.try_recv().is_err(), "once");
+        running.release().await;
+        assert!(!another_runs(&place));
     }
 
     #[tokio::test]

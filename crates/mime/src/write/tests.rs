@@ -5,7 +5,9 @@ use my_mail_model::{AccountId, MessageId};
 use proptest::prelude::*;
 
 use super::*;
-use crate::{Block, BodyText, Content, FileRole, Mime, Protection, Scheme};
+use crate::{Block, BodyText, Content, FileRole, Mime};
+
+mod covered;
 
 /// The text of a message in which nothing is protected.
 trait OneText {
@@ -408,86 +410,6 @@ fn impossible_content_ids_are_replaced_in_both_places() {
     );
     assert!(content.html().unwrap().contains(&longer));
     assert_ne!(possible_id("é"), possible_id("è"));
-}
-
-#[test]
-fn protected_bodies_hold_the_bytes_that_were_signed() {
-    let mut message = outgoing();
-    message.html = Some(Html("<p>x".to_owned()));
-    let mut entity = Vec::new();
-    message.write_entity(&mut entity).unwrap();
-    assert!(write(&message).as_bytes().ends_with(&entity));
-    let armour = "-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n";
-    let protect = |body: &Protected| {
-        let mut out = Vec::new();
-        message
-            .write_protected(&WriteOptions::default(), body, &mut out)
-            .unwrap();
-        let text = String::from_utf8(out).unwrap();
-        check(&text);
-        read(&text)
-    };
-    let held = FileContent::Bytes(entity.clone());
-    for hash in [Hash::Sha256, Hash::Sha384, Hash::Sha512] {
-        let smime = protect(&Protected::SmimeSigned {
-            entity: held.clone(),
-            signature: vec![1, 2, 3],
-            hash,
-        });
-        let pgp = protect(&Protected::PgpSigned {
-            entity: held.clone(),
-            signature: armour.to_owned(),
-            hash,
-        });
-        for (mime, own) in [(smime, Scheme::Smime), (pgp, Scheme::OpenPgp)] {
-            let Some(Protection::Signed {
-                scheme,
-                signed,
-                signature,
-                hash: name,
-            }) = mime.message().protection()
-            else {
-                panic!("not signed");
-            };
-            assert_eq!(scheme, own);
-            assert_eq!(signed.raw(), entity);
-            assert!(name.unwrap().ends_with(hash.size()));
-            if own == Scheme::Smime {
-                assert_eq!(signature.decode(), [1, 2, 3]);
-            } else {
-                assert_eq!(signature.decode(), armour.replace('\n', "\r\n").as_bytes());
-            }
-            let inside = signed.read().unwrap();
-            assert_eq!(inside.message().content().html().as_deref(), Some("<p>x"));
-            assert_eq!(mime.message().subject().as_str(), "Plans");
-        }
-    }
-    let mime = protect(&Protected::PgpEncrypted {
-        data: FileContent::Bytes(armour.into()),
-    });
-    assert!(matches!(
-        mime.message().protection(),
-        Some(Protection::PgpEncrypted { .. })
-    ));
-    for is_authenticated in [true, false] {
-        let mime = protect(&Protected::SmimeEncrypted {
-            data: held.clone(),
-            is_authenticated,
-        });
-        let Some(Protection::Smime { kind, data }) = mime.message().protection() else {
-            panic!("not encrypted");
-        };
-        assert_eq!(kind == crate::SmimeKind::AuthEnveloped, is_authenticated);
-        assert_eq!(data.decode(), entity);
-    }
-    for data in [&b"\x01"[..], "é".as_bytes(), &[b'a'; 999]] {
-        let body = Protected::PgpEncrypted {
-            data: FileContent::Bytes(data.to_vec()),
-        };
-        let result = message.write_protected(&WriteOptions::default(), &body, &mut Vec::new());
-        assert!(matches!(result, Err(WriteError::NotArmoured)));
-        assert_eq!(format!("{body:?}"), "PgpEncrypted");
-    }
 }
 
 #[test]

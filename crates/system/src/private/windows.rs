@@ -3,24 +3,38 @@
 //! taken over. A file is as private as its folder.
 #![allow(unsafe_code)] // Rights are bare pointers to Windows.
 
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
+use std::os::windows::io::AsRawHandle as _;
 use std::path::Path;
 
-use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
-use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows::Win32::Security::Authorization::{
+    GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
-use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateDirectoryW, FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW,
+};
 use windows::core::{BOOL, HSTRING};
 
 use super::Readers;
-use crate::rights::{Rights, this_user};
+use crate::rights::{Freed, Rights, text_of, this_user};
 
-/// All rights, for what is in it as well, for the user and the system; P: nothing comes from above.
-fn of_the_user() -> io::Result<Rights> {
+/// The administrators' group: Windows gives it what an administrator makes.
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// All rights for the user and the system, in a folder for what is in it as well; P: nothing comes from above.
+fn of_the_user(is_folder: bool) -> io::Result<Rights> {
     let user = this_user()?;
-    Rights::new(&format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"))
+    let handed_down = if is_folder { "OICI" } else { "" };
+    Rights::new(&format!(
+        "D:P(A;{handed_down};FA;;;{user})(A;{handed_down};FA;;;SY)"
+    ))
 }
 
 pub(super) fn create_folder(folder: &Path, parents: bool) -> io::Result<()> {
@@ -39,7 +53,7 @@ pub(super) fn create_folder(folder: &Path, parents: bool) -> io::Result<()> {
     if folder.parent().is_none() {
         return DirBuilder::new().create(folder);
     }
-    let rights = of_the_user()?;
+    let rights = of_the_user(true)?;
     let attributes = rights.attributes();
     // The full form, so that the length of a path has no limit.
     let path = HSTRING::from(std::path::absolute(folder)?.as_path());
@@ -60,7 +74,11 @@ pub(super) fn close_folder(folder: &Path) -> io::Result<()> {
     if !fs::metadata(folder)?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    let rights = of_the_user()?;
+    set_rights(&HSTRING::from(std::path::absolute(folder)?.as_path()), true)
+}
+
+/// The list of who may do what in `rights`, which it points into.
+fn list_of(rights: &Rights) -> io::Result<*const ACL> {
     let (mut present, mut by_default) = (BOOL::default(), BOOL::default());
     let mut list: *mut ACL = std::ptr::null_mut();
     // SAFETY: the rights are whole, and all three places outlive the call.
@@ -76,11 +94,140 @@ pub(super) fn close_folder(folder: &Path) -> io::Result<()> {
     if !present.as_bool() || list.is_null() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let path = HSTRING::from(std::path::absolute(folder)?.as_path());
+    Ok(list)
+}
+
+fn handle(file: &File) -> HANDLE {
+    HANDLE(file.as_raw_handle())
+}
+
+/// See [`is_the_users`](super::is_the_users).
+pub(super) fn is_the_users(file: &File) -> io::Result<bool> {
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the file is open, and both places outlive the call.
+    unsafe {
+        GetSecurityInfo(
+            handle(file),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&raw mut owner),
+            None,
+            None,
+            None,
+            Some(&raw mut descriptor),
+        )
+    }
+    .ok()?;
+    let _freed = Freed(descriptor.0);
+    if owner.is_invalid() {
+        return Ok(false);
+    }
+    // SAFETY: it points into the descriptor, which is freed only after this.
+    let owner = unsafe { text_of(owner) }?;
+    Ok(owner == ADMINISTRATORS || owner == this_user()?)
+}
+
+/// Who may do what, in Windows' short form.
+fn told(file: &File) -> io::Result<String> {
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the file is open, and the place outlives the call.
+    unsafe {
+        GetSecurityInfo(
+            handle(file),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&raw mut descriptor),
+        )
+    }
+    .ok()?;
+    let _freed = Freed(descriptor.0);
+    // SAFETY: Windows made it, and it is freed only after this.
+    unsafe { crate::rights::told(descriptor) }
+}
+
+/// Whom a list in the short form names; `None` when an entry does anything but allow.
+fn allowed(list: &str) -> Option<BTreeSet<&str>> {
+    let (_, entries) = list.split_once('(')?;
+    let entries = entries.strip_suffix(')')?.split(")(");
+    entries
+        .map(|entry| {
+            let whom = entry.rsplit(';').next()?;
+            entry.starts_with("A;").then_some(whom)
+        })
+        .collect()
+}
+
+/// `ask` again while the rights change under it: Windows asks how long a list is and then for the list, and when another
+/// my-mail closes the same file in between, the room is too small.
+fn settled<T>(ask: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let mut left = 20;
+    loop {
+        match ask() {
+            Err(error)
+                if left > 0
+                    && error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER.0.cast_signed()) =>
+            {
+                left -= 1;
+                std::thread::yield_now();
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// See [`is_closed`](super::is_closed).
+pub(super) fn is_closed(file: &File) -> io::Result<bool> {
+    let ours = of_the_user(true)?;
+    // SAFETY: they are whole, and outlive the call.
+    let ours = unsafe { crate::rights::told(ours.descriptor()) }?;
+    let list = settled(|| told(file))?;
+    // What comes from above changes with it, so a folder must take nothing from there.
+    let keeps_its_own = list
+        .split('(')
+        .next()
+        .is_some_and(|flags| flags.contains('P'));
+    if file.metadata()?.is_dir() && !keeps_its_own {
+        return Ok(false);
+    }
+    Ok(allowed(&list).is_some_and(|whom| allowed(&ours) == Some(whom)))
+}
+
+/// See [`close`](super::close).
+pub(super) fn close(file: &File) -> io::Result<()> {
+    // By its name: only then does Windows' documentation say for certain that what is in a folder changes with it.
+    let (name, is_folder) = (name_of(file)?, file.metadata()?.is_dir());
+    settled(|| set_rights(&name, is_folder))
+}
+
+/// The full name of an open file or folder, links on the way to it resolved.
+fn name_of(file: &File) -> io::Result<HSTRING> {
+    let mut name = vec![0; 512];
+    loop {
+        // SAFETY: the file is open, and the room outlives the call.
+        let length =
+            unsafe { GetFinalPathNameByHandleW(handle(file), &mut name, FILE_NAME_NORMALIZED) };
+        match length as usize {
+            0 => return Err(io::Error::last_os_error()),
+            // Without the zero at its end; with it, when the room was too small.
+            length if length < name.len() => return Ok(HSTRING::from_wide(&name[..length])),
+            length => name.resize(length + 1, 0),
+        }
+    }
+}
+
+/// Gives the file or folder at `path` the user's rights, and none from above.
+fn set_rights(path: &HSTRING, is_folder: bool) -> io::Result<()> {
+    let rights = of_the_user(is_folder)?;
+    let list = list_of(&rights)?;
     // SAFETY: the path ends with a zero, and the list is in the rights, which outlive the call.
     unsafe {
         SetNamedSecurityInfoW(
-            &path,
+            path,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
@@ -111,87 +258,103 @@ pub(super) fn read_only(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-        SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::PSECURITY_DESCRIPTOR;
-    use windows::core::PWSTR;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
     use super::*;
-    use crate::rights::Freed;
 
-    /// Whom the list of `path` names, one text for each entry, and whether it takes from above.
-    fn list(path: &Path) -> (bool, Vec<String>) {
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        let mut text = PWSTR::null();
-        // SAFETY: the path ends with a zero, all places outlive the calls, and Windows made what the second one reads.
-        unsafe {
-            GetNamedSecurityInfoW(
-                &HSTRING::from(path),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                None,
-                None,
-                &raw mut descriptor,
-            )
-            .ok()
-            .unwrap();
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &raw mut text,
-                None,
-            )
-            .unwrap();
-        }
-        let _freed = (Freed(descriptor.0), Freed(text.0.cast()));
-        // SAFETY: a text that ends with a zero, freed only after this.
-        let text = unsafe { text.to_string() }.unwrap();
-        let (flags, entries) = text.split_once('(').unwrap();
-        let entries = entries.trim_end_matches(')').split(")(");
-        (
-            flags.contains('P'),
-            entries
-                .map(|entry| entry.rsplit(';').next().unwrap().to_owned())
-                .collect(),
-        )
+    fn opened(path: &Path) -> File {
+        let mut options = OpenOptions::new();
+        let options = options
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+        options.open(path).unwrap()
+    }
+
+    /// Lets everybody read `path`, as somebody could have chosen in its properties.
+    fn open_up(path: &Path) {
+        let mut icacls = std::process::Command::new("icacls");
+        let done = icacls.arg(path).args(["/grant", "*S-1-1-0:(R)"]).output();
+        assert!(done.unwrap().status.success());
+        assert!(!is_closed(&opened(path)).unwrap());
     }
 
     #[test]
     fn others_are_kept_out() {
         let place = tempfile::tempdir().unwrap();
-        let user = this_user().unwrap();
-        let only_ours = |path: &Path| {
-            let (_, names) = list(path);
-            assert!(names.contains(&user), "{names:?}");
-            assert!(
-                names.iter().all(|name| *name == user || name == "SY"),
-                "{names:?}"
-            );
-        };
+        let closed = |path: &Path| is_closed(&opened(path)).unwrap();
         let folder = place.path().join("a").join("b");
         create_folder(&folder, true).unwrap();
-        for made in [&place.path().join("a"), &folder] {
-            assert!(list(made).0, "nothing comes from above");
-            only_ours(made);
-        }
+        assert!(closed(&place.path().join("a")) && closed(&folder));
         // One that was there before.
         let open = place.path().join("open");
         fs::create_dir(&open).unwrap();
+        assert!(!closed(&open), "it takes from above");
         close_folder(&open).unwrap();
-        only_ours(&open);
-        assert!(list(&open).0, "nothing comes from above");
+        assert!(closed(&open));
         assert!(close_folder(&place.path().join("none")).is_err());
 
         for made in [&folder, &open] {
             let file = made.join("file");
             fs::write(&file, "text").unwrap();
             assert!(close_folder(&file).is_err(), "no folder");
-            only_ours(&file);
+            assert!(closed(&file), "as its folder");
         }
+    }
+
+    #[test]
+    fn what_was_opened_to_everybody_is_closed_again() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = place.path().join("folder");
+        create_folder(&folder, true).unwrap();
+        let file = folder.join("file");
+        fs::write(&file, "text").unwrap();
+        for path in [&folder, &file] {
+            open_up(path);
+            let opened = opened(path);
+            close(&opened).unwrap();
+            assert!(is_closed(&opened).unwrap());
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"text");
+        fs::write(&file, "still the user's").unwrap();
+    }
+
+    #[test]
+    fn what_the_user_makes_is_theirs_and_windows_is_not() {
+        let place = tempfile::tempdir().unwrap();
+        assert!(is_the_users(&opened(place.path())).unwrap());
+        let system = std::env::var_os("SystemRoot").unwrap();
+        assert!(!is_the_users(&opened(Path::new(&system))).unwrap());
+    }
+
+    #[test]
+    fn many_at_once_close_the_same() {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("file");
+        fs::write(&file, "text").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let file = opened(&file);
+                        close(&file).unwrap();
+                        is_closed(&file).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn only_a_list_that_allows_is_read() {
+        let of = |list| allowed(list).map(Vec::from_iter);
+        assert_eq!(
+            of("D:P(A;OICI;FA;;;S-1-5-21-7)(A;OICI;FA;;;SY)"),
+            Some(vec!["S-1-5-21-7", "SY"])
+        );
+        assert_eq!(of("D:AI(A;ID;FA;;;SY)(D;;FA;;;WD)"), None);
+        assert_eq!(of("D:NO_ACCESS_CONTROL"), None);
+        assert_eq!(of("D:P"), None);
     }
 }

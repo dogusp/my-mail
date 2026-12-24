@@ -151,7 +151,11 @@ impl Mailbox {
             } else {
                 DeltaCursor::Done(next)
             };
-            return Ok(NewsPage { news, cursor });
+            return Ok(NewsPage {
+                news,
+                cursor,
+                is_live: false,
+            });
         }
         let last = parts.next().unwrap();
         let listed: Vec<&ServerId> = self
@@ -176,7 +180,11 @@ impl Mailbox {
                 },
             })
             .collect();
-        Ok(NewsPage { news, cursor })
+        Ok(NewsPage {
+            news,
+            cursor,
+            is_live: false,
+        })
     }
 }
 

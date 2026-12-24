@@ -444,6 +444,35 @@ fn marking_all_as_read_holds_until_the_mailbox_was_read() {
 }
 
 /// An account that is followed another way from now on starts from nothing, and no old cursor is left to be taken for a new one.
+/// A page of the mailbox is an answer: the server has time for something, so a change it has none for waits by itself.
+#[test]
+fn a_page_shows_that_the_server_is_there() {
+    for is_heard in [false, true] {
+        let mut bench = Bench::new();
+        bench.page(vec![upsert("a", "in")], done("1"));
+        let number = bench.number("a").unwrap();
+        let chosen = Chosen::Messages(vec![number]);
+        bench.db(|db| act(db, &chosen, &MailAction::Read(false), NOW));
+        assert!(bench.work().is_some());
+        if is_heard {
+            bench.page(Vec::new(), done("2"));
+        }
+        assert!(bench.work().is_some());
+        assert_eq!(bench.work().is_none(), is_heard);
+    }
+}
+
+/// What could not be had was noted while the clock was set ahead.
+#[test]
+fn a_time_too_far_ahead_does_not_keep_a_missing_one_back() {
+    let mut bench = Bench::new();
+    let day = 24 * 3_600_000;
+    bench.page(vec![missing("a", day), missing("b", 365 * day)], done("1"));
+    let names = |due: Vec<(String, u32)>| due.into_iter().map(|one| one.0).collect::<Vec<_>>();
+    assert_eq!(names(bench.due(0, 9)), ["b"]);
+    assert_eq!(names(bench.due(day, 9)), ["a", "b"]);
+}
+
 #[test]
 fn an_account_has_one_kind_of_cursor() {
     let mut bench = Bench::new();

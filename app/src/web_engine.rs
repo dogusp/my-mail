@@ -107,6 +107,7 @@ pub(crate) fn is_locked_down() -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_cards_that_mesa_draws_with_are_used() {
         let folder = tempfile::tempdir().unwrap();

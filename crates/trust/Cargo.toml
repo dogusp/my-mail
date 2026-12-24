@@ -28,6 +28,9 @@ test-endpoints = ["dep:my-mail-auth", "my-mail-auth/test-endpoints"]
 test-roots = []
 
 [dev-dependencies]
+# To write a whole message, and read it again.
+my-mail-compose.workspace = true
+my-mail-model.workspace = true
 # Its own tests, held to this computer.
 my-mail-trust = { path = ".", features = ["test-endpoints"] }
 proptest.workspace = true

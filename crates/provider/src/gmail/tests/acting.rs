@@ -344,9 +344,33 @@ async fn nothing_is_deleted_for_good() {
     ));
     assert_eq!(deleted.results[1].1, DeletionResult::Gone);
     assert!(gmail.message(&there).is_some());
-    gmail.fail("POST batch", 9, Fault::LostRequest);
-    let deleted = mailbox.delete_forever(vec![work(&there)]).await;
-    assert!(deleted.results.is_empty() && deleted.stopped.is_some());
+    // Gmail fails at one of them, which is a try of that one only.
+    let part = format!("GET messages/{there}");
+    gmail.fail(&part, 6, Fault::status(500, "backendError"));
+    let deleted = mailbox
+        .delete_forever(vec![work(&gone), work(&there), work(&gone)])
+        .await;
+    let results: Vec<_> = deleted.results.into_iter().map(|(_, one)| one).collect();
+    let (gone, failing) = (DeletionResult::Gone, DeletionResult::Failing(None));
+    assert_eq!(results, [gone.clone(), failing, gone]);
+    assert!(deleted.stopped.is_none());
+    // It is away, which is a try of none.
+    let away = [
+        Fault::LostRequest,
+        Fault::status(503, "backendError"),
+        Fault::status(504, "backendError"),
+        later(500, "backendError", 60),
+    ];
+    for fault in away {
+        let gmail = FakeGmail::start().await;
+        let there = gmail.deliver_text("bob@example.com", "Hello", "Hello");
+        gmail.fail("messages/", 9, fault.clone());
+        gmail.fail("POST batch", 9, fault);
+        let deleted = super::mailbox(&gmail)
+            .delete_forever(vec![work(&there)])
+            .await;
+        assert!(deleted.results.is_empty() && deleted.stopped.is_some());
+    }
 }
 
 /// A question between two changes fails: what was done before it is still reported.
@@ -562,11 +586,9 @@ async fn a_service_that_is_away_is_not_a_failed_change() {
             ])
             .await
             .unwrap();
-        assert_eq!(
-            sent.stopped.unwrap().kind(),
-            ErrorKind::ServiceUnavailable,
-            "{status}"
-        );
+        // It is there for the others, and that makes it no try of this one.
+        let stopped = sent.stopped.unwrap();
+        assert_eq!(stopped.kind(), ErrorKind::ServiceUnavailable, "{status}");
         assert_eq!(sent.report[0].1, [Sent::Unknown], "{status}");
         for (_, sent) in &sent.report[1..] {
             assert_eq!(*sent, [Sent::Done], "{status}");
@@ -590,4 +612,174 @@ async fn a_service_that_is_away_is_not_a_failed_change() {
             .flat_map(|(_, sent)| sent)
             .all(|sent| *sent == Sent::Unknown)
     );
+}
+
+/// Whatever Gmail answers about one mail, that one holds up nobody.
+#[tokio::test]
+async fn a_mail_whose_labels_cannot_be_read_holds_up_no_other() {
+    for (status, reason) in [
+        (400, "failedPrecondition"),
+        (403, "forbidden"),
+        (500, "backendError"),
+        (503, "backendError"),
+    ] {
+        let gmail = FakeGmail::start().await;
+        gmail.add_label("Trip");
+        let ids: Vec<MessageId> = (0..3)
+            .map(|number| gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello"))
+            .collect();
+        let mailbox = mailbox(&gmail);
+        let part = format!("GET messages/{}", ids[0]);
+        gmail.fail(&part, 1_000, Fault::status(status, reason));
+        let sent = mailbox
+            .act(vec![
+                work(&ids[0], vec![categories(&["Trip"]), Send::Read(true)]),
+                work(&ids[1], vec![categories(&["Trip"])]),
+                work(&ids[2], vec![Send::Read(true)]),
+            ])
+            .await
+            .unwrap();
+        // Only an answer counts as a try.
+        let is_away = status == 503;
+        assert_eq!(sent.stopped.is_some(), is_away, "{status}");
+        let first = if is_away {
+            Sent::Unknown
+        } else {
+            Sent::Failing
+        };
+        assert_eq!(sent.gone, []);
+        // Its other change is done.
+        assert_eq!(sent.report[0].1, [first, Sent::Done], "{status}");
+        assert_eq!(sent.report[1].1, [Sent::Done], "{status}");
+        assert_eq!(sent.report[2].1, [Sent::Done], "{status}");
+    }
+    // It is the only one that is asked about: nobody can say whose trouble a 503 is, and what is known to go goes.
+    let gmail = FakeGmail::start().await;
+    let ids: Vec<MessageId> = (0..2)
+        .map(|number| gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello"))
+        .collect();
+    gmail.fail("GET messages/", 1_000, Fault::status(503, "backendError"));
+    let sent = mailbox(&gmail)
+        .act(vec![
+            work(&ids[0], vec![categories(&["Trip"])]),
+            work(&ids[1], vec![Send::Read(true)]),
+        ])
+        .await
+        .unwrap();
+    assert!(sent.stopped.is_some());
+    assert_eq!(sent.report[0].1, [Sent::Unknown]);
+    assert_eq!(sent.report[1].1, [Sent::Done]);
+}
+
+/// However many there are, whichever comes first, and whether they are changed together or not.
+#[tokio::test]
+async fn mails_that_always_fail_hold_up_no_other() {
+    for status in [500, 502, 503, 504] {
+        for is_together in [false, true] {
+            let gmail = FakeGmail::start().await;
+            let ids: Vec<MessageId> = (0..14)
+                .map(|number| gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello"))
+                .collect();
+            for id in &ids[..5] {
+                let part = format!("{id}/modify");
+                gmail.fail(&part, 1_000, Fault::status(status, "backendError"));
+            }
+            // A request about all of them fails for the five.
+            gmail.fail("batchModify", 1_000, Fault::status(status, "backendError"));
+            // Otherwise each goes in a request of its own.
+            let label = |index: usize| gmail.add_label(&format!("Label {index}"));
+            let sends = |index: usize| {
+                if is_together {
+                    return vec![Send::Read(true)];
+                }
+                label(index);
+                vec![categories(&[&format!("Label {index}")])]
+            };
+            let all = ids.iter().enumerate();
+            let all = all.map(|(index, id)| work(id, sends(index))).collect();
+            let sent = mailbox(&gmail).act(all).await.unwrap();
+            let is_away = status != 500;
+            assert_eq!(sent.stopped.is_some(), is_away, "{status}");
+            let stuck = if is_away {
+                Sent::Unknown
+            } else {
+                Sent::Failing
+            };
+            for (index, (_, sent)) in sent.report.iter().enumerate() {
+                let expected = if index < 5 { &stuck } else { &Sent::Done };
+                assert_eq!(sent, std::slice::from_ref(expected), "{status}: {index}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mail_that_cannot_be_looked_at_holds_up_no_deletion() {
+    let gmail = FakeGmail::start().await;
+    let ids: Vec<MessageId> = (0..3)
+        .map(|number| gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello"))
+        .collect();
+    for id in &ids[..2] {
+        let part = format!("GET messages/{id}");
+        gmail.fail(&part, 1_000, Fault::status(503, "backendError"));
+    }
+    let work = ids.iter().map(|id| DeletionWork {
+        server_id: server(id),
+        folders: Vec::new(),
+    });
+    let deleted = mailbox(&gmail).delete_forever(work.collect()).await;
+    // It answers for the third and has no time for the two: that is no try of theirs.
+    let stopped = deleted.stopped.unwrap();
+    assert_eq!(stopped.kind(), ErrorKind::ServiceUnavailable);
+    let [(third, result)] = &deleted.results[..] else {
+        panic!("{:?}", deleted.results);
+    };
+    assert_eq!(*third, server(&ids[2]));
+    assert!(matches!(result, DeletionResult::Refused(..)));
+}
+
+/// Only a 500 is an answer about the message, and a try of its deletion.
+#[tokio::test]
+async fn a_service_without_time_is_no_try_of_a_deletion() {
+    let gmail = FakeGmail::start().await;
+    let other = gmail.deliver_text("bob@example.com", "Hello", "Hello");
+    let mailbox = mailbox(&gmail);
+    let work = |id: &MessageId| DeletionWork {
+        server_id: server(id),
+        folders: Vec::new(),
+    };
+    for status in [500, 502, 503, 504] {
+        let id = gmail.deliver_text("bob@example.com", "Hello", "Hello");
+        let part = format!("GET messages/{id}");
+        gmail.fail(&part, 1_000, Fault::status(status, "backendError"));
+        let deleted = mailbox.delete_forever(vec![work(&id), work(&other)]).await;
+        let mut results = deleted.results;
+        let (last, result) = results.pop().unwrap();
+        assert_eq!(last, server(&other), "{status}");
+        assert!(matches!(result, DeletionResult::Refused(..)), "{status}");
+        if status == 500 {
+            assert_eq!(results, [(server(&id), DeletionResult::Failing(None))]);
+            assert!(deleted.stopped.is_none());
+        } else {
+            assert_eq!(results, [], "{status}");
+            let stopped = deleted.stopped.unwrap();
+            assert_eq!(stopped.kind(), ErrorKind::ServiceUnavailable, "{status}");
+        }
+    }
+}
+
+/// Nobody else is answered, so it can be an outage: it is no try.
+#[tokio::test]
+async fn a_busy_answer_about_the_only_mail_proves_nothing() {
+    for status in [502, 503, 504] {
+        let gmail = FakeGmail::start().await;
+        let id = gmail.deliver_text("bob@example.com", "Hello", "Hello");
+        gmail.fail("/modify", 1_000, Fault::status(status, "backendError"));
+        let sent = mailbox(&gmail)
+            .act(vec![work(&id, vec![Send::Read(true)])])
+            .await
+            .unwrap();
+        assert!(sent.stopped.is_some(), "{status}");
+        assert_eq!(sent.report[0].1, [Sent::Unknown], "{status}");
+    }
 }

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use common::{PATIENCE, in_time};
 use my_mail_model::{
-    AccountId, Capabilities, FolderId, FolderRole, MailAction, MessageId, MessageSummary,
+    AccountId, Capabilities, FailureReason, FolderId, FolderRole, MailAction, MessageId,
+    MessageSummary,
 };
 use my_mail_provider::Client;
 use my_mail_provider::imap::{AnyCredentials, ImapMailbox};
@@ -123,15 +124,19 @@ impl Bench {
         let began = Instant::now();
         while self.store.waiting_steps().await.unwrap() > 0 {
             assert!(began.elapsed() < PATIENCE, "it still waits");
-            // What was put off for some minutes is due.
-            let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
-            database.busy_timeout(PATIENCE).unwrap();
-            let due = "UPDATE message_shadows SET retry_at = 0 WHERE retry_at IS NOT NULL";
-            database.execute(due, []).unwrap();
+            self.time_passes();
             self.engine.as_ref().unwrap().changed();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         self.store.take_failures().await.unwrap().len()
+    }
+
+    /// What was put off for some minutes is due.
+    fn time_passes(&self) {
+        let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
+        database.busy_timeout(PATIENCE).unwrap();
+        let due = "UPDATE message_shadows SET retry_at = 0 * retry_at, held_until = 0 * held_until";
+        database.execute(due, []).unwrap();
     }
 
     /// Waits until the server is listened to for the `times`th time.
@@ -300,6 +305,64 @@ async fn messages_are_the_same_ones_in_a_folder_numbered_anew() {
     }
 }
 
+/// The only mail of the bin waits to be deleted for good, and is gone when the bin is numbered anew: nobody can say what became of it. The user is told
+/// once, and nothing waits for ever.
+#[tokio::test]
+async fn a_deletion_ends_when_its_mail_is_not_found_under_the_new_numbers() {
+    // While my-mail runs, before it starts, and when it ended just before the search.
+    for (runs, was_cut_off) in [(true, false), (false, false), (false, true)] {
+        let mut bench = Bench::new(1).await;
+        bench.start().await;
+        let chosen = Chosen::Messages(vec![bench.messages().await[0].id]);
+        bench
+            .store
+            .act(chosen.clone(), MailAction::Delete)
+            .await
+            .unwrap();
+        bench.engine.as_ref().unwrap().changed();
+        assert_eq!(bench.until_nothing_waits().await, 0);
+        bench.engine.as_ref().unwrap().refresh();
+        bench.up_to_date().await;
+        if !runs {
+            bench.stop().await;
+        }
+        let asked = bench.store.act(chosen, MailAction::Delete).await.unwrap();
+        bench.fake.folder("Trash", |trash| {
+            trash.mails.clear();
+            trash.validity += 1;
+        });
+        bench
+            .store
+            .delete_forever(asked.ask.unwrap())
+            .await
+            .unwrap();
+        if was_cut_off {
+            let folders = bench.store.folders(bench.account).await.unwrap();
+            let bin = folders
+                .iter()
+                .find(|one| one.role == FolderRole::DeletedItems);
+            let bin = bin.unwrap().id;
+            bench.store.restart_message_sync(bin).await.unwrap();
+        }
+        if runs {
+            bench.engine.as_ref().unwrap().changed();
+            bench.engine.as_ref().unwrap().refresh();
+        } else {
+            bench.start().await;
+        }
+        let began = Instant::now();
+        while bench.store.waiting_steps().await.unwrap() > 0 {
+            assert!(began.elapsed() < PATIENCE, "it waits for ever");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let failures = bench.store.take_failures().await.unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, FailureReason::MovedElsewhere);
+        assert_eq!(bench.store.take_failures().await.unwrap(), []);
+        bench.stop().await;
+    }
+}
+
 /// A server that says `OK` and does nothing is told a few times, with pauses, and then the user hears of it. The mail stays.
 #[tokio::test]
 async fn a_server_that_only_says_ok_is_not_told_for_ever() {
@@ -367,7 +430,7 @@ async fn a_busy_server_ends_no_change() {
         let mut bench = Bench::new(2).await;
         capabilities.clone_into(&mut bench.fake.state().capabilities);
         bench.start().await;
-        for _ in 0..15 {
+        for _ in 0..40 {
             let busy = Trick::Say(format!("{{tag}} {says}\r\n"));
             bench.fake.trick(command, busy);
         }
@@ -386,10 +449,13 @@ async fn a_busy_server_ends_no_change() {
         let began = Instant::now();
         while bench.store.waiting_steps().await.unwrap() > 0 {
             assert!(began.elapsed() < PATIENCE, "{command} {says}: it waits");
+            // The server answers what it is asked meanwhile, so what it doesn't do waits by itself.
+            bench.time_passes();
+            bench.engine.as_ref().unwrap().changed();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(bench.store.take_failures().await.unwrap(), [], "{says}");
-        assert!(bench.fake.count(command) > 15, "{command} {says}");
+        assert!(bench.fake.count(command) > 40, "{command} {says}");
         if is_flag {
             assert!(bench.fake.inbox(|inbox| {
                 let mut mails = inbox.mails.iter();
@@ -423,6 +489,9 @@ async fn a_long_outage_ends_no_change() {
     let began = Instant::now();
     while bench.store.waiting_steps().await.unwrap() > 0 {
         assert!(began.elapsed() < PATIENCE, "it still waits");
+        // The server answers what it is asked meanwhile, so what it doesn't do waits by itself.
+        bench.time_passes();
+        bench.engine.as_ref().unwrap().changed();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(bench.store.take_failures().await.unwrap(), []);

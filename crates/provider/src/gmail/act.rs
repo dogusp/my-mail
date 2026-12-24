@@ -42,12 +42,22 @@ enum Verdict {
 /// Google (<https://developers.google.com/workspace/gmail/api/guides/handle-errors>) names 500 "Backend error", 502 "Bad gateway", 503
 /// "Service unavailable" and 504 "Gateway timeout", and gives the same advice for all, to try again after longer and longer waits. It also
 /// says that a request for something unsupported can end in any of them. So only a 500 counts as this message's; the others wait for the
-/// service, and [`Stop`] sees to it that they do not hold up the other messages.
+/// service, and [`Stop`] sees to it that they do not hold up the other messages. **A service without time ends no change**, however often
+/// it says so of the same message, and whatever it answers for others: the store lets the others go past it.
 fn is_of_the_service(error: &GmailError) -> bool {
     error.retry_after().is_some()
         || error
             .service_error()
             .is_none_or(|error| error.status() != 500)
+}
+
+/// Whether the service had no time, and did not say until when. The other messages are still sent then.
+fn is_away(error: &GmailError) -> bool {
+    error.kind() == ErrorKind::ServiceUnavailable
+        && error
+            .service_error()
+            .is_some_and(|error| error.status() != 500)
+        && error.retry_after().is_none()
 }
 
 fn verdict(error: &GmailError) -> Verdict {
@@ -133,7 +143,7 @@ impl Labelling {
     }
 }
 
-/// One change of a message: what it does, or what came of it before anything was sent.
+/// One change of a message: what it does, or what came of it.
 type Step = Result<Labelling, Sent>;
 
 /// A message with its changes.
@@ -159,6 +169,14 @@ impl Piece {
             }
         }
     }
+}
+
+/// The labels a message has now.
+enum On {
+    Labels(Vec<LabelId>),
+    Gone,
+    /// Gmail does not say; this came of the change.
+    Unread(Sent),
 }
 
 /// What came of a request for one message.
@@ -188,14 +206,15 @@ struct Stop {
     sending: Option<Arc<GmailError>>,
     /// Of a question asked in between.
     asking: Option<ProviderError>,
-    /// The service had no time for a message, and did not say until when. That may be the message's after all, so others are tried,
-    /// until it says so again.
+    /// The service had no time for a message, and did not say until when.
     away: Option<Arc<GmailError>>,
-    /// How many requests found it so.
+    /// How many requests it had no time for as a whole, whatever was in them.
     away_times: usize,
+    /// It had no time to say which labels a message has.
+    unread: Option<GmailError>,
 }
 
-/// After how many such requests it is the service for certain.
+/// After how many requests that failed as a whole it is away for certain.
 const AWAY: usize = 2;
 
 impl Stop {
@@ -218,15 +237,12 @@ impl Stop {
             Verdict::Failing => Outcome::Failing,
             Verdict::Gone => Outcome::Gone,
             Verdict::Trouble => {
-                let is_away = error.kind() == ErrorKind::ServiceUnavailable
-                    && error.service_error().is_some()
-                    && error.retry_after().is_none();
-                let which = if is_away {
+                let trouble = if is_away(&error) {
                     &mut self.away
                 } else {
                     &mut self.sending
                 };
-                which.get_or_insert(error);
+                trouble.get_or_insert(error);
                 Outcome::Unknown
             }
         }
@@ -236,7 +252,10 @@ impl Stop {
         let error = match (self.sending, self.asking) {
             (Some(error), _) => error,
             (None, Some(asking)) => return Some(asking),
-            (None, None) => self.away?,
+            (None, None) => match self.away {
+                Some(error) => error,
+                None => return self.unread.map(ProviderError::from),
+            },
         };
         // Everyone who was told of it has looked at it by now.
         let error = Arc::try_unwrap(error).unwrap_or_else(GmailError::OutcomeUnknown);
@@ -340,7 +359,10 @@ impl GmailMailbox {
                     Some(piece) => piece
                         .steps
                         .into_iter()
-                        .map(|step| step.err().unwrap_or(Sent::Done))
+                        .map(|step| match step {
+                            Ok(_) => Sent::Done,
+                            Err(sent) => sent,
+                        })
                         .collect(),
                     None => vec![Sent::Unknown; work.sends.len()],
                 };
@@ -367,23 +389,11 @@ impl GmailMailbox {
             })
             .filter_map(|one| message_id(&one.server_id))
             .collect();
-        let mut now: HashMap<MessageId, Vec<LabelId>> = HashMap::new();
-        if !with_categories.is_empty() {
-            let found = self.client.message_labels(&with_categories).await?;
-            let labels = self.labels_of(found.iter().flatten()).await?;
-            tracing::trace!(labels = labels.categories().len(), "the labels of now");
-            now.extend(
-                found
-                    .into_iter()
-                    .flatten()
-                    .map(|message| (message.id, message.labels)),
-            );
-        }
+        let now = self.labels_on(&with_categories, stop).await?;
         let mut pieces = Vec::with_capacity(work.len());
         for one in work {
             let id = message_id(&one.server_id);
-            let has_categories = |id: &MessageId| with_categories.contains(id);
-            let Some(id) = id.filter(|id| !has_categories(id) || now.contains_key(id)) else {
+            let Some(id) = id.filter(|id| !matches!(now.get(id), Some(On::Gone))) else {
                 result.gone.push(one.server_id.clone());
                 pieces.push(None);
                 continue;
@@ -406,15 +416,48 @@ impl GmailMailbox {
                             Err(Sent::Refused(FailureReason::FolderGone, None))
                         }
                     }
-                    Send::Categories(names) => {
-                        let has = now.get(&id).map(Vec::as_slice).unwrap_or_default();
-                        self.categories_of(names, has, stop).await?
-                    }
+                    Send::Categories(names) => match now.get(&id) {
+                        Some(On::Labels(has)) => self.categories_of(names, has, stop).await?,
+                        // Its other changes need none of this.
+                        Some(On::Unread(sent)) => Err(sent.clone()),
+                        Some(On::Gone) | None => Err(Sent::Unknown),
+                    },
                 });
             }
             pieces.push(Some(Piece { id, steps }));
         }
         Ok(pieces)
+    }
+
+    /// Which labels these messages have. One that Gmail does not say it of keeps nobody else waiting.
+    async fn labels_on(
+        &self,
+        ids: &[MessageId],
+        stop: &mut Stop,
+    ) -> Result<HashMap<MessageId, On>, ProviderError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let found = self.client.message_labels_each(ids).await?;
+        self.labels_of(found.iter().flatten().flatten()).await?;
+        let mut on = HashMap::with_capacity(ids.len());
+        for (id, found) in ids.iter().zip(found) {
+            let what = match found {
+                Ok(Some(message)) => On::Labels(message.labels),
+                Ok(None) => On::Gone,
+                Err(error) if is_away(&error) => {
+                    stop.unread.get_or_insert(error);
+                    On::Unread(Sent::Unknown)
+                }
+                Err(error) if !matches!(verdict(&error), Verdict::Trouble) => {
+                    tracing::debug!(%error, "the labels of a message could not be read");
+                    On::Unread(Sent::Failing)
+                }
+                Err(error) => return Err(error.into()),
+            };
+            on.insert(id.clone(), what);
+        }
+        Ok(on)
     }
 
     /// Which labels give a message that `has` some these categories. One that is not there is made.
@@ -608,29 +651,53 @@ impl GmailMailbox {
 
     /// Nothing is deleted for good here; how the messages are now is said.
     pub(crate) async fn delete_forever(&self, work: Vec<DeletionWork>) -> Deleted {
-        let ids = work.into_iter().map(|one| one.server_id).collect();
-        match self.ask(ids).await {
-            Ok(told) => Deleted {
-                results: told
-                    .into_iter()
-                    .map(|(id, told)| {
-                        let result = match told {
-                            Told::Is(Answer::Gone) => DeletionResult::Gone,
-                            Told::Is(there) => {
-                                DeletionResult::Refused(FailureReason::NotAllowed, None, there)
-                            }
-                            Told::NotFound | Told::Nothing => DeletionResult::Failing(None),
-                        };
-                        (id, result)
-                    })
-                    .collect(),
-                stopped: None,
-            },
-            Err(error) => Deleted {
-                results: Vec::new(),
-                stopped: Some(error),
-            },
+        let mut deleted = Deleted::default();
+        if let Err(error) = self.for_good(work, &mut deleted).await {
+            deleted.stopped = Some(error);
         }
+        deleted
+    }
+
+    async fn for_good(
+        &self,
+        work: Vec<DeletionWork>,
+        deleted: &mut Deleted,
+    ) -> Result<(), ProviderError> {
+        let ids: Vec<(ServerId, Option<MessageId>)> = work
+            .into_iter()
+            .map(|one| {
+                let id = message_id(&one.server_id);
+                (one.server_id, id)
+            })
+            .collect();
+        let known: Vec<MessageId> = ids.iter().filter_map(|(_, id)| id.clone()).collect();
+        let found = self.client.message_summaries_each(&known).await?;
+        let labels = self.labels_of(found.iter().flatten().flatten()).await?;
+        let mut found = found.into_iter();
+        for (server_id, id) in ids {
+            // What is no id of Gmail's is not there.
+            let found = id.and_then(|_| found.next()).unwrap_or(Ok(None));
+            let result = match found {
+                Ok(None) => DeletionResult::Gone,
+                Ok(Some(message)) => match is(&message, &labels) {
+                    Told::Is(there @ Answer::There(..)) => {
+                        DeletionResult::Refused(FailureReason::NotAllowed, None, there)
+                    }
+                    Told::Is(Answer::Gone) => DeletionResult::Gone,
+                    Told::NotFound | Told::Nothing => DeletionResult::Failing(None),
+                },
+                Err(error) if !matches!(verdict(&error), Verdict::Trouble) => {
+                    DeletionResult::Failing(None)
+                }
+                // It is no try of this one, and the others are told.
+                Err(error) => {
+                    deleted.stopped.get_or_insert(error.into());
+                    continue;
+                }
+            };
+            deleted.results.push((server_id, result));
+        }
+        Ok(())
     }
 
     /// Sends one change of the list of labels.
@@ -724,19 +791,17 @@ fn outcomes_of(
     marked: Result<Vec<Marked>, GmailError>,
     stop: &mut Stop,
 ) -> Vec<Outcome> {
-    let before = stop.away.take();
-    let outcomes = match marked {
+    match marked {
         Ok(marked) => marked.into_iter().map(|one| stop.outcome(one)).collect(),
+        // Nothing in the request was looked at.
         Err(error) => {
+            stop.away_times += usize::from(is_away(&error));
             let error = Arc::new(error);
             ids.iter()
                 .map(|_| stop.outcome(Marked::Failed(Arc::clone(&error))))
                 .collect()
         }
-    };
-    stop.away_times += usize::from(stop.away.is_some());
-    stop.away = before.or(stop.away.take());
-    outcomes
+    }
 }
 
 fn category_trouble(error: GmailError) -> Result<CategorySent, ProviderError> {

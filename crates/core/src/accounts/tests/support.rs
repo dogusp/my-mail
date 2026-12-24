@@ -12,12 +12,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use my_mail_auth::{
     AccountIdentity, AccountSecret, Ask, AuthConfig, Authenticator, CredentialStoreError,
-    IdentityPlatform, RefreshToken, RetryPolicy, SystemError,
+    IdentityPlatform, KeyEntry, RefreshToken, RetryPolicy, SystemError,
 };
 use my_mail_model::{
     Account, AccountId, Capabilities, Identity, IdentityKey, MailServers, NewAccount,
 };
 use my_mail_store::{NotOnServer, Store, StoreError};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -492,6 +493,8 @@ pub(super) struct FakeVault {
     tokens: Mutex<HashMap<IdentityKey, String>>,
     /// The passwords of the others.
     secrets: Mutex<HashMap<Identity, AccountSecret>>,
+    /// The passphrases of private keys.
+    passphrases: Mutex<HashMap<KeyEntry, SecretString>>,
     failures: Mutex<HashMap<Op, VecDeque<CredentialStoreError>>>,
     gates: Mutex<HashMap<Op, oneshot::Receiver<()>>>,
     calls: Mutex<Vec<Op>>,
@@ -536,6 +539,14 @@ impl FakeVault {
     /// The user opens the keyring in the next window (`true`), or closes that window.
     pub(super) fn will_answer(&self, opens: bool) {
         self.answers.lock().unwrap().push_back(opens);
+    }
+
+    /// Open, after asking the user if that is allowed.
+    async fn opened(&self, ask: Ask) -> Result<(), CredentialStoreError> {
+        match ask {
+            Ask::User => self.unlock().await,
+            Ask::Nobody => self.check().await,
+        }
     }
 
     /// How often the system's window came up.
@@ -685,6 +696,40 @@ impl Vault for FakeVault {
             self.tokens.lock().unwrap().remove(key);
         }
         self.secrets.lock().unwrap().remove(account);
+        Ok(())
+    }
+
+    async fn save_passphrase(
+        &self,
+        entry: KeyEntry,
+        passphrase: &SecretString,
+        ask: Ask,
+    ) -> Result<(), CredentialStoreError> {
+        self.enter(Op::Save).await?;
+        self.opened(ask).await?;
+        let mut all = self.passphrases.lock().unwrap();
+        all.insert(entry, passphrase.clone());
+        Ok(())
+    }
+
+    async fn load_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> Result<Option<SecretString>, CredentialStoreError> {
+        self.enter(Op::Load).await?;
+        self.opened(ask).await?;
+        Ok(self.passphrases.lock().unwrap().get(&entry).cloned())
+    }
+
+    async fn delete_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> Result<(), CredentialStoreError> {
+        self.enter(Op::Delete).await?;
+        self.opened(ask).await?;
+        self.passphrases.lock().unwrap().remove(&entry);
         Ok(())
     }
 

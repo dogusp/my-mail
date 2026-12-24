@@ -2,6 +2,8 @@
 //! Graph: folders and messages come in, the list is walked, filtered and expanded with the
 //! keyboard, changes on the server appear, and what goes wrong is said and got over.
 
+// The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 mod desk;

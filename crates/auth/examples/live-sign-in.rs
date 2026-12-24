@@ -9,13 +9,12 @@
 //! ```
 //!
 //! It signs in with my-mail's own registration through the real Microsoft identity platform, opens
-//! the sign-in page through the freedesktop `OpenURI` portal (no process is started; if the portal
-//! is not there, open the printed address yourself) and waits until the browser comes back, or
+//! the sign-in page in the browser, on Linux through the freedesktop `OpenURI` portal (no process is
+//! started; if that fails, open the printed address yourself) and waits until the browser comes back, or
 //! Ctrl+C. Use the test accounts only. Nothing it prints names the account or holds a token.
 
 #![allow(clippy::print_stdout, reason = "a command-line tool talks to its user")]
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
@@ -47,8 +46,18 @@ fn describe(error: &AuthError) -> String {
     text
 }
 
+/// Asks the system to open `uri` in the user's browser.
+#[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::unused_async, reason = "the same on every system")]
+async fn open_in_browser(uri: &str) -> Result<(), my_mail_system::opener::OpenError> {
+    my_mail_system::opener::open_link(uri)
+}
+
 /// Asks the `OpenURI` portal to open `uri` in the user's browser.
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn open_in_browser(uri: &str) -> zbus::Result<()> {
+    use std::collections::HashMap;
+
     let connection = zbus::Connection::session().await?;
     connection
         .call_method(

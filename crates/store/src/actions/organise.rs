@@ -21,8 +21,9 @@ use my_mail_model::{
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
+use super::pace::{self, Turn};
 use super::value::{Field, Value};
-use super::{Touched, steps};
+use super::{Touched, folder_order, steps};
 use crate::StoreError;
 use crate::db::Db;
 use crate::folders::role_to_column;
@@ -359,7 +360,7 @@ fn place(db: Db<'_>, known: &Known, to: &Placed, step: i64) -> Result<(), StoreE
         "INSERT INTO folder_changes (folder_id, step_id, server_name, server_parent, server_hidden) \
          SELECT id, ?2, name, parent_server_id, is_hidden FROM folders WHERE id = ?1 \
          ON CONFLICT (folder_id) DO UPDATE SET step_id = excluded.step_id, tries = 0, \
-         retry_at = NULL",
+         retry_at = NULL, turn = NULL, held_until = NULL",
         params![known.id, step],
     )?;
     db.run(
@@ -507,7 +508,7 @@ pub(crate) fn delete_folder_forever(
         "INSERT INTO folder_changes (folder_id, step_id, forever, bin, server_name, server_parent, \
          server_hidden) SELECT id, ?2, 1, ?3, name, parent_server_id, is_hidden FROM folders \
          WHERE id = ?1 ON CONFLICT (folder_id) DO UPDATE SET forever = 1, bin = excluded.bin, \
-         step_id = excluded.step_id, tries = 0, retry_at = NULL",
+         step_id = excluded.step_id, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL",
         params![id, step, bin.unwrap_or_default()],
     )?;
     db.run("UPDATE folders SET is_hidden = 1 WHERE id = ?1", [id])?;
@@ -649,7 +650,7 @@ fn become_real(
         params![id, real],
     )?;
     db.run(
-        "UPDATE folder_changes SET created = 0, unsure = 0, tries = 0, retry_at = NULL \
+        "UPDATE folder_changes SET created = 0, unsure = 0, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL \
          WHERE folder_id = ?1",
         [id],
     )?;
@@ -811,17 +812,23 @@ pub(crate) fn folder_work(
     db: Db<'_>,
     account: &str,
     now: Timestamp,
+    turn: Turn,
 ) -> Result<Option<FolderWork>, StoreError> {
     // A folder in one that is not made yet waits for it. One to be deleted for good is first made and
     // moved as the user had it, and then waits for its messages and the folders in it, those that
     // are to be deleted as well as those the user took out.
+    let waiting = folder_order::waiting(db, account)?
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     let row = db.first(
-        "SELECT f.id, f.server_id, f.name, f.parent_server_id, c.created, c.renamed, c.moved, \
+        &format!("SELECT f.id, f.server_id, f.name, f.parent_server_id, c.created, c.renamed, c.moved, \
          c.unsure, c.server_name, c.server_parent, \
          (SELECT b.server_id FROM folders AS b WHERE b.id = c.bin), coalesce((SELECT p.role FROM folders AS p \
            WHERE p.account_id = f.account_id AND p.server_id = f.parent_server_id), '') \
          FROM folder_changes AS c JOIN folders AS f ON f.id = c.folder_id \
-         WHERE f.account_id = ?1 AND (c.retry_at IS NULL OR c.retry_at <= ?2) \
+         WHERE f.account_id = ?1 AND {} AND f.id NOT IN ({waiting}) AND (c.retry_at IS NULL OR c.retry_at <= ?2) \
          AND (c.created = 0 OR coalesce(c.server_parent, '') NOT LIKE 'my-mail:new:%') \
          AND (c.created = 1 OR c.moved = 0 OR coalesce(f.parent_server_id, '') \
               NOT LIKE 'my-mail:new:%') \
@@ -835,7 +842,7 @@ pub(crate) fn folder_work(
               AND NOT EXISTS (SELECT 1 FROM folders AS i JOIN folder_changes AS x \
                 ON x.folder_id = i.id AND x.forever = 1 WHERE i.account_id = f.account_id \
                 AND i.parent_server_id = f.server_id))) \
-         ORDER BY c.step_id, c.created DESC, f.id LIMIT 1",
+         ORDER BY c.step_id, c.created DESC, f.id LIMIT 1", turn.of("c", now)),
         params![account, now.unix_millis()],
         |row| {
             Ok((
@@ -908,6 +915,7 @@ pub(crate) fn folder_done(
         return Ok(());
     };
     touched.account(&known.account);
+    pace::answered(db, &known.account)?;
     let made = matches!(result, FolderResult::Made(_));
     match result {
         FolderResult::Now(remote) | FolderResult::Made(remote) => {
@@ -935,7 +943,7 @@ pub(crate) fn folder_done(
                 params![id, name, parent, hidden],
             )?;
             db.run(
-                "UPDATE folder_changes SET unsure = 0, tries = 0, retry_at = NULL \
+                "UPDATE folder_changes SET unsure = 0, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL \
                  WHERE folder_id = ?1",
                 [id],
             )?;
@@ -962,7 +970,7 @@ pub(crate) fn folder_done(
         FolderResult::MovedElsewhere(remote) => {
             let step: Option<i64> = db.first(
                 "UPDATE folder_changes SET forever = 0, bin = NULL, unsure = 0, tries = 0, \
-                 retry_at = NULL WHERE folder_id = ?1 RETURNING step_id",
+                 retry_at = NULL, turn = NULL, held_until = NULL WHERE folder_id = ?1 RETURNING step_id",
                 [id],
                 |row| row.get(0),
             )?;
@@ -996,7 +1004,7 @@ pub(crate) fn folder_done(
             )?;
             if let Some(retry_at) = super::queue::retry_at(tries.unwrap_or(1), now) {
                 db.run(
-                    "UPDATE folder_changes SET retry_at = ?2 WHERE folder_id = ?1",
+                    "UPDATE folder_changes SET retry_at = ?2, turn = NULL, held_until = NULL WHERE folder_id = ?1",
                     params![id, retry_at.unix_millis()],
                 )?;
                 return Ok(());
@@ -1153,11 +1161,11 @@ pub(crate) fn set_category(
             "INSERT INTO categories (account_id, name_key, name, wanted, colour, step_id) \
              VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT DO UPDATE SET wanted = 1, \
              name = CASE WHEN server_id IS NULL THEN excluded.name ELSE name END, \
-             colour = excluded.colour, step_id = excluded.step_id, tries = 0, retry_at = NULL",
+             colour = excluded.colour, step_id = excluded.step_id, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL",
             params![account, key, to.name, to.colour, step],
         )?,
         None => db.run(
-            "UPDATE categories SET wanted = 0, step_id = ?3, tries = 0, retry_at = NULL \
+            "UPDATE categories SET wanted = 0, step_id = ?3, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL \
              WHERE account_id = ?1 AND name_key = ?2",
             params![account, key, step],
         )?,
@@ -1191,6 +1199,7 @@ pub(crate) fn heard_categories(
     account: &str,
     list: &[RemoteCategory],
 ) -> Result<bool, StoreError> {
+    pace::answered(db, account)?;
     let before = categories(db, account)?;
     let mut keys = Vec::with_capacity(list.len());
     for remote in list {
@@ -1271,11 +1280,12 @@ pub(crate) fn category_work(
     db: Db<'_>,
     account: &str,
     now: Timestamp,
+    turn: Turn,
 ) -> Result<Option<CategoryWork>, StoreError> {
     let row = db.first(
-        "SELECT name, name_key, wanted, colour, server_id, unsure FROM categories \
-         WHERE account_id = ?1 AND step_id IS NOT NULL AND (retry_at IS NULL OR retry_at <= ?2) \
-         ORDER BY step_id, name_key LIMIT 1",
+        &format!("SELECT name, name_key, wanted, colour, server_id, unsure FROM categories AS c \
+         WHERE account_id = ?1 AND step_id IS NOT NULL AND {} AND (retry_at IS NULL OR retry_at <= ?2) \
+         ORDER BY step_id, name_key LIMIT 1", turn.of("c", now)),
         params![account, now.unix_millis()],
         |row| {
             Ok((
@@ -1332,12 +1342,13 @@ pub(crate) fn category_done(
     result: CategoryResult,
     now: Timestamp,
 ) -> Result<(), StoreError> {
+    pace::answered(db, account)?;
     let key = name.key();
     let (reason, details) = match result {
         CategoryResult::Now(remote) => {
             db.run(
                 "UPDATE categories SET server_id = ?3, server_colour = ?4, unsure = 0, tries = 0, \
-                 retry_at = NULL WHERE account_id = ?1 AND name_key = ?2",
+                 retry_at = NULL, turn = NULL, held_until = NULL WHERE account_id = ?1 AND name_key = ?2",
                 params![
                     account,
                     key,
@@ -1365,7 +1376,7 @@ pub(crate) fn category_done(
             )?;
             if let Some(retry_at) = super::queue::retry_at(tries.unwrap_or(1), now) {
                 db.run(
-                    "UPDATE categories SET retry_at = ?3 WHERE account_id = ?1 AND name_key = ?2",
+                    "UPDATE categories SET retry_at = ?3, turn = NULL, held_until = NULL WHERE account_id = ?1 AND name_key = ?2",
                     params![account, key, retry_at.unix_millis()],
                 )?;
                 return Ok(());
@@ -1384,7 +1395,7 @@ pub(crate) fn category_done(
     }
     db.run(
         "UPDATE categories SET unsure = 0, step_id = NULL, wanted = server_id IS NOT NULL, \
-         colour = server_colour, tries = 0, retry_at = NULL \
+         colour = server_colour, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL \
          WHERE account_id = ?1 AND name_key = ?2",
         [account, &key],
     )?;
@@ -1449,7 +1460,7 @@ pub(crate) fn set_sender(
         db.run(
             "INSERT INTO sender_rules (account_id, address_key, address, name, wanted, step_id) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO UPDATE SET wanted = excluded.wanted, \
-             step_id = excluded.step_id, tries = 0, retry_at = NULL",
+             step_id = excluded.step_id, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL",
             params![account, key, address, name, to, step],
         )?;
     }
@@ -1465,11 +1476,15 @@ pub(crate) fn sender_work(
     db: Db<'_>,
     account: &str,
     now: Timestamp,
+    turn: Turn,
 ) -> Result<Option<SenderWork>, StoreError> {
     let row = db.first(
-        "SELECT address, name, wanted, known FROM sender_rules WHERE account_id = ?1 \
-         AND step_id IS NOT NULL AND (retry_at IS NULL OR retry_at <= ?2) \
+        &format!(
+            "SELECT address, name, wanted, known FROM sender_rules AS r WHERE account_id = ?1 \
+         AND step_id IS NOT NULL AND {} AND (retry_at IS NULL OR retry_at <= ?2) \
          ORDER BY step_id, address_key LIMIT 1",
+            turn.of("r", now)
+        ),
         params![account, now.unix_millis()],
         |row| {
             Ok((
@@ -1505,6 +1520,7 @@ pub(crate) fn sender_done(
     result: SenderResult,
     now: Timestamp,
 ) -> Result<(), StoreError> {
+    pace::answered(db, account)?;
     let key = work.sender.address.key();
     let column = |to: Option<Classification>| {
         to.map(|to| match to {
@@ -1524,7 +1540,7 @@ pub(crate) fn sender_done(
         SenderResult::Done => {
             // Unless the user changed it again meanwhile.
             db.run(
-                "UPDATE sender_rules SET step_id = NULL, tries = 0, retry_at = NULL \
+                "UPDATE sender_rules SET step_id = NULL, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL \
                  WHERE account_id = ?1 AND address_key = ?2 AND wanted IS ?3",
                 params![account, key, column(work.wanted)],
             )?;
@@ -1539,7 +1555,7 @@ pub(crate) fn sender_done(
             )?;
             if let Some(retry_at) = super::queue::retry_at(tries.unwrap_or(1), now) {
                 db.run(
-                    "UPDATE sender_rules SET retry_at = ?3 \
+                    "UPDATE sender_rules SET retry_at = ?3, turn = NULL, held_until = NULL \
                      WHERE account_id = ?1 AND address_key = ?2",
                     params![account, key, retry_at.unix_millis()],
                 )?;

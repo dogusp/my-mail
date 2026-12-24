@@ -666,10 +666,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE message_shadows ADD COLUMN looks INTEGER NOT NULL DEFAULT 0 CHECK (looks >= 0);
     ALTER TABLE message_arrivals ADD COLUMN came_from INTEGER REFERENCES folders (id) ON DELETE SET NULL;
     ALTER TABLE messages ADD COLUMN named_after INTEGER NOT NULL DEFAULT 0;",
+    // 23: whose turn it is with a server that has no time, and since when a change waits (`actions/pace.rs`); and the numbering a
+    // folder was looked through with (`ids.rs`).
+    crate::actions::pace::SCHEMA,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 22;
+pub const SCHEMA_VERSION: u32 = 23;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -951,6 +954,7 @@ pub(crate) mod tests {
                 "favourite_folders",
                 "folder_changes",
                 "folder_list_sync",
+                "folder_numberings",
                 "folders",
                 "loose_contents",
                 "mailbox_missing",
@@ -982,6 +986,7 @@ pub(crate) mod tests {
                 "search_prints",
                 "search_queue",
                 "sender_rules",
+                "sending_pace",
                 "signature_choices",
                 "signatures",
                 "snoozed_folders",
@@ -1032,7 +1037,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 22] = [
+    pub(crate) const ROWS: [&str; 23] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1133,7 +1138,38 @@ pub(crate) mod tests {
              UPDATE message_shadows SET looks = 3;
              UPDATE message_arrivals SET came_from = folder_id;
              UPDATE messages SET named_after = 9;",
+            "INSERT INTO sending_pace SELECT id, 1, 1, 1, 1 FROM accounts;
+             UPDATE message_shadows SET turn = 1;
+             UPDATE message_shadows SET held_until = 7;
+             UPDATE message_deletions SET turn = 1;
+             UPDATE folder_changes SET turn = 1;
+             UPDATE categories SET turn = 1;
+             UPDATE sender_rules SET turn = 1;
+             UPDATE action_steps SET begun_at = 5;
+             INSERT INTO folder_numberings SELECT id, 'f.', 'f.2.' FROM folders;",
     ];
+
+    /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
+    #[test]
+    fn migration_23_lets_old_steps_wait_from_now_on() {
+        let mut connection = memory();
+        for (step, data) in ROWS[..22].iter().enumerate() {
+            migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..=step]).unwrap();
+            connection.execute_batch(data).unwrap();
+        }
+        // SQLite's time is in whole seconds.
+        let before = my_mail_model::Timestamp::now().unix_millis() - 1000;
+        migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..23]).unwrap();
+        let after = my_mail_model::Timestamp::now().unix_millis();
+        let (first, last): (i64, i64) = connection
+            .query_row(
+                "SELECT min(begun_at), max(begun_at) FROM action_steps",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(before <= first && last <= after);
+    }
 
     /// What waits in the outbox from before is agreed to as it is, without the files that were taken out.
     #[test]
@@ -1286,7 +1322,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 57);
+        assert_eq!(tables.len(), 59);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

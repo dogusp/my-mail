@@ -19,7 +19,7 @@ use my_mail_model::{
 };
 use rusqlite::{Connection, params};
 
-use crate::actions::{self, deletions, overlay};
+use crate::actions::{self, deletions, overlay, pace};
 use crate::db::Db;
 use crate::messages::{self, Written};
 use crate::missing::MissingMessage;
@@ -359,6 +359,7 @@ pub(crate) fn apply(
     actions::transaction(connection, path, |db| {
         folders::require_account(db.connection, db.path, account)?;
         let key = account.to_string();
+        pace::heard(db, &key)?;
         forget_folders(db, &key)?;
         let state = sync::begin_page(db.connection, db.path, Scope::Mailbox, &key)?;
         let mut work = Page {
@@ -418,12 +419,14 @@ pub(crate) fn due(
     limit: usize,
 ) -> Result<Vec<MissingMessage>, StoreError> {
     db.all(
-        "SELECT server_id, tries FROM mailbox_missing WHERE account_id = ?1 AND retry_at <= ?2 \
+        "SELECT server_id, tries FROM mailbox_missing WHERE account_id = ?1 AND (retry_at <= ?2 OR retry_at > ?2 + ?4) \
          ORDER BY retry_at, server_id LIMIT ?3",
         params![
             account.to_string(),
             now.unix_millis(),
-            i64::try_from(limit).unwrap_or(i64::MAX)
+            i64::try_from(limit).unwrap_or(i64::MAX),
+            // Noted while the clock was set ahead.
+            pace::LONGEST_RETRY_MILLIS
         ],
         |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
     )?

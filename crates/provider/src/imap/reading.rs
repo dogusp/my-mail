@@ -882,6 +882,8 @@ pub(crate) fn body_of(mime: &Mime) -> Body {
         reply_to: message.reply_to().mailboxes,
         bcc: message.bcc().mailboxes,
         web_link: None,
+        // The list said it, from the parts.
+        meeting: None,
         is_whole: true,
     }
 }

@@ -96,6 +96,9 @@ pub struct NewsPage {
     pub news: Vec<MessageNews>,
     /// Where to go on: with the next page of this round, or with the next round.
     pub cursor: DeltaCursor,
+    /// While everything is read for the first time: this page has what happened meanwhile, and a message that is new in it has just
+    /// come in.
+    pub is_live: bool,
 }
 
 /// What a page says of one message.
@@ -162,6 +165,8 @@ pub struct Heard {
 /// [`Store::match_renumbered`](my_mail_store::Store::match_renumbered).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenumberedPart {
+    /// What every id of the folder begins with, in this numbering and any other.
+    pub every: String,
     /// What every id begins with now.
     pub numbering: String,
     /// The messages, as far as they can be recognised.

@@ -7,14 +7,17 @@
 //! The entry is JSON: `{"my_mail": 1, "entries": {"<name>": {"secret": "…", "account": "…"}}}`. What a newer my-mail
 //! added to it stays when this one writes it, and so does an account that can't be read: it says so when it is asked for, and
 //! the others are not touched. An entry that can't be read as a whole is never written over; only when the user is there and
-//! an account is to be deleted (which is how a new sign-in replaces what is broken) does it go, with everything in it. It helps
-//! nobody, and nothing else would ever bring the accounts back.
+//! an account is to be deleted (which is how a new sign-in replaces what is broken) does it go, with every sign-in in it. It helps
+//! nobody, and nothing else would ever bring the accounts back. **The passphrases of private keys are looked for in it
+//! first** and stay: a sign-in can be done again, and a key without its passphrase never opens again.
 
 use std::collections::BTreeMap;
 
 use secrecy::zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use super::{is_key, start_of_keys};
 
 const VERSION: u64 = 1;
 
@@ -80,20 +83,27 @@ pub(super) fn save<E: Entry>(
 }
 
 /// Removes the secret filed as `name`, also one that can't be read. When this succeeds, it is gone. When the whole entry can't
-/// be read, twice, and `is_user` waits for this, everything goes: the other accounts then ask to be signed in to again.
+/// be read, twice, and `may_replace` says so, every sign-in goes: the other accounts then ask to be signed in to again. What can
+/// still be read of the passphrases of keys stays.
 pub(super) fn delete<E: Entry>(
     entry: &E,
     name: &str,
-    is_user: bool,
+    may_replace: bool,
 ) -> Result<(), Trouble<E::Error>> {
     let broken = |all: &Result<All, _>| matches!(all, Err(Trouble::Unreadable(Unreadable::Broken)));
     let mut all = read(entry);
-    if is_user && broken(&all) {
+    if may_replace && broken(&all) {
         // Once more: an answer that was cut short is no reason to delete anything.
-        all = read(entry);
+        let content = entry.read().map_err(Trouble::System)?;
+        all = parsed(content.as_deref());
         if broken(&all) {
-            tracing::warn!("the broken entry with every sign-in is removed");
-            return entry.delete().map_err(Trouble::System);
+            let left = content.map(|content| All::keys_in(&content));
+            let left = left.unwrap_or_default();
+            tracing::warn!(
+                keys = left.entries.len(),
+                "the broken entry with every sign-in is removed; passphrases of keys were found in it"
+            );
+            return write(entry, &left);
         }
     }
     let mut all = all?;
@@ -105,8 +115,12 @@ pub(super) fn delete<E: Entry>(
 }
 
 fn read<E: Entry>(entry: &E) -> Result<All, Trouble<E::Error>> {
-    match entry.read().map_err(Trouble::System)? {
-        Some(content) => Ok(All::read(&content)?),
+    parsed(entry.read().map_err(Trouble::System)?.as_deref())
+}
+
+fn parsed<E>(content: Option<&Vec<u8>>) -> Result<All, Trouble<E>> {
+    match content {
+        Some(content) => Ok(All::read(content)?),
         None => Ok(All::default()),
     }
 }
@@ -199,6 +213,39 @@ impl All {
             entries: entries.collect(),
             others: written.others,
         })
+    }
+
+    /// The passphrases of keys that stand whole in an entry that is broken: each with its name, whose last part proves that
+    /// nothing of it is missing.
+    fn keys_in(entry: &[u8]) -> Self {
+        let start = serde_json::to_vec(&start_of_keys()).unwrap_or_default();
+        // Without its closing quote.
+        let start = start.strip_suffix(b"\"").unwrap_or_default();
+        let mut found = Self::default();
+        if start.is_empty() {
+            return found;
+        }
+        for at in 0..entry.len() {
+            if !entry[at..].starts_with(start) {
+                continue;
+            }
+            let mut names =
+                serde_json::Deserializer::from_slice(&entry[at..]).into_iter::<String>();
+            let Some(Ok(name)) = names.next() else {
+                continue;
+            };
+            let after = entry[at + names.byte_offset()..].trim_ascii_start();
+            let Some(after) = after.strip_prefix(b":") else {
+                continue;
+            };
+            let mut values = serde_json::Deserializer::from_slice(after).into_iter::<WrittenOne>();
+            if let Some(Ok(one)) = values.next()
+                && is_key(&name)
+            {
+                found.set(name, &Zeroizing::new(one.secret), None);
+            }
+        }
+        found
     }
 
     fn write(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
@@ -442,6 +489,62 @@ mod tests {
         let store = Fake::holding("a token");
         store.fails.set(true);
         assert_eq!(delete(&store, "a", true), Err(Trouble::System("refused")));
+    }
+
+    #[test]
+    fn a_broken_entry_goes_without_the_passphrases_of_keys() {
+        use crate::keyring::KeyEntry;
+        use crate::keyring::system::Place;
+        let key = |number| Place::Key(KeyEntry::from_bytes([number; 16])).name();
+        let (first, second, third) = (key(1), key(2), key(3));
+        let store = Fake::holding(r#"{"my_mail":1,"entries":{}}"#);
+        save(&store, "a", "token", None).unwrap();
+        for (name, secret) in [(&first, "one \"1\""), (&second, "two"), (&third, "three")] {
+            save(&store, name, secret, None).unwrap();
+        }
+        let whole = store.text().unwrap();
+        let broken = Err(Trouble::Unreadable(Unreadable::Broken));
+        for (text, left) in [
+            // Cut off in the last one, damaged at the start, and in the name of the second.
+            (whole[..whole.len() - 8].to_owned(), [true, true, false]),
+            (
+                whole.replacen("{\"my_mail\":1", "\u{0}", 1),
+                [true, true, true],
+            ),
+            (
+                whole[1..].replacen("020202", "020203", 1),
+                [true, false, true],
+            ),
+            (whole[1..].replacen("\"two\"", "7", 1), [true, false, true]),
+            (
+                whole[1..].replacen("\"two\"", "\"two", 1),
+                [true, false, true],
+            ),
+        ] {
+            let store = Fake::holding(&text);
+            // Removing a key replaces nothing: it stays as it is.
+            assert_eq!(delete(&store, &first, false), broken);
+            assert_eq!(store.text().as_deref(), Some(&*text));
+            delete(&store, "a", true).unwrap();
+            assert!(load(&store, "a").unwrap().is_none());
+            // What stands under a damaged name is nobody's.
+            assert!(!store.text().unwrap_or_default().contains("020203"));
+            for ((name, secret), is_left) in
+                [(&first, "one \"1\""), (&second, "two"), (&third, "three")]
+                    .into_iter()
+                    .zip(left)
+            {
+                let found = load(&store, name).unwrap();
+                let expected = is_left.then_some(secret);
+                assert_eq!(
+                    found.as_ref().map(|(secret, _)| secret.as_str()),
+                    expected,
+                    "{text}"
+                );
+            }
+            save(&store, "a", "new", None).unwrap();
+            assert!(load(&store, &first).unwrap().is_some());
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod imap;
 mod paths;
 pub mod post;
 mod reading;
+mod replies;
 mod sync;
 
 pub use changes::{CategorySent, Deleted, FolderSent, MessagesSent, Told};
@@ -27,6 +28,7 @@ pub use client::Client;
 pub use error::{ErrorKind, ProviderError};
 pub use paths::FolderPaths;
 pub use reading::{Body, DownloadError, DownloadProgress, Found, Search};
+pub use replies::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
 pub use sync::{
     FolderChanges, FolderRound, Heard, MessageNews, NewsError, NewsPage, PageOf, Placed,
     RenumberedPart, Roles, Whereabouts, is_elsewhere,

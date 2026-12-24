@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::GmailEndpoint;
 use crate::client::{Call, GmailClient, Partly, Repeat};
-use crate::error::GmailError;
+use crate::error::{ErrorKind, GmailError};
 use crate::ids::{LabelId, MessageId, SystemLabel};
 use crate::multipart::BatchRequest;
 use crate::tokens::AccessTokens;
@@ -166,6 +166,17 @@ pub enum Marked {
     Failed(Arc<GmailError>),
 }
 
+/// Whether a failure of a request about many messages can be that of one among them.
+fn may_be_of_one(error: &GmailError) -> bool {
+    match error.kind() {
+        ErrorKind::ServiceUnavailable => {
+            error.service_error().is_some() && error.retry_after().is_none()
+        }
+        ErrorKind::AccessDenied | ErrorKind::NotFound => true,
+        _ => matches!(error, GmailError::Rejected(_)),
+    }
+}
+
 /// Gives every message its fate. A failure is an error only while nothing was changed: after that
 /// the messages it struck, and those never asked about, are told one by one.
 fn told(
@@ -217,8 +228,8 @@ impl<T: AccessTokens> GmailClient<T> {
                 .await;
             match sent {
                 Ok(()) => marked.extend(chunk.iter().map(|_| Some(Marked::Done))),
-                // One bad id may have refused all: only then is each asked for itself.
-                Err(GmailError::NotFound(_) | GmailError::Rejected(_)) => {
+                // One message may have failed all of them: only then is each asked for itself.
+                Err(error) if may_be_of_one(&error) => {
                     let (each, failed) = self.each(chunk, "modify", 5, Some(&one_by_one)).await;
                     marked.extend(each);
                     stopped = failed;

@@ -63,8 +63,9 @@ pub(crate) fn is_link(error: &io::Error) -> bool {
 }
 
 /// Whether it belongs to the user this process runs as.
-pub(crate) fn is_own(metadata: &Metadata) -> bool {
-    metadata.uid() == rustix::process::geteuid().as_raw()
+#[allow(clippy::unnecessary_wraps)] // The same on every system.
+pub(crate) fn is_own(_file: &File, metadata: &Metadata) -> io::Result<bool> {
+    Ok(metadata.uid() == rustix::process::geteuid().as_raw())
 }
 
 /// Removes the group's and others' access to the open `file`, if it has any (`fchmod`).

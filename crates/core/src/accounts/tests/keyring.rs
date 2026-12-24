@@ -3,13 +3,15 @@
 
 use std::time::Duration;
 
-use my_mail_auth::CredentialStoreError;
+use my_mail_auth::{Ask, CredentialStoreError, KeyEntry};
 use my_mail_graph::{AccessTokens, TokenProblem};
 use my_mail_model::AccountId;
+use secrecy::ExposeSecret as _;
 
-use super::support::{Bench, Door, Op, Person, Refresh, failed, unavailable};
+use super::support::{Bench, Door, FakeVault, Op, Person, Refresh, failed, unavailable};
+use crate::accounts::Bus;
 use crate::accounts::KeyringState::{Locked, Missing, Open, StillLocked};
-use crate::accounts::ports::Vault;
+use crate::accounts::ports::{Keyring, Vault};
 use crate::accounts::tokens::{Seen, TokenError, TokenService};
 use crate::accounts::{AccountAction, AccountSummary, LocalProblem, SignInFailure, SignInState};
 use crate::{Command, Event, ParentWindow, SignInTarget};
@@ -359,4 +361,44 @@ fn what_an_answer_says_about_the_keyring() {
     assert_eq!(of(CredentialStoreError::Dismissed), Some(Seen::Locked));
     assert_eq!(of(unavailable()), Some(Seen::Missing));
     assert_eq!(of(failed()), None);
+}
+
+/// Through the seam: a keyring that is missing or locked never says that a passphrase isn't there.
+#[tokio::test]
+async fn a_passphrase_is_missing_only_in_an_open_keyring() {
+    let entry = KeyEntry::from_bytes([1; 16]);
+    let nowhere = Keyring::new(Bus::Address("unix:path=/nowhere/at-all".to_owned()));
+    for result in [
+        nowhere
+            .load_passphrase(entry, Ask::Nobody)
+            .await
+            .map(|_| ()),
+        nowhere
+            .save_passphrase(entry, &"FAKE".into(), Ask::User)
+            .await,
+        nowhere.delete_passphrase(entry, Ask::Nobody).await,
+    ] {
+        assert!(matches!(result, Err(CredentialStoreError::Unavailable(_))));
+    }
+
+    let vault = std::sync::Arc::new(FakeVault::default());
+    vault
+        .save_passphrase(entry, &"FAKE".into(), Ask::User)
+        .await
+        .unwrap();
+    vault.set_door(Door::Locked);
+    let quiet = vault.load_passphrase(entry, Ask::Nobody).await;
+    assert!(matches!(quiet, Err(CredentialStoreError::Locked)));
+    assert_eq!(vault.windows(), 0);
+    vault.will_answer(true);
+    let found = vault.load_passphrase(entry, Ask::User).await.unwrap();
+    assert_eq!(found.unwrap().expose_secret(), "FAKE");
+    vault.delete_passphrase(entry, Ask::Nobody).await.unwrap();
+    assert!(
+        vault
+            .load_passphrase(entry, Ask::Nobody)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

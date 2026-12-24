@@ -6,6 +6,9 @@
 //!
 //! **One entry for each account**, filed under its [`Identity`], holds an [`AccountSecret`]. An account of Microsoft has
 //! a refresh token there and nothing else.
+//!
+//! **One entry for each passphrase of a private key**, filed under a number by chance ([`KeyEntry`]). The key itself is in
+//! my-mail's database, sealed with it. Whoever looks at the entry learns that my-mail has a key, and not whose.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -16,6 +19,7 @@ use self::system::{Kept, Place, SystemStore as _};
 use crate::account_secret::AccountSecret;
 use crate::ids::{AccountIdentity, parse_identity_key};
 use crate::secret::RefreshToken;
+use secrecy::{ExposeSecret as _, SecretString};
 
 mod system;
 
@@ -65,6 +69,31 @@ impl fmt::Display for LiveTestSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a live-test slot is `work` or `personal`")]
 pub struct UnknownSlot;
+
+/// The entry that has the passphrase of a private key: a number by chance, 32 letters and digits as a text. It is all of the
+/// entry's name that depends on the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyEntry([u8; 16]);
+
+impl KeyEntry {
+    /// The entry with this number.
+    #[must_use]
+    pub const fn from_bytes(number: [u8; 16]) -> Self {
+        Self(number)
+    }
+
+    /// Its number.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl fmt::Display for KeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
 
 /// Whether the user may be asked to unlock the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,6 +154,12 @@ pub enum CredentialStoreError {
     #[error("the keyring holds something unreadable for this account: sign in again")]
     Corrupt,
 
+    /// The stored passphrase of a key is not something my-mail wrote, or not whole. **It is not the same as having none.**
+    #[error(
+        "the keyring holds something unreadable for this key: bring the key in from its backup"
+    )]
+    CorruptKey,
+
     /// A newer my-mail wrote the item. Nothing is wrong with it, and it must not be written over.
     #[error("a newer version of my-mail saved this sign-in: use that version")]
     TooNew,
@@ -136,6 +171,17 @@ pub enum CredentialStoreError {
 
 /// The label a password manager shows for every account but Microsoft's ([`CredentialStore::save_secret`]).
 const LABEL: &str = "my-mail: sign-in of an account";
+
+/// The label a password manager shows for the passphrase of a private key: nothing of whose it is.
+const KEY_LABEL: &str = "my-mail: a key";
+
+/// What is unreadable for a key is no sign-in.
+fn of_key(error: CredentialStoreError) -> CredentialStoreError {
+    match error {
+        CredentialStoreError::Corrupt => CredentialStoreError::CorruptKey,
+        other => other,
+    }
+}
 
 /// The label a password manager shows for an account of Microsoft, as it always was: `my-mail: <address>`.
 fn label(account: &AccountIdentity) -> String {
@@ -282,6 +328,63 @@ impl CredentialStore {
         ask: Ask,
     ) -> Result<(), CredentialStoreError> {
         self.system.delete(Place::Account(identity), ask).await
+    }
+
+    /// Stores (or replaces) the passphrase of a private key. Whoever calls this reads it back before a key depends on it: some
+    /// stores forget what they said they saved.
+    ///
+    /// # Errors
+    ///
+    /// [`CredentialStoreError`] when the store is unavailable, stays locked, or fails; and for an empty passphrase, which is none.
+    pub async fn save_key_passphrase(
+        &self,
+        entry: KeyEntry,
+        passphrase: &SecretString,
+        ask: Ask,
+    ) -> Result<(), CredentialStoreError> {
+        let passphrase = passphrase.expose_secret();
+        if passphrase.is_empty() {
+            return Err(CredentialStoreError::Failed(SystemError::new(
+                "an empty passphrase protects no key",
+            )));
+        }
+        self.system
+            .save(Place::Key(entry), KEY_LABEL, None, passphrase, ask)
+            .await
+            .map_err(of_key)
+    }
+
+    /// The passphrase of a private key, or `None`. **`None` is only said by a store that is open**: one that is locked is
+    /// [`CredentialStoreError::Locked`], and proves nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CredentialStoreError`] when the store is unavailable, locked, or fails; [`CredentialStoreError::CorruptKey`] when
+    /// something is there that can't be read.
+    pub async fn load_key_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> Result<Option<SecretString>, CredentialStoreError> {
+        let kept = self.system.load(Place::Key(entry), ask).await;
+        match kept.map_err(of_key)? {
+            Some(kept) => Ok(Some(text(&kept).map_err(of_key)?.into())),
+            None => Ok(None),
+        }
+    }
+
+    /// Removes the passphrase of a private key, also one that can't be read; removing what is not there is not an error.
+    ///
+    /// # Errors
+    ///
+    /// [`CredentialStoreError`] when the store is unavailable, stays locked, or fails: then it is still there.
+    pub async fn delete_key_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> Result<(), CredentialStoreError> {
+        let deleted = self.system.delete(Place::Key(entry), ask).await;
+        deleted.map_err(of_key)
     }
 
     /// Stores (or replaces) the account's refresh token after a sign-in (`docs/DESIGN.md` §3.3,
@@ -470,6 +573,10 @@ mod tests {
             (
                 CredentialStoreError::Corrupt,
                 "the keyring holds something unreadable for this account: sign in again",
+            ),
+            (
+                CredentialStoreError::CorruptKey,
+                "the keyring holds something unreadable for this key: bring the key in from its backup",
             ),
             (CredentialStoreError::Failed(gone()), "the keyring failed"),
         ] {

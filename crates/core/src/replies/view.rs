@@ -129,8 +129,8 @@ pub enum RepliesOn {
     Scheduled {
         /// From when.
         from: Timestamp,
-        /// Until when.
-        until: Timestamp,
+        /// Until when; `None` without an end, which only Gmail has beside a beginning.
+        until: Option<Timestamp>,
     },
     /// They are on.
     OnUntil {
@@ -173,7 +173,7 @@ pub struct RepliesPage {
     pub in_doubt: bool,
     /// Why nothing was sent.
     pub mistake: Option<RepliesMistake>,
-    /// A personal account: one text for all.
+    /// One text for all: a personal account, or one at Gmail.
     pub one_text: bool,
     /// The organisation let the replies to people outside it not go out.
     pub outside_refused: bool,

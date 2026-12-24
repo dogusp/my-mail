@@ -215,6 +215,7 @@ impl ImapMailbox {
         let place = self.place(folder)?;
         if !place.holds_messages {
             return Ok(NewsPage {
+                is_live: false,
                 news: Vec::new(),
                 cursor: DeltaCursor::Done(link(NOTHING)?),
             });
@@ -259,6 +260,7 @@ impl ImapMailbox {
         making.memory.cursor = text;
         self.known().folders.insert(folder.clone(), making.memory);
         Ok(NewsPage {
+            is_live: false,
             news: making.news,
             cursor: if more {
                 DeltaCursor::Next(link)

@@ -178,9 +178,8 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
+    use crate::test_files::{assert_private, link_folder};
 
     fn order(id: i64, word: &str) -> (DraftId, String) {
         (DraftId::from_raw(id).unwrap(), word.to_owned())
@@ -208,8 +207,8 @@ mod tests {
         assert_eq!(store.withheld().await.unwrap(), Withheld::default());
         store.withhold(Vec::new()).await.unwrap();
         assert_eq!(listed(&place), ["none"]);
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&place), mode(&place.join("none"))), (0o700, 0o600));
+        assert_private(&place);
+        assert_private(&place.join("none"));
         let all = vec![
             order(3, "attachment"),
             order(3, "f7"),
@@ -269,7 +268,10 @@ mod tests {
         let withheld = store.withheld().await.unwrap();
         assert_eq!(withheld.orders, [order(3, "refused")]);
         store.withhold(Vec::new()).await.unwrap();
-        assert_eq!(listed(&place).len(), strange.len() - 1);
+        assert!(strange[2..].iter().all(|name| place.join(name).exists()));
+        let names = listed(&place);
+        assert!(names.contains(&"none".to_owned()));
+        assert!(!names.contains(&"3.refused".to_owned()));
     }
 
     /// A link is not followed: nobody knows then what counts, which is an error and not "all of them".
@@ -278,7 +280,7 @@ mod tests {
         let (dir, store, place) = store().await;
         let other = dir.path().join("other");
         fs::create_dir(&other).unwrap();
-        std::os::unix::fs::symlink(&other, &place).unwrap();
+        link_folder(&other, &place).unwrap();
         store.withheld().await.unwrap_err();
         store.withhold(Vec::new()).await.unwrap_err();
         assert_eq!(listed(&other), [] as [String; 0]);

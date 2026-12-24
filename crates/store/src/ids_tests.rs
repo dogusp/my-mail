@@ -1,6 +1,6 @@
 use my_mail_model::{
-    CategoryName, DeltaCursor, DraftId, FlagChange, FolderRole, MailAction, References,
-    RemoteMessage, Whereabouts,
+    CategoryName, DeltaCursor, DraftId, FailureReason, FlagChange, FolderRole, MailAction,
+    References, RemoteMessage, Whereabouts,
 };
 use rusqlite::Connection;
 
@@ -157,7 +157,7 @@ const OTHERS: [(&str, &str); 13] = [
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 122] = [
+const NO_IDS: [&str; 124] = [
     "account_addresses.address_key",
     "account_capabilities.sending",
     "account_capabilities.sent_copy",
@@ -225,6 +225,9 @@ const NO_IDS: [&str; 122] = [
     "folder_changes.server_name",
     "folder_list_sync.cursor",
     "folder_list_sync.cursor_kind",
+    // With what the ids of a folder begin, not one of them.
+    "folder_numberings.every",
+    "folder_numberings.numbering",
     "folders.address",
     "folders.name",
     "folders.role",
@@ -488,6 +491,40 @@ fn a_step_that_changed_both_changed_one() {
     );
     bench.db(|db| actions::undo(db, None));
     assert!(bench.shown(ours).read);
+}
+
+/// One step changed both rows, and the server answered for one of them only: what the other waits for is not lost.
+#[test]
+fn a_step_that_is_done_for_one_row_waits_on_for_the_other() {
+    for answered in ["old", "new"] {
+        let mut bench = Bench::new();
+        let ours = bench.named(bench.inbox, "old");
+        let theirs = bench.named(bench.work, "new");
+        let both = [ours, theirs].into_iter().filter_map(MessageId::from_raw);
+        let both = Chosen::Messages(both.collect());
+        bench.db(|db| act(db, &both, &MailAction::Flag(FlagChange::Set), NOW));
+        let account = bench.account.to_string();
+        let Some(Work::Messages(work)) = bench.db(|db| queue::next(db, &account, NOW)) else {
+            panic!("both are to be sent");
+        };
+        assert_eq!(work.len(), 2);
+        let answer = |one: &crate::MessageWork| {
+            if one.server_id.as_str() == answered {
+                queue::Sent::Done
+            } else {
+                queue::Sent::Unknown
+            }
+        };
+        let report: Vec<_> = work
+            .into_iter()
+            .map(|one| (one.clone(), vec![answer(&one)]))
+            .collect();
+        bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
+        bench.rename("old", "new");
+        assert_eq!(bench.shown(ours).flag.status, 1, "{answered}");
+        let waiting = "SELECT CAST(message_id AS TEXT) FROM message_changes";
+        assert_eq!(bench.texts(waiting), [ours.to_string()], "{answered}");
+    }
 }
 
 /// The page's row had left its folder again and waits to be asked for.
@@ -1148,6 +1185,126 @@ fn a_deletion_is_found_again_only_when_it_is_the_same_mail() {
             [now_waits_for]
         );
     }
+}
+
+/// The mail nobody finds again: its deletion ends with the search, once, and only one with an id of this folder's older numberings.
+#[test]
+fn a_deletion_with_an_id_that_is_no_more_ends_and_is_told() {
+    let mut bench = Bench::new();
+    let (trash, work) = (bench.trash, bench.work);
+    for (folder, server_id) in [
+        (trash, "bin.1.1"),
+        (trash, "bin.2.7"),
+        (trash, "binder.1.1"),
+        (work, "work.1.1"),
+    ] {
+        bench.page(folder, server_id, &format!("{server_id}@x"), 3);
+        let number = bench.number(server_id).unwrap();
+        let asked = bench.act(number, &MailAction::DeleteForever).ask.unwrap();
+        bench.db(|db| delete_forever(db, &asked));
+    }
+    let mut touched = Touched::default();
+    bench.db(|db| numbered_anew(db, trash, "bin.", "bin.2.", &mut touched));
+    assert!(touched.accounts.contains(&bench.account));
+    let waiting = "SELECT server_id FROM message_deletions ORDER BY 1";
+    assert_eq!(bench.texts(waiting), ["bin.2.7", "binder.1.1", "work.1.1"]);
+    let failures = bench.db(actions::steps::failures);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].reason, FailureReason::MovedElsewhere);
+    // Once more there is nothing to end, and nothing to tell.
+    let mut touched = Touched::default();
+    bench.db(|db| numbered_anew(db, trash, "bin.", "bin.2.", &mut touched));
+    assert!(touched.is_empty());
+    assert_eq!(bench.db(actions::steps::failures).len(), 0);
+    let nowhere = FolderId::from_raw(999).unwrap();
+    let error = transaction(&mut bench.connection, path(), |db| {
+        numbered_anew(db, nowhere, "x", "x", &mut Touched::default())
+    });
+    assert!(matches!(error, Err(StoreError::FolderNotFound { .. })));
+}
+
+/// A mail whose move nobody heard of is here under its old id when its folder is numbered anew and looked through, and is deleted for good only then.
+/// The server can't say where such an id is, and that ends it; one it may still say something of waits on.
+#[test]
+fn a_deletion_after_the_search_ends_when_its_id_is_no_more() {
+    let mut bench = Bench::new();
+    let (account, work) = (bench.account, bench.work);
+    for server_id in ["work.1.1", "work.2.1", "workshop.1.1"] {
+        bench.page(work, server_id, &format!("{server_id}@x"), 3);
+    }
+    bench.db(|db| numbered_anew(db, work, "work.", "work.2.", &mut Touched::default()));
+    let mut told: Vec<FailureReason> = Vec::new();
+    for server_id in ["work.1.1", "work.2.1", "workshop.1.1"] {
+        let number = bench.number(server_id).unwrap();
+        let asked = bench.act(number, &MailAction::DeleteForever).ask.unwrap();
+        bench.db(|db| delete_forever(db, &asked));
+        let id = server_id.parse().unwrap();
+        let answer = queue::DeletionResult::Failing(None);
+        bench.db(|db| {
+            let touched = &mut Touched::default();
+            queue::deleted(db, account, &id, &answer, NOW, touched)
+        });
+        let failures = bench.db(actions::steps::failures);
+        told.extend(failures.iter().map(|failure| failure.reason));
+    }
+    assert_eq!(told, [FailureReason::MovedElsewhere]);
+    let waiting = "SELECT server_id FROM message_deletions ORDER BY 1";
+    assert_eq!(bench.texts(waiting), ["work.2.1", "workshop.1.1"]);
+}
+
+/// Two accounts can have folders of the same name: only what waits in this one ends.
+#[test]
+fn numbers_of_another_account_are_not_looked_at() {
+    let mut bench = Bench::new();
+    let (trash, other) = (bench.trash, add_account(&mut bench.connection, 2).id);
+    let folders = vec![remote_folder("bin", FolderRole::DeletedItems)];
+    let theirs = add_folders(&mut bench.connection, other, folders)[0];
+    bench.page(trash, "bin.1.1", "a@x", 3);
+    bench.page(theirs, "bin.1.1", "b@x", 3);
+    for account in [bench.account, other] {
+        let key = account.to_string();
+        let number = bench.db(|db| overlay::find(db, &key, "bin.1.1")).unwrap();
+        let asked = bench.act(number, &MailAction::DeleteForever).ask.unwrap();
+        bench.db(|db| delete_forever(db, &asked));
+    }
+    bench.db(|db| numbered_anew(db, trash, "bin.", "bin.2.", &mut Touched::default()));
+    let whose = "SELECT account_id FROM message_deletions";
+    assert_eq!(bench.texts(whose), [other.to_string()]);
+}
+
+/// An id says nothing in another account, and the numbering that counts is the last one.
+#[test]
+fn an_older_numbering_is_one_of_this_account_and_not_the_last() {
+    let mut bench = Bench::new();
+    let (account, work) = (bench.account.to_string(), bench.work);
+    let is_older = |bench: &mut Bench, account: &str, id: &str| {
+        bench.db(|db| is_of_an_older_numbering(db, account, id))
+    };
+    assert!(!is_older(&mut bench, &account, "work.1.1"));
+    for (numbering, first, second) in [("work.2.", true, false), ("work.3.", true, true)] {
+        bench.db(|db| numbered_anew(db, work, "work.", numbering, &mut Touched::default()));
+        assert_eq!(is_older(&mut bench, &account, "work.1.1"), first);
+        assert_eq!(is_older(&mut bench, &account, "work.2.1"), second);
+        assert!(!is_older(&mut bench, "another", "work.1.1"));
+    }
+}
+
+#[test]
+fn a_folder_has_ids_while_a_mail_of_it_is_here_or_waits_to_be_deleted() {
+    let mut bench = Bench::new();
+    let (inbox, trash) = (bench.inbox, bench.trash);
+    let has = |bench: &mut Bench, folder| bench.db(|db| has_ids_of(db, folder));
+    assert!(!has(&mut bench, trash));
+    bench.page(trash, "bin.1.1", "a@x", 3);
+    assert!(has(&mut bench, trash) && !has(&mut bench, inbox));
+    let number = bench.number("bin.1.1").unwrap();
+    let asked = bench.act(number, &MailAction::DeleteForever).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    assert_eq!(bench.texts("SELECT server_id FROM messages").len(), 0);
+    assert!(has(&mut bench, trash) && !has(&mut bench, inbox));
+    // Nobody knows where the server had it: any folder's id can be the one it waits under.
+    bench.sql("UPDATE message_deletions SET was_in = NULL");
+    assert!(has(&mut bench, inbox));
 }
 
 #[test]

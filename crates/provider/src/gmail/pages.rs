@@ -8,6 +8,8 @@
 //!    ([`Inventory`](my_mail_gmail::Inventory)). They are told a hundred at a time. What is not stored yet is fetched above; what is
 //!    stored and was not named, or has a mark the lists do not have, is in doubt and asked about. **No list removes anything.**
 //!
+//! What happens while this goes on is told between the pages (`meanwhile`).
+//!
 //! **Afterwards** each round asks the history what happened since. New messages are read here, a hundred at a time in batches; changed
 //! labels need no request.
 //!
@@ -20,20 +22,20 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use my_mail_gmail::{
-    GmailError, HistoryId, LabelId, ListQuery, MessageChange, MessageId, SystemLabel,
-};
+use my_mail_gmail::{GmailClient, GmailError, HistoryId, LabelId, MessageChange, MessageId};
 use my_mail_model::{DeltaCursor, ServerId, Timestamp};
 
 use super::cursor::{Position, Step};
-use super::{GmailMailbox, NAME, is_of_one_item, map};
+use super::listing::Listing;
+use super::meanwhile::Meanwhile;
+use super::{AnyTokens, GmailMailbox, NAME, is_of_one_item, map};
 use crate::error::ProviderError;
 use crate::sync::{MessageNews, NewsPage};
 
 /// How many of the newest messages come first.
-const FIRST: usize = 50;
+pub(super) const FIRST: usize = 50;
 /// How many messages a page tells of: about what a third of a minute's quota reads.
-const PAGE: usize = 100;
+pub(super) const PAGE: usize = 100;
 /// When lists that never agreed are read again. Until then the history tells what changes, and only what the lists hid is missing.
 const LIST_AGAIN: Duration = Duration::from_hours(1);
 
@@ -51,11 +53,11 @@ enum Told {
 }
 
 /// The mailbox as its lists say it is.
-struct Lists {
+pub(super) struct Lists {
     /// In the order they are told.
-    messages: Vec<(MessageId, Vec<LabelId>)>,
+    pub(super) messages: Vec<(MessageId, Vec<LabelId>)>,
     /// They agreed in the end.
-    is_complete: bool,
+    pub(super) is_complete: bool,
 }
 
 /// What happened since a number of the history.
@@ -67,12 +69,12 @@ struct Changes {
 }
 
 /// The order of a round: by id, which nothing changes. Gmail numbers messages as they come, so the newest are first.
-fn order(one: &MessageId, other: &MessageId) -> Ordering {
+pub(super) fn order(one: &MessageId, other: &MessageId) -> Ordering {
     let key = |id: &MessageId| id.as_str().len();
     key(other).cmp(&key(one)).then_with(|| other.cmp(one))
 }
 
-fn in_order<T>(mut messages: Vec<(MessageId, T)>) -> Vec<(MessageId, T)> {
+pub(super) fn in_order<T>(mut messages: Vec<(MessageId, T)>) -> Vec<(MessageId, T)> {
     messages.sort_unstable_by(|(one, _), (other, _)| order(one, other));
     messages
 }
@@ -109,10 +111,10 @@ impl GmailMailbox {
         let position =
             Position::read(cursor.link().as_str()).ok_or(ProviderError::StartOver(NAME))?;
         match position.step {
-            Step::List => self.listed(position, None).await,
-            Step::Listed { ref after } => {
+            Step::List { .. } => self.list(position).await,
+            Step::Listed { ref after, .. } => {
                 let after = after.clone();
-                self.listed(position, Some(&after)).await
+                self.go_on(position, Some(&after)).await
             }
             Step::Rest => self.look(position).await,
             Step::Changes { now, ref after } => {
@@ -128,53 +130,115 @@ impl GmailMailbox {
 
     /// The first page of a mailbox nothing is known of.
     async fn newest(&self) -> Result<NewsPage, ProviderError> {
-        self.known().reading = None;
-        let history = self.client.profile().await?.history_id;
-        self.labels_now().await?;
-        let inbox = self
-            .client
-            .message_page(&ListQuery::labelled(SystemLabel::Inbox), None)
-            .await?;
-        let ids: Vec<MessageId> = inbox
-            .items
-            .into_iter()
-            .take(FIRST)
-            .map(|one| one.id)
-            .collect();
+        {
+            let mut known = self.known();
+            known.reading = None;
+            known.listing = None;
+        }
+        let (history, ids) = self.newest_ids().await?;
+        self.known().meanwhile = Meanwhile::begin(history, &ids);
         let position = Position {
-            step: Step::List,
+            step: Step::List { waited: 0 },
             history,
+            told: None,
             again: None,
         };
         Ok(NewsPage {
-            news: self.whole(&ids).await?,
+            news: self.whole(&self.client, &ids).await?,
             cursor: position.cursor()?,
+            is_live: false,
         })
     }
 
-    /// Reads all lists into the memory, for the round that began at `since`.
-    async fn lists(&self, since: HistoryId) -> Result<Arc<Lists>, ProviderError> {
-        let client = self.client.in_background();
-        let labels = self.labels_now().await?;
-        let inventory = match client.inventory(&labels.that_count(), None).await {
-            // A label went meanwhile: once more without it.
-            Err(GmailError::NotFound(_) | GmailError::Rejected(_)) => {
-                let labels = self.labels_now().await?;
-                client.inventory(&labels.that_count(), None).await
-            }
-            inventory => inventory,
-        }?;
-        if !inventory.is_complete() {
-            tracing::info!(
-                "the mailbox did not rest while it was listed; it is listed again later"
-            );
+    /// While the lists are read: what happened, or their first page when they are there.
+    async fn list(&self, position: Position) -> Result<NewsPage, ProviderError> {
+        if self
+            .lists(position.history, Duration::ZERO)
+            .await?
+            .is_some()
+        {
+            return self.go_on(position, None).await;
         }
-        let lists = Arc::new(Lists {
-            is_complete: inventory.is_complete(),
-            messages: in_order(inventory.into_messages()),
-        });
+        let between = self.between(&position, None).await?;
+        let (news, told, is_live) = match between {
+            Some(between) => (between.news, Some(between.told), between.is_live),
+            None => (Vec::new(), position.told, true),
+        };
+        if news.is_empty() && self.lists(position.history, self.wait).await?.is_some() {
+            return self.listed(Position { told, ..position }, None).await;
+        }
+        let next = Position { told, ..position }.waited();
+        Ok(NewsPage {
+            news,
+            cursor: next.cursor()?,
+            is_live,
+        })
+    }
+
+    /// What happened meanwhile, or the next page of the lists.
+    async fn go_on(
+        &self,
+        mut position: Position,
+        after: Option<&MessageId>,
+    ) -> Result<NewsPage, ProviderError> {
+        if let Some(between) = self.between(&position, after).await? {
+            position.told = Some(between.told);
+            if !between.news.is_empty() {
+                return Ok(NewsPage {
+                    news: between.news,
+                    cursor: position.waited().cursor()?,
+                    is_live: between.is_live,
+                });
+            }
+        }
+        // After a new start they are read again.
+        if self.lists(position.history, self.wait).await?.is_none() {
+            return Ok(NewsPage {
+                news: Vec::new(),
+                cursor: position.waited().cursor()?,
+                is_live: true,
+            });
+        }
+        self.listed(position, after).await
+    }
+
+    /// The lists of the round that began at `since`, as soon as they are there and `wait` is not over.
+    async fn lists(
+        &self,
+        since: HistoryId,
+        wait: Duration,
+    ) -> Result<Option<Arc<Lists>>, ProviderError> {
+        if let Some(Told::Lists(lists)) = self.in_memory(since) {
+            return Ok(Some(lists));
+        }
+        let waiting = {
+            let mut known = self.known();
+            let listing = known
+                .listing
+                .take()
+                .filter(|listing| listing.is_of(since))
+                .unwrap_or_else(|| Listing::begin(self.client.clone(), since));
+            let waiting = listing.waiting(wait);
+            known.listing = Some(listing);
+            waiting
+        };
+        waiting.await;
+        let outcome = {
+            let mut known = self.known();
+            let outcome = known.listing.as_ref().and_then(Listing::take);
+            if outcome.is_some() {
+                known.listing = None;
+            }
+            outcome
+        };
+        let Some(lists) = outcome.transpose()? else {
+            return Ok(None);
+        };
+        let lists = Arc::new(lists);
+        // Those they were read with, or newer ones.
+        self.labels_now().await?;
         self.keep(since, Told::Lists(Arc::clone(&lists)));
-        Ok(lists)
+        Ok(Some(lists))
     }
 
     fn keep(&self, since: HistoryId, told: Told) {
@@ -193,40 +257,54 @@ impl GmailMailbox {
         position: Position,
         after: Option<&MessageId>,
     ) -> Result<NewsPage, ProviderError> {
-        let lists = match self.in_memory(position.history) {
-            Some(Told::Lists(lists)) => lists,
-            _ => self.lists(position.history).await?,
+        let Some(Told::Lists(lists)) = self.in_memory(position.history) else {
+            return Err(ProviderError::StartOver(NAME));
         };
         let labels = self.labels().await?;
         let (page, next) = page_of(&lists.messages, after);
-        let news = page
-            .iter()
-            .filter_map(|(id, on)| {
-                Some(MessageNews::Listed {
-                    id: id_of(id)?,
-                    marks: labels.marks(on),
+        let news = {
+            let known = self.known();
+            page.iter()
+                .filter_map(|(id, on)| {
+                    let server = id_of(id)?;
+                    Some(if known.meanwhile.touched.contains(id) {
+                        MessageNews::Fetch(server)
+                    } else {
+                        MessageNews::Listed {
+                            id: server,
+                            marks: labels.marks(on),
+                        }
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
+        let told = position.told.filter(|_| next.is_some());
         let next = Position {
             step: next.map_or(Step::Rest, |after| Step::Listed {
+                waited: 0,
                 after: after.clone(),
             }),
             // Of all that were read in this round: what lists before a new start hid is still missing.
             again: position
                 .again
                 .or_else(|| (!lists.is_complete).then(in_a_while)),
+            told,
             ..position
         };
         Ok(NewsPage {
             news,
             cursor: next.cursor()?,
+            is_live: false,
         })
     }
 
     /// What happened since the last round.
     async fn look(&self, position: Position) -> Result<NewsPage, ProviderError> {
-        self.known().reading = None;
+        {
+            let mut known = self.known();
+            known.reading = None;
+            known.meanwhile = Meanwhile::default();
+        }
         if position
             .again
             .is_some_and(|again| again <= Timestamp::now())
@@ -266,8 +344,36 @@ impl GmailMailbox {
         changes: &Changes,
         after: Option<&MessageId>,
     ) -> Result<NewsPage, ProviderError> {
-        let labels = self.labels().await?;
         let (page, next) = page_of(&changes.messages, after);
+        let news = self.news_of(&self.client.in_background(), page).await?;
+        let next = match next {
+            Some(after) => Position {
+                step: Step::Changes {
+                    now,
+                    after: after.clone(),
+                },
+                ..position
+            },
+            None => Position {
+                step: Step::Rest,
+                history: now,
+                ..position
+            },
+        };
+        Ok(NewsPage {
+            news,
+            cursor: next.cursor()?,
+            is_live: false,
+        })
+    }
+
+    /// What this says of the messages; `client` asks for those that have to be read.
+    pub(super) async fn news_of(
+        &self,
+        client: &GmailClient<AnyTokens>,
+        page: &[(MessageId, MessageChange)],
+    ) -> Result<Vec<MessageNews>, ProviderError> {
+        let labels = self.labels().await?;
         let mut news = Vec::with_capacity(page.len());
         let mut to_read = Vec::new();
         for (id, change) in page {
@@ -290,34 +396,21 @@ impl GmailMailbox {
                 }
             }
         }
-        news.extend(self.whole(&to_read).await?);
-        let next = match next {
-            Some(after) => Position {
-                step: Step::Changes {
-                    now,
-                    after: after.clone(),
-                },
-                ..position
-            },
-            None => Position {
-                step: Step::Rest,
-                history: now,
-                ..position
-            },
-        };
-        Ok(NewsPage {
-            news,
-            cursor: next.cursor()?,
-        })
+        news.extend(self.whole(client, &to_read).await?);
+        Ok(news)
     }
 
     /// These messages whole, those that are gone as removed. When Gmail fails to give one of them, nobody knows which: then each is
     /// to be fetched by itself.
-    async fn whole(&self, ids: &[MessageId]) -> Result<Vec<MessageNews>, ProviderError> {
+    pub(super) async fn whole(
+        &self,
+        client: &GmailClient<AnyTokens>,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageNews>, ProviderError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let found = match self.client.in_background().message_summaries(ids).await {
+        let found = match client.message_summaries(ids).await {
             Ok(found) => found,
             Err(error) if is_of_one_item(&error) => {
                 tracing::debug!(%error, "messages could not be read together");

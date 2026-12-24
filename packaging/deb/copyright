@@ -25,6 +25,13 @@ License: LGPL-3
  .
  The whole text of version 3 is in /usr/share/common-licenses/LGPL-3.
 
+Files: opt/my-mail/bin/my-mail-seal
+Copyright: 2026 dogusp and the my-mail contributors
+ 1998-2026 The OpenSSL Project Authors
+License: GPL-3+ and Apache-2.0
+ OpenSSL is linked into this program (Apache License 2.0). The whole text is in
+ /opt/my-mail/licences/OpenSSL.txt.
+
 Files: opt/my-mail/lib/libicu*
 Copyright: 1995-2023 Unicode, Inc., International Business Machines Corporation and others
 License: ICU

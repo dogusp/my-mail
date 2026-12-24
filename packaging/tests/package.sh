@@ -7,8 +7,8 @@
 # It installs, deletes and purges as root, so it runs only in a container, or on a machine that can be thrown away
 # with MY_MAIL_THROWAWAY_MACHINE=yes.
 #
-#   /tests  this folder    /check  packaging/check-release-binary.sh    /src  the source tree
-#   /built  the end-to-end tests, when they were built (--test-build)
+#   /packaging  the folder above this one    /src  the source tree
+#   /built      the end-to-end tests, when they were built (--test-build)
 set -euo pipefail
 
 package=$1 newer=${2:-}
@@ -19,6 +19,8 @@ fi
 # shellcheck disable=SC1091 # the system's
 source /etc/os-release
 say() { printf '\n== %s: %s\n' "$PRETTY_NAME" "$*"; }
+tests=/packaging/tests
+check=/packaging/check-release-binary.sh
 export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
 case $package in
@@ -75,22 +77,23 @@ folders_open() {
 # The licence texts of what the folder carries.
 licences_there() {
   local file
-  for file in my-mail Ubuntu-Sans ICU SOURCES qt/texts/LGPL-3.0-only qt/texts/MIT "${@:2}"; do
+  for file in my-mail Ubuntu-Sans ICU OpenSSL SOURCES qt/texts/LGPL-3.0-only qt/texts/MIT "${@:2}"; do
     test -s "$1/$file.txt" || { echo "error: no $file.txt in $1"; exit 1; }
   done
 }
 
+# `look <folder>...`: that of the programs, and that of everything else if there is one.
 look() {
-  /check "$program"
+  "$check" "$1"/my-mail{,-pst,-seal}
   as_user "$program" --version
   say "every library is there"
-  local files missing
-  files=$(find "$@" -type f \( -name '*.so*' -o -path '*/bin/my-mail' -o -name QtWebEngineProcess \) | wc -l)
-  ((files > 0))
-  missing=$(find "$@" -type f \( -name '*.so*' -o -path '*/bin/my-mail' -o -name QtWebEngineProcess \) -exec ldd {} + | grep 'not found' || true)
+  local files=() missing
+  files=("$1"/my-mail{,-pst,-seal})
+  (($# == 1)) || mapfile -t -O 3 files < <(find "${@:2}" -type f \( -name '*.so*' -o -name QtWebEngineProcess \))
+  missing=$(ldd "${files[@]}" | grep 'not found' || true)
   [[ -z $missing ]] || { echo "$missing"; exit 1; }
   say "starts and closes"
-  as_user sh /tests/start.sh "$program"
+  as_user sh "$tests/start.sh" "$program"
 }
 
 if [[ $package == *.AppImage ]]; then
@@ -99,11 +102,10 @@ if [[ $package == *.AppImage ]]; then
   ls -lR /tmp/squashfs-root | folders_open
   [[ $(stat -c %a /tmp/squashfs-root) == 755 ]]
   licences_there /tmp/squashfs-root/usr/licences runtime/{type2-runtime,libfuse,squashfuse,zstd,zlib,mimalloc,musl}
-  /check /tmp/squashfs-root/usr/bin/my-mail
   program=/tmp/squashfs-root/AppRun
-  look /tmp/squashfs-root
+  look /tmp/squashfs-root/usr/bin /tmp/squashfs-root
   say "the file itself starts and closes"
-  as_user sh /tests/start.sh "$package"
+  as_user sh "$tests/start.sh" "$package"
 else
   if [[ $package == *.deb ]]; then
     dpkg-deb --contents "$package" | folders_open
@@ -113,7 +115,7 @@ else
   add "$package"
   say "installed"
   [[ $package != *.deb ]] || licences_there /opt/my-mail/licences
-  if [[ $program == /opt/* ]]; then look /opt/my-mail; else look "$program"; fi
+  if [[ $program == /opt/* ]]; then look /opt/my-mail/bin /opt/my-mail; else look /usr/bin; fi
   # The user's own: made by hand, for start.sh removes its folder.
   kept=/home/tester/.local/share/my-mail/mail.db
   as_user mkdir -p "$(dirname "$kept")"
@@ -132,11 +134,21 @@ else
     after=$(my-mail --version; stat -c %i "$(readlink -f "$(command -v my-mail)")")
     [[ $before != "$after" ]] || { echo "error: nothing was replaced"; exit 1; }
     say "upgraded"
-    as_user sh /tests/start.sh my-mail
+    as_user sh "$tests/start.sh" my-mail
   fi
 fi
 
 if [[ -d /built ]]; then
+  say "the two programs without rights are found beside my-mail, are locked in and work"
+  place=$program
+  [[ $package != *.AppImage ]] || place=/tmp/squashfs-root/usr/bin/my-mail
+  for one in pst seal; do
+    beside=$(dirname "$place")/${one}_installed
+    cp "/built/release/examples/${one}_installed" "$beside"
+    as_user "$beside"
+    rm "$beside"
+  done
+
   say "reads a formatted message from the stand-in for Microsoft"
   # The test build takes the program's place: the package's libraries, plugins and engine, and the end-to-end
   # test's own program on them.
@@ -149,8 +161,6 @@ if [[ -d /built ]]; then
   fi
   mkdir -p /run/dbus
   dbus-daemon --system --fork --nopidfile
-  place=$program
-  [[ $package != *.AppImage ]] || place=/tmp/squashfs-root/usr/bin/my-mail
   cp "$place" /tmp/shipped
   rm "$place"
   cp /built/release/my-mail "$place"
@@ -171,7 +181,7 @@ fi
 if [[ $package != *.AppImage ]]; then
   take_away
   say "removed"
-  left=$(find /opt/my-mail /usr/bin/my-mail /usr/share /etc/apparmor.d -name '*my-mail*' 2> /dev/null || true)
+  left=$(find /opt/my-mail /usr/bin /usr/share /etc/apparmor.d -name '*my-mail*' 2> /dev/null || true)
   [[ -z $left ]] || { echo "error: left behind: $left"; exit 1; }
   [[ $(cat "$kept") == mail ]]
   echo "the user's mail is still there"

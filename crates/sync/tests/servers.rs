@@ -300,7 +300,8 @@ impl Bench {
             // What was put off for some minutes is due.
             let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
             database.busy_timeout(PATIENCE).unwrap();
-            let due = "UPDATE message_shadows SET retry_at = 0 WHERE retry_at IS NOT NULL";
+            let due =
+                "UPDATE message_shadows SET retry_at = 0 * retry_at, held_until = 0 * held_until";
             database.execute(due, []).unwrap();
             self.engine().changed();
             tokio::time::sleep(Duration::from_millis(50)).await;

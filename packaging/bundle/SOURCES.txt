@@ -9,7 +9,7 @@ change and share it. Its source, with everything needed to build this package (t
 The release page this package is from has the source of that very version, and beside the package:
 
 - my-mail-<version>-sources.tar: the source of the libraries that this package carries and that are not
-  part of my-mail: Qt, Qt WebEngine with Chromium, ICU, and for the AppImage also the program at its start with
+  part of my-mail: Qt, Qt WebEngine with Chromium, ICU, OpenSSL (linked into my-mail-seal), and for the AppImage also the program at its start with
   the libraries in it, and the libraries from Rocky Linux named in licences/system/packages.txt.
 
     https://github.com/dogusp/my-mail/releases

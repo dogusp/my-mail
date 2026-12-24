@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 
 use super::encode::{MAX_LINE, write_base64};
 use super::field::{Value, write_field};
+use super::sealed::{PgpMessage, check_smime};
 use super::{FileContent, WriteError, output, write_encoding, write_multipart_header};
 use crate::line_ends::CrlfWriter;
 
@@ -31,7 +32,7 @@ impl Hash {
 
 /// A protected body.
 ///
-/// `entity` is what [`Outgoing::write_entity`](super::Outgoing::write_entity) wrote and the signature
+/// `entity` is what [`Covered::write_payload`](super::Covered::write_payload) wrote and the signature
 /// was made over. It is written again byte for byte, and what reads the message finds it so
 /// ([`Part::raw`](crate::Part::raw)).
 #[derive(Clone, PartialEq, Eq)]
@@ -93,6 +94,29 @@ fn part_header(kind: &Value, encoding: &str, disposition: Option<&Value>) -> Str
 }
 
 impl Protected {
+    /// Whether nobody but its readers can read it.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        match self {
+            Self::SmimeSigned { .. } | Self::PgpSigned { .. } => false,
+            Self::SmimeEncrypted { .. } | Self::PgpEncrypted { .. } => true,
+        }
+    }
+
+    /// Refuses what is called encrypted and hasn't the form of it ([`sealed`](super::sealed)).
+    pub(super) fn check(&self) -> Result<(), WriteError> {
+        match self {
+            Self::SmimeSigned { .. } | Self::PgpSigned { .. } => Ok(()),
+            Self::SmimeEncrypted {
+                data,
+                is_authenticated,
+            } => data.read(|source| check_smime(source, *is_authenticated)),
+            Self::PgpEncrypted { data } => {
+                data.read(|source| write_message(source, &mut io::sink()))
+            }
+        }
+    }
+
     pub(super) fn write(&self, boundary: &str, out: &mut dyn Write) -> Result<(), WriteError> {
         let named = |kind: &str, name: &str| Value::new(kind).with_quoted("name", name);
         let file = |name: &str| Value::new("attachment").with_quoted("filename", name);
@@ -167,7 +191,8 @@ impl Protected {
                     "{header}--{boundary}\r\n{version}Version: 1\r\n\r\n--{boundary}\r\n{message}"
                 )
                 .map_err(output)?;
-                data.read(|source| write_armour(source, out))?;
+                // Looked at again on its way: the file may be another by now.
+                data.read(|source| write_message(source, out))?;
                 end(boundary, out)
             }
         }
@@ -190,6 +215,21 @@ fn start_signed(
 
 fn end(boundary: &str, out: &mut dyn Write) -> Result<(), WriteError> {
     write!(out, "\r\n--{boundary}--\r\n").map_err(output)
+}
+
+/// Writes an encrypted message of `OpenPGP`, and nothing that isn't one.
+fn write_message(source: &mut dyn Read, out: &mut dyn Write) -> Result<(), WriteError> {
+    let mut message = PgpMessage::new();
+    let mut out = CrlfWriter::new(out);
+    let mut buffer = vec![0; 32 * 1024];
+    loop {
+        let length = super::encode::read_full(source, &mut buffer).map_err(output)?;
+        message.take(&buffer[..length])?;
+        out.write_all(&buffer[..length]).map_err(output)?;
+        if length < buffer.len() {
+            return message.end();
+        }
+    }
 }
 
 /// Writes `OpenPGP`'s armour with CRLF: ASCII in short lines, or it is none.

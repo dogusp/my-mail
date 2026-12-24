@@ -399,13 +399,8 @@ mod tests {
             assert_eq!(error.path(), Some(path()));
             assert!(error.source().is_some());
         }
-        // The raw errors the kernel gives map the same way.
-        for (errno, variant) in [
-            (13, "ReadOnly"),
-            (30, "ReadOnly"),
-            (28, "DiskFull"),
-            (122, "DiskFull"),
-        ] {
+        // The numbers the system gives map the same way.
+        for (errno, variant) in crate::test_files::REFUSALS {
             let error = StoreError::from_io(path(), io::Error::from_raw_os_error(errno));
             assert!(
                 format!("{error:?}").starts_with(variant),

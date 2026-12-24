@@ -113,7 +113,7 @@ async fn what_was_changed_before_a_failure_is_told() {
     let (gmail, client) = mailbox().await;
     let ids = mails(&gmail, 2001);
     gmail.fail("batchModify", 1, Fault::Slow(Duration::ZERO));
-    gmail.fail("batchModify", 1, Fault::status(403, "forbidden"));
+    gmail.fail("batchModify", 1, Fault::throttled(3_600));
     let marked = client
         .change_labels(&ids, &LabelChange::archive())
         .await
@@ -123,13 +123,34 @@ async fn what_was_changed_before_a_failure_is_told() {
         let is_archived = !gmail.message(id).unwrap().labels.contains("INBOX");
         assert_eq!(is_archived, matches!(marked, Marked::Done));
         if let Marked::Failed(error) = marked {
-            assert_eq!(error.kind(), ErrorKind::AccessDenied);
+            assert_eq!(error.kind(), ErrorKind::Throttled);
         }
     }
     // When nothing was changed at all, that is the error.
-    gmail.fail("batchModify", 1, Fault::status(403, "forbidden"));
+    gmail.fail("batchModify", 1, Fault::throttled(3_600));
     let error = client.change_labels(&ids, &LabelChange::archive()).await;
-    assert_eq!(error.unwrap_err().kind(), ErrorKind::AccessDenied);
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::Throttled);
+}
+
+/// A request about many can fail for one of them, whatever Gmail calls it: then each is asked for by itself.
+#[tokio::test]
+async fn one_message_that_fails_all_is_left_behind_alone() {
+    for (status, reason) in [
+        (403, "forbidden"),
+        (500, "backendError"),
+        (503, "backendError"),
+    ] {
+        let (gmail, client) = mailbox().await;
+        let ids = mails(&gmail, 12);
+        let part = format!("{}/modify", ids[4]);
+        for part in ["batchModify", &part] {
+            gmail.fail(part, 100, Fault::status(status, reason));
+        }
+        let change = LabelChange::archive();
+        let marked = client.change_labels(&ids, &change).await.unwrap();
+        assert_eq!(done(&marked), 11, "{status}");
+        assert!(matches!(marked[4], Marked::Failed(_)), "{status}");
+    }
 }
 
 /// The same for messages that go one by one: they travel 25 at a time.

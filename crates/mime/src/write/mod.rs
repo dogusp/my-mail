@@ -4,10 +4,12 @@
 //! it. The bytes are ASCII in lines ending in CRLF, so no server on the way has a reason to change
 //! them, and they say nothing about the computer or the program.
 
+mod covered;
 mod encode;
 mod field;
 mod private;
 mod protected;
+mod sealed;
 
 use std::fmt;
 use std::fs::File;
@@ -27,6 +29,7 @@ use crate::line_ends::with_crlf;
 use crate::media_type::MediaType;
 use crate::read::Counter;
 
+pub use self::covered::{Autocrypt, Cover, CoverOptions, Covered, Readers, SubjectOutside};
 pub use self::protected::{Hash, Protected};
 
 const MONTHS: [&str; 12] = [
@@ -64,6 +67,18 @@ pub enum WriteError {
     /// What should be the text of `OpenPGP` is something else.
     #[error("the OpenPGP data is not ASCII text")]
     NotArmoured,
+    /// What should be encrypted has not the form of it: everybody might read it. Nothing was written.
+    #[error("the body is not encrypted")]
+    NotEncrypted,
+    /// The body is protected in another way than the message was to be. Nothing was written.
+    #[error("the body is not protected as it should be")]
+    OtherProtection,
+    /// A message for one person in Bcc is for somebody who is not there.
+    #[error("the recipient is not in Bcc")]
+    NotInBcc,
+    /// The key that goes with a message is not for the address it is from.
+    #[error("the key is for another address than the message is from")]
+    KeyOfAnother,
     /// The computer has no random numbers.
     #[error("no random numbers are available")]
     Random(#[source] getrandom::Error),
@@ -429,6 +444,32 @@ text! {
     PlainText
 }
 
+/// A field of the header, and what stands in it.
+#[derive(Debug, Clone)]
+struct Field {
+    name: &'static str,
+    words: Vec<Word>,
+}
+
+/// Writes the fields of a message, and `MIME-Version`. The fields of its body follow.
+fn write_fields(fields: &[Field]) -> String {
+    let mut out = String::new();
+    for Field { name, words } in fields {
+        write_field(&mut out, name, words);
+    }
+    write_field(&mut out, "MIME-Version", &[Word::plain("1.0")]);
+    out
+}
+
+/// Whom a header names.
+#[derive(Debug, Clone, Copy)]
+struct Named<'a> {
+    to: &'a [Recipient],
+    cc: &'a [Recipient],
+    /// `None` where nobody is to learn anything of Bcc.
+    bcc: Option<&'a [Recipient]>,
+}
+
 /// A part to write.
 enum Entity<'a> {
     /// A text of ours.
@@ -554,8 +595,8 @@ impl Outgoing {
         Ok(counter.0)
     }
 
-    /// Writes the body alone, with the header fields that belong to it: what is signed or encrypted.
-    /// The result goes into [`Protected`], not a second one like it.
+    /// Writes the body alone, with the header fields that belong to it. What is signed or encrypted is
+    /// written by [`Covered::write_payload`]: that says more about itself.
     ///
     /// # Errors
     /// When a file cannot be read or has changed, or writing fails.
@@ -563,55 +604,53 @@ impl Outgoing {
         self.entity().write(out, true)
     }
 
-    /// Writes the message with a protected body in place of its own.
-    ///
-    /// # Errors
-    /// As for [`write`](Self::write), and when what should be `OpenPGP`'s text is not.
-    pub fn write_protected(
-        &self,
-        options: &WriteOptions,
-        body: &Protected,
-        out: &mut dyn Write,
-    ) -> Result<(), WriteError> {
-        let header = self.header(options)?;
-        out.write_all(header.as_bytes()).map_err(output)?;
-        body.write(&self.seed.boundary(0), out)
-    }
-
     /// The fields that say who, when and what about, and `MIME-Version`.
     fn header(&self, options: &WriteOptions) -> Result<String, WriteError> {
-        let mut out = String::new();
-        let people = |people: &[Recipient]| field::addresses(people, options.is_international);
-        write_field(&mut out, "Date", &self.date.words());
-        write_field(&mut out, "From", &people(std::slice::from_ref(&self.from))?);
-        if !self.reply_to.is_empty() {
-            write_field(&mut out, "Reply-To", &people(&self.reply_to)?);
-        }
-        if !self.to.is_empty() {
-            write_field(&mut out, "To", &people(&self.to)?);
-        }
-        if !self.cc.is_empty() {
-            write_field(&mut out, "Cc", &people(&self.cc)?);
-        }
-        if options.with_bcc {
-            if !self.bcc.is_empty() {
-                write_field(&mut out, "Bcc", &people(&self.bcc)?);
+        let named = Named {
+            to: &self.to,
+            cc: &self.cc,
+            bcc: options.with_bcc.then_some(&self.bcc),
+        };
+        let subject = self.subject.as_str();
+        let mark = options.draft_mark.as_ref();
+        let fields = self.fields(named, subject, options.is_international, mark)?;
+        Ok(write_fields(&fields))
+    }
+
+    /// The fields that say who, when and what about.
+    fn fields(
+        &self,
+        named: Named<'_>,
+        subject: &str,
+        is_international: bool,
+        draft_mark: Option<&[u8; 16]>,
+    ) -> Result<Vec<Field>, WriteError> {
+        let people = |people: &[Recipient]| field::addresses(people, is_international);
+        let mut all = Vec::new();
+        let mut add = |name, words| all.push(Field { name, words });
+        add("Date", self.date.words().to_vec());
+        add("From", people(std::slice::from_ref(&self.from))?);
+        for (name, those) in [
+            ("Reply-To", &self.reply_to[..]),
+            ("To", named.to),
+            ("Cc", named.cc),
+            ("Bcc", named.bcc.unwrap_or_default()),
+        ] {
+            if !those.is_empty() {
+                add(name, people(those)?);
             }
-        } else if self.to.is_empty() && self.cc.is_empty() {
-            // Without any recipient a message looks broken, and some servers add who it came to.
-            write_field(&mut out, "To", &[Word::plain("undisclosed-recipients:;")]);
         }
-        write_field(
-            &mut out,
-            "Subject",
-            &field::text(self.subject.as_str(), "Subject"),
-        );
-        write_field(&mut out, "Message-ID", &field::ids([&self.message_id()?]));
+        if named.bcc.is_none() && named.to.is_empty() && named.cc.is_empty() {
+            // Without any recipient a message looks broken, and some servers add who it came to.
+            add("To", vec![Word::plain("undisclosed-recipients:;")]);
+        }
+        add("Subject", field::text(subject, "Subject"));
+        add("Message-ID", field::ids([&self.message_id()?]));
         if let Some(id) = &self.thread.in_reply_to {
-            write_field(&mut out, "In-Reply-To", &field::ids([id]));
+            add("In-Reply-To", field::ids([id]));
         }
         if !self.thread.references.is_empty() {
-            write_field(&mut out, "References", &field::ids(&self.thread.references));
+            add("References", field::ids(&self.thread.references));
         }
         let importance = match self.importance {
             Importance::Normal => None,
@@ -620,14 +659,13 @@ impl Outgoing {
             Importance::Low => Some(("low", "5")),
         };
         if let Some((importance, priority)) = importance {
-            write_field(&mut out, "Importance", &[Word::plain(importance)]);
-            write_field(&mut out, "X-Priority", &[Word::plain(priority)]);
+            add("Importance", vec![Word::plain(importance)]);
+            add("X-Priority", vec![Word::plain(priority)]);
         }
-        if let Some(mark) = &options.draft_mark {
-            write_field(&mut out, "X-My-Mail-Draft", &[Word::plain(&hex_of(mark))]);
+        if let Some(mark) = draft_mark {
+            add("X-My-Mail-Draft", vec![Word::plain(&hex_of(mark))]);
         }
-        write_field(&mut out, "MIME-Version", &[Word::plain("1.0")]);
-        Ok(out)
+        Ok(all)
     }
 
     /// The parts in each other, as Outlook, Gmail and Apple Mail expect them:
@@ -743,6 +781,31 @@ impl Entity<'_> {
                     children,
                 }
             }
+        }
+    }
+
+    /// The same as what is signed (`hp="clear"`) or encrypted (`hp="cipher"`) as a whole (RFC 9788, 2.1.1). That is said of
+    /// a text or a multipart, which the root of a message always is; a file alone gets a multipart around it.
+    fn meant_as(self, meant: &str, seed: &Seed) -> Self {
+        match self {
+            Self::Text { kind, text } => Self::Text {
+                kind: kind.with_quoted("hp", meant),
+                text,
+            },
+            Self::Multipart {
+                kind,
+                boundary,
+                children,
+            } => Self::Multipart {
+                kind: kind.with_quoted("hp", meant),
+                boundary,
+                children,
+            },
+            file @ Self::File(_) => Self::Multipart {
+                kind: Value::new("multipart/mixed").with_quoted("hp", meant),
+                boundary: seed.boundary(0),
+                children: vec![file],
+            },
         }
     }
 

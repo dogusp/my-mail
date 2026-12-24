@@ -15,7 +15,7 @@ use crate::{StoreError, losses, writing};
 
 /// The tables with nothing but copies from the server, and with what the user did to them that is not there yet, which is counted
 /// first. What hangs on their rows goes with them. A test knows the tables that stay, and fails for one that is in neither list.
-const COPIES: [&str; 13] = [
+const COPIES: [&str; 14] = [
     "agenda_series",
     "agendas",
     "automatic_replies",
@@ -27,6 +27,7 @@ const COPIES: [&str; 13] = [
     "meeting_answers",
     "message_deletions",
     "sender_rules",
+    "sending_pace",
     "snoozes",
     "step_changes",
 ];

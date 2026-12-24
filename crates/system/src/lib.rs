@@ -10,6 +10,7 @@
 //! | `notifications` | in my-mail-core, by D-Bus | toasts | `UNUserNotificationCenter` |
 //! | `door` | in my-mail-core, by D-Bus | a named pipe | in my-mail-core, a socket |
 //! | `speller` | in my-mail-spell, Hunspell's files | `ISpellChecker` | `NSSpellChecker` |
+//! | `disk` | in my-mail-store, `statvfs` | `GetDiskFreeSpaceExW` | in my-mail-store, `statvfs` |
 //!
 //! What Linux does over D-Bus is safe Rust and stays where it is used.
 
@@ -18,6 +19,8 @@ pub mod private;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub mod chooser;
+#[cfg(windows)]
+pub mod disk;
 #[cfg(windows)]
 pub mod door;
 #[cfg(any(windows, target_os = "macos"))]

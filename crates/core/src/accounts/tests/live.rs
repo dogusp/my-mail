@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use my_mail_auth::{
     AccountIdentity, AccountSecret, Ask, AuthConfig, Authenticator, CredentialStore,
-    CredentialStoreError, LiveTestSlot, RefreshToken,
+    CredentialStoreError, KeyEntry, LiveTestSlot, RefreshToken,
 };
 use my_mail_model::{AccountKind, AppRegistration, DisplayName, Identity, IdentityKey, NewAccount};
 use my_mail_store::Store;
+use secrecy::SecretString;
 use tokio::sync::mpsc;
 
 use super::support::{FakeBrowser, FakeVault};
@@ -106,6 +107,30 @@ impl Vault for Slot {
 
     async fn delete(&self, _account: &Identity, _ask: Ask) -> Result<(), CredentialStoreError> {
         panic!("the live tests never delete the slot");
+    }
+
+    async fn save_passphrase(
+        &self,
+        _: KeyEntry,
+        _: &SecretString,
+        _: Ask,
+    ) -> Result<(), CredentialStoreError> {
+        std::future::ready(()).await;
+        unreachable!("the live tests have no keys")
+    }
+
+    async fn load_passphrase(
+        &self,
+        _: KeyEntry,
+        _: Ask,
+    ) -> Result<Option<SecretString>, CredentialStoreError> {
+        std::future::ready(()).await;
+        unreachable!("the live tests have no keys")
+    }
+
+    async fn delete_passphrase(&self, _: KeyEntry, _: Ask) -> Result<(), CredentialStoreError> {
+        std::future::ready(()).await;
+        unreachable!("the live tests have no keys")
     }
 
     async fn check(&self) -> Result<(), CredentialStoreError> {

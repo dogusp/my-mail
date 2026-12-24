@@ -25,6 +25,12 @@ const OTHERS: &[Licence] = &[
         text: include_str!("../../../LICENSE"),
     },
     Licence {
+        name: "OpenSSL",
+        version: "",
+        licence: "Apache-2.0",
+        text: include_str!("../licences/OpenSSL.txt"),
+    },
+    Licence {
         name: "Qt",
         version: "",
         licence: "LGPL-3.0-only",
@@ -117,6 +123,19 @@ mod tests {
         );
         assert!(of("cxx-qt").unwrap().text.contains("KDAB"));
         assert!(of("rusqlite").is_some_and(|own| !own.version.is_empty()));
+        // What the programs beside my-mail are made with.
+        assert!(
+            of("sequoia-openpgp")
+                .unwrap()
+                .text
+                .starts_with("The source code of sequoia-openpgp is at https://")
+        );
+        assert!(of("OpenSSL").unwrap().text.contains("Apache License"));
+        for beside in ["openssl", "postcard"] {
+            assert!(of(beside).is_some(), "{beside}");
+        }
+        // Only what this system's build has.
+        assert_eq!(of("landlock").is_some(), cfg!(target_os = "linux"));
         // Neither the tests' tools, nor what runs in the compiler, nor our own crates.
         for not_linked in ["wiremock", "proptest", "serde_derive", "my-mail-store"] {
             assert_eq!(of(not_linked), None);

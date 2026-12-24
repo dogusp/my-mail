@@ -297,16 +297,16 @@ pub(crate) fn private_directory(directory: &Path) -> Result<(), StoreError> {
     let opened =
         system::open_directory(directory).map_err(|error| files::refuse_link(directory, error))?;
     let metadata = opened.metadata().map_err(failed)?;
-    files::require_owner(directory, &metadata)?;
+    files::require_owner(directory, &opened, &metadata)?;
     system::tighten(&opened, &metadata).map_err(failed)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
+    use crate::test_files::{assert_private, link_file, link_folder, open_up, remove_folder_link};
 
     fn contents() -> (tempfile::TempDir, Contents) {
         let directory = tempfile::tempdir().unwrap();
@@ -322,10 +322,6 @@ mod tests {
         hash
     }
 
-    fn mode(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o7777
-    }
-
     #[test]
     fn what_was_written_is_read_and_removed() {
         let (_directory, contents) = contents();
@@ -334,9 +330,9 @@ mod tests {
         assert_eq!(contents.read(hash).unwrap().unwrap(), b"words");
         assert_eq!(contents.list().unwrap().len(), 1);
         let place = contents.place_of(hash);
-        assert_eq!(mode(&place), 0o600);
-        assert_eq!(mode(place.parent().unwrap()), 0o700);
-        assert_eq!(mode(&contents.directory), 0o700);
+        assert_private(&place);
+        assert_private(place.parent().unwrap());
+        assert_private(&contents.directory);
         contents.remove(hash).unwrap();
         contents.remove(hash).unwrap();
         assert_eq!(contents.read(hash).unwrap(), None);
@@ -354,7 +350,7 @@ mod tests {
         // A link is never followed, whatever it leads to.
         let elsewhere = contents.directory.join("elsewhere");
         fs::rename(contents.place_of(hash), &elsewhere).unwrap();
-        symlink(&elsewhere, contents.place_of(hash)).unwrap();
+        link_file(&elsewhere, &contents.place_of(hash)).unwrap();
         assert_eq!(contents.read(hash).unwrap(), None);
     }
 
@@ -390,7 +386,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("disk")).unwrap();
         let given = root.path().join("given");
-        symlink("disk", &given).unwrap();
+        link_folder(Path::new("disk"), &given).unwrap();
         let contents = Contents::new(DataDirectory::resolve(&given).unwrap());
         let hash = Hash::of(b"text");
         contents
@@ -432,7 +428,7 @@ mod tests {
             .write(true)
             .open(elsewhere.join("incoming-1-1-0"));
         abandoned.unwrap().set_modified(long_ago).unwrap();
-        symlink(&elsewhere, &contents.directory).unwrap();
+        link_folder(&elsewhere, &contents.directory).unwrap();
         let refused = |error: StoreError| matches!(error, StoreError::SymbolicLink { .. });
         let there = || fs::read_dir(&elsewhere).unwrap().count();
         assert!(refused(contents.list().unwrap_err()));
@@ -440,15 +436,15 @@ mod tests {
         assert_eq!(contents.read(hash).unwrap(), None);
         assert_eq!(there(), 2, "nothing behind the link was touched");
         // The same for one of the directories in it.
-        fs::remove_file(&contents.directory).unwrap();
+        remove_folder_link(&contents.directory).unwrap();
         fs::create_dir(&contents.directory).unwrap();
         let shelf = contents.place_of(hash).parent().unwrap().to_path_buf();
-        symlink(elsewhere.join(shelf.file_name().unwrap()), &shelf).unwrap();
+        link_folder(&elsewhere.join(shelf.file_name().unwrap()), &shelf).unwrap();
         assert!(refused(contents.list().unwrap_err()));
         assert!(refused(contents.remove(hash).unwrap_err()));
         assert_eq!(contents.read(hash).unwrap(), None);
         fs::remove_dir_all(&contents.directory).unwrap();
-        symlink(&elsewhere, &contents.directory).unwrap();
+        link_folder(&elsewhere, &contents.directory).unwrap();
         let error = contents.write(b"words").unwrap_err();
         assert!(
             matches!(
@@ -457,11 +453,11 @@ mod tests {
             ),
             "{error:?}"
         );
-        fs::remove_file(&contents.directory).unwrap();
+        remove_folder_link(&contents.directory).unwrap();
         fs::create_dir(&contents.directory).unwrap();
-        fs::set_permissions(&contents.directory, fs::Permissions::from_mode(0o755)).unwrap();
+        open_up(&contents.directory);
         keep(&contents, b"words");
-        assert_eq!(mode(&contents.directory), 0o700);
+        assert_private(&contents.directory);
     }
 
     #[test]

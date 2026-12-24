@@ -254,9 +254,8 @@ fn unique() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
+    use crate::test_files::{assert_private, link_folder};
 
     fn files() -> (tempfile::TempDir, DraftFiles) {
         let root = tempfile::tempdir().unwrap();
@@ -276,9 +275,8 @@ mod tests {
         let name = copied.keep().to_owned();
         drop(copied);
         let mut file = files.open(&name).unwrap();
-        let mode = |metadata: fs::Metadata| metadata.permissions().mode() & 0o777;
-        assert_eq!(mode(file.metadata().unwrap()), 0o600);
-        assert_eq!(mode(fs::metadata(&files.directory).unwrap()), 0o700);
+        assert_private(&files.directory.join(&name));
+        assert_private(&files.directory);
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
         assert_eq!(text, "plan");
@@ -321,7 +319,7 @@ mod tests {
         fs::create_dir(&elsewhere).unwrap();
         let name = "file-20261222-1";
         fs::write(elsewhere.join(name), "the user's").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &files.directory).unwrap();
+        link_folder(&elsewhere, &files.directory).unwrap();
         let refused = |error: StoreError| matches!(error, StoreError::SymbolicLink { .. });
         assert!(refused(files.sweep(&HashSet::new()).unwrap_err()));
         assert!(refused(files.open(name).unwrap_err()));

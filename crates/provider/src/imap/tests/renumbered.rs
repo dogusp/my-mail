@@ -20,6 +20,7 @@ async fn a_folder_is_given_in_parts_under_its_new_numbers() {
         loop {
             let part = mailbox.renumbered(&inbox, before).await.unwrap();
             assert_eq!(part.numbering, format!("{inbox}.8."));
+            assert_eq!(part.every, format!("{inbox}."));
             sizes.push(part.found.len());
             for one in part.found {
                 let at = MessageAt::read(&one.server_id).unwrap();

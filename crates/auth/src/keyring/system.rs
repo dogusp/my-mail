@@ -13,7 +13,7 @@ use my_mail_model::Identity;
 use secrecy::zeroize::Zeroizing;
 use sha2::{Digest as _, Sha256};
 
-use super::{Ask, CredentialStoreError, LiveTestSlot};
+use super::{Ask, CredentialStoreError, KeyEntry, LiveTestSlot};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[path = "system/linux.rs"]
@@ -42,6 +42,8 @@ pub(super) use here::Store;
 pub(super) enum Place<'a> {
     /// An account's.
     Account(&'a Identity),
+    /// The passphrase of a private key.
+    Key(KeyEntry),
     /// A live test's, apart from every account.
     LiveTest(LiveTestSlot),
 }
@@ -72,11 +74,31 @@ impl Place<'_> {
             Self::Account(identity) => {
                 format!("{}/{}", identity.provider().as_str(), identity.key())
             }
+            Self::Key(entry) => format!("key/{entry}"),
             Self::LiveTest(slot) => format!("live-test/{slot}"),
         };
         let mark = hex(&Sha256::digest(name.as_bytes())[..8]);
         format!("{}/{name}/{mark}", super::APP_ID)
     }
+}
+
+/// The start of every name that is a key's.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn start_of_keys() -> String {
+    format!("{}/key/", super::APP_ID)
+}
+
+/// Whether `name` is the whole name of a key's entry, as its last part shows.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_key(name: &str) -> bool {
+    let number = || {
+        let number = name.strip_prefix(&start_of_keys())?.get(..32)?;
+        u128::from_str_radix(number, 16).ok()
+    };
+    number()
+        .is_some_and(|number| Place::Key(KeyEntry::from_bytes(number.to_be_bytes())).name() == name)
 }
 
 /// A secret as it was kept, not looked at yet.
@@ -162,6 +184,19 @@ mod tests {
         );
         assert_eq!(name("Ann"), name("Ann"));
         assert_ne!(name("Ann").to_lowercase(), name("ann").to_lowercase());
+        let key = Place::Key(KeyEntry::from_bytes([0x1f; 16])).name();
+        // printf 'key/1f1f…' | sha256sum
+        let start = format!("io.github.dogusp.my-mail/key/{}/", "1f".repeat(16));
+        assert!(key.starts_with(&start) && key.len() == start.len() + 16);
+        assert!(is_key(&key) && key.starts_with(&start_of_keys()));
+        for other in [
+            &key[..key.len() - 1],
+            &start,
+            &name("Ann"),
+            &key.replace("1f1f/", "1f1e/"),
+        ] {
+            assert!(!is_key(other), "{other}");
+        }
         assert!(
             Place::LiveTest(LiveTestSlot::Work)
                 .name()

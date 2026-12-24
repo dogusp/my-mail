@@ -662,6 +662,9 @@ async fn a_missing_message_is_kept_in_mind_until_it_is_written_or_gone() {
     assert_eq!(due(inbox, 20, 10).await, [named("a", 1), named("b", 1)]);
     assert_eq!(due(inbox, 99, 1).await, [named("a", 1)]);
     assert_eq!(due(archive, 99, 10).await, []);
+    // They were noted while the clock was set ahead by days.
+    let days_before = due(inbox, -200_000_000, 10).await;
+    assert_eq!(days_before, [named("a", 1), named("b", 1), named("c", 1)]);
 
     let again = page(vec![
         missing("a", 50),

@@ -253,6 +253,34 @@ impl Bench {
         }
     }
 
+    /// The same, while time passes quickly.
+    pub(crate) async fn sent_in_the_end(&mut self) {
+        let started = std::time::Instant::now();
+        while self.store.waiting_steps().await.unwrap() > 0 {
+            assert!(started.elapsed() < PATIENCE, "changes are still waiting");
+            self.time_passes();
+            self.engine().changed();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Whatever was put off, for half a minute or longer, is due.
+    pub(crate) fn time_passes(&self) {
+        let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
+        database.busy_timeout(Duration::from_secs(20)).unwrap();
+        for table in [
+            "message_shadows",
+            "message_deletions",
+            "folder_changes",
+            "categories",
+            "sender_rules",
+        ] {
+            let sql =
+                format!("UPDATE {table} SET retry_at = 0 * retry_at, held_until = 0 * held_until");
+            database.execute(&sql, []).unwrap();
+        }
+    }
+
     /// Asserts that no notice comes for a short while.
     pub(crate) async fn quiet(&mut self) {
         if let Ok(Some((_, notice))) =

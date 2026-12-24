@@ -7,13 +7,14 @@ mod common;
 
 use std::fs;
 use std::future::Future as _;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{
-    link, mode, new_account, permissions_are_ignored, remote_folder, remote_message, set_mode,
+use common::test_files::{
+    allow_writing, assert_open, assert_private, can_forbid, forbid_writing, is_forbidden,
+    link_file, link_folder, open_up,
 };
+use common::{link, new_account, remote_folder, remote_message};
 use my_mail_model::{DeltaCursor, FolderRole, MessageId};
 use my_mail_search::{Calendar, Query, Weekday};
 use my_mail_store::{
@@ -35,14 +36,14 @@ async fn a_new_store_creates_private_directories_and_files() {
     assert_eq!(store.path(), database);
 
     // Created parents are private too, as the XDG specification asks.
-    assert_eq!(mode(&root.path().join("data")), 0o700);
-    assert_eq!(mode(&directory), 0o700);
-    assert_eq!(mode(&database), 0o600);
+    assert_private(&root.path().join("data"));
+    assert_private(&directory);
+    assert_private(&database);
     // While the store is open, SQLite's write-ahead log and its index exist beside it.
     store.add_account(new_account(1)).await.unwrap();
     for suffix in ["-wal", "-shm"] {
         let side = directory.join(format!("mail.db{suffix}"));
-        assert_eq!(mode(&side), 0o600, "{suffix}");
+        assert_private(&side);
     }
     store.close().await.unwrap();
 }
@@ -61,17 +62,17 @@ async fn existing_files_lose_access_for_others() {
     let database = database_in(&directory);
     let wal = directory.join("mail.db-wal");
     fs::write(&wal, b"").unwrap();
-    set_mode(&directory, 0o755);
-    set_mode(&database, 0o644);
-    set_mode(&wal, 0o666);
+    open_up(&directory);
+    open_up(&database);
+    open_up(&wal);
     // A parent my-mail does not own keeps its mode.
-    set_mode(root.path(), 0o755);
+    open_up(root.path());
 
     let store = Store::open(&directory).await.unwrap();
-    assert_eq!(mode(&directory), 0o700);
-    assert_eq!(mode(&database), 0o600);
-    assert_eq!(mode(&wal), 0o600);
-    assert_eq!(mode(root.path()), 0o755);
+    assert_private(&directory);
+    assert_private(&database);
+    assert_private(&wal);
+    assert_open(root.path());
     store.close().await.unwrap();
 }
 
@@ -87,15 +88,15 @@ async fn a_relative_directory_is_refused() {
 #[tokio::test]
 async fn a_read_only_parent_directory_is_a_read_only_error() {
     let root = tempfile::tempdir().unwrap();
-    if permissions_are_ignored(root.path()) {
-        return;
-    }
     let parent = root.path().join("data");
     fs::create_dir(&parent).unwrap();
-    set_mode(&parent, 0o500);
+    if !can_forbid(&parent) {
+        return;
+    }
+    forbid_writing(&parent);
     let directory = parent.join("my-mail");
     let error = Store::open(&directory).await.unwrap_err();
-    set_mode(&parent, 0o700);
+    allow_writing(&parent);
     assert!(
         matches!(&error, StoreError::ReadOnly { path, .. } if *path == directory),
         "{error:?}"
@@ -106,14 +107,14 @@ async fn a_read_only_parent_directory_is_a_read_only_error() {
 #[tokio::test]
 async fn a_read_only_directory_without_a_database_is_a_read_only_error() {
     let root = tempfile::tempdir().unwrap();
-    if permissions_are_ignored(root.path()) {
-        return;
-    }
     let directory = root.path().join("my-mail");
     fs::create_dir(&directory).unwrap();
-    set_mode(&directory, 0o500);
+    if !can_forbid(&directory) {
+        return;
+    }
+    forbid_writing(&directory);
     let error = Store::open(&directory).await.unwrap_err();
-    set_mode(&directory, 0o700);
+    allow_writing(&directory);
     assert!(
         matches!(&error, StoreError::ReadOnly { path, .. } if *path == database_in(&directory)),
         "{error:?}"
@@ -123,18 +124,18 @@ async fn a_read_only_directory_without_a_database_is_a_read_only_error() {
 #[tokio::test]
 async fn a_read_only_directory_with_a_database_is_a_read_only_error() {
     let root = tempfile::tempdir().unwrap();
-    if permissions_are_ignored(root.path()) {
-        return;
-    }
     let directory = root.path().join("my-mail");
     let store = Store::open(&directory).await.unwrap();
     store.add_account(new_account(1)).await.unwrap();
     store.close().await.unwrap();
     let before = fs::read(database_in(&directory)).unwrap();
 
-    set_mode(&directory, 0o500);
+    if !can_forbid(&directory) {
+        return;
+    }
+    forbid_writing(&directory);
     let error = Store::open(&directory).await.unwrap_err();
-    set_mode(&directory, 0o700);
+    allow_writing(&directory);
     assert!(
         matches!(&error, StoreError::ReadOnly { path, .. } if *path == database_in(&directory)),
         "{error:?}"
@@ -145,9 +146,6 @@ async fn a_read_only_directory_with_a_database_is_a_read_only_error() {
 #[tokio::test]
 async fn a_read_only_database_file_is_a_read_only_error() {
     let root = tempfile::tempdir().unwrap();
-    if permissions_are_ignored(root.path()) {
-        return;
-    }
     let directory = root.path().join("my-mail");
     Store::open(&directory)
         .await
@@ -156,14 +154,18 @@ async fn a_read_only_database_file_is_a_read_only_error() {
         .await
         .unwrap();
     let database = database_in(&directory);
-    set_mode(&database, 0o400);
+    if !can_forbid(&database) {
+        return;
+    }
+    forbid_writing(&database);
     let error = Store::open(&directory).await.unwrap_err();
     assert!(
         matches!(&error, StoreError::ReadOnly { path, .. } if *path == database),
         "{error:?}"
     );
     // The user's choice to make it read-only is kept.
-    assert_eq!(mode(&database), 0o400);
+    assert!(is_forbidden(&database));
+    allow_writing(&database);
 }
 
 #[tokio::test]
@@ -533,11 +535,11 @@ async fn a_link_on_the_way_to_the_data_folder_is_followed() {
     let root = tempfile::tempdir().unwrap();
     let disk = root.path().join("disk");
     fs::create_dir(&disk).unwrap();
-    symlink(&disk, root.path().join("home")).unwrap();
+    link_folder(&disk, &root.path().join("home")).unwrap();
     // The data folder and one above it do not exist yet, as on the first start.
     write_and_find_again(&root.path().join("home").join("share").join("my-mail")).await;
     let real = disk.join("share").join("my-mail");
-    assert_eq!(mode(&real), 0o700);
+    assert_private(&real);
     for name in ["mail.db", "bodies", "drafts"] {
         assert!(real.join(name).exists(), "{name}");
     }
@@ -549,7 +551,7 @@ async fn a_linked_data_folder_is_followed() {
     fs::create_dir(root.path().join("disk")).unwrap();
     let directory = root.path().join("my-mail");
     // A relative link, as `ln -s` makes them.
-    symlink("disk", &directory).unwrap();
+    link_folder(Path::new("disk"), &directory).unwrap();
     write_and_find_again(&directory).await;
     assert!(root.path().join("disk").join("mail.db").is_file());
     assert!(fs::symlink_metadata(&directory).unwrap().is_symlink());
@@ -561,8 +563,8 @@ async fn behind_a_linked_folder_the_database_itself_is_still_no_link() {
     let disk = root.path().join("disk");
     fs::create_dir(&disk).unwrap();
     let directory = root.path().join("my-mail");
-    symlink(&disk, &directory).unwrap();
-    symlink(root.path().join("other.db"), disk.join("mail.db")).unwrap();
+    link_folder(&disk, &directory).unwrap();
+    link_file(&root.path().join("other.db"), &disk.join("mail.db")).unwrap();
     let error = Store::open(&directory).await.unwrap_err();
     assert!(
         matches!(&error, StoreError::SymbolicLink { path } if *path == database_in(&directory)),
@@ -577,7 +579,7 @@ async fn an_error_behind_a_link_does_not_name_where_it_leads() {
     let disk = root.path().join("private-disk");
     fs::create_dir(&disk).unwrap();
     let directory = root.path().join("my-mail");
-    symlink(&disk, &directory).unwrap();
+    link_folder(&disk, &directory).unwrap();
     let store = Store::open(&directory).await.unwrap();
 
     // A file where the folder of the copies should be.
@@ -586,7 +588,11 @@ async fn an_error_behind_a_link_does_not_name_where_it_leads() {
         .copy_for_draft(&mut &b"a file"[..], 100, &|| true)
         .unwrap_err();
     assert!(!format!("{copy:?}").contains("private-disk"), "{copy:?}");
-    assert!(format!("{copy:?}").contains("my-mail/drafts"), "{copy:?}");
+    let named = format!("{:?}", directory.join("drafts"));
+    assert!(
+        format!("{copy:?}").contains(named.trim_matches('"')),
+        "{copy:?}"
+    );
     store.close().await.unwrap();
 
     // SQLite's own words name the file as it was opened.

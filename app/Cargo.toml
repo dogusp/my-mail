@@ -38,13 +38,15 @@ my-mail-pictures.workspace = true
 my-mail-sanitize.workspace = true
 # What is written is checked against the dictionaries on this computer.
 my-mail-spell.workspace = true
-# The limit that keeps mail out of core dumps.
-rustix = { workspace = true, features = ["process"] }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
 # Whether X11 composites (pure Rust, no libxcb): our own connection, separate from Qt's.
 x11rb = { workspace = true, features = ["xfixes"] }
+
+[target.'cfg(unix)'.dependencies]
+# The limit that keeps mail out of core dumps.
+rustix = { workspace = true, features = ["process"] }
 
 [features]
 # The tests' own: the app reads `MY_MAIL_TEST_IDENTITY_PLATFORM` and accepts plain `http` on a

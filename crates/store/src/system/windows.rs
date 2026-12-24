@@ -1,13 +1,15 @@
-//! Windows. **Not tried yet**: it compiles, and never ran.
+//! Windows, over `my_mail_system::private`: a folder or file of the store's own has rights for the user and the system
+//! itself and takes none from above, as `0700` and `0600` leave them to the user and root.
 //!
-//! There are no modes. The database is in the user's own profile, whose rights keep other users out and are handed
-//! down to everything made in it, so nothing is set here. **Whose a directory is, is not checked:** my-mail in a folder
-//! outside the profile is as private as that folder.
+//! SQLite makes the files beside the database itself, with the rights of the folder: as the folder is the store's own they
+//! are private from the start, and `prepare` closes those it finds.
 
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
+
+use my_mail_system::private;
 
 /// Opens the link itself and not what it leads to (`FILE_FLAG_OPEN_REPARSE_POINT`).
 const OPEN_LINK: u32 = 0x0020_0000;
@@ -16,12 +18,16 @@ const OPEN_DIRECTORY: u32 = 0x0200_0000;
 /// "The operation was stopped on a symbolic link" (`ERROR_STOPPED_ON_SYMLINK`).
 const STOPPED_ON_LINK: i32 = 681;
 
-/// Makes `directory`; with `parents` those that are missing too, and one that is there is fine.
+/// Makes `directory` for the user alone; with `parents` those that are missing too, and one that is there is fine.
 pub(crate) fn create_directory(directory: &Path, parents: bool) -> io::Result<()> {
-    DirBuilder::new().recursive(parents).create(directory)
+    if parents {
+        private::create_folder(directory)
+    } else {
+        private::create_new_folder(directory)
+    }
 }
 
-/// Opens a directory, to look at it. A link to one, a junction too, is refused.
+/// Opens a directory, to look at it and to [`tighten`] it. A link to one, a junction too, is refused.
 pub(crate) fn open_directory(directory: &Path) -> io::Result<File> {
     let opened = not_a_link(
         OpenOptions::new()
@@ -36,20 +42,27 @@ pub(crate) fn open_directory(directory: &Path) -> io::Result<File> {
     }
 }
 
-/// Opens a file for reading and writing, and makes it when it is not there. A link is refused.
+/// Opens a file for reading and writing, and makes it when it is not there. A link is refused. It is for the
+/// user alone once it was [`tighten`]ed: Windows gives it the rights of its folder first.
 pub(crate) fn open_or_create(path: &Path) -> io::Result<File> {
-    not_a_link(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(OPEN_LINK)
-            .open(path)?,
-    )
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(OPEN_LINK)
+        .open(path);
+    match opened {
+        Ok(file) => not_a_link(file),
+        // Windows says of a directory only that access is denied, as of a file that is read-only.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => {
+            Err(io::ErrorKind::IsADirectory.into())
+        }
+        Err(error) => Err(error),
+    }
 }
 
-/// Makes a file, to be written. One that is there, or a link, is an error.
+/// Makes a file, to be written, as private as its folder, which is the store's own. One that is there, or a link, is an error.
 pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
@@ -78,24 +91,28 @@ pub(crate) fn is_link(error: &io::Error) -> bool {
     error.raw_os_error() == Some(STOPPED_ON_LINK)
 }
 
-/// Always: see the top of this file.
-pub(crate) fn is_own(_metadata: &Metadata) -> bool {
-    true
+/// Whether it belongs to the user this process runs as, or to the administrators, among whom the user then is.
+pub(crate) fn is_own(file: &File, _metadata: &Metadata) -> io::Result<bool> {
+    private::is_the_users(file)
 }
 
-/// Nothing: see the top of this file.
-#[allow(clippy::unnecessary_wraps)] // The same on every system.
-pub(crate) fn tighten(_file: &File, _metadata: &Metadata) -> io::Result<()> {
-    Ok(())
+/// Removes others' access to the open `file`, if they have any. Asked first: for a folder it goes through all that is in
+/// it, which takes its time with many messages.
+pub(crate) fn tighten(file: &File, _metadata: &Metadata) -> io::Result<()> {
+    if private::is_closed(file)? {
+        Ok(())
+    } else {
+        private::close(file)
+    }
 }
 
 /// Nothing but a look whether it is there. A directory opened for reading cannot be flushed here; NTFS writes names to
 /// its own log, in their order, and SQLite flushes no directory on Windows either.
 pub(crate) fn flush_directory(directory: &Path) -> io::Result<()> {
-    fs::metadata(directory).map(|_| ())
+    private::flush_folder(directory)
 }
 
 /// See [`room`](super::room).
 pub(super) fn room(directory: &Path) -> Option<u64> {
-    fs4::available_space(directory).ok()
+    my_mail_system::disk::room(directory)
 }

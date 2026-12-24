@@ -39,7 +39,7 @@ ln -s "$APP_ID.svg" "$app/.DirIcon"
 
 desktop-file-validate "$app/$APP_ID.desktop"
 appstreamcli validate --no-net "$app/usr/share/metainfo/$APP_ID.metainfo.xml"
-/packaging/check-release-binary.sh "$app/usr/bin/my-mail"
+/packaging/check-release-binary.sh "$app"/usr/bin/*
 
 find "$app" -type d -exec chmod 755 {} +
 find "$app" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
@@ -59,6 +59,6 @@ zsyncmake -u "$name" -o "$name.zsync" "$name"
 
 # What is inside is what was checked.
 unpacked=$(mktemp -d)
-(cd "$unpacked" && "/packages/$name" --appimage-extract usr/bin/my-mail > /dev/null)
-/packaging/check-release-binary.sh "$unpacked"/*/usr/bin/my-mail
+(cd "$unpacked" && "/packages/$name" --appimage-extract "usr/bin/*" > /dev/null)
+/packaging/check-release-binary.sh "$unpacked"/*/usr/bin/*
 rm -rf "$unpacked"

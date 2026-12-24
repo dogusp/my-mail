@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{PATIENCE, in_time};
+use common::{ALL_PATIENCE, PATIENCE, in_time};
 use my_mail_gmail::fake::{FakeGmail, Fault};
 use my_mail_gmail::{GmailClient, GmailConfig, LabelId, MessageId, QuotaBudget, RetryPolicy};
 use my_mail_model::{
@@ -155,11 +155,22 @@ impl Bench {
         }
     }
 
+    /// The same, while time passes quickly.
+    async fn sent_in_the_end(&self) {
+        let began = Instant::now();
+        while self.store.waiting_steps().await.unwrap() > 0 {
+            assert!(began.elapsed() < PATIENCE, "changes are still waiting");
+            self.time_passes();
+            self.engine.as_ref().unwrap().changed();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Whatever was put off, for half a minute or longer because Gmail failed at it, is due.
     fn time_passes(&self) {
         let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
         database.busy_timeout(PATIENCE).unwrap();
-        let sql = "UPDATE message_shadows SET retry_at = 0 WHERE retry_at IS NOT NULL";
+        let sql = "UPDATE message_shadows SET retry_at = 0 * retry_at, held_until = 0 * held_until";
         database.execute(sql, []).unwrap();
     }
 
@@ -306,6 +317,48 @@ async fn the_first_load_goes_on_with_every_start() {
     bench.up_to_date().await;
     bench.refresh().await;
     bench.assert_same().await;
+    bench.stop().await;
+}
+
+/// While old mail is still coming in, new mail is told of as new: that is what a notification goes by.
+#[tokio::test]
+async fn new_mail_is_new_during_the_first_load() {
+    let mut bench = Bench::new().await;
+    numbered(&bench.gmail, 900);
+    // The lists take their time.
+    let slow = Fault::Slow(Duration::from_millis(400));
+    bench.gmail.fail("GET messages?", 4, slow);
+    bench.start();
+    let began = Instant::now();
+    let mut late = None;
+    let (mut as_new, mut as_old, mut is_there) = (Vec::new(), 0, false);
+    loop {
+        assert!(began.elapsed() < ALL_PATIENCE, "it never ends");
+        let notice = tokio::time::timeout(PATIENCE, bench.notices.recv()).await;
+        let Notice::Messages(changes) = notice.expect("a notice in time").unwrap().1 else {
+            continue;
+        };
+        if changes.in_full_pass {
+            as_old += changes.added.len();
+        } else {
+            as_new.extend(changes.added);
+        }
+        if changes.completed {
+            break;
+        }
+        if late.is_none() {
+            // The newest are there: now one comes.
+            let from = "bob@example.com";
+            late = Some(bench.gmail.deliver_text(from, "Just now", "Hello"));
+        } else if !is_there && !as_new.is_empty() {
+            is_there = true;
+            assert!(as_old < 900, "all the old mail came first");
+        }
+    }
+    let (_, message) = bench.message(&late.unwrap()).await;
+    assert_eq!(as_new, [message.id]);
+    assert!(is_there);
+    assert_eq!(as_old, 900);
     bench.stop().await;
 }
 
@@ -652,17 +705,20 @@ async fn outlives(trouble: Fault) {
     let ids = numbered(&bench.gmail, 2);
     bench.start();
     bench.up_to_date().await;
-    // Each time it is sent three times.
-    bench
-        .gmail
-        .fail(&format!("{}/modify", ids[0].as_str()), 90, trouble);
-    bench.act(&ids[0], MailAction::Read(true)).await;
-    bench.act(&ids[1], MailAction::Archive).await;
-    bench.sent().await;
+    // Nobody is answered: what strikes one of them only is that one's own trouble. Each time they are sent three times.
+    bench.gmail.fail("/modify", 90, trouble);
+    // One step, so that it ends for both in the same round.
+    let both = bench.stored().await.into_iter().map(|(_, one)| one.id);
+    let both = Chosen::Messages(both.collect());
+    bench.store.act(both, MailAction::Read(true)).await.unwrap();
+    bench.engine.as_ref().unwrap().changed();
+    // The history comes meanwhile, so they wait by themselves for longer and longer.
+    bench.sent_in_the_end().await;
     assert_eq!(bench.store.take_failures().await.unwrap(), []);
-    let labels = |id| bench.gmail.message(id).unwrap().labels;
-    assert_eq!(labels(&ids[0]).into_iter().collect::<Vec<_>>(), ["INBOX"]);
-    assert_eq!(labels(&ids[1]).into_iter().collect::<Vec<_>>(), ["UNREAD"]);
+    for id in &ids {
+        let labels = bench.gmail.message(id).unwrap().labels;
+        assert_eq!(labels.into_iter().collect::<Vec<_>>(), ["INBOX"]);
+    }
     bench.refresh().await;
     bench.assert_same().await;
     bench.stop().await;

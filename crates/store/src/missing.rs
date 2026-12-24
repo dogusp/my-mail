@@ -8,6 +8,7 @@ use my_mail_model::{FolderId, ServerId, Timestamp};
 use rusqlite::{Connection, params};
 
 use crate::StoreError;
+use crate::actions::pace::LONGEST_RETRY_MILLIS;
 
 /// A message that is in a folder and could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +59,7 @@ pub(crate) fn forget(
 }
 
 /// The missing messages of `folder` whose time to try again has come by `now`, the longest
-/// waiting first, at most `limit`.
+/// waiting first, at most `limit`. A time further ahead than any wait was noted while the clock was set ahead, and has come too.
 pub(crate) fn due(
     connection: &Connection,
     path: &Path,
@@ -71,13 +72,14 @@ pub(crate) fn due(
     let mut statement = connection
         .prepare_cached(
             "SELECT server_id, tries FROM missing_messages \
-             WHERE folder_id = ?1 AND retry_at <= ?2 ORDER BY retry_at, server_id LIMIT ?3",
+             WHERE folder_id = ?1 AND (retry_at <= ?2 OR retry_at > ?2 + ?4) ORDER BY retry_at, server_id LIMIT ?3",
         )
         .map_err(sqlite)?;
     let rows = statement
-        .query_map(params![folder.raw(), now.unix_millis(), limit], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
-        })
+        .query_map(
+            params![folder.raw(), now.unix_millis(), limit, LONGEST_RETRY_MILLIS],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
+        )
         .map_err(sqlite)?;
     let mut due = Vec::new();
     for row in rows {

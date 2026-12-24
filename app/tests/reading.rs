@@ -5,6 +5,8 @@
 //!
 //! What the pane shows is read in the debug log (`message shown state=… body=…`): states, never words.
 
+// The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
+#![cfg(target_os = "linux")]
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,

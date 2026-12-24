@@ -536,7 +536,8 @@ actions, undo, pages, failures and restarts that must end with both sides equal.
   whatever the server said, an OK included. Work of any kind that ends without a report (the server busy or away) is no try. When a report can't say what became of it, it is asked for and sent up to ten times without
   a pause of its own first. A report that carries `stopped` (the server was busy or away) counts for nothing, however often: its changes wait
   until the server said to come back. A move the server says it did, and the new folder never names, is asked for as well; when the message is still
-  where it was, the step says so. A refusal
+  where it was, the step says so. When a mail server numbers a folder anew, what waits is found again under its new number; a deletion for good
+  whose mail is not found ends there and is told, as nobody can say any more what became of it. A refusal
   (`FailureReason`) takes the change back. The step tells it once, when nothing of it is on its way.
 - *Try again* does each part again whose own reason can pass, whatever the step's most common one is, and
   tells the others again. A deletion for good is tried again only on what is still in the folder, and that
@@ -872,7 +873,8 @@ server did it or not.
   store's other files are opened below the resolved one, because SQLite refuses a link anywhere in a path. Errors
   and `Store::path` keep naming the directory as it was given. Each file is checked and tightened through the
   one descriptor it was opened with (`fstat`, `fchmod`), never by path twice; a side file that is
-  not a plain file or is someone else's is refused too. Logs never carry the database's path. The
+  not a plain file or is someone else's is refused too. On Windows and macOS the folder is the system's
+  own place for it, and Windows has rights for the user and the system alone in place of modes (§9.17). Logs never carry the database's path. The
   connection runs in WAL mode with `synchronous=NORMAL`: a power cut may lose the last transactions, which is
   right only for what the server can be asked for again (a sync's pages, its answers) and for small choices of
   how things are shown. These run with `FULL` and are on the disk when they are answered: what the user did
@@ -1843,7 +1845,8 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `snoozed_folders` | no | Which folder is the Snoozed one; found again by its name. |
 | `accounts`, `account_addresses` | no | From the sign-in. The name, colour, place and "Focused/Other" (`sorts_focused`) of an account are how it is shown. The keyring's token is replaced by signing in. |
 | `folders`, `messages`, `recipients`, `message_categories`, `message_shadows`, `message_arrivals`, `missing_messages` | no | The server's mail, or what it said last. |
-| `folder_list_sync`, `message_sync`, `mailbox_sync`, `mailbox_missing`, `sync_passes` | no | How far the reading is. |
+| `folder_list_sync`, `folder_numberings`, `message_sync`, `mailbox_sync`, `mailbox_missing`, `sync_passes` | no | How far the reading is. |
+| `sending_pace` | no | Whose turn it is to be sent, and how much at once. |
 | `contents`, `loose_contents`, `message_bodies`, `message_attachments`, `space_freed` | no | Text and files kept for offline (with `bodies/`): the server has them. |
 | `agendas`, `agenda_events`, `agenda_series` | no | The server's calendar. |
 | `search_documents`, `search_index`, `search_categories`, `search_prints`, `search_queue` | no | Made from the mail. |
@@ -3187,9 +3190,9 @@ unfolds up to 100 of one, the newest. `total`, `unread`, `people` (up to three, 
 - **Links in a message** that are `mailto:` open the writing window (`Write`) and not the desktop. Files that are kept open without a connection.
 - **"Copy details"** has versions, Flatpak or not, Qt, Wayland or X11, the theme and text size, the desktop's name, how many accounts of which kind,
   and the last problem. Never an address, a name, a folder or a path.
-- **Licences** come from what was really linked: `crates/core/build.rs` asks Cargo for the packages of this build and reads the licence files they
+- **Licences** come from what was really linked: `crates/core/build.rs` asks Cargo for the packages of this build, those of the two programs beside my-mail (§10) among them, and reads the licence files they
   ship; where a package may be used under MIT alone, that text is shown. One without a text stops the build, so none is forgotten. What Cargo does not know (Qt,
-  Qt WebEngine, SQLite, the fonts, CLDR) is listed by hand in `src/licences.rs`, its texts in `crates/core/licences/`.
+  Qt WebEngine, OpenSSL, SQLite, the fonts, CLDR) is listed by hand in `src/licences.rs`, its texts in `crates/core/licences/`.
 
 ### 9.12 Writing and sending: commands and events (M5)
 
@@ -3551,12 +3554,18 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
 | The clock was set | `core/src/agenda/clock/` | `timerfd` | a look every 20 seconds | the same |
 | Light or dark, contrast, motion, accent | `core/src/appearance/`, `core/src/facts.rs` | the Settings portal | Qt | Qt |
 | The network | `core/src/accounts/network/`, `core/src/facts.rs` | the `NetworkMonitor` portal | Qt | Qt |
-| A crash | `app/shims/crash.h`, `core/src/app/crash_names/` | signals | exceptions | signals |
+| A crash | `app/shims/crash.h`, `core/src/app/crash_names/`, `app/src/core_dumps/` | signals; no dump | exceptions; a report without the heap | signals; no dump |
+| The database's files | `crates/store/src/system/` | modes, owner, `O_NOFOLLOW`, `statvfs` | the rights above, owner, links opened as themselves, `GetDiskFreeSpaceExW` | as Linux |
+| The window's title bar | `app/src/decorations.rs` | Wayland's compositor is asked | the system draws one | the same |
 | The engine's sandbox | `app/shims/mail_sandbox.h` | a user namespace | a restricted token in a job | Seatbelt |
 
 - **What Linux does over D-Bus stays in `core`**: it is safe Rust and belongs to what uses it. `crates/system` has what needs `unsafe`, which the
   workspace forbids: it is refused there too, and allowed in the files that call Windows or Apple's frameworks, each with its reason. A build for Linux
   has none of it.
+- **The database's rights on Windows.** What is found open to others when the store opens is closed, by the same rule as on Linux: my-mail's own folder and
+  the database's files. It is looked at first, because closing a folder goes through all that is in it. A file that belongs to the
+  administrators counts as the user's: Windows gives them what an administrator makes. Files that SQLite makes beside the database have the folder's rights, so in a folder that is
+  not my-mail's own, which only a test chooses, they are as open as that folder.
 - **The pipe** has the user's id and the session's in its name. Only the user may open it, and whoever knocks makes sure that it is the user's before a word
   is said. Another user can take the name first; then this user's starts don't find each other, and nothing is given away. That is accepted.
 - **What Qt knows of the system** (`app/shims/system_facts.cpp`) is told to the core, which decides what it means, by the same rules as the portals'
@@ -3569,7 +3578,7 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
   `mailto` (`CFBundleURLTypes`). A second one still starts from a terminal or from a copy of the bundle, and two would write to one database. So the
   running one holds a lock (`running.lock`) in the folder for its state, which is the user's alone, and the kernel lets it go however my-mail ends; who
   doesn't get it says at the socket beside it what it was started with. The lock decides and never the socket, which a crash leaves behind. macOS gives a link only once the
-  event loop runs, so a start by a link shows the main window as well as the writing window; Linux and Windows show the writing window alone.
+  event loop runs. So a start that is about to hand over runs one without a window first, for at most a second, and hands its link over with it; and a start by a link shows the main window as well as the writing window; Linux and Windows show the writing window alone.
 - **The systems' spell checkers** say what is a word and what was meant; everything else is ours, as with Hunspell's files (§9.7): what a word is, the
   Turkish letters, the order of the suggestions, up to four languages at once and the user's words, which are not taught to the system. They don't say with which letters a language
   is written, which is what tells a foreign word from a mistake: that comes from Unicode's lists (`icu_locale`, Unicode-3.0). `NSSpellChecker` is
@@ -3583,7 +3592,13 @@ Packages are downloaded from the project's GitHub release page (ROADMAP, phase 4
 **Flatpak** (`io.github.dogusp.my-mail`), the sandboxed way. The Flatpak is not on Flathub, whose rules accept no manifest written with AI help
 (2026-12-23). The KDE runtime
 only supplies Qt, WebEngine included (6.12, DEVELOPMENT.md, "Flatpak"); nothing of KDE's look is used. Distribution packages (Fedora, Arch…) are welcome
-from their packagers; the build needs nothing beyond `cargo` and Qt.
+from their packagers; `my-mail` itself needs nothing beyond `cargo` and Qt.
+
+Every package has **three programs in one folder**: `my-mail`, and the two it starts without rights, `my-mail-seal` for signed and encrypted mail
+and `my-mail-pst` for Outlook's files. They are found by standing beside my-mail and in no other way: a path from a setting or the
+environment could name a stranger's program. In the `.rpm` that folder is `/usr/bin`; started by hand they do nothing. `my-mail-seal` alone has our own OpenSSL in it
+(`packaging/openssl`), built with the package from a source with a checksum. Their lock (Landlock and seccomp) needs no privilege and no permission, and holds
+**inside Flatpak's sandbox** as it does outside.
 
 ## 11. Quality
 

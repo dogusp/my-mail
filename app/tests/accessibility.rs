@@ -2,6 +2,8 @@
 //! ([`desk`]): nothing that can be used is without a name, rows hold no hidden words, a switch that is on
 //! says so, and the keyboard is where the open dialog is.
 
+// The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
+#![cfg(target_os = "linux")]
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,

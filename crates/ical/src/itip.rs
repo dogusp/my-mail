@@ -1212,7 +1212,16 @@ impl Cancelled {
             return Err(Ignored::TooMany);
         }
         let Some(event) = known.and_then(|known| held.event_of(known.source)) else {
-            self.problem = Ignored::NotInCalendar;
+            let first = if and_later {
+                first_after(id, (held, ids), parties, steps)?
+            } else {
+                None
+            };
+            if let Some(first) = first {
+                self.take_range(by, first, (held, ids), parties, steps);
+            } else {
+                self.problem = Ignored::NotInCalendar;
+            }
             return Ok(());
         };
         if and_later {
@@ -1329,6 +1338,26 @@ impl Cancelled {
         }
         self.series.changed = changed;
     }
+}
+
+/// The first that the calendar has after `id`, which it does not have itself: the user was invited to single days of a series, or
+/// that one was left out. What is said of `id` and all later ones is about those from there on.
+fn first_after(
+    id: InstanceId,
+    (held, ids): (&Series, &Ids<'_>),
+    parties: &Parties<'_>,
+    steps: &mut Steps,
+) -> Result<Option<InstanceId>, Ignored> {
+    let changed = held.changed.iter();
+    let changed = changed.filter_map(|event| change_id(ids, event, held));
+    let changed = changed.filter(|other| *other > id).min();
+    let planned = if held.master.is_some() {
+        let next = held.after(id, parties.zone, steps);
+        next.map_err(|_| Ignored::TooMany)?.map(|next| next.id)
+    } else {
+        None
+    };
+    Ok(changed.into_iter().chain(planned).min())
 }
 
 /// Calls `event` off, whose last version was `known`.

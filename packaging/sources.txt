@@ -1,5 +1,6 @@
-# The source of what the .deb and the AppImage carry and is not my-mail's: published beside the packages
-# (packaging/collect-sources.sh). Kept in step with bundle/qt.txt and Containerfile.wrap.
+# The source of what the packages carry and is not my-mail's: published beside the packages
+# (packaging/collect-sources.sh). Kept in step with bundle/qt.txt, Containerfile.wrap and
+# openssl/source.txt.
 #
 # <SHA-256> <address> [<name of the file, where the address has none that says what it is>]
 cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53 https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz
@@ -19,3 +20,5 @@ db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3 https://github.
 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
 0eed39319f139afde8515010ff59baf24de9e47ea316a315398e8027d198202d https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.7.tar.gz mimalloc-2.1.7.tar.gz
 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 https://distfiles.alpinelinux.org/distfiles/v3.21/musl-1.2.5.tar.gz
+# Linked into my-mail-seal, in every package.
+809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz

@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_auth::{
-    AccountIdentity, AccountSecret, Ask, CredentialStore, CredentialStoreError, RefreshToken,
+    AccountIdentity, AccountSecret, Ask, CredentialStore, CredentialStoreError, KeyEntry,
+    RefreshToken,
 };
 use my_mail_model::{
     Account, AccountId, Capabilities, Identity, IdentityKey, MailServers, NewAccount,
 };
 use my_mail_store::{NotOnServer, Store, StoreError};
+use secrecy::SecretString;
 use tokio::sync::Mutex;
 
 use super::Bus;
@@ -199,6 +201,28 @@ pub(crate) trait Vault: Send + Sync + 'static {
         account: &Identity,
         ask: Ask,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// Stores the passphrase of a private key; with [`Ask::User`] a locked keyring asks the user.
+    #[cfg_attr(not(test), expect(dead_code, reason = "own keys use it next"))]
+    fn save_passphrase(
+        &self,
+        entry: KeyEntry,
+        passphrase: &SecretString,
+        ask: Ask,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// The passphrase of a private key. `None` is said by an open keyring only.
+    #[cfg_attr(not(test), expect(dead_code, reason = "own keys use it next"))]
+    fn load_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> impl Future<Output = Result<Option<SecretString>, CredentialStoreError>> + Send;
+    /// Removes the passphrase of a private key; a missing one is not an error.
+    #[cfg_attr(not(test), expect(dead_code, reason = "own keys use it next"))]
+    fn delete_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
     /// Whether the tokens can be read now, without asking anything.
     fn check(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
     /// Opens the keyring; the system asks the user in a window of its own.
@@ -312,6 +336,35 @@ impl Vault for Keyring {
         self.looked(deleted).await
     }
 
+    async fn save_passphrase(
+        &self,
+        entry: KeyEntry,
+        passphrase: &SecretString,
+        ask: Ask,
+    ) -> Result<(), CredentialStoreError> {
+        let store = self.store().await?;
+        let saved = store.save_key_passphrase(entry, passphrase, ask).await;
+        self.looked(saved).await
+    }
+
+    async fn load_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> Result<Option<SecretString>, CredentialStoreError> {
+        let found = self.store().await?.load_key_passphrase(entry, ask).await;
+        self.looked(found).await
+    }
+
+    async fn delete_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> Result<(), CredentialStoreError> {
+        let deleted = self.store().await?.delete_key_passphrase(entry, ask).await;
+        self.looked(deleted).await
+    }
+
     async fn check(&self) -> Result<(), CredentialStoreError> {
         let locked = self.store().await?.is_locked().await;
         if self.looked(locked).await? {
@@ -380,6 +433,31 @@ impl<V: Vault> Vault for Arc<V> {
         ask: Ask,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
         V::delete(self, account, ask)
+    }
+
+    fn save_passphrase(
+        &self,
+        entry: KeyEntry,
+        passphrase: &SecretString,
+        ask: Ask,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
+        V::save_passphrase(self, entry, passphrase, ask)
+    }
+
+    fn load_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> impl Future<Output = Result<Option<SecretString>, CredentialStoreError>> + Send {
+        V::load_passphrase(self, entry, ask)
+    }
+
+    fn delete_passphrase(
+        &self,
+        entry: KeyEntry,
+        ask: Ask,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
+        V::delete_passphrase(self, entry, ask)
     }
 
     fn check(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {

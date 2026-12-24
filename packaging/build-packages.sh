@@ -5,7 +5,7 @@
 #
 # Without a kind all three are built. What is built is the commit (HEAD without --ref), never the working
 # tree; the scripts are those beside this one. Every step runs in a container of a pinned image, with podman
-# or docker (CONTAINER_ENGINE chooses). The packages land in <folder>/packages with their SHA256SUMS; the
+# or docker (CONTAINER_ENGINE chooses), and only the one that fetches (fetch.sh) has the network. The packages land in <folder>/packages with their SHA256SUMS; the
 # folder is target/packages unless --work says otherwise, and may be deleted at any time. It has to be new, empty
 # or made by this script before: any other is refused (work-folder.sh).
 #
@@ -64,6 +64,7 @@ run() {
     -e VERSION="$VERSION" -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" -e CARGO_BUILD_JOBS="$jobs" \
     -v "$here:/packaging:ro" -v "$work/src:/src" "$@"
 }
+offline() { run --network none "$@"; }
 image() { "$engine" build --tag "$1" --file "$2" "$here/$3" >&2; }
 
 echo "my-mail $VERSION from $commit: ${kinds[*]}"
@@ -72,18 +73,20 @@ if wants deb || wants appimage; then
   image my-mail-packages-wrap "$here/Containerfile.wrap" bundle
   rm -rf "$work/bundle"
   mkdir "$work/bundle"
-  run -v "$work/build:/build" -v "$work/bundle:/out" -e WITH_TESTS="$tests" \
+  run -v "$work/build:/build" my-mail-packages-bundle /packaging/fetch.sh
+  offline -v "$work/build:/build" -v "$work/bundle:/out" -e WITH_TESTS="$tests" \
     my-mail-packages-bundle /packaging/bundle/build.sh
   for kind in deb appimage; do
     if wants "$kind"; then
-      run -v "$work/bundle:/out:ro" -v "$work/packages:/packages" \
+      offline -v "$work/bundle:/out:ro" -v "$work/packages:/packages" \
         my-mail-packages-wrap "/packaging/$kind/build.sh"
     fi
   done
 fi
 if wants rpm; then
   image my-mail-packages-rpm "$here/rpm/Containerfile" rpm
-  run -v "$work/build-rpm:/build" -v "$work/my-mail.tar:/my-mail.tar:ro" -v "$work/packages:/packages" \
+  run -v "$work/build-rpm:/build" my-mail-packages-rpm /packaging/fetch.sh
+  offline -v "$work/build-rpm:/build" -v "$work/my-mail.tar:/my-mail.tar:ro" -v "$work/packages:/packages" \
     -e WITH_TESTS="$tests" my-mail-packages-rpm /packaging/rpm/build.sh
 fi
 

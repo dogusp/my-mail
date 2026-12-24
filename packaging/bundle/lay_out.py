@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Copies the parts of Qt that my-mail needs, and nothing else, beside the program.
+"""Copies the parts of Qt that my-mail needs, and nothing else, beside its programs.
 
 Which QML modules: what qmlimportscanner, Qt's own tool, finds in the interface. Which libraries: what
-the program, the plugins and the modules are linked to. A plugin that is loaded by its name cannot be
+the programs, the plugins and the modules are linked to. A plugin that is loaded by its name cannot be
 found that way: those are listed here.
 """
 
@@ -87,8 +87,9 @@ def qml_modules(qt, qml):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("--qt", "--app", "--qml", "--out"):
+    for name in ("--qt", "--qml", "--out"):
         parser.add_argument(name, type=Path, required=True)
+    parser.add_argument("programs", type=Path, nargs="+")
     arguments = parser.parse_args()
     qt, out = arguments.qt.resolve(), arguments.out
 
@@ -99,7 +100,8 @@ def main():
         return target
 
     (out / "bin").mkdir(parents=True)
-    shutil.copyfile(arguments.app, out / "bin/my-mail")
+    for program in arguments.programs:
+        shutil.copyfile(program, out / "bin" / program.name)
     for plugin in PLUGINS:
         take(f"plugins/{plugin}")
     for resource in RESOURCES:

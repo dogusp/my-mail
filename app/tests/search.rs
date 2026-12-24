@@ -2,6 +2,8 @@
 //! what is typed, the filters and dates, people, the recent searches, what only the server has, and
 //! what happens without a network and when an account leaves. All of it with the keyboard.
 
+// The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 mod desk;

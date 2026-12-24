@@ -218,6 +218,7 @@ pub(crate) async fn message_page<T: AccessTokens>(
         PageNext::Done(done) => DeltaCursor::Done(link(done.as_str())?),
     };
     Ok(NewsPage {
+        is_live: false,
         news: page.changes.iter().filter_map(news).collect(),
         cursor,
     })

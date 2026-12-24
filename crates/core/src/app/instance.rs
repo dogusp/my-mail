@@ -24,6 +24,16 @@ pub(crate) use pipe::{Instance, claim};
 #[cfg(target_os = "macos")]
 pub(crate) use socket::{Instance, claim};
 
+/// Whether another one runs, and the link of this start comes later than the start.
+#[cfg(target_os = "macos")]
+pub(crate) use socket::another_runs as awaits_link;
+
+/// Never: here a link comes with the start.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn awaits_link(_bus: &crate::accounts::Bus) -> bool {
+    false
+}
+
 /// The longest activation token passed on.
 const LONGEST_TOKEN: usize = 1024;
 

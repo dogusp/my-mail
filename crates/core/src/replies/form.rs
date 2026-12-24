@@ -1,11 +1,10 @@
-//! The form, what is true at Microsoft, and the way between them. Pure, and CPU work for long texts.
+//! The form, what is true at the server, and the way between them. Pure, and CPU work for long texts.
 
 use jiff::tz::TimeZone;
 use my_mail_compose::Fragment;
-use my_mail_graph::{
-    AutomaticReplies, AutomaticRepliesChange, OutsideAudience, ReplyPeriod, WallTime,
-};
+use my_mail_graph::{OutsideAudience, WallTime};
 use my_mail_model::Timestamp;
+use my_mail_provider::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
 use serde::{Deserialize, Serialize};
 
 use super::view::{Outside, RepliesForm, RepliesMistake, RepliesMode, RepliesOn};
@@ -122,7 +121,7 @@ impl Parts {
     }
 }
 
-/// The automatic replies as Microsoft has them, and the zone they were set in. This is what is kept on
+/// The automatic replies as the server has them, and the zone they were set in. This is what is kept on
 /// the disk too.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Known {
@@ -140,7 +139,7 @@ impl Known {
     pub(super) fn of(replies: AutomaticReplies) -> Option<Self> {
         let (period, zone) = match &replies.period {
             ReplyPeriod::Off => (Period::Off, None),
-            ReplyPeriod::Always => (Period::Always(None), None),
+            ReplyPeriod::Always(since) => (Period::Always(*since), None),
             ReplyPeriod::Between { start, end } => {
                 let period = Period::Between(zones::moment(start)?, zones::moment(end)?);
                 // UTC is how times are written, not where somebody is.
@@ -180,7 +179,7 @@ impl Known {
         AutomaticRepliesChange {
             period: parts.has_period().then(|| match self.period {
                 Period::Off => ReplyPeriod::Off,
-                Period::Always(_) => ReplyPeriod::Always,
+                Period::Always(since) => ReplyPeriod::Always(since),
                 Period::Between(from, until) => ReplyPeriod::Between {
                     start: WallTime::utc(from),
                     end: WallTime::utc(until),
@@ -202,9 +201,13 @@ impl Known {
     pub(super) fn on(&self, now: Timestamp) -> RepliesOn {
         match self.period {
             Period::Off => RepliesOn::Off,
+            Period::Always(Some(from)) if from > now => RepliesOn::Scheduled { from, until: None },
             Period::Always(since) => RepliesOn::On { since },
             Period::Between(_, until) if until <= now => RepliesOn::Off,
-            Period::Between(from, until) if from > now => RepliesOn::Scheduled { from, until },
+            Period::Between(from, until) if from > now => RepliesOn::Scheduled {
+                from,
+                until: Some(until),
+            },
             Period::Between(_, until) => RepliesOn::OnUntil { until },
         }
     }
@@ -249,7 +252,7 @@ impl Known {
         RepliesForm {
             mode: match self.on(now) {
                 RepliesOn::Off => RepliesMode::Off,
-                RepliesOn::On { .. } => RepliesMode::On,
+                RepliesOn::On { .. } | RepliesOn::Scheduled { until: None, .. } => RepliesMode::On,
                 RepliesOn::Scheduled { .. } | RepliesOn::OnUntil { .. } => RepliesMode::Between,
             },
             from: zones::on_clock(from, &clock).unwrap_or(first),
@@ -648,6 +651,32 @@ mod tests {
             Some(moment("2026-12-24T15:00:00Z"))
         );
         assert_eq!(known(Period::Always(None)).next_change(now()), None);
+    }
+
+    /// Gmail's page asks for a first day, and a last one only if one wants it.
+    #[test]
+    fn a_beginning_without_an_end_is_told_and_kept() {
+        let from = moment("2026-12-24T15:00:00Z");
+        let away = known(Period::Always(Some(from)));
+        let scheduled = RepliesOn::Scheduled { from, until: None };
+        assert_eq!(away.on(now()), scheduled);
+        assert_eq!(away.next_change(now()), Some(from));
+        assert_eq!(away.on(from), RepliesOn::On { since: Some(from) });
+        let form = away.form(now(), &home(), true);
+        assert_eq!(form.mode, RepliesMode::On);
+        // Another text goes out with it, and "on" does not mean "from now on".
+        let saved = Some((&away, &form));
+        let mut changed = form.clone();
+        changed.organisation = "<p>New</p>".to_owned();
+        let parts = difference(&changed, &form, true);
+        assert!(!parts.has_period());
+        let sent =
+            read(&changed, parts, saved, now(), true).unwrap_or_else(|_| panic!("it is right"));
+        assert_eq!(sent.to_send(parts, true).period, None);
+        assert_eq!(
+            sent.to_send(Parts::PERIOD, true).period,
+            Some(ReplyPeriod::Always(Some(from)))
+        );
     }
 
     #[test]

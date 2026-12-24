@@ -528,22 +528,6 @@ impl User {
     }
 }
 
-/// Whatever was put off, for half a minute or longer, is due.
-fn time_passes(bench: &Bench) {
-    let database = rusqlite::Connection::open(bench.dir.path().join("mail.db")).unwrap();
-    database.busy_timeout(Duration::from_secs(20)).unwrap();
-    for table in [
-        "message_shadows",
-        "message_deletions",
-        "folder_changes",
-        "categories",
-        "sender_rules",
-    ] {
-        let sql = format!("UPDATE {table} SET retry_at = 0 WHERE retry_at IS NOT NULL");
-        database.execute(&sql, []).unwrap();
-    }
-}
-
 /// What happens on this computer, or to the requests. Answers `false` for an event of the mailbox.
 async fn happen_here(bench: &mut Bench, user: &mut User, event: &Event) -> bool {
     match *event {
@@ -576,7 +560,7 @@ async fn happen_here(bench: &mut Bench, user: &mut User, event: &Event) -> bool 
             user.note_moves(bench, &before).await;
         }
         Event::TimePasses => {
-            time_passes(bench);
+            bench.time_passes();
             bench.changed();
         }
         Event::Undo => {
@@ -830,7 +814,7 @@ async fn play(server: Server, before: Vec<Event>, after: Vec<Event>) {
     // One last look at everything, by an engine with nothing left to do before.
     bench.stop().await;
     bench.fake.mailbox().heal();
-    time_passes(&bench);
+    bench.time_passes();
     bench.start();
     bench.up_to_date().await;
     bench.sent().await;

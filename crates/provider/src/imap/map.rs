@@ -18,6 +18,7 @@ use my_mail_model::{
 };
 
 use super::ids::message_id;
+use crate::reading::meeting_of;
 use crate::sync::{Placed, Whereabouts};
 
 /// The date of a message nobody gives one for.
@@ -134,14 +135,7 @@ fn meeting(record: &MessageRecord) -> Option<MeetingMessage> {
     let structure = record.structure.as_ref().ok()?;
     let calendar =
         own_parts(structure).find(|part| part.media == "text" && part.subtype == "calendar")?;
-    let method = parameter(&calendar.parameters, "method")?.to_ascii_lowercase();
-    match method.as_slice() {
-        b"request" => Some(MeetingMessage::Request),
-        b"reply" => Some(MeetingMessage::Response),
-        // A calendar somebody sends along is a file, and nothing to answer.
-        b"publish" => None,
-        _ => Some(MeetingMessage::Notice),
-    }
+    meeting_of(parameter(&calendar.parameters, "method")?)
 }
 
 /// A message as a list needs it. `preview` is empty for one whose first words come later.

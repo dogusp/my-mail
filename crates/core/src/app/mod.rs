@@ -78,6 +78,14 @@ impl AppConfig {
         self
     }
 
+    /// Whether this start will hand over to a my-mail that runs, and may have a link it does not know yet: macOS tells a
+    /// link only when the event loop runs. Who starts my-mail fills in [`link`](Self::link) first, or it is lost: a start
+    /// that has handed over ends. Never on Linux and Windows, where the link is an argument.
+    #[must_use]
+    pub fn awaits_link(&self) -> bool {
+        self.link.is_none() && self.instance.as_ref().is_some_and(instance::awaits_link)
+    }
+
     /// The same, with what is remembered in `directory`.
     #[must_use]
     pub fn with_state_directory(mut self, directory: impl Into<PathBuf>) -> Self {

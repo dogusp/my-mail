@@ -38,6 +38,9 @@ program = [
 fuzzing = ["program"]
 
 [dev-dependencies]
+# To write a whole message, and read it again.
+my-mail-compose.workspace = true
+my-mail-model.workspace = true
 my-mail-key-lookup = { workspace = true, features = ["test-endpoints"] }
 my-mail-layers.workspace = true
 my-mail-mime.workspace = true

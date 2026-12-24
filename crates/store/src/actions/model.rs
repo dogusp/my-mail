@@ -107,6 +107,9 @@ struct World {
     last_number: u32,
     /// Messages the server never does anything to again, and what it says instead.
     stubborn: BTreeMap<String, Pretence>,
+    /// Messages the server has no time for, whatever is asked about them, and whether it has none to make a folder.
+    busy: BTreeSet<String>,
+    is_busy_with_folders: bool,
     /// Where the server said it moved a message and did not: in the end it is there, or the user was told.
     promised: BTreeMap<String, String>,
     /// Messages for which something was sent that did not arrive or was not done.
@@ -185,6 +188,8 @@ impl World {
             numbering: HashMap::new(),
             last_number: 0,
             stubborn: BTreeMap::new(),
+            busy: BTreeSet::new(),
+            is_busy_with_folders: false,
             promised: BTreeMap::new(),
             tried_in_vain: BTreeSet::new(),
             renumbered: HashSet::new(),
@@ -288,9 +293,42 @@ impl World {
                 self.old_ids.extend(had);
             }
             if size == 1 {
-                break;
+                return;
             }
         }
+        // All of it was looked through: what waits under an older id is told.
+        let waiting = |world: &mut Self| -> BTreeSet<String> {
+            let ids = world.db(|db| {
+                db.all("SELECT server_id FROM message_deletions", [], |row| {
+                    row.get::<_, String>(0)
+                })
+            });
+            ids.into_iter().collect()
+        };
+        let before = waiting(self);
+        let every = format!("{folder}.");
+        self.db(|db| ids::numbered_anew(db, id, &every, &numbering, &mut Touched::default()));
+        for ended in before.difference(&waiting(self)) {
+            assert!(ended.starts_with(&every) && !ended.starts_with(&numbering));
+            let is_told = self.db(|db| {
+                db.exists(
+                    "SELECT 1 FROM step_changes WHERE server_id = ?1 AND failed = 'moved_elsewhere'",
+                    [ended],
+                )
+            });
+            assert!(is_told, "nobody hears that {ended} was not deleted");
+            self.doomed.remove(&self.was[ended]);
+        }
+    }
+
+    /// Whether `id` is of a numbering its folder has no more. Any other id a mail has no more is one it had before a move.
+    fn is_of_an_older_numbering(&self, id: &str) -> bool {
+        let mut parts = id.rsplitn(3, '.').skip(1);
+        let (Some(numbering), Some(folder)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        let now = self.numbering.get(folder).copied().unwrap_or(1);
+        self.renames && numbering != now.to_string()
     }
 
     fn folder_id(&mut self, folder: &str) -> Option<FolderId> {
@@ -410,7 +448,11 @@ impl World {
         let Some(store_id) = self.folder_id(folder) else {
             return true;
         };
-        if self.renumbered.remove(folder) {
+        // One that was cut off begins anew the next time.
+        if self.renumbered.contains(folder) {
+            if size != 1 {
+                self.renumbered.remove(folder);
+            }
             self.find_again(folder, size);
         }
         let mut told = self.told.remove(folder).unwrap_or_default();
@@ -903,16 +945,25 @@ impl World {
         }
     }
 
-    /// The server has no time for `work` for ten minutes.
-    fn too_busy(&mut self, work: Vec<MessageWork>) {
+    fn is_busy(&self, id: &my_mail_model::ServerId) -> bool {
+        self.busy.contains(&self.was[id.as_str()])
+    }
+
+    /// The server does the first `done` of `work`, and then it has no time for ten minutes.
+    fn too_busy(&mut self, work: Vec<MessageWork>, done: usize) {
         let now = self.now;
-        let report: Vec<_> = work
-            .into_iter()
-            .map(|one| {
-                let none_done = vec![Sent::Unknown; one.sends.len()];
-                (one, none_done)
-            })
-            .collect();
+        let mut report = Vec::new();
+        for (index, one) in work.into_iter().enumerate() {
+            let mut outcomes = vec![Sent::Unknown; one.sends.len()];
+            if index < done {
+                for (send, outcome) in one.sends.iter().zip(&mut outcomes) {
+                    *outcome = self.send(&one.server_id, send, Fate::Done, true);
+                    self.note_changes();
+                }
+                self.heard(&one, &outcomes);
+            }
+            report.push((one, outcomes));
+        }
         let until = Timestamp::from_unix_millis(now.unix_millis() + 600_000);
         let stopped = Some(Stopped { until: Some(until) });
         self.db(|db| queue::sent(db, &report, stopped, now, &mut Touched::default()));
@@ -928,7 +979,19 @@ impl World {
         let arrives = !matches!(fate, Fate::RequestLost | Fate::Busy);
         let answered = !matches!(fate, Fate::RequestLost | Fate::AnswerLost | Fate::Busy);
         match work {
-            Work::Messages(work) if fate == Fate::Busy => self.too_busy(work),
+            Work::Messages(work) if fate == Fate::Busy => self.too_busy(work, 0),
+            // The engine stops at the first one the server has no time for.
+            Work::Messages(work) if work.iter().any(|one| self.is_busy(&one.server_id)) => {
+                let first = work.iter().position(|one| self.is_busy(&one.server_id));
+                self.too_busy(work, first.filter(|_| fate == Fate::Done).unwrap_or(0));
+            }
+            Work::Ask(ids) if ids.iter().any(|id| self.is_busy(id)) => {}
+            Work::Deletions(mut work) if work.iter().any(|one| self.is_busy(&one.server_id)) => {
+                let first = work.iter().position(|one| self.is_busy(&one.server_id));
+                work.truncate(first.unwrap_or(0));
+                self.delete(work, fate, arrives, answered);
+            }
+            Work::Folder(_) if self.is_busy_with_folders => {}
             Work::Ask(ids) => {
                 for id in ids {
                     if !answered {
@@ -1009,6 +1072,10 @@ impl World {
                 self.doomed.remove(&name);
             }
             let result = match &there {
+                // An id of an older numbering is no message's, and says nothing of the one that had it.
+                Answer::Gone if self.is_of_an_older_numbering(one.server_id.as_str()) => {
+                    DeletionResult::Failing(None)
+                }
                 Answer::Gone => DeletionResult::Gone,
                 Answer::There(_, Whereabouts::Folder(folder))
                     if one.folders.iter().all(|seen| seen.folder != *folder) =>
@@ -1041,8 +1108,24 @@ impl World {
                     let touched = &mut Touched::default();
                     queue::deleted(db, account, &one.server_id, &result, now, touched)
                 });
+                self.check_told(one.server_id.as_str(), &result);
             }
         }
+    }
+
+    /// A deletion that ends though the server could not say where the mail is was not done, and the user hears of it.
+    fn check_told(&mut self, id: &str, result: &DeletionResult) {
+        if !matches!(result, DeletionResult::Failing(None)) {
+            return;
+        }
+        let waits_or_is_told = self.db(|db| {
+            db.exists(
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM message_deletions WHERE server_id = ?1) \
+                 OR EXISTS (SELECT 1 FROM step_changes WHERE server_id = ?1 AND failed = 'moved_elsewhere')",
+                [id],
+            )
+        });
+        assert!(waits_or_is_told, "nobody hears that {id} was not deleted");
     }
 
     /// The server said that it did these: that much of the message is known now, and no more.
@@ -1214,8 +1297,44 @@ impl World {
         }
     }
 
+    /// What the server never has time for holds up only what needs it: everything else ends.
+    fn settle_the_healthy(&mut self) {
+        for _ in 0..24 {
+            for _ in 0..40 {
+                if self.healthy_waiting().is_empty() || !self.work(Fate::Done) {
+                    break;
+                }
+            }
+            self.sync_everything();
+            self.wait(3_600_000);
+        }
+        assert_eq!(self.healthy_waiting(), Vec::<String>::new());
+        self.busy.clear();
+        self.is_busy_with_folders = false;
+    }
+
+    /// The messages something waits of though the server has time for them and for all they need.
+    fn healthy_waiting(&mut self) -> Vec<String> {
+        let waiting = self.db(|db| {
+            db.all(
+                "SELECT m.server_id FROM message_changes AS c JOIN messages AS m ON m.id = c.message_id \
+                 JOIN folders AS f ON f.id = m.folder_id WHERE f.server_id NOT LIKE 'my-mail:new:%' \
+                 UNION SELECT server_id FROM message_deletions",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+        });
+        waiting
+            .into_iter()
+            .filter(|id| !self.busy.contains(&self.was[id.as_str()]))
+            .collect()
+    }
+
     /// Everything goes well from here on; in the end both sides are the same.
     fn settle(&mut self) {
+        if !self.busy.is_empty() || self.is_busy_with_folders {
+            self.settle_the_healthy();
+        }
         for _ in 0..12 {
             for _ in 0..100 {
                 if !self.work(Fate::Done) {
@@ -1307,6 +1426,8 @@ enum Event {
     Stubborn(u8, Pretence),
     /// The server numbers a folder anew.
     Renumber(u8),
+    /// From now on the server has no time for a message, or, with a number behind the last one, for folders.
+    AlwaysBusy(u8),
 }
 
 fn event() -> impl Strategy<Value = Event> {
@@ -1362,6 +1483,7 @@ fn event() -> impl Strategy<Value = Event> {
         1 => Just(Event::Wait),
         1 => Just(Event::NewRun),
         1 => (0_u8..8).prop_map(Event::Renumber),
+        1 => (0..=MAILS).prop_map(Event::AlwaysBusy),
     ]
 }
 
@@ -1454,6 +1576,10 @@ impl World {
             Event::Stubborn(number, pretence) => {
                 self.stubborn.insert(format!("m{number}"), pretence);
             }
+            Event::AlwaysBusy(MAILS) => self.is_busy_with_folders = true,
+            Event::AlwaysBusy(number) => {
+                self.busy.insert(format!("m{number}"));
+            }
             Event::NewRun => self.db(steps::new_run),
             Event::Renumber(folder) => {
                 if let Some(folder) = self.nth_folder(folder) {
@@ -1531,6 +1657,25 @@ fn a_mail_can_be_deleted_under_its_old_id_and_its_new_one() {
     assert_eq!(world.mails.len(), usize::from(MAILS) - 1);
 }
 
+/// Another device moved a mail away and back, and only the first move was heard of: it is here twice. The user snoozes the older row and then marks the
+/// newer one as junk. Both turn out to be one mail, and what the user did last holds.
+#[test]
+fn what_was_done_last_to_a_mail_that_is_here_twice_holds() {
+    let mut world = World::new(Kind::NewIds);
+    for event in [
+        Event::Elsewhere(2, 2),
+        Event::Page(2, 1),
+        Event::Elsewhere(2, 5),
+        Event::Act(vec![2], MailAction::Snooze(LATE)),
+        // Of two, the newer rows.
+        Event::Act(vec![0, 2], MailAction::Junk),
+    ] {
+        world.run(event);
+    }
+    world.settle();
+    assert_eq!(world.mails["m2"].folder, "junk");
+}
+
 /// The server failed to say whether it moved a mail, the user deletes it for good where it is shown, the folder it was in is numbered anew, and
 /// only a part of it is found again: whether somebody put the mail back there, nobody can say, so its deletion keeps the id that is no more.
 #[test]
@@ -1547,6 +1692,23 @@ fn a_part_of_a_folder_found_again_leaves_such_a_deletion_alone() {
         world.run(event);
     }
     world.settle();
+}
+
+/// A mail is deleted for good, the answer is lost, and its folder is numbered anew: nobody can say any more whether it is gone. That ends, and is
+/// told.
+#[test]
+fn a_deletion_under_a_number_that_is_no_more_comes_to_an_end() {
+    for fate in [Fate::AnswerLost, Fate::RequestLost] {
+        let mut world = World::new(Kind::NewIds);
+        for event in [
+            Event::Act(vec![3], MailAction::DeleteForever),
+            Event::Work(fate),
+            Event::Renumber(3),
+        ] {
+            world.run(event);
+        }
+        world.settle();
+    }
 }
 
 #[test]

@@ -179,8 +179,10 @@ impl SystemStore for Store {
 
     async fn delete(&self, place: Place<'_>, ask: Ask) -> Result<(), CredentialStoreError> {
         let name = place.name();
+        // Only a new sign-in may replace an entry that is broken as a whole: that is what the user waits for then.
+        let may_replace = ask == Ask::User && !matches!(place, Place::Key(_));
         off_the_way(ask, move || {
-            one_entry::delete(&Keychain, &name, ask == Ask::User).map_err(told)
+            one_entry::delete(&Keychain, &name, may_replace).map_err(told)
         })
         .await
     }

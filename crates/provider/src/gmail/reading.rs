@@ -20,7 +20,7 @@ use super::skeleton::{self, Contents, Leaf};
 use super::{GmailMailbox, NAME, message_id};
 use crate::error::ProviderError;
 use crate::imap::reading::{Shown, body_of, is_for_the_user};
-use crate::reading::{Body, DownloadError, DownloadProgress};
+use crate::reading::{Body, DownloadError, DownloadProgress, meeting_of};
 
 /// The most that is fetched of all texts of a message: what the reader shows, in the longest way to write it.
 const MAX_TEXT: u64 = 4 * my_mail_mime::MAX_BODY_BYTES as u64;
@@ -43,6 +43,18 @@ async fn blocking<T: Send + 'static>(
 
 fn read(bytes: Vec<u8>) -> Result<Mime, ProviderError> {
     Mime::read(bytes).map_err(|_| ProviderError::Unreadable(NAME))
+}
+
+/// The text, and what the message has to do with a meeting: Gmail's list names no parts, so it is known only now.
+pub(super) fn body_and_meeting(mime: &Mime) -> Body {
+    let content = mime.message().content();
+    let calendar = content.calendar();
+    let calendar = calendar.filter(|file| file.media_type.as_str() == "text/calendar");
+    let method = calendar.and_then(|calendar| calendar.part.parameter("method"));
+    Body {
+        meeting: method.and_then(|method| meeting_of(method.as_bytes())),
+        ..body_of(mime)
+    }
 }
 
 impl GmailMailbox {
@@ -107,12 +119,12 @@ impl GmailMailbox {
             contents.insert(path.to_owned(), start);
         }
         let bytes = skeleton::write(root, &contents);
-        blocking(move || read(bytes).map(|mime| Some(body_of(&mime)))).await?
+        blocking(move || read(bytes).map(|mime| Some(body_and_meeting(&mime)))).await?
     }
 
     async fn body_of_whole(&self, id: &MessageId) -> Result<Option<Body>, ProviderError> {
         match self.whole_message(id).await {
-            Ok(mime) => Ok(Some(blocking(move || body_of(&mime)).await?)),
+            Ok(mime) => Ok(Some(blocking(move || body_and_meeting(&mime)).await?)),
             Err(ProviderError::Gone(_)) => Ok(None),
             Err(error) => Err(error),
         }

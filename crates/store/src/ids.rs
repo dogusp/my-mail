@@ -149,6 +149,35 @@ impl Store {
             .await
     }
 
+    /// All of `folder` was looked through ([`Store::match_renumbered`]) after the server numbered it anew. What still waits to be deleted for
+    /// good under an id of an older numbering can't be: nobody can say any more which message that was, or whether it is gone already. It ends,
+    /// and the user is told. The same holds for one that comes later: a message whose move nobody heard of is here under its old id for a while, and
+    /// can be deleted for good meanwhile. That one ends when the server can't say where it is. `every` is what all ids of the folder begin with, whatever its numbering; `numbering` is what they begin with now.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::FolderNotFound`], and the write errors of [`Store::add_account`].
+    pub async fn numbered_anew(
+        &self,
+        folder: FolderId,
+        every: String,
+        numbering: String,
+    ) -> Result<Touched, StoreError> {
+        self.touching(move |db, touched| numbered_anew(db, folder, &every, &numbering, touched))
+            .await
+    }
+
+    /// Whether anything here goes by an id `folder` gave: a message of it, or one that waits to be deleted for good and was there, or can have
+    /// been.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::FolderNotFound`], and the read errors of [`Store::accounts`].
+    pub async fn has_ids_of(&self, folder: FolderId) -> Result<bool, StoreError> {
+        self.call(move |connection, path| has_ids_of(Db::new(connection, path), folder))
+            .await
+    }
+
     /// The `Message-ID`s of these messages of `account`, as far as they are known, by which one that is not where it was can be looked
     /// for. Those that wait to be deleted for good are among them.
     ///
@@ -498,6 +527,62 @@ pub(crate) fn match_renumbered(
         }
     }
     Ok(())
+}
+
+/// See [`Store::numbered_anew`].
+pub(crate) fn numbered_anew(
+    db: Db<'_>,
+    folder: FolderId,
+    every: &str,
+    numbering: &str,
+    touched: &mut Touched,
+) -> Result<(), StoreError> {
+    let account = folders::require(db.connection, db.path, folder)?
+        .account
+        .to_string();
+    db.run(
+        "INSERT INTO folder_numberings (folder_id, every, numbering) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (folder_id) DO UPDATE SET every = excluded.every, numbering = excluded.numbering",
+        params![folder.raw(), every, numbering],
+    )?;
+    let left: Vec<String> = db.all(
+        "SELECT server_id FROM message_deletions WHERE account_id = ?1 \
+         AND substr(server_id, 1, length(?2)) = ?2 AND substr(server_id, 1, length(?3)) <> ?3",
+        [&account, every, numbering],
+        |row| row.get(0),
+    )?;
+    for id in left {
+        deletions::end_unknown(db, &account, &id)?;
+        touched.account(&account);
+    }
+    Ok(())
+}
+
+/// Whether `server_id` is an id a folder gave before it was numbered anew, and the folder was looked through since ([`Store::numbered_anew`]).
+pub(crate) fn is_of_an_older_numbering(
+    db: Db<'_>,
+    account: &str,
+    server_id: &str,
+) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM folder_numberings AS n JOIN folders AS f ON f.id = n.folder_id \
+         WHERE f.account_id = ?1 AND substr(?2, 1, length(n.every)) = n.every \
+         AND substr(?2, 1, length(n.numbering)) <> n.numbering",
+        [account, server_id],
+    )
+}
+
+/// See [`Store::has_ids_of`].
+fn has_ids_of(db: Db<'_>, folder: FolderId) -> Result<bool, StoreError> {
+    let account = folders::require(db.connection, db.path, folder)?
+        .account
+        .to_string();
+    db.exists(
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM messages WHERE folder_id = ?2) \
+         OR EXISTS (SELECT 1 FROM message_deletions WHERE account_id = ?1 \
+           AND (was_in IS NULL OR was_in = ?2 OR shown_in = ?2))",
+        params![account, folder.raw()],
+    )
 }
 
 /// Gives folders their addresses. Two of them can change places: first nobody has any of these addresses.

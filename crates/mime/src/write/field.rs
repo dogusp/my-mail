@@ -22,7 +22,7 @@ const MAX_PLAIN: usize = 60;
 const PIECE_ROOM: usize = 54;
 
 /// A piece of a field that is not folded: visible ASCII, and spaces inside of quotes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Word(String);
 
 impl Word {
@@ -61,6 +61,25 @@ pub(super) fn write_field(out: &mut String, name: &str, words: &[Word]) {
         width += 1 + word.len();
     }
     out.push_str("\r\n");
+}
+
+/// The words of an `HP-Outer` field for the field `name: words`. Its name and the first word are not folded apart, as the
+/// grammar has it (RFC 9788, 2.2.1), unless the line would be too long.
+pub(super) fn outer(name: &str, words: &[Word]) -> Vec<Word> {
+    let mut start = format!("{name}: ");
+    let mut words = words.to_vec();
+    match words.first_mut() {
+        Some(Word(first)) if start.len() + first.len() < super::encode::MAX_LINE => {
+            first.insert_str(0, &start);
+        }
+        // The space comes before the next word.
+        Some(_) => {
+            start.pop();
+            words.insert(0, Word(start));
+        }
+        None => words.push(Word(start)),
+    }
+    words
 }
 
 /// Text on one line, such as a subject.

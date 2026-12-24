@@ -39,6 +39,8 @@ const MAX_DAYS_LOOKED_AT: usize = 50;
 const STEPS_FOR_A_DAY: u32 = 100;
 /// How much one series may be counted (see [`Expansion::is_cut`]). A daily meeting takes two steps for each day.
 const MAX_STEPS: u32 = 200_000;
+/// For the next occurrence, which is looked for in four parts, each wider than the one before.
+const MAX_STEPS_TO_NEXT: u32 = 4 * MAX_STEPS;
 /// How much all series of one [`Budget`] may be counted together.
 const MAX_STEPS_TOGETHER: u32 = 400_000;
 /// What every series still gets when that is used up: enough for any without a `COUNT`, and for a year of days with one.
@@ -354,7 +356,7 @@ struct Change {
 type Originals = BTreeMap<InstanceId, (DateTime, Option<Long>)>;
 
 /// What comes after an occurrence cannot be counted or written.
-struct Unknown;
+pub(crate) struct Unknown;
 
 /// Everything about the times of a series.
 struct Plan<'a> {
@@ -1100,7 +1102,8 @@ impl Series {
     /// What is said of `id` and all later ones, in the changed one with this number, stays with the later ones: it
     /// begins with the next. Nothing is changed when that cannot be written (`None`).
     fn begin_after(&mut self, at: usize, id: InstanceId, own: &TimeZone) -> Option<()> {
-        let next = self.after(id, own).ok()?;
+        let mut steps = Steps::new(MAX_STEPS_TO_NEXT);
+        let next = self.after(id, own, &mut steps).ok()?;
         let later = self.changed.get_mut(at)?;
         if let Some(next) = next {
             let end = later_end(later, &next, &self.shell, own)?;
@@ -1130,7 +1133,12 @@ impl Series {
 
     /// The next occurrence after `id` that was planned and not changed by itself. An error when there may be one, but it
     /// cannot be said which.
-    fn after(&self, id: InstanceId, own: &TimeZone) -> Result<Option<Next>, Unknown> {
+    pub(crate) fn after(
+        &self,
+        id: InstanceId,
+        own: &TimeZone,
+        budget: &mut Steps,
+    ) -> Result<Option<Next>, Unknown> {
         let plan = Plan::new(self, own);
         let master = plan.master.as_ref().ok_or(Unknown)?;
         let clock = plan.clock_of(id);
@@ -1138,8 +1146,10 @@ impl Series {
         let ends = [2, 366, 36_600].map(|days| Length::days(days).after(clock));
         let ends = ends.into_iter().flatten().chain([DateTime::MAX]);
         for to in ends {
-            let mut steps = Steps::new(MAX_STEPS);
+            let given = budget.left().min(MAX_STEPS);
+            let mut steps = Steps::new(given);
             let (mut originals, _) = plan.originals(plan.earlier(id), to, None, &mut steps);
+            budget.take(given - steps.left());
             plan.take_changed(&mut originals);
             // What would be past the last year is nowhere.
             let next = originals
@@ -1164,6 +1174,7 @@ impl Series {
                 return Ok(None);
             }
             return Ok(Some(Next {
+                id: next,
                 original: master.start.at(clock),
                 start: instance.start.clone(),
                 time: instance.time,
@@ -1408,7 +1419,8 @@ impl Series {
     }
 }
 
-struct Next {
+pub(crate) struct Next {
+    pub(crate) id: InstanceId,
     original: CalendarTime,
     start: CalendarTime,
     time: InstanceTime,

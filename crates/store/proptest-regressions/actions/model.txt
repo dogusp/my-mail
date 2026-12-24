@@ -9,3 +9,4 @@ cc 97b50f87f87219f0d7bec0ed5a117f849f00f42ec910827cbfcddce8e29e84de # shrinks to
 cc 003edc56baa0cd1ec8ef10b14e2d985ae7137b6e988d44445fad575c277a2e8d # shrinks to kind = OneCursor, events = [Act([2], Categories { add: [CategoryName(<redacted>)], remove: [CategoryName(<redacted>)] }), Restart(0), Work(Done), Undo, Elsewhere(2, 0)]
 cc c752f6a35e81590203580b3332e0f874461b0e6ea7f5012c1d1777482acd81a6 # shrinks to kind = OneCursor, events = [Act([0], Read(false)), Act([0], Flag(Set)), Restart(0), Work(AnswerLost), Work(Done), Elsewhere(0, 0)]
 cc 263d078d809f7231b21c21ae8470e6de8648e1dcf49b9c09fc9fedc6d366831b # shrinks to kind = NewIds, events = [Act([1], DeleteForever), Work(Refused), Renumber(0), Act([1], Flag(Set))]
+cc 490fc833111689d1c2358ead5072b78e1f6ef4559c23167ce7d31b3f20ca3ef8 # shrinks to kind = NewIds, events = [Act([0], Delete), Work(AnswerLost), Renumber(0), Page(0, 2), Act([0], Delete)]

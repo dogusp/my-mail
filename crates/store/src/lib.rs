@@ -59,6 +59,8 @@ mod store;
 mod sync;
 mod system;
 #[cfg(test)]
+mod test_files;
+#[cfg(test)]
 mod testing;
 mod withheld;
 mod writing;
@@ -95,9 +97,7 @@ pub use mailbox_sync::{MailboxApplied, MailboxChange, MailboxPage};
 pub use messages::{MessageChange, MessagePage, MessagesApplied};
 pub use missing::MissingMessage;
 pub use pane::{Collapsed, PaneRow};
-pub use paths::{
-    DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, data_directory_from, default_data_directory,
-};
+pub use paths::{DATA_DIRECTORY_NAME, DATABASE_FILE_NAME, default_data_directory};
 pub use replies::KeptReplies;
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 pub use search::{

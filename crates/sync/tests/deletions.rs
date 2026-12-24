@@ -8,11 +8,11 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::Bench;
 use common::fake::{Addresses, Look, State, Trouble, error};
+use common::{Bench, PATIENCE};
 use my_mail_auth as _;
 use my_mail_graph::{GraphClient, RetryPolicy};
-use my_mail_model::{FailureReason, MailAction};
+use my_mail_model::{FailureReason, MailAction, Timestamp};
 use my_mail_store::{Deletion, can_try_again};
 use my_mail_sync::{Engine, Parts};
 use serde_json as _;
@@ -334,7 +334,13 @@ impl Bench {
     /// Something was put off, and nothing was destroyed.
     async fn put_off(&self) {
         let put_off = async {
-            while self.store.next_retry(self.account).await.unwrap().is_none() {
+            while self
+                .store
+                .next_retry(self.account, Timestamp::now())
+                .await
+                .unwrap()
+                .is_none()
+            {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         };
@@ -491,6 +497,59 @@ async fn what_its_address_does_not_find_is_put_off() {
     bench.fake.mailbox().by_folder = Addresses::Broken;
     bench.confirm(question).await;
     bench.put_off().await;
+}
+
+/// Microsoft is away for much longer than a deletion that fails is tried, before it says how the thing is or when it is to go.
+#[tokio::test]
+async fn a_long_outage_ends_no_deletion() {
+    let away = |mailbox: &mut State, part: &str| {
+        for (status, code) in [(503, "ErrorServerBusy"), (504, "UnknownError")] {
+            mailbox.fail(part, 30, error(status, code));
+        }
+    };
+    for part in ["/messages/f-inbox-0000", "/mailFolders/f-deleted"] {
+        let mut bench = Bench::ready().await;
+        let question = bench.trash(&[A]).await;
+        away(&mut bench.fake.mailbox(), part);
+        bench.confirm(question).await;
+        bench.settled().await;
+        assert_eq!(bench.destroyed(), [A], "{part}");
+        assert_eq!(bench.failures().await, []);
+    }
+    let mut bench = Bench::ready().await;
+    let question = bench.trash_inner().await;
+    away(&mut bench.fake.mailbox(), "/mailFolders/inner");
+    bench.confirm(question).await;
+    bench.settled().await;
+    assert!(!bench.fake.mailbox().folders.contains_key("inner"));
+    assert_eq!(bench.failures().await, []);
+}
+
+/// Two messages Microsoft always fails at, when it is asked how they are or when they are to go: the third goes all the same.
+#[tokio::test]
+async fn messages_that_always_fail_hold_up_no_other_deletion() {
+    for (status, code) in [(500, "ErrorInternalServerError"), (503, "ErrorServerBusy")] {
+        for is_look in [true, false] {
+            let mut bench = Bench::ready().await;
+            let question = bench.trash(&[A, B, C]).await;
+            for stuck in [A, B] {
+                let mut mailbox = bench.fake.mailbox();
+                if is_look {
+                    let part = format!("/messages/{stuck}");
+                    mailbox.fail(&part, 100_000, error(status, code));
+                } else {
+                    let part = format!("messages/{stuck}/permanentDelete");
+                    mailbox.write_fails(&part, 100_000, Trouble::Refused(status, code));
+                }
+            }
+            bench.confirm(question).await;
+            let began = std::time::Instant::now();
+            while bench.destroyed() != [C] {
+                assert!(began.elapsed() < PATIENCE, "{status} {is_look}: it waits");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
 }
 
 /// The first request of a batch says why nothing was deleted, not the ones that depend on it.

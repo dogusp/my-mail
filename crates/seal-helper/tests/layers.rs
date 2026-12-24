@@ -11,11 +11,16 @@ use std::sync::Mutex;
 use authority::{Authority, Wish};
 use common::{Made, PASSPHRASE, Person, builder, everybody, seals, within};
 use my_mail_cms_envelope::{Cipher, Digest};
+use my_mail_compose::Recipient;
 use my_mail_layers::{
     Closed, Layers, Mark, Own, OwnKeys, OwnPgpKey, Place, Reader, Records, Rules, Source,
     Unchecked, Unlock, Unlocked, inline_messages,
 };
-use my_mail_mime::{Block, MessageView, Mime, Scheme};
+use my_mail_mime::{
+    Attached, Block, Cover, CoverOptions, FileContent, Hash, MediaType, MessageView, Mime,
+    Outgoing, OutgoingFile, PlainText, Protected, Readers, Scheme, Seed, SentTime, SubjectOutside,
+};
+use my_mail_model::{SafeFileName, Subject, Timestamp};
 use my_mail_seal::pgp::{Fingerprint, PublicKeys};
 use my_mail_seal::protocol::{Locked, SmimeReader};
 use my_mail_seal::verdict::{Found, Known, Record, Verdict};
@@ -1091,6 +1096,129 @@ fn a_signature_counts_by_when_the_message_arrived() {
             let found = mark(&layers, &compared(&mara));
             assert_eq!(found.is_good(), verdict_is_good, "{days} {found:?}");
             assert!(verdict_is_good || found.verdict == Some(Verdict::Ended));
+        }
+    });
+}
+
+/// A message of ours in each way it can go, for `reader`: written, protected by the real helper, read again.
+async fn sent(
+    how: Scheme,
+    is_encrypted: bool,
+    mara: &Person,
+    us: &Us,
+    root: &Authority,
+) -> Vec<u8> {
+    let person = |name, address: &str| Recipient::new(name, address.parse().unwrap());
+    let time = SentTime::new(Timestamp::from_unix_millis(1_797_231_480_000), 60);
+    let from = person("Mara", "mara@example.org");
+    let mut message = Outgoing::new(from, time, Seed::from_bytes([9; 32]));
+    message.to = vec![person("Pia", "pia@example.org")];
+    message.subject = Subject::new("The café");
+    message.text = PlainText("See you.".to_owned());
+    message.files = vec![OutgoingFile {
+        name: SafeFileName::new("a.bin"),
+        media_type: MediaType::octet_stream(),
+        content_id: None,
+        content: Attached::File(FileContent::Bytes(vec![0, 1, 2])),
+    }];
+    let subject = match how {
+        Scheme::OpenPgp => SubjectOutside::Hidden,
+        Scheme::Smime => SubjectOutside::Readable,
+    };
+    let cover = if is_encrypted {
+        let readers = Readers::ToAndCc;
+        Cover::Encrypted { subject, readers }
+    } else {
+        Cover::Signed { with_bcc: false }
+    };
+    let options = CoverOptions {
+        cover,
+        is_international: false,
+        autocrypt: None,
+    };
+    let covered = message.covered(&options).unwrap();
+    let mut entity = Vec::new();
+    covered.write_payload(&mut entity).unwrap();
+    let (seals, now) = (&us.seals, common::now());
+    let body = match (how, is_encrypted) {
+        (Scheme::OpenPgp, false) => {
+            let made = seals.sign_pgp(&entity, mara.locked(), now).await.unwrap();
+            Protected::PgpSigned {
+                entity: FileContent::Bytes(entity),
+                signature: String::from_utf8(made).unwrap(),
+                hash: Hash::Sha512,
+            }
+        }
+        (Scheme::OpenPgp, true) => {
+            let readers = everybody(&[mara, &us.pgp[0]]);
+            let back = mara.back().await;
+            let made = seals.seal_pgp(&entity, Some(mara.locked()), &readers, back, now);
+            Protected::PgpEncrypted {
+                data: FileContent::Bytes(made.await.unwrap()),
+            }
+        }
+        (Scheme::Smime, _) => {
+            let own = Wish::person("Mara").says("subjectAltName", "email:mara@example.org");
+            let own = own.by(root);
+            let key = smime_key(&own, PASSPHRASE);
+            let made = seals.sign_smime(&entity, key, own.der(), vec![], Digest::Sha256);
+            let signature = made.await.unwrap();
+            let signed = Protected::SmimeSigned {
+                entity: FileContent::Bytes(entity),
+                signature,
+                hash: Hash::Sha256,
+            };
+            if is_encrypted {
+                let mut whole = Vec::new();
+                covered.write_signed(&signed, &mut whole).unwrap();
+                let readers = [own.der(), us.smime.der()].map(|certificate| SmimeReader {
+                    certificate,
+                    oaep: false,
+                });
+                let back = OwnSmime {
+                    own: smime_key(&own, PASSPHRASE),
+                    certificate: own.der(),
+                };
+                let made = seals.seal_smime(&whole, readers.into(), Cipher::Aes256Gcm, back, now);
+                Protected::SmimeEncrypted {
+                    data: FileContent::Bytes(made.await.unwrap()),
+                    is_authenticated: true,
+                }
+            } else {
+                signed
+            }
+        }
+    };
+    let mut out = Vec::new();
+    covered.write(&body, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn what_is_written_is_read_with_a_good_mark() {
+    within(120, async {
+        let (mara, pia) = (Person::new("Mara"), Person::new("Pia"));
+        let root = Wish::authority("Root").alone();
+        let us = Us::new(vec![pia.clone()], &[&mara], &root).await;
+        for how in [Scheme::OpenPgp, Scheme::Smime] {
+            for is_encrypted in [false, true] {
+                let bytes = sent(how, is_encrypted, &mara, &us, &root).await;
+                let is_secret = is_encrypted && how == Scheme::OpenPgp;
+                let whole = Source::new(Mime::read(bytes).unwrap());
+                let layers = us.reader().message(&whole).await.unwrap();
+                let which = format!("{how:?}, encrypted: {is_encrypted}");
+                assert_eq!(layers.place(), Place::Whole, "{which}");
+                assert_eq!(layers.encryption().is_some(), is_encrypted, "{which}");
+                assert_eq!(shown(&layers), "See you.", "{which}");
+                assert_eq!(layers.shown().unwrap().content().files.len(), 1);
+                assert!(mark(&layers, &compared(&mara)).is_good(), "{which}");
+                let headers = layers.headers();
+                assert_eq!(headers.field("Subject").unwrap().text(), "The café");
+                for name in ["Subject", "To", "Date", "Message-ID"] {
+                    let is_hidden = is_secret && name == "Subject";
+                    assert_eq!(headers.is_hidden(name), is_hidden, "{which}: {name}");
+                }
+            }
         }
     });
 }

@@ -1,7 +1,9 @@
-# The machine that builds the .rpm: the Fedora that CI tests on (.github/workflows/ci.yml), with its own Qt.
+# The machine that builds the .rpm: the Fedora that CI tests on (.github/workflows/ci.yml), with its own Qt. Perl and
+# clang-libs are for our own OpenSSL and for reading its headers (packaging/openssl).
 FROM registry.fedoraproject.org/fedora@sha256:dc4565da9a995282fb0de7fbb78f1d7b6d1c7c50289019a3e4a1a7dc6c8145a0
 RUN dnf -y --setopt=install_weak_deps=False install \
       qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ \
+      perl-interpreter perl-lib perl-FindBin perl-IPC-Cmd perl-Time-Piece perl-File-Compare perl-File-Copy clang-libs \
       rpm-build rpmlint desktop-file-utils appstream git-core rustup \
  && dnf clean all
 

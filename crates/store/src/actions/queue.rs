@@ -7,7 +7,8 @@
 //! twice.
 //!
 //! **The order.** First what has to be asked, then folders (messages may wait for one), then
-//! messages by the age of the step, then what is deleted for good, then categories and senders.
+//! messages by the age of the step, then what is deleted for good, then categories and senders. What was given out and came to nothing goes
+//! behind all of that (`pace.rs`): a change the server never has time for holds up only what needs it.
 //! Changes of one message go out in one list, its move last.
 //!
 //! **Categories** are sent as a whole list, so a list learnt long ago could undo what was done
@@ -20,6 +21,7 @@ use my_mail_model::{
 use rusqlite::params;
 
 use super::organise::{CategoryWork, FolderWork, SenderWork};
+use super::pace::{self, Turn};
 use super::value::{Field, Value};
 use super::{DeletionWork, Touched, deletions, organise, overlay, steps};
 use crate::StoreError;
@@ -27,8 +29,6 @@ use crate::db::Db;
 use crate::ids::{Known, Renamed};
 use crate::{folders, ids, mailbox_sync, messages, sync};
 
-/// How many messages one piece of work is about.
-const MESSAGES: usize = 100;
 /// How many messages are asked for at a time.
 const QUESTIONS: i64 = 20;
 /// How many messages are deleted for good at a time.
@@ -162,20 +162,50 @@ pub enum Answer {
     Gone,
 }
 
-/// The next work of `account`, if there is any now.
+/// The next work of `account`, if there is any now. What was given out and came to nothing goes behind all others ([`pace`]).
 pub(crate) fn next(db: Db<'_>, account: &str, now: Timestamp) -> Result<Option<Work>, StoreError> {
+    pace::distrust_the_future(db, now)?;
+    let size = pace::size(db, account)?;
+    let mut work = work_of(db, account, now, Turn::New, size)?;
+    if work.is_none() {
+        for turn in pace::turns(db, account)? {
+            work = work_of(db, account, now, Turn::Of(turn), size)?;
+            if work.is_some() {
+                break;
+            }
+        }
+    }
+    if let Some(work) = &work {
+        pace::give(db, account, work, size, now)?;
+    }
+    Ok(work)
+}
+
+/// The next work of `account` among what had its turn then, at most `size` changes.
+fn work_of(
+    db: Db<'_>,
+    account: &str,
+    now: Timestamp,
+    turn: Turn,
+    size: i64,
+) -> Result<Option<Work>, StoreError> {
+    let is_turn = turn.of("s", now);
+    let by_turn = match turn {
+        Turn::New => "message_shadows_unsure",
+        Turn::Of(_) => "message_shadows_by_turn",
+    };
     let questions = db.all(
-        "SELECT server_id FROM ( \
-         SELECT m.server_id FROM message_shadows AS s INDEXED BY message_shadows_unsure \
+        &format!("SELECT server_id FROM ( \
+         SELECT m.server_id FROM message_shadows AS s INDEXED BY {by_turn} \
            CROSS JOIN messages AS m ON m.id = s.message_id \
-           WHERE s.unsure = 1 AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2) \
+           WHERE s.unsure = 1 AND {is_turn} AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2) \
          UNION ALL \
          SELECT m.server_id FROM message_changes AS c INDEXED BY message_changes_of_categories \
            CROSS JOIN message_shadows AS s ON s.message_id = c.message_id \
            CROSS JOIN messages AS m ON m.id = c.message_id \
-           WHERE c.field = 3 AND s.unsure = 0 AND coalesce(s.asked_at, 0) < ?2 - ?3 \
-           AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2)) LIMIT ?4",
-        params![account, now.unix_millis(), FRESH_MILLIS, QUESTIONS],
+           WHERE c.field = 3 AND s.unsure = 0 AND {is_turn} AND coalesce(s.asked_at, 0) < ?2 - ?3 \
+           AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2)) LIMIT ?4"),
+        params![account, now.unix_millis(), FRESH_MILLIS, QUESTIONS.min(size)],
         |row| row.get::<_, String>(0),
     )?;
     if !questions.is_empty() {
@@ -185,38 +215,48 @@ pub(crate) fn next(db: Db<'_>, account: &str, now: Timestamp) -> Result<Option<W
             .collect::<Result<_, _>>()
             .map(|ids| Some(Work::Ask(ids)));
     }
-    if let Some(work) = organise::folder_work(db, account, now)? {
+    if let Some(work) = organise::folder_work(db, account, now, turn)? {
         return Ok(Some(Work::Folder(work)));
     }
-    let messages = messages_to_send(db, account, now)?;
+    let messages = messages_to_send(db, account, now, turn, size)?;
     if !messages.is_empty() {
         return Ok(Some(Work::Messages(messages)));
     }
-    let deletions = deletions::work(db, account, now, DELETIONS)?;
+    let deletions = deletions::work(db, account, now, turn, DELETIONS.min(size))?;
     if !deletions.is_empty() {
         return Ok(Some(Work::Deletions(deletions)));
     }
-    if let Some(work) = organise::category_work(db, account, now)? {
+    if let Some(work) = organise::category_work(db, account, now, turn)? {
         return Ok(Some(Work::Category(work)));
     }
-    Ok(organise::sender_work(db, account, now)?.map(Work::Sender))
+    Ok(organise::sender_work(db, account, now, turn)?.map(Work::Sender))
 }
 
-/// When something that was put off is due again.
-pub(crate) fn next_retry(db: Db<'_>, account: &str) -> Result<Option<Timestamp>, StoreError> {
+/// When something that was put off is due again. `now` is the time [`next`] had nothing at: with a later one, what became due in between would be
+/// in neither answer, and wait until something else happens.
+pub(crate) fn next_retry(
+    db: Db<'_>,
+    account: &str,
+    now: Timestamp,
+) -> Result<Option<Timestamp>, StoreError> {
+    // A time that has passed is of something that waits for another change: that one's is what counts.
     let next: Option<Option<i64>> = db.first(
         "SELECT min(at) FROM ( \
-         SELECT s.retry_at AS at FROM message_shadows AS s INDEXED BY message_shadows_put_off \
+         SELECT max(s.retry_at, coalesce(s.held_until, 0)) AS at \
+           FROM message_shadows AS s INDEXED BY message_shadows_put_off \
            CROSS JOIN messages AS m ON m.id = s.message_id WHERE m.account_id = ?1 AND s.retry_at IS NOT NULL \
-         UNION ALL SELECT retry_at FROM message_deletions \
-           WHERE account_id = ?1 AND retry_at IS NOT NULL \
-         UNION ALL SELECT c.retry_at FROM folder_changes AS c JOIN folders AS f \
-           ON f.id = c.folder_id WHERE f.account_id = ?1 AND c.retry_at IS NOT NULL \
-         UNION ALL SELECT retry_at FROM categories \
-           WHERE account_id = ?1 AND retry_at IS NOT NULL AND step_id IS NOT NULL \
-         UNION ALL SELECT retry_at FROM sender_rules \
-           WHERE account_id = ?1 AND retry_at IS NOT NULL AND step_id IS NOT NULL)",
-        [account],
+         UNION ALL SELECT max(s.held_until, coalesce(s.retry_at, 0)) \
+           FROM message_shadows AS s INDEXED BY message_shadows_held \
+           CROSS JOIN messages AS m ON m.id = s.message_id WHERE m.account_id = ?1 AND s.held_until IS NOT NULL \
+         UNION ALL SELECT max(coalesce(retry_at, 0), coalesce(held_until, 0)) FROM message_deletions \
+           WHERE account_id = ?1 \
+         UNION ALL SELECT max(coalesce(c.retry_at, 0), coalesce(c.held_until, 0)) FROM folder_changes AS c \
+           JOIN folders AS f ON f.id = c.folder_id WHERE f.account_id = ?1 \
+         UNION ALL SELECT max(coalesce(retry_at, 0), coalesce(held_until, 0)) FROM categories \
+           WHERE account_id = ?1 AND step_id IS NOT NULL \
+         UNION ALL SELECT max(coalesce(retry_at, 0), coalesce(held_until, 0)) FROM sender_rules \
+           WHERE account_id = ?1 AND step_id IS NOT NULL) WHERE at > ?2",
+        params![account, now.unix_millis()],
         |row| row.get(0),
     )?;
     Ok(next.flatten().map(Timestamp::from_unix_millis))
@@ -227,26 +267,41 @@ fn messages_to_send(
     db: Db<'_>,
     account: &str,
     now: Timestamp,
+    turn: Turn,
+    size: i64,
 ) -> Result<Vec<MessageWork>, StoreError> {
+    let is_turn = turn.of("s", now);
+    let tables = match turn {
+        Turn::New => {
+            "message_changes AS c INDEXED BY message_changes_by_step \
+             JOIN message_shadows AS s ON s.message_id = c.message_id"
+        }
+        Turn::Of(_) => {
+            "message_shadows AS s INDEXED BY message_shadows_by_turn \
+             CROSS JOIN message_changes AS c ON c.message_id = s.message_id"
+        }
+    };
     // A move into a folder the server does not have yet waits for it.
     let rows = db.all(
-        "SELECT c.message_id FROM message_changes AS c INDEXED BY message_changes_by_step \
-         JOIN message_shadows AS s ON s.message_id = c.message_id \
+        &format!("SELECT c.message_id FROM {tables} \
          JOIN messages AS m ON m.id = c.message_id \
-         WHERE m.account_id = ?1 AND s.unsure = 0 AND (s.retry_at IS NULL OR s.retry_at <= ?2) \
+         WHERE m.account_id = ?1 AND {is_turn} AND s.unsure = 0 AND (s.retry_at IS NULL OR s.retry_at <= ?2) \
          AND (c.field <> 4 OR NOT EXISTS (SELECT 1 FROM folders AS f WHERE f.id = m.folder_id \
               AND f.server_id LIKE 'my-mail:new:%')) \
-         ORDER BY c.step_id LIMIT ?3",
+         ORDER BY c.step_id LIMIT ?3"),
         params![
             account,
             now.unix_millis(),
-            i64::try_from(MESSAGES * 2).unwrap_or(i64::MAX)
+            // At most two of its changes are apart in the order of the steps for most messages.
+            size.saturating_mul(2)
         ],
         |row| row.get::<_, i64>(0),
     )?;
     let mut work: Vec<MessageWork> = Vec::new();
     for id in rows {
-        if work.len() == MESSAGES || work.iter().any(|one| one.message.raw() == id) {
+        if i64::try_from(work.len()).is_ok_and(|len| len == size)
+            || work.iter().any(|one| one.message.raw() == id)
+        {
             continue;
         }
         let (Some(identity), Some(shadow)) = (overlay::identity(db, id)?, overlay::shadow(db, id)?)
@@ -345,6 +400,11 @@ pub(crate) fn sent(
                 is_named = moved(db, work, new, touched)? == Renamed::United;
             }
         }
+        if stopped.is_none()
+            && let Some(identity) = overlay::identity(db, id)?
+        {
+            pace::answered(db, &identity.account)?;
+        }
         let Some(mut shadow) = overlay::shadow(db, id)? else {
             continue;
         };
@@ -371,7 +431,9 @@ pub(crate) fn sent(
         // what was done.
         db.run(
             "UPDATE message_shadows SET unsure = ?2, tries = CASE WHEN ?2 = 0 THEN 0 WHEN ?5 THEN tries \
-             WHEN ?3 THEN max(tries, ?4) + 1 ELSE tries + 1 END WHERE message_id = ?1",
+             WHEN ?3 THEN max(tries, ?4) + 1 ELSE tries + 1 END, \
+             turn = CASE WHEN ?5 AND ?2 = 1 THEN turn END, \
+             held_until = CASE WHEN ?5 AND ?2 = 1 THEN held_until END WHERE message_id = ?1",
             params![id, !certain, failing, UNKNOWN, stopped.is_some()],
         )?;
         if failing {
@@ -380,9 +442,10 @@ pub(crate) fn sent(
         if let Some(until) = stopped.and_then(|stopped| stopped.until)
             && !certain
         {
+            let latest = now.unix_millis().saturating_add(pace::LONGEST_RETRY_MILLIS);
             db.run(
                 "UPDATE message_shadows SET retry_at = max(coalesce(retry_at, 0), ?2) WHERE message_id = ?1",
-                params![id, until.unix_millis()],
+                params![id, until.unix_millis().min(latest)],
             )?;
         }
         for (send, reason, details) in refused {
@@ -561,6 +624,7 @@ pub(crate) fn learn(
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
     let key = account.to_string();
+    pace::answered(db, &key)?;
     // It was found under another id: it was moved, or its folder numbered anew, and nobody heard.
     let (server_id, is_unnamed) = match answer {
         Answer::There(message, _) if message.server_id != *server_id => {
@@ -658,23 +722,26 @@ fn tried(db: Db<'_>, id: i64, now: Timestamp) -> Result<(), StoreError> {
     )?;
     let before = overlay::changes(db, id)?.len();
     let tries: Option<i64> = db.first(
-        "UPDATE message_shadows SET unsure = 0, asked_at = ?2, retry_at = NULL, looks = 0 \
+        "UPDATE message_shadows SET unsure = 0, asked_at = ?2, retry_at = NULL, looks = 0, held_until = NULL \
          WHERE message_id = ?1 RETURNING tries",
         params![id, now.unix_millis()],
         |row| row.get(0),
     )?;
     overlay::settle(db, id)?;
     let left = overlay::changes(db, id)?;
-    let tries = tries.unwrap_or(0);
-    if tries == 0 || left.is_empty() {
+    if left.is_empty() {
         return Ok(());
     }
     if left.len() < before {
         // Some of it was done after all.
         db.run(
-            "UPDATE message_shadows SET tries = 0 WHERE message_id = ?1",
+            "UPDATE message_shadows SET tries = 0, turn = NULL, held_until = NULL WHERE message_id = ?1",
             [id],
         )?;
+        return Ok(());
+    }
+    let tries = tries.unwrap_or(0);
+    if tries == 0 {
         return Ok(());
     }
     if tries <= UNKNOWN {
@@ -714,6 +781,7 @@ pub(crate) fn not_found(
     now: Timestamp,
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
+    pace::answered(db, &account.to_string())?;
     let Some(id) = overlay::find(db, &account.to_string(), server_id.as_str())? else {
         return Ok(());
     };
@@ -768,6 +836,7 @@ pub(crate) fn ask_later(
     server_id: &ServerId,
     now: Timestamp,
 ) -> Result<(), StoreError> {
+    pace::answered(db, &account.to_string())?;
     match overlay::find(db, &account.to_string(), server_id.as_str())? {
         Some(id) => look_again(db, id, 0, now),
         None => Ok(()),
@@ -808,6 +877,7 @@ pub(crate) fn deleted(
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
     let key = account.to_string();
+    pace::answered(db, &key)?;
     touched.account(&key);
     let (reason, details, answer) = match result {
         DeletionResult::Gone => return deletions::end(db, &key, server_id.as_str(), None),

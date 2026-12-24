@@ -5,12 +5,14 @@ FROM docker.io/rockylinux/rockylinux@sha256:7b2eba7b6bf1c5c93f343c5f03a582e4e32f
 
 # The libraries from libxkbcommon on are those Qt and its engine need from the system. They are here so
 # that the AppImage can carry the ones a computer may not have (packaging/appimage/carried.txt), with their
-# licence texts, which an image leaves out by itself (tsflags).
+# licence texts, which an image leaves out by itself (tsflags). Perl and clang-libs are for our own OpenSSL and
+# for reading its headers (packaging/openssl).
 RUN sed -i '/^tsflags/d' /etc/dnf/dnf.conf \
  && dnf -y --setopt=install_weak_deps=False install dnf-plugins-core \
  && dnf config-manager --set-enabled crb \
  && dnf -y --setopt=install_weak_deps=False install \
       gcc-toolset-14-gcc-c++ make python3 git-core bsdtar binutils file findutils util-linux \
+      perl-interpreter perl-lib perl-FindBin perl-IPC-Cmd perl-Time-Piece perl-File-Compare perl-File-Copy clang-libs \
       mesa-libGL-devel mesa-libEGL-devel libxkbcommon-devel vulkan-headers \
       libxkbcommon-x11 libxkbfile xcb-util-cursor xcb-util-image xcb-util-keysyms xcb-util-renderutil \
       xcb-util-wm xcb-util libxcb libX11 libX11-xcb libXcomposite libXdamage libXext libXfixes libXrandr \

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
-use my_mail_graph::{AutomaticReplies, AutomaticRepliesChange, GraphClient, GraphError};
 use my_mail_model::{AccountId, AccountKind, Timestamp};
+use my_mail_provider::{AutomaticReplies, AutomaticRepliesChange, Client, ProviderError};
 use my_mail_store::{KeptReplies, Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
@@ -231,7 +231,11 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 read.push(id);
                 let kind = kinds.get(&id).copied();
                 let kind = kind.unwrap_or(AccountKind::WorkOrSchool);
-                Own::new(mailbox, kind, kept.remove(&id).unwrap_or_default()).await
+                let client = self.clients.mailbox(id, &mailbox);
+                let one_text = kind == AccountKind::Personal
+                    || client.is_ok_and(|client| client.has_one_reply_text());
+                let kept = kept.remove(&id).unwrap_or_default();
+                Own::new(mailbox, kind, one_text, kept).await
             };
             self.accounts.insert(id, own);
         }
@@ -313,10 +317,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         if own.reading.is_some() || own.sending.is_some() {
             return;
         }
-        let client = match self.clients.get(id, &own.mailbox) {
+        let client = match self.clients.mailbox(id, &own.mailbox) {
             Ok(client) => client,
             Err(error) => {
-                let problem = Problem::from_graph(&error);
+                let problem = Problem::from_provider(&error);
                 self.not_read(id, Some(problem));
                 return;
             }
@@ -358,8 +362,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let (report, last) = (self.report.clone(), self.pace.send_last);
         let work = self.tasks.spawn(async move {
             let sending = async {
-                let client = clients.get(id, &mailbox)?;
-                client.change_automatic_replies(&what).await
+                let client = clients.mailbox(id, &mailbox)?;
+                client.change_automatic_replies(what).await
             };
             let ended = match tokio::time::timeout(last, sending).await {
                 Ok(Ok(stored)) => Known::of(stored).map_or_else(
@@ -370,7 +374,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     },
                     Ended::Made,
                 ),
-                Ok(Err(error)) if may_have_arrived(&error) => {
+                Ok(Err(error)) if error.may_have_arrived() => {
                     Ended::Lost(problem(&error, &mailbox))
                 }
                 Ok(Err(error)) => Ended::Refused(problem(&error, &mailbox)),
@@ -439,7 +443,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         }
     }
 
-    /// They are like this at Microsoft now.
+    /// They are like this at the server now.
     async fn was_read(&mut self, id: AccountId, stored: Known) {
         let offline = self.is_offline();
         self.was_offline |= offline;
@@ -671,8 +675,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
 }
 
 /// The reason the interface has words for; a sign-in that no longer works is told to the account.
-fn problem<M: Mailbox>(error: &GraphError, mailbox: &M) -> Problem {
-    let problem = Problem::from_graph(error);
+fn problem<M: Mailbox>(error: &ProviderError, mailbox: &M) -> Problem {
+    let problem = Problem::from_provider(error);
     if problem.reason == ProblemReason::SignInAgain {
         mailbox.refused(error.claims().map(str::to_owned));
     }
@@ -686,24 +690,6 @@ fn here() -> Here {
     }
 }
 
-/// Whether the server may have done what ended with `error`: it reached the server, and no answer says
-/// that it was turned away.
-fn may_have_arrived(error: &GraphError) -> bool {
-    if let Some(answer) = error.service_error() {
-        // 509 is throttling.
-        return matches!(answer.status(), 408 | 500..=508 | 510..=599);
-    }
-    matches!(
-        error,
-        GraphError::Network(_)
-            | GraphError::Timeout(_)
-            | GraphError::Stalled
-            | GraphError::Decode(_)
-            | GraphError::UnexpectedResponse { .. }
-            | GraphError::OutcomeUnknown(_)
-    )
-}
-
 /// The page does not wait for ever.
 fn no_answer() -> Problem {
     Problem {
@@ -713,7 +699,7 @@ fn no_answer() -> Problem {
 }
 
 /// The time zone of the mailbox. It only helps choosing one: without it, the computer's is offered.
-async fn mailbox_zone<M: Mailbox>(client: &GraphClient<M>) -> Option<String> {
+async fn mailbox_zone<M: Mailbox>(client: &Client<M>) -> Option<String> {
     client.mailbox_time_zone().await.unwrap_or_else(|error| {
         tracing::debug!(kind = ?error.kind(), "the mailbox's time zone is not known");
         None
@@ -735,8 +721,7 @@ fn read<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
 }
 
 impl<M> Own<M> {
-    async fn new(mailbox: M, kind: AccountKind, kept: KeptReplies) -> Self {
-        let one_text = kind == AccountKind::Personal;
+    async fn new(mailbox: M, kind: AccountKind, one_text: bool, kept: KeptReplies) -> Self {
         let known = kept.known;
         let kept = Kept {
             known: known.and_then(|(known, at)| Some((read(&known)?, at))),

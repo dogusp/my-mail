@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use my_mail_model::{FailureReason, FolderId, FolderName, MessageId, ServerId, Timestamp};
 use rusqlite::params;
 
+use super::pace::Turn;
 use super::value::Value;
 use super::{Touched, organise, overlay, snooze, steps};
 use crate::StoreError;
@@ -210,6 +211,14 @@ pub(crate) fn end(
     Ok(())
 }
 
+/// The deletion of `server_id` is over, and nobody can say what became of the message: its id is no message's any more. The user is told that it
+/// was not where they saw it. A time it had waits for it.
+pub(crate) fn end_unknown(db: Db<'_>, account: &str, server_id: &str) -> Result<(), StoreError> {
+    let why = (FailureReason::MovedElsewhere, None);
+    end(db, account, server_id, Some(why))?;
+    snooze::offer(db, account, server_id)
+}
+
 /// Deletes what `deletion` names, for step `step`: every message that is still shown where it was, and
 /// every folder, but none in a folder that has left its bin; the step says so then. Answers how many
 /// messages, and whether anything at all.
@@ -268,7 +277,7 @@ pub(crate) fn delete(
              m.internet_id, coalesce(m.arrived_at, m.received_at), m.size \
              FROM deleting AS d JOIN messages AS m ON m.id = d.id WHERE true \
              ON CONFLICT DO UPDATE SET was_in = excluded.was_in, shown_in = excluded.shown_in, \
-             bin = excluded.bin, was_bin = NULL, step_id = excluded.step_id, tries = 0, retry_at = NULL",
+             bin = excluded.bin, was_bin = NULL, step_id = excluded.step_id, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL",
             overlay::SERVER_FOLDER
         ),
         [step],
@@ -347,6 +356,7 @@ pub(crate) fn work(
     db: Db<'_>,
     account: &str,
     now: Timestamp,
+    turn: Turn,
     limit: i64,
 ) -> Result<Vec<DeletionWork>, StoreError> {
     // A folder the user moved has to be moved on the server first: before that, it lies elsewhere
@@ -365,10 +375,11 @@ pub(crate) fn work(
     let moving = moving.join(", ");
     let rows = db.all(
         &format!(
-            "SELECT server_id, was_in, was_bin, shown_in, bin FROM message_deletions \
-             WHERE account_id = ?1 AND (retry_at IS NULL OR retry_at <= ?2) \
+            "SELECT server_id, was_in, was_bin, shown_in, bin FROM message_deletions AS d \
+             WHERE account_id = ?1 AND {} AND (retry_at IS NULL OR retry_at <= ?2) \
              AND shown_in NOT IN ({moving}) AND coalesce(was_in, 0) NOT IN ({moving}) \
-             ORDER BY step_id, server_id LIMIT ?3"
+             ORDER BY step_id, server_id LIMIT ?3",
+            turn.of("d", now)
         ),
         params![account, now.unix_millis(), limit],
         |row| {
@@ -417,18 +428,21 @@ pub(crate) fn work(
 }
 
 /// Puts off the deletion of `server_id` after the server failed to say where it is. This does not
-/// count against it.
+/// count against it. But where the folder was looked through already since it was numbered anew, nothing will ever say more, and it ends.
 pub(crate) fn put_off_unknown(
     db: Db<'_>,
     account: &str,
     server_id: &str,
     now: Timestamp,
 ) -> Result<(), StoreError> {
+    if crate::ids::is_of_an_older_numbering(db, account, server_id)? {
+        return end_unknown(db, account, server_id);
+    }
     let at = now
         .unix_millis()
         .saturating_add(super::queue::FIRST_WAIT_MILLIS * 4);
     db.run(
-        "UPDATE message_deletions SET retry_at = ?3 WHERE account_id = ?1 AND server_id = ?2",
+        "UPDATE message_deletions SET retry_at = ?3, turn = NULL, held_until = NULL WHERE account_id = ?1 AND server_id = ?2",
         params![account, server_id, at],
     )?;
     Ok(())
@@ -451,7 +465,7 @@ pub(crate) fn put_off(
         return Ok(false);
     };
     db.run(
-        "UPDATE message_deletions SET retry_at = ?3 WHERE account_id = ?1 AND server_id = ?2",
+        "UPDATE message_deletions SET retry_at = ?3, turn = NULL, held_until = NULL WHERE account_id = ?1 AND server_id = ?2",
         params![account, server_id, retry_at.unix_millis()],
     )?;
     Ok(true)

@@ -350,7 +350,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("private-disk")).unwrap();
         let given = root.path().join("given");
-        std::os::unix::fs::symlink("private-disk", &given).unwrap();
+        crate::test_files::link_folder(Path::new("private-disk"), &given).unwrap();
         let data = DataDirectory::resolve(&given).unwrap();
         // There is no database, and a reader makes none.
         let error = open_to_read(&data).unwrap_err();

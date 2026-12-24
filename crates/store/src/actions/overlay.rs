@@ -321,7 +321,7 @@ pub(crate) fn change(db: Db<'_>, id: i64, value: &Value, step: i64) -> Result<bo
     )?;
     // The user's newest word deserves its own tries.
     db.run(
-        "UPDATE message_shadows SET tries = 0, retry_at = NULL WHERE message_id = ?1",
+        "UPDATE message_shadows SET tries = 0, retry_at = NULL, turn = NULL, held_until = NULL WHERE message_id = ?1",
         [id],
     )?;
     let mut then = now.clone();

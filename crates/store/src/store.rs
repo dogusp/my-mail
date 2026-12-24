@@ -25,8 +25,8 @@ use crate::actions::organise::Rearranged;
 use crate::actions::{
     self, Acted, Answer, CategoryProblem, CategoryResult, Chosen, ChosenFacts, Deletion,
     DeletionResult, FolderProblem, FolderResult, HistoryStep, ListedCategory, MessagesReport,
-    RemoteCategory, SenderResult, SenderWork, StepFailure, Touched, Undone, Work, organise, queue,
-    snooze, steps,
+    RemoteCategory, SenderResult, SenderWork, StepFailure, Touched, Undone, Work, organise, pace,
+    queue, snooze, steps,
 };
 use crate::contents::Contents;
 use crate::db::Db;
@@ -940,13 +940,18 @@ impl Store {
             .await
     }
 
-    /// When something of `account` that was put off is to be tried again.
+    /// When something of `account` that was put off is to be tried again. `now` is the time [`Store::next_work`] was asked with and had nothing: what
+    /// becomes due between two readings of the clock would be in neither answer.
     ///
     /// # Errors
     ///
     /// As [`Store::accounts`].
-    pub async fn next_retry(&self, account: AccountId) -> Result<Option<Timestamp>, StoreError> {
-        self.step(move |db| queue::next_retry(db, &account.to_string()))
+    pub async fn next_retry(
+        &self,
+        account: AccountId,
+        now: Timestamp,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        self.step(move |db| queue::next_retry(db, &account.to_string(), now))
             .await
     }
 
@@ -1081,6 +1086,17 @@ impl Store {
             organise::heard_categories(db, &account.to_string(), &list)
         })
         .await
+    }
+
+    /// When the user did the oldest thing that has not reached a server yet, `None` when nothing waits. A server that is too busy never ends a
+    /// change, so this is how one that comes to nothing again and again is noticed.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn waiting_since(&self) -> Result<Option<Timestamp>, StoreError> {
+        self.call(move |connection, path| pace::waiting_since(Db::new(connection, path)))
+            .await
     }
 
     /// Reports on [`Work::Sender`].

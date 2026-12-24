@@ -3,6 +3,8 @@
 //! server, and `Ctrl+Z` brings back exactly what was there; also for many messages, offline, and
 //! when the server refuses.
 
+// The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 mod desk;

@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
 
 use crate::StoreError;
-use crate::actions::{Touched, organise};
+use crate::actions::{Touched, organise, pace};
 use crate::db::Db;
 use crate::sync::{self, Scope, SyncState};
 use crate::{ids, roles};
@@ -286,6 +286,7 @@ pub(crate) fn apply(
         .map_err(sqlite)?;
     require_account(&transaction, path, account)?;
     let key = account.to_string();
+    pace::heard(Db::new(&transaction, path), &key)?;
     let state = sync::begin_page(&transaction, path, Scope::FolderList, &key)?;
     let mut applied = FoldersApplied::default();
     let mut removals = Vec::new();

@@ -104,7 +104,7 @@ fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
     let metadata = opened
         .metadata()
         .map_err(|error| StoreError::from_io(directory, error))?;
-    require_owner(directory, &metadata)?;
+    require_owner(directory, &opened, &metadata)?;
     if own {
         system::tighten(&opened, &metadata)
             .map_err(|error| StoreError::from_io(directory, error))?;
@@ -120,7 +120,7 @@ fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
     let file_metadata = file
         .metadata()
         .map_err(|error| StoreError::from_io(&database, error))?;
-    require_owner(&database, &file_metadata)?;
+    require_owner(&database, &file, &file_metadata)?;
     system::tighten(&file, &file_metadata)
         .map_err(|error| StoreError::from_io(&database, error))?;
     drop(file);
@@ -142,7 +142,7 @@ fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
                 io::Error::from(io::ErrorKind::InvalidInput),
             ));
         }
-        require_owner(&side, &side_metadata)?;
+        require_owner(&side, &opened, &side_metadata)?;
         system::tighten(&opened, &side_metadata)
             .map_err(|error| StoreError::from_io(&side, error))?;
     }
@@ -158,9 +158,13 @@ fn create_directory(directory: &Path) -> Result<bool, StoreError> {
     Ok(!existed)
 }
 
-/// Fails unless `metadata` (of `path`) belongs to the user this process runs as.
-pub(crate) fn require_owner(path: &Path, metadata: &fs::Metadata) -> Result<(), StoreError> {
-    if system::is_own(metadata) {
+/// Fails unless `file` (at `path`, with its `metadata`) belongs to the user this process runs as.
+pub(crate) fn require_owner(
+    path: &Path,
+    file: &fs::File,
+    metadata: &fs::Metadata,
+) -> Result<(), StoreError> {
+    if system::is_own(file, metadata).map_err(|error| StoreError::from_io(path, error))? {
         Ok(())
     } else {
         Err(StoreError::NotOwned {
@@ -189,18 +193,10 @@ pub(crate) fn side_file(database: &Path, suffix: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::Permissions;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
-
     use super::*;
-
-    fn mode(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o7777
-    }
-
-    fn set_mode(path: &Path, mode: u32) {
-        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
-    }
+    use crate::test_files::{
+        assert_open, assert_private, folder_of_somebody_else, link_file, link_folder, open_up,
+    };
 
     #[test]
     fn side_files_sit_beside_the_database() {
@@ -238,20 +234,21 @@ mod tests {
     #[test]
     fn created_directories_are_private_and_a_given_one_keeps_its_mode() {
         let root = tempfile::tempdir().unwrap();
-        set_mode(root.path(), 0o755);
+        open_up(root.path());
         let nested = root.path().join("a").join("b");
         prepare(&nested).unwrap();
-        assert_eq!(mode(&root.path().join("a")), 0o700, "created parent");
-        assert_eq!(mode(&nested), 0o700, "created directory");
-        assert_eq!(mode(root.path()), 0o755, "not ours: left alone");
+        assert_private(&root.path().join("a"));
+        assert_private(&nested);
+        // Not ours: left alone.
+        assert_open(root.path());
 
         // An existing directory that is not named my-mail is the caller's: left as it is.
         let given = root.path().join("chosen");
         fs::create_dir(&given).unwrap();
-        set_mode(&given, 0o750);
+        open_up(&given);
         prepare(&given).unwrap();
-        assert_eq!(mode(&given), 0o750);
-        assert_eq!(mode(&given.join(DATABASE_FILE_NAME)), 0o600);
+        assert_open(&given);
+        assert_private(&given.join(DATABASE_FILE_NAME));
     }
 
     #[test]
@@ -259,9 +256,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let own = root.path().join(DATA_DIRECTORY_NAME);
         fs::create_dir(&own).unwrap();
-        set_mode(&own, 0o755);
+        open_up(&own);
         prepare(&own).unwrap();
-        assert_eq!(mode(&own), 0o700);
+        assert_private(&own);
     }
 
     #[test]
@@ -269,22 +266,23 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let elsewhere = root.path().join("elsewhere.db");
         fs::write(&elsewhere, b"").unwrap();
-        set_mode(&elsewhere, 0o644);
+        open_up(&elsewhere);
         let directory = root.path().join("my-mail");
         fs::create_dir(&directory).unwrap();
         let database = directory.join(DATABASE_FILE_NAME);
-        symlink(&elsewhere, &database).unwrap();
+        link_file(&elsewhere, &database).unwrap();
         let error = prepare(&directory).unwrap_err();
         assert!(
             matches!(&error, StoreError::SymbolicLink { path } if *path == database),
             "{error:?}"
         );
-        assert_eq!(mode(&elsewhere), 0o644, "the link's target was not touched");
+        // The link's target was not touched.
+        assert_open(&elsewhere);
 
         // A dangling link is refused too, and nothing is created at its target.
         fs::remove_file(&database).unwrap();
         let target = root.path().join("not-there.db");
-        symlink(&target, &database).unwrap();
+        link_file(&target, &database).unwrap();
         assert!(matches!(
             prepare(&directory),
             Err(StoreError::SymbolicLink { .. })
@@ -298,18 +296,18 @@ mod tests {
         let directory = root.path().join("my-mail");
         fs::create_dir(&directory).unwrap();
         let side = side_file(&directory.join(DATABASE_FILE_NAME), "-wal");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&side)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        // Opening a FIFO must not wait for a writer; it is refused.
-        let error = prepare(&directory).unwrap_err();
-        assert!(
-            matches!(&error, StoreError::Io { path, .. } if *path == side),
-            "{error:?}"
-        );
-        fs::remove_file(&side).unwrap();
+        #[cfg(unix)]
+        {
+            let made = std::process::Command::new("mkfifo").arg(&side).status();
+            assert!(made.unwrap().success());
+            // Opening a FIFO must not wait for a writer; it is refused.
+            let error = prepare(&directory).unwrap_err();
+            assert!(
+                matches!(&error, StoreError::Io { path, .. } if *path == side),
+                "{error:?}"
+            );
+            fs::remove_file(&side).unwrap();
+        }
         fs::create_dir(&side).unwrap();
         assert!(prepare(&directory).is_err(), "a directory in its place");
     }
@@ -322,15 +320,15 @@ mod tests {
             fs::create_dir(&directory).unwrap();
             let target = root.path().join("target");
             fs::write(&target, b"").unwrap();
-            set_mode(&target, 0o644);
+            open_up(&target);
             let side = side_file(&directory.join(DATABASE_FILE_NAME), suffix);
-            symlink(&target, &side).unwrap();
+            link_file(&target, &side).unwrap();
             let error = prepare(&directory).unwrap_err();
             assert!(
                 matches!(&error, StoreError::SymbolicLink { path } if *path == side),
                 "{suffix}: {error:?}"
             );
-            assert_eq!(mode(&target), 0o644, "{suffix}: the target was not touched");
+            assert_open(&target);
         }
     }
 
@@ -340,18 +338,15 @@ mod tests {
         let real = root.path().join("real");
         fs::create_dir(&real).unwrap();
         let link = root.path().join("my-mail");
-        symlink(&real, &link).unwrap();
-        set_mode(&real, 0o755);
+        link_folder(&real, &link).unwrap();
+        open_up(&real);
         let data = prepare(&link).unwrap();
         assert_eq!(data.given_database(), link.join(DATABASE_FILE_NAME));
         let real = fs::canonicalize(&real).unwrap();
         assert_eq!(data.database(), real.join(DATABASE_FILE_NAME));
         assert!(data.database().is_file());
-        assert_eq!(
-            mode(&real),
-            0o700,
-            "named my-mail, so it is the store's own"
-        );
+        // Named my-mail, so it is the store's own.
+        assert_private(&real);
     }
 
     #[test]
@@ -360,8 +355,8 @@ mod tests {
         let real = root.path().join("real");
         fs::create_dir(&real).unwrap();
         let link = root.path().join("link");
-        symlink(&real, &link).unwrap();
-        symlink("elsewhere.db", real.join(DATABASE_FILE_NAME)).unwrap();
+        link_folder(&real, &link).unwrap();
+        link_file(Path::new("elsewhere.db"), &real.join(DATABASE_FILE_NAME)).unwrap();
         let error = prepare(&link).unwrap_err();
         assert!(
             matches!(&error, StoreError::SymbolicLink { path } if *path == link.join("mail.db")),
@@ -380,7 +375,7 @@ mod tests {
 
         // A link that leads nowhere: the folder cannot be made.
         let dangling = root.path().join("dangling");
-        symlink(root.path().join("none"), &dangling).unwrap();
+        link_folder(&root.path().join("none"), &dangling).unwrap();
         let error = prepare(&dangling).unwrap_err();
         assert_eq!(error.path(), Some(dangling.as_path()), "{error:?}");
         assert!(!root.path().join("none").exists());
@@ -393,31 +388,31 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let wal = side_file(&directory.join(DATABASE_FILE_NAME), "-wal");
         fs::write(&wal, b"").unwrap();
-        set_mode(&wal, 0o664);
+        open_up(&wal);
         prepare(&directory).unwrap();
-        assert_eq!(mode(&wal), 0o600);
+        assert_private(&wal);
     }
 
     #[test]
     fn a_directory_of_another_user_is_refused() {
-        // `/` belongs to root; for anyone else it is another user's directory. The check happens
-        // before anything is written, so nothing is created there.
-        if rustix::process::geteuid().is_root() {
+        // The check happens before anything is written, so nothing is created there.
+        let Some(theirs) = folder_of_somebody_else() else {
             eprintln!("running as root: every directory is the user's own; skipped");
             return;
-        }
-        let error = prepare(Path::new("/")).unwrap_err();
+        };
+        let error = prepare(&theirs).unwrap_err();
         assert!(
-            matches!(&error, StoreError::NotOwned { path } if path == Path::new("/")),
+            matches!(&error, StoreError::NotOwned { path } if *path == theirs),
             "{error:?}"
         );
-        assert!(!Path::new("/mail.db").exists());
+        assert!(!theirs.join(DATABASE_FILE_NAME).exists());
     }
 
     #[test]
     fn ownership_is_checked_against_the_effective_user() {
         let root = tempfile::tempdir().unwrap();
-        let metadata = fs::metadata(root.path()).unwrap();
-        assert!(require_owner(root.path(), &metadata).is_ok());
+        let opened = system::open_directory(root.path()).unwrap();
+        let metadata = opened.metadata().unwrap();
+        assert!(require_owner(root.path(), &opened, &metadata).is_ok());
     }
 }

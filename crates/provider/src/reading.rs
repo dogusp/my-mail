@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use my_mail_model::Mailbox;
+use my_mail_model::{Mailbox, MeetingMessage};
 use my_mail_search::{Calendar, Places, Query};
 use my_mail_store::BodyKind;
 
@@ -22,6 +22,9 @@ pub struct Body {
     pub bcc: Vec<Mailbox>,
     /// The message in the provider's web mail.
     pub web_link: Option<String>,
+    /// What it has to do with a meeting, where the list of messages could not say it and the text does (Gmail); `None` says
+    /// nothing against what the list said.
+    pub meeting: Option<MeetingMessage>,
     /// Whether the text is all there. A server can end too early, however often it is asked: then what came is here. It must not
     /// be kept, and the user has to be told.
     pub is_whole: bool,
@@ -34,6 +37,17 @@ impl fmt::Debug for Body {
             .field("kind", &self.kind)
             .field("bytes", &self.content.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// What a calendar sent with this method (RFC 5546) makes of the message it is in.
+pub(crate) fn meeting_of(method: &[u8]) -> Option<MeetingMessage> {
+    match method.to_ascii_lowercase().as_slice() {
+        b"request" => Some(MeetingMessage::Request),
+        b"reply" => Some(MeetingMessage::Response),
+        // A calendar somebody sends along is a file, and nothing to answer.
+        b"publish" => None,
+        _ => Some(MeetingMessage::Notice),
     }
 }
 

@@ -1,7 +1,8 @@
 //! Random orders of everything that can happen, against a model of the server and of the user. What is expected
 //! comes from those two alone; of the course only what it says is looked at: the page, the steps and what is kept.
 
-use my_mail_graph::{AutomaticReplies, OutsideAudience, ReplyPeriod};
+use my_mail_graph::OutsideAudience;
+use my_mail_provider::{AutomaticReplies, ReplyPeriod};
 use proptest::prelude::*;
 
 use super::super::view::{LocalMinute, RepliesMode};
@@ -76,7 +77,7 @@ impl When {
     fn at_the_server(self) -> ReplyPeriod {
         match self {
             Self::Off => ReplyPeriod::Off,
-            Self::Always => ReplyPeriod::Always,
+            Self::Always => ReplyPeriod::Always(None),
             Self::Dates(from, until) => {
                 let (from, until) = Self::moments(from, until);
                 ReplyPeriod::Between {
@@ -88,6 +89,11 @@ impl When {
     }
 
     fn of(period: &ReplyPeriod) -> Self {
+        // Since when is this computer's to know.
+        let period = match period {
+            ReplyPeriod::Always(_) => &ReplyPeriod::Always(None),
+            period => period,
+        };
         [Self::Off, Self::Always]
             .into_iter()
             .chain(dates())
@@ -99,7 +105,11 @@ impl When {
         match on {
             RepliesOn::Off => Self::Off,
             RepliesOn::On { .. } => Self::Always,
-            RepliesOn::Scheduled { from, until } => Self::of(&ReplyPeriod::Between {
+            RepliesOn::Scheduled { until: None, .. } => panic!("Microsoft has no such time"),
+            RepliesOn::Scheduled {
+                from,
+                until: Some(until),
+            } => Self::of(&ReplyPeriod::Between {
                 start: my_mail_graph::WallTime::utc(*from),
                 end: my_mail_graph::WallTime::utc(*until),
             }),
@@ -432,7 +442,8 @@ impl World {
             }
         };
         if let Some(period) = &change.period {
-            self.server.period = period.clone();
+            // Microsoft does not take a beginning without an end.
+            self.server.period = my_mail_graph::ReplyPeriod::from(period.clone()).into();
         }
         if let Some(outside) = change.outside {
             self.server.outside = outside;

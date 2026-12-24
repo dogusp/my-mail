@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use my_mail_auth::{
-    APP_ID, AccountIdentity, AccountSecret, Ask, CredentialStore, CredentialStoreError,
+    APP_ID, AccountIdentity, AccountSecret, Ask, CredentialStore, CredentialStoreError, KeyEntry,
     LiveTestSlot, RefreshToken, RefreshTokenStore,
 };
 use my_mail_model::{
@@ -789,6 +789,103 @@ async fn logins_that_differ_in_case_are_two_accounts() {
     assert_eq!(password(left).as_deref(), Some("FAKE-2"));
 }
 
+const KEY: KeyEntry = KeyEntry::from_bytes([0x1f; 16]);
+
+async fn passphrase(store: &CredentialStore, entry: KeyEntry) -> Option<String> {
+    let found = store.load_key_passphrase(entry, Ask::Nobody).await.unwrap();
+    found.map(|found| found.expose_secret().to_owned())
+}
+
+#[tokio::test]
+async fn the_passphrase_of_a_key_has_an_entry_that_names_nobody() {
+    let desk = Desk::with_keyring("key-passphrases").await;
+    let store = desk.store().await;
+    let ann = mailbox("ann@example.com");
+    let secret = of_password("FAKE-1");
+    store.save_secret(&ann, &secret, Ask::User).await.unwrap();
+    let other = KeyEntry::from_bytes([0x2f; 16]);
+    // Letters beyond ASCII, line ends and quotes are the user's to choose.
+    for (entry, text) in [(KEY, "FAKE-P-1"), (other, "é \"日\"\n "), (KEY, "FAKE-P-2")] {
+        store
+            .save_key_passphrase(entry, &text.into(), Ask::User)
+            .await
+            .unwrap();
+    }
+    assert_eq!(passphrase(&store, KEY).await.as_deref(), Some("FAKE-P-2"));
+    let odd = passphrase(&store, other).await;
+    assert_eq!(odd.as_deref(), Some("é \"日\"\n "));
+    // Another start finds them too.
+    let again = desk.store().await;
+    assert_eq!(passphrase(&again, KEY).await.as_deref(), Some("FAKE-P-2"));
+
+    let raw = desk.raw().await;
+    let items = raw
+        .search_items(&HashMap::from([("application", APP_ID)]))
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 3);
+    let mut keys = 0;
+    for item in &items {
+        let attributes = item.attributes().await.unwrap();
+        if attributes["xdg:schema"] != "io.github.dogusp.my-mail.Key" {
+            continue;
+        }
+        keys += 1;
+        assert_eq!(item.label().await.unwrap(), "my-mail: a key");
+        assert_eq!(attributes.len(), 3, "{attributes:?}");
+        let number = &attributes["entry"];
+        assert!([KEY.to_string(), other.to_string()].contains(number));
+    }
+    assert_eq!(keys, 2);
+
+    let refused = store.save_key_passphrase(KEY, &"".into(), Ask::User).await;
+    assert!(matches!(refused, Err(CredentialStoreError::Failed(_))));
+    assert_eq!(passphrase(&store, KEY).await.as_deref(), Some("FAKE-P-2"));
+
+    // Each goes alone, and one that is gone is gone without an error.
+    for _ in 0..2 {
+        store.delete_key_passphrase(KEY, Ask::User).await.unwrap();
+        assert_eq!(passphrase(&store, KEY).await, None);
+    }
+    assert!(passphrase(&store, other).await.is_some());
+    store.delete_secret(&ann, Ask::User).await.unwrap();
+    assert!(passphrase(&store, other).await.is_some());
+}
+
+#[tokio::test]
+async fn a_passphrase_that_is_locked_or_unreadable_is_not_missing() {
+    let desk = Desk::with_keyring("key-locked").await;
+    let store = desk.store().await;
+    let raw = desk.raw().await;
+    let number = KEY.to_string();
+    let attributes = HashMap::from([
+        ("xdg:schema", "io.github.dogusp.my-mail.Key"),
+        ("application", APP_ID),
+        ("entry", number.as_str()),
+    ]);
+    for broken in [&b"\xff\xfe"[..], b""] {
+        let secret = oo7::Secret::blob(broken);
+        raw.create_item("x", &attributes, secret, true)
+            .await
+            .unwrap();
+        let error = store.load_key_passphrase(KEY, Ask::User).await.unwrap_err();
+        assert!(
+            matches!(error, CredentialStoreError::CorruptKey),
+            "{error:?}"
+        );
+    }
+    store
+        .save_key_passphrase(KEY, &"FAKE-P".into(), Ask::User)
+        .await
+        .unwrap();
+    raw.lock().await.unwrap();
+    let error = store
+        .load_key_passphrase(KEY, Ask::Nobody)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CredentialStoreError::Locked), "{error:?}");
+}
+
 /// Everything the Secret Service is asked on a bus that can bring up a window.
 struct Watch {
     seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -867,6 +964,14 @@ async fn nobody_is_asked_unless_the_user_waits() {
                 store.save_secret(&ann, &secret, Ask::Nobody).await,
                 store.delete_secret(&ann, Ask::Nobody).await,
                 store.save_if_unlocked(&person, &token("FAKE-RT")).await,
+                store
+                    .load_key_passphrase(KEY, Ask::Nobody)
+                    .await
+                    .map(|_| ()),
+                store
+                    .save_key_passphrase(KEY, &"FAKE-P".into(), Ask::Nobody)
+                    .await,
+                store.delete_key_passphrase(KEY, Ask::Nobody).await,
             ] {
                 let error = result.unwrap_err();
                 assert!(matches!(error, CredentialStoreError::Locked), "{error:?}");

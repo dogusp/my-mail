@@ -78,6 +78,8 @@ pub fn cache() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::*;
 
     type Folder = fn(Purpose, fn(&str) -> Option<PathBuf>) -> Option<PathBuf>;
@@ -157,6 +159,33 @@ mod tests {
         }
         let whole = std::env::temp_dir();
         assert_eq!(usable(whole.clone()), Some(whole));
+    }
+
+    /// A name that is no Unicode: a byte or a half character that stands for nothing.
+    #[cfg(unix)]
+    fn odd_name() -> OsString {
+        std::os::unix::ffi::OsStringExt::from_vec(b"/data/\xff\xfe".to_vec())
+    }
+
+    #[cfg(windows)]
+    fn odd_name() -> OsString {
+        let wide: Vec<_> = "C:\\data\\".encode_utf16().chain([0xdcff]).collect();
+        std::os::windows::ffi::OsStringExt::from_wide(&wide)
+    }
+
+    #[test]
+    fn a_name_that_is_no_unicode_stays_as_it_is() {
+        assert_eq!(odd_name().to_str(), None);
+        for (folder, below) in [
+            (xdg::folder as Folder, None),
+            (windows::folder, None),
+            (macos::folder, Some("Library/Application Support")),
+        ] {
+            let mut expected = PathBuf::from(odd_name());
+            expected.extend(below);
+            let found = folder(Purpose::Data, |_| usable(odd_name().into()));
+            assert_eq!(found, Some(expected.join(NAME)));
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@
 //! `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` inside it, so the user's are never touched and no two
 //! tests share a database.
 
+// Signals, `/proc` and `prlimit` are Linux' alone.
+#![cfg(target_os = "linux")]
 // A test that cannot go on fails; helpers outside `#[test]` functions panic for the same reason.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 

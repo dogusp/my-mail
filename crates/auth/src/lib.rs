@@ -63,7 +63,8 @@ pub use ids::{
     AccountIdentity, InvalidId, OUR_CLIENT_ID, SignInRegistration, Tenant, TenantDomain,
 };
 pub use keyring::{
-    APP_ID, Ask, CredentialStore, CredentialStoreError, LiveTestSlot, SystemError, UnknownSlot,
+    APP_ID, Ask, CredentialStore, CredentialStoreError, KeyEntry, LiveTestSlot, SystemError,
+    UnknownSlot,
 };
 pub use my_mail_web::RetryPolicy;
 pub use platform::{IdentityPlatform, SCOPES};

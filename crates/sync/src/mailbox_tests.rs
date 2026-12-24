@@ -212,7 +212,11 @@ impl Bench {
 
     /// The server says this next.
     fn says(&self, news: Vec<MessageNews>, cursor: DeltaCursor) {
-        open(&self.script.pages).push_back(Ok(NewsPage { news, cursor }));
+        open(&self.script.pages).push_back(Ok(NewsPage {
+            news,
+            cursor,
+            is_live: false,
+        }));
     }
 
     fn has(&self, server_id: &str, whole: Option<Whole>) {

@@ -415,17 +415,17 @@ environment (`MY_MAIL_TEST_IDENTITY_PLATFORM`, a fake identity platform, sign-in
 Microsoft Graph; `MY_MAIL_TEST_PICTURE_SERVER`, a server for remote pictures), and a
 release must never ship one. `cargo build --release -p my-mail`, which the manifest runs, does not
 enable the feature, and `packaging/check-release-binary.sh` proves it on the binary itself: it exits
-0 when the binary is clean, 1 when it contains a test hook, and 2 when the path is missing, empty,
+0 when the binary is clean, 1 when it contains a test hook or the wrong OpenSSL (`my-mail-seal` has ours, nothing else has any), and 2 when the path is missing, empty,
 unreadable or not an ELF file, so a wrong path never passes. With `--test-build` it is asked the
 opposite, about a test build: 0 when every hook of its `FORBIDDEN` list is in the binary, 1 when one is
 missing, 2 as before. It runs in these places:
 
-- in the manifest, on `target/release/my-mail` before it is installed: a test build fails the
+- in the manifest, on the three programs before they are installed: a test build fails the
   Flatpak build;
 - in CI's Flatpak job, on the build directory's `files/bin/my-mail` and on the binary inside the
   bundle (installed with `--no-deps` into a throwaway `FLATPAK_USER_DIR`), the very bundle the
   release workflow attaches; the release is drafted only after that job passed;
-- in the scripts of the other packages, on the program built and on the one inside the finished package ("Packages");
+- in the scripts of the other packages, on the programs built and on those inside the finished package ("Packages");
 - in CI's tests job, with `--test-build` on `target/debug/my-mail`, where it must return 0: if a hook is
   renamed without updating the `FORBIDDEN` list, this turns CI red. (The first form would not notice: it
   refuses a test build for any one hook.)
@@ -495,12 +495,14 @@ packaging/test-packages.sh target/packages           # each on clean systems, in
 packaging/collect-sources.sh target/packages         # the source of what they carry (about 1 GB)
 packaging/tests/work-folder.sh                       # after a change to work-folder.sh: no other folder is touched
 packaging/tests/signatures.sh                        # after a change to check-signatures.sh: what it refuses
+packaging/tests/flatpak.sh my-mail.flatpak target/packages   # a Flatpak bundle, with the test programs of --test-build
 ```
 
 `--work <folder>` takes another folder than `target/packages`. It has to be new, empty or made by the script before (a
 marker file, `.my-mail-packages`, says so); any other is refused, for the script empties parts of it.
 
-Only `podman` or `docker` is needed. A commit is built, never the working tree. The images are pinned by digest,
+Only `podman` or `docker` is needed. One step fetches (`packaging/fetch.sh`, everything against a checksum); the others run without
+network. A commit is built, never the working tree. The images are pinned by digest,
 Qt's archives, Rust and AppImage's tools by checksum or version, and every time stamp is the commit's.
 What the images install from their distributions is the newest of the day.
 
@@ -514,6 +516,11 @@ Linux is made for, and lays out the program with the parts of Qt it needs: the Q
 `qmlimportscanner` finds, a list of plugins (`lay_out.py`), and every library those are linked to. `outside.txt`
 is what is left for the system to have. Two tables answer for each of its lines, and the build stops when one is
 missing or too many: `deb/depends.txt` (which Debian package has it) and `appimage/carried.txt` (whether the AppImage carries it).
+
+**Three programs, one folder.** `my-mail-seal` (signed and encrypted mail, with our own OpenSSL, `packaging/openssl`) and `my-mail-pst`
+(Outlook's files) stand beside `my-mail` in every package, for `my_mail_confine::Program::beside_this_one` looks there and nowhere else. The tests put two small programs beside them
+(`crates/seal/examples/seal_installed.rs`, `crates/pst-helper/examples/pst_installed.rs`) that find them in the same way and have them work; they print how well the kernel locks
+them in.
 
 **The `.rpm`** is linked to a part of Qt that belongs to one minor version (`Qt_6.12_PRIVATE_API`; the interface
 compiled ahead of time uses it), so it has to be built again when Fedora moves to the next. openSUSE Tumbleweed has the same Qt but names that
@@ -551,8 +558,8 @@ same page as the packages. `licences/SOURCES.txt` in the package says so.
 Ubuntu 24.04 desktop, and again on 26.04, with a copy of `packaging/` and of the `--work` folder of a `--test-build` in `~/p`:
 
 1. `sysctl kernel.apparmor_restrict_unprivileged_userns` answers 1: the restriction is on.
-2. `sudo ln -s ~/p/packaging/tests /tests; sudo ln -s ~/p/packaging/check-release-binary.sh /check; sudo ln -s ~/p/work/src /src; sudo ln -s ~/p/work/build/tests /built`,
-   then `sudo MY_MAIL_THROWAWAY_MACHINE=yes bash /tests/package.sh ~/p/work/packages/my-mail_*_amd64.deb`. It has to end with "the user's mail is still
+2. `sudo ln -s ~/p/packaging /packaging; sudo ln -s ~/p/work/src /src; sudo ln -s ~/p/work/build/tests /built`,
+   then `sudo MY_MAIL_THROWAWAY_MACHINE=yes bash /packaging/tests/package.sh ~/p/work/packages/my-mail_*_amd64.deb`. It has to end with "the user's mail is still
    there": a formatted message was shown, so the profile works. (`package.sh` needs a machine that can be thrown away.)
 3. `sudo apt install ~/p/work/packages/my-mail_*_amd64.deb`, then `sudo aa-status | grep my-mail` names `my-mail` and
    `my-mail-engine`. After `sudo reboot` it still does.

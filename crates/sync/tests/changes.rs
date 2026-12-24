@@ -276,7 +276,7 @@ async fn a_message_nobody_can_find_is_not_deleted() {
     bench.engine().changed();
     while bench
         .store
-        .next_retry(bench.account)
+        .next_retry(bench.account, Timestamp::now())
         .await
         .unwrap()
         .is_none()
@@ -535,7 +535,8 @@ async fn a_page_that_comes_while_a_change_waits_does_not_take_it_back() {
     bench.act(&[FIRST], MailAction::Read(true)).await;
     bench.fake.mailbox().rename(FIRST, "Changed on the server");
     bench.engine().refresh();
-    bench.sent().await;
+    // Pages are answered and the change is not, so it waits by itself for a while.
+    bench.sent_in_the_end().await;
     let first = bench.messages("f-inbox").await;
     let first = first
         .iter()
@@ -597,19 +598,149 @@ async fn a_long_outage_ends_no_change() {
     }
 }
 
-async fn outlives(trouble: Trouble) {
+/// Two that Microsoft always answers so, before all others: the others go past them.
+#[tokio::test]
+async fn messages_that_always_fail_hold_up_no_other() {
+    for (status, code) in [
+        (500, "ErrorInternalServerError"),
+        (503, "ErrorServerBusy"),
+        (504, "UnknownError"),
+    ] {
+        let bench = Bench::ready().await;
+        let all = bench.ids("f-inbox").await;
+        for stuck in [FIRST, SECOND] {
+            let part = format!("messages/{stuck}");
+            let trouble = Trouble::Refused(status, code);
+            bench.fake.mailbox().write_fails(&part, 100_000, trouble);
+        }
+        let ids: Vec<&str> = all.iter().map(String::as_str).collect();
+        bench.act(&ids, MailAction::Read(true)).await;
+        let began = std::time::Instant::now();
+        let is_done = |bench: &Bench| {
+            let mailbox = bench.fake.mailbox();
+            all.iter()
+                .filter(|id| ![FIRST, SECOND].contains(&id.as_str()))
+                .all(|id| mailbox.messages[id].read)
+        };
+        while !is_done(&bench) {
+            assert!(began.elapsed() < PATIENCE, "{status}: the others wait");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!bench.fake.mailbox().messages[FIRST].read);
+        // What the user does next goes past them too, whatever it is.
+        let mut others = all
+            .iter()
+            .filter(|id| ![FIRST, SECOND].contains(&id.as_str()));
+        let last = others.next().unwrap();
+        bench.act(&[last], MailAction::Delete).await;
+        while bench.fake.mailbox().messages[last].folder != "f-deleted" {
+            assert!(
+                began.elapsed() < PATIENCE * 2,
+                "{status}: the next one waits"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// The same for a folder, a category and a sender's rule.
+#[tokio::test]
+async fn a_long_outage_ends_no_change_of_the_lists() {
     let mut bench = Bench::ready().await;
-    let part = format!("PATCH /me/messages/{FIRST}");
-    // Each time it is sent twice.
-    bench.fake.mailbox().write_fails(&part, 60, trouble);
-    bench.act(&[FIRST, SECOND], MailAction::Read(true)).await;
+    let done = bench
+        .act(&[FIRST], MailAction::Focus(Classification::Other))
+        .await
+        .done
+        .unwrap();
     bench.sent().await;
+    let parts = ["mailFolders", "masterCategories", "inferenceClassification"];
+    for part in parts {
+        let mut mailbox = bench.fake.mailbox();
+        mailbox.write_fails(part, 30, Trouble::Refused(503, "ErrorServerBusy"));
+        mailbox.write_fails(part, 30, Trouble::Refused(429, "TooManyRequests"));
+    }
+    let account = bench.account;
+    let red = CategoryColour::preset(0).unwrap();
+    bench
+        .store
+        .create_category(account, "Trips".to_owned(), red, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let work = bench.folder("work").await;
+    let new = "Work again".to_owned();
+    bench.store.rename_folder(work, new).await.unwrap().unwrap();
+    bench.store.always_for_sender(done.step).await.unwrap();
+    bench.engine().changed();
+    // Only these fail and the pages come, so each waits by itself for longer and longer.
+    bench.sent_in_the_end().await;
     {
         let mailbox = bench.fake.mailbox();
-        assert!(mailbox.wrote(&part) > 60);
+        for part in parts {
+            assert!(mailbox.wrote(part) > 60, "{part}");
+        }
+        assert_eq!(mailbox.folders["work"].name, "Work again");
+        assert_eq!(mailbox.categories.len(), 1);
+        assert_eq!(mailbox.overrides["someone@example.com"], "other");
+    }
+    assert_eq!(bench.failures().await, []);
+}
+
+async fn outlives(trouble: Trouble) {
+    let mut bench = Bench::ready().await;
+    // Nobody is answered: what strikes one of them only is that one's own trouble. Each time they are sent twice.
+    let part = "PATCH /me/messages/";
+    bench.fake.mailbox().write_fails(part, 120, trouble);
+    bench.act(&[FIRST, SECOND], MailAction::Read(true)).await;
+    // The pages come meanwhile, so they wait by themselves for longer and longer.
+    bench.sent_in_the_end().await;
+    {
+        let mailbox = bench.fake.mailbox();
+        assert!(mailbox.wrote(part) > 120);
         assert!(mailbox.messages[FIRST].read && mailbox.messages[SECOND].read);
     }
     assert_eq!(bench.failures().await, []);
     bench.refresh().await;
     bench.assert_same().await;
+}
+
+/// A folder, a category and a sender's rule that Microsoft always fails at: what else the user did goes past them.
+#[tokio::test]
+async fn a_list_entry_that_always_fails_holds_up_nothing_else() {
+    for (status, code) in [(500, "ErrorInternalServerError")] {
+        for part in ["mailFolders", "masterCategories", "inferenceClassification"] {
+            let mut bench = Bench::ready().await;
+            let trouble = Trouble::Refused(status, code);
+            let done = bench
+                .act(&[SECOND], MailAction::Focus(Classification::Other))
+                .await;
+            bench.sent().await;
+            bench.fake.mailbox().write_fails(part, 100_000, trouble);
+            let red = CategoryColour::preset(0).unwrap();
+            match part {
+                "mailFolders" => {
+                    let work = bench.folder("work").await;
+                    let new = "Work again".to_owned();
+                    bench.store.rename_folder(work, new).await.unwrap().unwrap();
+                }
+                "masterCategories" => {
+                    let new = "Trips".to_owned();
+                    let made = bench.store.create_category(bench.account, new, red, None);
+                    made.await.unwrap().unwrap();
+                }
+                _ => {
+                    let step = done.done.unwrap().step;
+                    bench.store.always_for_sender(step).await.unwrap();
+                }
+            }
+            bench.engine().changed();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            bench.act(&[FIRST], MailAction::Read(true)).await;
+            let began = std::time::Instant::now();
+            while !bench.fake.mailbox().messages[FIRST].read {
+                assert!(began.elapsed() < PATIENCE, "{status}, {part}: it waits");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
 }

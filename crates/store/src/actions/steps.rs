@@ -66,8 +66,8 @@ fn step_id(db: Db<'_>, id: i64) -> Result<StepId, StoreError> {
 /// Starts a step.
 pub(crate) fn begin(db: Db<'_>, kind: &ActionKind) -> Result<i64, StoreError> {
     let id = db.first(
-        "INSERT INTO action_steps (kind) VALUES (?1) RETURNING id",
-        [kind::write(kind)],
+        "INSERT INTO action_steps (kind, begun_at) VALUES (?1, ?2) RETURNING id",
+        params![kind::write(kind), Timestamp::now().unix_millis()],
         |row| row.get(0),
     )?;
     id.ok_or_else(|| db.invalid("action_steps", "id"))
@@ -147,7 +147,7 @@ pub(crate) fn newest(db: Db<'_>) -> Result<Option<HistoryStep>, StoreError> {
 
 /// The steps with something on its way to the server, each with the account it is of: one that is about
 /// several accounts has a row for each.
-const WAITING: &str = "(SELECT c.step_id, m.account_id FROM message_changes AS c \
+pub(super) const WAITING: &str = "(SELECT c.step_id, m.account_id FROM message_changes AS c \
      JOIN messages AS m ON m.id = c.message_id \
      UNION SELECT step_id, account_id FROM message_deletions \
      UNION SELECT f.step_id, o.account_id FROM folder_changes AS f \

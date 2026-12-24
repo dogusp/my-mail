@@ -78,9 +78,14 @@ pub(super) fn message_id(folder: &ServerId, validity: UidValidity, uid: Uid) -> 
     id.parse().unwrap_or_else(|_| folder.clone())
 }
 
+/// What the ids of all messages of a folder begin with in any generation. No token has a dot, so no other folder's begin with it.
+pub(super) fn every(folder: &ServerId) -> String {
+    format!("{folder}.")
+}
+
 /// What the ids of all messages of a folder begin with in this generation.
 pub(super) fn numbering(folder: &ServerId, validity: UidValidity) -> String {
-    format!("{folder}.{}.", validity.get())
+    format!("{}{}.", every(folder), validity.get())
 }
 
 /// The token for the folder with this lasting id.

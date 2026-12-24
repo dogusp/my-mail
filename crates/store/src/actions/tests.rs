@@ -3,6 +3,7 @@
 
 use my_mail_model::{Day, DeltaCursor, FlagChange, ListFilter, RemoteFolder, Whereabouts};
 
+use super::pace::Turn;
 use super::*;
 use crate::folders::{self, FolderChange, FolderPage};
 use crate::messages::{self, MessageChange, MessagePage};
@@ -534,7 +535,7 @@ fn a_message_the_server_keeps_failing_at_is_refused_in_the_end() {
                 let report = vec![(work[0].clone(), vec![Sent::Failing])];
                 bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
                 let key = account.to_string();
-                assert!(bench.db(|db| queue::next_retry(db, &key)).is_some());
+                assert!(bench.db(|db| queue::next_retry(db, &key, NOW)).is_some());
             }
             Some(Work::Ask(ids)) => {
                 let mut there = remote_message("b", 40);
@@ -1811,7 +1812,7 @@ fn a_category_is_created_coloured_and_deleted() {
         .unwrap();
     assert_eq!(bench.categories(), [("Travel".to_owned(), Some(3), 1)]);
     let work = bench
-        .db(|db| organise::category_work(db, &key, NOW))
+        .db(|db| organise::category_work(db, &key, NOW, Turn::New))
         .unwrap();
     assert_eq!(
         work.task,
@@ -1819,7 +1820,7 @@ fn a_category_is_created_coloured_and_deleted() {
     );
     // Without an answer, the list is read before it is done again.
     let work = bench
-        .db(|db| organise::category_work(db, &key, NOW))
+        .db(|db| organise::category_work(db, &key, NOW, Turn::New))
         .unwrap();
     assert_eq!(work.task, CategoryTask::ReadList);
     let list = [
@@ -1828,7 +1829,10 @@ fn a_category_is_created_coloured_and_deleted() {
     ];
     assert!(bench.db(|db| organise::heard_categories(db, &key, &list)));
     assert_eq!(bench.categories().len(), 2);
-    assert_eq!(bench.db(|db| organise::category_work(db, &key, NOW)), None);
+    assert_eq!(
+        bench.db(|db| organise::category_work(db, &key, NOW, Turn::New)),
+        None
+    );
     // Another colour, then off the list; both are undone.
     let name = CategoryName::new("travel").unwrap();
     let red = CategoryColour::preset(0);
@@ -1840,7 +1844,7 @@ fn a_category_is_created_coloured_and_deleted() {
         .unwrap();
     assert_eq!(bench.categories(), [("Home".to_owned(), Some(1), 0)]);
     let work = bench
-        .db(|db| organise::category_work(db, &key, NOW))
+        .db(|db| organise::category_work(db, &key, NOW, Turn::New))
         .unwrap();
     assert_eq!(work.task, CategoryTask::Delete("c1".parse().unwrap()));
     bench.db(|db| organise::category_done(db, &key, &name, CategoryResult::Gone, NOW));
@@ -1849,7 +1853,7 @@ fn a_category_is_created_coloured_and_deleted() {
     bench.undo().unwrap();
     assert_eq!(bench.categories()[1], ("Travel".to_owned(), Some(3), 1));
     let work = bench
-        .db(|db| organise::category_work(db, &key, NOW))
+        .db(|db| organise::category_work(db, &key, NOW, Turn::New))
         .unwrap();
     assert_eq!(
         work.task,
@@ -1857,7 +1861,10 @@ fn a_category_is_created_coloured_and_deleted() {
     );
     let now = CategoryResult::Now(remote_category("c3", "Travel", 3));
     bench.db(|db| organise::category_done(db, &key, &name, now, NOW));
-    assert_eq!(bench.db(|db| organise::category_work(db, &key, NOW)), None);
+    assert_eq!(
+        bench.db(|db| organise::category_work(db, &key, NOW, Turn::New)),
+        None
+    );
 }
 
 #[test]
@@ -1907,20 +1914,29 @@ fn a_sender_s_mail_goes_there_from_now_on_until_it_is_undone() {
         "both are from one"
     );
     assert_eq!(bench.db(|db| always_for_sender(db, step)), 0);
-    let work = bench.db(|db| organise::sender_work(db, &key, NOW)).unwrap();
+    let work = bench
+        .db(|db| organise::sender_work(db, &key, NOW, Turn::New))
+        .unwrap();
     assert!(work.look_first);
     let had = SenderResult::Had(Some(Classification::Focused));
     bench.db(|db| organise::sender_done(db, &key, &work, had, NOW));
-    let work = bench.db(|db| organise::sender_work(db, &key, NOW)).unwrap();
+    let work = bench
+        .db(|db| organise::sender_work(db, &key, NOW, Turn::New))
+        .unwrap();
     assert_eq!(
         (work.look_first, work.wanted),
         (false, Some(Classification::Other))
     );
     bench.db(|db| organise::sender_done(db, &key, &work, SenderResult::Done, NOW));
-    assert_eq!(bench.db(|db| organise::sender_work(db, &key, NOW)), None);
+    assert_eq!(
+        bench.db(|db| organise::sender_work(db, &key, NOW, Turn::New)),
+        None
+    );
     // Undo takes back both, and the sender gets the rule it had.
     assert_eq!(bench.undo().unwrap().messages, 2);
-    let work = bench.db(|db| organise::sender_work(db, &key, NOW)).unwrap();
+    let work = bench
+        .db(|db| organise::sender_work(db, &key, NOW, Turn::New))
+        .unwrap();
     assert_eq!(work.wanted, Some(Classification::Focused));
     let refused = SenderResult::Refused(FailureReason::Refused, None);
     bench.db(|db| organise::sender_done(db, &key, &work, refused, NOW));
@@ -2060,13 +2076,12 @@ fn a_day_of_a_busy_server_ends_no_change() {
     }
 }
 
-/// The same for everything else that is sent: work that ends without a report, as the server is busy or away, is handed out again for as long as
-/// that lasts, and what the user did stays.
-#[test]
-fn a_day_without_a_report_ends_no_work_of_any_kind() {
-    type Begin = fn(&mut Bench);
-    type IsIt = fn(&Work) -> bool;
-    let kinds: [(&str, Begin, IsIt); 4] = [
+type Begin = fn(&mut Bench);
+type IsIt = fn(&Work) -> bool;
+
+/// What is sent beside the changes of messages: its name, how it begins and which work it is.
+fn kinds_of_work() -> [(&'static str, Begin, IsIt); 4] {
+    [
         (
             "folder",
             |bench| {
@@ -2101,8 +2116,14 @@ fn a_day_without_a_report_ends_no_work_of_any_kind() {
             },
             |work| matches!(work, Work::Deletions(_)),
         ),
-    ];
-    for (what, begin, is_it) in kinds {
+    ]
+}
+
+/// The same for everything else that is sent: work that ends without a report, as the server is busy or away, is handed out again for as long as
+/// that lasts, and what the user did stays.
+#[test]
+fn a_day_without_a_report_ends_no_work_of_any_kind() {
+    for (what, begin, is_it) in kinds_of_work() {
         let mut bench = Bench::new();
         begin(&mut bench);
         let mut now = NOW;
@@ -2131,9 +2152,429 @@ fn a_day_without_a_report_ends_no_work_of_any_kind() {
             other => panic!("{other:?}"),
         }
         assert_eq!(bench.failures(), [], "{what}");
+        bench.folder_page(Vec::new());
         now = Timestamp::from_unix_millis(now.unix_millis() + 60_000);
         assert!(bench.work(now).as_ref().is_some_and(is_it), "{what}");
+        // The server had time for it, so it is not one that waits by itself: it goes out again at once.
+        assert!(bench.work(now).as_ref().is_some_and(is_it), "{what}");
     }
+}
+
+/// The server says how a mail is, and that what was wanted of it is not so: it answered, so what is sent anew does not wait as one it never has
+/// time for.
+#[test]
+fn a_mail_the_server_answers_for_does_not_wait_by_itself() {
+    let mut bench = Bench::new();
+    let account = bench.account;
+    bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+    let Some(Work::Messages(work)) = bench.work(NOW) else {
+        panic!("nothing to send");
+    };
+    let report = vec![(work[0].clone(), vec![Sent::Unknown])];
+    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
+    assert!(matches!(bench.work(NOW), Some(Work::Ask(_))));
+    let id = "b".parse().unwrap();
+    bench.db(|db| {
+        let answer = there("b", "inbox");
+        queue::learn(db, account, &id, &answer, NOW, &mut Touched::default())
+    });
+    bench.folder_page(Vec::new());
+    assert!(matches!(bench.work(NOW), Some(Work::Messages(_))));
+    // Nobody said what became of that, so it is asked about, at once.
+    assert!(matches!(bench.work(NOW), Some(Work::Ask(_))));
+}
+
+impl Bench {
+    /// The server answers one piece of work, as an engine tells it, unless `is_busy` says that it has no time. Answers whether it had.
+    fn serve(&mut self, work: Work, is_busy: impl Fn(&Work) -> bool) -> bool {
+        if is_busy(&work) {
+            return false;
+        }
+        let (account, key) = (self.account, self.account.to_string());
+        self.db(|db| {
+            let touched = &mut Touched::default();
+            match work {
+                Work::Ask(ids) => {
+                    for id in ids {
+                        let there = there(id.as_str(), "inbox");
+                        queue::learn(db, account, &id, &there, NOW, touched)?;
+                    }
+                }
+                Work::Messages(all) => {
+                    let report: Vec<_> = all
+                        .into_iter()
+                        .map(|one| {
+                            let done = vec![Sent::Done; one.sends.len()];
+                            (one, done)
+                        })
+                        .collect();
+                    queue::sent(db, &report, None, NOW, touched)?;
+                }
+                Work::Deletions(all) => {
+                    for one in all {
+                        let gone = DeletionResult::Gone;
+                        queue::deleted(db, account, &one.server_id, &gone, NOW, touched)?;
+                    }
+                }
+                Work::Folder(work) => {
+                    let remote = match work.task {
+                        organise::FolderTask::Change { name, .. } => RemoteFolder {
+                            name: name.unwrap(),
+                            ..placed("work", FolderRole::Regular, "top")
+                        },
+                        other => panic!("{other:?}"),
+                    };
+                    organise::folder_done(
+                        db,
+                        work.folder,
+                        FolderResult::Now(remote),
+                        NOW,
+                        touched,
+                    )?;
+                }
+                Work::Category(work) => {
+                    organise::category_done(db, &key, &work.name, CategoryResult::Gone, NOW)?;
+                }
+                Work::Sender(work) => {
+                    organise::sender_done(db, &key, &work, SenderResult::Done, NOW)?;
+                }
+            }
+            Ok(())
+        });
+        true
+    }
+}
+
+/// The server never has time for one folder's new name. Everything else goes past it, and the name goes on waiting.
+#[test]
+fn a_folder_the_server_never_has_time_for_holds_up_nothing_else() {
+    let mut bench = Bench::new();
+    let (work, account) = (bench.work, bench.account);
+    bench.act(&["a1"], &MailAction::Delete);
+    bench.send_all(&Sent::Done);
+    bench
+        .db(|db| change_folder(db, work, Rearranged::Named("Projects")))
+        .unwrap();
+    bench.act(&["b", "a3"], &MailAction::Read(true));
+    bench.act(&["a2"], &MailAction::MoveTo(work));
+    let asked = bench.act(&["a1"], &MailAction::Delete).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    let to = MailAction::Focus(Classification::Other);
+    let step = bench.act(&["b"], &to).done.unwrap().step;
+    bench.db(|db| always_for_sender(db, step));
+    bench.category("New", 3).unwrap();
+    let is_folder = |work: &Work| matches!(work, Work::Folder(_));
+    let mut in_vain = 0;
+    for minute in 0..20 {
+        while let Some(work) = bench.work(later(minute * 60_000)) {
+            if !bench.serve(work, is_folder) {
+                in_vain += 1;
+                break;
+            }
+        }
+    }
+    assert!(in_vain > 3, "it is tried again and again: {in_vain}");
+    assert_eq!(bench.db(steps::waiting), 1, "only the name waits");
+    assert_eq!(bench.message("a2").folder, work);
+    assert!(bench.find("a1").is_none());
+    assert_eq!(bench.folder("Projects").id, work);
+    assert_eq!(bench.failures(), []);
+    // What is new goes first again.
+    bench.act(&["b"], &MailAction::Read(false));
+    let hour = later(3_600_000);
+    assert!(matches!(bench.work(hour), Some(Work::Messages(_))));
+    let account = account.to_string();
+    let turns = bench.db(|db| pace::turns(db, &account));
+    assert_eq!(turns.len(), 2);
+    // In the end it has time.
+    for hours in 2..6 {
+        if let Some(work) = bench.work(later(hours * 3_600_000)) {
+            bench.serve(work, |_| false);
+        }
+    }
+    assert_eq!(bench.db(steps::waiting), 0);
+    assert_eq!(bench.folder("Projects").id, work);
+}
+
+/// The engine stops at the message the server has no time for, wherever it stands in the piece: those behind it are done soon all the same.
+#[test]
+fn a_message_the_server_never_has_time_for_holds_up_no_other_one() {
+    for position in [0, 1, 150, 299] {
+        let mut bench = Bench::new();
+        let (work, inbox) = (bench.work, bench.inbox);
+        let names: Vec<String> = (0..300).map(|number| format!("n{number}")).collect();
+        let mails = names
+            .iter()
+            .zip(100..)
+            .map(|(name, at)| remote_message(name, at));
+        add_messages(&mut bench.connection, inbox, mails.collect());
+        for name in &names {
+            bench.act(&[name], &MailAction::MoveTo(work));
+        }
+        let account = bench.account;
+        let mut pieces = 0;
+        while bench.db(steps::waiting) > 1 {
+            pieces += 1;
+            assert!(pieces < 60, "{} still wait", bench.db(steps::waiting));
+            let stops = |id: &str| id == names[position];
+            let Some(work) = bench.work(later(pieces * 60_000)) else {
+                continue;
+            };
+            match work {
+                Work::Ask(ids) if ids.iter().any(|id| stops(id.as_str())) => {}
+                Work::Messages(all) if all.iter().any(|one| stops(one.server_id.as_str())) => {
+                    let mut is_over = false;
+                    let report: Vec<_> = all
+                        .into_iter()
+                        .map(|one| {
+                            is_over |= stops(one.server_id.as_str());
+                            (one, vec![if is_over { Sent::Unknown } else { Sent::Done }])
+                        })
+                        .collect();
+                    let stopped = Some(Stopped { until: None });
+                    bench.db(|db| queue::sent(db, &report, stopped, NOW, &mut Touched::default()));
+                }
+                Work::Ask(ids) => bench.db(|db| {
+                    for id in ids {
+                        let there = there(id.as_str(), "inbox");
+                        queue::learn(db, account, &id, &there, NOW, &mut Touched::default())?;
+                    }
+                    Ok(())
+                }),
+                work => {
+                    bench.serve(work, |_| false);
+                }
+            }
+        }
+        assert_eq!(bench.failures(), []);
+        assert_eq!(bench.message(&names[position]).folder, work);
+    }
+}
+
+/// While the server answers nothing at all, nothing waits longer for that: it all goes out as soon as it is back. One change it has no time for
+/// while it answers others waits by itself, so that it does not slow those down.
+#[test]
+fn only_what_the_server_answers_past_waits_longer() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench
+        .db(|db| change_folder(db, work, Rearranged::Named("Projects")))
+        .unwrap();
+    let account = bench.account.to_string();
+    for _ in 0..50 {
+        assert!(bench.work(NOW).is_some(), "an outage");
+    }
+    assert_eq!(bench.db(|db| queue::next_retry(db, &account, NOW)), None);
+    let mut now = NOW;
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        // Something else is answered.
+        bench.folder_page(Vec::new());
+        assert!(bench.work(now).is_some());
+        let next = bench.db(|db| queue::next_retry(db, &account, now)).unwrap();
+        waits.push((next.unix_millis() - now.unix_millis()) / 1000);
+        assert_eq!(bench.work(now), None, "it waits by itself");
+        now = next;
+    }
+    assert_eq!(waits, [30, 60, 120, 240, 480, 900, 900, 900, 900]);
+    // Another wish is a new one.
+    bench
+        .db(|db| change_folder(db, work, Rearranged::Named("Plans")))
+        .unwrap();
+    // At the time of the last answer the old one had to wait for a quarter of an hour.
+    let before = Timestamp::from_unix_millis(now.unix_millis() - 1000);
+    assert!(bench.work(before).is_some());
+}
+
+/// A new name that another folder has at the server still is not sent before that one's, and not refused for it.
+#[test]
+fn a_name_waits_until_the_server_has_time_to_free_it() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench
+        .db(|db| change_folder(db, work, Rearranged::Named("Old")))
+        .unwrap();
+    let name = bench.folder("Old").id;
+    assert_eq!(name, work);
+    bench.create("Work", None);
+    for _ in 0..5 {
+        let Some(Work::Folder(given)) = bench.work(NOW) else {
+            panic!("nothing");
+        };
+        assert_eq!(given.folder, work);
+    }
+    let old = RemoteFolder {
+        name: FolderName::new("Old"),
+        ..placed("work", FolderRole::Regular, "top")
+    };
+    bench.folder_sent(work, FolderResult::Now(old));
+    let Some(Work::Folder(given)) = bench.work(NOW) else {
+        panic!("nothing");
+    };
+    assert!(matches!(given.task, organise::FolderTask::Create { .. }));
+}
+
+/// Whatever it is that the server has no time for while it answers others: it waits by itself, longer each time, and is known to be due then.
+#[test]
+fn every_kind_of_work_waits_by_itself() {
+    for (what, begin, is_it) in kinds_of_work() {
+        let mut bench = Bench::new();
+        begin(&mut bench);
+        let account = bench.account.to_string();
+        let mut now = NOW;
+        assert!(bench.work(now).as_ref().is_some_and(is_it), "{what}");
+        for seconds in [30, 60, 120] {
+            bench.folder_page(Vec::new());
+            assert!(bench.work(now).as_ref().is_some_and(is_it), "{what}");
+            let due = Timestamp::from_unix_millis(now.unix_millis() + seconds * 1000);
+            let just_before = Timestamp::from_unix_millis(due.unix_millis() - 1);
+            assert_eq!(bench.work(just_before), None, "{what}");
+            let next = bench.db(|db| queue::next_retry(db, &account, just_before));
+            assert_eq!(next, Some(due), "{what}");
+            now = due;
+        }
+    }
+}
+
+/// The clock was a year ahead when it was sent, or put off, and is right again: nothing waits for that date.
+#[test]
+fn a_clock_that_was_set_ahead_holds_nothing() {
+    let ahead = later(365 * 24 * 3_600_000);
+    for (what, begin, is_it) in kinds_of_work() {
+        for column in ["held_until", "retry_at"] {
+            let mut bench = Bench::new();
+            begin(&mut bench);
+            assert!(bench.work(ahead).as_ref().is_some_and(is_it), "{what}");
+            for table in [
+                "message_deletions",
+                "folder_changes",
+                "categories",
+                "sender_rules",
+            ] {
+                let sql = format!("UPDATE {table} SET held_until = NULL, {column} = ?1");
+                bench.db(|db| db.run(&sql, [ahead.unix_millis()]));
+            }
+            assert!(
+                bench.work(NOW).as_ref().is_some_and(is_it),
+                "{what} {column}"
+            );
+        }
+    }
+    let mut bench = Bench::new();
+    let account = bench.account;
+    bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+    for outcome in [Sent::Unknown, Sent::Failing] {
+        let Some(Work::Messages(work)) = bench.work(ahead) else {
+            panic!("nothing to send");
+        };
+        let report = vec![(work[0].clone(), vec![outcome])];
+        let stopped = Some(Stopped { until: Some(ahead) });
+        bench.db(|db| queue::sent(db, &report, stopped, ahead, &mut Touched::default()));
+        assert!(matches!(bench.work(NOW), Some(Work::Ask(_))));
+        let answer = there("b", "inbox");
+        let id = "b".parse().unwrap();
+        bench.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
+    }
+}
+
+/// The categories were asked for while the clock was ahead: how fresh they are nobody knows, and they are asked for again before they are changed.
+#[test]
+fn what_was_asked_for_with_a_clock_set_ahead_is_not_fresh_for_ever() {
+    let mut bench = Bench::new();
+    let categories = MailAction::Categories {
+        add: vec![CategoryName::new("Green").unwrap()],
+        remove: Vec::new(),
+    };
+    bench.act(&["b"], &categories);
+    let ahead = later(365 * 24 * 3_600_000);
+    bench.db(|db| {
+        let sql = "UPDATE message_shadows SET asked_at = ?1";
+        db.run(sql, [ahead.unix_millis()])
+    });
+    assert!(matches!(bench.work(NOW), Some(Work::Ask(_))));
+}
+
+/// A server may ask for more patience than a day; that is cut, and not taken for a clock that was wrong.
+#[test]
+fn a_very_long_pause_is_cut_to_a_day() {
+    let mut bench = Bench::new();
+    let account = bench.account.to_string();
+    bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+    let Some(Work::Messages(work)) = bench.work(NOW) else {
+        panic!("nothing to send");
+    };
+    let report = vec![(work[0].clone(), vec![Sent::Unknown])];
+    let day = 24 * 3_600_000;
+    let stopped = Some(Stopped {
+        until: Some(later(30 * day)),
+    });
+    bench.db(|db| queue::sent(db, &report, stopped, NOW, &mut Touched::default()));
+    assert_eq!(bench.work(NOW), None);
+    let next = bench.db(|db| queue::next_retry(db, &account, NOW));
+    assert_eq!(next, Some(later(day)));
+    assert!(bench.work(later(day)).is_some());
+}
+
+/// A report takes the turn back, unless the server had no time: what it answered about is not behind all others.
+#[test]
+fn an_answer_ends_the_turn_of_a_change() {
+    for (stopped, turns) in [(None, 0), (Some(Stopped { until: None }), 1)] {
+        let mut bench = Bench::new();
+        let (account, key) = (bench.account, bench.account.to_string());
+        bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+        bench.act(&["b"], &MailAction::Read(true));
+        let Some(Work::Messages(work)) = bench.work(NOW) else {
+            panic!("nothing to send");
+        };
+        assert_eq!(work[0].sends.len(), 2);
+        let report = vec![(work[0].clone(), vec![Sent::Unknown, Sent::Unknown])];
+        bench.db(|db| queue::sent(db, &report, stopped, NOW, &mut Touched::default()));
+        assert_eq!(bench.db(|db| pace::turns(db, &key)).len(), turns);
+        // The question has its own turn. When some of it was done after all, that one is over as well.
+        assert!(matches!(bench.work(NOW), Some(Work::Ask(_))));
+        assert_eq!(bench.db(|db| pace::turns(db, &key)).len(), 1);
+        let mut message = remote_message("b", 40);
+        message.read = true;
+        let answer = Answer::There(
+            Box::new(message),
+            Whereabouts::Folder("inbox".parse().unwrap()),
+        );
+        let id = "b".parse().unwrap();
+        bench.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
+        assert_eq!(bench.db(steps::waiting), 1, "the flag is left");
+        assert_eq!(bench.db(|db| pace::turns(db, &key)), [0; 0]);
+    }
+}
+
+/// Since when a change waits is when the user made it.
+#[test]
+fn a_step_knows_when_it_was_taken() {
+    let mut bench = Bench::new();
+    let before = Timestamp::now();
+    bench.act(&["b"], &MailAction::Read(true));
+    let since = bench.db(pace::waiting_since).unwrap();
+    assert!(before <= since && since <= Timestamp::now());
+}
+
+#[test]
+fn the_oldest_change_that_waits_is_known() {
+    let mut bench = Bench::new();
+    assert_eq!(bench.db(pace::waiting_since), None);
+    let work = bench.work;
+    bench.act(&["b"], &MailAction::MoveTo(work));
+    bench.send_all(&Sent::Done);
+    bench.act(&["a3"], &MailAction::Read(true));
+    bench.act(&["a1", "a2"], &MailAction::MoveTo(work));
+    bench.db(|db| {
+        db.run(
+            "UPDATE action_steps SET begun_at = ?1 + 1000 * (SELECT count(*) FROM action_steps AS o WHERE o.id < action_steps.id)",
+            [NOW.unix_millis()],
+        )
+    });
+    // The first one is done, and waits no more.
+    assert_eq!(bench.db(pace::waiting_since), Some(later(1000)));
+    bench.db(|db| db.run("UPDATE accounts SET removal_pending = 1", []));
+    assert_eq!(bench.db(pace::waiting_since), None);
 }
 
 /// Some of it was done after all: the server listens, and what is left has all its tries.
@@ -2560,4 +3001,18 @@ fn a_mark_that_waits_for_mail_is_counted() {
     });
     assert_eq!(bench.db(|db| steps::waiting_of(db, &account)), 1);
     assert_eq!(bench.db(steps::waiting), 0, "it is not on its way yet");
+}
+
+/// A mail the server never answered for goes at once when the user wants something else of it.
+#[test]
+fn another_wish_for_a_mail_does_not_wait() {
+    let mut bench = Bench::new();
+    bench.act(&["b"], &MailAction::Read(true));
+    for _ in 0..3 {
+        bench.work(NOW);
+        bench.folder_page(Vec::new());
+    }
+    assert_eq!(bench.work(NOW), None);
+    bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+    assert!(bench.work(NOW).is_some());
 }

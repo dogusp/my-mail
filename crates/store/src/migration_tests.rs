@@ -278,12 +278,16 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 7] = [
+const CHANGED_SINCE: [&str; 11] = [
+    "action_steps",
+    "categories",
+    "folder_changes",
     "folders",
     "message_arrivals",
     "message_deletions",
     "message_shadows",
     "messages",
+    "sender_rules",
     "snoozes",
     "step_changes_by_account",
 ];

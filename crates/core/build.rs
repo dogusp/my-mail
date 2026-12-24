@@ -14,8 +14,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
-/// The package that is the application.
-const APPLICATION: &str = "my-mail";
+/// The packages that are the application: my-mail and the two programs beside it in every package.
+const APPLICATION: [&str; 3] = ["my-mail", "my-mail-pst-helper", "my-mail-seal-helper"];
+/// Without it the last one is empty (`crates/seal-helper/Cargo.toml`).
+const FEATURES: &str = "my-mail-seal-helper/program";
 
 type Failure = Box<dyn Error>;
 
@@ -63,6 +65,7 @@ fn linked_packages(manifest: &Path) -> Result<BTreeMap<(String, String), Value>,
     let output = Command::new(variable("CARGO")?)
         .args(["metadata", "--format-version=1", "--locked"])
         .args(["--filter-platform", &variable("TARGET")?])
+        .args(["--features", FEATURES])
         .arg("--manifest-path")
         .arg(manifest)
         .output()?;
@@ -78,13 +81,17 @@ fn linked_packages(manifest: &Path) -> Result<BTreeMap<(String, String), Value>,
     };
     let packages = by_id(&metadata["packages"]);
     let nodes = by_id(&metadata["resolve"]["nodes"]);
-    let (application, _) = packages
-        .iter()
-        .find(|(_, package)| package["name"] == APPLICATION)
-        .ok_or("the application is not in the workspace")?;
+    // One of this workspace has no source, and nobody else's can take its name.
+    let is_ours = |package: &Value| {
+        package["source"].is_null() && APPLICATION.iter().any(|name| package["name"] == *name)
+    };
+    let ours = packages.iter().filter(|(_, package)| is_ours(package));
+    let mut next: Vec<String> = ours.map(|(id, _)| id.clone()).collect();
+    if next.len() != APPLICATION.len() {
+        return Err("a part of the application is not in the workspace".into());
+    }
 
     let mut linked = BTreeSet::new();
-    let mut next = vec![application.clone()];
     while let Some(id) = next.pop() {
         if !linked.insert(id.clone()) {
             continue;
@@ -159,8 +166,8 @@ fn text(package: &Value, here: &Path) -> Result<String, Failure> {
         let text = fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
         texts.push(String::from_utf8_lossy(&text).trim_end().to_owned());
     }
-    if licence.contains("MPL-2.0") {
-        // It asks for saying where the source is.
+    if licence.contains("MPL-2.0") || licence.contains("LGPL") {
+        // They ask for saying where the source is.
         let repository = package["repository"]
             .as_str()
             .unwrap_or("https://crates.io");

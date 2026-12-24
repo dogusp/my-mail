@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 my-mail-model.workspace = true
+# Where the database is, and on Windows who may read it and the room on its disk.
+my-mail-system.workspace = true
 # The text of a body, for the index and for the part of it a result shows.
 my-mail-sanitize.workspace = true
 # The full-text index in the same database, and the queries on it.
@@ -34,10 +36,6 @@ libc.workspace = true
 # The effective user id, to check who owns the database's directory, and the room on a disk: safe wrappers over the
 # system calls (the workspace forbids `unsafe`). Already in the dependency tree through tempfile.
 rustix = { workspace = true, features = ["fs", "process"] }
-
-[target.'cfg(windows)'.dependencies]
-# The room on a disk. std does not say it, and the system's own call would need `unsafe` here.
-fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 
 [lints]
 workspace = true

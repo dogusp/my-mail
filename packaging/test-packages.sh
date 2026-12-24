@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tries the packages that build-packages.sh made on clean systems, each in a container of its own: installed,
 # started without a screen, upgraded, removed, and (after --test-build) a formatted message read from the
-# stand-in for Microsoft, with the package's own Qt and engine inside its sandbox.
+# stand-in for Microsoft, with the package's own Qt and engine inside its sandbox; and the two programs for encrypted mail
+# and for Outlook's files doing their work, locked in.
 #
 #   packaging/test-packages.sh [--newer <folder>] <the --work folder of build-packages.sh> [<system>...]
 #
@@ -37,7 +38,7 @@ while read -r name image kind; do
   [[ -f $work/packages/$package ]] || continue
   # The engine makes its sandbox with user namespaces, which a container forbids by its own rules.
   options=(--rm --security-opt label=disable --security-opt seccomp=unconfined --security-opt unmask=ALL --shm-size 1g)
-  options+=(-v "$here/tests:/tests:ro" -v "$here/check-release-binary.sh:/check:ro" -v "$work/src:/src:ro")
+  options+=(-v "$here:/packaging:ro" -v "$work/src:/src:ro")
   options+=(-v "$work/packages:/packages:ro")
   arguments=("/packages/$package")
   if [[ -n $newer && $kind != AppImage ]]; then
@@ -47,7 +48,7 @@ while read -r name image kind; do
   built=$work/build
   [[ $kind != rpm ]] || built=$work/build-rpm
   [[ ! -d $built/tests ]] || options+=(-v "$built/tests:/built:ro")
-  if ! "$engine" run "${options[@]}" "$image" bash /tests/package.sh "${arguments[@]}" < /dev/null; then
+  if ! "$engine" run "${options[@]}" "$image" bash /packaging/tests/package.sh "${arguments[@]}" < /dev/null; then
     failed+=("$name")
   fi
 done <<< "$systems"

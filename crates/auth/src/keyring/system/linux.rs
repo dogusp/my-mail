@@ -15,7 +15,7 @@
 //!
 //! **What is readable while the keyring is locked**: the attributes and the label of every item, by every program on the bus.
 //! So an account is found by a hash, and no label says whose it is. Microsoft's items are older: they have the ids of the
-//! account, which name nobody, and the address in the label.
+//! account, which name nobody, and the address in the label. The passphrase of a key is found by a number by chance.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,6 +35,8 @@ use crate::keyring::{APP_ID, Ask, CredentialStore, CredentialStoreError, SystemE
 const SCHEMA: &str = "io.github.dogusp.my-mail.RefreshToken";
 /// The schema of every other account's item.
 const ACCOUNT_SCHEMA: &str = "io.github.dogusp.my-mail.Account";
+/// The schema of the passphrase of a private key.
+const KEY_SCHEMA: &str = "io.github.dogusp.my-mail.Key";
 /// The schema of live-test credentials: another schema and another attribute set than real
 /// accounts, so the app never finds a test account and the live tests never find a real one.
 const LIVE_TEST_SCHEMA: &str = "io.github.dogusp.my-mail.LiveTestCredential";
@@ -50,6 +52,10 @@ fn attributes(place: Place<'_>) -> HashMap<&'static str, String> {
         Place::Account(identity) => {
             attributes.insert("xdg:schema", ACCOUNT_SCHEMA.to_owned());
             attributes.insert("identity", fingerprint(identity));
+        }
+        Place::Key(entry) => {
+            attributes.insert("xdg:schema", KEY_SCHEMA.to_owned());
+            attributes.insert("entry", entry.to_string());
         }
         Place::LiveTest(slot) => {
             attributes.insert("xdg:schema", LIVE_TEST_SCHEMA.to_owned());
@@ -340,7 +346,7 @@ impl SystemStore for Store {
         if items.len() > 1 {
             tracing::warn!(
                 count = items.len(),
-                "several keyring items for one account; using one"
+                "several keyring items for one place; using one"
             );
         }
         let secret = item.secret().await.map_err(classify)?;

@@ -23,7 +23,7 @@ use crate::sync::{
 /// The mailbox of one account. Cheap to clone; every clone keeps the one limit on concurrent requests.
 ///
 /// A closed list: whoever adds a provider is shown every question it has to answer. What only some have is asked for by an
-/// accessor that gives `None` for the others ([`Self::calendar`], [`Self::automatic_replies`]).
+/// accessor that gives `None` for the others ([`Self::calendar`]).
 #[derive(Debug)]
 pub enum Client<T> {
     /// Microsoft Graph.
@@ -120,15 +120,6 @@ impl<T> Client<T> {
         match self {
             Self::Graph(_) | Self::Gmail(_) => None,
             Self::Imap(mailbox) => Some(mailbox),
-        }
-    }
-
-    /// The account's automatic replies.
-    #[must_use]
-    pub const fn automatic_replies(&self) -> Option<&GraphClient<T>> {
-        match self {
-            Self::Graph(client) => Some(client),
-            Self::Gmail(_) | Self::Imap(_) => None,
         }
     }
 }

@@ -21,10 +21,13 @@ async fn the_newest_come_first_and_everything_follows() {
     // At once there are fifty to see, in the two batches that takes.
     assert_eq!(holder.held.len(), 50);
     assert_eq!(count(&gmail, "POST batch"), 2);
-    // What happens while the rest is listed is told by the next round.
+    // What happens while the rest is listed is told first, in a page of its own.
     let new = gmail.deliver_text("bob@example.com", "New", "Hello");
     let first = gmail.messages()[1].id.clone();
     gmail.relabel(&first, &[], &["UNREAD"]);
+    assert!(!holder.read(&mailbox).await.unwrap());
+    assert_eq!(holder.held.len(), 51);
+    assert!(holder.held.contains_key(&server(&new)));
     assert_eq!(holder.round(&mailbox).await, 2);
     gmail.delete(&first);
     assert_eq!(holder.round(&mailbox).await, 1);
@@ -143,8 +146,11 @@ async fn the_first_round_ends_however_often_my_mail_does() {
     let mut pages = 0;
     while !read_and_end(&mut holder, &gmail).await {
         pages += 1;
-        assert!(pages < 7, "every page brings a hundred, whoever reads it");
-        assert!(holder.held.len() >= (pages - 1) * 100, "{pages}");
+        assert!(
+            pages < 14,
+            "every second page brings a hundred, whoever reads it"
+        );
+        assert!(holder.held.len() >= (pages - 1) / 2 * 100, "{pages}");
         // Meanwhile mail comes and goes, above the place and below it, and is marked.
         gmail.deliver_text("bob@example.com", &format!("New {pages}"), "Hello");
         gmail.delete(&ids[pages * 7]);
@@ -152,8 +158,9 @@ async fn the_first_round_ends_however_often_my_mail_does() {
         gmail.relabel(&ids[pages * 11], &["STARRED", trip.as_str()], &["INBOX"]);
         gmail.relabel(&ids[600 - pages * 11], &["TRASH"], &["INBOX", "UNREAD"]);
     }
-    assert_eq!(pages, 6);
-    assert!(holder.held.len() >= 590);
+    // The newest, and six of each kind, the last of which ends it.
+    assert_eq!(pages, 12);
+    assert!(holder.held.len() >= 580);
     holder.round(&mailbox(&gmail)).await;
     holder.assert_same(&gmail).await;
 }
@@ -290,7 +297,7 @@ async fn the_history_is_marked_before_anything_is_read() {
     let (read, ()) = tokio::join!(holder.read(&mailbox), happen);
     assert!(!read.unwrap());
     let cursor = holder.cursor.clone().unwrap();
-    assert_eq!(cursor.link().as_str(), format!("v1:list:{before}"));
+    assert_eq!(cursor.link().as_str(), format!("v1:list:{before}:0"));
 }
 
 /// A list of labels may be older than the history that names one.
@@ -318,9 +325,11 @@ async fn lists_that_never_agree_are_due_again() {
         gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello");
     }
     let left = r#"{"historyId":"9","history":[{"id":"9","messagesDeleted":[{"message":{"id":"18c0ffffffffffff"}}]}]}"#;
-    gmail.fail("GET history", 3, Fault::Body(left.to_owned()));
+    gmail.fail("GET history", 4, Fault::Body(left.to_owned()));
     let mut holder = Holder::default();
     let first = mailbox(&gmail);
+    holder.read(&first).await.unwrap();
+    // The first is what happened meanwhile, the other three are of the lists.
     holder.read(&first).await.unwrap();
     let before = Timestamp::now().unix_millis();
     holder.read(&first).await.unwrap();
@@ -597,4 +606,162 @@ proptest! {
             .unwrap()
             .block_on(play(steps));
     }
+}
+
+/// The lists of a very large mailbox, which take longer than anybody waits, while mail comes, is read and is deleted, the connection
+/// breaks and my-mail ends: what is new is there with the next page, and everything in the end.
+#[tokio::test]
+async fn what_happens_during_a_long_first_load_shows_at_once() {
+    let gmail = FakeGmail::start().await;
+    let ids: Vec<MessageId> = (0..6_000)
+        .map(|number| gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello"))
+        .collect();
+    let quick = || {
+        let mut mailbox = mailbox(&gmail);
+        mailbox.wait = Duration::from_millis(20);
+        mailbox
+    };
+    let mut mailbox = quick();
+    let mut holder = Holder::default();
+    assert!(!holder.read(&mailbox).await.unwrap());
+    // Twelve pages of each list, one after the other.
+    gmail.fail("GET messages?", 12, Fault::Slow(Duration::from_millis(150)));
+
+    let (mut pages, mut while_listing) = (1, 0);
+    let (mut is_restarted, mut broken) = (false, 0);
+    let mut cursors = std::collections::HashSet::new();
+    let mut places = std::collections::HashSet::new();
+    loop {
+        let new = gmail.deliver_text("bob@example.com", &format!("New {pages}"), "Hello");
+        let newest = gmail.messages().iter().rev().nth(3).unwrap().id.clone();
+        gmail.relabel(&newest, &[], &["UNREAD"]);
+        let gone = gmail.messages().iter().rev().nth(7).unwrap().id.clone();
+        gmail.delete(&gone);
+        // How many pages only wait depends on the computer.
+        if pages < 200 {
+            gmail.relabel(&ids[3_000 + pages * 11], &["STARRED"], &["UNREAD"]);
+            gmail.delete(&ids[pages * 13]);
+        }
+        if pages % 9 == 0 {
+            gmail.fail("GET history", 3, Fault::LostRequest);
+        }
+        if !is_restarted && pages > 40 && !is_listing(&holder) {
+            // The lists are there, and lost.
+            is_restarted = true;
+            mailbox = quick();
+        }
+        // What is new comes at the latest after a page of the lists.
+        let mut is_over = false;
+        for _ in 0..2 {
+            let was_listing = is_listing(&holder);
+            is_over = loop {
+                match holder.read(&mailbox).await {
+                    Ok(is_over) => break is_over,
+                    Err(_) => broken += 1,
+                }
+                assert!(broken < 100, "it is never read");
+            };
+            let cursor = holder.cursor.clone().unwrap();
+            assert!(
+                cursors.insert(cursor.link().as_str().to_owned()),
+                "{cursor:?}"
+            );
+            pages += 1;
+            if let Some((_, after)) = cursor.link().as_str().split_once("after=") {
+                places.insert(after.to_owned());
+            }
+            while_listing += usize::from(was_listing && is_listing(&holder));
+            if is_over {
+                break;
+            }
+        }
+        if is_over {
+            break;
+        }
+        assert!(holder.held.contains_key(&server(&new)), "{pages}");
+        assert!(!holder.held.contains_key(&server(&gone)), "{pages}");
+        assert!(!holder.held[&server(&newest)].unread, "{pages}");
+        assert!(pages < 2_000, "it never ends");
+    }
+    assert!(while_listing > 5, "nobody waited: {while_listing}");
+    assert!(is_restarted && broken > 3, "{pages}");
+    // None of the lists' pages was told twice.
+    assert!((55..=62).contains(&places.len()), "{}", places.len());
+    holder.round(&mailbox).await;
+    holder.assert_same(&gmail).await;
+}
+
+fn is_listing(holder: &Holder) -> bool {
+    let cursor = holder.cursor.as_ref().unwrap();
+    cursor.link().as_str().starts_with("v1:list:")
+}
+
+/// During the first load, what comes is new and is told so. When the history has ended nobody knows what of the newest mail is new, and
+/// none of it is told as if it had just come.
+#[tokio::test]
+async fn old_mail_is_not_told_as_new_when_the_history_ends_in_the_first_load() {
+    let gmail = FakeGmail::start().await;
+    for number in 0..1_100 {
+        gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello");
+    }
+    let mut mailbox = mailbox(&gmail);
+    mailbox.wait = Duration::ZERO;
+    let first = mailbox.message_page(None).await.unwrap();
+    assert!(!first.is_live);
+    // The lists take longer than the pages asked for here, and between two pages with news there may be one without.
+    gmail.fail("GET messages?", 1, Fault::Slow(Duration::from_secs(60)));
+    let next = async |cursor: &my_mail_model::DeltaCursor| {
+        let mut cursor = cursor.clone();
+        for _ in 0..3 {
+            let page = mailbox.message_page(Some(&cursor)).await.unwrap();
+            assert!(page.cursor.link().as_str().starts_with("v1:list:"));
+            if !page.news.is_empty() {
+                return page;
+            }
+            cursor = page.cursor;
+        }
+        panic!("nothing is told");
+    };
+    let new = gmail.deliver_text("bob@example.com", "New", "Hello");
+    let live = next(&first.cursor).await;
+    assert!(live.is_live && live.news.len() == 1);
+    assert!(
+        matches!(&live.news[0], MessageNews::Whole(placed) if placed.message.server_id == server(&new))
+    );
+    gmail.expire_history();
+    let after = next(&live.cursor).await;
+    assert!(!after.is_live && after.news.len() > 1);
+    // From there on what comes is new again.
+    gmail.deliver_text("bob@example.com", "Newer", "Hello");
+    let live = next(&after.cursor).await;
+    assert!(live.is_live && live.news.len() == 1);
+}
+
+/// More comes in between two pages of the lists than one page has.
+#[tokio::test]
+async fn much_new_mail_during_the_first_load_comes_in_pages_too() {
+    let gmail = FakeGmail::start().await;
+    for number in 0..900 {
+        gmail.deliver_text("bob@example.com", &format!("{number}"), "Hello");
+    }
+    let mailbox = mailbox(&gmail);
+    let mut holder = Holder::default();
+    assert!(!holder.read(&mailbox).await.unwrap());
+    // The lists are read by now, without what comes next.
+    assert!(!holder.read(&mailbox).await.unwrap());
+    assert!(!is_listing(&holder));
+    let new: Vec<ServerId> = (0..250)
+        .map(|number| {
+            let id = gmail.deliver_text("bob@example.com", &format!("New {number}"), "Hello");
+            server(&id)
+        })
+        .collect();
+    // Three pages of them, with one of the lists after each.
+    for _ in 0..6 {
+        assert!(!holder.read(&mailbox).await.unwrap());
+    }
+    assert!(new.iter().all(|id| holder.held.contains_key(id)));
+    holder.round(&mailbox).await;
+    holder.round(&mailbox).await;
+    holder.assert_same(&gmail).await;
 }

@@ -54,6 +54,7 @@ pub use read::{
 };
 pub use transfer::{TransferDecoder, TransferEncoding};
 pub use write::{
-    Attached, CalendarPart, FileContent, Hash, Html, Outgoing, OutgoingFile, PlainText, Protected,
-    Seed, SentTime, WriteError, WriteOptions,
+    Attached, Autocrypt, CalendarPart, Cover, CoverOptions, Covered, FileContent, Hash, Html,
+    Outgoing, OutgoingFile, PlainText, Protected, Readers, Seed, SentTime, SubjectOutside,
+    WriteError, WriteOptions,
 };

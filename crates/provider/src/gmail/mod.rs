@@ -3,6 +3,8 @@
 //! - `labels`: Gmail's labels as my-mail's folders, categories and marks;
 //! - `colours`: the colours of labels as my-mail's 25;
 //! - `pages`: what is new in the mailbox, by its history, and by lists when that is gone;
+//! - `listing`: the lists of a mailbox, read beside everything else;
+//! - `meanwhile`: what happens while a mailbox is read for the first time;
 //! - `cursor`: where a round stands, as text;
 //! - `map`: messages as my-mail's types;
 //! - `act`: the user's changes of messages and labels, and what became of them;
@@ -24,15 +26,20 @@ mod act;
 mod colours;
 mod cursor;
 mod labels;
+mod listing;
 mod map;
+mod meanwhile;
 mod pages;
 mod reading;
+mod replies;
+mod rules;
 mod search;
 mod skeleton;
 mod tokens;
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use my_mail_gmail::{ErrorKind, GmailClient, GmailError, MessageId};
 use my_mail_model::{Capabilities, EmailAddress, ServerId};
@@ -46,7 +53,11 @@ pub(crate) use labels::folder_changes;
 pub use tokens::AnyTokens;
 
 use labels::Labels;
+use listing::Listing;
+use meanwhile::Meanwhile;
 use pages::Reading;
+
+pub use rules::{FilterDraft, FilterLock, FilterObstacle, FilterOutcome, FilterRule};
 
 /// How errors and the log name the server.
 pub(crate) const NAME: &str = "Gmail";
@@ -56,7 +67,12 @@ pub(crate) const NAME: &str = "Gmail";
 pub struct GmailMailbox {
     client: GmailClient<AnyTokens>,
     known: Arc<Mutex<Known>>,
+    /// How long a page waits for the lists before it says what else is new.
+    wait: Duration,
 }
+
+/// Well within the half minute after which new mail is looked for.
+const WAIT: Duration = Duration::from_secs(5);
 
 /// What was learned since my-mail started.
 #[derive(Default)]
@@ -64,6 +80,9 @@ struct Known {
     labels: Option<Arc<Labels>>,
     /// The round under way.
     reading: Option<Reading>,
+    /// Its lists, while they are read.
+    listing: Option<Listing>,
+    meanwhile: Meanwhile,
 }
 
 impl fmt::Debug for GmailMailbox {
@@ -82,6 +101,7 @@ impl GmailMailbox {
         Self {
             client,
             known: Arc::default(),
+            wait: WAIT,
         }
     }
 

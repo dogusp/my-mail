@@ -2,6 +2,8 @@
 //! keyboard only: what is changed is there after a restart, automatic replies reach the fake
 //! Microsoft Graph, and a `mailto:` link is never lost, whether my-mail runs, starts, or has no account.
 
+// The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 mod desk;

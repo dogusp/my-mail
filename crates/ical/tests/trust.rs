@@ -1102,7 +1102,8 @@ fn the_organizer_alone_gives_rights(mails: &[Mail], is_known: bool) {
 #[derive(Debug, Clone)]
 enum Step {
     New(Mail),
-    Again(prop::sample::Index),
+    /// By its number, counted round.
+    Again(usize),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -1128,7 +1129,7 @@ fn step() -> impl Strategy<Value = Step> {
         mail.is_on_time = true;
         Step::New(mail)
     });
-    prop_oneof![3 => mail, 2 => any::<prop::sample::Index>().prop_map(Step::Again)]
+    prop_oneof![3 => mail, 2 => any::<usize>().prop_map(Step::Again)]
 }
 
 /// What an occurrence is, for the user: whether it takes place, its title and its time.
@@ -1176,7 +1177,7 @@ fn old_mail_changes_nothing(steps: &[Step], is_known: bool) {
                 (mail, body, false)
             }
             Step::Again(which) if !sent.is_empty() => {
-                let (mail, body) = which.get(&sent);
+                let (mail, body) = &sent[which % sent.len()];
                 (*mail, body.clone(), true)
             }
             Step::Again(_) => continue,
@@ -1406,6 +1407,113 @@ fn a_cancelled_range_is_cancelled_whole() {
         let is = [16, 17, 18].map(|day| shown(&update.series, day)[0].clone());
         assert_eq!(is, days, "{there:?}");
     }
+}
+
+/// All from the 16th on are called off, and there is none on the 16th: the user was invited to the 17th alone, or the series
+/// leaves the 16th out. The later ones don't take place all the same, and an invitation to one that comes late is no news.
+#[test]
+fn a_range_is_called_off_from_a_day_that_is_not_there() {
+    let line = format!("ORGANIZER:mailto:{BOSS}\nATTENDEE:mailto:{ME}");
+    let one = |day, version: u8| {
+        one(day, &format!("SUMMARY:Mail {version}\n{line}"))
+            .replace("SEQUENCE:0", &format!("SEQUENCE:{version}"))
+            .replace("20261202", &format!("2026120{version}"))
+            + "\n"
+    };
+    let off = one(16, 5).replace("RECURRENCE-ID:", "RECURRENCE-ID;RANGE=THISANDFUTURE:");
+    let whole = daily(BOSS, &[ME]);
+    let without =
+        |days: &str| whole.replace("DTSTART:", &format!("EXDATE:{days}\nDTSTART:")) + "\n";
+    let gap = without("20261216T100000Z");
+    for (there, days) in [
+        (one(17, 1), ["off", "off", "off"]),
+        (one(17, 1) + &one(18, 1), ["off", "off", "off"]),
+        // They said it after the cancellation.
+        (one(17, 6), ["off", "on", "off"]),
+        (one(17, 6) + &one(18, 1), ["off", "on", "off"]),
+        // The 15th alone is before all of it.
+        (gap.clone(), ["off", "off", "off"]),
+        (gap.clone() + &one(17, 1), ["off", "off", "off"]),
+        (gap.clone() + &one(17, 6), ["off", "on", "off"]),
+        (gap + &one(18, 6), ["off", "off", "on"]),
+        (
+            without("20261216T100000Z,20261217T100000Z") + &one(18, 1),
+            ["off", "off", "off"],
+        ),
+    ] {
+        let had_first = there.contains("RRULE");
+        let verdict = judge("CANCEL", &off, BOSS, Some(series(&there)));
+        let Verdict::Update(update) = verdict else {
+            panic!("{there} {verdict:?}")
+        };
+        let is = |series: &Series| [16, 17, 18].map(|day| shown(series, day)[0].clone());
+        assert_eq!(is(&update.series), days, "{there}");
+        let first = if had_first { "on" } else { "off" };
+        assert_eq!(shown(&update.series, 15)[0], first, "{there}");
+        // Said once more it changes nothing, and what was sent before it is late.
+        let held = update.series;
+        for (method, body) in [
+            ("CANCEL", off.clone()),
+            ("REQUEST", one(18, 2)),
+            ("REQUEST", one(20, 2)),
+        ] {
+            let after = match judge(method, &body, BOSS, Some(held.clone())) {
+                Verdict::Update(update) => update.series,
+                _ => held.clone(),
+            };
+            assert_eq!(is(&after), days, "{there} {body}");
+            assert_eq!(shown(&after, 20)[0], "off", "{there} {body}");
+        }
+    }
+    // Where nothing is later, nothing is there.
+    for held in [
+        one(15, 1),
+        without("20261216T100000Z").replace("COUNT=9", "COUNT=2"),
+    ] {
+        let verdict = judge("CANCEL", &off, BOSS, Some(series(&held)));
+        assert_eq!(verdict, Verdict::Ignore(Ignored::NotInCalendar), "{held}");
+    }
+}
+
+/// As a random run found it on 24 December 2026: the user was invited to the 17th alone, then all from the 16th on were called
+/// off, and that was taken for no news. Only when a forged series had come and the cancellation came once more was the 17th off.
+#[test]
+fn a_cancelled_range_that_was_no_news_until_a_forged_series_came() {
+    let part = |day, is_later| Part {
+        day,
+        is_later,
+        organizer: Some((BOSS, None)),
+        lines: vec![],
+    };
+    let mail = |from, method, parts| {
+        Step::New(Mail {
+            from,
+            method,
+            parts,
+            form: 0,
+            is_taken: false,
+            is_on_time: true,
+        })
+    };
+    let (single, all_from) = (|day| part(Some(day), false), |day| part(Some(day), true));
+    let forged = || mail(EVIL, "REQUEST", vec![part(None, false)]);
+    let steps = [
+        mail(BOSS, "REQUEST", vec![single(17), single(25)]),
+        mail(BOSS, "CANCEL", vec![single(25), all_from(16)]),
+        forged(),
+        Step::Again(1),
+    ];
+    old_mail_changes_nothing(&steps, false);
+    // What the run had before it was made short.
+    let steps = [
+        mail(BOSS, "PUBLISH", vec![all_from(25), single(17), single(25)]),
+        forged(),
+        mail(BOSS, "CANCEL", vec![all_from(25), all_from(16)]),
+        Step::Again(2),
+        forged(),
+        Step::Again(2),
+    ];
+    old_mail_changes_nothing(&steps, false);
 }
 
 /// Whom the organiser named stays named when a forged series takes the place of where it was said.

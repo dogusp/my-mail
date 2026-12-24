@@ -187,9 +187,8 @@ fn parse_theme(value: &str, source: &'static str) -> Result<ThemePreference, Cli
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::ffi::OsStringExt;
-
     use super::*;
+    use crate::test_names::not_text_from;
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
@@ -341,7 +340,7 @@ mod tests {
 
     #[test]
     fn a_theme_that_is_not_unicode_is_an_error() {
-        let bad = OsString::from_vec(vec![0x66, 0xff, 0x6f]);
+        let bad = not_text_from(vec![0x66, 0xff, 0x6f]);
         assert_eq!(
             parse(vec![OsString::from("--theme"), bad.clone()], None),
             Err(CliError::NotUnicode("--theme"))
@@ -373,7 +372,7 @@ mod tests {
     #[test]
     fn qt_arguments_and_non_unicode_arguments_are_left_alone() {
         let mut list = args(&["-platform", "wayland", "-qwindowgeometry", "800x600"]);
-        list.push(OsString::from_vec(vec![0xff, 0xfe]));
+        list.push(not_text_from(vec![0xff, 0xfe]));
         // Nothing was said about the theme: it is as in the settings.
         assert_eq!(parse(list, None), Ok(Invocation::Run(Options::default())));
     }
@@ -415,7 +414,7 @@ mod tests {
             parse(args(&["--theme", "dark"]), Some("sepia".into())),
             Ok(run(ThemePreference::Dark))
         );
-        let bad = OsString::from_vec(vec![0xff]);
+        let bad = not_text_from(vec![0xff]);
         assert_eq!(
             parse(args(&["--theme=light"]), Some(bad)),
             Ok(run(ThemePreference::Light))
@@ -432,7 +431,7 @@ mod tests {
 
     #[test]
     fn help_and_version_win_over_a_malformed_theme() {
-        let not_text = OsString::from_vec(vec![0xff]);
+        let not_text = not_text_from(vec![0xff]);
         let cases: Vec<(Vec<OsString>, Invocation)> = vec![
             (args(&["--help", "--theme"]), Invocation::Help),
             (args(&["--theme", "--help"]), Invocation::Help),
@@ -464,7 +463,7 @@ mod tests {
             parse(args(&["--theme", "--theme", "--theme"]), None),
             Err(CliError::MissingValue("--theme"))
         );
-        let not_text = OsString::from_vec(vec![0xff]);
+        let not_text = not_text_from(vec![0xff]);
         assert_eq!(
             parse(
                 vec![
@@ -521,17 +520,15 @@ mod tests {
     }
 
     mod properties {
-        use std::os::unix::ffi::OsStringExt;
-
         use proptest::prelude::*;
 
         use super::super::*;
-        use super::run;
+        use super::{not_text_from, run};
 
         /// Arguments as they reach a program: any bytes, our options, Qt's, and near misses.
         fn argument() -> impl Strategy<Value = OsString> {
             prop_oneof![
-                proptest::collection::vec(any::<u8>(), 0..12).prop_map(OsString::from_vec),
+                proptest::collection::vec(any::<u8>(), 0..12).prop_map(not_text_from),
                 any::<String>().prop_map(OsString::from),
                 proptest::sample::select(vec![
                     "--theme",

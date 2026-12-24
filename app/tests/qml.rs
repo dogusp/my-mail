@@ -144,6 +144,14 @@ fn no_view_has_the_name_of_an_object() {
     assert!(both.is_empty(), "views and objects: {both:?}");
 }
 
+/// On Windows only an administrator or a developer may.
+fn link_folder(target: &Path, link: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
 /// Builds the import tree the QML tests load `MyMail` from: the module's own files (linked,
 /// at the same relative paths as in the application's resources) and a qmldir generated from
 /// `qml_module.rs`, with the stand-in `Session` in place of the Rust one.
@@ -154,8 +162,9 @@ fn build_test_import_tree() -> io::Result<PathBuf> {
         fs::remove_dir_all(&module)?;
     }
     fs::create_dir_all(&module)?;
-    std::os::unix::fs::symlink(app_dir().join("qml"), module.join("qml"))?;
-    std::os::unix::fs::symlink(app_dir().join("resources"), module.join("resources"))?;
+    for folder in ["qml", "resources"] {
+        link_folder(&app_dir().join(folder), &module.join(folder))?;
+    }
 
     let mut qmldir = format!("module {QML_URI}\n");
     qmldir.push_str("singleton Session 1.0 qml/tests/mock/Session.qml\n");

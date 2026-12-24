@@ -45,7 +45,7 @@ serde_json.workspace = true
 # Whether the rest of a file belongs to what was written of it.
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
