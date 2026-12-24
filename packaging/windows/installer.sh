@@ -35,10 +35,11 @@ quietly() {
 get() {
   local folder=$1 sum address
   read -r sum address < <(grep -v '^#' "$here/inno.txt" | tr -d '\r')
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 --retry-all-errors -fsSL -o "$folder/inno.exe" "$address"
-  echo "$sum *$folder/inno.exe" | sha256sum --check --quiet
+  # Not inno.exe: cygpath would take the folder "inno", which is not there yet, for that program and add its ".exe".
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 5 --retry-all-errors -fsSL -o "$folder/get-inno.exe" "$address"
+  echo "$sum *$folder/get-inno.exe" | sha256sum --check --quiet
   # For this user and "portable", its own word for: the files, and nothing in the registry or the Start menu.
-  quietly "$folder/inno.log" "$folder/inno.exe" /CURRENTUSER /PORTABLE=1 "/DIR=$(windows "$folder/inno")"
+  quietly "$folder/inno.log" "$folder/get-inno.exe" /CURRENTUSER /PORTABLE=1 "/DIR=$(windows "$folder/inno")"
   [[ -s $folder/inno/ISCC.exe ]] || { cat "$folder/inno.log" >&2; echo "error: no compiler in $folder/inno" >&2; return 1; }
 }
 
